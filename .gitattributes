@@ -1,0 +1,2 @@
+# Exclude support scripts from language statistics; the application is C#.
+*.ps1 linguist-detectable=false

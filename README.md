@@ -1,3 +1,11 @@
+# Gym Management System with Biometrics — English Overview
+
+A Windows desktop application for gym membership, payments, and attendance management, built with **C# / .NET Framework 4.8**, **WPF with WinForms integration**, and **SQL Server**. Fingerprint enrollment and identification use **DigitalPersona U.are.U 4500** hardware and its SDK.
+
+The solution separates the desktop interface, business/data logic, and biometric integration. Running it requires Windows, the .NET Framework tooling, SQL Server, and the appropriate DigitalPersona SDK/runtime and reader. See the Spanish documentation below for architecture, setup, screenshots, and operational scripts.
+
+---
+
 # Sistema de Gestión y Control Biométrico para Gimnasios (Gym System)
 
 [![.NET Framework](https://img.shields.io/badge/.NET%20Framework-4.8-512BD4?style=flat-square&logo=dotnet)](https://dotnet.microsoft.com/)
