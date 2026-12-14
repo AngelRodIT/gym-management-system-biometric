@@ -1,11 +1,6 @@
 using System;
-using System.Collections.Generic;
-using System.ComponentModel;
 using System.Data;
 using System.Drawing;
-using System.Linq;
-using System.Text;
-using System.Threading.Tasks;
 using System.Windows.Forms;
 using Gym_System.Core;
 
@@ -13,16 +8,230 @@ namespace Sistema_Gimnasio
 {
     public partial class FormEditar : Form
     {
-        private long _idUsuario;
+        private static readonly Color ColorCampoNormal = Color.White;
+        private static readonly Color ColorCampoError = Color.FromArgb(254, 242, 242);
+        private static readonly Color ColorBannerErrorFondo = Color.FromArgb(74, 24, 24);
+        private static readonly Color ColorBannerErrorTexto = Color.FromArgb(254, 226, 226);
+        private static readonly Color ColorBannerExitoFondo = Color.FromArgb(20, 83, 45);
+        private static readonly Color ColorBannerExitoTexto = Color.FromArgb(220, 252, 231);
+
+        private readonly long _idUsuario;
+        private readonly Func<IRepositorioMiembros> _repositorioFactory;
+        private MiembrosRegistroServicio _servicioRegistro;
+        private bool _validacionMostrada;
+        private bool _cargandoDatos;
+        private bool _datosCargados;
+        private bool _guardandoEnCurso;
 
         public FormEditar(long idUsuario)
+            : this(idUsuario, () => new Miembro_Conexion(), true)
         {
-            InitializeComponent();
-            _idUsuario = idUsuario;
-            CargarDatosUsuario(_idUsuario); // Llama al método con el id
         }
 
+        internal FormEditar(long idUsuario, IRepositorioMiembros repositorio, bool cargarAlIniciar = false)
+            : this(idUsuario, () => repositorio, cargarAlIniciar)
+        {
+            if (repositorio == null)
+            {
+                throw new ArgumentNullException(nameof(repositorio));
+            }
+        }
 
+        private FormEditar(long idUsuario, Func<IRepositorioMiembros> repositorioFactory, bool cargarAlIniciar)
+        {
+            _idUsuario = idUsuario;
+            _repositorioFactory = repositorioFactory ?? throw new ArgumentNullException(nameof(repositorioFactory));
+
+            InitializeComponent();
+
+            NombreText.TextChanged += (s, e) => ValidarCampoNombreEnVivo();
+            TelefonoText.TextChanged += (s, e) => ValidarCampoTelefonoEnVivo();
+            DireccionText.TextChanged += (s, e) => ValidarCampoDireccionEnVivo();
+            EdadText.TextChanged += (s, e) => ValidarCampoEdadEnVivo();
+
+            NombreText.Leave += (s, e) => ValidarCampoAlSalir(NombreText, ValidarCampoNombreEnVivo);
+            TelefonoText.Leave += (s, e) => ValidarCampoAlSalir(TelefonoText, ValidarCampoTelefonoEnVivo);
+            DireccionText.Leave += (s, e) => ValidarCampoAlSalir(DireccionText, ValidarCampoDireccionEnVivo);
+            EdadText.Leave += (s, e) => ValidarCampoAlSalir(EdadText, ValidarCampoEdadEnVivo);
+
+            if (cargarAlIniciar)
+            {
+                CargarDatosUsuario(_idUsuario);
+            }
+            else
+            {
+                _datosCargados = true;
+            }
+        }
+
+        private MiembrosRegistroServicio ObtenerServicioRegistro()
+        {
+            if (_servicioRegistro == null)
+            {
+                _servicioRegistro = new MiembrosRegistroServicio(_repositorioFactory());
+            }
+
+            return _servicioRegistro;
+        }
+
+        private void ValidarCampoAlSalir(TextBox campo, Action accionValidacion)
+        {
+            if (_cargandoDatos)
+            {
+                return;
+            }
+
+            if (_validacionMostrada || !string.IsNullOrWhiteSpace(campo.Text))
+            {
+                accionValidacion();
+            }
+        }
+
+        private void ValidarCampoNombreEnVivo()
+        {
+            if (_cargandoDatos)
+            {
+                return;
+            }
+
+            if (!_validacionMostrada && NombreText.Text.Trim().Length <= MiembrosValidador.NombreLongitudMaxima)
+            {
+                return;
+            }
+
+            string nombreLimpio;
+            string error = MiembrosValidador.ValidarNombre(NombreText.Text, out nombreLimpio);
+            MostrarErrorCampo(NombreText, lblErrorNombre, error);
+        }
+
+        private void ValidarCampoTelefonoEnVivo()
+        {
+            if (_cargandoDatos)
+            {
+                return;
+            }
+
+            if (!_validacionMostrada && TelefonoText.Text.Trim().Length <= MiembrosValidador.TelefonoLongitudMaxima)
+            {
+                return;
+            }
+
+            string telefonoLimpio;
+            string error = MiembrosValidador.ValidarTelefono(TelefonoText.Text, out telefonoLimpio);
+            MostrarErrorCampo(TelefonoText, lblErrorTelefono, error);
+        }
+
+        private void ValidarCampoDireccionEnVivo()
+        {
+            if (_cargandoDatos)
+            {
+                return;
+            }
+
+            if (!_validacionMostrada && DireccionText.Text.Trim().Length <= MiembrosValidador.DireccionLongitudMaxima)
+            {
+                return;
+            }
+
+            string direccionLimpia;
+            string error = MiembrosValidador.ValidarDireccion(DireccionText.Text, out direccionLimpia);
+            MostrarErrorCampo(DireccionText, lblErrorDireccion, error);
+        }
+
+        private void ValidarCampoEdadEnVivo()
+        {
+            if (_cargandoDatos)
+            {
+                return;
+            }
+
+            if (!_validacionMostrada && string.IsNullOrEmpty(EdadText.Text))
+            {
+                MostrarErrorCampo(EdadText, lblErrorEdad, null);
+                return;
+            }
+
+            int edadValidada;
+            string error = MiembrosValidador.ValidarEdad(EdadText.Text, out edadValidada);
+            MostrarErrorCampo(EdadText, lblErrorEdad, error);
+        }
+
+        private MiembrosValidacionResultado ValidarYMostrarErrores()
+        {
+            _validacionMostrada = true;
+
+            MiembrosValidacionResultado validacion = MiembrosValidador.ValidarDatosPersonales(
+                NombreText.Text,
+                TelefonoText.Text,
+                DireccionText.Text,
+                EdadText.Text);
+
+            AplicarErroresValidacion(validacion);
+            return validacion;
+        }
+
+        private void AplicarErroresValidacion(MiembrosValidacionResultado validacion)
+        {
+            MostrarErrorCampo(NombreText, lblErrorNombre, validacion.ErrorNombre);
+            MostrarErrorCampo(TelefonoText, lblErrorTelefono, validacion.ErrorTelefono);
+            MostrarErrorCampo(DireccionText, lblErrorDireccion, validacion.ErrorDireccion);
+            MostrarErrorCampo(EdadText, lblErrorEdad, validacion.ErrorEdad);
+
+            if (!string.IsNullOrWhiteSpace(validacion.ErrorGeneral))
+            {
+                MostrarBannerEstado(validacion.ErrorGeneral, true, false);
+            }
+            else if (validacion.EsValido)
+            {
+                OcultarBannerEstado();
+            }
+        }
+
+        private void MostrarErrorCampo(TextBox campo, Label etiquetaError, string mensajeError)
+        {
+            bool tieneError = !string.IsNullOrWhiteSpace(mensajeError);
+            etiquetaError.Text = tieneError ? mensajeError : string.Empty;
+            etiquetaError.Visible = tieneError;
+            campo.BackColor = tieneError ? ColorCampoError : ColorCampoNormal;
+        }
+
+        private void EnfocarPrimerCampoInvalido(MiembrosValidacionResultado validacion)
+        {
+            if (!string.IsNullOrWhiteSpace(validacion.ErrorNombre))
+            {
+                NombreText.Focus();
+            }
+            else if (!string.IsNullOrWhiteSpace(validacion.ErrorTelefono))
+            {
+                TelefonoText.Focus();
+            }
+            else if (!string.IsNullOrWhiteSpace(validacion.ErrorDireccion))
+            {
+                DireccionText.Focus();
+            }
+            else if (!string.IsNullOrWhiteSpace(validacion.ErrorEdad))
+            {
+                EdadText.Focus();
+            }
+        }
+
+        private void MostrarBannerEstado(string mensaje, bool esError, bool mostrarReintento)
+        {
+            lblEstadoGuardado.Text = mensaje;
+            lblEstadoGuardado.ForeColor = esError ? ColorBannerErrorTexto : ColorBannerExitoTexto;
+            panelEstadoGuardado.BackColor = esError ? ColorBannerErrorFondo : ColorBannerExitoFondo;
+            panelEstadoGuardado.Visible = !string.IsNullOrWhiteSpace(mensaje);
+            ReintentarBut.Visible = mostrarReintento;
+            ReintentarBut.Enabled = mostrarReintento;
+        }
+
+        private void OcultarBannerEstado()
+        {
+            lblEstadoGuardado.Text = string.Empty;
+            panelEstadoGuardado.Visible = false;
+            ReintentarBut.Visible = false;
+            ReintentarBut.Enabled = false;
+        }
 
         // Evento para el botón de cerrar
         private void closeButton_Click(object sender, EventArgs e)
@@ -32,69 +241,150 @@ namespace Sistema_Gimnasio
 
         private void ContinuarBut_Click(object sender, EventArgs e)
         {
-            if (string.IsNullOrWhiteSpace(NombreText.Text) ||
-                string.IsNullOrWhiteSpace(EdadText.Text) ||
-                string.IsNullOrWhiteSpace(DireccionText.Text) ||
-                string.IsNullOrWhiteSpace(TelefonoText.Text))
+            IntentarGuardarCambios();
+        }
+
+        private void ReintentarBut_Click(object sender, EventArgs e)
+        {
+            if (!_datosCargados)
             {
-                MessageBox.Show("Complete todos los campos.");
+                CargarDatosUsuario(_idUsuario);
                 return;
             }
 
+            IntentarGuardarCambios();
+        }
+
+        private void IntentarGuardarCambios()
+        {
+            if (_guardandoEnCurso)
+            {
+                return;
+            }
+
+            if (!_datosCargados)
+            {
+                MostrarBannerEstado(
+                    "Los datos del socio no se pudieron cargar. Pulsa Reintentar para volver a consultar SQL Server.",
+                    true,
+                    true);
+                ReintentarBut.Focus();
+                return;
+            }
+
+            MiembrosValidacionResultado validacionPrevia = ValidarYMostrarErrores();
+            if (!validacionPrevia.EsValido)
+            {
+                MostrarBannerEstado("Revisa los campos marcados antes de guardar los cambios.", true, false);
+                EnfocarPrimerCampoInvalido(validacionPrevia);
+                return;
+            }
+
+            _guardandoEnCurso = true;
+            ContinuarBut.Enabled = false;
+            ReintentarBut.Enabled = false;
+
             try
             {
-                Miembros_agregar miembro = new Miembros_agregar();
-                miembro.id = _idUsuario; 
-                miembro.Nombre = NombreText.Text;
-                miembro.Edad = int.Parse(EdadText.Text);
-                miembro.Direccion = DireccionText.Text;
-                miembro.Telefono = TelefonoText.Text;
+                MiembrosRegistroServicio servicio = ObtenerServicioRegistro();
+                MiembroGuardadoResultado resultado = servicio.GuardarEdicion(
+                    _idUsuario,
+                    NombreText.Text,
+                    TelefonoText.Text,
+                    DireccionText.Text,
+                    EdadText.Text);
 
-                Miembro_Conexion conexion = new Miembro_Conexion();
-                conexion.ActualizarMiembro(miembro); // Método que actualiza en base al ID
+                if (!resultado.Exito)
+                {
+                    if (resultado.Validacion != null && !resultado.Validacion.EsValido)
+                    {
+                        AplicarErroresValidacion(resultado.Validacion);
+                        EnfocarPrimerCampoInvalido(resultado.Validacion);
+                        return;
+                    }
+
+                    // Fallo de SQL: conservar los cambios en pantalla y ofrecer reintento explícito
+                    MostrarBannerEstado(resultado.ErrorPersistencia, true, resultado.PermitirReintento);
+                    if (ReintentarBut.Visible)
+                    {
+                        ReintentarBut.Focus();
+                    }
+                    return;
+                }
+
                 BiometricApp.BiometricCache.Invalidar();
+                MostrarBannerEstado(resultado.MensajeConfirmacion, false, false);
 
-                MessageBox.Show("Datos actualizados.");
+                MessageBox.Show(
+                    resultado.MensajeConfirmacion,
+                    "Actualización confirmada",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+
+                this.DialogResult = DialogResult.OK;
                 this.Close();
             }
             catch (Exception ex)
             {
-                MessageBox.Show("Error al actualizar: " + ex.Message);
+                string mensaje = "No se pudieron guardar los cambios del socio. " +
+                    "Tus datos permanecen intactos; revisa la conexión y pulsa Reintentar. Detalle: " + ex.Message;
+                MostrarBannerEstado(mensaje, true, true);
+                ReintentarBut.Focus();
+            }
+            finally
+            {
+                _guardandoEnCurso = false;
+                ContinuarBut.Enabled = _datosCargados;
+                if (ReintentarBut.Visible)
+                {
+                    ReintentarBut.Enabled = true;
+                }
             }
         }
 
-
         private void CargarDatosUsuario(long idUsuario)
         {
+            _cargandoDatos = true;
             try
             {
                 Miembro_Conexion conexion = new Miembro_Conexion();
-                DataTable dt = conexion.ObtenerUsuarioPorId(idUsuario); // Método adaptado a long
+                DataTable dt = conexion.ObtenerUsuarioPorId(idUsuario);
 
                 if (dt.Rows.Count > 0)
                 {
                     DataRow row = dt.Rows[0];
-                    NombreText.Text = row["nombre"].ToString();
-                    EdadText.Text = row["edad"].ToString();
-                    DireccionText.Text = row["direccion"].ToString();
-                    TelefonoText.Text = row["telefono"].ToString();
+                    NombreText.Text = row["nombre"] == DBNull.Value ? string.Empty : row["nombre"].ToString();
+                    EdadText.Text = row["edad"] == DBNull.Value ? string.Empty : row["edad"].ToString();
+                    DireccionText.Text = row["direccion"] == DBNull.Value ? string.Empty : row["direccion"].ToString();
+                    TelefonoText.Text = row["telefono"] == DBNull.Value ? string.Empty : row["telefono"].ToString();
+                    _datosCargados = true;
+                    ContinuarBut.Enabled = true;
+                    OcultarBannerEstado();
                 }
                 else
                 {
-                    MessageBox.Show("Usuario no encontrado.");
+                    _datosCargados = false;
+                    ContinuarBut.Enabled = false;
+                    MostrarBannerEstado("Socio no encontrado en la base de datos.", true, false);
                 }
             }
             catch (Exception ex)
             {
-                MessageBox.Show("Error al cargar los datos del usuario: " + ex.Message);
+                _datosCargados = false;
+                ContinuarBut.Enabled = false;
+                MostrarBannerEstado(
+                    "Error al cargar los datos del socio desde SQL Server. Pulsa Reintentar. Detalle: " + ex.Message,
+                    true,
+                    true);
+            }
+            finally
+            {
+                _cargandoDatos = false;
             }
         }
 
-
-
         private void NombreText_TextChanged(object sender, EventArgs e)
         {
-
         }
     }
 }
