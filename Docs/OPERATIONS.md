@@ -37,46 +37,143 @@ El repositorio incluye el script seguro de respaldo en:
 [scripts/backup-database.sql](../scripts/backup-database.sql)
 
 **Características de Seguridad y Guardrails:**
-- **No se ejecuta por defecto:** Requiere obligatoriamente el parámetro `$(BackupFolder)` y falla cerrado si este no se suministra.
+- **No se ejecuta por defecto:** Requiere obligatoriamente el parámetro `$(BackupFolder)` y falla cerrado si este no se suministra o si la base `[SistemaGimnasio]` no existe o no está `ONLINE`.
 - **Sin rutas hardcodeadas:** No asume rutas por defecto en `Program Files` ni carpetas de usuarios específicos.
 - **No sobreescritura accidental:** Emplea `NOFORMAT, NOINIT` y genera nombres de archivo únicos con marca de tiempo ISO y sufijo GUID para evitar sobrescribir respaldos existentes.
-- **Integridad verificada:** Incluye la cláusula `WITH CHECKSUM` para validar cada página respaldada y ejecuta automáticamente `RESTORE VERIFYONLY` al concluir la copia.
+- **Integridad verificada con propagación estricta de errores:** Ejecuta `BACKUP DATABASE ... WITH CHECKSUM` y a continuación `RESTORE VERIFYONLY ... WITH CHECKSUM` dentro de `TRY/CATCH` con `THROW`, emitiendo los marcadores `BACKUP_FILE=...` y `BACKUP_VERIFIED=OK` únicamente si ambas operaciones concluyen sin error.
 
-**Ejecución Segura vía SQLCMD (Requiere Carpeta Explícita):**
+**Ejecución Segura vía SQLCMD (Requiere `-b` y Carpeta Explícita):**
 ```powershell
-sqlcmd -S .\SQLEXPRESS01 -E -v BackupFolder="D:\Backups\Gym" -i "scripts/backup-database.sql"
+sqlcmd -S .\SQLEXPRESS01 -E -b -v BackupFolder="D:\Backups\Gym" -i "scripts/backup-database.sql"
 ```
 
 > [!WARNING]
-> La ejecución sin suministrar `-v BackupFolder="..."` fallará de manera cerrada con un error crítico para evitar la creación de archivos en ubicaciones no deseadas.
+> Use siempre el modificador `-b` en `sqlcmd` para que cualquier error SQL o variable faltante aborte la ejecución con código de salida distinto de cero (`ERRORLEVEL = 1`). La ejecución sin suministrar `-v BackupFolder="..."` fallará de manera cerrada con un error crítico para evitar la creación de archivos en ubicaciones no deseadas.
 
-### 1.4. Automatización con PowerShell y Gestión de Retención
+### 1.4. Automatización con PowerShell, Verificación Previa y Gestión de Retención
 
-Para programar respaldos diarios desatendidos con eliminación automática de copias obsoletas, utilice el script:
+Para programar respaldos diarios desatendidos con verificación obligatoria antes de depurar copias obsoletas, utilice el script:
 [scripts/Backup-Database.ps1](../scripts/Backup-Database.ps1)
+
+**Regla de Seguridad (Fallo Cerrado antes de Retención):**
+La política de retención **nunca se ejecuta** salvo que se cumplan todas las condiciones siguientes:
+1. `sqlcmd.exe` existe en el sistema (PATH, rutas estándar de SQL Server o `-SqlcmdPath`). Si falta `sqlcmd.exe`, la tarea falla con código distinto de cero y conserva todas las copias anteriores.
+2. `sqlcmd.exe` se invoca con `-b` y finaliza con código de salida `0`.
+3. La salida confirma `BACKUP_VERIFIED=OK` y `BACKUP_FILE=<ruta>` emitidos tras `RESTORE VERIFYONLY ... WITH CHECKSUM`.
+4. El archivo `.bak` reportado existe físicamente dentro de `-BackupDirectory` con tamaño mayor a `0` bytes.
+5. El archivo recién generado se excluye explícitamente de la depuración por antigüedad.
 
 **Uso:**
 ```powershell
-# Simulación segura (WhatIf no crea directorios ni altera el sistema de archivos):
+# Simulación segura (WhatIf no crea directorios, no ejecuta sqlcmd, no escribe bitácora ni elimina .bak):
 powershell -ExecutionPolicy Bypass -File scripts/Backup-Database.ps1 -ServerInstance ".\SQLEXPRESS01" -BackupDirectory "D:\Backups\Gym" -WhatIf
 
-# Ejecución real con retención de 14 días en carpeta específica:
-powershell -ExecutionPolicy Bypass -File scripts/Backup-Database.ps1 -ServerInstance ".\SQLEXPRESS01" -BackupDirectory "D:\Backups\Gym" -RetentionDays 14
+# Ejecución real recomendada (con verificación de ACL restringida y bitácora operativa):
+powershell -ExecutionPolicy Bypass -File scripts/Backup-Database.ps1 `
+    -ServerInstance ".\SQLEXPRESS01" `
+    -BackupDirectory "D:\Backups\Gym" `
+    -RetentionDays 14 `
+    -RequireRestrictedAcl `
+    -LogPath "D:\Backups\Logs\gym-backup.log"
 ```
 
 **Parámetros y Guardrails:**
 - `-ServerInstance`: Instancia de SQL Server (por defecto `.\SQLEXPRESS01`).
-- `-DatabaseName`: Base de datos objetivo (`SistemaGimnasio`).
-- `-BackupDirectory`: Carpeta obligatoria donde se depositan los `.bak`. Valida la sintaxis de la ruta sin crear directorios prematuramente.
-- `-RetentionDays`: Días que se conservan los archivos antes de ser depurados automáticamente (por defecto 14).
-- `-WhatIf`: Simula todas las acciones (`New-Item`, `sqlcmd`, `Remove-Item`) bajo `ShouldProcess`, garantizando cero modificaciones al sistema de archivos durante la inspección.
+- `-DatabaseName`: Base de datos objetivo (`SistemaGimnasio`; falla cerrado si se indica otro nombre).
+- `-BackupDirectory`: Carpeta obligatoria donde se depositan los `.bak`. Valida la sintaxis de la ruta (y rechaza comillas) sin crear directorios prematuramente.
+- `-RetentionDays`: Días que se conservan los archivos antes de ser depurados automáticamente (por defecto `14`, mínimo `1`).
+- `-SqlcmdPath`: Ruta explícita opcional a `sqlcmd.exe` (útil en instalaciones personalizadas o pruebas negativas controladas).
+- `-LogPath`: Archivo opcional para bitácora UTC de resultados (no se modifica bajo `-WhatIf`).
+- `-AlertScriptPath`: Script PowerShell opcional que se invoca únicamente ante fallo real para notificar al responsable (recibe `-Subject`, `-Message`, `-ServerInstance`, `-DatabaseName`, `-TimestampUtc`; no se invoca bajo `-WhatIf`).
+- `-RequireRestrictedAcl`: Falla de forma cerrada antes de respaldar o depurar si la carpeta de destino concede permisos `Allow` a `Everyone`, `BUILTIN\Users` o `Authenticated Users`.
+- `-WhatIf`: Simula todas las acciones (`New-Item`, `sqlcmd`, `Remove-Item`) bajo `ShouldProcess`, garantizando cero modificaciones al sistema de archivos, a la base de datos y al Visor de Eventos.
 
-### 1.5. Política de Retención y Regla 3-2-1
+### 1.5. Política de Retención, Regla 3-2-1, Acceso Restringido y Custodia de Claves
+
 - **Regla 3-2-1 Adaptada:**
   - **3 copias** de los datos (la base de datos activa y 2 respaldos).
   - **2 soportes distintos** (el disco local del servidor/PC y un medio extraíble o almacenamiento en red).
-  - **1 copia fuera de la estación principal** (disco externo USB rotativo o sincronización segura en almacenamiento en la nube).
-- **Permisos Requeridos:** Para ejecutar respaldos de SQL Server, la cuenta ejecutora debe pertenecer al rol de base de datos `db_backupoperator` o al rol de servidor `sysadmin`.
+  - **1 copia fuera de la estación principal** (disco externo USB rotativo o sincronización segura en almacenamiento cifrado).
+- **Permisos SQL Requeridos:** Para ejecutar respaldos de SQL Server, la cuenta ejecutora debe pertenecer al rol de base de datos `db_backupoperator` o al rol de servidor `sysadmin`.
+
+#### Acceso Restringido al Destino (ACLs NTFS)
+Los archivos `.bak` contienen registros de socios, pagos y plantillas biométricas (`dbo.Miembros.huella`). La carpeta de respaldo no debe ser legible por usuarios estándar del equipo de recepción.
+
+Configure permisos NTFS restrictivos desde PowerShell como Administrador (use comillas simples alrededor de `'NT SERVICE\MSSQL$SQLEXPRESS01'` para evitar expansión de variables):
+```powershell
+$backupDir = "D:\Backups\Gym"
+New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
+
+# Quitar herencia y eliminar permisos amplios (Users / Authenticated Users / Everyone)
+icacls $backupDir /inheritance:r
+icacls $backupDir /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
+icacls $backupDir /grant:r 'NT SERVICE\MSSQL$SQLEXPRESS01:(OI)(CI)M'
+# Si usa una cuenta dedicada de tarea programada, otórguele solo Modify en esta carpeta:
+# icacls $backupDir /grant:r "<DOMINIO_O_EQUIPO>\<CuentaRespaldo>:(OI)(CI)M"
+
+# Verificar ACL resultante y validar con modo de simulación
+icacls $backupDir
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/Backup-Database.ps1 -BackupDirectory $backupDir -RequireRestrictedAcl -WhatIf
+```
+
+#### Cifrado y Custodia de Claves (si aplica)
+- **Limitación de SQL Server Express:** SQL Server Express **no** admite el cifrado nativo de respaldos mediante `BACKUP DATABASE ... WITH ENCRYPTION` (esa característica requiere SQL Server Standard, Enterprise o Developer).
+- **Protección en reposo recomendada en Express:**
+  - **Destino local:** Carpeta protegida por ACL NTFS estricta (arriba) y cifrado de volumen del sistema operativo (**BitLocker** en Windows Pro/Enterprise, cuando el equipo lo soporte).
+  - **Copia externa / fuera de sitio (Regla 3-2-1):** Cifrar la unidad USB rotativa con **BitLocker To Go** o almacenar el `.bak` dentro de un contenedor cifrado antes de retirarlo del gimnasio.
+- **Reglas de custodia de llaves/claves de recuperación:**
+  - Guardar la clave de recuperación de BitLocker (o el certificado/llave privada si se migrara a SQL Server Standard/Enterprise) **separada físicamente** del medio de respaldo; nunca dentro de la carpeta `D:\Backups\Gym`, nunca en la misma memoria USB y nunca en el repositorio Git.
+  - Mantener custodia dual bajo responsabilidad del dueño del gimnasio y un suplente designado (p. ej. gestor de credenciales aprobado o resguardo físico sellado).
+  - Comprobar que la llave de recuperación está vigente y accesible durante cada simulacro de restauración.
+
+### 1.6. Tarea Programada en Windows y Alerta al Responsable ante Fallo
+
+Cuando `scripts/Backup-Database.ps1` falla en una corrida real (por ausencia de `sqlcmd.exe`, error SQL con `-b`, fallo de `RESTORE VERIFYONLY`, ACL insegura o archivo faltante):
+1. Finaliza con código de salida `1` (la tarea programada queda marcada como fallida).
+2. Registra el detalle en el Visor de Eventos de Windows (`Application`, origen `GymSystemBackup`, **Event ID `1001`** para error y **`1000`** para éxito; si se ejecuta sin elevación y el origen aún no existe, hace fallback al log `Application` vía `WScript.Shell`).
+3. Opcionalmente invoca `-AlertScriptPath` para enviar correo, aviso interno o mensaje al responsable (sin almacenar secretos ni credenciales en texto plano dentro del repositorio).
+
+**Registro de la tarea diaria (PowerShell como Administrador):**
+```powershell
+# 1. Registrar el origen de eventos una sola vez (requiere Administrador)
+if (-not [System.Diagnostics.EventLog]::SourceExists("GymSystemBackup")) {
+    [System.Diagnostics.EventLog]::CreateEventSource("GymSystemBackup", "Application")
+}
+
+# 2. Registrar tarea diaria de respaldo al cierre de jornada (23:15)
+$action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument (
+    '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\RutaDespliegue\scripts\Backup-Database.ps1" ' +
+    '-ServerInstance ".\SQLEXPRESS01" -BackupDirectory "D:\Backups\Gym" -RetentionDays 14 -RequireRestrictedAcl ' +
+    '-LogPath "D:\Backups\Logs\gym-backup.log" -AlertScriptPath "C:\RutaPrivada\Notify-BackupFailure.ps1"'
+)
+$trigger = New-ScheduledTaskTrigger -Daily -At 23:15
+$principal = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+$settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Hours 1)
+
+Register-ScheduledTask -TaskName "GymSystem-RespaldoDiario" -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force
+```
+
+> [!TIP]
+> **Alternativa de alerta por evento del sistema:** Si no usa `-AlertScriptPath`, configure en el Programador de Tareas de Windows una tarea disparada **Al producirse un evento** (`Registro: Application`, `Origen: GymSystemBackup`, `Id. de evento: 1001`) para ejecutar el aviso local o envío de alerta al responsable del gimnasio. Cualquier configuración de correo o webhook en `Notify-BackupFailure.ps1` debe vivir fuera del repositorio y usar el almacén protegido de Windows (DPAPI / Windows Credential Manager), nunca valores hardcodeados.
+
+**Comprobación controlada de alerta y preservación de copias (sin tocar producción):**
+```powershell
+# Crear carpeta aislada de prueba con una copia ficticia de 30 días de antigüedad
+$testDir = Join-Path $env:TEMP "GymBackupFailureCheck"
+New-Item -ItemType Directory -Path $testDir -Force | Out-Null
+$oldDummy = Join-Path $testDir "SistemaGimnasio_Full_20250101_000000_00000000.bak"
+Set-Content -LiteralPath $oldDummy -Value "archivo-sintetico-de-prueba"
+(Get-Item -LiteralPath $oldDummy).LastWriteTime = (Get-Date).AddDays(-30)
+
+# Forzar fallo por ausencia de sqlcmd y verificar que: (1) sale con código != 0, (2) emite Event ID 1001 / alerta, (3) conserva el .bak antiguo
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/Backup-Database.ps1 -BackupDirectory $testDir -SqlcmdPath "C:\inexistente\sqlcmd.exe"
+Write-Host "ExitCode esperado != 0 -> $LASTEXITCODE"
+Write-Host "Copia previa conservada (esperado True) -> $(Test-Path -LiteralPath $oldDummy)"
+Get-EventLog -LogName Application -Source "GymSystemBackup" -Newest 3 -ErrorAction SilentlyContinue
+
+# Limpieza de la carpeta de prueba
+Remove-Item -LiteralPath $testDir -Recurse -Force
+```
 
 ---
 
@@ -109,16 +206,79 @@ flowchart TD
     F --> G["6. Limpieza preventiva:\nDROP DATABASE SistemaGimnasio_Drill"]
 ```
 
-**Comando de Ejecución del Simulacro:**
+**Comando de Ejecución del Simulacro (siempre con `-b`):**
 ```powershell
-# Caso 1: Primera ejecución (base drill no existe):
-sqlcmd -S .\SQLEXPRESS01 -E -v BackupFile="D:\Backups\Gym\SistemaGimnasio_Full_20260917_230000.bak" -i "scripts/restore-drill.sql"
+# Caso 1: Primera ejecución (base drill no existe; con -b se declara ConfirmOverwriteExistingDrillDb="NO"):
+sqlcmd -S .\SQLEXPRESS01 -E -b -v BackupFile="D:\Backups\Gym\SistemaGimnasio_Full_20260917_230000_00000000.bak" -v ConfirmOverwriteExistingDrillDb="NO" -i "scripts/restore-drill.sql"
 
 # Caso 2: Re-ejecución con confirmación explícita para recrear base drill previa:
-sqlcmd -S .\SQLEXPRESS01 -E -v BackupFile="D:\Backups\Gym\SistemaGimnasio_Full_20260917_230000.bak" -v ConfirmOverwriteExistingDrillDb="YES" -i "scripts/restore-drill.sql"
+sqlcmd -S .\SQLEXPRESS01 -E -b -v BackupFile="D:\Backups\Gym\SistemaGimnasio_Full_20260917_230000_00000000.bak" -v ConfirmOverwriteExistingDrillDb="YES" -i "scripts/restore-drill.sql"
 ```
 
-El script reportará el conteo de registros restaurados en cada tabla sin interferir en la operación de la base de datos real.
+El script valida `RESTORE VERIFYONLY` antes de tocar una base `SistemaGimnasio_Drill` previa, ejecuta la restauración y `DBCC CHECKDB` dentro de `TRY/CATCH` con `THROW`, y reporta únicamente métricas agregadas (conteos, sumas de `Pagos`/`Visitas`, últimas fechas registradas y tiempo transcurrido `DRILL_ELAPSED_SEC`) sin exponer datos personales ni plantillas biométricas.
+
+#### 2.1.1. Verificación Reproducible en Otra Instancia con Datos Sintéticos (RTO / RPO)
+
+Para comprobar de principio a fin los criterios operativos en un entorno Windows con SQL Server antes del arranque del piloto, utilice exclusivamente **datos sintéticos** (sin socios reales, secretos ni biometría).
+
+**Objetivos de recuperación propuestos** *(sujetos a confirmación formal del responsable del gimnasio en el ensayo del piloto)*:
+- **RTO (Tiempo máximo de recuperación):** `<= 30 minutos` (restauración aislada + `DBCC CHECKDB` + reconexión de la estación de recepción).
+- **RPO (Pérdida máxima de datos aceptable):** `<= 24 horas` con respaldo completo diario al cierre (o `<= 6 horas` si se habilita respaldo diferencial en cambio de turno).
+
+**Procedimiento reproducible paso a paso:**
+1. **Preparar instancia origen con datos sintéticos:** crear la base con [database/SistemaGimnasio.sql](../database/SistemaGimnasio.sql) en una instancia de prueba (p. ej. `.\SQLEXPRESS_ORIG`) e insertar registros ficticios:
+   ```sql
+   USE [SistemaGimnasio];
+   INSERT INTO dbo.Membresias (nombre, duracion, precio, unidadDuracion)
+   VALUES (N'Plan Sintetico Mensual', 30, 500.00, N'Dias');
+   DECLARE @IdPlan BIGINT = SCOPE_IDENTITY();
+
+   INSERT INTO dbo.Miembros (nombre, telefono, direccion, edad, estado, fechaRegistro, fechaInicio, fechaFin, idMembresia, huella)
+   VALUES (N'Socio Sintetico 01', N'5550000001', N'Domicilio Prueba 1', 28, N'Activo', GETDATE(), GETDATE(), DATEADD(DAY, 30, GETDATE()), @IdPlan, NULL);
+
+   INSERT INTO dbo.Pagos (IdMembresia, Fecha, Monto)
+   VALUES (@IdPlan, GETDATE(), 500.00);
+
+   INSERT INTO dbo.Visitas (nombre, fecha, precio)
+   VALUES (N'Visitante Sintetico 01', GETDATE(), 80.00);
+   ```
+2. **Validar casos negativos (sin `sqlcmd` y con error SQL):**
+   - Colocar un `.bak` ficticio de 30 días en una carpeta de prueba y ejecutar `Backup-Database.ps1` con `-SqlcmdPath "C:\inexistente\sqlcmd.exe"`: verificar código de salida `!= 0`, evento/alerta `1001` y conservación del `.bak` antiguo.
+   - Ejecutar `Backup-Database.ps1` contra una instancia inexistente (`-ServerInstance ".\INSTANCIA_NO_EXISTE"`): verificar que `sqlcmd -b` devuelve error `!= 0`, se dispara la alerta y el `.bak` antiguo se conserva.
+3. **Validar simulación (`-WhatIf`) y ACL restringida (`-RequireRestrictedAcl`):**
+   - Ejecutar `-WhatIf` sobre una carpeta inexistente y comprobar código `0` sin creación de carpeta.
+   - Comprobar que una carpeta con permiso `BUILTIN\Users` falla con `-RequireRestrictedAcl`, aplicar `icacls` (sección 1.5) y confirmar que `-RequireRestrictedAcl -WhatIf` supera la validación de ACL.
+4. **Ejecutar respaldo verificado en instancia origen:**
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File scripts/Backup-Database.ps1 `
+       -ServerInstance ".\SQLEXPRESS_ORIG" `
+       -BackupDirectory "D:\Backups\GymDrill" `
+       -RetentionDays 14 `
+       -RequireRestrictedAcl `
+       -LogPath "D:\Backups\Logs\gym-backup-drill.log"
+   ```
+   Anotar la hora exacta de término del respaldo y comprobar que el `.bak` antiguo (> 14 días) se depura únicamente cuando el nuevo `.bak` queda verificado.
+5. **Restaurar en una segunda instancia (p. ej. `.\SQLEXPRESS_DEST`):**
+   ```powershell
+   sqlcmd -S .\SQLEXPRESS_DEST -E -b `
+       -v BackupFile="D:\Backups\GymDrill\<ARCHIVO_GENERADO.bak>" `
+       -v ConfirmOverwriteExistingDrillDb="NO" `
+       -i "scripts/restore-drill.sql"
+   ```
+   Confirmar `DRILL_STATUS=OK`, comparar conteos/sumas con la instancia origen, registrar `DRILL_ELAPSED_SEC` (RTO medido) y calcular la diferencia entre el último registro restaurado (`Último pago` / `Última visita` / `Fin del respaldo`) y la hora del corte simulado (RPO medido).
+6. **Limpiar entorno de prueba:** ejecutar `DROP DATABASE [SistemaGimnasio_Drill];` en la instancia destino y eliminar la carpeta temporal de prueba.
+
+**Plantilla de registro de evidencia del ensayo (completar en el puesto Windows):**
+
+| Campo | Objetivo aprobado | Resultado medido | Cumple |
+| :--- | :--- | :--- | :--- |
+| Fecha UTC y operador del ensayo | N/A | `<YYYY-MM-DDTHH:MM:SSZ / rol>` | Pendiente |
+| Instancia origen -> Instancia destino | Dos instancias distintas | `<ORIG -> DEST>` | Pendiente |
+| Tiempo de respaldo + `VERIFYONLY` | Informativo | `<segundos / tamaño MB>` | Pendiente |
+| Tiempo de restauración + `DBCC CHECKDB` (RTO) | `<= 30 min` (por aprobar) | `<DRILL_ELAPSED_SEC>` | Pendiente |
+| Pérdida máxima medida (RPO) | `<= 24 h` (por aprobar) | `<diferencia corte vs último registro>` | Pendiente |
+| Fallo sin `sqlcmd` / error SQL (`-b`) conserva copias | Código `!= 0`, alerta `1001`, `.bak` intacto | `<resultado>` | Pendiente |
+| ACL restringida y `-WhatIf` sin cambios en disco | Sin `Users`/`Everyone`, `-WhatIf` exit `0` | `<resultado>` | Pendiente |
 
 ---
 
