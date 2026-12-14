@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string]$RepoRoot
 )
@@ -303,6 +303,20 @@ if (-not (Test-Path -LiteralPath $vigenciaSourcePath)) {
     } else {
         Assert-Check "VigenciaCalculador Seam Unit Tests" $false "Could not compile fresh source: $compileError (fallback to precompiled DLL disabled)"
     }
+}
+
+# ---------------------------------------------------------
+# Test 7: Dashboard & Financial Reports Reconciliation (Issue #3)
+# ---------------------------------------------------------
+Write-Host "`n--- Test 7: Dashboard & Financial Reports Reconciliation (Issue #3) ---" -ForegroundColor Yellow
+$ingresosScriptPath = Join-Path $RepoRoot "scripts\test-ingresos-reportes.ps1"
+if (-not (Test-Path -LiteralPath $ingresosScriptPath)) {
+    Assert-Check "test-ingresos-reportes.ps1 exists" $false "File not found at $ingresosScriptPath"
+} else {
+    & $ingresosScriptPath -RepoRoot $RepoRoot
+    $ingresosExit = $LASTEXITCODE
+    Assert-Check "Issue #3 Ingresos & Reportes Suite" ($ingresosExit -eq 0) `
+        $(if ($ingresosExit -eq 0) { "scripts/test-ingresos-reportes.ps1 passed all static and Roslyn seam checks" } else { "scripts/test-ingresos-reportes.ps1 exited with code $ingresosExit" })
 }
 
 # ---------------------------------------------------------

@@ -1,0 +1,654 @@
+/*
+================================================================================
+ Gym System - Verificación reproducible en SQL Server (Issue #3)
+ Archivo: scripts/verify-ingresos-reportes.sql
+ Motor: Microsoft SQL Server 2019+ / 2022 / SQL Server Express (modo sqlcmd)
+
+ USO VÍA SQLCMD (desde la raíz del repositorio):
+   sqlcmd -S .\SQLEXPRESS01 -E -b -i scripts/verify-ingresos-reportes.sql
+   (con autenticación SQL en instancia aislada):
+   sqlcmd -S localhost,1433 -U sa -P "<clave>" -C -b -i scripts/verify-ingresos-reportes.sql
+
+ PROPÓSITO:
+ - Usa únicamente una base temporal aislada y datos sintéticos (sin PII ni biometría).
+ - Demuestra que el tablero (tarjetas + gráficos) y los reportes de detalle cuadran:
+   1) Base vacía devuelve 0.00 en todos los acumulados y totales.
+   2) Solo Pagos (Visitas vacía): el acumulado refleja los pagos (no cae a 0 por NULL).
+   3) Solo Visitas (Pagos vacía): acumulados, gráfico semanal, semanas del mes y
+      acumulado mensual por año reflejan las visitas.
+   4) Cruce de año (Lun 2025-12-29 a Dom 2026-01-04), límites de fin de día
+      (00:00:00.000, 23:59:59.997, 00:00:00.000 siguiente) e independencia de
+      @@DATEFIRST (SET DATEFIRST 7 y SET DATEFIRST 1).
+   5) Criterio contable de planes retirados (#20 menor):
+      - Planes retirados sin socios activos NO ensucian ObtenerReporteMembresiasActivos.
+      - Planes retirados con socios activos SÍ aparecen y cuadran con ObtenerTotalEsperadoPagado.
+      - Pagos históricos de planes retirados SÍ cuentan en todos los ingresos históricos.
+ - Elimina la base temporal al finalizar.
+================================================================================
+*/
+
+:on error exit
+
+SET NOCOUNT ON;
+GO
+
+USE master;
+GO
+
+PRINT N'========================================================================';
+PRINT N' [Issue #3] Iniciando verificación reproducible de ingresos y reportes';
+PRINT N'========================================================================';
+GO
+
+IF DB_ID(N'SistemaGimnasio_TestIngresos') IS NOT NULL
+BEGIN
+    ALTER DATABASE [SistemaGimnasio_TestIngresos] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE [SistemaGimnasio_TestIngresos];
+END;
+GO
+
+CREATE DATABASE [SistemaGimnasio_TestIngresos];
+GO
+
+USE [SistemaGimnasio_TestIngresos];
+GO
+
+/*==============================================================================
+  ESQUEMA BASE (idéntico a database/SistemaGimnasio.sql tras #20)
+==============================================================================*/
+CREATE TABLE dbo.Membresias
+(
+    id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+    nombre NVARCHAR(100) NOT NULL,
+    duracion INT NOT NULL,
+    precio DECIMAL(10,2) NOT NULL,
+    unidadDuracion NVARCHAR(20) NOT NULL,
+    activa BIT NOT NULL CONSTRAINT DF_Membresias_Activa DEFAULT (1),
+    fechaRetiro DATETIME NULL,
+    CONSTRAINT CK_Membresias_Activa_FechaRetiro
+        CHECK (activa = 0 OR fechaRetiro IS NULL)
+);
+
+CREATE TABLE dbo.Miembros
+(
+    id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+    nombre NVARCHAR(100) NOT NULL,
+    telefono NVARCHAR(20) NULL,
+    direccion NVARCHAR(200) NULL,
+    edad INT NULL,
+    estado NVARCHAR(20) NULL CONSTRAINT DF_Miembros_Estado DEFAULT('Activo'),
+    fechaRegistro DATETIME NOT NULL,
+    fechaInicio DATETIME NULL,
+    fechaFin DATETIME NULL,
+    idMembresia BIGINT NULL,
+    huella NVARCHAR(MAX) NULL
+);
+
+CREATE TABLE dbo.Pagos
+(
+    id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+    IdMembresia BIGINT NOT NULL,
+    Fecha DATETIME NOT NULL,
+    Monto DECIMAL(10,2) NOT NULL
+);
+
+CREATE TABLE dbo.Visitas
+(
+    id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+    nombre NVARCHAR(100) NOT NULL,
+    fecha DATETIME NOT NULL,
+    precio DECIMAL(10,2) NOT NULL
+);
+
+ALTER TABLE dbo.Miembros
+ADD CONSTRAINT FK_Miembro_Membresia
+FOREIGN KEY(idMembresia) REFERENCES dbo.Membresias(id);
+
+ALTER TABLE dbo.Pagos
+ADD CONSTRAINT FK_Pago_Membresia
+FOREIGN KEY(IdMembresia) REFERENCES dbo.Membresias(id)
+ON DELETE NO ACTION;
+GO
+
+/*==============================================================================
+  ESCENARIO 1: Base completamente vacía devuelve 0.00 en todos los reportes
+==============================================================================*/
+PRINT N'--- Escenario 1: Base vacía ---';
+
+DECLARE @FechaInicioDia DATETIME = '2026-01-01T00:00:00';
+DECLARE @FinExclusivoDia DATETIME = '2026-01-02T00:00:00';
+DECLARE @Lunes DATETIME = '2025-12-29T00:00:00';
+DECLARE @FinExclusivoSemana DATETIME = '2026-01-05T00:00:00';
+DECLARE @InicioMes DATETIME = '2026-01-01T00:00:00';
+DECLARE @FinExclusivoMes DATETIME = '2026-02-01T00:00:00';
+
+DECLARE @TotalGeneral DECIMAL(18,2);
+DECLARE @TotalDia DECIMAL(18,2);
+DECLARE @TotalSemana DECIMAL(18,2);
+DECLARE @TotalMes DECIMAL(18,2);
+DECLARE @TotalEsperado DECIMAL(18,2);
+DECLARE @FilasActivos INT;
+DECLARE @SumaGraficoSemana DECIMAL(18,2);
+DECLARE @SumaGraficoSemanasMes DECIMAL(18,2);
+DECLARE @SumaMensualAnual DECIMAL(18,2);
+DECLARE @SumaDetallePagos DECIMAL(18,2);
+DECLARE @SumaDetalleVisitas DECIMAL(18,2);
+DECLARE @TotalIdsVisitas INT;
+
+SELECT @TotalGeneral =
+    ISNULL((SELECT SUM(Monto) FROM dbo.Pagos), 0) +
+    ISNULL((SELECT SUM(Precio) FROM dbo.Visitas), 0);
+
+SELECT @TotalDia =
+    ISNULL((SELECT SUM(Monto) FROM dbo.Pagos WHERE Fecha >= @FechaInicioDia AND Fecha < @FinExclusivoDia), 0) +
+    ISNULL((SELECT SUM(Precio) FROM dbo.Visitas WHERE Fecha >= @FechaInicioDia AND Fecha < @FinExclusivoDia), 0);
+
+SELECT @TotalSemana =
+    ISNULL((SELECT SUM(Monto) FROM dbo.Pagos WHERE Fecha >= @Lunes AND Fecha < @FinExclusivoSemana), 0) +
+    ISNULL((SELECT SUM(Precio) FROM dbo.Visitas WHERE Fecha >= @Lunes AND Fecha < @FinExclusivoSemana), 0);
+
+SELECT @TotalMes =
+    ISNULL((SELECT SUM(Monto) FROM dbo.Pagos WHERE Fecha >= @InicioMes AND Fecha < @FinExclusivoMes), 0) +
+    ISNULL((SELECT SUM(Precio) FROM dbo.Visitas WHERE Fecha >= @InicioMes AND Fecha < @FinExclusivoMes), 0);
+
+SELECT @TotalEsperado = ISNULL(SUM(TotalEsperado), 0)
+FROM (
+    SELECT m.Precio * COUNT(DISTINCT u.Id) AS TotalEsperado
+    FROM dbo.Membresias m
+    LEFT JOIN dbo.Miembros u ON m.Id = u.IdMembresia AND u.Estado = 'Activo'
+    GROUP BY m.Id, m.Precio, m.activa
+    HAVING m.activa = 1 OR COUNT(DISTINCT u.Id) > 0
+) AS Totales;
+
+SELECT @FilasActivos = COUNT(*)
+FROM (
+    SELECT m.Id
+    FROM dbo.Membresias m
+    LEFT JOIN dbo.Miembros u ON m.Id = u.IdMembresia AND u.Estado = 'Activo'
+    GROUP BY m.Id, m.Nombre, m.Precio, m.activa
+    HAVING m.activa = 1 OR COUNT(DISTINCT u.Id) > 0
+) AS Reporte;
+
+WITH MovSem AS (
+    SELECT CONVERT(date, Fecha) AS FechaDia, Monto AS Importe
+    FROM dbo.Pagos WHERE Fecha >= @Lunes AND Fecha < @FinExclusivoSemana
+    UNION ALL
+    SELECT CONVERT(date, Fecha) AS FechaDia, Precio AS Importe
+    FROM dbo.Visitas WHERE Fecha >= @Lunes AND Fecha < @FinExclusivoSemana
+)
+SELECT @SumaGraficoSemana = ISNULL(SUM(Importe), 0) FROM MovSem;
+
+WITH MovMes AS (
+    SELECT
+        DATEADD(DAY, -((DATEDIFF(DAY, '19000101', CONVERT(date, Fecha)) % 7 + 7) % 7), CONVERT(date, Fecha)) AS LunesSemana,
+        Monto AS Importe
+    FROM dbo.Pagos WHERE Fecha >= @InicioMes AND Fecha < @FinExclusivoMes
+    UNION ALL
+    SELECT
+        DATEADD(DAY, -((DATEDIFF(DAY, '19000101', CONVERT(date, Fecha)) % 7 + 7) % 7), CONVERT(date, Fecha)) AS LunesSemana,
+        Precio AS Importe
+    FROM dbo.Visitas WHERE Fecha >= @InicioMes AND Fecha < @FinExclusivoMes
+)
+SELECT @SumaGraficoSemanasMes = ISNULL(SUM(Importe), 0) FROM MovMes;
+
+WITH MovAnio AS (
+    SELECT YEAR(Fecha) AS Anio, MONTH(Fecha) AS Mes, Monto AS Importe FROM dbo.Pagos
+    UNION ALL
+    SELECT YEAR(Fecha) AS Anio, MONTH(Fecha) AS Mes, Precio AS Importe FROM dbo.Visitas
+)
+SELECT @SumaMensualAnual = ISNULL(SUM(Importe), 0) FROM MovAnio;
+
+SELECT @SumaDetallePagos = ISNULL(SUM(p.Monto), 0)
+FROM dbo.Pagos p
+LEFT JOIN dbo.Membresias m ON p.IdMembresia = m.Id
+WHERE p.Fecha >= @Lunes AND p.Fecha < @FinExclusivoSemana;
+
+SELECT @SumaDetalleVisitas = ISNULL(SUM(v.Precio), 0), @TotalIdsVisitas = COUNT(*)
+FROM dbo.Visitas v
+WHERE v.Fecha >= @Lunes AND v.Fecha < @FinExclusivoSemana;
+
+IF @TotalGeneral <> 0.00 OR @TotalDia <> 0.00 OR @TotalSemana <> 0.00 OR @TotalMes <> 0.00
+   OR @TotalEsperado <> 0.00 OR @FilasActivos <> 0
+   OR @SumaGraficoSemana <> 0.00 OR @SumaGraficoSemanasMes <> 0.00 OR @SumaMensualAnual <> 0.00
+   OR @SumaDetallePagos <> 0.00 OR @SumaDetalleVisitas <> 0.00 OR @TotalIdsVisitas <> 0
+BEGIN
+    THROW 51001, N'FALLO Escenario 1: Una base vacía debe devolver 0.00 en todos los acumulados y reportes.', 1;
+END;
+
+PRINT N'[PASS] Escenario 1: Base vacía devuelve 0.00 en todos los totales y reportes.';
+GO
+
+/*==============================================================================
+  ESCENARIO 2: Solo Pagos (Visitas vacía) - el acumulado refleja los pagos
+==============================================================================*/
+PRINT N'--- Escenario 2: Solo Pagos (Visitas vacía) ---';
+
+INSERT INTO dbo.Membresias (nombre, duracion, precio, unidadDuracion, activa, fechaRetiro)
+VALUES (N'Plan Mensual Sintético', 1, 500.00, N'Meses', 1, NULL);
+
+DECLARE @IdPlanMensual BIGINT = SCOPE_IDENTITY();
+
+INSERT INTO dbo.Pagos (IdMembresia, Fecha, Monto)
+VALUES
+    (@IdPlanMensual, '2026-01-02T10:15:00', 500.00),
+    (@IdPlanMensual, '2026-01-03T18:30:00', 250.00);
+
+DECLARE @TotalSoloPagos DECIMAL(18,2);
+DECLARE @SemanaSoloPagos DECIMAL(18,2);
+DECLARE @MesSoloPagos DECIMAL(18,2);
+DECLARE @GraficoSemanasMesSoloPagos DECIMAL(18,2);
+DECLARE @MensualAnualSoloPagos DECIMAL(18,2);
+
+SELECT @TotalSoloPagos =
+    ISNULL((SELECT SUM(Monto) FROM dbo.Pagos), 0) +
+    ISNULL((SELECT SUM(Precio) FROM dbo.Visitas), 0);
+
+SELECT @SemanaSoloPagos =
+    ISNULL((SELECT SUM(Monto) FROM dbo.Pagos WHERE Fecha >= '2025-12-29T00:00:00' AND Fecha < '2026-01-05T00:00:00'), 0) +
+    ISNULL((SELECT SUM(Precio) FROM dbo.Visitas WHERE Fecha >= '2025-12-29T00:00:00' AND Fecha < '2026-01-05T00:00:00'), 0);
+
+SELECT @MesSoloPagos =
+    ISNULL((SELECT SUM(Monto) FROM dbo.Pagos WHERE Fecha >= '2026-01-01T00:00:00' AND Fecha < '2026-02-01T00:00:00'), 0) +
+    ISNULL((SELECT SUM(Precio) FROM dbo.Visitas WHERE Fecha >= '2026-01-01T00:00:00' AND Fecha < '2026-02-01T00:00:00'), 0);
+
+WITH MovMes AS (
+    SELECT
+        DATEADD(DAY, -((DATEDIFF(DAY, '19000101', CONVERT(date, Fecha)) % 7 + 7) % 7), CONVERT(date, Fecha)) AS LunesSemana,
+        Monto AS Importe
+    FROM dbo.Pagos WHERE Fecha >= '2026-01-01T00:00:00' AND Fecha < '2026-02-01T00:00:00'
+    UNION ALL
+    SELECT
+        DATEADD(DAY, -((DATEDIFF(DAY, '19000101', CONVERT(date, Fecha)) % 7 + 7) % 7), CONVERT(date, Fecha)) AS LunesSemana,
+        Precio AS Importe
+    FROM dbo.Visitas WHERE Fecha >= '2026-01-01T00:00:00' AND Fecha < '2026-02-01T00:00:00'
+)
+SELECT @GraficoSemanasMesSoloPagos = ISNULL(SUM(Importe), 0) FROM MovMes;
+
+WITH MovAnio AS (
+    SELECT YEAR(Fecha) AS Anio, MONTH(Fecha) AS Mes, Monto AS Importe FROM dbo.Pagos
+    UNION ALL
+    SELECT YEAR(Fecha) AS Anio, MONTH(Fecha) AS Mes, Precio AS Importe FROM dbo.Visitas
+)
+SELECT @MensualAnualSoloPagos = ISNULL(SUM(Importe), 0) FROM MovAnio;
+
+IF @TotalSoloPagos <> 750.00 OR @SemanaSoloPagos <> 750.00 OR @MesSoloPagos <> 750.00
+   OR @GraficoSemanasMesSoloPagos <> 750.00 OR @MensualAnualSoloPagos <> 750.00
+BEGIN
+    THROW 51002, N'FALLO Escenario 2: Con solo Pagos y Visitas vacía el acumulado debe ser 750.00.', 1;
+END;
+
+PRINT N'[PASS] Escenario 2: Solo Pagos devuelve 750.00 de forma consistente.';
+GO
+
+/*==============================================================================
+  ESCENARIO 3: Solo Visitas (Pagos vacía) - acumulados y gráficos reflejan visitas
+==============================================================================*/
+PRINT N'--- Escenario 3: Solo Visitas (Pagos vacía) ---';
+
+DELETE FROM dbo.Pagos;
+
+INSERT INTO dbo.Visitas (nombre, fecha, precio)
+VALUES
+    (N'Visita Sintética 1', '2026-01-02T09:00:00', 80.00),
+    (N'Visita Sintética 2', '2026-01-04T23:59:59.997', 45.50);
+
+DECLARE @TotalSoloVisitas DECIMAL(18,2);
+DECLARE @SemanaSoloVisitas DECIMAL(18,2);
+DECLARE @MesSoloVisitas DECIMAL(18,2);
+DECLARE @GraficoSemanaSoloVisitas DECIMAL(18,2);
+DECLARE @GraficoSemanasMesSoloVisitas DECIMAL(18,2);
+DECLARE @MensualAnualSoloVisitas DECIMAL(18,2);
+DECLARE @DetalleVisitas DECIMAL(18,2);
+DECLARE @DetalleVisitasCount INT;
+
+SELECT @TotalSoloVisitas =
+    ISNULL((SELECT SUM(Monto) FROM dbo.Pagos), 0) +
+    ISNULL((SELECT SUM(Precio) FROM dbo.Visitas), 0);
+
+SELECT @SemanaSoloVisitas =
+    ISNULL((SELECT SUM(Monto) FROM dbo.Pagos WHERE Fecha >= '2025-12-29T00:00:00' AND Fecha < '2026-01-05T00:00:00'), 0) +
+    ISNULL((SELECT SUM(Precio) FROM dbo.Visitas WHERE Fecha >= '2025-12-29T00:00:00' AND Fecha < '2026-01-05T00:00:00'), 0);
+
+SELECT @MesSoloVisitas =
+    ISNULL((SELECT SUM(Monto) FROM dbo.Pagos WHERE Fecha >= '2026-01-01T00:00:00' AND Fecha < '2026-02-01T00:00:00'), 0) +
+    ISNULL((SELECT SUM(Precio) FROM dbo.Visitas WHERE Fecha >= '2026-01-01T00:00:00' AND Fecha < '2026-02-01T00:00:00'), 0);
+
+WITH MovSem AS (
+    SELECT CONVERT(date, Fecha) AS FechaDia, Monto AS Importe
+    FROM dbo.Pagos WHERE Fecha >= '2025-12-29T00:00:00' AND Fecha < '2026-01-05T00:00:00'
+    UNION ALL
+    SELECT CONVERT(date, Fecha) AS FechaDia, Precio AS Importe
+    FROM dbo.Visitas WHERE Fecha >= '2025-12-29T00:00:00' AND Fecha < '2026-01-05T00:00:00'
+)
+SELECT @GraficoSemanaSoloVisitas = ISNULL(SUM(Importe), 0) FROM MovSem;
+
+WITH MovMes AS (
+    SELECT
+        DATEADD(DAY, -((DATEDIFF(DAY, '19000101', CONVERT(date, Fecha)) % 7 + 7) % 7), CONVERT(date, Fecha)) AS LunesSemana,
+        Monto AS Importe
+    FROM dbo.Pagos WHERE Fecha >= '2026-01-01T00:00:00' AND Fecha < '2026-02-01T00:00:00'
+    UNION ALL
+    SELECT
+        DATEADD(DAY, -((DATEDIFF(DAY, '19000101', CONVERT(date, Fecha)) % 7 + 7) % 7), CONVERT(date, Fecha)) AS LunesSemana,
+        Precio AS Importe
+    FROM dbo.Visitas WHERE Fecha >= '2026-01-01T00:00:00' AND Fecha < '2026-02-01T00:00:00'
+)
+SELECT @GraficoSemanasMesSoloVisitas = ISNULL(SUM(Importe), 0) FROM MovMes;
+
+WITH MovAnio AS (
+    SELECT YEAR(Fecha) AS Anio, MONTH(Fecha) AS Mes, Monto AS Importe FROM dbo.Pagos
+    UNION ALL
+    SELECT YEAR(Fecha) AS Anio, MONTH(Fecha) AS Mes, Precio AS Importe FROM dbo.Visitas
+)
+SELECT @MensualAnualSoloVisitas = ISNULL(SUM(Importe), 0) FROM MovAnio;
+
+SELECT @DetalleVisitas = ISNULL(SUM(v.Precio), 0), @DetalleVisitasCount = COUNT(*)
+FROM dbo.Visitas v
+WHERE v.Fecha >= '2025-12-29T00:00:00' AND v.Fecha < '2026-01-05T00:00:00';
+
+IF @TotalSoloVisitas <> 125.50 OR @SemanaSoloVisitas <> 125.50 OR @MesSoloVisitas <> 125.50
+   OR @GraficoSemanaSoloVisitas <> 125.50 OR @GraficoSemanasMesSoloVisitas <> 125.50
+   OR @MensualAnualSoloVisitas <> 125.50 OR @DetalleVisitas <> 125.50 OR @DetalleVisitasCount <> 2
+BEGIN
+    THROW 51003, N'FALLO Escenario 3: Con solo Visitas y Pagos vacía todos los totales y gráficos deben sumar 125.50.', 1;
+END;
+
+PRINT N'[PASS] Escenario 3: Solo Visitas devuelve 125.50 en tarjetas, gráficos y detalle.';
+GO
+
+/*==============================================================================
+  ESCENARIO 4: Cruce de año, fin de día (23:59:59.997) e independencia de DATEFIRST
+  Semana evaluada: Lunes 2025-12-29 a Domingo 2026-01-04
+  Rango semiabierto: [2025-12-29 00:00:00.000, 2026-01-05 00:00:00.000)
+==============================================================================*/
+PRINT N'--- Escenario 4: Cruce de año, fin de día y DATEFIRST 7 vs 1 ---';
+
+DELETE FROM dbo.Pagos;
+DELETE FROM dbo.Visitas;
+
+DECLARE @IdPlan BIGINT = (SELECT TOP 1 id FROM dbo.Membresias ORDER BY id);
+
+INSERT INTO dbo.Pagos (IdMembresia, Fecha, Monto)
+VALUES
+    -- Fuera de semana (domingo previo a las 23:59:59.997)
+    (@IdPlan, '2025-12-28T23:59:59.997', 999.00),
+    -- Inicio exacto de semana (lunes 00:00:00.000)
+    (@IdPlan, '2025-12-29T00:00:00.000', 400.00),
+    -- Fin de año / fin de día (miércoles 23:59:59.997)
+    (@IdPlan, '2025-12-31T23:59:59.997', 350.00),
+    -- Inicio de año nuevo (jueves 00:00:00.000)
+    (@IdPlan, '2026-01-01T00:00:00.000', 250.00),
+    -- Fuera de semana (lunes siguiente 00:00:00.000, sí pertenece a enero 2026)
+    (@IdPlan, '2026-01-05T00:00:00.000', 888.00);
+
+INSERT INTO dbo.Visitas (nombre, fecha, precio)
+VALUES
+    -- Fuera de semana (domingo previo 23:59:59.997)
+    (N'Visita Previa', '2025-12-28T23:59:59.997', 111.00),
+    -- Fin de año / fin de día
+    (N'Visita Fin Año', '2025-12-31T23:59:59.997', 60.00),
+    -- Inicio de año nuevo
+    (N'Visita Año Nuevo', '2026-01-01T00:00:00.000', 50.00),
+    -- Fin exacto de semana (domingo 23:59:59.997)
+    (N'Visita Domingo Cierre', '2026-01-04T23:59:59.997', 70.00),
+    -- Fuera de semana (lunes siguiente 00:00:00.000, sí pertenece a enero 2026)
+    (N'Visita Lunes Siguiente', '2026-01-05T00:00:00.000', 222.00);
+
+-- Probar la misma conciliación bajo DATEFIRST 7 (Domingo) y DATEFIRST 1 (Lunes)
+DECLARE @DateFirstPrueba INT = 7;
+WHILE @DateFirstPrueba IN (7, 1)
+BEGIN
+    IF @DateFirstPrueba = 7 SET DATEFIRST 7;
+    ELSE SET DATEFIRST 1;
+
+    DECLARE @LunesCruce DATETIME = '2025-12-29T00:00:00';
+    DECLARE @FinExclSemanaCruce DATETIME = '2026-01-05T00:00:00';
+    DECLARE @InicioEne DATETIME = '2026-01-01T00:00:00';
+    DECLARE @FinExclEne DATETIME = '2026-02-01T00:00:00';
+
+    DECLARE @TarjetaSemana DECIMAL(18,2);
+    DECLARE @GraficoSemana DECIMAL(18,2);
+    DECLARE @DetallePagosSemana DECIMAL(18,2);
+    DECLARE @DetalleVisitasSemana DECIMAL(18,2);
+    DECLARE @TarjetaDia31Dic DECIMAL(18,2);
+    DECLARE @TarjetaDia01Ene DECIMAL(18,2);
+    DECLARE @TarjetaMesEne DECIMAL(18,2);
+    DECLARE @GraficoSemanasEne DECIMAL(18,2);
+    DECLARE @Sem1Ene DECIMAL(18,2);
+    DECLARE @Sem2Ene DECIMAL(18,2);
+    DECLARE @TotalAcumulado DECIMAL(18,2);
+    DECLARE @SumaMensualPorAnio DECIMAL(18,2);
+
+    SELECT @TarjetaSemana =
+        ISNULL((SELECT SUM(Monto) FROM dbo.Pagos WHERE Fecha >= @LunesCruce AND Fecha < @FinExclSemanaCruce), 0) +
+        ISNULL((SELECT SUM(Precio) FROM dbo.Visitas WHERE Fecha >= @LunesCruce AND Fecha < @FinExclSemanaCruce), 0);
+
+    WITH MovSem AS (
+        SELECT CONVERT(date, Fecha) AS FechaDia, Monto AS Importe
+        FROM dbo.Pagos WHERE Fecha >= @LunesCruce AND Fecha < @FinExclSemanaCruce
+        UNION ALL
+        SELECT CONVERT(date, Fecha) AS FechaDia, Precio AS Importe
+        FROM dbo.Visitas WHERE Fecha >= @LunesCruce AND Fecha < @FinExclSemanaCruce
+    )
+    SELECT @GraficoSemana = ISNULL(SUM(TotalDia), 0)
+    FROM (
+        SELECT FechaDia, SUM(Importe) AS TotalDia
+        FROM MovSem
+        GROUP BY FechaDia
+    ) AS PorDia;
+
+    SELECT @DetallePagosSemana = ISNULL(SUM(p.Monto), 0)
+    FROM dbo.Pagos p
+    LEFT JOIN dbo.Membresias m ON p.IdMembresia = m.Id
+    WHERE p.Fecha >= @LunesCruce AND p.Fecha < @FinExclSemanaCruce;
+
+    SELECT @DetalleVisitasSemana = ISNULL(SUM(v.Precio), 0)
+    FROM dbo.Visitas v
+    WHERE v.Fecha >= @LunesCruce AND v.Fecha < @FinExclSemanaCruce;
+
+    SELECT @TarjetaDia31Dic =
+        ISNULL((SELECT SUM(Monto) FROM dbo.Pagos WHERE Fecha >= '2025-12-31T00:00:00' AND Fecha < '2026-01-01T00:00:00'), 0) +
+        ISNULL((SELECT SUM(Precio) FROM dbo.Visitas WHERE Fecha >= '2025-12-31T00:00:00' AND Fecha < '2026-01-01T00:00:00'), 0);
+
+    SELECT @TarjetaDia01Ene =
+        ISNULL((SELECT SUM(Monto) FROM dbo.Pagos WHERE Fecha >= '2026-01-01T00:00:00' AND Fecha < '2026-01-02T00:00:00'), 0) +
+        ISNULL((SELECT SUM(Precio) FROM dbo.Visitas WHERE Fecha >= '2026-01-01T00:00:00' AND Fecha < '2026-01-02T00:00:00'), 0);
+
+    SELECT @TarjetaMesEne =
+        ISNULL((SELECT SUM(Monto) FROM dbo.Pagos WHERE Fecha >= @InicioEne AND Fecha < @FinExclEne), 0) +
+        ISNULL((SELECT SUM(Precio) FROM dbo.Visitas WHERE Fecha >= @InicioEne AND Fecha < @FinExclEne), 0);
+
+    WITH MovEne AS (
+        SELECT
+            DATEADD(DAY, -((DATEDIFF(DAY, '19000101', CONVERT(date, Fecha)) % 7 + 7) % 7), CONVERT(date, Fecha)) AS LunesSemana,
+            Monto AS Importe
+        FROM dbo.Pagos WHERE Fecha >= @InicioEne AND Fecha < @FinExclEne
+        UNION ALL
+        SELECT
+            DATEADD(DAY, -((DATEDIFF(DAY, '19000101', CONVERT(date, Fecha)) % 7 + 7) % 7), CONVERT(date, Fecha)) AS LunesSemana,
+            Precio AS Importe
+        FROM dbo.Visitas WHERE Fecha >= @InicioEne AND Fecha < @FinExclEne
+    ),
+    SemEne AS (
+        SELECT LunesSemana, SUM(Importe) AS TotalMonto
+        FROM MovEne
+        GROUP BY LunesSemana
+    )
+    SELECT
+        @GraficoSemanasEne = ISNULL(SUM(TotalMonto), 0),
+        @Sem1Ene = ISNULL(SUM(CASE WHEN LunesSemana = '2025-12-29' THEN TotalMonto ELSE 0 END), 0),
+        @Sem2Ene = ISNULL(SUM(CASE WHEN LunesSemana = '2026-01-05' THEN TotalMonto ELSE 0 END), 0)
+    FROM SemEne;
+
+    SELECT @TotalAcumulado =
+        ISNULL((SELECT SUM(Monto) FROM dbo.Pagos), 0) +
+        ISNULL((SELECT SUM(Precio) FROM dbo.Visitas), 0);
+
+    WITH MovAnio AS (
+        SELECT YEAR(Fecha) AS Anio, MONTH(Fecha) AS Mes, Monto AS Importe FROM dbo.Pagos
+        UNION ALL
+        SELECT YEAR(Fecha) AS Anio, MONTH(Fecha) AS Mes, Precio AS Importe FROM dbo.Visitas
+    )
+    SELECT @SumaMensualPorAnio = ISNULL(SUM(TotalGeneral), 0)
+    FROM (
+        SELECT Anio, Mes, SUM(Importe) AS TotalGeneral
+        FROM MovAnio
+        GROUP BY Anio, Mes
+    ) AS PorMes;
+
+    IF @TarjetaSemana <> 1180.00
+       OR @GraficoSemana <> 1180.00
+       OR (@DetallePagosSemana + @DetalleVisitasSemana) <> 1180.00
+       OR @TarjetaDia31Dic <> 410.00
+       OR @TarjetaDia01Ene <> 300.00
+       OR @TarjetaMesEne <> 1480.00
+       OR @GraficoSemanasEne <> 1480.00
+       OR @Sem1Ene <> 370.00
+       OR @Sem2Ene <> 1110.00
+       OR @TotalAcumulado <> 3400.00
+       OR @SumaMensualPorAnio <> 3400.00
+    BEGIN
+        THROW 51004, N'FALLO Escenario 4: Descuadre en cruce de año, fin de día o cambio de DATEFIRST.', 1;
+    END;
+
+    IF @DateFirstPrueba = 7 SET @DateFirstPrueba = 1;
+    ELSE SET @DateFirstPrueba = 0;
+END;
+
+PRINT N'[PASS] Escenario 4: Cruce de año (1180.00), bordes 23:59:59.997 / 00:00:00.000, mes (1480.00) y total (3400.00) cuadran bajo DATEFIRST 7 y 1.';
+GO
+
+/*==============================================================================
+  ESCENARIO 5: Criterio contable para planes retirados (menor de #20)
+  - Plan activo con socios -> aparece con conteo y esperado real
+  - Plan activo sin socios -> aparece con 0 / 0.00 (plan vigente)
+  - Plan retirado con socio activo -> aparece (conserva esperado vigente)
+  - Plan retirado sin socios activos -> NO aparece en activos (no ensucia),
+    pero sus pagos históricos SÍ cuentan en ingresos históricos y pagos recientes.
+==============================================================================*/
+PRINT N'--- Escenario 5: Planes retirados (criterio contable) ---';
+
+DELETE FROM dbo.Pagos;
+DELETE FROM dbo.Visitas;
+DELETE FROM dbo.Miembros;
+DELETE FROM dbo.Membresias;
+
+INSERT INTO dbo.Membresias (nombre, duracion, precio, unidadDuracion, activa, fechaRetiro)
+VALUES
+    (N'Plan Activo Con Socios', 1, 500.00, N'Meses', 1, NULL),
+    (N'Plan Activo Sin Socios', 1, 300.00, N'Meses', 1, NULL),
+    (N'Plan Retirado Con Socio Activo', 1, 450.00, N'Meses', 0, '2026-01-10T12:00:00'),
+    (N'Plan Retirado Sin Socios Activos', 1, 600.00, N'Meses', 0, '2026-01-05T12:00:00');
+
+DECLARE @IdActivoCon BIGINT = (SELECT id FROM dbo.Membresias WHERE nombre = N'Plan Activo Con Socios');
+DECLARE @IdRetiradoCon BIGINT = (SELECT id FROM dbo.Membresias WHERE nombre = N'Plan Retirado Con Socio Activo');
+DECLARE @IdRetiradoSin BIGINT = (SELECT id FROM dbo.Membresias WHERE nombre = N'Plan Retirado Sin Socios Activos');
+
+INSERT INTO dbo.Miembros (nombre, estado, fechaRegistro, fechaInicio, fechaFin, idMembresia)
+VALUES
+    (N'Socio Sintético 1', N'Activo', '2026-01-01', '2026-01-01', '2026-02-01', @IdActivoCon),
+    (N'Socio Sintético 2', N'Activo', '2026-01-02', '2026-01-02', '2026-02-02', @IdActivoCon),
+    (N'Socio Sintético 3', N'Inactivo', '2025-11-01', '2025-11-01', '2025-12-01', @IdActivoCon),
+    (N'Socio Sintético 4', N'Activo', '2026-01-03', '2026-01-03', '2026-02-03', @IdRetiradoCon),
+    (N'Socio Sintético 5', N'Inactivo', '2025-10-01', '2025-10-01', '2025-11-01', @IdRetiradoSin);
+
+INSERT INTO dbo.Pagos (IdMembresia, Fecha, Monto)
+VALUES
+    (@IdActivoCon, '2026-01-02T10:00:00', 500.00),
+    (@IdRetiradoCon, '2026-01-03T11:00:00', 450.00),
+    (@IdRetiradoSin, '2026-01-04T12:00:00', 600.00);
+
+DECLARE @CantidadFilasReporte INT;
+DECLARE @ApareceRetiradoSinSocios INT;
+DECLARE @SumaReporteActivos DECIMAL(18,2);
+DECLARE @TotalEsperadoQuery DECIMAL(18,2);
+DECLARE @TotalPagosHistoricosRange DECIMAL(18,2);
+DECLARE @TotalGlobalConRetirados DECIMAL(18,2);
+DECLARE @RecientesConRetiradoSin INT;
+
+SELECT
+    @CantidadFilasReporte = COUNT(*),
+    @ApareceRetiradoSinSocios = SUM(CASE WHEN NombreMembresia = N'Plan Retirado Sin Socios Activos' THEN 1 ELSE 0 END),
+    @SumaReporteActivos = ISNULL(SUM(TotalEsperado), 0)
+FROM (
+    SELECT
+        m.Id AS IdMembresia,
+        m.Nombre AS NombreMembresia,
+        m.Precio,
+        COUNT(DISTINCT u.Id) AS TotalUsuarios,
+        (m.Precio * COUNT(DISTINCT u.Id)) AS TotalEsperado
+    FROM dbo.Membresias m
+    LEFT JOIN dbo.Miembros u ON m.Id = u.IdMembresia AND u.Estado = 'Activo'
+    GROUP BY m.Id, m.Nombre, m.Precio, m.activa
+    HAVING m.activa = 1 OR COUNT(DISTINCT u.Id) > 0
+) AS Reporte;
+
+SELECT @TotalEsperadoQuery = ISNULL(SUM(TotalEsperado), 0)
+FROM (
+    SELECT
+        m.Precio * COUNT(DISTINCT u.Id) AS TotalEsperado
+    FROM dbo.Membresias m
+    LEFT JOIN dbo.Miembros u ON m.Id = u.IdMembresia AND u.Estado = 'Activo'
+    GROUP BY m.Id, m.Precio, m.activa
+    HAVING m.activa = 1 OR COUNT(DISTINCT u.Id) > 0
+) AS Totales;
+
+SELECT @TotalPagosHistoricosRange = ISNULL(SUM(TotalMonto), 0)
+FROM (
+    SELECT
+        p.IdMembresia,
+        ISNULL(m.Nombre, 'Sin Membresía') AS NombreMembresia,
+        ISNULL(SUM(p.Monto), 0) AS TotalMonto
+    FROM dbo.Pagos p
+    LEFT JOIN dbo.Membresias m ON p.IdMembresia = m.Id
+    WHERE p.Fecha >= '2026-01-01T00:00:00' AND p.Fecha < '2026-02-01T00:00:00'
+    GROUP BY p.IdMembresia, m.Nombre
+) AS PagosRange;
+
+SELECT @TotalGlobalConRetirados =
+    ISNULL((SELECT SUM(Monto) FROM dbo.Pagos), 0) +
+    ISNULL((SELECT SUM(Precio) FROM dbo.Visitas), 0);
+
+SELECT @RecientesConRetiradoSin = COUNT(*)
+FROM (
+    SELECT TOP 10
+        ISNULL(me.nombre, 'Sin Membresía') AS NombreMembresia,
+        p.Monto,
+        p.Fecha
+    FROM dbo.Pagos p
+    LEFT JOIN dbo.Membresias me ON p.IdMembresia = me.id
+    ORDER BY p.Fecha DESC, p.id DESC
+) AS Recientes
+WHERE NombreMembresia = N'Plan Retirado Sin Socios Activos';
+
+IF @CantidadFilasReporte <> 3
+   OR @ApareceRetiradoSinSocios <> 0
+   OR @SumaReporteActivos <> 1450.00
+   OR @TotalEsperadoQuery <> 1450.00
+   OR @TotalPagosHistoricosRange <> 1550.00
+   OR @TotalGlobalConRetirados <> 1550.00
+   OR @RecientesConRetiradoSin <> 1
+BEGIN
+    THROW 51005, N'FALLO Escenario 5: Criterio contable de planes retirados no se cumple.', 1;
+END;
+
+PRINT N'[PASS] Escenario 5: Planes retirados sin socios activos se excluyen del reporte de activos (3 filas, esperado 1450.00), y sus pagos históricos se conservan (1550.00).';
+GO
+
+/*==============================================================================
+  LIMPIEZA FINAL DE BASE TEMPORAL
+==============================================================================*/
+USE master;
+GO
+
+IF DB_ID(N'SistemaGimnasio_TestIngresos') IS NOT NULL
+BEGIN
+    ALTER DATABASE [SistemaGimnasio_TestIngresos] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE [SistemaGimnasio_TestIngresos];
+END;
+GO
+
+PRINT N'========================================================================';
+PRINT N' [Issue #3] VERIFICACIÓN SQL SERVER COMPLETADA: 5/5 ESCENARIOS PASS';
+PRINT N'========================================================================';
+GO
