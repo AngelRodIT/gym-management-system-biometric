@@ -146,7 +146,13 @@ $cscExe = $cscCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-O
 if ($cscExe) {
     $tempDll = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), "Membresias_SeamTest_$([System.Guid]::NewGuid().ToString('N')).dll")
     try {
-        $compileOut = & $cscExe /nologo /target:library /r:System.Data.dll /r:System.Configuration.dll /r:System.Xml.dll "/out:$tempDll" "$membresiasAgregarPath" "$membresiasConexionPath" 2>&1
+        $seguridadDir = Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core\Seguridad"
+        $segFiles = @()
+        if (Test-Path -LiteralPath $seguridadDir) {
+            $segFiles = Get-ChildItem -LiteralPath $seguridadDir -Filter "*.cs" -File | ForEach-Object { $_.FullName }
+        }
+        $cscArgs = @("/nologo", "/target:library", "/r:System.Data.dll", "/r:System.Configuration.dll", "/r:System.Xml.dll", "/r:System.Core.dll", "/out:$tempDll", "$membresiasAgregarPath", "$membresiasConexionPath") + $segFiles
+        $compileOut = & $cscExe @cscArgs 2>&1
         if (Test-Path -LiteralPath $tempDll) {
             $bytes = [System.IO.File]::ReadAllBytes($tempDll)
             Remove-Item -LiteralPath $tempDll -Force -ErrorAction SilentlyContinue

@@ -167,9 +167,39 @@ namespace Gym_System.Tests
         }
     }
 
+    public sealed class RepositorioAuditoriaNoOp : IRepositorioAuditoria
+    {
+        public long Insertar(EventoAuditoria evento) { return 1L; }
+        public List<EventoAuditoria> Consultar(DateTime? desdeUtc, DateTime? hastaUtc, string categoria, string trimestre, bool incluirArchivados, int limite) { return new List<EventoAuditoria>(); }
+        public List<ResumenTrimestreAuditoria> ObtenerResumenTrimestral() { return new List<ResumenTrimestreAuditoria>(); }
+        public int MarcarTrimestreArchivado(string trimestre, long adminOperadorId, DateTime archivadoUtc) { return 0; }
+    }
+
     public static class VisitasSuiteRunner
     {
         public static List<string> EjecutarPruebasUnitarias()
+        {
+            Auditoria.ConfigurarRepositorio(new RepositorioAuditoriaNoOp());
+            OperadorAutenticado recepPrueba = new OperadorAutenticado(
+                1L,
+                "recep.visitas.test",
+                "Recepcion Pruebas Visitas",
+                RolOperador.Recepcion,
+                DateTime.UtcNow);
+            using (SesionOperador.UsarContextoTemporal(recepPrueba))
+            {
+                try
+                {
+                    return EjecutarPruebasUnitariasInterno();
+                }
+                finally
+                {
+                    Auditoria.RestablecerRepositorioPorDefecto();
+                }
+            }
+        }
+
+        private static List<string> EjecutarPruebasUnitariasInterno()
         {
             List<string> fallos = new List<string>();
             DateTime fechaValida = new DateTime(2026, 7, 23);
@@ -332,7 +362,13 @@ namespace Gym_System.Tests
 
     try {
         [System.IO.File]::WriteAllText($harnessPath, $harnessCode, (New-Object System.Text.UTF8Encoding($false)))
-        $compileOut = & $cscExe /nologo /target:library "/out:$tempDll" /r:System.Data.dll /r:System.Configuration.dll /r:System.Xml.dll "$visitasAgregarPath" "$visitasConexionPath" "$harnessPath" 2>&1
+        $seguridadDir = Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core\Seguridad"
+        $segFiles = @()
+        if (Test-Path -LiteralPath $seguridadDir) {
+            $segFiles = Get-ChildItem -LiteralPath $seguridadDir -Filter "*.cs" -File | ForEach-Object { $_.FullName }
+        }
+        $cscArgs = @("/nologo", "/target:library", "/out:$tempDll", "/r:System.Data.dll", "/r:System.Configuration.dll", "/r:System.Xml.dll", "/r:System.Core.dll", "$visitasAgregarPath", "$visitasConexionPath", "$harnessPath") + $segFiles
+        $compileOut = & $cscExe @cscArgs 2>&1
         if (Test-Path -LiteralPath $tempDll) {
             $bytes = [System.IO.File]::ReadAllBytes($tempDll)
             $compiledAssembly = [System.Reflection.Assembly]::Load($bytes)

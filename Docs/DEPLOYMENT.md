@@ -346,3 +346,9 @@ Finalizada la instalación y configuración, ejecute la siguiente batería de va
    - Abra la ventana de **Sistema de Acceso**.
    - Coloque el dedo recién enrolado en el lector.
    - Compruebe que la caché in-memory (`BiometricCache`) reconozca al socio en tiempo submétrico (< 100 ms) y muestre su estado de vigencia.
+
+---
+
+## 9. Cuentas de Operador, Permisos y Auditoría
+
+Tras crear o migrar la base de datos (`database/migrations/002_operadores_auditoria.sql`), dé de alta el primer administrador de forma interactiva con [scripts/Initialize-FirstAdmin.ps1](../scripts/Initialize-FirstAdmin.ps1). Consulte el detalle completo de roles, matriz de permisos, bloqueo por inactividad y retención trimestral en [Docs/OPERADORES_SEGURIDAD.md](./OPERADORES_SEGURIDAD.md).
