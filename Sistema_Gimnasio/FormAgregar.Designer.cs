@@ -64,6 +64,7 @@ namespace Sistema_Gimnasio
             this.label5 = new System.Windows.Forms.Label();
             this.RegresarBut = new System.Windows.Forms.Button();
             this.AceptarBut = new System.Windows.Forms.Button();
+            this.RecapturarHuellaBut = new System.Windows.Forms.Button();
             this.ReintentarBut = new System.Windows.Forms.Button();
             this.panelBiometrico = new System.Windows.Forms.Panel();
             this.panelEstadoGuardado = new System.Windows.Forms.Panel();
@@ -410,7 +411,7 @@ namespace Sistema_Gimnasio
             this.AceptarBut.BackColor = System.Drawing.Color.FromArgb(((int)(((byte)(40)))), ((int)(((byte)(46)))), ((int)(((byte)(38)))));
             this.AceptarBut.Font = new System.Drawing.Font("Segoe UI", 9F, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Point, ((byte)(0)));
             this.AceptarBut.ForeColor = System.Drawing.SystemColors.ButtonHighlight;
-            this.AceptarBut.Location = new System.Drawing.Point(178, 355);
+            this.AceptarBut.Location = new System.Drawing.Point(170, 355);
             this.AceptarBut.Name = "AceptarBut";
             this.AceptarBut.Size = new System.Drawing.Size(127, 34);
             this.AceptarBut.TabIndex = 27;
@@ -418,15 +419,28 @@ namespace Sistema_Gimnasio
             this.AceptarBut.UseVisualStyleBackColor = false;
             this.AceptarBut.Click += new System.EventHandler(this.AceptarBut_Click);
             //
+            // RecapturarHuellaBut
+            //
+            this.RecapturarHuellaBut.BackColor = System.Drawing.Color.FromArgb(((int)(((byte)(70)))), ((int)(((byte)(92)))), ((int)(((byte)(46)))));
+            this.RecapturarHuellaBut.Font = new System.Drawing.Font("Segoe UI", 9F, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Point, ((byte)(0)));
+            this.RecapturarHuellaBut.ForeColor = System.Drawing.Color.White;
+            this.RecapturarHuellaBut.Location = new System.Drawing.Point(313, 355);
+            this.RecapturarHuellaBut.Name = "RecapturarHuellaBut";
+            this.RecapturarHuellaBut.Size = new System.Drawing.Size(185, 34);
+            this.RecapturarHuellaBut.TabIndex = 28;
+            this.RecapturarHuellaBut.Text = "RECAPTURAR HUELLA";
+            this.RecapturarHuellaBut.UseVisualStyleBackColor = false;
+            this.RecapturarHuellaBut.Click += new System.EventHandler(this.RecapturarHuellaBut_Click);
+            //
             // ReintentarBut
             //
             this.ReintentarBut.BackColor = System.Drawing.Color.FromArgb(((int)(((byte)(180)))), ((int)(((byte)(83)))), ((int)(((byte)(9)))));
             this.ReintentarBut.Font = new System.Drawing.Font("Segoe UI", 9F, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Point, ((byte)(0)));
             this.ReintentarBut.ForeColor = System.Drawing.Color.White;
-            this.ReintentarBut.Location = new System.Drawing.Point(329, 355);
+            this.ReintentarBut.Location = new System.Drawing.Point(514, 355);
             this.ReintentarBut.Name = "ReintentarBut";
             this.ReintentarBut.Size = new System.Drawing.Size(145, 34);
-            this.ReintentarBut.TabIndex = 28;
+            this.ReintentarBut.TabIndex = 29;
             this.ReintentarBut.Text = "REINTENTAR";
             this.ReintentarBut.UseVisualStyleBackColor = false;
             this.ReintentarBut.Visible = false;
@@ -437,6 +451,7 @@ namespace Sistema_Gimnasio
             this.panelBiometrico.BackColor = System.Drawing.Color.Transparent;
             this.panelBiometrico.Controls.Add(this.panelEstadoGuardado);
             this.panelBiometrico.Controls.Add(this.ReintentarBut);
+            this.panelBiometrico.Controls.Add(this.RecapturarHuellaBut);
             this.panelBiometrico.Controls.Add(this.label11);
             this.panelBiometrico.Controls.Add(this.label10);
             this.panelBiometrico.Controls.Add(this.panelContenedor);
@@ -575,6 +590,7 @@ namespace Sistema_Gimnasio
         private Label label5;
         private Button RegresarBut;
         private Button AceptarBut;
+        private Button RecapturarHuellaBut;
         private Button ReintentarBut;
         private Panel panelBiometrico;
         private Panel panelEstadoGuardado;

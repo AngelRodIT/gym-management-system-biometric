@@ -260,6 +260,41 @@ namespace Sistema_Gimnasio
             IntentarGuardarSocio();
         }
 
+        private void RecapturarHuellaBut_Click(object sender, EventArgs e)
+        {
+            RecapturarHuella();
+        }
+
+        /// <summary>
+        /// Descarta la plantilla biométrica en memoria y reinicia el enrolamiento sin cerrar el alta
+        /// ni perder los datos personales capturados.
+        /// </summary>
+        internal void RecapturarHuella()
+        {
+            if (_guardandoEnCurso)
+            {
+                return;
+            }
+
+            if (_servicioRegistro != null && _servicioRegistro.AltaConfirmada)
+            {
+                return;
+            }
+
+            if (Huella == null || Huella.IsDisposed)
+            {
+                Huella = new frmDBEnrollment();
+                AbrirFormularioEnPanel(Huella);
+            }
+            else
+            {
+                AbrirFormularioEnPanel(Huella);
+                Huella.ReiniciarEnrolamiento();
+            }
+
+            MostrarBannerEstado(string.Empty, false, false);
+        }
+
         private void ReintentarBut_Click(object sender, EventArgs e)
         {
             IntentarGuardarSocio();
@@ -287,6 +322,7 @@ namespace Sistema_Gimnasio
 
             _guardandoEnCurso = true;
             AceptarBut.Enabled = false;
+            RecapturarHuellaBut.Enabled = false;
             ReintentarBut.Enabled = false;
 
             try
@@ -355,6 +391,7 @@ namespace Sistema_Gimnasio
                 _guardandoEnCurso = false;
                 bool altaConfirmada = _servicioRegistro != null && _servicioRegistro.AltaConfirmada;
                 AceptarBut.Enabled = !altaConfirmada;
+                RecapturarHuellaBut.Enabled = !altaConfirmada;
                 if (!altaConfirmada && ReintentarBut.Visible)
                 {
                     ReintentarBut.Enabled = true;

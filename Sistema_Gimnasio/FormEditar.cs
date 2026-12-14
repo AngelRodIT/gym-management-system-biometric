@@ -1,6 +1,7 @@
 using System;
 using System.Data;
 using System.Drawing;
+using System.Globalization;
 using System.Windows.Forms;
 using Gym_System.Core;
 
@@ -18,6 +19,7 @@ namespace Sistema_Gimnasio
         private readonly long _idUsuario;
         private readonly Func<IRepositorioMiembros> _repositorioFactory;
         private MiembrosRegistroServicio _servicioRegistro;
+        private MiembroDatosOriginales _datosOriginales;
         private bool _validacionMostrada;
         private bool _cargandoDatos;
         private bool _datosCargados;
@@ -94,6 +96,12 @@ namespace Sistema_Gimnasio
                 return;
             }
 
+            if (_datosOriginales != null && !MiembrosValidador.EsCampoModificado(NombreText.Text, _datosOriginales.Nombre))
+            {
+                MostrarErrorCampo(NombreText, lblErrorNombre, null);
+                return;
+            }
+
             if (!_validacionMostrada && NombreText.Text.Trim().Length <= MiembrosValidador.NombreLongitudMaxima)
             {
                 return;
@@ -108,6 +116,12 @@ namespace Sistema_Gimnasio
         {
             if (_cargandoDatos)
             {
+                return;
+            }
+
+            if (_datosOriginales != null && !MiembrosValidador.EsCampoModificado(TelefonoText.Text, _datosOriginales.Telefono))
+            {
+                MostrarErrorCampo(TelefonoText, lblErrorTelefono, null);
                 return;
             }
 
@@ -128,6 +142,12 @@ namespace Sistema_Gimnasio
                 return;
             }
 
+            if (_datosOriginales != null && !MiembrosValidador.EsCampoModificado(DireccionText.Text, _datosOriginales.Direccion))
+            {
+                MostrarErrorCampo(DireccionText, lblErrorDireccion, null);
+                return;
+            }
+
             if (!_validacionMostrada && DireccionText.Text.Trim().Length <= MiembrosValidador.DireccionLongitudMaxima)
             {
                 return;
@@ -142,6 +162,12 @@ namespace Sistema_Gimnasio
         {
             if (_cargandoDatos)
             {
+                return;
+            }
+
+            if (_datosOriginales != null && !MiembrosValidador.EsCampoModificado(EdadText.Text, _datosOriginales.EdadTexto))
+            {
+                MostrarErrorCampo(EdadText, lblErrorEdad, null);
                 return;
             }
 
@@ -160,11 +186,12 @@ namespace Sistema_Gimnasio
         {
             _validacionMostrada = true;
 
-            MiembrosValidacionResultado validacion = MiembrosValidador.ValidarDatosPersonales(
+            MiembrosValidacionResultado validacion = MiembrosValidador.ValidarDatosEdicion(
                 NombreText.Text,
                 TelefonoText.Text,
                 DireccionText.Text,
-                EdadText.Text);
+                EdadText.Text,
+                _datosOriginales);
 
             AplicarErroresValidacion(validacion);
             return validacion;
@@ -292,7 +319,8 @@ namespace Sistema_Gimnasio
                     NombreText.Text,
                     TelefonoText.Text,
                     DireccionText.Text,
-                    EdadText.Text);
+                    EdadText.Text,
+                    _datosOriginales);
 
                 if (!resultado.Exito)
                 {
@@ -312,7 +340,10 @@ namespace Sistema_Gimnasio
                     return;
                 }
 
-                BiometricApp.BiometricCache.Invalidar();
+                if (resultado.PersistenciaEjecutada)
+                {
+                    BiometricApp.BiometricCache.Invalidar();
+                }
                 MostrarBannerEstado(resultado.MensajeConfirmacion, false, false);
 
                 MessageBox.Show(
@@ -353,10 +384,28 @@ namespace Sistema_Gimnasio
                 if (dt.Rows.Count > 0)
                 {
                     DataRow row = dt.Rows[0];
-                    NombreText.Text = row["nombre"] == DBNull.Value ? string.Empty : row["nombre"].ToString();
-                    EdadText.Text = row["edad"] == DBNull.Value ? string.Empty : row["edad"].ToString();
-                    DireccionText.Text = row["direccion"] == DBNull.Value ? string.Empty : row["direccion"].ToString();
-                    TelefonoText.Text = row["telefono"] == DBNull.Value ? string.Empty : row["telefono"].ToString();
+                    string nombreCargado = row["nombre"] == DBNull.Value ? string.Empty : row["nombre"].ToString();
+                    string edadTextoCargada = row["edad"] == DBNull.Value ? string.Empty : row["edad"].ToString();
+                    string direccionCargada = row["direccion"] == DBNull.Value ? string.Empty : row["direccion"].ToString();
+                    string telefonoCargado = row["telefono"] == DBNull.Value ? string.Empty : row["telefono"].ToString();
+
+                    int edadNumerica;
+                    int? edadOriginal = (!string.IsNullOrWhiteSpace(edadTextoCargada) &&
+                        int.TryParse(edadTextoCargada.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out edadNumerica))
+                        ? (int?)edadNumerica
+                        : null;
+
+                    _datosOriginales = new MiembroDatosOriginales(
+                        nombreCargado,
+                        telefonoCargado,
+                        direccionCargada,
+                        edadTextoCargada,
+                        edadOriginal);
+
+                    NombreText.Text = nombreCargado;
+                    EdadText.Text = edadTextoCargada;
+                    DireccionText.Text = direccionCargada;
+                    TelefonoText.Text = telefonoCargado;
                     _datosCargados = true;
                     ContinuarBut.Enabled = true;
                     OcultarBannerEstado();

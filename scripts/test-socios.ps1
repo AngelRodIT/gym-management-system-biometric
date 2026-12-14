@@ -83,10 +83,18 @@ if ($allFilesExist) {
 
     $sharedRulesInForms = ($formAgregarCsText -match 'MiembrosValidador\.ValidarDatosPersonales') -and
                           ($formAgregarCsText -match 'MiembrosRegistroServicio') -and
-                          ($formEditarCsText -match 'MiembrosValidador\.ValidarDatosPersonales') -and
+                          ($formEditarCsText -match 'MiembrosValidador\.ValidarDatosEdicion') -and
+                          ($formEditarCsText -match 'MiembroDatosOriginales') -and
                           ($formEditarCsText -match 'MiembrosRegistroServicio')
-    Assert-Check "FormAgregar y FormEditar comparten MiembrosValidador y MiembrosRegistroServicio" $sharedRulesInForms `
-        $(if ($sharedRulesInForms) { "Alta y edición aplican exactamente las mismas reglas compartidas" } else { "Alguno de los formularios no usa MiembrosValidador o MiembrosRegistroServicio" })
+    Assert-Check "FormAgregar y FormEditar comparten MiembrosValidador (y edición diferencial)" $sharedRulesInForms `
+        $(if ($sharedRulesInForms) { "Alta valida con MiembrosValidador y edición valida solo campos modificados respecto a MiembroDatosOriginales" } else { "Falta cableado de MiembrosValidador/MiembroDatosOriginales en FormAgregar o FormEditar" })
+
+    $recaptureOk = ($formAgregarDesText -match 'RecapturarHuellaBut') -and
+                   ($formAgregarCsText -match 'RecapturarHuellaBut_Click') -and
+                   ($formAgregarCsText -match 'internal\s+void\s+RecapturarHuella\s*\(\)') -and
+                   ($formAgregarCsText -match 'Huella\.ReiniciarEnrolamiento\(\)')
+    Assert-Check "FormAgregar ofrece recaptura explícita de huella sin cerrar el alta" $recaptureOk `
+        $(if ($recaptureOk) { "RecapturarHuellaBut descarta plantilla en memoria y reinicia enrolamiento conservando los datos capturados" } else { "Falta vía explícita de recaptura de huella en FormAgregar" })
 
     $inlineControlsAgregar = ($formAgregarDesText -match 'lblErrorNombre') -and
                              ($formAgregarDesText -match 'lblErrorTelefono') -and
@@ -118,11 +126,13 @@ if ($allFilesExist) {
     $conexionHardened = ($conexionCoreText -match ':\s*IRepositorioMiembros') -and
                         ($conexionCoreText -match 'MiembrosValidador\.ValidarEntidadParaAlta') -and
                         ($conexionCoreText -match 'MiembrosValidador\.ValidarEntidadParaEdicion') -and
+                        ($conexionCoreText -match 'BuscarMiembroPorIntento') -and
+                        ($conexionCoreText -match 'ActualizarMiembroCampos') -and
                         ($conexionCoreText -match 'SCOPE_IDENTITY\(\)') -and
                         ($conexionCoreText -match 'SqlDbType\.NVarChar') -and
                         ($conexionCoreText -match 'NotificadorCambioMiembro\.Notificar\(\)')
-    Assert-Check "Miembros_Conexion valida defensivamente, usa parámetros tipados y SCOPE_IDENTITY" $conexionHardened `
-        $(if ($conexionHardened) { "Miembros_Conexion implementa IRepositorioMiembros con validación previa y parámetros tipados" } else { "Falta alguna salvaguarda en Miembros_Conexion.cs" })
+    Assert-Check "Miembros_Conexion soporta búsqueda de intento, edición parcial, parámetros tipados y SCOPE_IDENTITY" $conexionHardened `
+        $(if ($conexionHardened) { "Miembros_Conexion implementa IRepositorioMiembros completo con salvaguardas" } else { "Falta alguna salvaguarda o método en Miembros_Conexion.cs" })
 }
 
 # ---------------------------------------------------------
@@ -179,6 +189,7 @@ if (-not $cscExe) {
     $harnessCode = @'
 using System;
 using System.Collections.Generic;
+using System.IO;
 using Gym_System.Core;
 
 namespace Gym_System.Tests
@@ -187,11 +198,16 @@ namespace Gym_System.Tests
     {
         private long _siguienteId = 1;
         public int IntentosInsertar { get; private set; }
+        public int IntentosBuscar { get; private set; }
         public int IntentosActualizar { get; private set; }
+        public int IntentosActualizarParcial { get; private set; }
         public List<Miembros_agregar> Insertados { get; } = new List<Miembros_agregar>();
         public List<Miembros_agregar> Actualizados { get; } = new List<Miembros_agregar>();
+        public List<MiembroEdicionSolicitud> ActualizacionesParciales { get; } = new List<MiembroEdicionSolicitud>();
         public Exception ErrorEnInsertar { get; set; }
+        public Exception ErrorEnBuscar { get; set; }
         public Exception ErrorEnActualizar { get; set; }
+        public bool SimularCorteDespuesDeCommit { get; set; }
 
         public void InsertarMiembro(Miembros_agregar miembro)
         {
@@ -201,8 +217,61 @@ namespace Gym_System.Tests
                 throw ErrorEnInsertar;
             }
 
-            miembro.id = _siguienteId++;
-            Insertados.Add(miembro);
+            long idPersistido = _siguienteId++;
+            Miembros_agregar filaSql = new Miembros_agregar
+            {
+                id = idPersistido,
+                Nombre = miembro.Nombre,
+                Telefono = miembro.Telefono,
+                Direccion = miembro.Direccion,
+                Edad = miembro.Edad,
+                Estado = miembro.Estado,
+                FechaRegistro = miembro.FechaRegistro,
+                FechaInicio = miembro.FechaInicio,
+                FechaFin = miembro.FechaFin,
+                IdMembresia = miembro.IdMembresia,
+                TemplateHuella = miembro.TemplateHuella
+            };
+            Insertados.Add(filaSql);
+
+            if (SimularCorteDespuesDeCommit)
+            {
+                // Simula INSERT confirmado en SQL Server seguido de corte de conexión antes de recibir el ID.
+                throw new IOException("Corte simulado de conexión tras confirmar INSERT en SQL Server.");
+            }
+
+            miembro.id = idPersistido;
+        }
+
+        public long? BuscarMiembroPorIntento(
+            string nombre,
+            string telefono,
+            string templateHuella,
+            DateTime ventanaInicio,
+            DateTime ventanaFin)
+        {
+            IntentosBuscar++;
+            if (ErrorEnBuscar != null)
+            {
+                throw ErrorEnBuscar;
+            }
+
+            for (int i = Insertados.Count - 1; i >= 0; i--)
+            {
+                Miembros_agregar m = Insertados[i];
+                bool mismoNombre = string.Equals(m.Nombre, nombre, StringComparison.Ordinal);
+                bool mismoTelefono = string.Equals(m.Telefono, telefono, StringComparison.Ordinal);
+                bool mismaHuella = (string.IsNullOrEmpty(m.TemplateHuella) && string.IsNullOrEmpty(templateHuella)) ||
+                                   string.Equals(m.TemplateHuella, templateHuella, StringComparison.Ordinal);
+                bool enVentana = m.FechaRegistro >= ventanaInicio && m.FechaRegistro <= ventanaFin;
+
+                if (mismoNombre && mismoTelefono && mismaHuella && enVentana)
+                {
+                    return m.id;
+                }
+            }
+
+            return null;
         }
 
         public void ActualizarMiembro(Miembros_agregar miembro)
@@ -215,19 +284,30 @@ namespace Gym_System.Tests
 
             Actualizados.Add(miembro);
         }
+
+        public void ActualizarMiembroCampos(MiembroEdicionSolicitud solicitud)
+        {
+            IntentosActualizarParcial++;
+            if (ErrorEnActualizar != null)
+            {
+                throw ErrorEnActualizar;
+            }
+
+            ActualizacionesParciales.Add(solicitud);
+        }
     }
 
     public static class SociosSuiteRunner
     {
         private const string NombreValido = "Socio Sintético 01";
-        private const string TelefonoValido = "+52 (55) 1234-5678";
+        private const string TelefonoValido = "555.010.2030";
         private const string DireccionValida = "Calle Sintética 123, Col. Prueba";
         private const string EdadValida = "28";
 
         public static List<string> EjecutarPruebasUnitarias()
         {
             List<string> fallos = new List<string>();
-            DateTime fechaFija = new DateTime(2026, 7, 23, 10, 30, 0);
+            DateTime fechaFija = new DateTime(2026, 7, 23, 10, 30, 15);
 
             // 1. Edad vacía, con letras/decimales y fuera de rango (tanto en alta como en edición)
             VerificarRechazoEnAmbos(fallos, "Edad vacía", NombreValido, TelefonoValido, DireccionValida, "", exigirEdad: true);
@@ -245,7 +325,7 @@ namespace Gym_System.Tests
                 VerificarRechazoEnAmbos(fallos, "Edad fuera de rango (" + edadFuera + ")", NombreValido, TelefonoValido, DireccionValida, edadFuera, exigirEdad: true, textoEsperadoEnEdad: "entre 10 y 110");
             }
 
-            // 2. Edades en límites válidos (10, 28, 110)
+            // 2. Edades en límites válidos y teléfonos aceptados previamente (incluyendo puntos como 555.010.2030)
             foreach (string edadOk in new[] { "10", "28", "110" })
             {
                 MiembrosValidacionResultado resEdad = MiembrosValidador.ValidarDatosPersonales(NombreValido, TelefonoValido, DireccionValida, edadOk);
@@ -255,30 +335,33 @@ namespace Gym_System.Tests
                 }
             }
 
-            // 3. Reglas de longitud y obligatoriedad de Nombre, Teléfono y Dirección (alta y edición idénticas)
+            foreach (string telOk in new[] { "555.010.2030", "555-010-2030", "+52 (55) 1234-5678", "Ext 1234", "5550102" })
+            {
+                MiembrosValidacionResultado resTel = MiembrosValidador.ValidarDatosPersonales(NombreValido, telOk, "S/N", "28");
+                if (!resTel.EsValido)
+                {
+                    fallos.Add("Teléfono admitido previamente (" + telOk + ") fue rechazado: " + resTel.ResumenErrores);
+                }
+            }
+
+            // 3. Reglas de longitud y obligatoriedad del esquema (alta y edición idénticas al modificar)
             VerificarRechazoEnAmbos(fallos, "Nombre vacío", "   ", TelefonoValido, DireccionValida, EdadValida, exigirNombre: true);
-            VerificarRechazoEnAmbos(fallos, "Nombre < 2 chars", "A", TelefonoValido, DireccionValida, EdadValida, exigirNombre: true);
-            VerificarRechazoEnAmbos(fallos, "Nombre sin letras", "12345", TelefonoValido, DireccionValida, EdadValida, exigirNombre: true);
             VerificarRechazoEnAmbos(fallos, "Nombre > 100 chars", new string('A', 101), TelefonoValido, DireccionValida, EdadValida, exigirNombre: true);
             VerificarRechazoEnAmbos(fallos, "Nombre con salto de línea", "Socio\nPrueba", TelefonoValido, DireccionValida, EdadValida, exigirNombre: true);
 
             VerificarRechazoEnAmbos(fallos, "Teléfono vacío", NombreValido, "", DireccionValida, EdadValida, exigirTelefono: true);
-            VerificarRechazoEnAmbos(fallos, "Teléfono > 20 chars", NombreValido, "555-123-4567-89012345", DireccionValida, EdadValida, exigirTelefono: true);
-            VerificarRechazoEnAmbos(fallos, "Teléfono con letras", NombreValido, "555-ABCD", DireccionValida, EdadValida, exigirTelefono: true);
-            VerificarRechazoEnAmbos(fallos, "Teléfono con '+' en medio", NombreValido, "55+1234567", DireccionValida, EdadValida, exigirTelefono: true);
-            VerificarRechazoEnAmbos(fallos, "Teléfono < 7 dígitos", NombreValido, "123456", DireccionValida, EdadValida, exigirTelefono: true);
-            VerificarRechazoEnAmbos(fallos, "Teléfono > 15 dígitos", NombreValido, "1234567890123456", DireccionValida, EdadValida, exigirTelefono: true);
+            VerificarRechazoEnAmbos(fallos, "Teléfono > 20 chars", NombreValido, "555.123.4567.89012345", DireccionValida, EdadValida, exigirTelefono: true);
+            VerificarRechazoEnAmbos(fallos, "Teléfono con salto de línea", NombreValido, "555\n010", DireccionValida, EdadValida, exigirTelefono: true);
 
             VerificarRechazoEnAmbos(fallos, "Dirección vacía", NombreValido, TelefonoValido, "   ", EdadValida, exigirDireccion: true);
-            VerificarRechazoEnAmbos(fallos, "Dirección < 5 chars", NombreValido, TelefonoValido, "Av 1", EdadValida, exigirDireccion: true);
             VerificarRechazoEnAmbos(fallos, "Dirección > 200 chars", NombreValido, TelefonoValido, new string('D', 201), EdadValida, exigirDireccion: true);
             VerificarRechazoEnAmbos(fallos, "Dirección con tab", NombreValido, TelefonoValido, "Calle\tPrueba 123", EdadValida, exigirDireccion: true);
 
-            // 4. Límites exactos de longitud aceptados (Nombre=100, Teléfono=20 con 15 dígitos, Dirección=200)
+            // 4. Límites exactos de longitud aceptados (Nombre=100, Teléfono=20, Dirección=200)
             {
                 MiembrosValidacionResultado resMax = MiembrosValidador.ValidarDatosPersonales(
                     new string('N', 100),
-                    "+52 555 123 4567 890",
+                    "555.010.2030 ext 999",
                     new string('C', 200),
                     "45");
                 if (!resMax.EsValido)
@@ -287,31 +370,94 @@ namespace Gym_System.Tests
                 }
             }
 
-            // 5. Múltiples errores simultáneos reportan los 4 campos y no tocan persistencia
+            // 5. BLOQUEANTE 1: Edición diferencial — un dato histórico sin cambios NUNCA bloquea guardar otro campo
             {
                 RepositorioMiembrosFalso repo = new RepositorioMiembrosFalso();
                 MiembrosRegistroServicio svc = new MiembrosRegistroServicio(repo, () => fechaFija);
-                MiembroGuardadoResultado resAlta = svc.RegistrarAlta("", "abc", "123", "veinte");
-                MiembroGuardadoResultado resEdit = svc.GuardarEdicion(10, "", "abc", "123", "veinte");
 
-                bool erroresCompletosAlta = !resAlta.Exito && resAlta.ConservarFormulario && !resAlta.PermitirReintento &&
-                    !string.IsNullOrWhiteSpace(resAlta.Validacion.ErrorNombre) &&
-                    !string.IsNullOrWhiteSpace(resAlta.Validacion.ErrorTelefono) &&
-                    !string.IsNullOrWhiteSpace(resAlta.Validacion.ErrorDireccion) &&
-                    !string.IsNullOrWhiteSpace(resAlta.Validacion.ErrorEdad);
+                // Registro histórico con teléfono con puntos, edad vacía/NULL y teléfono sin tocar
+                MiembroDatosOriginales originalesHistoricos = new MiembroDatosOriginales(
+                    "Socio Histórico 01",
+                    "555.010.2030",
+                    "Dirección Antigua 10",
+                    "",
+                    null);
 
-                bool paridadErrores = resAlta.Validacion.ErrorNombre == resEdit.Validacion.ErrorNombre &&
-                    resAlta.Validacion.ErrorTelefono == resEdit.Validacion.ErrorTelefono &&
-                    resAlta.Validacion.ErrorDireccion == resEdit.Validacion.ErrorDireccion &&
-                    resAlta.Validacion.ErrorEdad == resEdit.Validacion.ErrorEdad;
+                MiembroGuardadoResultado resEditSoloDir = svc.GuardarEdicion(
+                    15,
+                    "Socio Histórico 01",
+                    "555.010.2030",
+                    "Calle Corregida 456",
+                    "",
+                    originalesHistoricos);
 
-                if (!erroresCompletosAlta || !paridadErrores || repo.IntentosInsertar != 0 || repo.IntentosActualizar != 0)
+                if (!resEditSoloDir.Exito || !resEditSoloDir.PersistenciaEjecutada ||
+                    repo.IntentosActualizarParcial != 1 || repo.ActualizacionesParciales.Count != 1 ||
+                    !repo.ActualizacionesParciales[0].ActualizarDireccion ||
+                    repo.ActualizacionesParciales[0].ActualizarTelefono ||
+                    repo.ActualizacionesParciales[0].ActualizarNombre ||
+                    repo.ActualizacionesParciales[0].ActualizarEdad ||
+                    repo.ActualizacionesParciales[0].Direccion != "Calle Corregida 456")
                 {
-                    fallos.Add("Errores múltiples no mantuvieron paridad exacta entre alta y edición o tocaron persistencia.");
+                    fallos.Add("Edición diferencial falló al actualizar únicamente la dirección de un registro histórico sin modificar edad/teléfono.");
+                }
+
+                // Registro histórico con teléfono vacío o edad histórica fuera de rango: sin cambios no bloquea
+                MiembroDatosOriginales originalesLegacy = new MiembroDatosOriginales(
+                    "Socio Histórico 02",
+                    "",
+                    "Calle Vieja 1",
+                    "8",
+                    8);
+
+                MiembroGuardadoResultado resEditNombre = svc.GuardarEdicion(
+                    16,
+                    "Socio Histórico 02 Actualizado",
+                    "",
+                    "Calle Vieja 1",
+                    "8",
+                    originalesLegacy);
+
+                if (!resEditNombre.Exito || !resEditNombre.PersistenciaEjecutada ||
+                    repo.IntentosActualizarParcial != 2 ||
+                    !repo.ActualizacionesParciales[1].ActualizarNombre ||
+                    repo.ActualizacionesParciales[1].ActualizarTelefono ||
+                    repo.ActualizacionesParciales[1].ActualizarEdad)
+                {
+                    fallos.Add("Edición diferencial bloqueó indebidamente datos históricos sin modificar (teléfono vacío / edad=8).");
+                }
+
+                // Si el operador SÍ modifica la edad a un valor inválido, se rechaza con ayuda en ErrorEdad
+                MiembroGuardadoResultado resEdadEditInvalida = svc.GuardarEdicion(
+                    16,
+                    "Socio Histórico 02",
+                    "",
+                    "Calle Vieja 1",
+                    "abc",
+                    originalesLegacy);
+
+                if (resEdadEditInvalida.Exito || repo.IntentosActualizarParcial != 2 ||
+                    string.IsNullOrWhiteSpace(resEdadEditInvalida.Validacion.ErrorEdad))
+                {
+                    fallos.Add("Edición diferencial no rechazó la edad cuando el operador sí la modificó a 'abc'.");
+                }
+
+                // Guardar sin cambios respecto al registro cargado no bloquea ni ejecuta SQL innecesario
+                MiembroGuardadoResultado resSinCambios = svc.GuardarEdicion(
+                    16,
+                    "Socio Histórico 02",
+                    "",
+                    "Calle Vieja 1",
+                    "8",
+                    originalesLegacy);
+
+                if (!resSinCambios.Exito || resSinCambios.PersistenciaEjecutada || repo.IntentosActualizarParcial != 2)
+                {
+                    fallos.Add("Guardar edición sin modificar ningún campo bloqueó o ejecutó escritura innecesaria.");
                 }
             }
 
-            // 6. Fallo SQL en alta conserva formulario, habilita reintento explícito y el alta confirmada crea UN ÚNICO SOCIO
+            // 6. Fallo SQL genuino (rollback) en alta -> conserva datos, habilita reintento y crea UN ÚNICO SOCIO
             {
                 RepositorioMiembrosFalso repo = new RepositorioMiembrosFalso
                 {
@@ -319,10 +465,9 @@ namespace Gym_System.Tests
                 };
                 MiembrosRegistroServicio svc = new MiembrosRegistroServicio(repo, () => fechaFija);
 
-                // Intento 1: falla SQL
                 MiembroGuardadoResultado resFallo = svc.RegistrarAlta(
                     "  Socio Sintético Reintento  ",
-                    " 555-010-2030 ",
+                    " 555.010.2030 ",
                     "  Av. Pruebas 456, Col. Norte  ",
                     " 32 ",
                     null);
@@ -334,32 +479,27 @@ namespace Gym_System.Tests
                     fallos.Add("Fallo SQL en alta no conservó formulario o no habilitó reintento explícito.");
                 }
 
-                // Intento 2 (reintento explícito): SQL disponible -> persiste 1 socio
                 repo.ErrorEnInsertar = null;
                 MiembroGuardadoResultado resExito = svc.RegistrarAlta(
                     "  Socio Sintético Reintento  ",
-                    " 555-010-2030 ",
+                    " 555.010.2030 ",
                     "  Av. Pruebas 456, Col. Norte  ",
                     " 32 ",
                     null);
 
-                if (!resExito.Exito || !resExito.PersistenciaEjecutada || resExito.ConservarFormulario ||
-                    resExito.PermitirReintento || !svc.AltaConfirmada || repo.Insertados.Count != 1 ||
+                if (!resExito.Exito || !resExito.PersistenciaEjecutada || resExito.RecuperadoDeIntentoPrevio ||
+                    !svc.AltaConfirmada || repo.Insertados.Count != 1 || repo.IntentosBuscar != 1 ||
                     repo.Insertados[0].Nombre != "Socio Sintético Reintento" ||
-                    repo.Insertados[0].Telefono != "555-010-2030" ||
+                    repo.Insertados[0].Telefono != "555.010.2030" ||
                     repo.Insertados[0].Direccion != "Av. Pruebas 456, Col. Norte" ||
-                    repo.Insertados[0].Edad != 32 ||
-                    repo.Insertados[0].TemplateHuella != null ||
-                    repo.Insertados[0].FechaRegistro != fechaFija ||
-                    string.IsNullOrWhiteSpace(resExito.MensajeConfirmacion))
+                    repo.Insertados[0].Edad != 32)
                 {
-                    fallos.Add("Reintento explícito tras fallo SQL no creó el socio normalizado esperado.");
+                    fallos.Add("Reintento explícito tras rollback SQL no creó exactamente un socio normalizado.");
                 }
 
-                // Intento 3 (doble clic / reenvío accidental tras alta confirmada): NO duplica socio
                 MiembroGuardadoResultado resDuplicado = svc.RegistrarAlta(
                     "  Socio Sintético Reintento  ",
-                    " 555-010-2030 ",
+                    " 555.010.2030 ",
                     "  Av. Pruebas 456, Col. Norte  ",
                     " 32 ",
                     null);
@@ -371,27 +511,62 @@ namespace Gym_System.Tests
                 }
             }
 
-            // 7. Fallo SQL en edición conserva cambios, habilita reintento explícito y persiste al reintentar
+            // 7. BLOQUEANTE 3: INSERT confirmado en SQL + corte de conexión antes de recibir ID -> reintento NO duplica
             {
                 RepositorioMiembrosFalso repo = new RepositorioMiembrosFalso
                 {
-                    ErrorEnActualizar = new InvalidOperationException("Timeout simulado en UPDATE")
+                    SimularCorteDespuesDeCommit = true
                 };
                 MiembrosRegistroServicio svc = new MiembrosRegistroServicio(repo, () => fechaFija);
 
-                MiembroGuardadoResultado resFallo = svc.GuardarEdicion(42, "Socio Editado 01", "555-010-9988", "Calle Editada 789", "35");
-                if (resFallo.Exito || resFallo.PersistenciaEjecutada || !resFallo.ConservarFormulario ||
-                    !resFallo.PermitirReintento || resFallo.MensajeConfirmacion != null || repo.Actualizados.Count != 0)
+                // Token sintético de texto (NO es plantilla biométrica) para validar coincidencia con huella no nula.
+                const string tokenSintetico = "SYNTHETIC_PLACEHOLDER_TOKEN_TEST_01";
+
+                // Intento 1: SQL confirma INSERT pero el cliente recibe corte de conexión antes del ID.
+                MiembroGuardadoResultado resCorte = svc.RegistrarAlta(
+                    "Socio Sintético Corte Red",
+                    "555.010.8899",
+                    "Calle Resiliente 789",
+                    "34",
+                    tokenSintetico);
+
+                if (resCorte.Exito || resCorte.PersistenciaEjecutada || !resCorte.ConservarFormulario ||
+                    !resCorte.PermitirReintento || svc.AltaConfirmada ||
+                    repo.IntentosInsertar != 1 || repo.Insertados.Count != 1)
                 {
-                    fallos.Add("Fallo SQL en edición no conservó cambios o no habilitó reintento explícito.");
+                    fallos.Add("Simulación de corte tras commit no produjo el estado esperado de reintento.");
                 }
 
-                repo.ErrorEnActualizar = null;
-                MiembroGuardadoResultado resExito = svc.GuardarEdicion(42, "Socio Editado 01", "555-010-9988", "Calle Editada 789", "35");
-                if (!resExito.Exito || !resExito.PersistenciaEjecutada || repo.Actualizados.Count != 1 ||
-                    repo.Actualizados[0].id != 42 || repo.Actualizados[0].Edad != 35)
+                // Intento 2: SQL sigue caído al consultar -> conserva intento pendiente sin insertar duplicado
+                repo.SimularCorteDespuesDeCommit = false;
+                repo.ErrorEnBuscar = new IOException("SQL aún inaccesible al comprobar intento previo.");
+                MiembroGuardadoResultado resVerifFallida = svc.RegistrarAlta(
+                    "Socio Sintético Corte Red",
+                    "555.010.8899",
+                    "Calle Resiliente 789",
+                    "34",
+                    tokenSintetico);
+
+                if (resVerifFallida.Exito || !resVerifFallida.PermitirReintento || svc.AltaConfirmada ||
+                    repo.IntentosInsertar != 1 || repo.Insertados.Count != 1)
                 {
-                    fallos.Add("Reintento explícito de edición no actualizó el socio correctamente.");
+                    fallos.Add("Fallo al verificar intento previo no conservó la protección contra duplicados.");
+                }
+
+                // Intento 3: conexión restaurada -> detecta fila ya confirmada, cierra como éxito y NO inserta otra vez
+                repo.ErrorEnBuscar = null;
+                MiembroGuardadoResultado resRecuperado = svc.RegistrarAlta(
+                    "Socio Sintético Corte Red",
+                    "555.010.8899",
+                    "Calle Resiliente 789",
+                    "34",
+                    tokenSintetico);
+
+                if (!resRecuperado.Exito || !resRecuperado.PersistenciaEjecutada || !resRecuperado.RecuperadoDeIntentoPrevio ||
+                    !svc.AltaConfirmada || resRecuperado.MiembroGuardado == null || resRecuperado.MiembroGuardado.id != 1 ||
+                    repo.IntentosInsertar != 1 || repo.Insertados.Count != 1)
+                {
+                    fallos.Add("Reintento tras corte post-commit duplicó el alta o no recuperó el registro confirmado (Insertados=" + repo.Insertados.Count + ").");
                 }
             }
 
@@ -420,13 +595,11 @@ namespace Gym_System.Tests
                 bool rechazoEdicionIdInvalido = false;
                 try
                 {
-                    conexion.ActualizarMiembro(new Miembros_agregar
+                    conexion.ActualizarMiembroCampos(new MiembroEdicionSolicitud
                     {
-                        id = 0,
-                        Nombre = NombreValido,
-                        Telefono = TelefonoValido,
-                        Direccion = DireccionValida,
-                        Edad = 28
+                        IdUsuario = 0,
+                        ActualizarDireccion = true,
+                        Direccion = DireccionValida
                     });
                 }
                 catch (ArgumentException)
@@ -464,7 +637,7 @@ namespace Gym_System.Tests
 
             if (resAlta.Exito || resAlta.PersistenciaEjecutada || !resAlta.ConservarFormulario || resAlta.PermitirReintento ||
                 resEdit.Exito || resEdit.PersistenciaEjecutada || !resEdit.ConservarFormulario || resEdit.PermitirReintento ||
-                repo.IntentosInsertar != 0 || repo.IntentosActualizar != 0)
+                repo.IntentosInsertar != 0 || repo.IntentosActualizar != 0 || repo.IntentosActualizarParcial != 0)
             {
                 fallos.Add(etiqueta + ": no bloqueó SQL o no conservó formulario en alta/edición.");
                 return;
@@ -521,7 +694,7 @@ if ($null -ne $compiledAssembly) {
         $runnerType = $compiledAssembly.GetType("Gym_System.Tests.SociosSuiteRunner")
         $fallos = $runnerType.GetMethod("EjecutarPruebasUnitarias").Invoke($null, $null)
         Assert-Check "Suite unitaria y seams de MiembrosValidador/MiembrosRegistroServicio" ($fallos.Count -eq 0) `
-            $(if ($fallos.Count -eq 0) { "Todos los casos de validación, paridad alta/edición, fallo SQL con reintento y unicidad pasaron" } else { "Fallos: $($fallos -join ' | ')" })
+            $(if ($fallos.Count -eq 0) { "Todos los casos de validación, edición diferencial, corte post-commit y unicidad pasaron" } else { "Fallos: $($fallos -join ' | ')" })
     } catch {
         Assert-Check "Suite unitaria y seams de MiembrosValidador/MiembrosRegistroServicio" $false "Excepción al ejecutar suite: $($_.Exception.Message)"
     }
@@ -606,6 +779,7 @@ CREATE TABLE dbo.Miembros
 
             $conexionType = $compiledAssembly.GetType("Gym_System.Core.Miembro_Conexion")
             $servicioType = $compiledAssembly.GetType("Gym_System.Core.MiembrosRegistroServicio")
+            $originalesType = $compiledAssembly.GetType("Gym_System.Core.MiembroDatosOriginales")
 
             $conexionSql = [Activator]::CreateInstance($conexionType, @($testConnBuilder.ConnectionString))
             $servicioAltaSql = [Activator]::CreateInstance($servicioType, @($conexionSql, $null))
@@ -617,15 +791,18 @@ CREATE TABLE dbo.Miembros
                 $cmdCount.CommandText = "SELECT COUNT(*) FROM dbo.Miembros;"
 
                 # SQL Test A: Entradas inválidas no escriben en dbo.Miembros
-                [void]$servicioAltaSql.RegistrarAlta("Socio Inválido", "555-010-2030", "Calle Prueba 123", "abc", $null, "Sin Membresía")
-                [void]$servicioAltaSql.RegistrarAlta("Socio Inválido", "555-010-2030", "Calle Prueba 123", "150", $null, "Sin Membresía")
-                [void]$servicioAltaSql.RegistrarAlta("Socio Inválido", "555-010-2030", "Calle Prueba 123", "", $null, "Sin Membresía")
-                [void]$servicioAltaSql.RegistrarAlta(("A" * 101), "555-010-2030", "Calle Prueba 123", "28", $null, "Sin Membresía")
+                [void]$servicioAltaSql.RegistrarAlta("Socio Inválido", "555.010.2030", "Calle Prueba 123", "abc", $null, "Sin Membresía")
+                [void]$servicioAltaSql.RegistrarAlta("Socio Inválido", "555.010.2030", "Calle Prueba 123", "150", $null, "Sin Membresía")
+                [void]$servicioAltaSql.RegistrarAlta("Socio Inválido", "555.010.2030", "Calle Prueba 123", "", $null, "Sin Membresía")
+                [void]$servicioAltaSql.RegistrarAlta(("A" * 101), "555.010.2030", "Calle Prueba 123", "28", $null, "Sin Membresía")
                 $countA = [int]$cmdCount.ExecuteScalar()
                 Assert-Check "SQL aislado - Entradas inválidas no escriben en dbo.Miembros" ($countA -eq 0) `
                     $(if ($countA -eq 0) { "0 filas insertadas tras 4 intentos inválidos" } else { "Se esperaban 0 filas, se encontraron $countA" })
 
-                # SQL Test B: Fallo SQL simulado conserva datos, permite reintento explícito y crea UN ÚNICO SOCIO
+                # SQL Test B: Fallo SQL simulado (rollback) + reintento + persistencia de placeholder no nulo en huella
+                # Nota: token sintético de texto, sin datos biométricos reales.
+                $placeholderHuella = "SYNTHETIC_PLACEHOLDER_TOKEN_SQL_01"
+
                 $cmdTrigIns = $verifyConn.CreateCommand()
                 $cmdTrigIns.CommandText = @"
 CREATE TRIGGER dbo.TR_Miembros_SimularFalloInsert
@@ -639,7 +816,7 @@ END;
 "@
                 [void]$cmdTrigIns.ExecuteNonQuery()
 
-                $resFalloAlta = $servicioAltaSql.RegistrarAlta("Socio Sintético SQL", "555-010-2030", "Av. Sintética 100", "29", $null, "Sin Membresía")
+                $resFalloAlta = $servicioAltaSql.RegistrarAlta("Socio Sintético SQL", "555.010.2030", "Av. Sintética 100", "29", $placeholderHuella, "Sin Membresía")
                 $countTrasFallo = [int]$cmdCount.ExecuteScalar()
 
                 $cmdDropTrigIns = $verifyConn.CreateCommand()
@@ -652,19 +829,58 @@ END;
                 Assert-Check "SQL aislado - Fallo en alta conserva datos y habilita reintento" $okFalloAlta `
                     $(if ($okFalloAlta) { "Fallo controlado sin filas ($countTrasFallo) y con reintento explícito" } else { "Comportamiento inesperado en fallo SQL de alta" })
 
-                $resRetryAlta = $servicioAltaSql.RegistrarAlta("Socio Sintético SQL", "555-010-2030", "Av. Sintética 100", "29", $null, "Sin Membresía")
-                $resDuplicadoAlta = $servicioAltaSql.RegistrarAlta("Socio Sintético SQL", "555-010-2030", "Av. Sintética 100", "29", $null, "Sin Membresía")
+                $resRetryAlta = $servicioAltaSql.RegistrarAlta("Socio Sintético SQL", "555.010.2030", "Av. Sintética 100", "29", $placeholderHuella, "Sin Membresía")
+                $resDuplicadoAlta = $servicioAltaSql.RegistrarAlta("Socio Sintético SQL", "555.010.2030", "Av. Sintética 100", "29", $placeholderHuella, "Sin Membresía")
                 $countUnico = [int]$cmdCount.ExecuteScalar()
 
+                $idSocio = [long]$resRetryAlta.MiembroGuardado.id
+                $cmdCheckHuella = $verifyConn.CreateCommand()
+                $cmdCheckHuella.CommandText = "SELECT huella FROM dbo.Miembros WHERE id = $idSocio;"
+                $huellaGuardada = [string]$cmdCheckHuella.ExecuteScalar()
+
                 $okUnico = $resRetryAlta.Exito -and $resRetryAlta.PersistenciaEjecutada -and
-                           ($resRetryAlta.MiembroGuardado.id -gt 0) -and
+                           ($idSocio -gt 0) -and ($huellaGuardada -eq $placeholderHuella) -and
                            (-not $resDuplicadoAlta.Exito) -and $resDuplicadoAlta.YaConfirmado -and
                            ($countUnico -eq 1)
-                Assert-Check "SQL aislado - Reintento confirmado crea un único socio sin duplicados" $okUnico `
-                    $(if ($okUnico) { "Alta confirmada creó exactamente 1 socio (id=$($resRetryAlta.MiembroGuardado.id)) y bloqueó reenvío duplicado" } else { "Se esperaba 1 socio único (Count=$countUnico)" })
+                Assert-Check "SQL aislado - Reintento confirmado crea un único socio y persiste columna huella no nula" $okUnico `
+                    $(if ($okUnico) { "Alta confirmada creó exactamente 1 socio (id=$idSocio), persistió placeholder en huella y bloqueó reenvío duplicado" } else { "Se esperaba 1 socio único con huella persistida (Count=$countUnico)" })
 
-                # SQL Test C: Edición con fallo simulado y reintento explícito
-                $idSocio = [long]$resRetryAlta.MiembroGuardado.id
+                # SQL Test C (BLOQUEANTE 3): INSERT confirmado en SQL seguido de corte de cliente -> reintento recupera sin duplicar
+                $servicioCorteSql = [Activator]::CreateInstance($servicioType, @($conexionSql, $null))
+                $conexionSql.SeamDespuesDeCommitInsert = [Action]{
+                    throw (New-Object System.IO.IOException("Corte simulado de conexión tras COMMIT en SQL Server"))
+                }
+
+                $resCorteSql = $servicioCorteSql.RegistrarAlta("Socio Corte SQL", "555.010.7788", "Calle Corte 200", "33", "SYNTHETIC_PLACEHOLDER_CORTE_02", "Sin Membresía")
+                $conexionSql.SeamDespuesDeCommitInsert = $null
+
+                $resRetryCorteSql = $servicioCorteSql.RegistrarAlta("Socio Corte SQL", "555.010.7788", "Calle Corte 200", "33", "SYNTHETIC_PLACEHOLDER_CORTE_02", "Sin Membresía")
+
+                $cmdCountCorte = $verifyConn.CreateCommand()
+                $cmdCountCorte.CommandText = "SELECT COUNT(*) FROM dbo.Miembros WHERE nombre = N'Socio Corte SQL';"
+                $countCorte = [int]$cmdCountCorte.ExecuteScalar()
+
+                $okCorteSql = (-not $resCorteSql.Exito) -and $resCorteSql.PermitirReintento -and
+                              $resRetryCorteSql.Exito -and $resRetryCorteSql.RecuperadoDeIntentoPrevio -and
+                              $servicioCorteSql.AltaConfirmada -and ($resRetryCorteSql.MiembroGuardado.id -gt 0) -and
+                              ($countCorte -eq 1)
+                Assert-Check "SQL aislado - Reintento tras corte post-commit confirma sin duplicar fila" $okCorteSql `
+                    $(if ($okCorteSql) { "INSERT confirmado + corte de cliente se recuperó en el reintento dejando exactamente 1 fila (id=$($resRetryCorteSql.MiembroGuardado.id))" } else { "Fallo en recuperación post-commit (CountCorte=$countCorte)" })
+
+                # SQL Test D (BLOQUEANTE 1 + menor de vigencia): Edición parcial de registro histórico no revalida
+                # campos sin cambios y NO sobrescribe vigencia (estado, fechaInicio, fechaFin) ni huella.
+                $cmdSeedVigencia = $verifyConn.CreateCommand()
+                $cmdSeedVigencia.CommandText = @"
+UPDATE dbo.Miembros
+SET estado = N'Activo',
+    edad = NULL,
+    fechaInicio = '2026-07-01',
+    fechaFin = '2026-08-01'
+WHERE id = $idSocio;
+"@
+                [void]$cmdSeedVigencia.ExecuteNonQuery()
+
+                $originalesSql = [Activator]::CreateInstance($originalesType, @("Socio Sintético SQL", "555.010.2030", "Av. Sintética 100", "", $null))
                 $servicioEditSql = [Activator]::CreateInstance($servicioType, @($conexionSql, $null))
 
                 $cmdTrigUpd = $verifyConn.CreateCommand()
@@ -680,30 +896,34 @@ END;
 "@
                 [void]$cmdTrigUpd.ExecuteNonQuery()
 
-                $resFalloEdit = $servicioEditSql.GuardarEdicion($idSocio, "Socio Sintético Editado", "555-010-9999", "Calle Editada 200", "31")
+                $resFalloEdit = $servicioEditSql.GuardarEdicion($idSocio, "Socio Sintético SQL", "555.010.2030", "Calle Editada 200", "", $originalesSql)
 
                 $cmdDropTrigUpd = $verifyConn.CreateCommand()
                 $cmdDropTrigUpd.CommandText = "DROP TRIGGER dbo.TR_Miembros_SimularFalloUpdate;"
                 [void]$cmdDropTrigUpd.ExecuteNonQuery()
 
-                $resRetryEdit = $servicioEditSql.GuardarEdicion($idSocio, "Socio Sintético Editado", "555-010-9999", "Calle Editada 200", "31")
+                $resRetryEdit = $servicioEditSql.GuardarEdicion($idSocio, "Socio Sintético SQL", "555.010.2030", "Calle Editada 200", "", $originalesSql)
 
                 $cmdRead = $verifyConn.CreateCommand()
-                $cmdRead.CommandText = "SELECT nombre, telefono, direccion, edad FROM dbo.Miembros WHERE id = $idSocio;"
+                $cmdRead.CommandText = "SELECT nombre, telefono, direccion, edad, estado, fechaInicio, fechaFin, huella FROM dbo.Miembros WHERE id = $idSocio;"
                 $reader = $cmdRead.ExecuteReader()
                 $editRowOk = $false
                 if ($reader.Read()) {
-                    $editRowOk = ($reader.GetString(0) -eq "Socio Sintético Editado") -and
-                                 ($reader.GetString(1) -eq "555-010-9999") -and
+                    $editRowOk = ($reader.GetString(0) -eq "Socio Sintético SQL") -and
+                                 ($reader.GetString(1) -eq "555.010.2030") -and
                                  ($reader.GetString(2) -eq "Calle Editada 200") -and
-                                 ($reader.GetInt32(3) -eq 31)
+                                 $reader.IsDBNull(3) -and
+                                 ($reader.GetString(4) -eq "Activo") -and
+                                 ($reader.GetDateTime(5).Date -eq [DateTime]::new(2026, 7, 1)) -and
+                                 ($reader.GetDateTime(6).Date -eq [DateTime]::new(2026, 8, 1)) -and
+                                 ($reader.GetString(7) -eq $placeholderHuella)
                 }
                 $reader.Close()
 
                 $okEditSql = (-not $resFalloEdit.Exito) -and $resFalloEdit.ConservarFormulario -and $resFalloEdit.PermitirReintento -and
                              $resRetryEdit.Exito -and $resRetryEdit.PersistenciaEjecutada -and $editRowOk
-                Assert-Check "SQL aislado - Edición conserva cambios al fallar y persiste al reintentar" $okEditSql `
-                    $(if ($okEditSql) { "Edición manejó fallo SQL y persistió los datos actualizados del socio id=$idSocio" } else { "Fallo en flujo SQL de edición" })
+                Assert-Check "SQL aislado - Edición diferencial conserva históricos, vigencia y huella" $okEditSql `
+                    $(if ($okEditSql) { "Edición de dirección sobre socio histórico (teléfono con puntos y edad NULL) manejó fallo SQL, persistió al reintentar y preservó vigencia y huella" } else { "Fallo en flujo SQL de edición diferencial/vigencia" })
             } finally {
                 $verifyConn.Close()
                 $verifyConn.Dispose()

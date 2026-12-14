@@ -39,13 +39,69 @@ namespace Gym_System.Core
     }
 
     /// <summary>
+    /// Instantánea inmutable de los valores originales cargados al abrir la edición de un socio.
+    /// Permite validar y persistir únicamente los campos modificados por el operador.
+    /// </summary>
+    public sealed class MiembroDatosOriginales
+    {
+        public string Nombre { get; }
+        public string Telefono { get; }
+        public string Direccion { get; }
+        public string EdadTexto { get; }
+        public int? EdadOriginal { get; }
+
+        public MiembroDatosOriginales(
+            string nombre,
+            string telefono,
+            string direccion,
+            string edadTexto,
+            int? edadOriginal = null)
+        {
+            Nombre = nombre ?? string.Empty;
+            Telefono = telefono ?? string.Empty;
+            Direccion = direccion ?? string.Empty;
+            EdadTexto = edadTexto ?? string.Empty;
+            EdadOriginal = edadOriginal;
+        }
+    }
+
+    /// <summary>
+    /// Solicitud de actualización parcial que indica explícitamente qué columnas modificó el operador,
+    /// evitando revalidar o sobrescribir datos históricos sin cambios (ni vigencia/membresía).
+    /// </summary>
+    public sealed class MiembroEdicionSolicitud
+    {
+        public long IdUsuario { get; set; }
+        public bool ActualizarNombre { get; set; }
+        public string Nombre { get; set; }
+        public bool ActualizarTelefono { get; set; }
+        public string Telefono { get; set; }
+        public bool ActualizarDireccion { get; set; }
+        public string Direccion { get; set; }
+        public bool ActualizarEdad { get; set; }
+        public int? Edad { get; set; }
+
+        public bool TieneCambios
+        {
+            get { return ActualizarNombre || ActualizarTelefono || ActualizarDireccion || ActualizarEdad; }
+        }
+    }
+
+    /// <summary>
     /// Contrato de persistencia para desacoplar el alta y la edición de socios de SQL Server
     /// y permitir pruebas reproducibles con dobles o con una instancia SQL aislada.
     /// </summary>
     public interface IRepositorioMiembros
     {
         void InsertarMiembro(Miembros_agregar miembro);
+        long? BuscarMiembroPorIntento(
+            string nombre,
+            string telefono,
+            string templateHuella,
+            DateTime ventanaInicio,
+            DateTime ventanaFin);
         void ActualizarMiembro(Miembros_agregar miembro);
+        void ActualizarMiembroCampos(MiembroEdicionSolicitud solicitud);
     }
 
     /// <summary>
@@ -122,7 +178,7 @@ namespace Gym_System.Core
             string nombreNormalizado,
             string telefonoNormalizado,
             string direccionNormalizada,
-            int edadValidada)
+            int? edadValidada)
         {
             return new MiembrosValidacionResultado(
                 true,
@@ -159,24 +215,26 @@ namespace Gym_System.Core
     }
 
     /// <summary>
-    /// Reglas compartidas de obligatoriedad, formato, longitud y rango para alta y edición de socios.
+    /// Reglas compartidas de obligatoriedad, longitud y rango para alta y edición de socios.
     /// Alineadas con el esquema dbo.Miembros (nombre NVARCHAR(100), telefono NVARCHAR(20),
-    /// direccion NVARCHAR(200), edad INT, estado NVARCHAR(20)).
+    /// direccion NVARCHAR(200), edad INT, estado NVARCHAR(20)) sin endurecer formatos de
+    /// teléfono aceptados previamente.
     /// </summary>
     public static class MiembrosValidador
     {
-        public const int NombreLongitudMinima = 2;
         public const int NombreLongitudMaxima = 100;
         public const int TelefonoLongitudMaxima = 20;
-        public const int TelefonoDigitosMinimos = 7;
-        public const int TelefonoDigitosMaximos = 15;
-        public const int DireccionLongitudMinima = 5;
         public const int DireccionLongitudMaxima = 200;
         public const int EdadMinima = 10;
         public const int EdadMaxima = 110;
         public const int EstadoLongitudMaxima = 20;
         public const string EstadoInicialPorDefecto = "Sin Membresía";
         public static readonly DateTime FechaMinimaSql = new DateTime(1753, 1, 1);
+
+        public static bool EsCampoModificado(string valorActual, string valorOriginal)
+        {
+            return !string.Equals(valorActual ?? string.Empty, valorOriginal ?? string.Empty, StringComparison.Ordinal);
+        }
 
         public static MiembrosValidacionResultado ValidarDatosPersonales(
             string nombreTexto,
@@ -202,6 +260,63 @@ namespace Gym_System.Core
             }
 
             return MiembrosValidacionResultado.Valido(nombreLimpio, telefonoLimpio, direccionLimpia, edadValidada);
+        }
+
+        /// <summary>
+        /// Valida únicamente los campos modificados respecto a los datos originales cargados en edición.
+        /// Un valor sin cambios respecto al registro cargado nunca bloquea el guardado.
+        /// </summary>
+        public static MiembrosValidacionResultado ValidarDatosEdicion(
+            string nombreTexto,
+            string telefonoTexto,
+            string direccionTexto,
+            string edadTexto,
+            MiembroDatosOriginales originales)
+        {
+            if (originales == null)
+            {
+                return ValidarDatosPersonales(nombreTexto, telefonoTexto, direccionTexto, edadTexto);
+            }
+
+            string nombreFinal = originales.Nombre;
+            string errorNombre = null;
+            if (EsCampoModificado(nombreTexto, originales.Nombre))
+            {
+                errorNombre = ValidarNombre(nombreTexto, out nombreFinal);
+            }
+
+            string telefonoFinal = originales.Telefono;
+            string errorTelefono = null;
+            if (EsCampoModificado(telefonoTexto, originales.Telefono))
+            {
+                errorTelefono = ValidarTelefono(telefonoTexto, out telefonoFinal);
+            }
+
+            string direccionFinal = originales.Direccion;
+            string errorDireccion = null;
+            if (EsCampoModificado(direccionTexto, originales.Direccion))
+            {
+                errorDireccion = ValidarDireccion(direccionTexto, out direccionFinal);
+            }
+
+            int? edadFinal = originales.EdadOriginal;
+            string errorEdad = null;
+            if (EsCampoModificado(edadTexto, originales.EdadTexto))
+            {
+                int edadParseada;
+                errorEdad = ValidarEdad(edadTexto, out edadParseada);
+                if (errorEdad == null)
+                {
+                    edadFinal = edadParseada;
+                }
+            }
+
+            if (errorNombre != null || errorTelefono != null || errorDireccion != null || errorEdad != null)
+            {
+                return MiembrosValidacionResultado.Invalido(errorNombre, errorTelefono, errorDireccion, errorEdad);
+            }
+
+            return MiembrosValidacionResultado.Valido(nombreFinal, telefonoFinal, direccionFinal, edadFinal);
         }
 
         public static MiembrosValidacionResultado ValidarEntidadParaAlta(Miembros_agregar miembro)
@@ -280,6 +395,66 @@ namespace Gym_System.Core
             return personales;
         }
 
+        public static MiembrosValidacionResultado ValidarSolicitudEdicionParcial(MiembroEdicionSolicitud solicitud)
+        {
+            if (solicitud == null)
+            {
+                return MiembrosValidacionResultado.Invalido(
+                    null,
+                    null,
+                    null,
+                    null,
+                    "La solicitud de edición del socio es obligatoria.");
+            }
+
+            string errorGeneral = solicitud.IdUsuario <= 0
+                ? "El identificador del socio no es válido para edición."
+                : null;
+
+            string nombreNormalizado = null;
+            string errorNombre = null;
+            if (solicitud.ActualizarNombre)
+            {
+                errorNombre = ValidarNombre(solicitud.Nombre, out nombreNormalizado);
+            }
+
+            string telefonoNormalizado = null;
+            string errorTelefono = null;
+            if (solicitud.ActualizarTelefono)
+            {
+                errorTelefono = ValidarTelefono(solicitud.Telefono, out telefonoNormalizado);
+            }
+
+            string direccionNormalizada = null;
+            string errorDireccion = null;
+            if (solicitud.ActualizarDireccion)
+            {
+                errorDireccion = ValidarDireccion(solicitud.Direccion, out direccionNormalizada);
+            }
+
+            int? edadValidada = null;
+            string errorEdad = null;
+            if (solicitud.ActualizarEdad)
+            {
+                int edadParseada;
+                string edadTexto = solicitud.Edad.HasValue
+                    ? solicitud.Edad.Value.ToString(CultureInfo.InvariantCulture)
+                    : string.Empty;
+                errorEdad = ValidarEdad(edadTexto, out edadParseada);
+                if (errorEdad == null)
+                {
+                    edadValidada = edadParseada;
+                }
+            }
+
+            if (errorNombre != null || errorTelefono != null || errorDireccion != null || errorEdad != null || errorGeneral != null)
+            {
+                return MiembrosValidacionResultado.Invalido(errorNombre, errorTelefono, errorDireccion, errorEdad, errorGeneral);
+            }
+
+            return MiembrosValidacionResultado.Valido(nombreNormalizado, telefonoNormalizado, direccionNormalizada, edadValidada);
+        }
+
         public static string ValidarNombre(string nombreTexto, out string nombreLimpio)
         {
             nombreLimpio = null;
@@ -291,34 +466,17 @@ namespace Gym_System.Core
 
             string limpio = nombreTexto.Trim();
 
-            bool tieneLetra = false;
             for (int i = 0; i < limpio.Length; i++)
             {
-                char c = limpio[i];
-                if (char.IsControl(c))
+                if (char.IsControl(limpio[i]))
                 {
                     return "El nombre contiene caracteres de control no permitidos.";
                 }
-
-                if (char.IsLetter(c))
-                {
-                    tieneLetra = true;
-                }
-            }
-
-            if (limpio.Length < NombreLongitudMinima)
-            {
-                return "El nombre debe tener al menos " + NombreLongitudMinima + " caracteres.";
             }
 
             if (limpio.Length > NombreLongitudMaxima)
             {
                 return "El nombre no puede superar " + NombreLongitudMaxima + " caracteres.";
-            }
-
-            if (!tieneLetra)
-            {
-                return "Ingresa un nombre válido (debe contener al menos una letra).";
             }
 
             nombreLimpio = limpio;
@@ -336,36 +494,17 @@ namespace Gym_System.Core
 
             string limpio = telefonoTexto.Trim();
 
+            for (int i = 0; i < limpio.Length; i++)
+            {
+                if (char.IsControl(limpio[i]))
+                {
+                    return "El teléfono contiene caracteres de control no permitidos.";
+                }
+            }
+
             if (limpio.Length > TelefonoLongitudMaxima)
             {
                 return "El teléfono no puede superar " + TelefonoLongitudMaxima + " caracteres.";
-            }
-
-            int cantidadDigitos = 0;
-            for (int i = 0; i < limpio.Length; i++)
-            {
-                char c = limpio[i];
-                if (c >= '0' && c <= '9')
-                {
-                    cantidadDigitos++;
-                }
-                else if (c == ' ' || c == '-' || c == '(' || c == ')')
-                {
-                    continue;
-                }
-                else if (c == '+' && i == 0)
-                {
-                    continue;
-                }
-                else
-                {
-                    return "El teléfono solo puede contener dígitos, espacios, guiones, paréntesis y '+' al inicio.";
-                }
-            }
-
-            if (cantidadDigitos < TelefonoDigitosMinimos || cantidadDigitos > TelefonoDigitosMaximos)
-            {
-                return "Ingresa un teléfono válido (entre " + TelefonoDigitosMinimos + " y " + TelefonoDigitosMaximos + " dígitos).";
             }
 
             telefonoLimpio = limpio;
@@ -389,11 +528,6 @@ namespace Gym_System.Core
                 {
                     return "La dirección contiene caracteres de control no permitidos.";
                 }
-            }
-
-            if (limpio.Length < DireccionLongitudMinima)
-            {
-                return "La dirección debe tener al menos " + DireccionLongitudMinima + " caracteres.";
             }
 
             if (limpio.Length > DireccionLongitudMaxima)
@@ -451,13 +585,14 @@ namespace Gym_System.Core
     /// <summary>
     /// Resultado de guardar (alta o edición) un socio: incluye estado de validación,
     /// conservación de datos ante error SQL, disponibilidad de reintento explícito
-    /// y protección contra duplicación tras un alta confirmada.
+    /// y protección contra duplicación tras un alta confirmada (incluso tras corte de red).
     /// </summary>
     public sealed class MiembroGuardadoResultado
     {
         public bool Exito { get; }
         public bool PersistenciaEjecutada { get; }
         public bool YaConfirmado { get; }
+        public bool RecuperadoDeIntentoPrevio { get; }
         public bool ConservarFormulario { get; }
         public bool PermitirReintento { get; }
         public MiembrosValidacionResultado Validacion { get; }
@@ -469,6 +604,7 @@ namespace Gym_System.Core
             bool exito,
             bool persistenciaEjecutada,
             bool yaConfirmado,
+            bool recuperadoDeIntentoPrevio,
             bool conservarFormulario,
             bool permitirReintento,
             MiembrosValidacionResultado validacion,
@@ -479,6 +615,7 @@ namespace Gym_System.Core
             Exito = exito;
             PersistenciaEjecutada = persistenciaEjecutada;
             YaConfirmado = yaConfirmado;
+            RecuperadoDeIntentoPrevio = recuperadoDeIntentoPrevio;
             ConservarFormulario = conservarFormulario;
             PermitirReintento = permitirReintento;
             Validacion = validacion;
@@ -489,20 +626,32 @@ namespace Gym_System.Core
 
         public static MiembroGuardadoResultado FalloValidacion(MiembrosValidacionResultado validacion)
         {
-            return new MiembroGuardadoResultado(false, false, false, true, false, validacion, null, null, null);
+            return new MiembroGuardadoResultado(false, false, false, false, true, false, validacion, null, null, null);
         }
 
         public static MiembroGuardadoResultado FalloPersistencia(MiembrosValidacionResultado validacion, string errorPersistencia)
         {
-            return new MiembroGuardadoResultado(false, false, false, true, true, validacion, errorPersistencia, null, null);
+            return new MiembroGuardadoResultado(false, false, false, false, true, true, validacion, errorPersistencia, null, null);
         }
 
         public static MiembroGuardadoResultado ExitoPersistencia(
             MiembrosValidacionResultado validacion,
             Miembros_agregar miembroGuardado,
-            string mensajeConfirmacion)
+            string mensajeConfirmacion,
+            bool recuperadoDeIntentoPrevio = false,
+            bool persistenciaEjecutada = true)
         {
-            return new MiembroGuardadoResultado(true, true, false, false, false, validacion, null, mensajeConfirmacion, miembroGuardado);
+            return new MiembroGuardadoResultado(
+                true,
+                persistenciaEjecutada,
+                false,
+                recuperadoDeIntentoPrevio,
+                false,
+                false,
+                validacion,
+                null,
+                mensajeConfirmacion,
+                miembroGuardado);
         }
 
         public static MiembroGuardadoResultado AltaYaConfirmada(Miembros_agregar miembroConfirmado)
@@ -511,6 +660,7 @@ namespace Gym_System.Core
                 false,
                 false,
                 true,
+                false,
                 false,
                 false,
                 null,
@@ -525,6 +675,7 @@ namespace Gym_System.Core
                 false,
                 false,
                 false,
+                false,
                 true,
                 false,
                 null,
@@ -535,16 +686,35 @@ namespace Gym_System.Core
     }
 
     /// <summary>
-    /// Orquesta validación, persistencia, reintento explícito sin pérdida de datos y protección
-    /// contra duplicación en alta confirmada, sin dependencias de UI ni SQL directo.
+    /// Orquesta validación, persistencia, reintento seguro sin duplicar altas confirmadas tras
+    /// fallos de conexión ambiguos y edición diferencial sin bloquear datos históricos sin cambios.
     /// </summary>
     public sealed class MiembrosRegistroServicio
     {
+        private sealed class IntentoAltaPendiente
+        {
+            public string Nombre { get; }
+            public string Telefono { get; }
+            public string TemplateHuella { get; }
+            public DateTime FechaRegistro { get; }
+
+            public IntentoAltaPendiente(string nombre, string telefono, string templateHuella, DateTime fechaRegistro)
+            {
+                Nombre = nombre;
+                Telefono = telefono;
+                TemplateHuella = templateHuella;
+                FechaRegistro = fechaRegistro;
+            }
+        }
+
+        private const int ToleranciaVentanaSegundos = 2;
+
         private readonly IRepositorioMiembros _repositorio;
         private readonly Func<DateTime> _reloj;
         private int _operacionEnCurso;
         private bool _altaConfirmada;
         private Miembros_agregar _miembroConfirmado;
+        private IntentoAltaPendiente _intentoAltaPendiente;
 
         public bool AltaConfirmada
         {
@@ -596,6 +766,64 @@ namespace Gym_System.Core
                 string estadoNormalizado = string.IsNullOrWhiteSpace(estadoInicial)
                     ? MiembrosValidador.EstadoInicialPorDefecto
                     : estadoInicial.Trim();
+                string huellaNormalizada = string.IsNullOrEmpty(templateHuellaXml) ? null : templateHuellaXml;
+
+                // Si hubo un fallo previo potencialmente ambiguo (p. ej., INSERT confirmado y corte de red
+                // antes de recibir el ID), comprobar primero si ese intento ya quedó persistido en SQL.
+                if (_intentoAltaPendiente != null)
+                {
+                    DateTime ventanaInicio = _intentoAltaPendiente.FechaRegistro.AddSeconds(-ToleranciaVentanaSegundos);
+                    DateTime ventanaFin = _intentoAltaPendiente.FechaRegistro.AddSeconds(ToleranciaVentanaSegundos);
+
+                    long? idYaPersistido;
+                    try
+                    {
+                        idYaPersistido = _repositorio.BuscarMiembroPorIntento(
+                            _intentoAltaPendiente.Nombre,
+                            _intentoAltaPendiente.Telefono,
+                            _intentoAltaPendiente.TemplateHuella,
+                            ventanaInicio,
+                            ventanaFin);
+                    }
+                    catch (Exception ex)
+                    {
+                        string mensajeVerificacion = "No se pudo verificar en SQL Server si el intento anterior ya se guardó. " +
+                            "Tus datos permanecen intactos; revisa la conexión y pulsa Reintentar. Detalle: " + ex.Message;
+                        return MiembroGuardadoResultado.FalloPersistencia(validacion, mensajeVerificacion);
+                    }
+
+                    if (idYaPersistido.HasValue && idYaPersistido.Value > 0)
+                    {
+                        Miembros_agregar recuperado = new Miembros_agregar
+                        {
+                            id = idYaPersistido.Value,
+                            Nombre = _intentoAltaPendiente.Nombre,
+                            Telefono = _intentoAltaPendiente.Telefono,
+                            Direccion = validacion.DireccionNormalizada,
+                            Edad = validacion.EdadValidada.Value,
+                            Estado = estadoNormalizado,
+                            FechaRegistro = _intentoAltaPendiente.FechaRegistro,
+                            FechaInicio = null,
+                            FechaFin = null,
+                            IdMembresia = null,
+                            TemplateHuella = _intentoAltaPendiente.TemplateHuella
+                        };
+
+                        _altaConfirmada = true;
+                        _miembroConfirmado = recuperado;
+                        _intentoAltaPendiente = null;
+
+                        string confirmacionRecuperada = "Socio registrado correctamente: " + recuperado.Nombre + ".";
+                        return MiembroGuardadoResultado.ExitoPersistencia(
+                            validacion,
+                            recuperado,
+                            confirmacionRecuperada,
+                            recuperadoDeIntentoPrevio: true,
+                            persistenciaEjecutada: true);
+                    }
+                }
+
+                DateTime fechaRegistroIntento = TruncarASegundos(_reloj());
 
                 Miembros_agregar persona = new Miembros_agregar
                 {
@@ -604,12 +832,18 @@ namespace Gym_System.Core
                     Direccion = validacion.DireccionNormalizada,
                     Edad = validacion.EdadValidada.Value,
                     Estado = estadoNormalizado,
-                    FechaRegistro = _reloj(),
+                    FechaRegistro = fechaRegistroIntento,
                     FechaInicio = null,
                     FechaFin = null,
                     IdMembresia = null,
-                    TemplateHuella = string.IsNullOrEmpty(templateHuellaXml) ? null : templateHuellaXml
+                    TemplateHuella = huellaNormalizada
                 };
+
+                _intentoAltaPendiente = new IntentoAltaPendiente(
+                    persona.Nombre,
+                    persona.Telefono,
+                    persona.TemplateHuella,
+                    persona.FechaRegistro);
 
                 try
                 {
@@ -624,6 +858,7 @@ namespace Gym_System.Core
 
                 _altaConfirmada = true;
                 _miembroConfirmado = persona;
+                _intentoAltaPendiente = null;
 
                 string confirmacion = "Socio registrado correctamente: " + persona.Nombre + ".";
                 return MiembroGuardadoResultado.ExitoPersistencia(validacion, persona, confirmacion);
@@ -639,7 +874,8 @@ namespace Gym_System.Core
             string nombreTexto,
             string telefonoTexto,
             string direccionTexto,
-            string edadTexto)
+            string edadTexto,
+            MiembroDatosOriginales originales = null)
         {
             if (Interlocked.CompareExchange(ref _operacionEnCurso, 1, 0) != 0)
             {
@@ -648,11 +884,9 @@ namespace Gym_System.Core
 
             try
             {
-                MiembrosValidacionResultado validacion = MiembrosValidador.ValidarDatosPersonales(
-                    nombreTexto,
-                    telefonoTexto,
-                    direccionTexto,
-                    edadTexto);
+                MiembrosValidacionResultado validacion = originales != null
+                    ? MiembrosValidador.ValidarDatosEdicion(nombreTexto, telefonoTexto, direccionTexto, edadTexto, originales)
+                    : MiembrosValidador.ValidarDatosPersonales(nombreTexto, telefonoTexto, direccionTexto, edadTexto);
 
                 if (idUsuario <= 0)
                 {
@@ -668,6 +902,55 @@ namespace Gym_System.Core
                 if (!validacion.EsValido)
                 {
                     return MiembroGuardadoResultado.FalloValidacion(validacion);
+                }
+
+                if (originales != null)
+                {
+                    MiembroEdicionSolicitud solicitud = new MiembroEdicionSolicitud
+                    {
+                        IdUsuario = idUsuario,
+                        ActualizarNombre = MiembrosValidador.EsCampoModificado(nombreTexto, originales.Nombre),
+                        Nombre = validacion.NombreNormalizado,
+                        ActualizarTelefono = MiembrosValidador.EsCampoModificado(telefonoTexto, originales.Telefono),
+                        Telefono = validacion.TelefonoNormalizado,
+                        ActualizarDireccion = MiembrosValidador.EsCampoModificado(direccionTexto, originales.Direccion),
+                        Direccion = validacion.DireccionNormalizada,
+                        ActualizarEdad = MiembrosValidador.EsCampoModificado(edadTexto, originales.EdadTexto),
+                        Edad = validacion.EdadValidada
+                    };
+
+                    Miembros_agregar miembroActualizado = new Miembros_agregar
+                    {
+                        id = idUsuario,
+                        Nombre = validacion.NombreNormalizado,
+                        Telefono = validacion.TelefonoNormalizado,
+                        Direccion = validacion.DireccionNormalizada,
+                        Edad = validacion.EdadValidada ?? 0
+                    };
+
+                    if (!solicitud.TieneCambios)
+                    {
+                        return MiembroGuardadoResultado.ExitoPersistencia(
+                            validacion,
+                            miembroActualizado,
+                            "No se detectaron cambios en los datos del socio.",
+                            recuperadoDeIntentoPrevio: false,
+                            persistenciaEjecutada: false);
+                    }
+
+                    try
+                    {
+                        _repositorio.ActualizarMiembroCampos(solicitud);
+                    }
+                    catch (Exception ex)
+                    {
+                        string mensajeError = "No se pudieron actualizar los datos del socio en SQL Server. " +
+                            "Tus cambios permanecen intactos; pulsa Reintentar para intentarlo de nuevo. Detalle: " + ex.Message;
+                        return MiembroGuardadoResultado.FalloPersistencia(validacion, mensajeError);
+                    }
+
+                    string confirmacionParcial = "Datos del socio actualizados correctamente: " + miembroActualizado.Nombre + ".";
+                    return MiembroGuardadoResultado.ExitoPersistencia(validacion, miembroActualizado, confirmacionParcial);
                 }
 
                 Miembros_agregar miembro = new Miembros_agregar
@@ -697,6 +980,11 @@ namespace Gym_System.Core
             {
                 Interlocked.Exchange(ref _operacionEnCurso, 0);
             }
+        }
+
+        private static DateTime TruncarASegundos(DateTime fecha)
+        {
+            return new DateTime(fecha.Year, fecha.Month, fecha.Day, fecha.Hour, fecha.Minute, fecha.Second, fecha.Kind);
         }
     }
 }

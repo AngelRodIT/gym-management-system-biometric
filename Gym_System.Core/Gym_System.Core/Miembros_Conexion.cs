@@ -35,6 +35,12 @@ namespace Gym_System.Core
             connectionString = customConnectionString;
         }
 
+        /// <summary>
+        /// Seam determinista para pruebas: se ejecuta justo después de confirmar el INSERT en SQL
+        /// y antes de devolver el identificador al cliente, permitiendo simular un corte de red ambiguo.
+        /// </summary>
+        public Action SeamDespuesDeCommitInsert { get; set; }
+
         public void InsertarMiembro(Miembros_agregar miembro)
         {
             MiembrosValidacionResultado validacion = MiembrosValidador.ValidarEntidadParaAlta(miembro);
@@ -81,6 +87,11 @@ namespace Gym_System.Core
                                 : DBNull.Value;
 
                         object scalarResult = command.ExecuteScalar();
+                        if (SeamDespuesDeCommitInsert != null)
+                        {
+                            SeamDespuesDeCommitInsert();
+                        }
+
                         if (scalarResult == null || scalarResult == DBNull.Value)
                         {
                             throw new InvalidOperationException("No se insertó ninguna fila.");
@@ -105,6 +116,58 @@ namespace Gym_System.Core
                 catch (Exception ex)
                 {
                     throw new Exception("Error al insertar miembro: " + ex.Message, ex);
+                }
+            }
+        }
+
+        public long? BuscarMiembroPorIntento(
+            string nombre,
+            string telefono,
+            string templateHuella,
+            DateTime ventanaInicio,
+            DateTime ventanaFin)
+        {
+            if (string.IsNullOrWhiteSpace(nombre) || string.IsNullOrWhiteSpace(telefono))
+            {
+                return null;
+            }
+
+            using (SqlConnection connection = new SqlConnection(connectionString))
+            {
+                connection.Open();
+
+                const string query = @"
+                SELECT TOP 1 id
+                FROM dbo.Miembros
+                WHERE nombre = @nombre
+                  AND telefono = @telefono
+                  AND fechaRegistro >= @ventanaInicio
+                  AND fechaRegistro <= @ventanaFin
+                  AND (
+                      (@huella IS NULL AND huella IS NULL)
+                      OR huella = @huella
+                  )
+                ORDER BY id DESC;";
+
+                using (SqlCommand command = new SqlCommand(query, connection))
+                {
+                    command.Parameters.Add("@nombre", SqlDbType.NVarChar, MiembrosValidador.NombreLongitudMaxima).Value = nombre.Trim();
+                    command.Parameters.Add("@telefono", SqlDbType.NVarChar, MiembrosValidador.TelefonoLongitudMaxima).Value = telefono.Trim();
+                    command.Parameters.Add("@ventanaInicio", SqlDbType.DateTime).Value = ventanaInicio;
+                    command.Parameters.Add("@ventanaFin", SqlDbType.DateTime).Value = ventanaFin;
+                    command.Parameters.Add("@huella", SqlDbType.NVarChar, -1).Value =
+                        !string.IsNullOrEmpty(templateHuella)
+                            ? (object)templateHuella
+                            : DBNull.Value;
+
+                    object scalarResult = command.ExecuteScalar();
+                    if (scalarResult == null || scalarResult == DBNull.Value)
+                    {
+                        return null;
+                    }
+
+                    long idEncontrado = Convert.ToInt64(scalarResult);
+                    return idEncontrado > 0 ? (long?)idEncontrado : null;
                 }
             }
         }
@@ -151,6 +214,82 @@ namespace Gym_System.Core
                         miembro.Telefono = validacion.TelefonoNormalizado;
                         miembro.Direccion = validacion.DireccionNormalizada;
                         miembro.Edad = validacion.EdadValidada.Value;
+
+                        NotificadorCambioMiembro.Notificar();
+                    }
+                }
+                catch (Exception ex)
+                {
+                    throw new Exception("Error al actualizar el miembro: " + ex.Message, ex);
+                }
+            }
+        }
+
+        public void ActualizarMiembroCampos(MiembroEdicionSolicitud solicitud)
+        {
+            MiembrosValidacionResultado validacion = MiembrosValidador.ValidarSolicitudEdicionParcial(solicitud);
+            if (!validacion.EsValido)
+            {
+                throw new ArgumentException(validacion.ResumenErrores, nameof(solicitud));
+            }
+
+            if (!solicitud.TieneCambios)
+            {
+                return;
+            }
+
+            List<string> asignaciones = new List<string>();
+            if (solicitud.ActualizarNombre)
+            {
+                asignaciones.Add("nombre = @nombre");
+            }
+            if (solicitud.ActualizarTelefono)
+            {
+                asignaciones.Add("telefono = @telefono");
+            }
+            if (solicitud.ActualizarDireccion)
+            {
+                asignaciones.Add("direccion = @direccion");
+            }
+            if (solicitud.ActualizarEdad)
+            {
+                asignaciones.Add("edad = @edad");
+            }
+
+            string query = "UPDATE dbo.Miembros SET " + string.Join(", ", asignaciones) + " WHERE id = @id";
+
+            using (SqlConnection connection = new SqlConnection(connectionString))
+            {
+                try
+                {
+                    connection.Open();
+
+                    using (SqlCommand command = new SqlCommand(query, connection))
+                    {
+                        command.Parameters.Add("@id", SqlDbType.BigInt).Value = solicitud.IdUsuario;
+
+                        if (solicitud.ActualizarNombre)
+                        {
+                            command.Parameters.Add("@nombre", SqlDbType.NVarChar, MiembrosValidador.NombreLongitudMaxima).Value = validacion.NombreNormalizado;
+                        }
+                        if (solicitud.ActualizarTelefono)
+                        {
+                            command.Parameters.Add("@telefono", SqlDbType.NVarChar, MiembrosValidador.TelefonoLongitudMaxima).Value = validacion.TelefonoNormalizado;
+                        }
+                        if (solicitud.ActualizarDireccion)
+                        {
+                            command.Parameters.Add("@direccion", SqlDbType.NVarChar, MiembrosValidador.DireccionLongitudMaxima).Value = validacion.DireccionNormalizada;
+                        }
+                        if (solicitud.ActualizarEdad)
+                        {
+                            command.Parameters.Add("@edad", SqlDbType.Int).Value = validacion.EdadValidada.Value;
+                        }
+
+                        int rowsAffected = command.ExecuteNonQuery();
+                        if (rowsAffected <= 0)
+                        {
+                            throw new InvalidOperationException("No se actualizó el miembro.");
+                        }
 
                         NotificadorCambioMiembro.Notificar();
                     }
