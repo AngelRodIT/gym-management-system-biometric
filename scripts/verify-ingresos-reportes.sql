@@ -136,22 +136,30 @@ DECLARE @SumaDetalleVisitas DECIMAL(18,2);
 DECLARE @TotalIdsVisitas INT;
 
 SELECT @TotalGeneral =
-    ISNULL((SELECT SUM(Monto) FROM dbo.Pagos), 0) +
-    ISNULL((SELECT SUM(Precio) FROM dbo.Visitas), 0);
+    CAST(
+        CAST(ISNULL((SELECT SUM(Monto) FROM dbo.Pagos), 0) AS DECIMAL(18, 2)) +
+        CAST(ISNULL((SELECT SUM(Precio) FROM dbo.Visitas), 0) AS DECIMAL(18, 2))
+    AS DECIMAL(18, 2));
 
 SELECT @TotalDia =
-    ISNULL((SELECT SUM(Monto) FROM dbo.Pagos WHERE Fecha >= @FechaInicioDia AND Fecha < @FinExclusivoDia), 0) +
-    ISNULL((SELECT SUM(Precio) FROM dbo.Visitas WHERE Fecha >= @FechaInicioDia AND Fecha < @FinExclusivoDia), 0);
+    CAST(
+        CAST(ISNULL((SELECT SUM(Monto) FROM dbo.Pagos WHERE Fecha >= @FechaInicioDia AND Fecha < @FinExclusivoDia), 0) AS DECIMAL(18, 2)) +
+        CAST(ISNULL((SELECT SUM(Precio) FROM dbo.Visitas WHERE Fecha >= @FechaInicioDia AND Fecha < @FinExclusivoDia), 0) AS DECIMAL(18, 2))
+    AS DECIMAL(18, 2));
 
 SELECT @TotalSemana =
-    ISNULL((SELECT SUM(Monto) FROM dbo.Pagos WHERE Fecha >= @Lunes AND Fecha < @FinExclusivoSemana), 0) +
-    ISNULL((SELECT SUM(Precio) FROM dbo.Visitas WHERE Fecha >= @Lunes AND Fecha < @FinExclusivoSemana), 0);
+    CAST(
+        CAST(ISNULL((SELECT SUM(Monto) FROM dbo.Pagos WHERE Fecha >= @Lunes AND Fecha < @FinExclusivoSemana), 0) AS DECIMAL(18, 2)) +
+        CAST(ISNULL((SELECT SUM(Precio) FROM dbo.Visitas WHERE Fecha >= @Lunes AND Fecha < @FinExclusivoSemana), 0) AS DECIMAL(18, 2))
+    AS DECIMAL(18, 2));
 
 SELECT @TotalMes =
-    ISNULL((SELECT SUM(Monto) FROM dbo.Pagos WHERE Fecha >= @InicioMes AND Fecha < @FinExclusivoMes), 0) +
-    ISNULL((SELECT SUM(Precio) FROM dbo.Visitas WHERE Fecha >= @InicioMes AND Fecha < @FinExclusivoMes), 0);
+    CAST(
+        CAST(ISNULL((SELECT SUM(Monto) FROM dbo.Pagos WHERE Fecha >= @InicioMes AND Fecha < @FinExclusivoMes), 0) AS DECIMAL(18, 2)) +
+        CAST(ISNULL((SELECT SUM(Precio) FROM dbo.Visitas WHERE Fecha >= @InicioMes AND Fecha < @FinExclusivoMes), 0) AS DECIMAL(18, 2))
+    AS DECIMAL(18, 2));
 
-SELECT @TotalEsperado = ISNULL(SUM(TotalEsperado), 0)
+SELECT @TotalEsperado = CAST(ISNULL(SUM(TotalEsperado), 0) AS DECIMAL(18, 2))
 FROM (
     SELECT m.Precio * COUNT(DISTINCT u.Id) AS TotalEsperado
     FROM dbo.Membresias m
@@ -240,16 +248,22 @@ DECLARE @GraficoSemanasMesSoloPagos DECIMAL(18,2);
 DECLARE @MensualAnualSoloPagos DECIMAL(18,2);
 
 SELECT @TotalSoloPagos =
-    ISNULL((SELECT SUM(Monto) FROM dbo.Pagos), 0) +
-    ISNULL((SELECT SUM(Precio) FROM dbo.Visitas), 0);
+    CAST(
+        CAST(ISNULL((SELECT SUM(Monto) FROM dbo.Pagos), 0) AS DECIMAL(18, 2)) +
+        CAST(ISNULL((SELECT SUM(Precio) FROM dbo.Visitas), 0) AS DECIMAL(18, 2))
+    AS DECIMAL(18, 2));
 
 SELECT @SemanaSoloPagos =
-    ISNULL((SELECT SUM(Monto) FROM dbo.Pagos WHERE Fecha >= '2025-12-29T00:00:00' AND Fecha < '2026-01-05T00:00:00'), 0) +
-    ISNULL((SELECT SUM(Precio) FROM dbo.Visitas WHERE Fecha >= '2025-12-29T00:00:00' AND Fecha < '2026-01-05T00:00:00'), 0);
+    CAST(
+        CAST(ISNULL((SELECT SUM(Monto) FROM dbo.Pagos WHERE Fecha >= '2025-12-29T00:00:00' AND Fecha < '2026-01-05T00:00:00'), 0) AS DECIMAL(18, 2)) +
+        CAST(ISNULL((SELECT SUM(Precio) FROM dbo.Visitas WHERE Fecha >= '2025-12-29T00:00:00' AND Fecha < '2026-01-05T00:00:00'), 0) AS DECIMAL(18, 2))
+    AS DECIMAL(18, 2));
 
 SELECT @MesSoloPagos =
-    ISNULL((SELECT SUM(Monto) FROM dbo.Pagos WHERE Fecha >= '2026-01-01T00:00:00' AND Fecha < '2026-02-01T00:00:00'), 0) +
-    ISNULL((SELECT SUM(Precio) FROM dbo.Visitas WHERE Fecha >= '2026-01-01T00:00:00' AND Fecha < '2026-02-01T00:00:00'), 0);
+    CAST(
+        CAST(ISNULL((SELECT SUM(Monto) FROM dbo.Pagos WHERE Fecha >= '2026-01-01T00:00:00' AND Fecha < '2026-02-01T00:00:00'), 0) AS DECIMAL(18, 2)) +
+        CAST(ISNULL((SELECT SUM(Precio) FROM dbo.Visitas WHERE Fecha >= '2026-01-01T00:00:00' AND Fecha < '2026-02-01T00:00:00'), 0) AS DECIMAL(18, 2))
+    AS DECIMAL(18, 2));
 
 WITH MovMes AS (
     SELECT
@@ -281,17 +295,85 @@ PRINT N'[PASS] Escenario 2: Solo Pagos devuelve 750.00 de forma consistente.';
 GO
 
 /*==============================================================================
-  ESCENARIO 3: Solo Visitas (Pagos vacía) - acumulados y gráficos reflejan visitas
+  ESCENARIO 3: Solo Visitas (Pagos vacía) con centavos significativos (45.57 y 0.01)
+  - Verifica que el segundo decimal NO se pierda al sumar Pagos + Visitas
+    (garantiza precisión y escala explícita DECIMAL(18, 2) en todas las tarjetas,
+     gráficos y detalle).
 ==============================================================================*/
-PRINT N'--- Escenario 3: Solo Visitas (Pagos vacía) ---';
+PRINT N'--- Escenario 3: Solo Visitas (Pagos vacía) con centavos 45.57 y 0.01 ---';
 
 DELETE FROM dbo.Pagos;
 
 INSERT INTO dbo.Visitas (nombre, fecha, precio)
 VALUES
-    (N'Visita Sintética 1', '2026-01-02T09:00:00', 80.00),
-    (N'Visita Sintética 2', '2026-01-04T23:59:59.997', 45.50);
+    (N'Visita Sintética Centavos 1', '2026-01-02T09:00:00', 45.57);
 
+DECLARE @TotalSoloVisita4557 DECIMAL(18,2);
+DECLARE @DiaSoloVisita4557 DECIMAL(18,2);
+DECLARE @SemanaSoloVisita4557 DECIMAL(18,2);
+DECLARE @MesSoloVisita4557 DECIMAL(18,2);
+DECLARE @EscalaTotal INT;
+DECLARE @GraficoSemana4557 DECIMAL(18,2);
+DECLARE @DetalleVisitas4557 DECIMAL(18,2);
+
+SELECT
+    @TotalSoloVisita4557 = TotalExpr,
+    @EscalaTotal = CAST(SQL_VARIANT_PROPERTY(TotalExpr, 'Scale') AS INT)
+FROM (
+    SELECT
+        CAST(
+            CAST(ISNULL((SELECT SUM(Monto) FROM dbo.Pagos), 0) AS DECIMAL(18, 2)) +
+            CAST(ISNULL((SELECT SUM(Precio) FROM dbo.Visitas), 0) AS DECIMAL(18, 2))
+        AS DECIMAL(18, 2)) AS TotalExpr
+) AS Calc;
+
+SELECT @DiaSoloVisita4557 =
+    CAST(
+        CAST(ISNULL((SELECT SUM(Monto) FROM dbo.Pagos WHERE Fecha >= '2026-01-02T00:00:00' AND Fecha < '2026-01-03T00:00:00'), 0) AS DECIMAL(18, 2)) +
+        CAST(ISNULL((SELECT SUM(Precio) FROM dbo.Visitas WHERE Fecha >= '2026-01-02T00:00:00' AND Fecha < '2026-01-03T00:00:00'), 0) AS DECIMAL(18, 2))
+    AS DECIMAL(18, 2));
+
+SELECT @SemanaSoloVisita4557 =
+    CAST(
+        CAST(ISNULL((SELECT SUM(Monto) FROM dbo.Pagos WHERE Fecha >= '2025-12-29T00:00:00' AND Fecha < '2026-01-05T00:00:00'), 0) AS DECIMAL(18, 2)) +
+        CAST(ISNULL((SELECT SUM(Precio) FROM dbo.Visitas WHERE Fecha >= '2025-12-29T00:00:00' AND Fecha < '2026-01-05T00:00:00'), 0) AS DECIMAL(18, 2))
+    AS DECIMAL(18, 2));
+
+SELECT @MesSoloVisita4557 =
+    CAST(
+        CAST(ISNULL((SELECT SUM(Monto) FROM dbo.Pagos WHERE Fecha >= '2026-01-01T00:00:00' AND Fecha < '2026-02-01T00:00:00'), 0) AS DECIMAL(18, 2)) +
+        CAST(ISNULL((SELECT SUM(Precio) FROM dbo.Visitas WHERE Fecha >= '2026-01-01T00:00:00' AND Fecha < '2026-02-01T00:00:00'), 0) AS DECIMAL(18, 2))
+    AS DECIMAL(18, 2));
+
+WITH MovSem4557 AS (
+    SELECT CONVERT(date, Fecha) AS FechaDia, Monto AS Importe
+    FROM dbo.Pagos WHERE Fecha >= '2025-12-29T00:00:00' AND Fecha < '2026-01-05T00:00:00'
+    UNION ALL
+    SELECT CONVERT(date, Fecha) AS FechaDia, Precio AS Importe
+    FROM dbo.Visitas WHERE Fecha >= '2025-12-29T00:00:00' AND Fecha < '2026-01-05T00:00:00'
+)
+SELECT @GraficoSemana4557 = ISNULL(SUM(Importe), 0) FROM MovSem4557;
+
+SELECT @DetalleVisitas4557 = ISNULL(SUM(v.Precio), 0)
+FROM dbo.Visitas v
+WHERE v.Fecha >= '2025-12-29T00:00:00' AND v.Fecha < '2026-01-05T00:00:00';
+
+IF @EscalaTotal <> 2
+   OR @TotalSoloVisita4557 <> 45.57
+   OR @DiaSoloVisita4557 <> 45.57
+   OR @SemanaSoloVisita4557 <> 45.57
+   OR @MesSoloVisita4557 <> 45.57
+   OR @GraficoSemana4557 <> 45.57
+   OR @DetalleVisitas4557 <> 45.57
+BEGIN
+    THROW 51003, N'FALLO Escenario 3a: Visita única de 45.57 con Pagos vacía debe conservar exactamente 45.57 y escala 2 en todas las tarjetas y gráficos.', 1;
+END;
+
+INSERT INTO dbo.Visitas (nombre, fecha, precio)
+VALUES
+    (N'Visita Sintética Centavos 2', '2026-01-04T23:59:59.997', 0.01);
+
+DECLARE @DiaSoloVisita001 DECIMAL(18,2);
 DECLARE @TotalSoloVisitas DECIMAL(18,2);
 DECLARE @SemanaSoloVisitas DECIMAL(18,2);
 DECLARE @MesSoloVisitas DECIMAL(18,2);
@@ -301,17 +383,29 @@ DECLARE @MensualAnualSoloVisitas DECIMAL(18,2);
 DECLARE @DetalleVisitas DECIMAL(18,2);
 DECLARE @DetalleVisitasCount INT;
 
+SELECT @DiaSoloVisita001 =
+    CAST(
+        CAST(ISNULL((SELECT SUM(Monto) FROM dbo.Pagos WHERE Fecha >= '2026-01-04T00:00:00' AND Fecha < '2026-01-05T00:00:00'), 0) AS DECIMAL(18, 2)) +
+        CAST(ISNULL((SELECT SUM(Precio) FROM dbo.Visitas WHERE Fecha >= '2026-01-04T00:00:00' AND Fecha < '2026-01-05T00:00:00'), 0) AS DECIMAL(18, 2))
+    AS DECIMAL(18, 2));
+
 SELECT @TotalSoloVisitas =
-    ISNULL((SELECT SUM(Monto) FROM dbo.Pagos), 0) +
-    ISNULL((SELECT SUM(Precio) FROM dbo.Visitas), 0);
+    CAST(
+        CAST(ISNULL((SELECT SUM(Monto) FROM dbo.Pagos), 0) AS DECIMAL(18, 2)) +
+        CAST(ISNULL((SELECT SUM(Precio) FROM dbo.Visitas), 0) AS DECIMAL(18, 2))
+    AS DECIMAL(18, 2));
 
 SELECT @SemanaSoloVisitas =
-    ISNULL((SELECT SUM(Monto) FROM dbo.Pagos WHERE Fecha >= '2025-12-29T00:00:00' AND Fecha < '2026-01-05T00:00:00'), 0) +
-    ISNULL((SELECT SUM(Precio) FROM dbo.Visitas WHERE Fecha >= '2025-12-29T00:00:00' AND Fecha < '2026-01-05T00:00:00'), 0);
+    CAST(
+        CAST(ISNULL((SELECT SUM(Monto) FROM dbo.Pagos WHERE Fecha >= '2025-12-29T00:00:00' AND Fecha < '2026-01-05T00:00:00'), 0) AS DECIMAL(18, 2)) +
+        CAST(ISNULL((SELECT SUM(Precio) FROM dbo.Visitas WHERE Fecha >= '2025-12-29T00:00:00' AND Fecha < '2026-01-05T00:00:00'), 0) AS DECIMAL(18, 2))
+    AS DECIMAL(18, 2));
 
 SELECT @MesSoloVisitas =
-    ISNULL((SELECT SUM(Monto) FROM dbo.Pagos WHERE Fecha >= '2026-01-01T00:00:00' AND Fecha < '2026-02-01T00:00:00'), 0) +
-    ISNULL((SELECT SUM(Precio) FROM dbo.Visitas WHERE Fecha >= '2026-01-01T00:00:00' AND Fecha < '2026-02-01T00:00:00'), 0);
+    CAST(
+        CAST(ISNULL((SELECT SUM(Monto) FROM dbo.Pagos WHERE Fecha >= '2026-01-01T00:00:00' AND Fecha < '2026-02-01T00:00:00'), 0) AS DECIMAL(18, 2)) +
+        CAST(ISNULL((SELECT SUM(Precio) FROM dbo.Visitas WHERE Fecha >= '2026-01-01T00:00:00' AND Fecha < '2026-02-01T00:00:00'), 0) AS DECIMAL(18, 2))
+    AS DECIMAL(18, 2));
 
 WITH MovSem AS (
     SELECT CONVERT(date, Fecha) AS FechaDia, Monto AS Importe
@@ -346,14 +440,15 @@ SELECT @DetalleVisitas = ISNULL(SUM(v.Precio), 0), @DetalleVisitasCount = COUNT(
 FROM dbo.Visitas v
 WHERE v.Fecha >= '2025-12-29T00:00:00' AND v.Fecha < '2026-01-05T00:00:00';
 
-IF @TotalSoloVisitas <> 125.50 OR @SemanaSoloVisitas <> 125.50 OR @MesSoloVisitas <> 125.50
-   OR @GraficoSemanaSoloVisitas <> 125.50 OR @GraficoSemanasMesSoloVisitas <> 125.50
-   OR @MensualAnualSoloVisitas <> 125.50 OR @DetalleVisitas <> 125.50 OR @DetalleVisitasCount <> 2
+IF @DiaSoloVisita001 <> 0.01
+   OR @TotalSoloVisitas <> 45.58 OR @SemanaSoloVisitas <> 45.58 OR @MesSoloVisitas <> 45.58
+   OR @GraficoSemanaSoloVisitas <> 45.58 OR @GraficoSemanasMesSoloVisitas <> 45.58
+   OR @MensualAnualSoloVisitas <> 45.58 OR @DetalleVisitas <> 45.58 OR @DetalleVisitasCount <> 2
 BEGIN
-    THROW 51003, N'FALLO Escenario 3: Con solo Visitas y Pagos vacía todos los totales y gráficos deben sumar 125.50.', 1;
+    THROW 51003, N'FALLO Escenario 3b: Con visitas 45.57 + 0.01 y Pagos vacía el día 04/01 debe ser 0.01 y todos los totales/gráficos 45.58.', 1;
 END;
 
-PRINT N'[PASS] Escenario 3: Solo Visitas devuelve 125.50 en tarjetas, gráficos y detalle.';
+PRINT N'[PASS] Escenario 3: Solo Visitas preserva el segundo decimal (45.57, 0.01 y acumulado 45.58 con escala 2) en tarjetas, gráficos y detalle.';
 GO
 
 /*==============================================================================
@@ -420,8 +515,10 @@ BEGIN
     DECLARE @SumaMensualPorAnio DECIMAL(18,2);
 
     SELECT @TarjetaSemana =
-        ISNULL((SELECT SUM(Monto) FROM dbo.Pagos WHERE Fecha >= @LunesCruce AND Fecha < @FinExclSemanaCruce), 0) +
-        ISNULL((SELECT SUM(Precio) FROM dbo.Visitas WHERE Fecha >= @LunesCruce AND Fecha < @FinExclSemanaCruce), 0);
+        CAST(
+            CAST(ISNULL((SELECT SUM(Monto) FROM dbo.Pagos WHERE Fecha >= @LunesCruce AND Fecha < @FinExclSemanaCruce), 0) AS DECIMAL(18, 2)) +
+            CAST(ISNULL((SELECT SUM(Precio) FROM dbo.Visitas WHERE Fecha >= @LunesCruce AND Fecha < @FinExclSemanaCruce), 0) AS DECIMAL(18, 2))
+        AS DECIMAL(18, 2));
 
     WITH MovSem AS (
         SELECT CONVERT(date, Fecha) AS FechaDia, Monto AS Importe
@@ -447,16 +544,22 @@ BEGIN
     WHERE v.Fecha >= @LunesCruce AND v.Fecha < @FinExclSemanaCruce;
 
     SELECT @TarjetaDia31Dic =
-        ISNULL((SELECT SUM(Monto) FROM dbo.Pagos WHERE Fecha >= '2025-12-31T00:00:00' AND Fecha < '2026-01-01T00:00:00'), 0) +
-        ISNULL((SELECT SUM(Precio) FROM dbo.Visitas WHERE Fecha >= '2025-12-31T00:00:00' AND Fecha < '2026-01-01T00:00:00'), 0);
+        CAST(
+            CAST(ISNULL((SELECT SUM(Monto) FROM dbo.Pagos WHERE Fecha >= '2025-12-31T00:00:00' AND Fecha < '2026-01-01T00:00:00'), 0) AS DECIMAL(18, 2)) +
+            CAST(ISNULL((SELECT SUM(Precio) FROM dbo.Visitas WHERE Fecha >= '2025-12-31T00:00:00' AND Fecha < '2026-01-01T00:00:00'), 0) AS DECIMAL(18, 2))
+        AS DECIMAL(18, 2));
 
     SELECT @TarjetaDia01Ene =
-        ISNULL((SELECT SUM(Monto) FROM dbo.Pagos WHERE Fecha >= '2026-01-01T00:00:00' AND Fecha < '2026-01-02T00:00:00'), 0) +
-        ISNULL((SELECT SUM(Precio) FROM dbo.Visitas WHERE Fecha >= '2026-01-01T00:00:00' AND Fecha < '2026-01-02T00:00:00'), 0);
+        CAST(
+            CAST(ISNULL((SELECT SUM(Monto) FROM dbo.Pagos WHERE Fecha >= '2026-01-01T00:00:00' AND Fecha < '2026-01-02T00:00:00'), 0) AS DECIMAL(18, 2)) +
+            CAST(ISNULL((SELECT SUM(Precio) FROM dbo.Visitas WHERE Fecha >= '2026-01-01T00:00:00' AND Fecha < '2026-01-02T00:00:00'), 0) AS DECIMAL(18, 2))
+        AS DECIMAL(18, 2));
 
     SELECT @TarjetaMesEne =
-        ISNULL((SELECT SUM(Monto) FROM dbo.Pagos WHERE Fecha >= @InicioEne AND Fecha < @FinExclEne), 0) +
-        ISNULL((SELECT SUM(Precio) FROM dbo.Visitas WHERE Fecha >= @InicioEne AND Fecha < @FinExclEne), 0);
+        CAST(
+            CAST(ISNULL((SELECT SUM(Monto) FROM dbo.Pagos WHERE Fecha >= @InicioEne AND Fecha < @FinExclEne), 0) AS DECIMAL(18, 2)) +
+            CAST(ISNULL((SELECT SUM(Precio) FROM dbo.Visitas WHERE Fecha >= @InicioEne AND Fecha < @FinExclEne), 0) AS DECIMAL(18, 2))
+        AS DECIMAL(18, 2));
 
     WITH MovEne AS (
         SELECT
@@ -481,8 +584,10 @@ BEGIN
     FROM SemEne;
 
     SELECT @TotalAcumulado =
-        ISNULL((SELECT SUM(Monto) FROM dbo.Pagos), 0) +
-        ISNULL((SELECT SUM(Precio) FROM dbo.Visitas), 0);
+        CAST(
+            CAST(ISNULL((SELECT SUM(Monto) FROM dbo.Pagos), 0) AS DECIMAL(18, 2)) +
+            CAST(ISNULL((SELECT SUM(Precio) FROM dbo.Visitas), 0) AS DECIMAL(18, 2))
+        AS DECIMAL(18, 2));
 
     WITH MovAnio AS (
         SELECT YEAR(Fecha) AS Anio, MONTH(Fecha) AS Mes, Monto AS Importe FROM dbo.Pagos
@@ -606,8 +711,10 @@ FROM (
 ) AS PagosRange;
 
 SELECT @TotalGlobalConRetirados =
-    ISNULL((SELECT SUM(Monto) FROM dbo.Pagos), 0) +
-    ISNULL((SELECT SUM(Precio) FROM dbo.Visitas), 0);
+    CAST(
+        CAST(ISNULL((SELECT SUM(Monto) FROM dbo.Pagos), 0) AS DECIMAL(18, 2)) +
+        CAST(ISNULL((SELECT SUM(Precio) FROM dbo.Visitas), 0) AS DECIMAL(18, 2))
+    AS DECIMAL(18, 2));
 
 SELECT @RecientesConRetiradoSin = COUNT(*)
 FROM (

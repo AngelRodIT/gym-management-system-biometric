@@ -71,6 +71,31 @@ if ($allFilesExist) {
     Assert-Check "ObtenerTotal protege con ISNULL ambos acumulados" $totalUsesIsNull `
         $(if ($totalUsesIsNull) { "ObtenerTotal envuelve Pagos y Visitas con ISNULL(..., 0)" } else { "ObtenerTotal puede devolver 0 si alguna tabla está vacía" })
 
+    # 1b. Todas las sumas combinadas Pagos + Visitas preservan escala DECIMAL(18, 2) (evita truncado SQL decimal(38,2)+decimal(38,2)->decimal(38,1))
+    $metodosSumaCombinada = @(
+        @{ Nombre = "ObtenerTotal"; Patron = 'public\s+decimal\s+ObtenerTotal\s*\(\)\s*\{([\s\S]*?)return\s+total;' },
+        @{ Nombre = "ObtenerTotalDias"; Patron = 'public\s+decimal\s+ObtenerTotalDias\s*\(\s*DateTime\s+fechaReferencia\s*\)\s*\{([\s\S]*?)return\s+total;' },
+        @{ Nombre = "ObtenerTotalSemana"; Patron = 'public\s+decimal\s+ObtenerTotalSemana\s*\(\s*DateTime\s+fechaReferencia\s*\)\s*\{([\s\S]*?)return\s+total;' },
+        @{ Nombre = "ObtenerTotalMes"; Patron = 'public\s+decimal\s+ObtenerTotalMes\s*\(\s*DateTime\s+fechaReferencia\s*\)\s*\{([\s\S]*?)return\s+total;' }
+    )
+    $fallosEscala = @()
+    foreach ($mInfo in $metodosSumaCombinada) {
+        $mMatch = [regex]::Match($pagosConexionText, $mInfo.Patron)
+        if (-not $mMatch.Success) {
+            $fallosEscala += "$($mInfo.Nombre) no encontrado"
+            continue
+        }
+        $cuerpo = $mMatch.Groups[1].Value
+        $tieneCastPagos = $cuerpo -match 'CAST\s*\(\s*ISNULL\s*\(\s*\(\s*SELECT\s+SUM\s*\(\s*Monto\s*\)[\s\S]*?\)\s*,\s*0\s*\)\s*AS\s+DECIMAL\s*\(\s*18\s*,\s*2\s*\)\s*\)'
+        $tieneCastVisitas = $cuerpo -match 'CAST\s*\(\s*ISNULL\s*\(\s*\(\s*SELECT\s+SUM\s*\(\s*Precio\s*\)[\s\S]*?\)\s*,\s*0\s*\)\s*AS\s+DECIMAL\s*\(\s*18\s*,\s*2\s*\)\s*\)'
+        $tieneCastTotal = $cuerpo -match 'AS\s+DECIMAL\s*\(\s*18\s*,\s*2\s*\)\s*\)\s*AS\s+Total'
+        if (-not ($tieneCastPagos -and $tieneCastVisitas -and $tieneCastTotal)) {
+            $fallosEscala += $mInfo.Nombre
+        }
+    }
+    Assert-Check "Sumas Pagos + Visitas preservan escala DECIMAL(18, 2) en todas las tarjetas" ($fallosEscala.Count -eq 0) `
+        $(if ($fallosEscala.Count -eq 0) { "ObtenerTotal, ObtenerTotalDias, ObtenerTotalSemana y ObtenerTotalMes convierten ambos subtotales y el total a DECIMAL(18, 2)" } else { "Posible pérdida de segundo decimal en: $($fallosEscala -join ', ')" })
+
     # 2. Sin DATEPART(WEEK ni SET LANGUAGE en Pagos_conexion
     $noDatepartWeek = -not ($pagosConexionText -match 'DATEPART\s*\(\s*WEEK')
     Assert-Check "Pagos_conexion sin DATEPART(WEEK)" $noDatepartWeek `
@@ -156,6 +181,12 @@ if ($allFilesExist) {
     }
     Assert-Check "verify-ingresos-reportes.sql UTF-8 estricto sin bytes NUL" ((-not $hasNul) -and $utf8Ok) `
         $(if ((-not $hasNul) -and $utf8Ok) { "Script SQL en UTF-8 estricto sin bytes NUL" } else { "Problema de codificación en verify-ingresos-reportes.sql" })
+
+    # 12. verify-ingresos-reportes.sql valida centavos significativos (45.57 y 0.01) y escala 2
+    $verifySqlText = Get-Content -LiteralPath $verifySqlPath -Raw
+    $cubreCentavos = ($verifySqlText -match '45\.57') -and ($verifySqlText -match '0\.01') -and ($verifySqlText -match '45\.58') -and ($verifySqlText -match "SQL_VARIANT_PROPERTY\s*\([^)]*,\s*'Scale'\)")
+    Assert-Check "verify-ingresos-reportes.sql valida preservación del segundo decimal (45.57 y 0.01)" $cubreCentavos `
+        $(if ($cubreCentavos) { "Escenario 3 comprueba 45.57, 0.01, 45.58 y SQL_VARIANT_PROPERTY Scale = 2" } else { "Falta cobertura de centavos significativos en verify-ingresos-reportes.sql" })
 }
 
 # ---------------------------------------------------------

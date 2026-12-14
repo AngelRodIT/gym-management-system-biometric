@@ -212,7 +212,7 @@ namespace Gym_System.Core
             {
                 conn.Open();
                 using (SqlCommand cmd = new SqlCommand(@"
-                    SELECT ISNULL(SUM(TotalEsperado), 0) AS Total
+                    SELECT CAST(ISNULL(SUM(TotalEsperado), 0) AS DECIMAL(18, 2)) AS Total
                     FROM (
                         SELECT
                             m.Precio * COUNT(DISTINCT u.Id) AS TotalEsperado
@@ -492,7 +492,7 @@ namespace Gym_System.Core
             return lista;
         }
 
-        // 8. Total histórico acumulado (Pagos + Visitas, seguro ante tablas vacías)
+        // 8. Total histórico acumulado (Pagos + Visitas, seguro ante tablas vacías y preserva escala DECIMAL(18, 2))
         public decimal ObtenerTotal()
         {
             decimal total = 0m;
@@ -502,8 +502,10 @@ namespace Gym_System.Core
                 conn.Open();
                 using (SqlCommand cmd = new SqlCommand(@"
                     SELECT
-                        ISNULL((SELECT SUM(Monto) FROM Pagos), 0) +
-                        ISNULL((SELECT SUM(Precio) FROM Visitas), 0) AS Total;
+                        CAST(
+                            CAST(ISNULL((SELECT SUM(Monto) FROM Pagos), 0) AS DECIMAL(18, 2)) +
+                            CAST(ISNULL((SELECT SUM(Precio) FROM Visitas), 0) AS DECIMAL(18, 2))
+                        AS DECIMAL(18, 2)) AS Total;
                 ", conn))
                 {
                     object result = cmd.ExecuteScalar();
@@ -517,7 +519,7 @@ namespace Gym_System.Core
             return total;
         }
 
-        // 9. Total de ingresos del día (Pagos + Visitas, rango semiabierto [Inicio, FinExclusivo))
+        // 9. Total de ingresos del día (Pagos + Visitas, rango semiabierto [Inicio, FinExclusivo), preserva escala DECIMAL(18, 2))
         public decimal ObtenerTotalDias()
         {
             return ObtenerTotalDias(DateTime.Today);
@@ -533,9 +535,10 @@ namespace Gym_System.Core
                 conn.Open();
                 using (SqlCommand cmd = new SqlCommand(@"
                     SELECT
-                        ISNULL((SELECT SUM(Monto) FROM Pagos WHERE Fecha >= @FechaInicio AND Fecha < @FinExclusivo), 0) +
-                        ISNULL((SELECT SUM(Precio) FROM Visitas WHERE Fecha >= @FechaInicio AND Fecha < @FinExclusivo), 0)
-                    AS Total;
+                        CAST(
+                            CAST(ISNULL((SELECT SUM(Monto) FROM Pagos WHERE Fecha >= @FechaInicio AND Fecha < @FinExclusivo), 0) AS DECIMAL(18, 2)) +
+                            CAST(ISNULL((SELECT SUM(Precio) FROM Visitas WHERE Fecha >= @FechaInicio AND Fecha < @FinExclusivo), 0) AS DECIMAL(18, 2))
+                        AS DECIMAL(18, 2)) AS Total;
                 ", conn))
                 {
                     cmd.Parameters.Add("@FechaInicio", SqlDbType.DateTime).Value = rangoDia.Inicio;
@@ -552,7 +555,7 @@ namespace Gym_System.Core
             return total;
         }
 
-        // 10. Total de ingresos de la semana actual (Lunes-Domingo, mismo rango que ObtenerPagosSemanaActual)
+        // 10. Total de ingresos de la semana actual (Lunes-Domingo, mismo rango que ObtenerPagosSemanaActual, preserva escala DECIMAL(18, 2))
         public decimal ObtenerTotalSemana()
         {
             return ObtenerTotalSemana(DateTime.Today);
@@ -568,9 +571,10 @@ namespace Gym_System.Core
                 conn.Open();
                 using (SqlCommand cmd = new SqlCommand(@"
                     SELECT
-                        ISNULL((SELECT SUM(Monto) FROM Pagos WHERE Fecha >= @Lunes AND Fecha < @FinExclusivo), 0) +
-                        ISNULL((SELECT SUM(Precio) FROM Visitas WHERE Fecha >= @Lunes AND Fecha < @FinExclusivo), 0)
-                    AS Total;
+                        CAST(
+                            CAST(ISNULL((SELECT SUM(Monto) FROM Pagos WHERE Fecha >= @Lunes AND Fecha < @FinExclusivo), 0) AS DECIMAL(18, 2)) +
+                            CAST(ISNULL((SELECT SUM(Precio) FROM Visitas WHERE Fecha >= @Lunes AND Fecha < @FinExclusivo), 0) AS DECIMAL(18, 2))
+                        AS DECIMAL(18, 2)) AS Total;
                 ", conn))
                 {
                     cmd.Parameters.Add("@Lunes", SqlDbType.DateTime).Value = rangoSemana.Lunes;
@@ -587,7 +591,7 @@ namespace Gym_System.Core
             return total;
         }
 
-        // 11. Total de ingresos del mes actual (Pagos + Visitas, mismo rango que ObtenerPagosPorSemanaDelMesActual)
+        // 11. Total de ingresos del mes actual (Pagos + Visitas, mismo rango que ObtenerPagosPorSemanaDelMesActual, preserva escala DECIMAL(18, 2))
         public decimal ObtenerTotalMes()
         {
             return ObtenerTotalMes(DateTime.Today);
@@ -603,9 +607,10 @@ namespace Gym_System.Core
                 conn.Open();
                 using (SqlCommand cmd = new SqlCommand(@"
                     SELECT
-                        ISNULL((SELECT SUM(Monto) FROM Pagos WHERE Fecha >= @FechaInicio AND Fecha < @FechaFinExclusivo), 0) +
-                        ISNULL((SELECT SUM(Precio) FROM Visitas WHERE Fecha >= @FechaInicio AND Fecha < @FechaFinExclusivo), 0)
-                    AS Total;
+                        CAST(
+                            CAST(ISNULL((SELECT SUM(Monto) FROM Pagos WHERE Fecha >= @FechaInicio AND Fecha < @FechaFinExclusivo), 0) AS DECIMAL(18, 2)) +
+                            CAST(ISNULL((SELECT SUM(Precio) FROM Visitas WHERE Fecha >= @FechaInicio AND Fecha < @FechaFinExclusivo), 0) AS DECIMAL(18, 2))
+                        AS DECIMAL(18, 2)) AS Total;
                 ", conn))
                 {
                     cmd.Parameters.Add("@FechaInicio", SqlDbType.DateTime).Value = rangoMes.InicioMes;
