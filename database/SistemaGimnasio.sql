@@ -42,7 +42,16 @@ CREATE TABLE dbo.Membresias
 
     precio DECIMAL(10,2) NOT NULL,
 
-    unidadDuracion NVARCHAR(20) NOT NULL
+    unidadDuracion NVARCHAR(20) NOT NULL,
+
+    activa BIT NOT NULL
+        CONSTRAINT DF_Membresias_Activa
+        DEFAULT (1),
+
+    fechaRetiro DATETIME NULL,
+
+    CONSTRAINT CK_Membresias_Activa_FechaRetiro
+        CHECK (activa = 0 OR fechaRetiro IS NULL)
 );
 GO
 
@@ -129,5 +138,5 @@ ALTER TABLE dbo.Pagos
 ADD CONSTRAINT FK_Pago_Membresia
 FOREIGN KEY(IdMembresia)
 REFERENCES dbo.Membresias(id)
-ON DELETE CASCADE;
+ON DELETE NO ACTION;
 GO

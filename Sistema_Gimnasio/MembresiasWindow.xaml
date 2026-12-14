@@ -11,10 +11,19 @@
              d:DesignHeight="500" d:DesignWidth="800">
     <UserControl.Resources>
         <BooleanToVisibilityConverter x:Key="BoolToVis"/>
+        <Style x:Key="gridRetireButton" TargetType="Button" BasedOn="{StaticResource gridRemoveButton}">
+            <Style.Triggers>
+                <Trigger Property="IsEnabled" Value="False">
+                    <Setter Property="Background" Value="#9CA3AF"/>
+                    <Setter Property="BorderBrush" Value="#6B7280"/>
+                    <Setter Property="Opacity" Value="0.6"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
     </UserControl.Resources>
 
     <!--Seccion Principal-->
-    <Grid  Background="White" Grid.Column="1" Margin="0,20,-47,10" Grid.Row="1">
+    <Grid Background="White" Grid.Column="1" Margin="0,20,-47,10" Grid.Row="1">
         <Grid.ColumnDefinitions>
             <ColumnDefinition Width="51*"/>
             <ColumnDefinition Width="26*"/>
@@ -24,11 +33,25 @@
             <RowDefinition Height="auto" MinHeight="55" />
             <RowDefinition Height="auto" />
             <RowDefinition Height="352*" MinHeight="300" />
-
         </Grid.RowDefinitions>
         <!--Titulo de la pagina-->
         <TextBlock Text="Membresias" Grid.Row="0" Grid.Column="0" FontSize="32" FontWeight="Bold" Margin="10,4,0,17"
                    HorizontalAlignment="Left" Foreground="Black" Width="200"/>
+
+        <!--Nota operativa sobre retiro de planes y filtro de visibilidad-->
+        <StackPanel Grid.Row="1" Grid.Column="0" Margin="28,0,32,6" Orientation="Vertical">
+            <TextBlock Text="Retirar un plan lo oculta de los cobros nuevos y conserva pagos, montos y vigencias de los socios actuales."
+                       Foreground="#4B5563"
+                       FontSize="12"
+                       TextWrapping="Wrap"/>
+            <CheckBox x:Name="chkMostrarRetiradas"
+                      Content="Mostrar planes retirados"
+                      IsChecked="True"
+                      Margin="0,6,0,0"
+                      Checked="chkMostrarRetiradas_Changed"
+                      Unchecked="chkMostrarRetiradas_Changed"/>
+        </StackPanel>
+
         <Button x:Name="addButton" Style="{StaticResource addButton}" Height="35" Margin="0,192,0,0" VerticalAlignment="Top" Click="addButton_Click" HorizontalAlignment="Left" Grid.Row="3" Grid.Column="1" Width="150">
             <StackPanel Orientation="Horizontal">
                 <Icon:PackIconMaterial Kind="Plus" VerticalAlignment="Center" Width="11" Height="11" Margin="0 1 8 0"/>
@@ -36,21 +59,21 @@
             </StackPanel>
         </Button>
 
-        <!--Miembros datagrid  ColumnHeaderStyle="{DynamicResource DataGridColumnHeaderStyle1}" -->
-        <DataGrid     
-               AutoGenerateColumns="False"
-                Style="{DynamicResource DataGridStyle1}" 
-                CellStyle="{DynamicResource DataGridCellStyle1}" 
+        <!--Catalogo de membresias-->
+        <DataGrid
+                AutoGenerateColumns="False"
+                Style="{DynamicResource DataGridStyle1}"
+                CellStyle="{DynamicResource DataGridCellStyle1}"
                 RowStyle="{DynamicResource DataGridRowStyle1}"
                 Grid.Row="3"
                 MinHeight="200"
                 MaxWidth="700"
-                x:Name="membershipsDataGrid" 
-                SelectionChanged="membershipsDataGrid_SelectionChanged" 
-                Margin="28,16,32,-11" 
+                x:Name="membershipsDataGrid"
+                SelectionChanged="membershipsDataGrid_SelectionChanged"
+                Margin="28,16,32,-11"
                 RenderTransformOrigin="0.5,0.5"
-                ColumnWidth="*" 
-                HeadersVisibility="Column" 
+                ColumnWidth="*"
+                HeadersVisibility="Column"
                 HorizontalScrollBarVisibility="Auto"
                 CanUserAddRows="False">
             <DataGrid.RenderTransform>
@@ -74,10 +97,10 @@
                         <DataTemplate>
                             <StackPanel Orientation="Horizontal">
                                 <Border Width="25" Height="25" CornerRadius="50" Margin="0 0 10 0" Background="red">
-                                    <TextBlock Text = "..."
-                                               VerticalAlignment="Center" 
-                                               HorizontalAlignment="Center" 
-                                               Foreground="White" 
+                                    <TextBlock Text="..."
+                                               VerticalAlignment="Center"
+                                               HorizontalAlignment="Center"
+                                               Foreground="White"
                                                Margin="0 0 0 1"
                                                />
                                 </Border>
@@ -87,30 +110,36 @@
                     </DataGridTemplateColumn.CellTemplate>
                 </DataGridTemplateColumn>
                 <DataGridTextColumn Header="Duración" IsReadOnly="True" CanUserResize="False" Width="auto" Binding="{Binding Duracion}" />
-                <DataGridTextColumn Header="Duración" IsReadOnly="True" CanUserResize="False" Width="auto" Binding="{Binding UnidadDuracion}" />
+                <DataGridTextColumn Header="Unidad" IsReadOnly="True" CanUserResize="False" Width="auto" Binding="{Binding UnidadDuracion}" />
                 <DataGridTextColumn Header="Precio" IsReadOnly="True" CanUserResize="False" Width="auto" Binding="{Binding Precio}"/>
-                <DataGridTemplateColumn Header="Opciones" IsReadOnly="True" Width="*">
+                <DataGridTextColumn Header="Estado" IsReadOnly="True" CanUserResize="False" Width="auto" Binding="{Binding Estado}"/>
+                <DataGridTemplateColumn Header="Opciones" IsReadOnly="True" Width="auto">
                     <DataGridTemplateColumn.CellTemplate>
                         <DataTemplate>
                             <StackPanel Orientation="Horizontal">
-                                <Button x:Name="editButton" Style="{StaticResource gridEditButton}" Click="editButton_Click">
-                                    <Icon:PackIconMaterial Kind="PencilOutline " Style="{StaticResource gridButtonIcon}"/>
+                                <Button x:Name="editButton" Style="{StaticResource gridEditButton}" Click="editButton_Click" ToolTip="Editar membresía" Margin="0,0,6,0">
+                                    <Icon:PackIconMaterial Kind="PencilOutline" Style="{StaticResource gridButtonIcon}"/>
                                 </Button>
-                                <Button x:Name="trashButton" Style="{StaticResource gridRemoveButton}" Click="trashButton_Click">
-                                    <Icon:PackIconMaterial Kind="TrashCanOutline" Style="{StaticResource gridButtonIcon}"/>
+                                <Button x:Name="retireButton"
+                                        Style="{StaticResource gridRetireButton}"
+                                        Click="retireButton_Click"
+                                        IsEnabled="{Binding activa}"
+                                        ToolTip="Retirar plan de cobros nuevos sin eliminar pagos ni vigencias">
+                                    <StackPanel Orientation="Horizontal">
+                                        <Icon:PackIconMaterial Kind="Archive" Style="{StaticResource gridButtonIcon}"/>
+                                        <TextBlock Text="Retirar" Margin="4,0,0,0" VerticalAlignment="Center" FontSize="11"/>
+                                    </StackPanel>
                                 </Button>
-
                             </StackPanel>
                         </DataTemplate>
                     </DataGridTemplateColumn.CellTemplate>
                 </DataGridTemplateColumn>
-
             </DataGrid.Columns>
         </DataGrid>
-        <!--Selector de paginas-->
-        <Border HorizontalAlignment="Left" Height="177" Margin="0,10,0,0" 
-                Grid.Row="3" VerticalAlignment="Top" 
-                Width="250" Grid.Column="1" 
+        <!--Panel de alta de plan-->
+        <Border HorizontalAlignment="Left" Height="177" Margin="0,10,0,0"
+                Grid.Row="3" VerticalAlignment="Top"
+                Width="250" Grid.Column="1"
                 Background="#465C2E"
                 CornerRadius="10">
             <Grid>
@@ -127,9 +156,9 @@
                 </Grid.ColumnDefinitions>
 
                 <!-- Titulo del grid -->
-                <TextBlock Text="Introducir nueva Membresia: "  
-                      HorizontalAlignment="Center" Margin="0,0,0,10" 
-                      Grid.Row="0" FontWeight="SemiBold"  />
+                <TextBlock Text="Introducir nueva Membresia: "
+                      HorizontalAlignment="Center" Margin="0,0,0,10"
+                      Grid.Row="0" FontWeight="SemiBold" />
                 <!-- Fixed Rectangle with TextBlock -->
                 <Grid Grid.Row="1" Width="250" Height="50">
                     <Grid.ColumnDefinitions>
@@ -137,13 +166,13 @@
                         <ColumnDefinition Width="229*"/>
                     </Grid.ColumnDefinitions>
                     <TextBlock Text="Nombre:" HorizontalAlignment="Left" VerticalAlignment="Center" FontWeight="SemiBold" Grid.ColumnSpan="2"/>
-                    <TextBox x:Name="txtNombre" HorizontalAlignment="Left" 
+                    <TextBox x:Name="txtNombre" HorizontalAlignment="Left"
                              Width="190" Foreground="Black" Style="{DynamicResource textbox}" Grid.Column="1" Margin="39,0,0,0"/>
                 </Grid>
                 <Grid Grid.Row="2" Width="250" Height="50">
                     <TextBlock Text="Duracion:" HorizontalAlignment="Left" VerticalAlignment="Center" FontWeight="SemiBold"/>
-                    <TextBox x:Name="txtDuracion"  HorizontalAlignment="Left"
-                 Width="116"  Foreground="Black" Style="{DynamicResource textbox}" Margin="61,0,0,0"/>
+                    <TextBox x:Name="txtDuracion" HorizontalAlignment="Left"
+                 Width="116" Foreground="Black" Style="{DynamicResource textbox}" Margin="61,0,0,0"/>
                 </Grid>
                 <ComboBox x:Name="cbUnidadTiempo" Width="50" Height="20" Margin="5" Grid.Row="2" HorizontalAlignment="Right">
                     <ComboBoxItem Content="Días" IsSelected="True"/>
@@ -151,12 +180,10 @@
                 </ComboBox>
                 <Grid Grid.Row="3" Width="250" Height="50">
                     <TextBlock Text="Precio:" HorizontalAlignment="Left" VerticalAlignment="Center" FontWeight="SemiBold"/>
-                    <TextBox x:Name="txtPrecio" HorizontalAlignment="Right" VerticalAlignment="Center " 
+                    <TextBox x:Name="txtPrecio" HorizontalAlignment="Right" VerticalAlignment="Center"
                  Width="190" Foreground="Black" Style="{DynamicResource textbox}"/>
                 </Grid>
                 <Separator Grid.Row="4" Background="#465C2E" Margin="0,0,10,0" />
-
-
             </Grid>
         </Border>
     </Grid>

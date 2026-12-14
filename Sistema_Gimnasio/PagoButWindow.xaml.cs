@@ -25,7 +25,7 @@ namespace Sistema_Gimnasio
             try
             {
                 Membresias_conexion conexion = new Membresias_conexion();
-                List<Membresias_agregar> membresias = conexion.ObtenerMembresias();
+                List<Membresias_agregar> membresias = conexion.ObtenerMembresiasActivas();
                 cmbMembresias.ItemsSource = membresias;
                 cmbMembresias.DisplayMemberPath = "Nombre";
                 cmbMembresias.SelectedValuePath = "id";
@@ -68,7 +68,8 @@ namespace Sistema_Gimnasio
                     }
                     else
                     {
-                        MessageBox.Show("Error al registrar el pago.", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                        MessageBox.Show("No se pudo registrar el pago. Verifica que el socio exista y que el plan seleccionado siga activo.", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                        CargarComboMembresias();
                     }
                 }
                 catch (Exception ex)

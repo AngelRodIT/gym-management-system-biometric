@@ -214,13 +214,13 @@ namespace Gym_System.Core
                             return false;
                         }
 
-                        // 2. Consultar duración, unidad y precio de la membresía bajo la transacción
+                        // 2. Consultar duración, unidad y precio de la membresía activa bajo la transacción
                         int duracion = 0;
                         string unidadDuracion = "Meses";
                         decimal precioMembresia = 0;
                         bool membresiaExiste = false;
 
-                        string queryMembresia = "SELECT Duracion, UnidadDuracion, Precio FROM Membresias WHERE Id = @IdMembresia";
+                        string queryMembresia = "SELECT Duracion, UnidadDuracion, Precio FROM Membresias WITH (UPDLOCK, ROWLOCK) WHERE Id = @IdMembresia AND activa = 1";
                         using (SqlCommand cmdMembresia = new SqlCommand(queryMembresia, conn, transaccion))
                         {
                             cmdMembresia.Parameters.AddWithValue("@IdMembresia", idMembresia);
