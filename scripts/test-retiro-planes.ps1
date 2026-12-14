@@ -108,6 +108,15 @@ Assert-Check "RegistrarPago rejects retired plans" ($miembrosConexionText -match
 Assert-Check "No MessageBox or WinForms in Membresias_conexion" ((-not ($membresiasConexionText -match '\bMessageBox\b')) -and (-not ($membresiasConexionText -match 'System\.Windows\.Forms'))) `
     "Membresias_conexion permanece desacoplado de UI"
 
+$hasAltaValidationCall = $membresiasConexionText -match 'InsertarMembresia\s*\(\s*Membresias_agregar\s+membresia\s*\)\s*\{\s*ValidarMembresiaParaAlta\s*\(\s*membresia\s*\)\s*;'
+$hasAltaValidationRules = ($membresiasConexionText -match 'NombreLongitudMaxima\s*=\s*100') -and
+                          ($membresiasConexionText -match 'PrecioMinimo\s*=\s*-99999999\.99m') -and
+                          ($membresiasConexionText -match 'PrecioMaximo\s*=\s*99999999\.99m') -and
+                          ($membresiasConexionText -match 'decimal\.Round\s*\(\s*membresia\.Precio\s*,\s*2\s*\)\s*!=\s*membresia\.Precio') -and
+                          ($membresiasConexionText -match 'UnidadDuracionLongitudMaxima\s*=\s*20')
+Assert-Check "InsertarMembresia validates before SQL (no silent truncation/rounding)" ($hasAltaValidationCall -and $hasAltaValidationRules) `
+    "InsertarMembresia invoca ValidarMembresiaParaAlta antes de abrir SQL y rechaza >100 chars, >2 decimales y fuera de DECIMAL(10,2) en ambos signos"
+
 # ---------------------------------------------------------
 # Test 3: UI Views (Explicit retire action + active billing filter)
 # ---------------------------------------------------------
@@ -133,15 +142,55 @@ Assert-Check "PagoButWindow loads active plans only" ($pagoButCs -match 'Obtener
 # ---------------------------------------------------------
 # Test 4: Seam Unit Tests via Roslyn csc.exe (when available on Windows)
 # ---------------------------------------------------------
-Write-Host "`n--- Test 4: Seam de pruebas unitarias (Mensaje de retiro y DTO) ---" -ForegroundColor Yellow
+Write-Host "`n--- Test 4: Seam de pruebas unitarias (Mensaje de retiro, DTO y validacion de alta) ---" -ForegroundColor Yellow
 
-$cscCandidates = @(
-    "${env:ProgramFiles}\Microsoft Visual Studio\18\Community\MSBuild\Current\Bin\Roslyn\csc.exe",
-    "${env:ProgramFiles(x86)}\Microsoft Visual Studio\18\BuildTools\MSBuild\Current\Bin\Roslyn\csc.exe",
-    "${env:ProgramFiles}\Microsoft Visual Studio\2022\Community\MSBuild\Current\Bin\Roslyn\csc.exe",
-    "${env:ProgramFiles(x86)}\Microsoft Visual Studio\2022\BuildTools\MSBuild\Current\Bin\Roslyn\csc.exe"
-)
-$cscExe = $cscCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+$cscExe = $null
+if (-not [string]::IsNullOrWhiteSpace($env:ROSLYN_CSC_PATH) -and (Test-Path -LiteralPath $env:ROSLYN_CSC_PATH)) {
+    $cscExe = $env:ROSLYN_CSC_PATH
+}
+if (-not $cscExe) {
+    $vswhereExe = Join-Path "${env:ProgramFiles(x86)}" "Microsoft Visual Studio\Installer\vswhere.exe"
+    if (Test-Path -LiteralPath $vswhereExe) {
+        $vswhereMatches = & $vswhereExe -latest -products * -requires Microsoft.Component.MSBuild -find "MSBuild\Current\Bin\Roslyn\csc.exe" 2>$null
+        $cscExe = $vswhereMatches | Where-Object { -not [string]::IsNullOrWhiteSpace($_) -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+    }
+}
+if (-not $cscExe) {
+    $cscCandidates = @(
+        "${env:ProgramFiles}\Microsoft Visual Studio\18\Enterprise\MSBuild\Current\Bin\Roslyn\csc.exe",
+        "${env:ProgramFiles}\Microsoft Visual Studio\18\Professional\MSBuild\Current\Bin\Roslyn\csc.exe",
+        "${env:ProgramFiles}\Microsoft Visual Studio\18\Community\MSBuild\Current\Bin\Roslyn\csc.exe",
+        "${env:ProgramFiles(x86)}\Microsoft Visual Studio\18\BuildTools\MSBuild\Current\Bin\Roslyn\csc.exe",
+        "${env:ProgramFiles}\Microsoft Visual Studio\2022\Enterprise\MSBuild\Current\Bin\Roslyn\csc.exe",
+        "${env:ProgramFiles}\Microsoft Visual Studio\2022\Professional\MSBuild\Current\Bin\Roslyn\csc.exe",
+        "${env:ProgramFiles}\Microsoft Visual Studio\2022\Community\MSBuild\Current\Bin\Roslyn\csc.exe",
+        "${env:ProgramFiles(x86)}\Microsoft Visual Studio\2022\BuildTools\MSBuild\Current\Bin\Roslyn\csc.exe"
+    )
+    $cscExe = $cscCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+}
+
+function Test-ThrowsArgumentException {
+    param(
+        [scriptblock]$Action
+    )
+    try {
+        & $Action | Out-Null
+        return @{ Threw = $false; Type = ""; Message = "" }
+    } catch {
+        $ex = $_.Exception
+        while ($null -ne $ex.InnerException -and (
+            $ex -is [System.Reflection.TargetInvocationException] -or
+            $ex -is [System.Management.Automation.MethodInvocationException]
+        )) {
+            $ex = $ex.InnerException
+        }
+        return @{
+            Threw = ($ex -is [System.ArgumentException])
+            Type = $ex.GetType().FullName
+            Message = $ex.Message
+        }
+    }
+}
 
 if ($cscExe) {
     $tempDll = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), "Membresias_SeamTest_$([System.Guid]::NewGuid().ToString('N')).dll")
@@ -166,6 +215,93 @@ if ($cscExe) {
             $msgOk = ($msgConSocios -match 'Plan Mensual') -and ($msgConSocios -match '5') -and ($msgConSocios -match 'cobros nuevos') -and ($msgConSocios -match 'pagos') -and
                      ($msgSinSocios -match 'Plan Basico') -and ($msgSinSocios -match 'No hay socios vigentes')
             Assert-Check "ConstruirMensajeConfirmacionRetiro seam test" $msgOk "Mensaje de confirmacion informa cobros nuevos, pagos y socios vigentes"
+
+            # Validacion de alta de plan sin perdida silenciosa (Sol bloqueante en #2)
+            $invCulture = [System.Globalization.CultureInfo]::InvariantCulture
+            $validarMethod = $connType.GetMethod("ValidarMembresiaParaAlta")
+            $insertarMethod = $connType.GetMethod("InsertarMembresia")
+            $connNoSql = [Activator]::CreateInstance($connType, @("Server=127.0.0.1,1;Database=NoDebeConectarse;Integrated Security=True;Connection Timeout=1;"))
+
+            # Caso 1: Precios 499.995 y -499.995 (> 2 decimales en ambos signos) rechazados antes de tocar SQL
+            $precio499995 = [decimal]::Parse("499.995", $invCulture)
+            $dtoPrecio3Dec = [Activator]::CreateInstance($dtoType, @([long]0, "Plan Mensual Sintetico", 1, $precio499995, "Meses"))
+            $resValPrecio3Dec = Test-ThrowsArgumentException { $validarMethod.Invoke($null, [object[]]@($dtoPrecio3Dec)) }
+            $resInsPrecio3Dec = Test-ThrowsArgumentException { $insertarMethod.Invoke($connNoSql, [object[]]@($dtoPrecio3Dec)) }
+            $precioNeg3Dec = [decimal]::Parse("-499.995", $invCulture)
+            $dtoPrecioNeg3Dec = [Activator]::CreateInstance($dtoType, @([long]0, "Plan Ajuste 3 Decimales", 1, $precioNeg3Dec, "Meses"))
+            $resInsPrecioNeg3Dec = Test-ThrowsArgumentException { $insertarMethod.Invoke($connNoSql, [object[]]@($dtoPrecioNeg3Dec)) }
+            $okPrecio499995 = $resValPrecio3Dec.Threw -and $resInsPrecio3Dec.Threw -and $resInsPrecioNeg3Dec.Threw -and
+                              ($resInsPrecio3Dec.Message -match '2 decimales') -and ($resInsPrecioNeg3Dec.Message -match '2 decimales')
+            Assert-Check "InsertarMembresia rejects prices 499.995 and -499.995 before SQL" $okPrecio499995 `
+                $(if ($okPrecio499995) { "499.995 y -499.995 rechazados con ArgumentException antes de tocar SQL ($($resInsPrecio3Dec.Message))" } else { "Fallo validacion 3 decimales: val=$($resValPrecio3Dec.Type), pos=$($resInsPrecio3Dec.Type), neg=$($resInsPrecioNeg3Dec.Type)" })
+
+            # Caso 2: Nombre de 101 caracteres (y variante con espacio inicial) rechazado antes de tocar SQL
+            $nombre101 = "P" * 101
+            $dtoNombre101 = [Activator]::CreateInstance($dtoType, @([long]0, $nombre101, 1, [decimal]::Parse("499.99", $invCulture), "Meses"))
+            $resValNombre101 = Test-ThrowsArgumentException { $validarMethod.Invoke($null, [object[]]@($dtoNombre101)) }
+            $resInsNombre101 = Test-ThrowsArgumentException { $insertarMethod.Invoke($connNoSql, [object[]]@($dtoNombre101)) }
+            $nombre101Espacio = " " + ("P" * 100)
+            $dtoNombre101Espacio = [Activator]::CreateInstance($dtoType, @([long]0, $nombre101Espacio, 1, [decimal]::Parse("499.99", $invCulture), "Meses"))
+            $resInsNombre101Espacio = Test-ThrowsArgumentException { $insertarMethod.Invoke($connNoSql, [object[]]@($dtoNombre101Espacio)) }
+            $okNombre101 = $resValNombre101.Threw -and $resInsNombre101.Threw -and $resInsNombre101Espacio.Threw -and ($resInsNombre101.Message -match '100')
+            Assert-Check "InsertarMembresia rejects 101-char name before SQL" $okNombre101 `
+                $(if ($okNombre101) { "Nombre de 101 caracteres (con y sin espacio inicial) rechazado antes de tocar SQL ($($resInsNombre101.Message))" } else { "Fallo validacion nombre 101: val=$($resValNombre101.Type), ins=$($resInsNombre101.Type), esp=$($resInsNombre101Espacio.Type)" })
+
+            # Caso 3: Precios fuera de DECIMAL(10,2) en ambos signos rechazados antes de tocar SQL
+            $dtoPrecioAlto = [Activator]::CreateInstance($dtoType, @([long]0, "Plan Limite Alto", 1, [decimal]::Parse("100000000.00", $invCulture), "Meses"))
+            $resInsPrecioAlto = Test-ThrowsArgumentException { $insertarMethod.Invoke($connNoSql, [object[]]@($dtoPrecioAlto)) }
+            $dtoPrecioBajo = [Activator]::CreateInstance($dtoType, @([long]0, "Plan Limite Bajo", 1, [decimal]::Parse("-100000000.00", $invCulture), "Meses"))
+            $resInsPrecioBajo = Test-ThrowsArgumentException { $insertarMethod.Invoke($connNoSql, [object[]]@($dtoPrecioBajo)) }
+            $okPrecioRango = $resInsPrecioAlto.Threw -and $resInsPrecioBajo.Threw -and ($resInsPrecioAlto.Message -match 'DECIMAL\(10,2\)') -and ($resInsPrecioBajo.Message -match 'DECIMAL\(10,2\)')
+            Assert-Check "InsertarMembresia rejects out-of-range DECIMAL(10,2) prices (both signs) before SQL" $okPrecioRango `
+                $(if ($okPrecioRango) { "100000000.00 y -100000000.00 rechazados con ArgumentException antes de tocar SQL" } else { "Fallo validacion rango precio: alto=$($resInsPrecioAlto.Type), bajo=$($resInsPrecioBajo.Type)" })
+
+            # Caso 4: Nombre vacio y UnidadDuracion > 20 caracteres / vacia rechazados antes de tocar SQL
+            $dtoNombreVacio = [Activator]::CreateInstance($dtoType, @([long]0, "   ", 1, [decimal]::Parse("100.00", $invCulture), "Meses"))
+            $resInsNombreVacio = Test-ThrowsArgumentException { $insertarMethod.Invoke($connNoSql, [object[]]@($dtoNombreVacio)) }
+            $dtoUnidad21 = [Activator]::CreateInstance($dtoType, @([long]0, "Plan Valido", 1, [decimal]::Parse("100.00", $invCulture), ("U" * 21)))
+            $resInsUnidad21 = Test-ThrowsArgumentException { $insertarMethod.Invoke($connNoSql, [object[]]@($dtoUnidad21)) }
+            $dtoUnidadVacia = [Activator]::CreateInstance($dtoType, @([long]0, "Plan Valido", 1, [decimal]::Parse("100.00", $invCulture), ""))
+            $resInsUnidadVacia = Test-ThrowsArgumentException { $insertarMethod.Invoke($connNoSql, [object[]]@($dtoUnidadVacia)) }
+            $okCamposObligatorios = $resInsNombreVacio.Threw -and $resInsUnidad21.Threw -and $resInsUnidadVacia.Threw
+            Assert-Check "InsertarMembresia rejects empty name and invalid UnidadDuracion before SQL" $okCamposObligatorios `
+                $(if ($okCamposObligatorios) { "Nombre vacio y UnidadDuracion vacia o >20 caracteres rechazados antes de tocar SQL" } else { "Fallo validacion campos obligatorios: nom=$($resInsNombreVacio.Type), u21=$($resInsUnidad21.Type), uv=$($resInsUnidadVacia.Type)" })
+
+            # Caso 5: Casos limite validos (incluyendo negativos dentro de DECIMAL(10,2)) aceptados sin modificar los datos ingresados
+            $validBoundaryOk = $true
+            $validBoundaryError = ""
+            try {
+                $nombre100 = "M" * 100
+                $precio49999 = [decimal]::Parse("499.99", $invCulture)
+                $unidad20 = "U" * 20
+                $dtoLimite100 = [Activator]::CreateInstance($dtoType, @([long]0, $nombre100, 30, $precio49999, $unidad20))
+                $validarMethod.Invoke($null, [object[]]@($dtoLimite100)) | Out-Null
+
+                $dtoMaxDecimal = [Activator]::CreateInstance($dtoType, @([long]0, "Plan Maximo", 12, [decimal]::Parse("99999999.99", $invCulture), "Meses"))
+                $validarMethod.Invoke($null, [object[]]@($dtoMaxDecimal)) | Out-Null
+
+                $dtoMinDecimal = [Activator]::CreateInstance($dtoType, @([long]0, "Plan Minimo", 12, [decimal]::Parse("-99999999.99", $invCulture), "Meses"))
+                $validarMethod.Invoke($null, [object[]]@($dtoMinDecimal)) | Out-Null
+
+                $dtoAjusteNeg = [Activator]::CreateInstance($dtoType, @([long]0, "Plan Ajuste", 1, [decimal]::Parse("-0.01", $invCulture), "Meses"))
+                $validarMethod.Invoke($null, [object[]]@($dtoAjusteNeg)) | Out-Null
+
+                $dtoCero = [Activator]::CreateInstance($dtoType, @([long]0, "Plan Cortesia", 7, [decimal]::Parse("0.00", $invCulture), "Dias"))
+                $validarMethod.Invoke($null, [object[]]@($dtoCero)) | Out-Null
+
+                $dtoCeroFinal = [Activator]::CreateInstance($dtoType, @([long]0, "Plan Exacto", 1, [decimal]::Parse("500.000", $invCulture), "Meses"))
+                $validarMethod.Invoke($null, [object[]]@($dtoCeroFinal)) | Out-Null
+
+                if ($dtoLimite100.Nombre -ne $nombre100 -or $dtoLimite100.Precio -ne $precio49999 -or $dtoLimite100.UnidadDuracion -ne $unidad20) {
+                    $validBoundaryOk = $false
+                    $validBoundaryError = "ValidarMembresiaParaAlta altero las propiedades del DTO"
+                }
+            } catch {
+                $validBoundaryOk = $false
+                $validBoundaryError = $_.Exception.Message
+            }
+            Assert-Check "ValidarMembresiaParaAlta accepts valid boundaries (both signs) without mutating input" $validBoundaryOk `
+                $(if ($validBoundaryOk) { "Limites validos (100 chars, 499.99, 99999999.99, -99999999.99, -0.01, 0.00, 500.000, unidad 20 chars) aceptados sin alteracion" } else { "Fallo en limites validos: $validBoundaryError" })
         } else {
             Assert-Check "Roslyn compilation of Membresias seam" $false "Error compilando: $($compileOut -join '; ')"
         }
