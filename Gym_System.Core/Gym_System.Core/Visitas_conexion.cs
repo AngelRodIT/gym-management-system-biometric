@@ -8,6 +8,7 @@ namespace Gym_System.Core
     public class Visitas_conexion : IRepositorioVisitas
     {
         private readonly string connectionString;
+        private readonly Action<SqlConnection> configurarConexion;
 
         public Visitas_conexion()
         {
@@ -24,6 +25,14 @@ namespace Gym_System.Core
         /// Constructor con cadena de conexión explícita (seam para pruebas con SQL aislado).
         /// </summary>
         public Visitas_conexion(string customConnectionString)
+            : this(customConnectionString, null)
+        {
+        }
+
+        /// <summary>
+        /// Constructor interno con configuración opcional de sesión SQL (p. ej. SET NOCOUNT ON en pruebas aisladas).
+        /// </summary>
+        internal Visitas_conexion(string customConnectionString, Action<SqlConnection> configurarConexion)
         {
             if (string.IsNullOrWhiteSpace(customConnectionString))
             {
@@ -31,6 +40,7 @@ namespace Gym_System.Core
             }
 
             connectionString = customConnectionString;
+            this.configurarConexion = configurarConexion;
         }
 
         public void InsertarVisita(Visitas_agregar visita)
@@ -46,6 +56,11 @@ namespace Gym_System.Core
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
                 conn.Open();
+                if (configurarConexion != null)
+                {
+                    configurarConexion(conn);
+                }
+
                 const string query = "INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (@Nombre, @Fecha, @Precio)";
 
                 using (SqlCommand cmd = new SqlCommand(query, conn))
@@ -58,13 +73,21 @@ namespace Gym_System.Core
                     precioParam.Scale = 2;
                     precioParam.Value = visitaValidada.Precio;
 
-                    int filasAfectadas = cmd.ExecuteNonQuery();
-                    if (filasAfectadas <= 0)
-                    {
-                        throw new InvalidOperationException("No se pudo persistir el registro de la visita en SQL Server.");
-                    }
+                    EjecutarInsercion(cmd);
                 }
             }
+        }
+
+        internal static void EjecutarInsercion(IDbCommand cmd)
+        {
+            if (cmd == null)
+            {
+                throw new ArgumentNullException(nameof(cmd));
+            }
+
+            // Con SET NOCOUNT ON, ExecuteNonQuery() devuelve -1 aunque el INSERT haya persistido;
+            // el éxito no debe depender del conteo de filas afectadas para evitar falsos fallos y duplicados al reintentar.
+            cmd.ExecuteNonQuery();
         }
 
         public DataTable ObtenerVisitas()
