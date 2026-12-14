@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Configuration;
 using System.Data;
 using System.Data.SqlClient;
+using System.Globalization;
 using Gym_System.Core;
 
 namespace Gym_System.Data
@@ -40,6 +41,8 @@ namespace Gym_System.Data
         /// </summary>
         public List<Membresias_agregar> ObtenerMembresiasActivas()
         {
+            Autorizacion.Exigir(PermisoOperacion.VerPlanesActivos, "Consultar planes activos");
+
             List<Membresias_agregar> lista = new List<Membresias_agregar>();
 
             using (SqlConnection conn = new SqlConnection(connectionString))
@@ -75,31 +78,123 @@ namespace Gym_System.Data
 
         public bool InsertarMembresia(Membresias_agregar membresia)
         {
-            if (membresia == null)
-            {
-                throw new ArgumentNullException(nameof(membresia));
-            }
+            OperadorAutenticado operador = Autorizacion.Exigir(
+                PermisoOperacion.CrearPlan,
+                "Crear plan de membresía");
 
+            ValidarDatosPlan(membresia, requerirId: false);
+
+            long nuevoId;
             using (SqlConnection con = new SqlConnection(connectionString))
             {
                 const string query = @"
                     INSERT INTO dbo.Membresias (Nombre, Duracion, Precio, UnidadDuracion, activa, fechaRetiro)
+                    OUTPUT INSERTED.id
                     VALUES (@Nombre, @Duracion, @Precio, @UnidadDuracion, 1, NULL)";
 
                 using (SqlCommand cmd = new SqlCommand(query, con))
                 {
-                    cmd.Parameters.Add("@Nombre", SqlDbType.NVarChar, 100).Value = membresia.Nombre;
+                    cmd.Parameters.Add("@Nombre", SqlDbType.NVarChar, 100).Value = membresia.Nombre.Trim();
                     cmd.Parameters.Add("@Duracion", SqlDbType.Int).Value = membresia.Duracion;
                     var precioParam = cmd.Parameters.Add("@Precio", SqlDbType.Decimal);
                     precioParam.Precision = 10;
                     precioParam.Scale = 2;
-                    precioParam.Value = membresia.Precio;
-                    cmd.Parameters.Add("@UnidadDuracion", SqlDbType.NVarChar, 20).Value = membresia.UnidadDuracion;
+                    precioParam.Value = decimal.Round(membresia.Precio, 2);
+                    cmd.Parameters.Add("@UnidadDuracion", SqlDbType.NVarChar, 20).Value = membresia.UnidadDuracion.Trim();
 
                     con.Open();
-                    return cmd.ExecuteNonQuery() > 0;
+                    object inserted = cmd.ExecuteScalar();
+                    nuevoId = inserted != null && inserted != DBNull.Value ? Convert.ToInt64(inserted) : 0L;
                 }
             }
+
+            if (nuevoId > 0)
+            {
+                membresia.id = nuevoId;
+                string detalle = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "Plan={0}; Duracion={1} {2}; Precio={3:0.00}",
+                    membresia.Nombre.Trim(),
+                    membresia.Duracion,
+                    membresia.UnidadDuracion.Trim(),
+                    decimal.Round(membresia.Precio, 2));
+
+                Auditoria.Registrar(
+                    CategoriaAuditoria.Plan,
+                    OperacionAuditoria.PlanCrear,
+                    entidad: "Membresia",
+                    entidadId: nuevoId,
+                    motivo: null,
+                    detalle: detalle,
+                    resultado: ResultadoAuditoria.Exitoso,
+                    operadorExplicito: operador);
+
+                return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// Edita los atributos comerciales de un plan existente (solo administración) y registra auditoría.
+        /// </summary>
+        public bool EditarMembresia(Membresias_agregar membresia)
+        {
+            OperadorAutenticado operador = Autorizacion.Exigir(
+                PermisoOperacion.EditarPlan,
+                "Editar plan de membresía");
+
+            ValidarDatosPlan(membresia, requerirId: true);
+
+            bool actualizado;
+            using (SqlConnection con = new SqlConnection(connectionString))
+            {
+                const string query = @"
+                    UPDATE dbo.Membresias
+                    SET Nombre = @Nombre,
+                        Duracion = @Duracion,
+                        Precio = @Precio,
+                        UnidadDuracion = @UnidadDuracion
+                    WHERE id = @Id";
+
+                using (SqlCommand cmd = new SqlCommand(query, con))
+                {
+                    cmd.Parameters.Add("@Id", SqlDbType.BigInt).Value = membresia.id;
+                    cmd.Parameters.Add("@Nombre", SqlDbType.NVarChar, 100).Value = membresia.Nombre.Trim();
+                    cmd.Parameters.Add("@Duracion", SqlDbType.Int).Value = membresia.Duracion;
+                    var precioParam = cmd.Parameters.Add("@Precio", SqlDbType.Decimal);
+                    precioParam.Precision = 10;
+                    precioParam.Scale = 2;
+                    precioParam.Value = decimal.Round(membresia.Precio, 2);
+                    cmd.Parameters.Add("@UnidadDuracion", SqlDbType.NVarChar, 20).Value = membresia.UnidadDuracion.Trim();
+
+                    con.Open();
+                    actualizado = cmd.ExecuteNonQuery() == 1;
+                }
+            }
+
+            if (actualizado)
+            {
+                string detalle = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "Plan={0}; Duracion={1} {2}; Precio={3:0.00}",
+                    membresia.Nombre.Trim(),
+                    membresia.Duracion,
+                    membresia.UnidadDuracion.Trim(),
+                    decimal.Round(membresia.Precio, 2));
+
+                Auditoria.Registrar(
+                    CategoriaAuditoria.Plan,
+                    OperacionAuditoria.PlanEditar,
+                    entidad: "Membresia",
+                    entidadId: membresia.id,
+                    motivo: null,
+                    detalle: detalle,
+                    resultado: ResultadoAuditoria.Exitoso,
+                    operadorExplicito: operador);
+            }
+
+            return actualizado;
         }
 
         /// <summary>
@@ -107,6 +202,8 @@ namespace Gym_System.Data
         /// </summary>
         public DataTable ObtenerMembresia(bool incluirRetiradas = true)
         {
+            Autorizacion.Exigir(PermisoOperacion.VerCatalogoPlanes, "Consultar catálogo de planes");
+
             using (SqlConnection connection = new SqlConnection(connectionString))
             {
                 try
@@ -146,6 +243,8 @@ namespace Gym_System.Data
         /// </summary>
         public int ContarSociosVigentesPorMembresia(long idMembresia, DateTime? fechaReferencia = null)
         {
+            Autorizacion.Exigir(PermisoOperacion.VerCatalogoPlanes, "Consultar socios vigentes por plan");
+
             if (idMembresia <= 0)
             {
                 return 0;
@@ -182,10 +281,16 @@ namespace Gym_System.Data
         /// </summary>
         public bool RetirarMembresia(long idMembresia)
         {
+            OperadorAutenticado operador = Autorizacion.Exigir(
+                PermisoOperacion.RetirarPlan,
+                "Retirar plan de membresía");
+
             if (idMembresia <= 0)
             {
                 return false;
             }
+
+            string nombrePlan = string.Empty;
 
             using (SqlConnection connection = new SqlConnection(connectionString))
             {
@@ -195,7 +300,7 @@ namespace Gym_System.Data
                     try
                     {
                         const string queryVerificar = @"
-                            SELECT activa
+                            SELECT activa, Nombre
                             FROM dbo.Membresias WITH (UPDLOCK, ROWLOCK)
                             WHERE id = @id";
 
@@ -203,10 +308,13 @@ namespace Gym_System.Data
                         using (SqlCommand cmdVerificar = new SqlCommand(queryVerificar, connection, transaccion))
                         {
                             cmdVerificar.Parameters.Add("@id", SqlDbType.BigInt).Value = idMembresia;
-                            object resultado = cmdVerificar.ExecuteScalar();
-                            if (resultado != null && resultado != DBNull.Value)
+                            using (SqlDataReader reader = cmdVerificar.ExecuteReader())
                             {
-                                existeYActiva = Convert.ToBoolean(resultado);
+                                if (reader.Read())
+                                {
+                                    existeYActiva = !reader.IsDBNull(0) && reader.GetBoolean(0);
+                                    nombrePlan = reader.IsDBNull(1) ? string.Empty : reader.GetString(1);
+                                }
                             }
                         }
 
@@ -236,7 +344,6 @@ namespace Gym_System.Data
                         }
 
                         transaccion.Commit();
-                        return true;
                     }
                     catch
                     {
@@ -244,6 +351,51 @@ namespace Gym_System.Data
                         throw;
                     }
                 }
+            }
+
+            Auditoria.Registrar(
+                CategoriaAuditoria.Plan,
+                OperacionAuditoria.PlanRetirar,
+                entidad: "Membresia",
+                entidadId: idMembresia,
+                motivo: null,
+                detalle: "Plan=" + nombrePlan + "; Estado=Retirada",
+                resultado: ResultadoAuditoria.Exitoso,
+                operadorExplicito: operador);
+
+            return true;
+        }
+
+        private static void ValidarDatosPlan(Membresias_agregar membresia, bool requerirId)
+        {
+            if (membresia == null)
+            {
+                throw new ArgumentNullException(nameof(membresia));
+            }
+
+            if (requerirId && membresia.id <= 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(membresia), "El ID del plan debe ser mayor a cero.");
+            }
+
+            if (string.IsNullOrWhiteSpace(membresia.Nombre) || membresia.Nombre.Trim().Length > 100)
+            {
+                throw new ArgumentException("El nombre del plan es obligatorio y no puede exceder 100 caracteres.", nameof(membresia));
+            }
+
+            if (membresia.Duracion <= 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(membresia), "La duración del plan debe ser mayor a cero.");
+            }
+
+            if (membresia.Precio < 0m)
+            {
+                throw new ArgumentOutOfRangeException(nameof(membresia), "El precio del plan no puede ser negativo.");
+            }
+
+            if (string.IsNullOrWhiteSpace(membresia.UnidadDuracion) || membresia.UnidadDuracion.Trim().Length > 20)
+            {
+                throw new ArgumentException("La unidad de duración es obligatoria.", nameof(membresia));
             }
         }
 

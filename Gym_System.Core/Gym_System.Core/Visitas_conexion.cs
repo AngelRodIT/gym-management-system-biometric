@@ -2,6 +2,7 @@
 using System.Configuration;
 using System.Data;
 using System.Data.SqlClient;
+using System.Globalization;
 
 namespace Gym_System.Core
 {
@@ -35,6 +36,10 @@ namespace Gym_System.Core
 
         public void InsertarVisita(Visitas_agregar visita)
         {
+            OperadorAutenticado operador = Autorizacion.Exigir(
+                PermisoOperacion.CobrarVisita,
+                "Cobrar visita");
+
             VisitasValidacionResultado validacion = VisitasValidador.ValidarVisita(visita);
             if (!validacion.EsValido)
             {
@@ -42,11 +47,12 @@ namespace Gym_System.Core
             }
 
             Visitas_agregar visitaValidada = validacion.VisitaValidada;
+            long idInsertado;
 
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
                 conn.Open();
-                const string query = "INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (@Nombre, @Fecha, @Precio)";
+                const string query = "INSERT INTO dbo.Visitas (nombre, fecha, precio) OUTPUT INSERTED.id VALUES (@Nombre, @Fecha, @Precio)";
 
                 using (SqlCommand cmd = new SqlCommand(query, conn))
                 {
@@ -58,17 +64,39 @@ namespace Gym_System.Core
                     precioParam.Scale = 2;
                     precioParam.Value = visitaValidada.Precio;
 
-                    int filasAfectadas = cmd.ExecuteNonQuery();
+                    object inserted = cmd.ExecuteScalar();
+                    idInsertado = inserted != null && inserted != DBNull.Value ? Convert.ToInt64(inserted) : 0L;
+                    int filasAfectadas = idInsertado > 0 ? 1 : 0;
                     if (filasAfectadas <= 0)
                     {
                         throw new InvalidOperationException("No se pudo persistir el registro de la visita en SQL Server.");
                     }
                 }
             }
+
+            visita.id = idInsertado;
+
+            string detalle = string.Format(
+                CultureInfo.InvariantCulture,
+                "Monto={0:0.00} MXN; Fecha={1:yyyy-MM-dd}",
+                visitaValidada.Precio,
+                visitaValidada.Fecha.Value);
+
+            Auditoria.Registrar(
+                CategoriaAuditoria.Cobro,
+                OperacionAuditoria.CobroVisita,
+                entidad: "Visita",
+                entidadId: idInsertado,
+                motivo: null,
+                detalle: detalle,
+                resultado: ResultadoAuditoria.Exitoso,
+                operadorExplicito: operador);
         }
 
         public DataTable ObtenerVisitas()
         {
+            Autorizacion.Exigir(PermisoOperacion.VerVisitas, "Consultar visitas");
+
             DataTable dt = new DataTable();
 
             using (SqlConnection connection = new SqlConnection(connectionString))
@@ -96,6 +124,8 @@ namespace Gym_System.Core
 
         public DataTable ObtenerVisitasDelMesActual()
         {
+            Autorizacion.Exigir(PermisoOperacion.VerVisitas, "Consultar visitas del mes actual");
+
             DataTable dt = new DataTable();
 
             using (SqlConnection connection = new SqlConnection(connectionString))

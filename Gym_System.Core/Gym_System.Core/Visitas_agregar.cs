@@ -413,6 +413,10 @@ namespace Gym_System.Core
             DateTime? fechaSeleccionada,
             bool fechaTextoInvalido = false)
         {
+            OperadorAutenticado operador = Autorizacion.Exigir(
+                PermisoOperacion.CobrarVisita,
+                "Cobrar visita");
+
             VisitasValidacionResultado validacion = VisitasValidador.ValidarFormulario(
                 nombreTexto,
                 precioTexto,
@@ -430,11 +434,34 @@ namespace Gym_System.Core
             {
                 _repositorio.InsertarVisita(visita);
             }
+            catch (AutorizacionException)
+            {
+                throw;
+            }
             catch (Exception ex)
             {
                 string mensajeError = "No se pudo guardar la visita en SQL Server. " +
                     "Los datos del formulario se conservaron para revisión. Detalle: " + ex.Message;
                 return VisitasCobroResultado.FalloPersistencia(validacion, mensajeError);
+            }
+
+            if (!(_repositorio is Visitas_conexion))
+            {
+                string detalle = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "Monto={0:0.00} MXN; Fecha={1:yyyy-MM-dd}",
+                    visita.Precio,
+                    visita.Fecha.Value);
+
+                Auditoria.Registrar(
+                    CategoriaAuditoria.Cobro,
+                    OperacionAuditoria.CobroVisita,
+                    entidad: "Visita",
+                    entidadId: visita.id > 0 ? (long?)visita.id : null,
+                    motivo: null,
+                    detalle: detalle,
+                    resultado: ResultadoAuditoria.Exitoso,
+                    operadorExplicito: operador);
             }
 
             string confirmacion = string.Format(
