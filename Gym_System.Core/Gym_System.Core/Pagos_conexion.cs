@@ -1,18 +1,170 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
-using System.Data.SqlClient;
 using System.Configuration;
+using System.Data;
+using System.Data.SqlClient;
+using System.Globalization;
 
 namespace Gym_System.Core
 {
+    /// <summary>
+    /// Reglas únicas de calendario y ventanas semiabiertas [Inicio, FinExclusivo)
+    /// para cuadrar tarjetas del tablero, gráficos y reportes de detalle.
+    /// Convenciones vigentes (confirmación operativa con el gimnasio):
+    /// - Inicio de semana: Lunes (semana Lunes-Domingo de 7 días completos).
+    /// - Zona horaria: hora local del puesto/servidor del gimnasio (DATETIME local sin offset).
+    /// - Fin de día: día calendario inclusivo representado como rango semiabierto
+    ///   [00:00:00.000 del día inicial, 00:00:00.000 del día siguiente).
+    /// </summary>
+    public static class ReportesPeriodoCalculador
+    {
+        public const DayOfWeek PrimerDiaSemana = DayOfWeek.Monday;
+
+        public static readonly string[] NombresDiasSemana = new[]
+        {
+            "Lunes",
+            "Martes",
+            "Miércoles",
+            "Jueves",
+            "Viernes",
+            "Sábado",
+            "Domingo"
+        };
+
+        private static readonly CultureInfo CulturaEsMx = CultureInfo.GetCultureInfo("es-MX");
+
+        public static (DateTime Inicio, DateTime FinExclusivo) CalcularRangoDia(DateTime fechaReferencia)
+        {
+            DateTime inicio = fechaReferencia.Date;
+            return (inicio, inicio.AddDays(1));
+        }
+
+        public static (DateTime Inicio, DateTime FinInclusivo, DateTime FinExclusivo) CalcularRangoFechaInclusivo(DateTime fechaInicio, DateTime fechaFin)
+        {
+            DateTime inicio = fechaInicio.Date;
+            DateTime finInclusivo = fechaFin.Date;
+            DateTime finExclusivo = finInclusivo.AddDays(1);
+            return (inicio, finInclusivo, finExclusivo);
+        }
+
+        public static (DateTime Lunes, DateTime Domingo, DateTime FinExclusivo) CalcularSemanaLunesADomingo(DateTime fechaReferencia)
+        {
+            DateTime fecha = fechaReferencia.Date;
+            int delta = ((int)fecha.DayOfWeek == 0) ? -6 : (1 - (int)fecha.DayOfWeek);
+            DateTime lunes = fecha.AddDays(delta);
+            DateTime domingo = lunes.AddDays(6);
+            DateTime finExclusivo = lunes.AddDays(7);
+            return (lunes, domingo, finExclusivo);
+        }
+
+        public static (DateTime InicioMes, DateTime UltimoDiaMes, DateTime FinExclusivo) CalcularRangoMes(DateTime fechaReferencia)
+        {
+            DateTime inicioMes = new DateTime(fechaReferencia.Year, fechaReferencia.Month, 1);
+            DateTime finExclusivo = inicioMes.AddMonths(1);
+            DateTime ultimoDiaMes = finExclusivo.AddDays(-1);
+            return (inicioMes, ultimoDiaMes, finExclusivo);
+        }
+
+        public static List<(DateTime LunesSemana, DateTime InicioVisible, DateTime FinVisible, string Etiqueta)> CalcularSemanasDelMes(DateTime fechaReferencia)
+        {
+            var resultado = new List<(DateTime, DateTime, DateTime, string)>();
+            var rangoMes = CalcularRangoMes(fechaReferencia);
+            DateTime lunesActual = CalcularSemanaLunesADomingo(rangoMes.InicioMes).Lunes;
+            int numeroSemana = 1;
+
+            while (lunesActual < rangoMes.FinExclusivo)
+            {
+                DateTime inicioVisible = lunesActual < rangoMes.InicioMes ? rangoMes.InicioMes : lunesActual;
+                DateTime domingoActual = lunesActual.AddDays(6);
+                DateTime finVisible = domingoActual > rangoMes.UltimoDiaMes ? rangoMes.UltimoDiaMes : domingoActual;
+
+                string inicioTexto = inicioVisible.ToString("dd MMM", CulturaEsMx);
+                string finTexto = finVisible.ToString("dd MMM", CulturaEsMx);
+                string etiqueta = $"Semana {numeroSemana} ({inicioTexto} - {finTexto})";
+
+                resultado.Add((lunesActual, inicioVisible, finVisible, etiqueta));
+                lunesActual = lunesActual.AddDays(7);
+                numeroSemana++;
+            }
+
+            return resultado;
+        }
+
+        public static string ObtenerNombreDiaSemana(DateTime fecha)
+        {
+            int indice = ((int)fecha.DayOfWeek == 0) ? 6 : ((int)fecha.DayOfWeek - 1);
+            return NombresDiasSemana[indice];
+        }
+
+        public static decimal[] ProyectarMontosSemanaActual(IEnumerable<(string Dia, decimal Total)> datos)
+        {
+            var totales = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
+
+            if (datos != null)
+            {
+                foreach (var item in datos)
+                {
+                    if (string.IsNullOrWhiteSpace(item.Dia))
+                    {
+                        continue;
+                    }
+
+                    string clave = item.Dia.Trim();
+                    if (totales.ContainsKey(clave))
+                    {
+                        totales[clave] += item.Total;
+                    }
+                    else
+                    {
+                        totales[clave] = item.Total;
+                    }
+                }
+            }
+
+            var montos = new decimal[NombresDiasSemana.Length];
+            for (int i = 0; i < NombresDiasSemana.Length; i++)
+            {
+                string dia = NombresDiasSemana[i];
+                montos[i] = totales.ContainsKey(dia) ? totales[dia] : 0m;
+            }
+
+            return montos;
+        }
+    }
+
     public class Pagos_conexion
     {
-        private string connectionString =
-            ConfigurationManager.ConnectionStrings["GymDbConnection"].ConnectionString;
+        private readonly string connectionString;
 
+        public Pagos_conexion()
+        {
+            ConnectionStringSettings settings = ConfigurationManager.ConnectionStrings["GymDbConnection"];
+            if (settings == null || string.IsNullOrWhiteSpace(settings.ConnectionString))
+            {
+                throw new InvalidOperationException("No se encontró la cadena de conexión 'GymDbConnection' en la configuración.");
+            }
 
-        // 2. Reporte sin fecha (solo activos)
+            connectionString = settings.ConnectionString;
+        }
+
+        /// <summary>
+        /// Constructor con cadena de conexión explícita (seam para pruebas contra SQL Server aislado).
+        /// </summary>
+        public Pagos_conexion(string customConnectionString)
+        {
+            if (string.IsNullOrWhiteSpace(customConnectionString))
+            {
+                throw new ArgumentException("La cadena de conexión no puede estar vacía.", nameof(customConnectionString));
+            }
+
+            connectionString = customConnectionString;
+        }
+
+        // 1. Reporte de membresías con socios activos.
+        // Criterio contable: los planes activos siempre aparecen (incluso con 0 usuarios);
+        // los planes retirados (activa = 0) solo aparecen si aún conservan socios activos
+        // para no perder ingreso esperado vigente ni ensuciar el reporte con filas 0 / 0.00.
         public ObservableCollection<Pagos_agregar> ObtenerReporteMembresiasActivos()
         {
             var lista = new ObservableCollection<Pagos_agregar>();
@@ -20,8 +172,8 @@ namespace Gym_System.Core
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
                 conn.Open();
-                SqlCommand cmd = new SqlCommand(@"
-                    SELECT 
+                using (SqlCommand cmd = new SqlCommand(@"
+                    SELECT
                         m.Id AS IdMembresia,
                         m.Nombre AS NombreMembresia,
                         m.Precio,
@@ -29,9 +181,10 @@ namespace Gym_System.Core
                         (m.Precio * COUNT(DISTINCT u.Id)) AS TotalEsperado
                     FROM Membresias m
                     LEFT JOIN Miembros u ON m.Id = u.IdMembresia AND u.Estado = 'Activo'
-                    GROUP BY m.Id, m.Nombre, m.Precio
-                ", conn);
-
+                    GROUP BY m.Id, m.Nombre, m.Precio, m.activa
+                    HAVING m.activa = 1 OR COUNT(DISTINCT u.Id) > 0
+                    ORDER BY m.activa DESC, m.Nombre ASC, m.Id ASC
+                ", conn))
                 using (SqlDataReader reader = cmd.ExecuteReader())
                 {
                     while (reader.Read())
@@ -50,72 +203,77 @@ namespace Gym_System.Core
             return lista;
         }
 
-
-        //3. Total de pagos
+        // 2. Total esperado de membresías activas (cuadra exactamente con ObtenerReporteMembresiasActivos)
         public decimal ObtenerTotalEsperadoPagado()
         {
-            decimal total = 0;
+            decimal total = 0m;
 
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
                 conn.Open();
-                SqlCommand cmd = new SqlCommand(@"
-            SELECT SUM(TotalEsperado) AS Total
-            FROM (
-                SELECT 
-                    m.Precio * COUNT(DISTINCT u.Id) AS TotalEsperado
-                FROM Membresias m
-                LEFT JOIN Miembros u ON m.Id = u.IdMembresia AND u.Estado = 'Activo'
-                GROUP BY m.Id, m.Precio
-            ) AS Totales
-        ", conn);
-
-                object result = cmd.ExecuteScalar();
-                if (result != DBNull.Value)
-                    total = Convert.ToDecimal(result);
+                using (SqlCommand cmd = new SqlCommand(@"
+                    SELECT ISNULL(SUM(TotalEsperado), 0) AS Total
+                    FROM (
+                        SELECT
+                            m.Precio * COUNT(DISTINCT u.Id) AS TotalEsperado
+                        FROM Membresias m
+                        LEFT JOIN Miembros u ON m.Id = u.IdMembresia AND u.Estado = 'Activo'
+                        GROUP BY m.Id, m.Precio, m.activa
+                        HAVING m.activa = 1 OR COUNT(DISTINCT u.Id) > 0
+                    ) AS Totales
+                ", conn))
+                {
+                    object result = cmd.ExecuteScalar();
+                    if (result != null && result != DBNull.Value)
+                    {
+                        total = Convert.ToDecimal(result);
+                    }
+                }
             }
 
             return total;
         }
-        // 3. Reporte con fecha (Sin contar activos)
+
+        // 3. Reporte histórico de pagos por membresía en rango de fechas inclusivo (incluye planes retirados)
         public ObservableCollection<Pagos_agregar> ReportePagosConNombreMembresia(DateTime fechaInicio, DateTime fechaFin)
         {
             var lista = new ObservableCollection<Pagos_agregar>();
-            DateTime inicio = fechaInicio.Date;
-            DateTime finExclusivo = fechaFin.Date.AddDays(1);
+            var rango = ReportesPeriodoCalculador.CalcularRangoFechaInclusivo(fechaInicio, fechaFin);
 
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
                 conn.Open();
-                SqlCommand cmd = new SqlCommand(@"
-            SELECT 
-                p.IdMembresia,
-                ISNULL(m.Nombre, 'Sin Membresía') AS NombreMembresia,
-                SUM(p.Monto) AS TotalMonto
-            FROM Pagos p
-            LEFT JOIN Membresias m ON p.IdMembresia = m.Id
-            WHERE p.Fecha >= @FechaInicio AND p.Fecha < @FinExclusivo
-            GROUP BY p.IdMembresia, m.Nombre
-        ", conn);
-
-                cmd.Parameters.AddWithValue("@FechaInicio", inicio);
-                cmd.Parameters.AddWithValue("@FinExclusivo", finExclusivo);
-
-                using (SqlDataReader reader = cmd.ExecuteReader())
+                using (SqlCommand cmd = new SqlCommand(@"
+                    SELECT
+                        p.IdMembresia,
+                        ISNULL(m.Nombre, 'Sin Membresía') AS NombreMembresia,
+                        ISNULL(SUM(p.Monto), 0) AS TotalMonto
+                    FROM Pagos p
+                    LEFT JOIN Membresias m ON p.IdMembresia = m.Id
+                    WHERE p.Fecha >= @FechaInicio AND p.Fecha < @FinExclusivo
+                    GROUP BY p.IdMembresia, m.Nombre
+                    ORDER BY ISNULL(m.Nombre, 'Sin Membresía') ASC, p.IdMembresia ASC
+                ", conn))
                 {
-                    while (reader.Read())
-                    {
-                        string nombre = reader["NombreMembresia"] != DBNull.Value ? reader["NombreMembresia"].ToString() : "Sin Membresía";
-                        decimal monto = reader["TotalMonto"] != DBNull.Value ? Convert.ToDecimal(reader["TotalMonto"]) : 0m;
+                    cmd.Parameters.Add("@FechaInicio", SqlDbType.DateTime).Value = rango.Inicio;
+                    cmd.Parameters.Add("@FinExclusivo", SqlDbType.DateTime).Value = rango.FinExclusivo;
 
-                        lista.Add(new Pagos_agregar
+                    using (SqlDataReader reader = cmd.ExecuteReader())
+                    {
+                        while (reader.Read())
                         {
-                            NombreMembresia = nombre,
-                            NombreMembresia2 = nombre,
-                            Monto = monto,
-                            FechaInicio = fechaInicio,
-                            FechaFin = fechaFin
-                        });
+                            string nombre = reader["NombreMembresia"] != DBNull.Value ? reader["NombreMembresia"].ToString() : "Sin Membresía";
+                            decimal monto = reader["TotalMonto"] != DBNull.Value ? Convert.ToDecimal(reader["TotalMonto"]) : 0m;
+
+                            lista.Add(new Pagos_agregar
+                            {
+                                NombreMembresia = nombre,
+                                NombreMembresia2 = nombre,
+                                Monto = monto,
+                                FechaInicio = rango.Inicio,
+                                FechaFin = rango.FinInclusivo
+                            });
+                        }
                     }
                 }
             }
@@ -123,154 +281,171 @@ namespace Gym_System.Core
             return lista;
         }
 
-        // 4. Reporte con fecha de visitas
+        // 4. Reporte de visitas en rango de fechas inclusivo
         public (decimal TotalVisitas, int TotalIds) ObtenerTotalesVisitasPorFecha(DateTime fechaInicio, DateTime fechaFin)
         {
-            decimal totalVisitas = 0;
+            decimal totalVisitas = 0m;
             int totalIds = 0;
-            DateTime inicio = fechaInicio.Date;
-            DateTime finExclusivo = fechaFin.Date.AddDays(1);
+            var rango = ReportesPeriodoCalculador.CalcularRangoFechaInclusivo(fechaInicio, fechaFin);
 
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
                 conn.Open();
-                SqlCommand cmd = new SqlCommand(@"
-            SELECT 
-                SUM(TotalPorGrupo) AS Total,
-                COUNT(*) AS TotalIds
-            FROM (
-                SELECT 
-                    v.Id,
-                    COUNT(*) AS Cantidad,
-                    v.Precio,
-                    COUNT(*) * v.Precio AS TotalPorGrupo
-                FROM Visitas v
-                WHERE v.Fecha >= @FechaInicio AND v.Fecha < @FinExclusivo
-                GROUP BY v.Id, v.Precio
-            ) AS Subtotales;
-        ", conn);
-
-                cmd.Parameters.AddWithValue("@FechaInicio", inicio);
-                cmd.Parameters.AddWithValue("@FinExclusivo", finExclusivo);
-
-                using (SqlDataReader reader = cmd.ExecuteReader())
+                using (SqlCommand cmd = new SqlCommand(@"
+                    SELECT
+                        ISNULL(SUM(v.Precio), 0) AS Total,
+                        COUNT(*) AS TotalIds
+                    FROM Visitas v
+                    WHERE v.Fecha >= @FechaInicio AND v.Fecha < @FinExclusivo
+                ", conn))
                 {
-                    if (reader.Read())
+                    cmd.Parameters.Add("@FechaInicio", SqlDbType.DateTime).Value = rango.Inicio;
+                    cmd.Parameters.Add("@FinExclusivo", SqlDbType.DateTime).Value = rango.FinExclusivo;
+
+                    using (SqlDataReader reader = cmd.ExecuteReader())
                     {
-                        totalVisitas = reader["Total"] != DBNull.Value ? Convert.ToDecimal(reader["Total"]) : 0;
-                        totalIds = reader["TotalIds"] != DBNull.Value ? Convert.ToInt32(reader["TotalIds"]) : 0;
+                        if (reader.Read())
+                        {
+                            totalVisitas = reader["Total"] != DBNull.Value ? Convert.ToDecimal(reader["Total"]) : 0m;
+                            totalIds = reader["TotalIds"] != DBNull.Value ? Convert.ToInt32(reader["TotalIds"]) : 0;
+                        }
                     }
                 }
             }
 
             return (totalVisitas, totalIds);
         }
-        // 5. Reporte de pagos por semana (meses)
+
+        // 5. Reporte de ingresos por semana del mes actual (Pagos + Visitas, anclado a Lunes, cuadra con ObtenerTotalMes)
         public ObservableCollection<(string Semana, decimal Total)> ObtenerPagosPorSemanaDelMesActual()
         {
-            var lista = new ObservableCollection<(string, decimal)>();
-
-            DateTime hoy = DateTime.Today;
-            DateTime fechaInicio = new DateTime(hoy.Year, hoy.Month, 1);
-            DateTime fechaFinExclusivo = fechaInicio.AddMonths(1);
-
-            using (SqlConnection conn = new SqlConnection(connectionString))
-            {
-                conn.Open();
-                SqlCommand cmd = new SqlCommand(@"
-            SELECT 
-                DATEPART(WEEK, p.Fecha) AS Semana,
-                MIN(p.Fecha) AS FechaInicioSemana,
-                SUM(p.Monto) AS TotalMonto
-            FROM Pagos p
-            WHERE p.Fecha >= @FechaInicio AND p.Fecha < @FechaFinExclusivo
-            GROUP BY DATEPART(WEEK, p.Fecha)
-            ORDER BY FechaInicioSemana
-        ", conn);
-
-                cmd.Parameters.AddWithValue("@FechaInicio", fechaInicio);
-                cmd.Parameters.AddWithValue("@FechaFinExclusivo", fechaFinExclusivo);
-
-                using (SqlDataReader reader = cmd.ExecuteReader())
-                {
-                    while (reader.Read())
-                    {
-                        int semana = Convert.ToInt32(reader["Semana"]);
-                        DateTime fechaInicioSemana = Convert.ToDateTime(reader["FechaInicioSemana"]);
-                        decimal monto = Convert.ToDecimal(reader["TotalMonto"]);
-
-                        string etiqueta = $"Semana {semana} ({fechaInicioSemana:dd MMM})";
-                        lista.Add((etiqueta, monto));
-                    }
-                }
-            }
-
-            return lista;
+            return ObtenerPagosPorSemanaDelMesActual(DateTime.Today);
         }
 
-
-        //6. Reporte por semana (Lunes-Domingo)
-        public ObservableCollection<(string Dia, decimal Total)> ObtenerPagosSemanaActual()
+        public ObservableCollection<(string Semana, decimal Total)> ObtenerPagosPorSemanaDelMesActual(DateTime fechaReferencia)
         {
             var lista = new ObservableCollection<(string, decimal)>();
-
-            DateTime hoy = DateTime.Today;
-            int delta = ((int)hoy.DayOfWeek == 0) ? -6 : (1 - (int)hoy.DayOfWeek);
-            DateTime lunes = hoy.AddDays(delta).Date;
-            DateTime finExclusivo = lunes.AddDays(7);
+            var rangoMes = ReportesPeriodoCalculador.CalcularRangoMes(fechaReferencia);
+            var semanasDelMes = ReportesPeriodoCalculador.CalcularSemanasDelMes(fechaReferencia);
+            var totalesPorLunes = new Dictionary<DateTime, decimal>();
 
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
                 conn.Open();
-                SqlCommand cmd = new SqlCommand(@"
-            SET LANGUAGE Spanish;
+                using (SqlCommand cmd = new SqlCommand(@"
+                    WITH Movimientos AS (
+                        SELECT
+                            DATEADD(DAY, -((DATEDIFF(DAY, '19000101', CONVERT(date, p.Fecha)) % 7 + 7) % 7), CONVERT(date, p.Fecha)) AS LunesSemana,
+                            p.Monto AS Importe
+                        FROM Pagos p
+                        WHERE p.Fecha >= @FechaInicio AND p.Fecha < @FechaFinExclusivo
 
-            WITH Movimientos AS (
-                SELECT 
-                    CONVERT(date, Fecha) AS Fecha,
-                    DATENAME(WEEKDAY, Fecha) AS DiaSemana,
-                    SUM(Monto) AS Total
-                FROM Pagos
-                WHERE Fecha >= @Lunes AND Fecha < @FinExclusivo
-                GROUP BY CONVERT(date, Fecha), DATENAME(WEEKDAY, Fecha)
+                        UNION ALL
 
-                UNION ALL
-
-                SELECT 
-                    CONVERT(date, Fecha) AS Fecha,
-                    DATENAME(WEEKDAY, Fecha) AS DiaSemana,
-                    SUM(Precio) AS Total
-                FROM Visitas
-                WHERE Fecha >= @Lunes AND Fecha < @FinExclusivo
-                GROUP BY CONVERT(date, Fecha), DATENAME(WEEKDAY, Fecha)
-            )
-
-            SELECT 
-                DiaSemana,
-                Fecha,
-                SUM(Total) AS TotalMonto
-            FROM Movimientos
-            GROUP BY Fecha, DiaSemana
-            ORDER BY Fecha;
-        ", conn);
-
-                cmd.Parameters.AddWithValue("@Lunes", lunes);
-                cmd.Parameters.AddWithValue("@FinExclusivo", finExclusivo);
-
-                using (SqlDataReader reader = cmd.ExecuteReader())
+                        SELECT
+                            DATEADD(DAY, -((DATEDIFF(DAY, '19000101', CONVERT(date, v.Fecha)) % 7 + 7) % 7), CONVERT(date, v.Fecha)) AS LunesSemana,
+                            v.Precio AS Importe
+                        FROM Visitas v
+                        WHERE v.Fecha >= @FechaInicio AND v.Fecha < @FechaFinExclusivo
+                    )
+                    SELECT
+                        LunesSemana,
+                        ISNULL(SUM(Importe), 0) AS TotalMonto
+                    FROM Movimientos
+                    GROUP BY LunesSemana
+                    ORDER BY LunesSemana;
+                ", conn))
                 {
-                    while (reader.Read())
+                    cmd.Parameters.Add("@FechaInicio", SqlDbType.DateTime).Value = rangoMes.InicioMes;
+                    cmd.Parameters.Add("@FechaFinExclusivo", SqlDbType.DateTime).Value = rangoMes.FinExclusivo;
+
+                    using (SqlDataReader reader = cmd.ExecuteReader())
                     {
-                        string dia = reader["DiaSemana"].ToString();
-                        decimal monto = Convert.ToDecimal(reader["TotalMonto"]);
-                        lista.Add((dia, monto));
+                        while (reader.Read())
+                        {
+                            DateTime lunesSemana = Convert.ToDateTime(reader["LunesSemana"]).Date;
+                            decimal monto = reader["TotalMonto"] != DBNull.Value ? Convert.ToDecimal(reader["TotalMonto"]) : 0m;
+                            totalesPorLunes[lunesSemana] = monto;
+                        }
                     }
                 }
             }
 
+            foreach (var semana in semanasDelMes)
+            {
+                decimal totalSemana = totalesPorLunes.ContainsKey(semana.LunesSemana) ? totalesPorLunes[semana.LunesSemana] : 0m;
+                lista.Add((semana.Etiqueta, totalSemana));
+            }
+
             return lista;
         }
-        //7. Obtener pagos por Mes (Anual)
+
+        // 6. Reporte diario de la semana actual (Lunes-Domingo, Pagos + Visitas, cuadra con ObtenerTotalSemana)
+        public ObservableCollection<(string Dia, decimal Total)> ObtenerPagosSemanaActual()
+        {
+            return ObtenerPagosSemanaActual(DateTime.Today);
+        }
+
+        public ObservableCollection<(string Dia, decimal Total)> ObtenerPagosSemanaActual(DateTime fechaReferencia)
+        {
+            var lista = new ObservableCollection<(string, decimal)>();
+            var rangoSemana = ReportesPeriodoCalculador.CalcularSemanaLunesADomingo(fechaReferencia);
+            var totalesPorDia = new Dictionary<DateTime, decimal>();
+
+            using (SqlConnection conn = new SqlConnection(connectionString))
+            {
+                conn.Open();
+                using (SqlCommand cmd = new SqlCommand(@"
+                    WITH Movimientos AS (
+                        SELECT
+                            CONVERT(date, Fecha) AS FechaDia,
+                            Monto AS Importe
+                        FROM Pagos
+                        WHERE Fecha >= @Lunes AND Fecha < @FinExclusivo
+
+                        UNION ALL
+
+                        SELECT
+                            CONVERT(date, Fecha) AS FechaDia,
+                            Precio AS Importe
+                        FROM Visitas
+                        WHERE Fecha >= @Lunes AND Fecha < @FinExclusivo
+                    )
+                    SELECT
+                        FechaDia,
+                        ISNULL(SUM(Importe), 0) AS TotalMonto
+                    FROM Movimientos
+                    GROUP BY FechaDia
+                    ORDER BY FechaDia;
+                ", conn))
+                {
+                    cmd.Parameters.Add("@Lunes", SqlDbType.DateTime).Value = rangoSemana.Lunes;
+                    cmd.Parameters.Add("@FinExclusivo", SqlDbType.DateTime).Value = rangoSemana.FinExclusivo;
+
+                    using (SqlDataReader reader = cmd.ExecuteReader())
+                    {
+                        while (reader.Read())
+                        {
+                            DateTime fechaDia = Convert.ToDateTime(reader["FechaDia"]).Date;
+                            decimal monto = reader["TotalMonto"] != DBNull.Value ? Convert.ToDecimal(reader["TotalMonto"]) : 0m;
+                            totalesPorDia[fechaDia] = monto;
+                        }
+                    }
+                }
+            }
+
+            for (int i = 0; i < ReportesPeriodoCalculador.NombresDiasSemana.Length; i++)
+            {
+                DateTime diaFecha = rangoSemana.Lunes.AddDays(i);
+                string nombreDia = ReportesPeriodoCalculador.NombresDiasSemana[i];
+                decimal totalDia = totalesPorDia.ContainsKey(diaFecha) ? totalesPorDia[diaFecha] : 0m;
+                lista.Add((nombreDia, totalDia));
+            }
+
+            return lista;
+        }
+
+        // 7. Obtener ingresos mensuales acumulados por año (Pagos + Visitas, cuadra con ObtenerTotal)
         public ObservableCollection<(int Anio, int Mes, decimal Total)> ObtenerPagosPorMesDeCadaAnio()
         {
             var lista = new ObservableCollection<(int, int, decimal)>();
@@ -278,42 +453,37 @@ namespace Gym_System.Core
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
                 conn.Open();
-                SqlCommand cmd = new SqlCommand(@"
-            SELECT
-    ISNULL(p.Anio, v.Anio) AS Anio,
-    ISNULL(p.Mes, v.Mes) AS Mes,
-    ISNULL(p.TotalPagos, 0) AS TotalPagos,
-    ISNULL(v.TotalVisitas, 0) AS TotalVisitas,
-    ISNULL(p.TotalPagos, 0) + ISNULL(v.TotalVisitas, 0) AS TotalGeneral
-FROM
-    (
-        SELECT 
-            YEAR(Fecha) AS Anio,
-            MONTH(Fecha) AS Mes,
-            SUM(Monto) AS TotalPagos
-        FROM Pagos
-        GROUP BY YEAR(Fecha), MONTH(Fecha)
-    ) p
-FULL OUTER JOIN
-    (
-        SELECT 
-            YEAR(Fecha) AS Anio,
-            MONTH(Fecha) AS Mes,
-            SUM(Precio) AS TotalVisitas
-        FROM Visitas
-        GROUP BY YEAR(Fecha), MONTH(Fecha)
-    ) v
-    ON p.Anio = v.Anio AND p.Mes = v.Mes
-ORDER BY Anio, Mes;
-", conn);
+                using (SqlCommand cmd = new SqlCommand(@"
+                    WITH Movimientos AS (
+                        SELECT
+                            YEAR(Fecha) AS Anio,
+                            MONTH(Fecha) AS Mes,
+                            Monto AS Importe
+                        FROM Pagos
 
+                        UNION ALL
+
+                        SELECT
+                            YEAR(Fecha) AS Anio,
+                            MONTH(Fecha) AS Mes,
+                            Precio AS Importe
+                        FROM Visitas
+                    )
+                    SELECT
+                        Anio,
+                        Mes,
+                        ISNULL(SUM(Importe), 0) AS TotalGeneral
+                    FROM Movimientos
+                    GROUP BY Anio, Mes
+                    ORDER BY Anio, Mes;
+                ", conn))
                 using (SqlDataReader reader = cmd.ExecuteReader())
                 {
                     while (reader.Read())
                     {
-                        int anio = reader.GetInt32(0);
-                        int mes = reader.GetInt32(1);
-                        decimal total = reader.GetDecimal(2);
+                        int anio = Convert.ToInt32(reader["Anio"]);
+                        int mes = Convert.ToInt32(reader["Mes"]);
+                        decimal total = reader["TotalGeneral"] != DBNull.Value ? Convert.ToDecimal(reader["TotalGeneral"]) : 0m;
                         lista.Add((anio, mes, total));
                     }
                 }
@@ -321,137 +491,173 @@ ORDER BY Anio, Mes;
 
             return lista;
         }
-        //8. Total de Pago
+
+        // 8. Total histórico acumulado (Pagos + Visitas, seguro ante tablas vacías)
         public decimal ObtenerTotal()
         {
-            decimal total = 0;
+            decimal total = 0m;
 
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
                 conn.Open();
-                SqlCommand cmd = new SqlCommand(@"
-                SELECT 
-                    (SELECT SUM(Monto) FROM Pagos) + 
-                    (SELECT SUM(Precio) FROM Visitas) AS Total;        
-                ", conn);
-
-                object result = cmd.ExecuteScalar();
-                if (result != DBNull.Value)
-                    total = Convert.ToDecimal(result);
+                using (SqlCommand cmd = new SqlCommand(@"
+                    SELECT
+                        ISNULL((SELECT SUM(Monto) FROM Pagos), 0) +
+                        ISNULL((SELECT SUM(Precio) FROM Visitas), 0) AS Total;
+                ", conn))
+                {
+                    object result = cmd.ExecuteScalar();
+                    if (result != null && result != DBNull.Value)
+                    {
+                        total = Convert.ToDecimal(result);
+                    }
+                }
             }
 
             return total;
         }
-        //9. Total de Pagos por día
+
+        // 9. Total de ingresos del día (Pagos + Visitas, rango semiabierto [Inicio, FinExclusivo))
         public decimal ObtenerTotalDias()
         {
-            decimal total = 0;
+            return ObtenerTotalDias(DateTime.Today);
+        }
+
+        public decimal ObtenerTotalDias(DateTime fechaReferencia)
+        {
+            decimal total = 0m;
+            var rangoDia = ReportesPeriodoCalculador.CalcularRangoDia(fechaReferencia);
 
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
                 conn.Open();
-                SqlCommand cmd = new SqlCommand(@"
-            SELECT 
-                ISNULL((SELECT SUM(Monto) FROM Pagos WHERE CONVERT(date, Fecha) = CONVERT(date, GETDATE())), 0) +
-                ISNULL((SELECT SUM(Precio) FROM Visitas WHERE CONVERT(date, Fecha) = CONVERT(date, GETDATE())), 0) 
-            AS Total;
-        ", conn);
+                using (SqlCommand cmd = new SqlCommand(@"
+                    SELECT
+                        ISNULL((SELECT SUM(Monto) FROM Pagos WHERE Fecha >= @FechaInicio AND Fecha < @FinExclusivo), 0) +
+                        ISNULL((SELECT SUM(Precio) FROM Visitas WHERE Fecha >= @FechaInicio AND Fecha < @FinExclusivo), 0)
+                    AS Total;
+                ", conn))
+                {
+                    cmd.Parameters.Add("@FechaInicio", SqlDbType.DateTime).Value = rangoDia.Inicio;
+                    cmd.Parameters.Add("@FinExclusivo", SqlDbType.DateTime).Value = rangoDia.FinExclusivo;
 
-                object result = cmd.ExecuteScalar();
-                if (result != DBNull.Value)
-                    total = Convert.ToDecimal(result);
+                    object result = cmd.ExecuteScalar();
+                    if (result != null && result != DBNull.Value)
+                    {
+                        total = Convert.ToDecimal(result);
+                    }
+                }
             }
 
             return total;
         }
-        //10. Total de Pagos por semana
+
+        // 10. Total de ingresos de la semana actual (Lunes-Domingo, mismo rango que ObtenerPagosSemanaActual)
         public decimal ObtenerTotalSemana()
         {
-            decimal total = 0;
+            return ObtenerTotalSemana(DateTime.Today);
+        }
+
+        public decimal ObtenerTotalSemana(DateTime fechaReferencia)
+        {
+            decimal total = 0m;
+            var rangoSemana = ReportesPeriodoCalculador.CalcularSemanaLunesADomingo(fechaReferencia);
 
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
                 conn.Open();
-                SqlCommand cmd = new SqlCommand(@"
-          SELECT 
-                ISNULL((SELECT SUM(Monto) FROM Pagos 
-                        WHERE DATEPART(WEEK, Fecha) = DATEPART(WEEK, GETDATE()) 
-                          AND YEAR(Fecha) = YEAR(GETDATE())), 0)
-              +
-                ISNULL((SELECT SUM(Precio) FROM Visitas 
-                        WHERE DATEPART(WEEK, Fecha) = DATEPART(WEEK, GETDATE()) 
-                          AND YEAR(Fecha) = YEAR(GETDATE())), 0)
-              AS Total;
-        ", conn);
+                using (SqlCommand cmd = new SqlCommand(@"
+                    SELECT
+                        ISNULL((SELECT SUM(Monto) FROM Pagos WHERE Fecha >= @Lunes AND Fecha < @FinExclusivo), 0) +
+                        ISNULL((SELECT SUM(Precio) FROM Visitas WHERE Fecha >= @Lunes AND Fecha < @FinExclusivo), 0)
+                    AS Total;
+                ", conn))
+                {
+                    cmd.Parameters.Add("@Lunes", SqlDbType.DateTime).Value = rangoSemana.Lunes;
+                    cmd.Parameters.Add("@FinExclusivo", SqlDbType.DateTime).Value = rangoSemana.FinExclusivo;
 
-                object result = cmd.ExecuteScalar();
-                if (result != DBNull.Value)
-                    total = Convert.ToDecimal(result);
+                    object result = cmd.ExecuteScalar();
+                    if (result != null && result != DBNull.Value)
+                    {
+                        total = Convert.ToDecimal(result);
+                    }
+                }
             }
 
             return total;
         }
-        //11. Total de Pagos por mes
+
+        // 11. Total de ingresos del mes actual (Pagos + Visitas, mismo rango que ObtenerPagosPorSemanaDelMesActual)
         public decimal ObtenerTotalMes()
         {
-            decimal total = 0;
+            return ObtenerTotalMes(DateTime.Today);
+        }
+
+        public decimal ObtenerTotalMes(DateTime fechaReferencia)
+        {
+            decimal total = 0m;
+            var rangoMes = ReportesPeriodoCalculador.CalcularRangoMes(fechaReferencia);
 
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
                 conn.Open();
-                SqlCommand cmd = new SqlCommand(@"
-            SELECT 
-                ISNULL((SELECT SUM(Monto) FROM Pagos 
-                        WHERE MONTH(Fecha) = MONTH(GETDATE()) 
-                          AND YEAR(Fecha) = YEAR(GETDATE())), 0)
-              +
-                ISNULL((SELECT SUM(Precio) FROM Visitas 
-                        WHERE MONTH(Fecha) = MONTH(GETDATE()) 
-                          AND YEAR(Fecha) = YEAR(GETDATE())), 0)
-              AS Total;
-        ", conn);
+                using (SqlCommand cmd = new SqlCommand(@"
+                    SELECT
+                        ISNULL((SELECT SUM(Monto) FROM Pagos WHERE Fecha >= @FechaInicio AND Fecha < @FechaFinExclusivo), 0) +
+                        ISNULL((SELECT SUM(Precio) FROM Visitas WHERE Fecha >= @FechaInicio AND Fecha < @FechaFinExclusivo), 0)
+                    AS Total;
+                ", conn))
+                {
+                    cmd.Parameters.Add("@FechaInicio", SqlDbType.DateTime).Value = rangoMes.InicioMes;
+                    cmd.Parameters.Add("@FechaFinExclusivo", SqlDbType.DateTime).Value = rangoMes.FinExclusivo;
 
-                object result = cmd.ExecuteScalar();
-                if (result != DBNull.Value)
-                    total = Convert.ToDecimal(result);
+                    object result = cmd.ExecuteScalar();
+                    if (result != null && result != DBNull.Value)
+                    {
+                        total = Convert.ToDecimal(result);
+                    }
+                }
             }
 
             return total;
         }
-        //12. Pagos Recientes (Top 10)
+
+        // 12. Pagos Recientes (Top 10, conserva pagos de planes retirados)
         public List<PagoReciente> ObtenerPagosRecientes()
         {
             List<PagoReciente> lista = new List<PagoReciente>();
 
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
-                string query = @"SELECT TOP 10 
-                            me.nombre AS NombreMembresia,
-                            p.Monto,
-                            p.Fecha
-                         FROM Pagos p
-                         INNER JOIN Membresias me ON p.IdMembresia = me.id
-                         ORDER BY p.Fecha DESC";
+                string query = @"
+                    SELECT TOP 10
+                        ISNULL(me.nombre, 'Sin Membresía') AS NombreMembresia,
+                        p.Monto,
+                        p.Fecha
+                    FROM Pagos p
+                    LEFT JOIN Membresias me ON p.IdMembresia = me.id
+                    ORDER BY p.Fecha DESC, p.id DESC";
 
-                SqlCommand cmd = new SqlCommand(query, conn);
-                conn.Open();
-
-                using (SqlDataReader reader = cmd.ExecuteReader())
+                using (SqlCommand cmd = new SqlCommand(query, conn))
                 {
-                    while (reader.Read())
+                    conn.Open();
+
+                    using (SqlDataReader reader = cmd.ExecuteReader())
                     {
-                        lista.Add(new PagoReciente
+                        while (reader.Read())
                         {
-                            NombreMembresia = reader["NombreMembresia"].ToString(),
-                            Monto = Convert.ToDecimal(reader["Monto"]),
-                            Fecha = Convert.ToDateTime(reader["Fecha"])
-                        });
+                            lista.Add(new PagoReciente
+                            {
+                                NombreMembresia = reader["NombreMembresia"].ToString(),
+                                Monto = Convert.ToDecimal(reader["Monto"]),
+                                Fecha = Convert.ToDateTime(reader["Fecha"])
+                            });
+                        }
                     }
                 }
             }
 
             return lista;
         }
-
     }
 }
