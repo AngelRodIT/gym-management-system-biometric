@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Data;
+using System.Globalization;
 using System.Windows;
 using Gym_System.Core;
 using Gym_System.Data;
@@ -13,6 +14,7 @@ namespace Sistema_Gimnasio
 
         public PagoButWindow(long idMiembro)
         {
+            Autorizacion.Exigir(PermisoOperacion.CobrarPlan, "Abrir cobro de plan");
             InitializeComponent();
             _idMiembro = idMiembro;
 
@@ -29,6 +31,10 @@ namespace Sistema_Gimnasio
                 cmbMembresias.ItemsSource = membresias;
                 cmbMembresias.DisplayMemberPath = "Nombre";
                 cmbMembresias.SelectedValuePath = "id";
+            }
+            catch (AutorizacionException ex)
+            {
+                MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
             catch (Exception ex)
             {
@@ -50,6 +56,10 @@ namespace Sistema_Gimnasio
             {
                 try
                 {
+                    OperadorAutenticado operador = Autorizacion.Exigir(
+                        PermisoOperacion.CobrarPlan,
+                        "Cobrar plan de membresía");
+
                     DateTime fechaPago = datePickerPago.SelectedDate ?? DateTime.Today;
                     Miembro_Conexion conexion = new Miembro_Conexion();
 
@@ -62,6 +72,32 @@ namespace Sistema_Gimnasio
 
                     if (exito)
                     {
+                        try
+                        {
+                            string detalle = string.Format(
+                                CultureInfo.InvariantCulture,
+                                "SocioId={0}; PlanId={1}; Plan={2}; Monto={3:0.00} MXN; Fecha={4:yyyy-MM-dd}",
+                                _idMiembro,
+                                idMembresia,
+                                seleccionada.Nombre,
+                                monto,
+                                fechaPago);
+
+                            Auditoria.Registrar(
+                                CategoriaAuditoria.Cobro,
+                                OperacionAuditoria.CobroPlan,
+                                entidad: "Pago",
+                                entidadId: null,
+                                motivo: null,
+                                detalle: detalle,
+                                resultado: ResultadoAuditoria.Exitoso,
+                                operadorExplicito: operador);
+                        }
+                        catch
+                        {
+                            // El cobro ya se confirmó; si falla el registro auxiliar de auditoría, no impedir la notificación de cobro.
+                        }
+
                         BiometricApp.BiometricCache.Invalidar();
                         MessageBox.Show("Pago registrado exitosamente.", "Éxito", MessageBoxButton.OK, MessageBoxImage.Information);
                         this.Close();
@@ -71,6 +107,10 @@ namespace Sistema_Gimnasio
                         MessageBox.Show("No se pudo registrar el pago. Verifica que el socio exista y que el plan seleccionado siga activo.", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
                         CargarComboMembresias();
                     }
+                }
+                catch (AutorizacionException ex)
+                {
+                    MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
                 }
                 catch (Exception ex)
                 {

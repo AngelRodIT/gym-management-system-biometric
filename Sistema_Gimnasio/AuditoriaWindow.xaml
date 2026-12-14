@@ -1,0 +1,128 @@
+<Window x:Class="Sistema_Gimnasio.AuditoriaWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Auditoría operativa y retención trimestral"
+        Height="680"
+        Width="1060"
+        WindowStartupLocation="CenterOwner"
+        Background="#F3F4F6">
+    <Grid Margin="16">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="2*"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+        </Grid.RowDefinitions>
+
+        <Border Grid.Row="0" Background="#465C2E" CornerRadius="10" Padding="16,12" Margin="0,0,0,10">
+            <StackPanel>
+                <TextBlock Text="Auditoría de operaciones"
+                           Foreground="White"
+                           FontSize="19"
+                           FontWeight="Bold"/>
+                <TextBlock Text="Registra quién, cuándo y qué operación se ejecutó (cobros, planes, excepciones de acceso y cuentas). Sin huellas biométricas ni borrado automático."
+                           Foreground="#E5E7EB"
+                           FontSize="12"
+                           Margin="0,2,0,0"/>
+            </StackPanel>
+        </Border>
+
+        <!-- Filtros -->
+        <Border Grid.Row="1" Background="White" CornerRadius="8" BorderBrush="#D1D5DB" BorderThickness="1" Padding="12" Margin="0,0,0,10">
+            <WrapPanel VerticalAlignment="Center">
+                <TextBlock Text="Categoría:" VerticalAlignment="Center" Margin="0,0,6,0" FontWeight="SemiBold"/>
+                <ComboBox x:Name="cmbCategoria" Width="140" Height="28" Margin="0,0,14,0" SelectedIndex="0">
+                    <ComboBoxItem Content="TODAS"/>
+                    <ComboBoxItem Content="COBRO"/>
+                    <ComboBoxItem Content="PLAN"/>
+                    <ComboBoxItem Content="ACCESO"/>
+                    <ComboBoxItem Content="OPERADOR"/>
+                    <ComboBoxItem Content="SESION"/>
+                    <ComboBoxItem Content="AUTORIZACION"/>
+                </ComboBox>
+
+                <TextBlock Text="Trimestre (YYYY-Q1..Q4):" VerticalAlignment="Center" Margin="0,0,6,0" FontWeight="SemiBold"/>
+                <TextBox x:Name="txtTrimestre" Width="105" Height="28" Padding="6,4" Margin="0,0,14,0"/>
+
+                <CheckBox x:Name="chkIncluirArchivados"
+                          Content="Incluir archivados"
+                          IsChecked="True"
+                          VerticalAlignment="Center"
+                          Margin="0,0,14,0"/>
+
+                <Button x:Name="btnConsultar"
+                        Content="Consultar"
+                        Padding="14,5"
+                        Background="#465C2E"
+                        Foreground="White"
+                        FontWeight="SemiBold"
+                        BorderThickness="0"
+                        Cursor="Hand"
+                        Click="btnConsultar_Click"/>
+            </WrapPanel>
+        </Border>
+
+        <!-- Eventos de auditoría -->
+        <Border Grid.Row="2" Background="White" CornerRadius="8" BorderBrush="#D1D5DB" BorderThickness="1" Padding="10" Margin="0,0,0,10">
+            <DataGrid x:Name="dgEventos"
+                      AutoGenerateColumns="False"
+                      IsReadOnly="True"
+                      CanUserAddRows="False"
+                      CanUserDeleteRows="False"
+                      HeadersVisibility="Column"
+                      GridLinesVisibility="Horizontal">
+                <DataGrid.Columns>
+                    <DataGridTextColumn Header="Fecha (UTC)" Binding="{Binding FechaUtc, StringFormat=yyyy-MM-dd HH:mm:ss}" Width="140"/>
+                    <DataGridTextColumn Header="Operador" Binding="{Binding OperadorUsuario}" Width="100"/>
+                    <DataGridTextColumn Header="Rol" Binding="{Binding OperadorRol}" Width="80"/>
+                    <DataGridTextColumn Header="Categoría" Binding="{Binding Categoria}" Width="95"/>
+                    <DataGridTextColumn Header="Operación" Binding="{Binding Operacion}" Width="155"/>
+                    <DataGridTextColumn Header="Resultado" Binding="{Binding Resultado}" Width="80"/>
+                    <DataGridTextColumn Header="Trimestre" Binding="{Binding Trimestre}" Width="75"/>
+                    <DataGridTextColumn Header="Estado" Binding="{Binding EstadoArchivo}" Width="75"/>
+                    <DataGridTextColumn Header="Motivo / Detalle" Binding="{Binding Detalle}" Width="*"/>
+                </DataGrid.Columns>
+            </DataGrid>
+        </Border>
+
+        <!-- Retención trimestral (sin borrado automático) -->
+        <DockPanel Grid.Row="3" Margin="0,0,0,6">
+            <TextBlock DockPanel.Dock="Left"
+                       Text="Resumen trimestral (retención sin borrado automático — archivado/revisión)"
+                       FontSize="14"
+                       FontWeight="SemiBold"
+                       Foreground="#1F2937"
+                       VerticalAlignment="Center"/>
+            <Button x:Name="btnArchivarTrimestre"
+                    DockPanel.Dock="Right"
+                    Content="Marcar trimestre seleccionado como archivado/revisado"
+                    Padding="12,5"
+                    Background="#1575D7"
+                    Foreground="White"
+                    FontWeight="SemiBold"
+                    BorderThickness="0"
+                    Cursor="Hand"
+                    Click="btnArchivarTrimestre_Click"/>
+        </DockPanel>
+
+        <Border Grid.Row="4" Background="White" CornerRadius="8" BorderBrush="#D1D5DB" BorderThickness="1" Padding="10">
+            <DataGrid x:Name="dgTrimestres"
+                      AutoGenerateColumns="False"
+                      IsReadOnly="True"
+                      SelectionMode="Single"
+                      CanUserAddRows="False"
+                      CanUserDeleteRows="False"
+                      HeadersVisibility="Column"
+                      GridLinesVisibility="Horizontal">
+                <DataGrid.Columns>
+                    <DataGridTextColumn Header="Trimestre" Binding="{Binding Trimestre}" Width="110"/>
+                    <DataGridTextColumn Header="Total eventos" Binding="{Binding TotalEventos}" Width="120"/>
+                    <DataGridTextColumn Header="Pendientes de revisión" Binding="{Binding EventosPendientesArchivo}" Width="160"/>
+                    <DataGridTextColumn Header="Archivados" Binding="{Binding EventosArchivados}" Width="120"/>
+                    <DataGridTextColumn Header="Último archivado (UTC)" Binding="{Binding UltimaFechaArchivadoUtc, StringFormat=yyyy-MM-dd HH:mm}" Width="*"/>
+                </DataGrid.Columns>
+            </DataGrid>
+        </Border>
+    </Grid>
+</Window>

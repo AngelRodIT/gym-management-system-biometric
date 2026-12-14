@@ -1,10 +1,6 @@
 using BiometricApp;
+using Gym_System.Core;
 using System;
-using System.Collections.Generic;
-using System.Configuration;
-using System.Data;
-using System.Linq;
-using System.Threading.Tasks;
 using System.Windows;
 
 namespace Sistema_Gimnasio
@@ -17,15 +13,39 @@ namespace Sistema_Gimnasio
         protected override void OnStartup(StartupEventArgs e)
         {
             base.OnStartup(e);
-            Gym_System.Core.NotificadorCambioMiembro.OnMiembroModificado = BiometricCache.Invalidar;
+            NotificadorCambioMiembro.OnMiembroModificado = BiometricCache.Invalidar;
+
+            LoginWindow login = new LoginWindow();
+            bool? autenticado = login.ShowDialog();
+
+            if (autenticado != true || !SesionOperador.EstaAutenticado)
+            {
+                Shutdown(0);
+                return;
+            }
+
+            MainWindow mainWindow = new MainWindow();
+            MainWindow = mainWindow;
+            ShutdownMode = ShutdownMode.OnMainWindowClose;
+            mainWindow.Show();
         }
 
         protected override void OnExit(ExitEventArgs e)
         {
+            try
+            {
+                if (SesionOperador.EstaAutenticado)
+                {
+                    new ServicioOperadores().CerrarSesion(porInactividad: false);
+                }
+            }
+            catch
+            {
+                SesionOperador.Cerrar();
+            }
+
             FingerprintManager.Instance.Dispose();
             base.OnExit(e);
         }
     }
-
-
 }

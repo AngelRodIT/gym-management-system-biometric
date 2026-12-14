@@ -123,6 +123,11 @@ namespace Sistema_Gimnasio
                     fechaSeleccionada,
                     fechaTextoInvalido);
             }
+            catch (AutorizacionException ex)
+            {
+                MostrarEstadoError(ex.Message);
+                return;
+            }
             finally
             {
                 regPagoButton.IsEnabled = true;
