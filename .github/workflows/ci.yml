@@ -1,0 +1,129 @@
+name: CI Windows
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  build-release:
+    name: Build Release (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: powershell
+
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Restaurar paquetes NuGet (packages.config)
+        run: |
+          msbuild Sistema_Gimnasio.sln /t:restore /p:RestorePackagesConfig=true /nologo
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Compilar solución en Release (Any CPU)
+        run: |
+          msbuild Sistema_Gimnasio.sln /t:Build /p:Configuration=Release '/p:Platform=Any CPU' /m /nologo
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verificar artefactos Release esperados
+        run: |
+          $expectedOutputs = @(
+            "Gym_System.Core\Gym_System.Core\bin\Release\Gym_System.Core.dll",
+            "BiometricApp\BiometricApp\BiometricApp\bin\Release\BiometricApp.exe",
+            "Sistema_Gimnasio\bin\Release\Sistema_Gimnasio.exe"
+          )
+          foreach ($artifact in $expectedOutputs) {
+            if (-not (Test-Path -LiteralPath $artifact)) {
+              Write-Error "Artefacto Release esperado no encontrado: $artifact"
+              exit 1
+            }
+            $item = Get-Item -LiteralPath $artifact
+            Write-Host "[OK] $artifact ($($item.Length) bytes)"
+          }
+
+  verify-scripts:
+    name: Verificación y Pruebas (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: powershell
+
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@v4
+
+      - name: Verificar reproducibilidad y consistencia
+        id: verify_reproducibility
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/verify-reproducibility.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Ejecutar pruebas automatizadas Fase 2
+        id: test_phase2
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-phase2.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Ejecutar pruebas automatizadas Fase 3 (seams y mocks)
+        id: test_phase3
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-phase3.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Ejecutar pruebas automatizadas Fase 4 (documentación y guardrails)
+        id: test_phase4
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-phase4.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Registrar resumen y comprobaciones fuera del runner
+        if: always()
+        env:
+          OUTCOME_REPRO: ${{ steps.verify_reproducibility.outcome }}
+          OUTCOME_PHASE2: ${{ steps.test_phase2.outcome }}
+          OUTCOME_PHASE3: ${{ steps.test_phase3.outcome }}
+          OUTCOME_PHASE4: ${{ steps.test_phase4.outcome }}
+        run: |
+          $summaryLines = @(
+            '## Resumen de Verificación en Windows (`windows-latest`)',
+            '',
+            '### Scripts ejecutados en el runner',
+            '| Script | Resultado |',
+            '| :--- | :--- |',
+            ('| `scripts/verify-reproducibility.ps1` | {0} |' -f $env:OUTCOME_REPRO),
+            ('| `scripts/test-phase2.ps1` | {0} |' -f $env:OUTCOME_PHASE2),
+            ('| `scripts/test-phase3.ps1` | {0} |' -f $env:OUTCOME_PHASE3),
+            ('| `scripts/test-phase4.ps1` | {0} |' -f $env:OUTCOME_PHASE4),
+            '',
+            '### Comprobaciones NO ejecutables en CI (requieren entorno Windows fuera del runner)',
+            '| Comprobación | Motivo de exclusión en CI | Dónde validar |',
+            '| :--- | :--- | :--- |',
+            '| Ejecución de `database/SistemaGimnasio.sql` y pruebas SQL en vivo (`RegistrarPago`, `ActualizarEstadosMasivo`, reportes) | El runner no cuenta con la instancia SQL Server objetivo (`.\SQLEXPRESS01`) ni ejecuta integración en vivo contra BD. | Instancia SQL Server local o aislada de pruebas (`Docs/DEPLOYMENT.md`). |',
+            '| Respaldo real (`scripts/backup-database.sql`, `scripts/Backup-Database.ps1` sin `-WhatIf`) y simulacro de restauración (`scripts/restore-drill.sql`) | Requieren motor SQL Server activo y almacenamiento para archivos `.bak`. En CI solo se validan guardrails estáticos y `-WhatIf`. | Estación o servidor SQL de pruebas (`Docs/OPERATIONS.md`). |',
+            '| Captura óptica, enrolamiento de 4 tomas, desconexión USB (`DP_DEVICE_FAILURE`) y runtime DigitalPersona RTE | Requieren hardware físico DigitalPersona U.are.U 4500 (`VID_05BA&PID_000A`) y drivers propietarios del fabricante. En CI Fase 3 valida únicamente seams y mocks en memoria. | Puesto de recepción con lector físico (`Docs/DEPLOYMENT.md`, `Docs/TROUBLESHOOTING.md`). |',
+            '',
+            '> **Privacidad:** En CI y en pruebas públicas solo se usan datos sintéticos y mocks; nunca datos reales de socios, secretos ni plantillas biométricas.'
+          )
+          $summaryText = $summaryLines -join [Environment]::NewLine
+          Write-Host $summaryText
+          if (-not [string]::IsNullOrWhiteSpace($env:GITHUB_STEP_SUMMARY)) {
+            $summaryText | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          }
