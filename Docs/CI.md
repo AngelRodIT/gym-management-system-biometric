@@ -1,0 +1,67 @@
+# Integración Continua (CI) en Windows — Sistema Gimnasio
+
+> [!NOTE]
+> Este documento describe cómo funciona la verificación automatizada en GitHub Actions para cada Pull Request y cada push a `main`, cómo reproducirla localmente en Windows y qué comprobaciones permanecen fuera del runner.
+
+---
+
+## 1. Workflow de GitHub Actions
+
+El workflow está definido en [.github/workflows/ci.yml](../.github/workflows/ci.yml) y se ejecuta en `windows-latest` ante:
+
+- Cada `pull_request` hacia `main`.
+- Cada `push` sobre `main`.
+- Invocación manual mediante `workflow_dispatch`.
+
+Consta de dos trabajos independientes que devuelven estado visible en cada PR:
+
+| Check en GitHub | Alcance |
+| :--- | :--- |
+| **`Build Release (Windows)`** | Checkout limpio, restauración de paquetes NuGet (`packages.config`) con MSBuild, compilación de [Sistema_Gimnasio.sln](../Sistema_Gimnasio.sln) en `Release` (`Any CPU`) y verificación de los binarios generados (`Gym_System.Core.dll`, `BiometricApp.exe`, `Sistema_Gimnasio.exe`). |
+| **`Verificación y Pruebas (Windows)`** | Ejecución en Windows PowerShell 5.1 (.NET Framework 4.8) de [scripts/verify-reproducibility.ps1](../scripts/verify-reproducibility.ps1), [scripts/test-phase2.ps1](../scripts/test-phase2.ps1), [scripts/test-phase3.ps1](../scripts/test-phase3.ps1) y [scripts/test-phase4.ps1](../scripts/test-phase4.ps1), más el registro explícito en el *Job Summary* de las pruebas excluidas del runner. |
+
+Ambos trabajos corren en paralelo; el trabajo de scripts se ejecuta sobre un checkout limpio (sin directorio `packages/`) para mantener determinista la auditoría dinámica de enlaces Markdown de Fase 4.
+
+---
+
+## 2. Reproducción local en Windows
+
+Desde la raíz del repositorio en una terminal de Windows con Visual Studio / Build Tools instalado (con carga de trabajo de escritorio .NET y .NET Framework 4.8):
+
+```powershell
+# 1. Scripts de reproducibilidad y pruebas de fases (Windows PowerShell 5.1)
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/verify-reproducibility.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-phase2.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-phase3.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-phase4.ps1
+
+# 2. Restauración de NuGet y compilación Release (desde Developer PowerShell)
+msbuild Sistema_Gimnasio.sln /t:restore /p:RestorePackagesConfig=true /nologo
+msbuild Sistema_Gimnasio.sln /t:Build /p:Configuration=Release '/p:Platform=Any CPU' /m /nologo
+```
+
+Los scripts que compilan seams en memoria con Roslyn (`verify-reproducibility.ps1`, `test-phase2.ps1` y `test-phase3.ps1`) localizan `csc.exe` automáticamente vía `vswhere.exe` y rutas estándar de Visual Studio (Enterprise, Professional, Community y BuildTools). Si en un entorno personalizado se requiere fijar otra ruta, puede definirse la variable de entorno `ROSLYN_CSC_PATH`.
+
+---
+
+## 3. Comprobaciones fuera del runner de CI
+
+El runner de GitHub Actions **no** sustituye la validación en una estación con SQL Server ni con hardware biométrico físico. Las siguientes pruebas quedan explícitamente marcadas como no ejecutables en CI y deben realizarse fuera del runner con datos sintéticos:
+
+| Área | Qué NO ejecuta CI | Guía de validación manual |
+| :--- | :--- | :--- |
+| **SQL Server en vivo** | Aplicación de [database/SistemaGimnasio.sql](../database/SistemaGimnasio.sql) en una instancia real (`.\SQLEXPRESS01` o SQL aislado) y pruebas en vivo de transacciones (`RegistrarPago`, `ActualizarEstadosMasivo`, reportes). | [DEPLOYMENT.md](DEPLOYMENT.md) |
+| **Respaldos y Restore Drill reales** | Ejecución efectiva de [scripts/backup-database.sql](../scripts/backup-database.sql), [scripts/Backup-Database.ps1](../scripts/Backup-Database.ps1) (sin `-WhatIf`) y [scripts/restore-drill.sql](../scripts/restore-drill.sql) contra almacenamiento real. En CI únicamente se validan los guardrails estáticos y el modo `-WhatIf`. | [OPERATIONS.md](OPERATIONS.md) |
+| **Lector biométrico físico y RTE** | Captura óptica real con DigitalPersona U.are.U 4500 (`VID_05BA&PID_000A`), drivers propietarios DigitalPersona RTE, enrolamiento de 4 tomas y desconexión física USB (`DP_DEVICE_FAILURE`, `DP_INVALID_DEVICE`). En CI, Fase 3 valida únicamente seams y mocks en memoria. | [DEPLOYMENT.md](DEPLOYMENT.md), [TROUBLESHOOTING.md](TROUBLESHOOTING.md), [PHASE_CONTEXT.md](PHASE_CONTEXT.md) |
+
+> [!IMPORTANT]
+> Nunca incluya datos reales de socios, credenciales ni plantillas biométricas reales en el repositorio, en los logs de CI ni en issues o PRs públicos.
+
+---
+
+## 4. Protección de rama `main` (checks requeridos)
+
+Una vez que ambos checks pasen en la rama de trabajo y en un PR de prueba, activar la regla de protección en GitHub (**Settings > Branches > Branch protection rules** para `main` o **Rulesets**) exigiendo los siguientes *Required status checks*:
+
+- `Build Release (Windows)`
+- `Verificación y Pruebas (Windows)`
