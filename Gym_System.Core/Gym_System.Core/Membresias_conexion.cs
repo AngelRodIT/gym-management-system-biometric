@@ -9,6 +9,11 @@ namespace Gym_System.Data
 {
     public class Membresias_conexion
     {
+        public const int NombreLongitudMaxima = 100;
+        public const int UnidadDuracionLongitudMaxima = 20;
+        public const decimal PrecioMinimo = 0m;
+        public const decimal PrecioMaximo = 99999999.99m;
+
         private readonly string connectionString;
 
         public Membresias_conexion()
@@ -73,12 +78,66 @@ namespace Gym_System.Data
             return lista;
         }
 
-        public bool InsertarMembresia(Membresias_agregar membresia)
+        /// <summary>
+        /// Valida los datos de un plan antes de tocar SQL Server para evitar
+        /// truncamiento silencioso de cadenas o pérdida de precisión en DECIMAL(10,2).
+        /// </summary>
+        public static void ValidarMembresiaParaAlta(Membresias_agregar membresia)
         {
             if (membresia == null)
             {
                 throw new ArgumentNullException(nameof(membresia));
             }
+
+            if (string.IsNullOrWhiteSpace(membresia.Nombre))
+            {
+                throw new ArgumentException("El nombre del plan es obligatorio.", nameof(membresia));
+            }
+
+            if (membresia.Nombre.Length > NombreLongitudMaxima)
+            {
+                throw new ArgumentException(
+                    $"El nombre del plan no puede superar {NombreLongitudMaxima} caracteres (ingresados: {membresia.Nombre.Length}).",
+                    nameof(membresia));
+            }
+
+            if (membresia.Precio < PrecioMinimo)
+            {
+                throw new ArgumentException(
+                    "El precio del plan no puede ser negativo (rango permitido para DECIMAL(10,2): 0.00 a 99999999.99).",
+                    nameof(membresia));
+            }
+
+            if (membresia.Precio > PrecioMaximo)
+            {
+                throw new ArgumentException(
+                    "El precio del plan excede el límite permitido para DECIMAL(10,2) (máximo 99999999.99).",
+                    nameof(membresia));
+            }
+
+            if (decimal.Round(membresia.Precio, 2) != membresia.Precio)
+            {
+                throw new ArgumentException(
+                    "El precio del plan debe tener como máximo 2 decimales (DECIMAL(10,2)).",
+                    nameof(membresia));
+            }
+
+            if (string.IsNullOrWhiteSpace(membresia.UnidadDuracion))
+            {
+                throw new ArgumentException("La unidad de duración del plan es obligatoria.", nameof(membresia));
+            }
+
+            if (membresia.UnidadDuracion.Length > UnidadDuracionLongitudMaxima)
+            {
+                throw new ArgumentException(
+                    $"La unidad de duración del plan no puede superar {UnidadDuracionLongitudMaxima} caracteres (ingresados: {membresia.UnidadDuracion.Length}).",
+                    nameof(membresia));
+            }
+        }
+
+        public bool InsertarMembresia(Membresias_agregar membresia)
+        {
+            ValidarMembresiaParaAlta(membresia);
 
             using (SqlConnection con = new SqlConnection(connectionString))
             {
@@ -88,13 +147,13 @@ namespace Gym_System.Data
 
                 using (SqlCommand cmd = new SqlCommand(query, con))
                 {
-                    cmd.Parameters.Add("@Nombre", SqlDbType.NVarChar, 100).Value = membresia.Nombre;
+                    cmd.Parameters.Add("@Nombre", SqlDbType.NVarChar, NombreLongitudMaxima).Value = membresia.Nombre;
                     cmd.Parameters.Add("@Duracion", SqlDbType.Int).Value = membresia.Duracion;
                     var precioParam = cmd.Parameters.Add("@Precio", SqlDbType.Decimal);
                     precioParam.Precision = 10;
                     precioParam.Scale = 2;
-                    precioParam.Value = membresia.Precio;
-                    cmd.Parameters.Add("@UnidadDuracion", SqlDbType.NVarChar, 20).Value = membresia.UnidadDuracion;
+                    precioParam.Value = decimal.Round(membresia.Precio, 2);
+                    cmd.Parameters.Add("@UnidadDuracion", SqlDbType.NVarChar, UnidadDuracionLongitudMaxima).Value = membresia.UnidadDuracion;
 
                     con.Open();
                     return cmd.ExecuteNonQuery() > 0;
