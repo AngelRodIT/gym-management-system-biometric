@@ -11,7 +11,7 @@ namespace Gym_System.Data
     {
         public const int NombreLongitudMaxima = 100;
         public const int UnidadDuracionLongitudMaxima = 20;
-        public const decimal PrecioMinimo = 0m;
+        public const decimal PrecioMinimo = -99999999.99m;
         public const decimal PrecioMaximo = 99999999.99m;
 
         private readonly string connectionString;
@@ -101,17 +101,10 @@ namespace Gym_System.Data
                     nameof(membresia));
             }
 
-            if (membresia.Precio < PrecioMinimo)
+            if (membresia.Precio < PrecioMinimo || membresia.Precio > PrecioMaximo)
             {
                 throw new ArgumentException(
-                    "El precio del plan no puede ser negativo (rango permitido para DECIMAL(10,2): 0.00 a 99999999.99).",
-                    nameof(membresia));
-            }
-
-            if (membresia.Precio > PrecioMaximo)
-            {
-                throw new ArgumentException(
-                    "El precio del plan excede el límite permitido para DECIMAL(10,2) (máximo 99999999.99).",
+                    "El precio del plan está fuera del rango permitido para DECIMAL(10,2) (-99999999.99 a 99999999.99).",
                     nameof(membresia));
             }
 
