@@ -1,119 +1,132 @@
 ﻿using System;
-using System.Collections.Generic;
 using System.Data;
-using System.Globalization;
-using System.Linq;
-using System.Text;
-using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Data;
-using System.Windows.Documents;
-using System.Windows.Input;
-using System.Windows.Media;
-using System.Windows.Media.Imaging;
-using System.Windows.Navigation;
-using System.Windows.Shapes;
 using Gym_System.Core;
 using Gym_System.Data;
 
 namespace Sistema_Gimnasio.Views
 {
-  
     public partial class MembresiasView : UserControl
     {
         public MembresiasView()
         {
             InitializeComponent();
             CargarMembresia();
-
         }
-        private void trashButton_Click(object sender, RoutedEventArgs e)
+
+        private void retireButton_Click(object sender, RoutedEventArgs e)
         {
-            if (membershipsDataGrid.SelectedItem is DataRowView selectedRow)
-            {
-                if (int.TryParse(selectedRow.Row["id"].ToString(), out int idMembresia))
-                {
-                    // Confirmación
-                    MessageBoxResult result = System.Windows.MessageBox.Show(
-                        "¿Estás seguro que deseas eliminar esta membresía?",
-                        "Confirmación",
-                        MessageBoxButton.YesNo,
-                        MessageBoxImage.Warning
-                    );
+            DataRowView selectedRow = (sender as FrameworkElement)?.DataContext as DataRowView
+                                      ?? membershipsDataGrid.SelectedItem as DataRowView;
 
-                    if (result == MessageBoxResult.Yes)
-                    {
-                        try
-                        {
-                            Membresias_conexion conexion = new Membresias_conexion();
-                            bool eliminado = conexion.EliminarMembresia(idMembresia);
-
-                            if (eliminado)
-                            {
-                                System.Windows.MessageBox.Show(
-                                    "Membresía eliminada correctamente.",
-                                    "Éxito",
-                                    MessageBoxButton.OK,
-                                    MessageBoxImage.Information
-                                );
-                                CargarMembresia(); // Recargar tabla
-                            }
-                            else
-                            {
-                                System.Windows.MessageBox.Show(
-                                    "No se pudo eliminar la membresía.",
-                                    "Error",
-                                    MessageBoxButton.OK,
-                                    MessageBoxImage.Error
-                                );
-                            }
-                        }
-                        catch (Exception ex)
-                        {
-                            System.Windows.MessageBox.Show(
-                                $"Error al eliminar la membresía: {ex.Message}",
-                                "Error",
-                                MessageBoxButton.OK,
-                                MessageBoxImage.Error
-                            );
-                        }
-                    }
-                }
-                else
-                {
-                    System.Windows.MessageBox.Show(
-                        "ID de membresía no válido.",
-                        "Error",
-                        MessageBoxButton.OK,
-                        MessageBoxImage.Error
-                    );
-                }
-            }
-            else
+            if (selectedRow == null)
             {
                 System.Windows.MessageBox.Show(
-                    "Selecciona una membresía primero.",
+                    "Selecciona un plan primero.",
                     "Advertencia",
                     MessageBoxButton.OK,
                     MessageBoxImage.Exclamation
                 );
+                return;
+            }
+
+            if (!long.TryParse(selectedRow.Row["id"]?.ToString(), out long idMembresia))
+            {
+                System.Windows.MessageBox.Show(
+                    "ID de plan no válido.",
+                    "Error",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Error
+                );
+                return;
+            }
+
+            string nombrePlan = selectedRow.Row["Nombre"]?.ToString() ?? string.Empty;
+            bool estaActiva = selectedRow.Row.Table.Columns.Contains("activa")
+                              && selectedRow.Row["activa"] != DBNull.Value
+                              && Convert.ToBoolean(selectedRow.Row["activa"]);
+
+            if (!estaActiva)
+            {
+                System.Windows.MessageBox.Show(
+                    $"El plan \"{nombrePlan}\" ya se encuentra retirado.",
+                    "Plan retirado",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Information
+                );
+                return;
+            }
+
+            try
+            {
+                Membresias_conexion conexion = new Membresias_conexion();
+                int sociosVigentes = conexion.ContarSociosVigentesPorMembresia(idMembresia);
+                string mensajeConfirmacion = Membresias_conexion.ConstruirMensajeConfirmacionRetiro(nombrePlan, sociosVigentes);
+
+                MessageBoxResult result = System.Windows.MessageBox.Show(
+                    mensajeConfirmacion,
+                    "Confirmar retiro de plan",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Warning
+                );
+
+                if (result == MessageBoxResult.Yes)
+                {
+                    bool retirado = conexion.RetirarMembresia(idMembresia);
+
+                    if (retirado)
+                    {
+                        System.Windows.MessageBox.Show(
+                            "Plan retirado correctamente. Ya no aparecerá en cobros nuevos y se conservaron los pagos, montos y vigencias existentes.",
+                            "Plan retirado",
+                            MessageBoxButton.OK,
+                            MessageBoxImage.Information
+                        );
+                        CargarMembresia();
+                    }
+                    else
+                    {
+                        System.Windows.MessageBox.Show(
+                            "No se pudo retirar el plan. Verifica si ya fue retirado anteriormente.",
+                            "Aviso",
+                            MessageBoxButton.OK,
+                            MessageBoxImage.Warning
+                        );
+                        CargarMembresia();
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                System.Windows.MessageBox.Show(
+                    $"Error al retirar el plan: {ex.Message}",
+                    "Error",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Error
+                );
             }
         }
 
+        private void chkMostrarRetiradas_Changed(object sender, RoutedEventArgs e)
+        {
+            if (!IsLoaded || membershipsDataGrid == null)
+            {
+                return;
+            }
 
+            CargarMembresia();
+        }
 
         private void membersDataGrid_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
-            
         }
 
         private void editButton_Click(object sender, RoutedEventArgs e)
         {
         }
 
-
-        //Boton de agregar membresia
+        // Botón de agregar membresía
         private void addButton_Click(object sender, RoutedEventArgs e)
         {
             try
@@ -140,10 +153,10 @@ namespace Sistema_Gimnasio.Views
                 membresia.UnidadDuracion = ((ComboBoxItem)cbUnidadTiempo.SelectedItem).Content.ToString();
 
                 Membresias_conexion conexion = new Membresias_conexion();
-                conexion.InsertarMembresia(membresia); 
+                conexion.InsertarMembresia(membresia);
 
                 MessageBox.Show("Membresía agregada correctamente.");
-                CargarMembresia(); // Si deseas recargar la tabla
+                CargarMembresia();
             }
             catch (Exception ex)
             {
@@ -155,8 +168,9 @@ namespace Sistema_Gimnasio.Views
         {
             try
             {
+                bool incluirRetiradas = chkMostrarRetiradas == null || chkMostrarRetiradas.IsChecked == true;
                 Membresias_conexion conexion = new Membresias_conexion();
-                DataTable dt = conexion.ObtenerMembresia();
+                DataTable dt = conexion.ObtenerMembresia(incluirRetiradas);
 
                 if (dt != null)
                 {
@@ -170,7 +184,7 @@ namespace Sistema_Gimnasio.Views
             }
             catch (Exception ex)
             {
-                System.Windows.MessageBox.Show("Error al cargar miembros: " + ex.Message);
+                System.Windows.MessageBox.Show("Error al cargar membresías: " + ex.Message);
             }
         }
 
