@@ -130,6 +130,12 @@ jobs:
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-backup.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Ejecutar pruebas automatizadas de cobro vinculado e idempotente (Issue #8)
+        id: test_cobro_idempotente
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-cobro-idempotente.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Registrar resumen y comprobaciones fuera del runner
         if: always()
         env:
@@ -143,6 +149,7 @@ jobs:
           OUTCOME_INGRESOS: ${{ steps.test_ingresos.outcome }}
           OUTCOME_OPERADORES: ${{ steps.test_operadores_auditoria.outcome }}
           OUTCOME_BACKUP: ${{ steps.test_backup.outcome }}
+          OUTCOME_COBRO_IDEMPOTENTE: ${{ steps.test_cobro_idempotente.outcome }}
         run: |
           $summaryLines = @(
             '## Resumen de Verificación en Windows (`windows-latest`)',
@@ -160,6 +167,7 @@ jobs:
             ('| `scripts/test-ingresos-reportes.ps1` | {0} |' -f $env:OUTCOME_INGRESOS),
             ('| `scripts/test-operadores-auditoria.ps1` | {0} |' -f $env:OUTCOME_OPERADORES),
             ('| `scripts/test-backup.ps1` | {0} |' -f $env:OUTCOME_BACKUP),
+            ('| `scripts/test-cobro-idempotente.ps1` | {0} |' -f $env:OUTCOME_COBRO_IDEMPOTENTE),
             '',
             '### Comprobaciones NO ejecutables en CI (requieren entorno Windows fuera del runner)',
             '| Comprobación | Motivo de exclusión en CI | Dónde validar |',
