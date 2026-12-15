@@ -28,6 +28,7 @@ namespace Gym_System.Core
         public long? IdMiembro { get; set; }
         public long IdMembresia { get; set; }
         public string ReferenciaOperacion { get; set; }
+        public string NombreSocioHistorico { get; set; }
         public string NombreMiembro { get; set; }
         public string NombreMembresia { get; set; }
         public decimal Monto { get; set; }
