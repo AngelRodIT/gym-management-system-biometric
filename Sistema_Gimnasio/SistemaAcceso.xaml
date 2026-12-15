@@ -105,6 +105,14 @@
                             <TextBox x:Name="txtContMotivo" Height="28" Padding="6,4" MaxLength="300" Margin="0,3,0,0"/>
                         </StackPanel>
                     </Grid>
+                    <StackPanel Margin="0,0,0,8">
+                        <TextBlock Text="Si la hora se repite por el atraso del reloj (fin del horario de verano)" FontSize="12" Foreground="#374151"/>
+                        <ComboBox x:Name="cmbContDesambiguacion" Height="28" Margin="0,3,0,0" SelectedIndex="0">
+                            <ComboBoxItem Content="La hora no se repite"/>
+                            <ComboBoxItem Content="Primera vez (antes de atrasar el reloj)"/>
+                            <ComboBoxItem Content="Segunda vez (después de atrasar el reloj)"/>
+                        </ComboBox>
+                    </StackPanel>
                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,4,0,0">
                         <Button x:Name="btnCargarContingencia"
                                 Content="Cargar entrada de la hoja"
@@ -115,6 +123,8 @@
                                 Cursor="Hand"
                                 Click="btnCargarContingencia_Click"/>
                     </StackPanel>
+                    <!-- Resultado de la carga histórica: neutro y separado del panel de decisión (no es una orden de admisión) -->
+                    <TextBlock x:Name="txtResultadoContingencia" FontSize="12" TextWrapping="Wrap" Margin="0,8,0,0" Visibility="Collapsed"/>
                 </StackPanel>
             </Border>
 

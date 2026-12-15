@@ -43,6 +43,26 @@ namespace BiometricApp
         /// </summary>
         public event EventHandler<string> IdentificacionNoDisponible;
 
+        /// <summary>
+        /// Lectura que no identificó a nadie: huella sin coincidencia o error del lector. Toda lectura debe avisar
+        /// a la vista de acceso para que invalide resultados pendientes de una persona anterior y muestre
+        /// «no identificado». El argumento es el motivo legible.
+        /// </summary>
+        public event EventHandler<string> LecturaNoIdentificada;
+
+        private void NotificarLecturaNoIdentificada(string motivo)
+        {
+            if (IsDisposed) return;
+            try
+            {
+                LecturaNoIdentificada?.Invoke(this, motivo);
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine("Error notificando lectura no identificada: " + ex.Message);
+            }
+        }
+
         #endregion
 
         #region LOAD / UNLOAD
@@ -54,7 +74,7 @@ namespace BiometricApp
 
             // Suscribirse al manager — nunca al SDK directamente
             FingerprintManager.Instance.HuellaParaVerificar += OnHuellaParaVerificar;
-            FingerprintManager.Instance.ErrorLector += OnErrorLector;
+            FingerprintManager.Instance.ErrorLector += OnErrorLectorDispositivo;
             FingerprintManager.Instance.ImagenCapturada += OnImagenCapturada;
 
             // Precargar la caché biométrica en segundo plano para respuesta instantánea al escanear
@@ -359,6 +379,16 @@ namespace BiometricApp
             VerificarEnBaseDeDatos(fmd);
         }
 
+        private void OnErrorLectorDispositivo(object sender, string mensaje)
+        {
+            // Error del lector (FingerprintManager): también es una lectura que no identificó a nadie.
+            OnErrorLector(sender, mensaje);
+            if (IsHandleCreated && !IsDisposed)
+            {
+                NotificarLecturaNoIdentificada("Error del lector: " + mensaje);
+            }
+        }
+
         private void OnErrorLector(object sender, string mensaje)
         {
             if (!IsHandleCreated || IsDisposed) return;
@@ -403,14 +433,23 @@ namespace BiometricApp
                         IdentificacionNoDisponible?.Invoke(this, match.MensajeError ?? "Base de datos no disponible");
                     }
                 }
-                else if (match != null && !match.Exitoso && !string.IsNullOrEmpty(match.MensajeError))
+                else
                 {
-                    OnErrorLector(this, match.MensajeError);
+                    // Huella sin coincidencia (o resultado nulo): avisar SIEMPRE a la vista de acceso.
+                    string motivo = match != null && !string.IsNullOrEmpty(match.MensajeError)
+                        ? match.MensajeError
+                        : "La huella no coincide con ningún socio registrado.";
+                    if (match != null && !string.IsNullOrEmpty(match.MensajeError))
+                    {
+                        OnErrorLector(this, match.MensajeError);
+                    }
+                    NotificarLecturaNoIdentificada(motivo);
                 }
             }
             catch (Exception ex)
             {
                 System.Diagnostics.Debug.WriteLine("Error durante la verificación biométrica: " + ex.Message);
+                NotificarLecturaNoIdentificada("Error durante la identificación: " + ex.Message);
             }
         }
 
@@ -422,7 +461,7 @@ namespace BiometricApp
         {
             _inicializado = false;
             FingerprintManager.Instance.HuellaParaVerificar -= OnHuellaParaVerificar;
-            FingerprintManager.Instance.ErrorLector -= OnErrorLector;
+            FingerprintManager.Instance.ErrorLector -= OnErrorLectorDispositivo;
             FingerprintManager.Instance.ImagenCapturada -= OnImagenCapturada;
             FingerprintManager.Instance.Detener();
         }

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Configuration;
 using System.Data;
 using System.Data.SqlClient;
@@ -18,7 +19,25 @@ namespace Gym_System.Core
         SinPlan = 2,
         PendienteInicio = 3,
         NoEncontrado = 4,
-        DatosNoDisponibles = 5
+        DatosNoDisponibles = 5,
+
+        /// <summary>La lectura no identificó a nadie (huella sin coincidencia o error del lector).</summary>
+        NoIdentificado = 6
+    }
+
+    /// <summary>
+    /// Cómo interpretar una hora declarada que se repite al atrasar el reloj (fin del horario de verano).
+    /// </summary>
+    public enum DesambiguacionHora
+    {
+        /// <summary>No se indicó: una hora ambigua se rechaza.</summary>
+        NoIndicada = 0,
+
+        /// <summary>Primera vez que el reloj marcó esa hora (antes de atrasarlo; horario de verano).</summary>
+        PrimeraOcurrencia = 1,
+
+        /// <summary>Segunda vez que el reloj marcó esa hora (después de atrasarlo; horario estándar).</summary>
+        SegundaOcurrencia = 2
     }
 
     /// <summary>
@@ -91,6 +110,7 @@ namespace Gym_System.Core
                 case EstadoDecisionAcceso.PendienteInicio: return "NO ADMITIR: plan aún no inicia";
                 case EstadoDecisionAcceso.NoEncontrado: return "NO ADMITIR: socio no encontrado";
                 case EstadoDecisionAcceso.DatosNoDisponibles: return "NO ADMITIR: datos no disponibles";
+                case EstadoDecisionAcceso.NoIdentificado: return "NO ADMITIR: no identificado";
                 default: return "NO ADMITIR";
             }
         }
@@ -178,6 +198,44 @@ namespace Gym_System.Core
             };
         }
 
+        /// <summary>
+        /// Lectura que no identificó a nadie. Invalida cualquier decisión pendiente de una persona anterior.
+        /// </summary>
+        public static DecisionAcceso CrearNoIdentificado(string motivoLectura)
+        {
+            string detalle = AuditoriaSanitizador.Sanitizar(motivoLectura, AuditoriaSanitizador.MaxLongitudDetalle);
+            return new DecisionAcceso
+            {
+                Estado = EstadoDecisionAcceso.NoIdentificado,
+                Motivo = "Huella no reconocida" + (string.IsNullOrWhiteSpace(detalle) ? "." : ": " + detalle),
+                AccionSugerida = "No admitir. Pedir que vuelva a colocar el dedo limpio y centrado; si persiste, usar la entrada manual con el ID del socio tras verificar su identidad.",
+                DetalleTecnico = detalle
+            };
+        }
+
+        /// <summary>
+        /// Carga histórica: el plan actual no cubre la fecha de la hoja, pero el historial de pagos sí
+        /// (p. ej. el socio renovó después de la entrada y su fechaInicio actual es posterior).
+        /// </summary>
+        public static DecisionAcceso CrearVigenteSegunHistorial(DatosSocioAcceso datos, DateTime fechaDeclarada, DateTime inicioPeriodo, DateTime finPeriodo)
+        {
+            if (datos == null)
+            {
+                throw new ArgumentNullException(nameof(datos));
+            }
+
+            return new DecisionAcceso
+            {
+                Estado = EstadoDecisionAcceso.Admitir,
+                IdMiembro = datos.IdMiembro > 0 ? (long?)datos.IdMiembro : null,
+                NombreSocio = datos.Nombre,
+                NombrePlan = datos.NombrePlan,
+                FechaFin = finPeriodo,
+                Motivo = "El " + Fecha(fechaDeclarada) + " tenía un plan vigente según el historial de pagos (" + Fecha(inicioPeriodo) + " a " + Fecha(finPeriodo) + ").",
+                AccionSugerida = "Entrada histórica: no es una orden de admisión actual."
+            };
+        }
+
         private static string Fecha(DateTime valor)
         {
             return valor.ToString("dd/MM/yyyy", CultureInfo.InvariantCulture);
@@ -243,8 +301,14 @@ namespace Gym_System.Core
         /// <summary>Entrada nueva o la existente dentro de la ventana.</summary>
         public long? AsistenciaId { get; set; }
 
-        /// <summary>Fecha y hora local del servidor SQL de la entrada (nueva o existente).</summary>
+        /// <summary>Fecha y hora local del gimnasio de la entrada (nueva o existente; en contingencia, la hora de la hoja).</summary>
         public DateTime? FechaHoraServidor { get; set; }
+
+        /// <summary>
+        /// Solo contingencia: la entrada se registró pero ni el plan actual ni el historial de pagos confirman la vigencia
+        /// en la fecha de la hoja; queda marcada «a revisar» en dbo.Asistencias y en la auditoría.
+        /// </summary>
+        public bool RequiereRevision { get; set; }
 
         public static ResultadoAcceso NoDisponible(long? idMiembro, string origen, Exception error)
         {
@@ -253,6 +317,133 @@ namespace Gym_System.Core
                 Decision = DecisionAcceso.CrearDatosNoDisponibles(idMiembro, error),
                 Origen = origen
             };
+        }
+    }
+
+    /// <summary>
+    /// Texto neutro para el resultado de una carga histórica (hoja de contingencia). Nunca muestra una orden de
+    /// admisión actual («ADMITIR» / «Permitir el paso»): la persona ya no está en recepción.
+    /// </summary>
+    public sealed class PresentacionCargaHistorica
+    {
+        public string Titulo { get; private set; }
+        public string Detalle { get; private set; }
+
+        /// <summary>true si la línea NO quedó registrada (fallo de datos o regla) y hay que actuar.</summary>
+        public bool RequiereAccion { get; private set; }
+
+        public static PresentacionCargaHistorica Describir(ResultadoAcceso resultado)
+        {
+            if (resultado == null || resultado.Decision == null)
+            {
+                return new PresentacionCargaHistorica { Titulo = "Entrada histórica no registrada", Detalle = "Sin resultado.", RequiereAccion = true };
+            }
+
+            DecisionAcceso d = resultado.Decision;
+            string hora = resultado.FechaHoraServidor.HasValue
+                ? resultado.FechaHoraServidor.Value.ToString("dd/MM/yyyy HH:mm", CultureInfo.InvariantCulture)
+                : null;
+
+            if (d.Estado == EstadoDecisionAcceso.DatosNoDisponibles)
+            {
+                return new PresentacionCargaHistorica
+                {
+                    Titulo = "Entrada histórica no cargada: datos no disponibles",
+                    Detalle = "No se pudo consultar la base de datos. Conserva la hoja y reintenta más tarde.",
+                    RequiereAccion = true
+                };
+            }
+
+            if (resultado.AsistenciaRegistrada && resultado.RequiereRevision)
+            {
+                return new PresentacionCargaHistorica
+                {
+                    Titulo = "Entrada histórica registrada (a revisar)",
+                    Detalle = "Hora de la hoja: " + hora + ". El sistema no pudo confirmar la vigencia en esa fecha (" + d.Motivo + "). Concíliala con el responsable antes de destruir la hoja.",
+                    RequiereAccion = false
+                };
+            }
+
+            if (resultado.AsistenciaRegistrada)
+            {
+                return new PresentacionCargaHistorica
+                {
+                    Titulo = "Entrada histórica registrada",
+                    Detalle = "Hora de la hoja: " + hora + ". " + d.Motivo,
+                    RequiereAccion = false
+                };
+            }
+
+            if (resultado.YaRegistradaEnVentana)
+            {
+                return new PresentacionCargaHistorica
+                {
+                    Titulo = "Entrada histórica ya registrada (no se duplica)",
+                    Detalle = "Ya existe una entrada del socio a las " + hora + ", dentro de la ventana anti-duplicado.",
+                    RequiereAccion = false
+                };
+            }
+
+            return new PresentacionCargaHistorica
+            {
+                Titulo = "Entrada histórica no registrada",
+                Detalle = d.Motivo + " Registra una excepción de acceso que cite la hoja y la línea.",
+                RequiereAccion = true
+            };
+        }
+    }
+
+    /// <summary>Pago con instantánea histórica del plan (dbo.Pagos desde la migración 003).</summary>
+    public sealed class PagoVigenciaHistorico
+    {
+        public DateTime Fecha { get; set; }
+        public int Duracion { get; set; }
+        public string UnidadDuracion { get; set; }
+    }
+
+    /// <summary>
+    /// Reconstruye los periodos de vigencia de un socio a partir de su historial de pagos (en orden de fecha),
+    /// con la misma regla de <see cref="VigenciaCalculador"/> que aplica el cobro. Si el socio tuvo vigencias
+    /// asignadas sin pago (alta manual o edición), la reconstrucción las desconoce y la carga queda «a revisar».
+    /// </summary>
+    public static class VigenciaHistorica
+    {
+        public static bool CubreFecha(IEnumerable<PagoVigenciaHistorico> pagos, DateTime fecha, out DateTime inicioPeriodo, out DateTime finPeriodo)
+        {
+            inicioPeriodo = DateTime.MinValue;
+            finPeriodo = DateTime.MinValue;
+            if (pagos == null)
+            {
+                return false;
+            }
+
+            List<PagoVigenciaHistorico> ordenados = new List<PagoVigenciaHistorico>();
+            foreach (PagoVigenciaHistorico p in pagos)
+            {
+                if (p != null && p.Duracion > 0 && !string.IsNullOrWhiteSpace(p.UnidadDuracion))
+                {
+                    ordenados.Add(p);
+                }
+            }
+
+            ordenados.Sort((a, b) => a.Fecha.CompareTo(b.Fecha));
+
+            DateTime? inicio = null;
+            DateTime? fin = null;
+            foreach (PagoVigenciaHistorico p in ordenados)
+            {
+                var periodo = VigenciaCalculador.CalcularVigencia(inicio, fin, p.Fecha, p.Duracion, p.UnidadDuracion);
+                inicio = periodo.FechaInicio;
+                fin = periodo.FechaFin;
+                if (periodo.FechaInicio.Date <= fecha.Date && fecha.Date <= periodo.FechaFin.Date)
+                {
+                    inicioPeriodo = periodo.FechaInicio;
+                    finPeriodo = periodo.FechaFin;
+                    return true;
+                }
+            }
+
+            return false;
         }
     }
 
@@ -271,6 +462,11 @@ namespace Gym_System.Core
         public DateTime? FechaHoraDeclarada { get; set; }
         public DateTime? InicioCaida { get; set; }
         public DateTime? FinCaida { get; set; }
+
+        /// <summary>Instantes UTC calculados con la regla de la zona del gimnasio en cada fecha (no el desfase actual).</summary>
+        public DateTime? FechaUtcDeclarada { get; set; }
+        public DateTime? InicioCaidaUtc { get; set; }
+        public DateTime? FinCaidaUtc { get; set; }
     }
 
     internal interface IRepositorioAsistencia
@@ -350,7 +546,6 @@ namespace Gym_System.Core
         private ResultadoAcceso EvaluarYRegistrarUnaVez(SolicitudAsistencia solicitud)
         {
             bool esContingencia = string.Equals(solicitud.Origen, OrigenAsistencia.Contingencia, StringComparison.Ordinal);
-            bool esAuditada = !string.Equals(solicitud.Origen, OrigenAsistencia.Huella, StringComparison.Ordinal);
 
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
@@ -365,75 +560,18 @@ namespace Gym_System.Core
                         DateTime ahoraUtc;
                         DatosSocioAcceso datos = LeerSocioBloqueado(conn, tx, solicitud.IdMiembro, out ahoraServidorLocal, out ahoraUtc);
 
-                        // Hora "del gimnasio": zona configurada o, por defecto, la hora local del servidor SQL.
-                        DateTime ahoraGimnasio = solicitud.ZonaHoraria != null
-                            ? TimeZoneInfo.ConvertTimeFromUtc(ahoraUtc, solicitud.ZonaHoraria)
-                            : ahoraServidorLocal;
-
-                        DateTime fechaRegistroLocal = ahoraGimnasio;
-                        DateTime fechaRegistroUtc = ahoraUtc;
-                        if (esContingencia)
-                        {
-                            fechaRegistroLocal = solicitud.FechaHoraDeclarada.Value;
-                            ValidarContingenciaContraServidor(solicitud, ahoraGimnasio);
-                            fechaRegistroUtc = ConvertirLocalGimnasioAUtc(fechaRegistroLocal, solicitud.ZonaHoraria, ahoraServidorLocal, ahoraUtc);
-                        }
-
-                        // En contingencia la regla se evalúa en la fecha real declarada (p. ej. un plan que venció después).
-                        DecisionAcceso decision = DecisionAcceso.Evaluar(datos, esContingencia ? fechaRegistroLocal : ahoraGimnasio);
-                        ResultadoAcceso resultado = new ResultadoAcceso
-                        {
-                            Decision = decision,
-                            Origen = solicitud.Origen
-                        };
-
-                        if (decision.PuedeAdmitir)
-                        {
-                            long existenteId;
-                            DateTime existenteFecha;
-                            if (BuscarEnVentana(conn, tx, solicitud.IdMiembro, fechaRegistroUtc, solicitud.VentanaSegundos, esContingencia, out existenteId, out existenteFecha))
-                            {
-                                resultado.YaRegistradaEnVentana = true;
-                                resultado.AsistenciaId = existenteId;
-                                resultado.FechaHoraServidor = existenteFecha;
-                            }
-                            else
-                            {
-                                resultado.AsistenciaId = Insertar(conn, tx, solicitud, datos, fechaRegistroLocal, fechaRegistroUtc);
-                                resultado.AsistenciaRegistrada = true;
-                                resultado.FechaHoraServidor = fechaRegistroLocal;
-                            }
-                        }
-
-                        if (esAuditada)
-                        {
-                            string resultadoTexto = !decision.PuedeAdmitir
-                                ? "NO_ADMITIDO"
-                                : (resultado.AsistenciaRegistrada ? "REGISTRADA" : "DUPLICADA_EN_VENTANA");
-
-                            string detalle = "SocioId=" + solicitud.IdMiembro.ToString(CultureInfo.InvariantCulture) +
-                                             "; Decision=" + decision.Estado +
-                                             "; Resultado=" + resultadoTexto;
-                            if (esContingencia)
-                            {
-                                detalle += "; HoraDeclarada=" + FormatoIso(solicitud.FechaHoraDeclarada.Value) +
-                                           "; Caida=" + FormatoIso(solicitud.InicioCaida.Value) + ".." + FormatoIso(solicitud.FinCaida.Value);
-                            }
-
-                            EventoAuditoria evento = Auditoria.ConstruirEvento(
-                                CategoriaAuditoria.Acceso,
-                                esContingencia ? OperacionAuditoria.AsistenciaContingencia : OperacionAuditoria.AsistenciaManual,
-                                entidad: "Asistencia",
-                                entidadId: resultado.AsistenciaId,
-                                motivo: solicitud.Motivo,
-                                detalle: detalle,
-                                resultado: decision.PuedeAdmitir ? ResultadoAuditoria.Exitoso : ResultadoAuditoria.Denegado,
-                                operadorExplicito: solicitud.Operador);
-                            Auditoria.RegistrarEnTransaccion(conn, tx, evento);
-                        }
+                        ResultadoAcceso resultado = esContingencia
+                            ? RegistrarContingencia(conn, tx, solicitud, datos, ahoraUtc)
+                            : RegistrarEnVivo(conn, tx, solicitud, datos, ahoraServidorLocal, ahoraUtc);
 
                         tx.Commit();
                         return resultado;
+                    }
+                    catch (SqlException ex) when (ex.Number >= 50090 && ex.Number <= 50099)
+                    {
+                        // Validación del procedimiento almacenado de contingencia: error del dato, no caída de SQL.
+                        try { tx.Rollback(); } catch { }
+                        throw new ArgumentException(ex.Message, "fechaHoraReal", ex);
                     }
                     catch
                     {
@@ -444,52 +582,241 @@ namespace Gym_System.Core
             }
         }
 
+        private static ResultadoAcceso RegistrarEnVivo(
+            SqlConnection conn,
+            SqlTransaction tx,
+            SolicitudAsistencia solicitud,
+            DatosSocioAcceso datos,
+            DateTime ahoraServidorLocal,
+            DateTime ahoraUtc)
+        {
+            bool esManual = string.Equals(solicitud.Origen, OrigenAsistencia.Manual, StringComparison.Ordinal);
+
+            // Hora "del gimnasio": zona configurada o, por defecto, la hora local del servidor SQL.
+            DateTime ahoraGimnasio = solicitud.ZonaHoraria != null
+                ? TimeZoneInfo.ConvertTimeFromUtc(ahoraUtc, solicitud.ZonaHoraria)
+                : ahoraServidorLocal;
+
+            DecisionAcceso decision = DecisionAcceso.Evaluar(datos, ahoraGimnasio);
+            ResultadoAcceso resultado = new ResultadoAcceso { Decision = decision, Origen = solicitud.Origen };
+
+            if (decision.PuedeAdmitir)
+            {
+                long existenteId;
+                DateTime existenteFecha;
+                if (BuscarEnVentana(conn, tx, solicitud.IdMiembro, ahoraUtc, solicitud.VentanaSegundos, out existenteId, out existenteFecha))
+                {
+                    resultado.YaRegistradaEnVentana = true;
+                    resultado.AsistenciaId = existenteId;
+                    resultado.FechaHoraServidor = existenteFecha;
+                }
+                else
+                {
+                    resultado.AsistenciaId = Insertar(conn, tx, solicitud, datos, ahoraGimnasio, ahoraUtc);
+                    resultado.AsistenciaRegistrada = true;
+                    resultado.FechaHoraServidor = ahoraGimnasio;
+                }
+            }
+
+            if (esManual)
+            {
+                string resultadoTexto = !decision.PuedeAdmitir
+                    ? "NO_ADMITIDO"
+                    : (resultado.AsistenciaRegistrada ? "REGISTRADA" : "DUPLICADA_EN_VENTANA");
+
+                EventoAuditoria evento = Auditoria.ConstruirEvento(
+                    CategoriaAuditoria.Acceso,
+                    OperacionAuditoria.AsistenciaManual,
+                    entidad: "Asistencia",
+                    entidadId: resultado.AsistenciaId,
+                    motivo: solicitud.Motivo,
+                    detalle: "SocioId=" + solicitud.IdMiembro.ToString(CultureInfo.InvariantCulture) +
+                             "; Decision=" + decision.Estado +
+                             "; Resultado=" + resultadoTexto,
+                    resultado: decision.PuedeAdmitir ? ResultadoAuditoria.Exitoso : ResultadoAuditoria.Denegado,
+                    operadorExplicito: solicitud.Operador);
+                Auditoria.RegistrarEnTransaccion(conn, tx, evento);
+            }
+
+            return resultado;
+        }
+
+        /// <summary>
+        /// Carga posterior de la hoja de contingencia. La regla se evalúa en la fecha de la hoja; si el plan actual no la
+        /// cubre (p. ej. renovó después), se consulta el historial de pagos; si tampoco lo confirma, la entrada se registra
+        /// marcada «a revisar» en vez de perderse. La inserción y su auditoría las hace el procedimiento
+        /// dbo.usp_Asistencia_RegistrarContingencia (valida en servidor, EXECUTE AS OWNER): el rol de la app no puede
+        /// insertar filas CONTINGENCIA directamente.
+        /// </summary>
+        private static ResultadoAcceso RegistrarContingencia(
+            SqlConnection conn,
+            SqlTransaction tx,
+            SolicitudAsistencia solicitud,
+            DatosSocioAcceso datos,
+            DateTime ahoraUtc)
+        {
+            ValidarContingenciaContraServidor(solicitud, ahoraUtc);
+
+            DateTime declarada = solicitud.FechaHoraDeclarada.Value;
+            DecisionAcceso decision = DecisionAcceso.Evaluar(datos, declarada);
+            bool requiereRevision = false;
+
+            if (!decision.PuedeAdmitir && datos.Existe)
+            {
+                DateTime inicioPeriodo;
+                DateTime finPeriodo;
+                if (VigenciaHistorica.CubreFecha(LeerHistorialPagos(conn, tx, solicitud.IdMiembro), declarada, out inicioPeriodo, out finPeriodo))
+                {
+                    decision = DecisionAcceso.CrearVigenteSegunHistorial(datos, declarada, inicioPeriodo, finPeriodo);
+                }
+                else
+                {
+                    requiereRevision = true;
+                }
+            }
+
+            ResultadoAcceso resultado = new ResultadoAcceso { Decision = decision, Origen = solicitud.Origen };
+
+            if (datos.Existe && (decision.PuedeAdmitir || requiereRevision))
+            {
+                RegistrarContingenciaEnServidor(conn, tx, solicitud, datos, decision, requiereRevision, resultado);
+            }
+            else
+            {
+                // Socio inexistente: nada que registrar; queda auditado el intento.
+                EventoAuditoria evento = Auditoria.ConstruirEvento(
+                    CategoriaAuditoria.Acceso,
+                    OperacionAuditoria.AsistenciaContingencia,
+                    entidad: "Asistencia",
+                    entidadId: null,
+                    motivo: solicitud.Motivo,
+                    detalle: "SocioId=" + solicitud.IdMiembro.ToString(CultureInfo.InvariantCulture) +
+                             "; Decision=" + decision.Estado +
+                             "; Resultado=NO_ADMITIDO" +
+                             "; HoraDeclarada=" + FormatoIso(declarada) +
+                             "; Caida=" + FormatoIso(solicitud.InicioCaida.Value) + ".." + FormatoIso(solicitud.FinCaida.Value),
+                    resultado: ResultadoAuditoria.Denegado,
+                    operadorExplicito: solicitud.Operador);
+                Auditoria.RegistrarEnTransaccion(conn, tx, evento);
+            }
+
+            return resultado;
+        }
+
+        private static void RegistrarContingenciaEnServidor(
+            SqlConnection conn,
+            SqlTransaction tx,
+            SolicitudAsistencia solicitud,
+            DatosSocioAcceso datos,
+            DecisionAcceso decision,
+            bool requiereRevision,
+            ResultadoAcceso resultado)
+        {
+            string nombre = AuditoriaSanitizador.Sanitizar(datos.Nombre, 100);
+            if (string.IsNullOrWhiteSpace(nombre))
+            {
+                nombre = "Socio " + solicitud.IdMiembro.ToString(CultureInfo.InvariantCulture);
+            }
+
+            using (SqlCommand cmd = new SqlCommand("dbo.usp_Asistencia_RegistrarContingencia", conn, tx))
+            {
+                cmd.CommandType = CommandType.StoredProcedure;
+                cmd.Parameters.Add("@IdMiembro", SqlDbType.BigInt).Value = solicitud.IdMiembro;
+                cmd.Parameters.Add("@FechaHora", SqlDbType.DateTime2).Value = solicitud.FechaHoraDeclarada.Value;
+                cmd.Parameters.Add("@FechaUtc", SqlDbType.DateTime2).Value = solicitud.FechaUtcDeclarada.Value;
+                cmd.Parameters.Add("@InicioLocal", SqlDbType.DateTime2).Value = solicitud.InicioCaida.Value;
+                cmd.Parameters.Add("@FinLocal", SqlDbType.DateTime2).Value = solicitud.FinCaida.Value;
+                cmd.Parameters.Add("@InicioUtc", SqlDbType.DateTime2).Value = solicitud.InicioCaidaUtc.Value;
+                cmd.Parameters.Add("@FinUtc", SqlDbType.DateTime2).Value = solicitud.FinCaidaUtc.Value;
+                cmd.Parameters.Add("@VentanaSegundos", SqlDbType.Int).Value = solicitud.VentanaSegundos;
+                cmd.Parameters.Add("@OperadorId", SqlDbType.BigInt).Value = solicitud.Operador.Id;
+                cmd.Parameters.Add("@Motivo", SqlDbType.NVarChar, AuditoriaSanitizador.MaxLongitudMotivo).Value = solicitud.Motivo;
+                cmd.Parameters.Add("@NombreSocio", SqlDbType.NVarChar, 100).Value = nombre;
+                cmd.Parameters.Add("@Decision", SqlDbType.NVarChar, 30).Value = decision.Estado.ToString();
+                cmd.Parameters.Add("@RequiereRevision", SqlDbType.Bit).Value = requiereRevision;
+                SqlParameter pId = cmd.Parameters.Add("@AsistenciaId", SqlDbType.BigInt);
+                pId.Direction = ParameterDirection.Output;
+                SqlParameter pYa = cmd.Parameters.Add("@YaRegistrada", SqlDbType.Bit);
+                pYa.Direction = ParameterDirection.Output;
+                SqlParameter pFecha = cmd.Parameters.Add("@FechaHoraExistente", SqlDbType.DateTime2);
+                pFecha.Direction = ParameterDirection.Output;
+
+                cmd.ExecuteNonQuery();
+
+                if (pId.Value == null || pId.Value == DBNull.Value)
+                {
+                    throw new InvalidOperationException("El procedimiento de contingencia no devolvió la entrada.");
+                }
+
+                resultado.AsistenciaId = Convert.ToInt64(pId.Value, CultureInfo.InvariantCulture);
+                bool ya = pYa.Value != null && pYa.Value != DBNull.Value && Convert.ToBoolean(pYa.Value, CultureInfo.InvariantCulture);
+                resultado.YaRegistradaEnVentana = ya;
+                resultado.AsistenciaRegistrada = !ya;
+                resultado.RequiereRevision = !ya && requiereRevision;
+                resultado.FechaHoraServidor = ya && pFecha.Value != null && pFecha.Value != DBNull.Value
+                    ? (DateTime)pFecha.Value
+                    : solicitud.FechaHoraDeclarada.Value;
+            }
+        }
+
+        private static List<PagoVigenciaHistorico> LeerHistorialPagos(SqlConnection conn, SqlTransaction tx, long idMiembro)
+        {
+            const string query = @"
+                SELECT Fecha, DuracionPlanHistorico, UnidadDuracionHistorico
+                FROM dbo.Pagos
+                WHERE IdMiembro = @IdMiembro
+                  AND DuracionPlanHistorico IS NOT NULL
+                  AND UnidadDuracionHistorico IS NOT NULL
+                ORDER BY Fecha ASC, id ASC;";
+
+            List<PagoVigenciaHistorico> pagos = new List<PagoVigenciaHistorico>();
+            using (SqlCommand cmd = new SqlCommand(query, conn, tx))
+            {
+                cmd.Parameters.Add("@IdMiembro", SqlDbType.BigInt).Value = idMiembro;
+                using (SqlDataReader reader = cmd.ExecuteReader())
+                {
+                    while (reader.Read())
+                    {
+                        pagos.Add(new PagoVigenciaHistorico
+                        {
+                            Fecha = reader.GetDateTime(0),
+                            Duracion = reader.GetInt32(1),
+                            UnidadDuracion = reader.GetString(2)
+                        });
+                    }
+                }
+            }
+
+            return pagos;
+        }
+
         private static string FormatoIso(DateTime valor)
         {
             return valor.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
         }
 
         /// <summary>
-        /// Validaciones de la carga posterior que dependen de la hora del servidor: la hora declarada y el fin
-        /// de la caída no pueden ser futuros, y la caída no puede ser más antigua que el límite de carga.
+        /// Validaciones de la carga posterior contra el instante exacto del servidor (UTC, sin tolerancia):
+        /// la hora declarada y el fin de la caída no pueden ser futuros y la caída no puede superar el límite de antigüedad.
         /// </summary>
-        private static void ValidarContingenciaContraServidor(SolicitudAsistencia solicitud, DateTime ahoraGimnasio)
+        private static void ValidarContingenciaContraServidor(SolicitudAsistencia solicitud, DateTime ahoraUtc)
         {
-            DateTime tolerancia = ahoraGimnasio.AddMinutes(1);
-            if (solicitud.FechaHoraDeclarada.Value > tolerancia)
+            if (solicitud.FechaUtcDeclarada.Value > ahoraUtc)
             {
                 throw new ArgumentException("La hora declarada en la hoja de contingencia no puede ser futura.", "fechaHoraReal");
             }
 
-            if (solicitud.FinCaida.Value > tolerancia)
+            if (solicitud.FinCaidaUtc.Value > ahoraUtc)
             {
                 throw new ArgumentException("El fin de la caída no puede ser futuro: la carga posterior se hace con SQL ya restablecido.", "finCaida");
             }
 
-            if (solicitud.InicioCaida.Value < ahoraGimnasio.AddDays(-ServicioAsistencia.DiasMaximosCargaContingencia))
+            if (solicitud.InicioCaidaUtc.Value < ahoraUtc.AddDays(-ServicioAsistencia.DiasMaximosCargaContingencia))
             {
                 throw new ArgumentException(
                     "La caída es anterior al límite de carga posterior (" + ServicioAsistencia.DiasMaximosCargaContingencia + " días). Regístrala como excepción con el responsable.",
                     "inicioCaida");
             }
-        }
-
-        private static DateTime ConvertirLocalGimnasioAUtc(DateTime local, TimeZoneInfo zona, DateTime ahoraServidorLocal, DateTime ahoraUtc)
-        {
-            DateTime sinZona = DateTime.SpecifyKind(local, DateTimeKind.Unspecified);
-            if (zona != null)
-            {
-                if (zona.IsInvalidTime(sinZona))
-                {
-                    throw new ArgumentException("La hora declarada no existe en la zona horaria del gimnasio (cambio de horario).", "fechaHoraReal");
-                }
-
-                return DateTime.SpecifyKind(TimeZoneInfo.ConvertTimeToUtc(sinZona, zona), DateTimeKind.Utc);
-            }
-
-            // Sin zona configurada: desfase actual del servidor SQL redondeado a minutos.
-            double minutos = Math.Round((ahoraServidorLocal - ahoraUtc).TotalMinutes);
-            return DateTime.SpecifyKind(sinZona.AddMinutes(-minutos), DateTimeKind.Utc);
         }
 
         private static DatosSocioAcceso LeerSocioBloqueado(
@@ -549,35 +876,23 @@ namespace Gym_System.Core
             SqlConnection conn,
             SqlTransaction tx,
             long idMiembro,
-            DateTime referenciaUtc,
+            DateTime ahoraUtc,
             int ventanaSegundos,
-            bool centrada,
             out long existenteId,
             out DateTime existenteFecha)
         {
-            // Acceso en vivo: entradas desde (ahora - ventana) en adelante.
-            // Contingencia: entradas a menos de una ventana de la hora declarada, antes o después,
-            // de modo que dos entradas reales separadas (09:00 y 10:00) no se confunden.
-            string query = centrada
-                ? @"
+            const string query = @"
                 SELECT TOP (1) id, FechaHora
                 FROM dbo.Asistencias WITH (UPDLOCK, HOLDLOCK)
                 WHERE IdMiembro = @IdMiembro
-                  AND FechaUtc > DATEADD(SECOND, -@VentanaSegundos, @ReferenciaUtc)
-                  AND FechaUtc < DATEADD(SECOND, @VentanaSegundos, @ReferenciaUtc)
-                ORDER BY FechaUtc DESC, id DESC;"
-                : @"
-                SELECT TOP (1) id, FechaHora
-                FROM dbo.Asistencias WITH (UPDLOCK, HOLDLOCK)
-                WHERE IdMiembro = @IdMiembro
-                  AND FechaUtc > DATEADD(SECOND, -@VentanaSegundos, @ReferenciaUtc)
+                  AND FechaUtc > DATEADD(SECOND, -@VentanaSegundos, @AhoraUtc)
                 ORDER BY FechaUtc DESC, id DESC;";
 
             using (SqlCommand cmd = new SqlCommand(query, conn, tx))
             {
                 cmd.Parameters.Add("@IdMiembro", SqlDbType.BigInt).Value = idMiembro;
                 cmd.Parameters.Add("@VentanaSegundos", SqlDbType.Int).Value = ventanaSegundos;
-                cmd.Parameters.Add("@ReferenciaUtc", SqlDbType.DateTime2).Value = referenciaUtc;
+                cmd.Parameters.Add("@AhoraUtc", SqlDbType.DateTime2).Value = ahoraUtc;
                 using (SqlDataReader reader = cmd.ExecuteReader())
                 {
                     if (reader.Read())
@@ -602,6 +917,7 @@ namespace Gym_System.Core
             DateTime fechaLocal,
             DateTime fechaUtc)
         {
+            // Sin OUTPUT: dbo.Asistencias tiene un trigger (TR_Asistencias_ContingenciaSoloPorProcedimiento).
             const string query = @"
                 INSERT INTO dbo.Asistencias
                 (
@@ -614,7 +930,6 @@ namespace Gym_System.Core
                     Motivo,
                     NombreSocioHistorico
                 )
-                OUTPUT INSERTED.id
                 VALUES
                 (
                     @IdMiembro,
@@ -625,7 +940,8 @@ namespace Gym_System.Core
                     @OperadorUsuario,
                     @Motivo,
                     @NombreSocioHistorico
-                );";
+                );
+                SELECT CAST(SCOPE_IDENTITY() AS BIGINT);";
 
             string nombre = AuditoriaSanitizador.Sanitizar(datos.Nombre, 100);
             if (string.IsNullOrWhiteSpace(nombre))
@@ -845,18 +1161,21 @@ namespace Gym_System.Core
 
         /// <summary>
         /// Carga posterior autorizada de una línea de la hoja de contingencia (SQL estuvo caído).
-        /// Solo administración (<see cref="PermisoOperacion.CargarAsistenciaContingencia"/>). Registra la entrada con la
-        /// hora real declarada (local del gimnasio), validada: dentro del periodo de caída, no futura, caída ≤ 7 días y
-        /// no anterior a 30 días. La regla de acceso se evalúa en esa fecha y la ventana anti-duplicado se aplica
-        /// alrededor de la hora declarada, así dos entradas reales del mismo socio (09:00 y 10:00) se conservan.
-        /// Queda auditada (ASISTENCIA_CONTINGENCIA) con operador, motivo, hora declarada y periodo de caída.
+        /// Solo administración (<see cref="PermisoOperacion.CargarAsistenciaContingencia"/>) y exige <c>ZonaHorariaGimnasio</c>:
+        /// la hora declarada se convierte a UTC con la regla de la zona EN ESA FECHA (no con el desfase actual), así un
+        /// reintento tras un cambio de horario no duplica. Una hora inexistente (adelanto del reloj) se rechaza; una hora
+        /// repetida (atraso del reloj) exige <paramref name="desambiguacion"/>. Validada: dentro de la caída, no futura
+        /// (instante exacto del servidor), caída ≤ 7 días y ≤ 30 días de antigüedad. La regla se evalúa en la fecha de la
+        /// hoja (con historial de pagos si el plan actual no la cubre; si nada lo confirma, se registra «a revisar»).
+        /// La inserción y su auditoría (ASISTENCIA_CONTINGENCIA) las hace un procedimiento almacenado validado en servidor.
         /// </summary>
         public ResultadoAcceso RegistrarCargaContingencia(
             long idMiembro,
             DateTime fechaHoraReal,
             DateTime inicioCaida,
             DateTime finCaida,
-            string motivo)
+            string motivo,
+            DesambiguacionHora desambiguacion = DesambiguacionHora.NoIndicada)
         {
             ValidarIdMiembro(idMiembro);
 
@@ -867,8 +1186,27 @@ namespace Gym_System.Core
                 return noDisponible;
             }
 
-            ValidarPeriodoContingencia(fechaHoraReal, inicioCaida, finCaida);
+            if (_zonaHoraria == null)
+            {
+                throw new InvalidOperationException(
+                    "La carga de la hoja de contingencia exige configurar '" + ClaveConfigZonaHoraria + "' en App.config " +
+                    "(zona horaria de Windows del gimnasio) para convertir las horas de papel sin ambigüedad. Ver Docs/OPERATIONS.md §6.6.");
+            }
+
+            DateTime declarada = QuitarSegundos(fechaHoraReal);
+            DateTime inicio = QuitarSegundos(inicioCaida);
+            DateTime fin = QuitarSegundos(finCaida);
+            ValidarPeriodoContingencia(declarada, inicio, fin);
             string motivoLimpio = ValidarMotivo(motivo);
+
+            DateTime declaradaUtc = ConvertirHoraGimnasioAUtc(declarada, _zonaHoraria, desambiguacion, "fechaHoraReal");
+            // Límites: si una hora del periodo se repite, se toma la interpretación más amplia.
+            DateTime inicioUtc = ConvertirHoraGimnasioAUtc(inicio, _zonaHoraria, DesambiguacionHora.PrimeraOcurrencia, "inicioCaida");
+            DateTime finUtc = ConvertirHoraGimnasioAUtc(fin, _zonaHoraria, DesambiguacionHora.SegundaOcurrencia, "finCaida");
+            if (declaradaUtc < inicioUtc || declaradaUtc > finUtc)
+            {
+                throw new ArgumentException("La hora anotada en la hoja queda fuera del periodo de caída con la interpretación indicada.", nameof(fechaHoraReal));
+            }
 
             return Ejecutar(new SolicitudAsistencia
             {
@@ -878,10 +1216,59 @@ namespace Gym_System.Core
                 Motivo = motivoLimpio,
                 VentanaSegundos = (int)_ventana.TotalSeconds,
                 ZonaHoraria = _zonaHoraria,
-                FechaHoraDeclarada = QuitarSegundos(fechaHoraReal),
-                InicioCaida = QuitarSegundos(inicioCaida),
-                FinCaida = QuitarSegundos(finCaida)
+                FechaHoraDeclarada = declarada,
+                InicioCaida = inicio,
+                FinCaida = fin,
+                FechaUtcDeclarada = declaradaUtc,
+                InicioCaidaUtc = inicioUtc,
+                FinCaidaUtc = finUtc
             });
+        }
+
+        /// <summary>
+        /// Convierte una hora local del gimnasio a UTC con la regla de la zona vigente en ESA fecha.
+        /// Rechaza horas inexistentes (adelanto del reloj) y exige desambiguar las repetidas (atraso del reloj).
+        /// </summary>
+        public static DateTime ConvertirHoraGimnasioAUtc(DateTime horaLocal, TimeZoneInfo zona, DesambiguacionHora desambiguacion, string nombreParametro = "horaLocal")
+        {
+            if (zona == null)
+            {
+                throw new ArgumentNullException(nameof(zona));
+            }
+
+            DateTime local = DateTime.SpecifyKind(horaLocal, DateTimeKind.Unspecified);
+            if (zona.IsInvalidTime(local))
+            {
+                throw new ArgumentException(
+                    "La hora " + local.ToString("dd/MM/yyyy HH:mm", CultureInfo.InvariantCulture) + " no existe en la zona del gimnasio (el reloj se adelantó). Revisa la hoja.",
+                    nombreParametro);
+            }
+
+            if (zona.IsAmbiguousTime(local))
+            {
+                TimeSpan[] desfases = zona.GetAmbiguousTimeOffsets(local);
+                TimeSpan mayor = desfases[0];
+                TimeSpan menor = desfases[0];
+                foreach (TimeSpan d in desfases)
+                {
+                    if (d > mayor) mayor = d;
+                    if (d < menor) menor = d;
+                }
+
+                switch (desambiguacion)
+                {
+                    case DesambiguacionHora.PrimeraOcurrencia:
+                        return DateTime.SpecifyKind(local - mayor, DateTimeKind.Utc);
+                    case DesambiguacionHora.SegundaOcurrencia:
+                        return DateTime.SpecifyKind(local - menor, DateTimeKind.Utc);
+                    default:
+                        throw new ArgumentException(
+                            "La hora " + local.ToString("dd/MM/yyyy HH:mm", CultureInfo.InvariantCulture) + " se repite en la zona del gimnasio (el reloj se atrasó). Indica si es la primera o la segunda vez.",
+                            nombreParametro);
+                }
+            }
+
+            return DateTime.SpecifyKind(TimeZoneInfo.ConvertTimeToUtc(local, zona), DateTimeKind.Utc);
         }
 
         /// <summary>

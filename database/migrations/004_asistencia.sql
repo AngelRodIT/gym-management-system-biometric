@@ -15,7 +15,10 @@
    conserva su historial de asistencia.
  - Índice IX_Asistencias_IdMiembro_FechaUtc para la verificación de la ventana anti-duplicado
    (la garantiza la transacción de Asistencia_conexion con UPDLOCK/HOLDLOCK).
- - Si existe el rol rl_GymAppRuntime, concede SELECT/INSERT y deniega UPDATE/DELETE
+ - Las entradas CONTINGENCIA solo entran por dbo.usp_Asistencia_RegistrarContingencia
+   (EXECUTE AS OWNER: valida y audita); TR_Asistencias_ContingenciaSoloPorProcedimiento
+   rechaza su INSERT directo por el rol de la aplicación.
+ - Si existe el rol rl_GymAppRuntime, concede SELECT/INSERT (+ EXECUTE del procedimiento) y deniega UPDATE/DELETE
    (también lo hace scripts/Configure-SqlLeastPrivilege.sql al re-ejecutarse).
  - Idempotente (se puede ejecutar varias veces) y atómica (XACT_ABORT + transacción).
 ================================================================================
@@ -63,6 +66,8 @@ BEGIN TRY
                 NombreSocioHistorico NVARCHAR(100) NOT NULL,
                 FechaRegistroUtc DATETIME2(3) NOT NULL
                     CONSTRAINT DF_Asistencias_FechaRegistroUtc DEFAULT (SYSUTCDATETIME()),
+                RequiereRevision BIT NOT NULL
+                    CONSTRAINT DF_Asistencias_RequiereRevision DEFAULT (0),
                 CONSTRAINT CK_Asistencias_Origen
                     CHECK (Origen IN (N''HUELLA'', N''MANUAL'', N''CONTINGENCIA'')),
                 CONSTRAINT CK_Asistencias_ManualConOperador
@@ -87,12 +92,21 @@ BEGIN TRY
     END;
 
     -- 1b. Bases con una versión previa de la tabla: columna FechaRegistroUtc y CHECKs con origen CONTINGENCIA
+    --     Las filas previas conservan su fecha: FechaRegistroUtc se deriva de su FechaUtc (no de la hora de migración).
     IF COL_LENGTH(N'dbo.Asistencias', N'FechaRegistroUtc') IS NULL
+    BEGIN
+        EXEC sp_executesql N'ALTER TABLE dbo.Asistencias ADD FechaRegistroUtc DATETIME2(3) NULL;';
+        EXEC sp_executesql N'UPDATE dbo.Asistencias SET FechaRegistroUtc = FechaUtc WHERE FechaRegistroUtc IS NULL;';
+        EXEC sp_executesql N'ALTER TABLE dbo.Asistencias ALTER COLUMN FechaRegistroUtc DATETIME2(3) NOT NULL;';
+        EXEC sp_executesql N'ALTER TABLE dbo.Asistencias ADD CONSTRAINT DF_Asistencias_FechaRegistroUtc DEFAULT (SYSUTCDATETIME()) FOR FechaRegistroUtc;';
+    END;
+
+    IF COL_LENGTH(N'dbo.Asistencias', N'RequiereRevision') IS NULL
     BEGIN
         EXEC sp_executesql N'
             ALTER TABLE dbo.Asistencias
-            ADD FechaRegistroUtc DATETIME2(3) NOT NULL
-                CONSTRAINT DF_Asistencias_FechaRegistroUtc DEFAULT (SYSUTCDATETIME());
+            ADD RequiereRevision BIT NOT NULL
+                CONSTRAINT DF_Asistencias_RequiereRevision DEFAULT (0);
         ';
     END;
 
@@ -190,12 +204,140 @@ BEGIN TRY
         ';
     END;
 
-    -- 4. Permisos del rol de mínimos privilegios, si ya fue configurado (append-only)
+    -- 3b. Carga de contingencia solo por procedimiento (valida y audita); el trigger rechaza INSERT directos CONTINGENCIA
+    EXEC sp_executesql N'CREATE OR ALTER TRIGGER dbo.TR_Asistencias_ContingenciaSoloPorProcedimiento
+ON dbo.Asistencias
+AFTER INSERT
+AS
+BEGIN
+    -- Las filas CONTINGENCIA solo pueden entrar por dbo.usp_Asistencia_RegistrarContingencia
+    -- (EXECUTE AS OWNER => USER_NAME() = dbo). Un INSERT directo del rol de la app se rechaza.
+    SET NOCOUNT ON;
+    IF EXISTS (SELECT 1 FROM inserted WHERE Origen = N''CONTINGENCIA'') AND USER_NAME() <> N''dbo''
+    BEGIN
+        THROW 50099, N''Las entradas CONTINGENCIA solo pueden registrarse mediante dbo.usp_Asistencia_RegistrarContingencia (valida y audita).'', 1;
+    END;
+END';
+
+    EXEC sp_executesql N'CREATE OR ALTER PROCEDURE dbo.usp_Asistencia_RegistrarContingencia
+    @IdMiembro BIGINT,
+    @FechaHora DATETIME2(3),
+    @FechaUtc DATETIME2(3),
+    @InicioLocal DATETIME2(3),
+    @FinLocal DATETIME2(3),
+    @InicioUtc DATETIME2(3),
+    @FinUtc DATETIME2(3),
+    @VentanaSegundos INT,
+    @OperadorId BIGINT,
+    @Motivo NVARCHAR(300),
+    @NombreSocio NVARCHAR(100),
+    @Decision NVARCHAR(30),
+    @RequiereRevision BIT,
+    @AsistenciaId BIGINT OUTPUT,
+    @YaRegistrada BIT OUTPUT,
+    @FechaHoraExistente DATETIME2(3) OUTPUT
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    -- Única vía para registrar entradas CONTINGENCIA: valida en servidor e inserta la entrada y su auditoría
+    -- en la transacción del llamador. El trigger TR_Asistencias_ContingenciaSoloPorProcedimiento rechaza
+    -- cualquier INSERT directo de origen CONTINGENCIA hecho por el rol de la aplicación.
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    DECLARE @Ahora DATETIME2(3) = SYSUTCDATETIME();
+    DECLARE @Usuario NVARCHAR(50);
+    DECLARE @Rol NVARCHAR(20);
+    DECLARE @MotivoLimpio NVARCHAR(300) = LTRIM(RTRIM(@Motivo));
+
+    IF @MotivoLimpio IS NULL OR LEN(@MotivoLimpio) < 5
+    BEGIN
+        THROW 50090, N''La carga de contingencia exige un motivo de al menos 5 caracteres.'', 1;
+    END;
+    IF @FechaHora IS NULL OR @FechaUtc IS NULL OR @InicioUtc IS NULL OR @FinUtc IS NULL OR @InicioLocal IS NULL OR @FinLocal IS NULL
+    BEGIN
+        THROW 50091, N''Faltan la hora declarada o el periodo de caída.'', 1;
+    END;
+    IF @FinUtc <= @InicioUtc OR DATEDIFF(MINUTE, @InicioUtc, @FinUtc) > 7 * 24 * 60
+    BEGIN
+        THROW 50092, N''El periodo de caída no es válido (fin posterior al inicio, máximo 7 días).'', 1;
+    END;
+    IF @FechaUtc < @InicioUtc OR @FechaUtc > @FinUtc
+    BEGIN
+        THROW 50093, N''La hora declarada está fuera del periodo de caída.'', 1;
+    END;
+    IF @FechaUtc > @Ahora OR @FinUtc > @Ahora
+    BEGIN
+        THROW 50094, N''La hora declarada y el fin de la caída no pueden ser futuros.'', 1;
+    END;
+    IF @InicioUtc < DATEADD(DAY, -30, @Ahora)
+    BEGIN
+        THROW 50095, N''La caída es anterior al límite de carga posterior (30 días).'', 1;
+    END;
+    IF @VentanaSegundos IS NULL OR @VentanaSegundos < 60 OR @VentanaSegundos > 7200
+    BEGIN
+        THROW 50096, N''Ventana anti-duplicado fuera de rango (1 a 120 minutos).'', 1;
+    END;
+
+    SELECT @Usuario = usuario, @Rol = rol
+    FROM dbo.Operadores
+    WHERE id = @OperadorId AND activo = 1;
+
+    IF @Usuario IS NULL OR @Rol <> N''admin''
+    BEGIN
+        THROW 50097, N''Solo un administrador activo puede cargar la hoja de contingencia.'', 1;
+    END;
+    IF NOT EXISTS (SELECT 1 FROM dbo.Miembros WITH (UPDLOCK, HOLDLOCK) WHERE id = @IdMiembro)
+    BEGIN
+        THROW 50098, N''El socio indicado no existe.'', 1;
+    END;
+
+    SET @AsistenciaId = NULL;
+    SET @YaRegistrada = 0;
+    SET @FechaHoraExistente = NULL;
+
+    -- Ventana anti-duplicado alrededor de la hora declarada (antes y después).
+    SELECT TOP (1) @AsistenciaId = id, @FechaHoraExistente = FechaHora
+    FROM dbo.Asistencias WITH (UPDLOCK, HOLDLOCK)
+    WHERE IdMiembro = @IdMiembro
+      AND FechaUtc > DATEADD(SECOND, -@VentanaSegundos, @FechaUtc)
+      AND FechaUtc < DATEADD(SECOND, @VentanaSegundos, @FechaUtc)
+    ORDER BY FechaUtc DESC, id DESC;
+
+    IF @AsistenciaId IS NOT NULL
+    BEGIN
+        SET @YaRegistrada = 1;
+    END
+    ELSE
+    BEGIN
+        INSERT INTO dbo.Asistencias
+            (IdMiembro, FechaHora, FechaUtc, Origen, OperadorId, OperadorUsuario, Motivo, NombreSocioHistorico, RequiereRevision)
+        VALUES
+            (@IdMiembro, @FechaHora, @FechaUtc, N''CONTINGENCIA'', @OperadorId, @Usuario, @MotivoLimpio, @NombreSocio, ISNULL(@RequiereRevision, 0));
+        SET @AsistenciaId = CAST(SCOPE_IDENTITY() AS BIGINT);
+    END;
+
+    INSERT INTO dbo.AuditoriaOperaciones
+        (fechaUtc, operadorId, operadorUsuario, operadorRol, categoria, operacion, entidad, entidadId, motivo, detalle, resultado, trimestre)
+    VALUES
+        (@Ahora, @OperadorId, @Usuario, @Rol, N''ACCESO'', N''ASISTENCIA_CONTINGENCIA'', N''Asistencia'', @AsistenciaId, @MotivoLimpio,
+         LEFT(N''SocioId='' + CAST(@IdMiembro AS NVARCHAR(20))
+              + N''; Decision='' + ISNULL(@Decision, N''?'')
+              + N''; Resultado='' + CASE WHEN @YaRegistrada = 1 THEN N''DUPLICADA_EN_VENTANA'' ELSE N''REGISTRADA'' END
+              + N''; Revision='' + CASE WHEN @YaRegistrada = 0 AND @RequiereRevision = 1 THEN N''A_REVISAR'' ELSE N''NO'' END
+              + N''; HoraDeclarada='' + CONVERT(NVARCHAR(16), @FechaHora, 120)
+              + N''; Caida='' + CONVERT(NVARCHAR(16), @InicioLocal, 120) + N''..'' + CONVERT(NVARCHAR(16), @FinLocal, 120), 500),
+         N''EXITOSO'',
+         CAST(YEAR(@Ahora) AS NCHAR(4)) + N''-Q'' + CAST(DATEPART(QUARTER, @Ahora) AS NCHAR(1)));
+END';
+
+    -- 4. Permisos del rol de mínimos privilegios, si ya fue configurado (append-only + EXECUTE del procedimiento)
     IF DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime') IS NOT NULL
     BEGIN
         EXEC sp_executesql N'
             GRANT SELECT, INSERT ON dbo.Asistencias TO [rl_GymAppRuntime];
             DENY UPDATE, DELETE ON dbo.Asistencias TO [rl_GymAppRuntime];
+            GRANT EXECUTE ON dbo.usp_Asistencia_RegistrarContingencia TO [rl_GymAppRuntime];
         ';
     END;
 

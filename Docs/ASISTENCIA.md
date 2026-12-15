@@ -21,6 +21,7 @@ La vigencia se compara por **día calendario del gimnasio** (ver §8): la zona `
 | `SinPlan` | Sin plan asignado (`idMembresia` NULL, aunque quede una `fechaFin`) o sin `fechaFin` | No tiene plan asignado / sin vigencia registrada | No admitir. Ofrecer un plan o cobrar un pase de día |
 | `PendienteInicio` | `fechaInicio` > hoy | El plan inicia el dd/MM/aaaa | No admitir hasta esa fecha; si procede, pase de día |
 | `NoEncontrado` | El socio ya no existe (baja o eliminación) | Dado de baja o eliminado | No admitir. Verificar identidad; alta o pase de día |
+| `NoIdentificado` | La huella no coincide con ningún socio o falló el lector | Huella no reconocida | No admitir. Repetir la lectura o usar la entrada manual tras verificar la identidad |
 | `DatosNoDisponibles` | SQL no responde, tiempo de espera, permisos o cualquier fallo de lectura | No se pudo consultar la base de datos | No admitir automáticamente. Contingencia en papel ([OPERATIONS.md §6](OPERATIONS.md)) |
 
 Solo `Admitir` permite el paso. Las excepciones a la regla siguen el flujo existente de **excepción de acceso** con motivo obligatorio.
@@ -73,20 +74,20 @@ Topología supuesta: uno o varios puestos de recepción contra la misma instanci
 
 ## 6. Carga posterior de la hoja de contingencia
 
-`ServicioAsistencia.RegistrarCargaContingencia(idMiembro, horaReal, inicioCaida, finCaida, motivo)` solo lo puede usar administración (`CargarAsistenciaContingencia`).
+`ServicioAsistencia.RegistrarCargaContingencia(idMiembro, horaReal, inicioCaida, finCaida, motivo, desambiguacion)` solo lo puede usar administración (`CargarAsistenciaContingencia`) y exige `ZonaHorariaGimnasio`.
 
-- **Hora real.** Registra la hora anotada en papel, no la hora de carga.
-- **Validación previa a SQL.** La hora debe caer dentro de la caída, la caída debe ser anterior a su fin y durar como máximo 7 días.
-- **Validación con la hora del servidor, dentro de la transacción.** La hora declarada no puede ser futura, el fin de la caída tampoco y la caída no puede ser de hace más de 30 días.
-- **Regla de acceso.** Se evalúa en la fecha declarada.
-- **Ventana anti-duplicado.** Se aplica alrededor de la hora declarada, antes y después, así que las entradas reales de las 09:00 y de las 10:00 del mismo socio se conservan las dos.
-- **Auditoría.** Cada intento queda como `ASISTENCIA_CONTINGENCIA`, con la hora declarada y el periodo de caída.
+- **Hora real, sin ambigüedad.** La hora de papel se convierte a UTC con la regla de la zona en esa fecha. Una hora inexistente, cuando el reloj se adelanta, se rechaza. Una hora repetida, cuando el reloj se atrasa, exige `DesambiguacionHora.PrimeraOcurrencia` o `SegundaOcurrencia`. Para los límites de la caída se toma la interpretación más amplia.
+- **Validación.** La hora debe estar dentro de la caída y la caída debe durar 7 días como máximo. Con el instante exacto del servidor, sin tolerancia: ni la hora ni el fin pueden ser futuros, y la caída no puede tener más de 30 días.
+- **Vigencia en la fecha de la hoja.** Primero se aplica el plan actual. Si no la cubre, se reconstruyen los periodos desde `dbo.Pagos` con la misma regla del cobro (`VigenciaHistorica`). Si nada la confirma, la entrada se registra con `RequiereRevision = 1` y queda «a revisar» en la auditoría. Un socio inexistente no se registra; solo se audita el intento.
+- **Ventana anti-duplicado.** Se aplica alrededor de la hora declarada, así que las entradas reales de las 09:00 y las 10:00 del mismo socio se conservan las dos.
+- **Solo en servidor.** La inserción y su auditoría las hace `dbo.usp_Asistencia_RegistrarContingencia` (`WITH EXECUTE AS OWNER`), que repite las validaciones y exige un administrador activo en `dbo.Operadores`. `TR_Asistencias_ContingenciaSoloPorProcedimiento` rechaza (error 50099) cualquier `INSERT` directo de una fila `CONTINGENCIA` hecho por el rol de la aplicación.
+- **Interfaz.** El resultado se presenta aparte, en tono neutro (`PresentacionCargaHistorica`): «Entrada histórica registrada», «a revisar», «ya registrada» o «no registrada». Nunca aparece como «ADMITIR».
 
 El procedimiento operativo y la conciliación están en [OPERATIONS.md §6.4](OPERATIONS.md).
 
 ## 7. Permisos SQL
 
-`rl_GymAppRuntime` tiene `SELECT, INSERT` en `dbo.Asistencias` y `DENY UPDATE, DELETE`: la asistencia es de solo inserción para la aplicación. Los concede [Configure-SqlLeastPrivilege.sql](../scripts/Configure-SqlLeastPrivilege.sql) y también la migración 004 si el rol ya existe.
+`rl_GymAppRuntime` tiene `SELECT, INSERT` en `dbo.Asistencias`, `DENY UPDATE, DELETE` y `EXECUTE` sobre `dbo.usp_Asistencia_RegistrarContingencia`. La asistencia es de solo inserción para la aplicación, y las filas `CONTINGENCIA` solo entran por el procedimiento. Los concede [Configure-SqlLeastPrivilege.sql](../scripts/Configure-SqlLeastPrivilege.sql) y también la migración 004 si el rol ya existe.
 
 Orden de despliegue en una base existente:
 
@@ -110,6 +111,6 @@ La zona horaria del gimnasio define el «día» de la regla y la `FechaHora` reg
 `SistemaAcceso` muestra un recuadro de color: verde para admitir, rojo para no admitir y ámbar para datos no disponibles. Contiene el estado, el motivo, el siguiente paso y si la entrada se registró o ya existía.
 
 - La consulta corre fuera del hilo de interfaz.
-- Cada lectura recibe un número de solicitud (`CoordinadorSolicitudesAcceso`) y solo la última se muestra. Si el resultado de una persona anterior llega tarde, se descarta y no se pinta sobre el de quien está ahora en recepción.
+- Cada lectura recibe un número de solicitud (`CoordinadorSolicitudesAcceso`) y solo la última se muestra. Esto incluye la huella sin coincidencia y el error del lector, que muestran «NO ADMITIR: no identificado». Si el resultado de una persona anterior llega tarde, se descarta y no se pinta sobre el de quien está ahora en recepción.
 - Si la caché biométrica no puede cargarse porque SQL no responde, o si SQL cae antes de abrir la vista, el recuadro muestra `DatosNoDisponibles` con la contingencia, no un error genérico.
 - Si la sesión del operador expiró, la vista lo indica y no registra nada.

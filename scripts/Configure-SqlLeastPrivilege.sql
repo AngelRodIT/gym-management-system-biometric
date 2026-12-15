@@ -113,6 +113,11 @@ BEGIN TRY
             GRANT SELECT, INSERT ON dbo.Asistencias TO [rl_GymAppRuntime];
             DENY UPDATE, DELETE ON dbo.Asistencias TO [rl_GymAppRuntime];
         ';
+        -- Las entradas CONTINGENCIA solo entran por este procedimiento (valida y audita); el INSERT directo lo rechaza un trigger.
+        IF OBJECT_ID(N'dbo.usp_Asistencia_RegistrarContingencia', N'P') IS NOT NULL
+        BEGIN
+            EXEC sp_executesql N'GRANT EXECUTE ON dbo.usp_Asistencia_RegistrarContingencia TO [rl_GymAppRuntime];';
+        END;
     END
     ELSE
     BEGIN

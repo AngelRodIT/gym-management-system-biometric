@@ -91,6 +91,7 @@ namespace Sistema_Gimnasio
                 winFormsHost.Child = verificador;
                 verificador.HuellaVerificada += Verificador_HuellaVerificada;
                 verificador.IdentificacionNoDisponible += Verificador_IdentificacionNoDisponible;
+                verificador.LecturaNoIdentificada += Verificador_LecturaNoIdentificada;
             }
             catch (Exception ex)
             {
@@ -106,6 +107,7 @@ namespace Sistema_Gimnasio
                 {
                     verificador.HuellaVerificada -= Verificador_HuellaVerificada;
                     verificador.IdentificacionNoDisponible -= Verificador_IdentificacionNoDisponible;
+                    verificador.LecturaNoIdentificada -= Verificador_LecturaNoIdentificada;
                     verificador.DetenerLector();
                     if (winFormsHost != null)
                     {
@@ -225,6 +227,23 @@ namespace Sistema_Gimnasio
             }));
         }
 
+        private void Verificador_LecturaNoIdentificada(object sender, string motivo)
+        {
+            if (Dispatcher == null || Dispatcher.HasShutdownStarted) return;
+
+            // Toda lectura toma número de solicitud: una huella sin coincidencia (u error del lector) invalida
+            // el resultado pendiente de una persona anterior, que ya no podrá pintarse sobre quien está delante.
+            Dispatcher.BeginInvoke((Action)(() =>
+            {
+                if (!this.IsLoaded) return;
+                long solicitud = _coordinadorSolicitudes.Iniciar();
+                MostrarDecision(
+                    new ResultadoAcceso { Decision = DecisionAcceso.CrearNoIdentificado(motivo), Origen = OrigenAsistencia.Huella },
+                    mantener: false,
+                    solicitud: solicitud);
+            }));
+        }
+
         private void btnRegistrarManual_Click(object sender, RoutedEventArgs e)
         {
             string textoId = (txtManualSocioId.Text ?? string.Empty).Trim();
@@ -248,7 +267,7 @@ namespace Sistema_Gimnasio
             string textoId = (txtContSocioId.Text ?? string.Empty).Trim();
             if (!long.TryParse(textoId, out long idMiembro) || idMiembro <= 0)
             {
-                MostrarErrorEntrada("El ID de socio debe ser un número entero positivo.");
+                MostrarResultadoHistorico("Entrada histórica no cargada", "El ID de socio debe ser un número entero positivo.", requiereAccion: true);
                 return;
             }
 
@@ -256,18 +275,58 @@ namespace Sistema_Gimnasio
                 !TryLeerFechaHora(txtContInicio.Text, out DateTime inicioCaida) ||
                 !TryLeerFechaHora(txtContFin.Text, out DateTime finCaida))
             {
-                MostrarErrorEntrada("Las fechas deben tener el formato " + FormatoFechaHora + " (p. ej. 15/12/2026 09:30).");
+                MostrarResultadoHistorico("Entrada histórica no cargada", "Las fechas deben tener el formato " + FormatoFechaHora + " (p. ej. 15/12/2026 09:30).", requiereAccion: true);
                 return;
             }
 
+            DesambiguacionHora desambiguacion = (DesambiguacionHora)Math.Max(0, cmbContDesambiguacion.SelectedIndex);
             string motivo = txtContMotivo.Text;
             btnCargarContingencia.IsEnabled = false;
-            MostrarConsultando("Cargando la entrada de la hoja de contingencia del socio " + idMiembro + "…");
-            EjecutarAcceso(
-                () => ObtenerServicioAsistencia().RegistrarCargaContingencia(idMiembro, fechaHoraReal, inicioCaida, finCaida, motivo),
-                idMiembro,
-                OrigenAsistencia.Contingencia,
-                () => { btnCargarContingencia.IsEnabled = true; });
+            MostrarResultadoHistorico("Cargando entrada histórica…", string.Empty, requiereAccion: false);
+
+            // Carga histórica: NO pasa por el panel de decisión ni por el coordinador de lecturas en vivo.
+            Task.Run(() => ObtenerServicioAsistencia().RegistrarCargaContingencia(idMiembro, fechaHoraReal, inicioCaida, finCaida, motivo, desambiguacion))
+                .ContinueWith(t =>
+                {
+                    if (Dispatcher == null || Dispatcher.HasShutdownStarted) return;
+                    Dispatcher.BeginInvoke((Action)(() =>
+                    {
+                        try
+                        {
+                            if (!this.IsLoaded) return;
+                            if (t.IsFaulted)
+                            {
+                                Exception error = t.Exception != null ? t.Exception.GetBaseException() : null;
+                                MostrarResultadoHistorico("Entrada histórica no cargada", error != null ? error.Message : "Error desconocido.", requiereAccion: true);
+                                return;
+                            }
+
+                            PresentacionCargaHistorica p = PresentacionCargaHistorica.Describir(t.Result);
+                            MostrarResultadoHistorico(p.Titulo, p.Detalle, p.RequiereAccion);
+                            if (!p.RequiereAccion)
+                            {
+                                // Se conservan periodo de caída y motivo para la siguiente línea de la misma hoja.
+                                txtContSocioId.Text = string.Empty;
+                                txtContFechaHora.Text = string.Empty;
+                                cmbContDesambiguacion.SelectedIndex = 0;
+                            }
+                        }
+                        finally
+                        {
+                            btnCargarContingencia.IsEnabled = true;
+                        }
+                    }));
+                });
+        }
+
+        private void MostrarResultadoHistorico(string titulo, string detalle, bool requiereAccion)
+        {
+            // Presentación neutra (sin verde/rojo de admisión): la persona de la hoja ya no está en recepción.
+            txtResultadoContingencia.Text = string.IsNullOrEmpty(detalle) ? titulo : titulo + ". " + detalle;
+            txtResultadoContingencia.Foreground = requiereAccion
+                ? new SolidColorBrush(Color.FromRgb(146, 64, 14))
+                : new SolidColorBrush(Color.FromRgb(55, 65, 81));
+            txtResultadoContingencia.Visibility = Visibility.Visible;
         }
 
         private static bool TryLeerFechaHora(string texto, out DateTime valor)
@@ -346,12 +405,6 @@ namespace Sistema_Gimnasio
                 txtManualSocioId.Text = string.Empty;
                 txtManualMotivo.Text = string.Empty;
             }
-            else if (decidido && origen == OrigenAsistencia.Contingencia)
-            {
-                // Se conservan periodo de caída y motivo para cargar la siguiente línea de la misma hoja.
-                txtContSocioId.Text = string.Empty;
-                txtContFechaHora.Text = string.Empty;
-            }
         }
 
         private void MostrarConsultando(string mensaje)
@@ -418,9 +471,7 @@ namespace Sistema_Gimnasio
 
             if (resultado.AsistenciaRegistrada && resultado.FechaHoraServidor.HasValue)
             {
-                string origenTexto = resultado.Origen == OrigenAsistencia.Manual
-                    ? "manual, auditada"
-                    : (resultado.Origen == OrigenAsistencia.Contingencia ? "hoja de contingencia, auditada" : "huella");
+                string origenTexto = resultado.Origen == OrigenAsistencia.Manual ? "manual, auditada" : "huella";
                 txtAsistencia.Text = string.Format("Entrada registrada ({0}) a las {1:dd/MM HH:mm:ss}.", origenTexto, resultado.FechaHoraServidor.Value);
             }
             else if (resultado.YaRegistradaEnVentana && resultado.FechaHoraServidor.HasValue)

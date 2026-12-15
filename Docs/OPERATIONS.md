@@ -528,14 +528,20 @@ La decisión de acceso se toma siempre con los datos vigentes de SQL Server ([AS
 
 Cuando SQL vuelva a estar disponible y la vista de acceso muestre decisiones normales, un **administrador** (permiso `CargarAsistenciaContingencia`) carga la hoja desde el bloque **«Carga de hoja de contingencia»** de la vista de acceso. Ese bloque solo es visible para administración.
 
+- **Requisito:** `ZonaHorariaGimnasio` debe estar configurada (§6.6). Sin ella la carga se rechaza con un mensaje explícito.
+- El resultado se muestra en el propio bloque, en tono neutro: «Entrada histórica registrada», «a revisar», «ya registrada» o «no registrada». Nunca aparece como «ADMITIR» en el panel de decisión, porque la persona de la hoja ya no está en recepción.
+
 1. Anotar el **periodo de caída** (inicio y fin, `dd/MM/aaaa HH:mm`, hora del gimnasio) a partir del aviso del paso 6.3.1 y del registro de soporte.
 2. Por cada línea de la hoja, introducir el ID de socio, la **hora anotada en papel** y un motivo con la referencia de la hoja (p. ej. `hoja 3, línea 7`). El sistema:
-   - rechaza una hora **futura**, fuera del periodo de caída, una caída de más de 7 días o una caída de hace más de 30 días;
-   - evalúa la regla de acceso en la **fecha de la hoja**: un plan que venció después de la entrada sigue admitiendo esa entrada;
+   - convierte la hora de papel a UTC con la regla de la zona **en esa fecha**, no con el desfase actual, así que reintentar después de un cambio de horario no duplica;
+   - rechaza una hora **inexistente** (el reloj se adelantó). Para una hora **repetida** (el reloj se atrasó) hay que indicar en el selector si fue la primera o la segunda vez;
+   - rechaza una hora **futura**, comparada al segundo con el servidor, una hora fuera del periodo de caída, una caída de más de 7 días o una caída de hace más de 30 días;
+   - evalúa la regla en la **fecha de la hoja**. Si el plan actual no la cubre, por ejemplo porque el socio renovó después, consulta el **historial de pagos** (`dbo.Pagos`, con duración histórica). Si tampoco lo confirma, la entrada se registra **«a revisar»** (`RequiereRevision = 1`) en lugar de perderse;
    - registra la asistencia con origen `CONTINGENCIA` y esa hora en `FechaHora`. `FechaRegistroUtc` guarda cuándo se cargó;
    - aplica la ventana anti-duplicado **alrededor de la hora declarada**: dos entradas reales del mismo socio a las 09:00 y a las 10:00 se conservan las dos, y cargar dos veces la misma línea no la duplica (`DUPLICADA_EN_VENTANA`);
-   - audita cada intento como `ASISTENCIA_CONTINGENCIA`, con operador, motivo, hora declarada y periodo de caída, también los no admitidos (`DENEGADO`).
-3. Si el sistema responde `Vencido`, `SinPlan` o `NoEncontrado` para alguien admitido en papel, registrar una **excepción de acceso** con motivo que cite la hoja y la línea. No forzar la asistencia.
+   - audita cada intento como `ASISTENCIA_CONTINGENCIA`, con operador, motivo, hora declarada, periodo de caída y `Revision=A_REVISAR` cuando corresponde.
+   - Inserta mediante el procedimiento `dbo.usp_Asistencia_RegistrarContingencia` (`EXECUTE AS OWNER`), que **valida en el servidor** (administrador activo, hora no futura, periodo, ventana) e inserta la entrada y su auditoría en la misma transacción. Un trigger rechaza cualquier `INSERT` directo de filas `CONTINGENCIA` por el rol de la aplicación.
+3. Si el sistema responde «no registrada» (socio inexistente) o «a revisar» (vigencia no confirmada), registrar una **excepción de acceso** con motivo que cite la hoja y la línea. No forzar la asistencia de otra forma.
 
 #### Conciliación antes de destruir la hoja
 
@@ -543,7 +549,7 @@ Cuando SQL vuelva a estar disponible y la vista de acceso muestre decisiones nor
 2. Revisar cada diferencia:
    - **Faltan eventos:** cargar las líneas pendientes.
    - **`DUPLICADA_EN_VENTANA` de una línea distinta:** dos líneas del mismo socio con menos de la ventana configurada entre ellas (5 min por defecto) cuentan como una entrada. Anotarlo en la hoja.
-   - **`NO_ADMITIDO`:** comprobar que existe la excepción de acceso del punto 3.
+   - **`NO_ADMITIDO` o `Revision=A_REVISAR`:** comprobar que existe la excepción de acceso del punto 3. Para encontrar las entradas a revisar en SQL: `SELECT * FROM dbo.Asistencias WHERE RequiereRevision = 1`.
 3. El responsable firma la hoja como conciliada, con la fecha y el número de líneas, eventos y excepciones. Solo entonces se destruye la hoja. Hasta ese momento se guarda bajo llave.
 
 ### 6.5. Verificación automatizada
@@ -563,4 +569,5 @@ El «día» que decide si un plan está vigente lo define `ZonaHorariaGimnasio` 
 - Configurar la **misma zona horaria de Windows** en el servidor SQL y en todos los puestos, con sincronización NTP (`w32tm /query /status`).
 - Si el servidor SQL está en otra zona (p. ej. alojado en UTC), configurar `ZonaHorariaGimnasio` en todos los puestos con el mismo valor.
 - Un identificador de zona desconocido no se ignora: la vista de acceso muestra `DatosNoDisponibles` hasta que se corrija.
+- La carga de la hoja de contingencia **exige** `ZonaHorariaGimnasio`, porque convierte horas pasadas con la regla de horario de verano de cada fecha.
 

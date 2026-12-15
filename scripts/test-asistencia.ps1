@@ -241,7 +241,8 @@ try {
         ($asistenciaText -match 'dbo\.Asistencias\s+WITH\s*\(\s*UPDLOCK,\s*HOLDLOCK\s*\)') -and
         ($asistenciaText -match 'SYSDATETIME\(\)') -and
         ($asistenciaText -match 'SYSUTCDATETIME\(\)') -and
-        ($asistenciaText -match 'DecisionAcceso\.Evaluar\s*\(\s*datos\s*,\s*esContingencia\s*\?\s*fechaRegistroLocal\s*:\s*ahoraGimnasio\s*\)') -and
+        ($asistenciaText -match 'DecisionAcceso\.Evaluar\s*\(\s*datos\s*,\s*ahoraGimnasio\s*\)') -and
+        ($asistenciaText -match 'DecisionAcceso\.Evaluar\s*\(\s*datos\s*,\s*declarada\s*\)') -and
         ($asistenciaText -match 'Auditoria\.RegistrarEnTransaccion\s*\(\s*conn\s*,\s*tx\s*,\s*evento\s*\)') -and
         ($asistenciaText -match 'TryExigir\s*\(\s*PermisoOperacion\.RegistrarAsistenciaManual') -and
         ($asistenciaText -match 'TryExigir\s*\(\s*PermisoOperacion\.CargarAsistenciaContingencia') -and
@@ -256,7 +257,7 @@ try {
     Assert-Check "Core: contingencia por hora declarada, permiso solo admin y ventana centrada" (
         ($permisoText -match 'CargarAsistenciaContingencia\s*=\s*23') -and
         (-not ($autorizacionText -match 'PermisosRecepcion[^}]*CargarAsistenciaContingencia')) -and
-        ($asistenciaText -match 'FechaUtc\s*<\s*DATEADD\(SECOND,\s*@VentanaSegundos,\s*@ReferenciaUtc\)') -and
+        ($schemaText -match 'FechaUtc\s*<\s*DATEADD\(SECOND,\s*@VentanaSegundos,\s*@FechaUtc\)') -and
         ($asistenciaText -match 'ValidarContingenciaContraServidor') -and
         ($asistenciaText -match 'OperacionAuditoria\.AsistenciaContingencia') -and
         ($schemaText -match "N'HUELLA',\s*N'MANUAL',\s*N'CONTINGENCIA'") -and
@@ -266,6 +267,49 @@ try {
         ($asistenciaText -match '"@Origen",\s*SqlDbType\.NVarChar,\s*20') -and
         ($mig004Text -match "COL_LENGTH\s*\(\s*N'dbo\.Asistencias'\s*,\s*N'FechaRegistroUtc'\s*\)\s+IS\s+NULL")
     ) "RegistrarCargaContingencia: CONTINGENCIA en esquema y 004 (idempotente sobre tablas previas), FechaRegistroUtc y deduplicación alrededor de la hora declarada"
+
+    Assert-Check "SQL: CONTINGENCIA solo por procedimiento validado (EXECUTE AS OWNER) y trigger contra INSERT directo" (
+        ($schemaText -match 'CREATE\s+OR\s+ALTER\s+PROCEDURE\s+dbo\.usp_Asistencia_RegistrarContingencia[\s\S]*?WITH\s+EXECUTE\s+AS\s+OWNER[\s\S]*?INSERT\s+INTO\s+dbo\.AuditoriaOperaciones') -and
+        ($schemaText -match "CREATE\s+OR\s+ALTER\s+TRIGGER\s+dbo\.TR_Asistencias_ContingenciaSoloPorProcedimiento[\s\S]*?AFTER\s+INSERT[\s\S]*?Origen\s*=\s*N'CONTINGENCIA'[\s\S]*?THROW\s+50099") -and
+        ($mig004Text -match 'usp_Asistencia_RegistrarContingencia[\s\S]*?WITH\s+EXECUTE\s+AS\s+OWNER') -and
+        ($mig004Text -match 'TR_Asistencias_ContingenciaSoloPorProcedimiento') -and
+        ($mig004Text -match 'GRANT\s+EXECUTE\s+ON\s+dbo\.usp_Asistencia_RegistrarContingencia\s+TO\s+\[rl_GymAppRuntime\]') -and
+        ($leastPrivText -match 'GRANT\s+EXECUTE\s+ON\s+dbo\.usp_Asistencia_RegistrarContingencia\s+TO\s+\[rl_GymAppRuntime\]') -and
+        ($asistenciaText -match '"dbo\.usp_Asistencia_RegistrarContingencia"') -and
+        ($asistenciaText -match 'SELECT\s+CAST\(SCOPE_IDENTITY\(\)\s+AS\s+BIGINT\)') -and
+        (-not ($asistenciaText -match 'OUTPUT\s+INSERTED'))
+    ) "El rol de la app solo puede crear filas CONTINGENCIA mediante el procedimiento que valida y audita; sin OUTPUT (incompatible con triggers)"
+
+    Assert-Check "Core: contingencia exige zona, regla de la zona en la fecha declarada, sin tolerancia de minuto e historial de pagos" (
+        ($asistenciaText -match 'if\s*\(\s*_zonaHoraria\s*==\s*null\s*\)[\s\S]{0,200}throw\s+new\s+InvalidOperationException') -and
+        ($asistenciaText -match 'zona\.IsAmbiguousTime\s*\(\s*local\s*\)') -and
+        ($asistenciaText -match 'zona\.IsInvalidTime\s*\(\s*local\s*\)') -and
+        ($asistenciaText -match 'FechaUtcDeclarada\.Value\s*>\s*ahoraUtc') -and
+        (-not ($asistenciaText -match 'AddMinutes\(1\)')) -and
+        (-not ($asistenciaText -match 'ahoraServidorLocal\s*-\s*ahoraUtc')) -and
+        ($asistenciaText -match 'VigenciaHistorica\.CubreFecha\s*\(\s*LeerHistorialPagos') -and
+        ($asistenciaText -match 'requiereRevision\s*=\s*true') -and
+        ($schemaText -match 'RequiereRevision\s+BIT\s+NOT\s+NULL') -and
+        ($mig004Text -match "UPDATE\s+dbo\.Asistencias\s+SET\s+FechaRegistroUtc\s*=\s*FechaUtc")
+    ) "Conversión por regla de zona (no desfase actual), horas ambiguas/inexistentes, comparación exacta, «a revisar» y FechaRegistroUtc derivada al migrar"
+
+    Assert-Check "UI: toda lectura (sin coincidencia o error del lector) toma número y muestra «no identificado»" (
+        ($ucVerifyText -match 'event\s+EventHandler<string>\s+LecturaNoIdentificada') -and
+        ($ucVerifyText -match 'else\s*\{[\s\S]{0,600}NotificarLecturaNoIdentificada\s*\(\s*motivo\s*\)') -and
+        ($ucVerifyText -match 'ErrorLector\s*\+=\s*OnErrorLectorDispositivo') -and
+        ($ucVerifyText -match 'OnErrorLectorDispositivo[\s\S]{0,400}NotificarLecturaNoIdentificada') -and
+        ($accesoCsText -match 'verificador\.LecturaNoIdentificada\s*\+=\s*Verificador_LecturaNoIdentificada') -and
+        ($accesoCsText -match 'verificador\.LecturaNoIdentificada\s*-=\s*Verificador_LecturaNoIdentificada') -and
+        ($accesoCsText -match 'Verificador_LecturaNoIdentificada[\s\S]{0,700}_coordinadorSolicitudes\.Iniciar\(\)[\s\S]{0,300}DecisionAcceso\.CrearNoIdentificado')
+    ) "UCVerifyFingerprint avisa siempre; SistemaAcceso invalida resultados pendientes"
+
+    Assert-Check "UI: la carga histórica se presenta aparte y en neutro (nunca ADMITIR / Permitir el paso)" (
+        ($accesoCsText -match 'btnCargarContingencia_Click[\s\S]*?PresentacionCargaHistorica\.Describir\s*\(') -and
+        (-not ($accesoCsText -match 'OrigenAsistencia\.Contingencia')) -and
+        (-not ([regex]::Match($accesoCsText, 'private void btnCargarContingencia_Click[\s\S]*?private void MostrarResultadoHistorico').Value -match 'MostrarDecision|EjecutarAcceso|_coordinadorSolicitudes')) -and
+        ($accesoXamlText -match 'x:Name="txtResultadoContingencia"') -and
+        ($accesoXamlText -match 'x:Name="cmbContDesambiguacion"')
+    ) "btnCargarContingencia_Click no usa el panel de decisión ni el coordinador de lecturas en vivo"
 
     Assert-Check "Core: zona horaria del gimnasio configurable" (
         ($asistenciaText -match 'ClaveConfigZonaHoraria\s*=\s*"ZonaHorariaGimnasio"') -and
@@ -295,7 +339,7 @@ try {
     ) "Caché vacía/invalidada con SQL caído -> evento IdentificacionNoDisponible -> panel ámbar; SQL caído al abrir Acceso -> vista en contingencia / mensaje controlado"
 
     Assert-Check "Core: sin caché de decisión (consulta SQL en cada acceso)" (
-        -not ($asistenciaText -match 'static\s+(readonly\s+)?(Dictionary|ConcurrentDictionary|MemoryCache|List)<') -and
+        -not ($asistenciaText -match 'static\s+(readonly\s+)?(Dictionary|ConcurrentDictionary|MemoryCache|List)<[^>]+>\s+_?\w+\s*(=|;)') -and
         -not ($asistenciaText -match 'BiometricCache')
     ) "Asistencia.cs no guarda socios ni decisiones en memoria estática"
 
@@ -548,7 +592,7 @@ namespace Gym_System.Tests
                     DateTime ini = new DateTime(2026, 7, 4, 8, 0, 0);
                     DateTime fin = new DateTime(2026, 7, 4, 12, 0, 0);
                     RepositorioFalso repo = new RepositorioFalso { Comportamiento = s => new ResultadoAcceso { Decision = DecisionAcceso.Evaluar(Socio(null, new DateTime(2026, 8, 1)), s.FechaHoraDeclarada.Value), Origen = s.Origen, AsistenciaRegistrada = true } };
-                    ServicioAsistencia svc = new ServicioAsistencia(repo, TimeSpan.FromMinutes(5));
+                    ServicioAsistencia svc = new ServicioAsistencia(repo, TimeSpan.FromMinutes(5), TimeZoneInfo.FindSystemTimeZoneById("Pacific Standard Time"));
                     using (SesionOperador.UsarContextoTemporal(opRecep, reloj))
                     {
                         AssertLanza<AutorizacionException>(() => svc.RegistrarCargaContingencia(10, ini.AddHours(1), ini, fin, "Hoja de contingencia 1"));
@@ -573,10 +617,140 @@ namespace Gym_System.Tests
                         svc.RegistrarCargaContingencia(10, new DateTime(2026, 7, 4, 9, 0, 45), ini, fin, "Hoja de contingencia 1, línea 3");
                         SolicitudAsistencia u = repo.Ultima;
                         if (u.Origen != OrigenAsistencia.Contingencia || u.FechaHoraDeclarada != new DateTime(2026, 7, 4, 9, 0, 0) ||
-                            u.InicioCaida != ini || u.FinCaida != fin || u.Operador.Id != 1L || u.Motivo != "Hoja de contingencia 1, línea 3")
-                            throw new Exception("Solicitud de contingencia incorrecta.");
+                            u.InicioCaida != ini || u.FinCaida != fin || u.Operador.Id != 1L || u.Motivo != "Hoja de contingencia 1, línea 3" ||
+                            u.FechaUtcDeclarada != new DateTime(2026, 7, 4, 16, 0, 0) || u.InicioCaidaUtc != new DateTime(2026, 7, 4, 15, 0, 0) || u.FinCaidaUtc != new DateTime(2026, 7, 4, 19, 0, 0))
+                            throw new Exception("Solicitud de contingencia incorrecta (UTC " + u.FechaUtcDeclarada + ").");
                     }
                     Autorizacion.ConfigurarValidadorOperador(id => new OperadorResumen(id, "recep.mem", "Recepcion Memoria", RolOperador.Recepcion, true, false, reloj));
+                });
+
+                Ejecutar(resultados, "Contingencia: sin ZonaHorariaGimnasio se rechaza con mensaje claro antes de SQL", () =>
+                {
+                    RepositorioFalso repo = new RepositorioFalso { Comportamiento = s => { throw new Exception("No debía llamarse."); } };
+                    ServicioAsistencia sinZona = new ServicioAsistencia(repo, TimeSpan.FromMinutes(5));
+                    OperadorAutenticado opAdminMem = new OperadorAutenticado(1L, "admin.mem", "Admin Memoria", RolOperador.Admin, reloj);
+                    Autorizacion.ConfigurarValidadorOperador(id => new OperadorResumen(id, "admin.mem", "Admin Memoria", RolOperador.Admin, true, false, reloj));
+                    try
+                    {
+                        using (SesionOperador.UsarContextoTemporal(opAdminMem, reloj))
+                        {
+                            try
+                            {
+                                sinZona.RegistrarCargaContingencia(10, new DateTime(2026, 7, 4, 9, 0, 0), new DateTime(2026, 7, 4, 8, 0, 0), new DateTime(2026, 7, 4, 12, 0, 0), "Hoja de contingencia 1");
+                                throw new Exception("Sin zona no se rechazó la carga.");
+                            }
+                            catch (InvalidOperationException ex)
+                            {
+                                if (!ex.Message.Contains("ZonaHorariaGimnasio")) throw new Exception("Mensaje poco claro: " + ex.Message);
+                            }
+                        }
+                        if (repo.Llamadas != 0) throw new Exception("Sin zona se llegó al repositorio.");
+                    }
+                    finally
+                    {
+                        Autorizacion.ConfigurarValidadorOperador(id => new OperadorResumen(id, "recep.mem", "Recepcion Memoria", RolOperador.Recepcion, true, false, reloj));
+                    }
+                });
+
+                Ejecutar(resultados, "Cambio de horario: la hora de la hoja usa la regla de la zona en esa fecha; inexistente se rechaza; repetida exige desambiguar", () =>
+                {
+                    TimeZoneInfo pst = TimeZoneInfo.FindSystemTimeZoneById("Pacific Standard Time");
+                    // Regla de cada fecha, no el desfase actual: invierno -8 h, verano -7 h.
+                    if (ServicioAsistencia.ConvertirHoraGimnasioAUtc(new DateTime(2026, 1, 15, 10, 0, 0), pst, DesambiguacionHora.NoIndicada) != new DateTime(2026, 1, 15, 18, 0, 0) ||
+                        ServicioAsistencia.ConvertirHoraGimnasioAUtc(new DateTime(2026, 7, 15, 10, 0, 0), pst, DesambiguacionHora.NoIndicada) != new DateTime(2026, 7, 15, 17, 0, 0))
+                        throw new Exception("La conversión no usó la regla de la zona de cada fecha.");
+                    // 2026-03-08 02:30 no existe (02:00 -> 03:00).
+                    AssertLanza<ArgumentException>(() => ServicioAsistencia.ConvertirHoraGimnasioAUtc(new DateTime(2026, 3, 8, 2, 30, 0), pst, DesambiguacionHora.PrimeraOcurrencia));
+                    // 2026-11-01 01:30 ocurre dos veces (02:00 -> 01:00).
+                    DateTime ambigua = new DateTime(2026, 11, 1, 1, 30, 0);
+                    AssertLanza<ArgumentException>(() => ServicioAsistencia.ConvertirHoraGimnasioAUtc(ambigua, pst, DesambiguacionHora.NoIndicada));
+                    DateTime primera = ServicioAsistencia.ConvertirHoraGimnasioAUtc(ambigua, pst, DesambiguacionHora.PrimeraOcurrencia);
+                    DateTime segunda = ServicioAsistencia.ConvertirHoraGimnasioAUtc(ambigua, pst, DesambiguacionHora.SegundaOcurrencia);
+                    if (primera != new DateTime(2026, 11, 1, 8, 30, 0) || segunda != new DateTime(2026, 11, 1, 9, 30, 0) || primera.Kind != DateTimeKind.Utc)
+                        throw new Exception("Desambiguación incorrecta: " + primera + " / " + segunda);
+
+                    // A través del servicio: la hora ambigua sin desambiguar se rechaza antes del repositorio; con ella se envía el UTC correcto.
+                    RepositorioFalso repo = new RepositorioFalso { Comportamiento = s => new ResultadoAcceso { Decision = DecisionAcceso.Evaluar(Socio(null, new DateTime(2026, 12, 1)), s.FechaHoraDeclarada.Value), Origen = s.Origen, AsistenciaRegistrada = true } };
+                    ServicioAsistencia svc = new ServicioAsistencia(repo, TimeSpan.FromMinutes(5), pst);
+                    OperadorAutenticado opAdminMem = new OperadorAutenticado(1L, "admin.mem", "Admin Memoria", RolOperador.Admin, reloj);
+                    Autorizacion.ConfigurarValidadorOperador(id => new OperadorResumen(id, "admin.mem", "Admin Memoria", RolOperador.Admin, true, false, reloj));
+                    try
+                    {
+                        using (SesionOperador.UsarContextoTemporal(opAdminMem, reloj))
+                        {
+                            DateTime ini = new DateTime(2026, 11, 1, 0, 0, 0), fin = new DateTime(2026, 11, 1, 4, 0, 0);
+                            AssertLanza<ArgumentException>(() => svc.RegistrarCargaContingencia(10, ambigua, ini, fin, "Hoja de contingencia 4"));
+                            AssertLanza<ArgumentException>(() => svc.RegistrarCargaContingencia(10, new DateTime(2026, 3, 8, 2, 30, 0), new DateTime(2026, 3, 8, 0, 0, 0), new DateTime(2026, 3, 8, 5, 0, 0), "Hoja de contingencia 5"));
+                            if (repo.Llamadas != 0) throw new Exception("Una hora ambigua/inexistente llegó al repositorio.");
+                            svc.RegistrarCargaContingencia(10, ambigua, ini, fin, "Hoja de contingencia 4", DesambiguacionHora.SegundaOcurrencia);
+                            // Límites con la interpretación más amplia: 00:00 PDT = 07:00Z; 04:00 PST = 12:00Z.
+                            if (repo.Ultima.FechaUtcDeclarada != segunda || repo.Ultima.InicioCaidaUtc != new DateTime(2026, 11, 1, 7, 0, 0) || repo.Ultima.FinCaidaUtc != new DateTime(2026, 11, 1, 12, 0, 0))
+                                throw new Exception("UTC enviado al repositorio incorrecto: " + repo.Ultima.FechaUtcDeclarada + " " + repo.Ultima.InicioCaidaUtc + " " + repo.Ultima.FinCaidaUtc);
+                        }
+                    }
+                    finally
+                    {
+                        Autorizacion.ConfigurarValidadorOperador(id => new OperadorResumen(id, "recep.mem", "Recepcion Memoria", RolOperador.Recepcion, true, false, reloj));
+                    }
+                });
+
+                Ejecutar(resultados, "UI: una lectura sin coincidencia tras una pendiente invalida el resultado tardío de Ana y muestra «no identificado»", () =>
+                {
+                    CoordinadorSolicitudesAcceso coord = new CoordinadorSolicitudesAcceso();
+                    List<string> panel = new List<string>();
+                    long sAna = coord.Iniciar();                                  // huella de Ana: consulta SQL en curso
+                    long sSinCoincidencia = coord.Iniciar();                      // otra persona: huella sin coincidencia
+                    DecisionAcceso noId = DecisionAcceso.CrearNoIdentificado("La huella no coincide con ningún socio registrado.");
+                    if (!coord.PublicarSiVigente(sSinCoincidencia, () => panel.Add(noId.EtiquetaEstado)))
+                        throw new Exception("La lectura sin coincidencia no se publicó.");
+                    bool anaPublicada = coord.PublicarSiVigente(sAna, () => panel.Add("ADMITIR"));
+                    if (anaPublicada || panel.Count != 1 || panel[0] != "NO ADMITIR: no identificado")
+                        throw new Exception("El resultado tardío de Ana se pintó con otra persona delante: " + string.Join(" | ", panel));
+                    if (noId.PuedeAdmitir || noId.Estado != EstadoDecisionAcceso.NoIdentificado || !noId.AccionSugerida.StartsWith("No admitir"))
+                        throw new Exception("La decisión «no identificado» no es de no admisión.");
+                });
+
+                Ejecutar(resultados, "UI: la carga histórica se describe en neutro (registrada / a revisar / ya registrada / no registrada), nunca ADMITIR", () =>
+                {
+                    DateTime h = new DateTime(2026, 7, 4, 9, 0, 0);
+                    DecisionAcceso admitida = DecisionAcceso.Evaluar(Socio(null, new DateTime(2026, 8, 1)), h);
+                    DecisionAcceso pendiente = DecisionAcceso.Evaluar(Socio(new DateTime(2026, 7, 10), new DateTime(2026, 8, 10)), h);
+                    var casos = new[]
+                    {
+                        new { R = new ResultadoAcceso { Decision = admitida, AsistenciaRegistrada = true, FechaHoraServidor = h }, Titulo = "Entrada histórica registrada", Accion = false },
+                        new { R = new ResultadoAcceso { Decision = pendiente, AsistenciaRegistrada = true, RequiereRevision = true, FechaHoraServidor = h }, Titulo = "Entrada histórica registrada (a revisar)", Accion = false },
+                        new { R = new ResultadoAcceso { Decision = admitida, YaRegistradaEnVentana = true, FechaHoraServidor = h }, Titulo = "Entrada histórica ya registrada (no se duplica)", Accion = false },
+                        new { R = new ResultadoAcceso { Decision = DecisionAcceso.Evaluar(new DatosSocioAcceso { IdMiembro = 9, Existe = false }, h) }, Titulo = "Entrada histórica no registrada", Accion = true },
+                        new { R = ResultadoAcceso.NoDisponible(9, OrigenAsistencia.Contingencia, new TimeoutException("x")), Titulo = "Entrada histórica no cargada: datos no disponibles", Accion = true }
+                    };
+                    foreach (var c in casos)
+                    {
+                        PresentacionCargaHistorica p = PresentacionCargaHistorica.Describir(c.R);
+                        string texto = p.Titulo + " " + p.Detalle;
+                        if (p.Titulo != c.Titulo || p.RequiereAccion != c.Accion)
+                            throw new Exception("Presentación inesperada: " + p.Titulo + " (acción=" + p.RequiereAccion + ")");
+                        if (texto.Contains("ADMITIR") || texto.Contains("Permitir el paso"))
+                            throw new Exception("La carga histórica muestra una orden de admisión: " + texto);
+                    }
+                });
+
+                Ejecutar(resultados, "Vigencia histórica: el historial de pagos cubre una fecha anterior a la renovación", () =>
+                {
+                    List<PagoVigenciaHistorico> pagos = new List<PagoVigenciaHistorico>
+                    {
+                        new PagoVigenciaHistorico { Fecha = new DateTime(2026, 9, 10), Duracion = 1, UnidadDuracion = "Meses" },   // renovación tras vencer
+                        new PagoVigenciaHistorico { Fecha = new DateTime(2026, 6, 1), Duracion = 1, UnidadDuracion = "Meses" },    // 01/06 - 01/07
+                        new PagoVigenciaHistorico { Fecha = new DateTime(2026, 6, 25), Duracion = 15, UnidadDuracion = "Días" }    // anticipada: hasta 16/07
+                    };
+                    DateTime i, f;
+                    if (!VigenciaHistorica.CubreFecha(pagos, new DateTime(2026, 7, 10, 9, 0, 0), out i, out f) || f != new DateTime(2026, 7, 16))
+                        throw new Exception("No se reconoció la vigencia anticipada del 10/07 (fin=" + f + ").");
+                    if (VigenciaHistorica.CubreFecha(pagos, new DateTime(2026, 8, 1), out i, out f))
+                        throw new Exception("Una fecha sin plan (01/08) se dio por cubierta.");
+                    if (!VigenciaHistorica.CubreFecha(pagos, new DateTime(2026, 9, 20), out i, out f) || i != new DateTime(2026, 9, 10))
+                        throw new Exception("No se reconoció el periodo de la renovación.");
+                    if (VigenciaHistorica.CubreFecha(null, new DateTime(2026, 7, 10), out i, out f) || VigenciaHistorica.CubreFecha(new List<PagoVigenciaHistorico>(), new DateTime(2026, 7, 10), out i, out f))
+                        throw new Exception("Sin pagos no puede haber vigencia histórica.");
                 });
 
                 Ejecutar(resultados, "Decisión: DatosNoDisponibles nunca admite y remite a la contingencia", () =>
@@ -780,6 +954,8 @@ namespace Gym_System.Tests
 
             // Puesto A: recepción con el login restringido (o EXECUTE AS USER sobre rl_GymAppRuntime en LocalDB).
             ServicioAsistencia puestoA = CrearServicioRuntime(runtimeCs, impersonarUsuario, TimeSpan.FromMinutes(5));
+            // Carga de contingencia: exige ZonaHorariaGimnasio; se usa la zona que coincide con la hora local del servidor.
+            ServicioAsistencia puestoCont = new ServicioAsistencia(new Asistencia_conexion(runtimeCs, CrearImpersonacion(impersonarUsuario)), TimeSpan.FromMinutes(5), ZonaDelServidor(adminCs));
 
             try
             {
@@ -1097,30 +1273,42 @@ namespace Gym_System.Tests
                         conn.Open();
                         using (SqlCommand cmd = new SqlCommand("SELECT SYSDATETIME();", conn)) ahora = (DateTime)cmd.ExecuteScalar();
                     }
+                    if (ahora.Second >= 45)
+                    {
+                        // Evitar cruzar de minuto durante la prueba del minuto siguiente.
+                        Thread.Sleep(TimeSpan.FromSeconds(61 - ahora.Second));
+                        using (SqlConnection conn = new SqlConnection(adminCs))
+                        {
+                            conn.Open();
+                            using (SqlCommand cmd = new SqlCommand("SELECT SYSDATETIME();", conn)) ahora = (DateTime)cmd.ExecuteScalar();
+                        }
+                    }
                     DateTime baseMin = new DateTime(ahora.Year, ahora.Month, ahora.Day, ahora.Hour, ahora.Minute, 0);
                     DateTime ini = baseMin.AddHours(-4), fin = baseMin.AddMinutes(-30);
                     DateTime h1 = baseMin.AddHours(-3), h2 = baseMin.AddHours(-2);
 
                     using (SesionOperador.UsarContextoTemporal(opRecep, relojUtc))
                     {
-                        AssertLanza<AutorizacionException>(() => puestoA.RegistrarCargaContingencia(id, h1, ini, fin, "Hoja de contingencia 1, línea 1"));
+                        AssertLanza<AutorizacionException>(() => puestoCont.RegistrarCargaContingencia(id, h1, ini, fin, "Hoja de contingencia 1, línea 1"));
                     }
 
                     using (SesionOperador.UsarContextoTemporal(opAdmin, relojUtc))
                     {
-                        ResultadoAcceso r1 = puestoA.RegistrarCargaContingencia(id, h1, ini, fin, "Hoja de contingencia 1, línea 1");
-                        ResultadoAcceso r2 = puestoA.RegistrarCargaContingencia(id, h2, ini, fin, "Hoja de contingencia 1, línea 2");
+                        ResultadoAcceso r1 = puestoCont.RegistrarCargaContingencia(id, h1, ini, fin, "Hoja de contingencia 1, línea 1");
+                        ResultadoAcceso r2 = puestoCont.RegistrarCargaContingencia(id, h2, ini, fin, "Hoja de contingencia 1, línea 2");
                         if (!r1.AsistenciaRegistrada || !r2.AsistenciaRegistrada || r1.Origen != OrigenAsistencia.Contingencia)
                             throw new Exception("Las dos entradas reales (con 1 h de diferencia) no se registraron: r1=" + r1.Decision.Estado + "/" + r1.AsistenciaRegistrada + ", r2=" + r2.Decision.Estado + "/" + r2.AsistenciaRegistrada + " " + r2.Decision.DetalleTecnico);
 
-                        ResultadoAcceso r1bis = puestoA.RegistrarCargaContingencia(id, h1, ini, fin, "Hoja de contingencia 1, línea 1 (repetida)");
-                        ResultadoAcceso r1cerca = puestoA.RegistrarCargaContingencia(id, h1.AddMinutes(3), ini, fin, "Hoja de contingencia 1, línea 9");
+                        ResultadoAcceso r1bis = puestoCont.RegistrarCargaContingencia(id, h1, ini, fin, "Hoja de contingencia 1, línea 1 (repetida)");
+                        ResultadoAcceso r1cerca = puestoCont.RegistrarCargaContingencia(id, h1.AddMinutes(3), ini, fin, "Hoja de contingencia 1, línea 9");
                         if (r1bis.AsistenciaRegistrada || !r1bis.YaRegistradaEnVentana || r1bis.AsistenciaId != r1.AsistenciaId || r1cerca.AsistenciaRegistrada || !r1cerca.YaRegistradaEnVentana)
                             throw new Exception("Cargar de nuevo la misma línea (o a 3 min) duplicó la entrada.");
 
-                        AssertLanza<ArgumentException>(() => puestoA.RegistrarCargaContingencia(id, baseMin.AddMinutes(20), baseMin.AddHours(-1), baseMin.AddMinutes(30), "Hoja con hora futura"));
-                        AssertLanza<ArgumentException>(() => puestoA.RegistrarCargaContingencia(id, baseMin.AddDays(-39), baseMin.AddDays(-40), baseMin.AddDays(-39).AddHours(2), "Hoja demasiado antigua"));
-                        AssertLanza<ArgumentException>(() => puestoA.RegistrarCargaContingencia(id, baseMin.AddHours(-5), ini, fin, "Hora fuera del periodo"));
+                        // Un minuto de adelanto ya es futuro (comparación al instante exacto, sin tolerancia).
+                        AssertLanza<ArgumentException>(() => puestoCont.RegistrarCargaContingencia(id, baseMin.AddMinutes(1), baseMin.AddHours(-1), baseMin.AddMinutes(1), "Hoja con un minuto de adelanto"));
+                        AssertLanza<ArgumentException>(() => puestoCont.RegistrarCargaContingencia(id, baseMin.AddMinutes(20), baseMin.AddHours(-1), baseMin.AddMinutes(30), "Hoja con hora futura"));
+                        AssertLanza<ArgumentException>(() => puestoCont.RegistrarCargaContingencia(id, baseMin.AddDays(-39), baseMin.AddDays(-40), baseMin.AddDays(-39).AddHours(2), "Hoja demasiado antigua"));
+                        AssertLanza<ArgumentException>(() => puestoCont.RegistrarCargaContingencia(id, baseMin.AddHours(-5), ini, fin, "Hora fuera del periodo"));
                     }
 
                     if (ContarAsistencias(adminCs, id) != 2) throw new Exception("Se esperaban exactamente 2 entradas de contingencia, hay " + ContarAsistencias(adminCs, id));
@@ -1152,10 +1340,69 @@ namespace Gym_System.Tests
                     }
                     using (SesionOperador.UsarContextoTemporal(opAdmin, relojUtc))
                     {
-                        ResultadoAcceso r = puestoA.RegistrarCargaContingencia(id, ayer.AddHours(10), ayer.AddHours(8), ayer.AddHours(12), "Hoja de contingencia 2, línea 1");
+                        ResultadoAcceso r = puestoCont.RegistrarCargaContingencia(id, ayer.AddHours(10), ayer.AddHours(8), ayer.AddHours(12), "Hoja de contingencia 2, línea 1");
                         if (r.Decision.Estado != EstadoDecisionAcceso.Admitir || !r.AsistenciaRegistrada)
                             throw new Exception("La entrada de ayer (plan vigente ayer) no se aceptó: " + r.Decision.Estado + " " + r.Decision.Motivo + " " + r.Decision.DetalleTecnico);
                     }
+                });
+
+                Ejecutar(resultados, "SQL: tras renovar, una entrada en papel cubierta por el plan anterior se acepta por el historial de pagos", () =>
+                {
+                    long id = IdSocio(adminCs, "Socio Historial");
+                    long idPlan = Escalar(adminCs, "SELECT TOP 1 id FROM dbo.Membresias WHERE nombre = N'Plan Mensual Base';");
+                    DateTime hoy = DateTime.MinValue;
+                    using (SqlConnection conn = new SqlConnection(adminCs))
+                    {
+                        conn.Open();
+                        using (SqlCommand cmd = new SqlCommand("SELECT CAST(CAST(SYSDATETIME() AS DATE) AS DATETIME);", conn)) hoy = (DateTime)cmd.ExecuteScalar();
+                    }
+                    using (SesionOperador.UsarContextoTemporal(opAdmin, relojUtc))
+                    {
+                        Miembro_Conexion caja = new Miembro_Conexion(adminCs);
+                        // Plan anterior pagado hace 40 días (vigente hasta hace ~10 días) y renovación hoy (ya vencido: reinicia hoy).
+                        if (!caja.RegistrarPagoIdempotente(new SolicitudCobro(id, idPlan, CobroReferencia.GenerarNueva(), hoy.AddDays(-40).AddHours(10), null)).Exitoso ||
+                            !caja.RegistrarPagoIdempotente(new SolicitudCobro(id, idPlan, CobroReferencia.GenerarNueva(), hoy.AddHours(9), null)).Exitoso)
+                            throw new Exception("No se pudieron registrar los pagos del escenario.");
+
+                        DateTime declarada = hoy.AddDays(-15).AddHours(10);
+                        using (SesionOperador.UsarContextoTemporal(opRecep, relojUtc))
+                        {
+                            ResultadoAcceso hoyHuella = puestoA.RegistrarPorHuella(id);
+                            if (!hoyHuella.Decision.PuedeAdmitir) throw new Exception("Tras renovar hoy debería admitir: " + hoyHuella.Decision.Estado);
+                        }
+                        ResultadoAcceso r = puestoCont.RegistrarCargaContingencia(id, declarada, declarada.AddHours(-2), declarada.AddHours(2), "Hoja de contingencia 3, línea 1");
+                        if (r.Decision.Estado != EstadoDecisionAcceso.Admitir || !r.AsistenciaRegistrada || r.RequiereRevision || !r.Decision.Motivo.Contains("historial de pagos"))
+                            throw new Exception("La entrada cubierta por el plan anterior no se aceptó por historial: " + r.Decision.Estado + " " + r.Decision.Motivo + " " + r.Decision.DetalleTecnico + " revisar=" + r.RequiereRevision);
+                    }
+                    long fila = Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.Asistencias WHERE IdMiembro = " + id + " AND Origen = N'CONTINGENCIA' AND RequiereRevision = 0;");
+                    if (fila != 1) throw new Exception("No quedó la entrada histórica sin revisión (" + fila + ").");
+                });
+
+                Ejecutar(resultados, "SQL: sin historial que confirme la vigencia, la entrada en papel se registra «a revisar» y se audita (no se pierde)", () =>
+                {
+                    long id = IdSocio(adminCs, "Socio Sin Historial");
+                    long idPlan = Escalar(adminCs, "SELECT TOP 1 id FROM dbo.Membresias WHERE nombre = N'Plan Mensual Base';");
+                    DateTime hoy = DateTime.MinValue;
+                    using (SqlConnection conn = new SqlConnection(adminCs))
+                    {
+                        conn.Open();
+                        using (SqlCommand cmd = new SqlCommand("SELECT CAST(CAST(SYSDATETIME() AS DATE) AS DATETIME);", conn)) hoy = (DateTime)cmd.ExecuteScalar();
+                    }
+                    using (SesionOperador.UsarContextoTemporal(opAdmin, relojUtc))
+                    {
+                        // Plan anterior asignado sin pago (alta/edición) y renovación hoy: el plan actual empieza hoy.
+                        if (!new Miembro_Conexion(adminCs).RegistrarPagoIdempotente(new SolicitudCobro(id, idPlan, CobroReferencia.GenerarNueva(), hoy.AddHours(9), null)).Exitoso)
+                            throw new Exception("No se pudo registrar la renovación del escenario.");
+                        DateTime declarada = hoy.AddDays(-15).AddHours(10);
+                        ResultadoAcceso r = puestoCont.RegistrarCargaContingencia(id, declarada, declarada.AddHours(-2), declarada.AddHours(2), "Hoja de contingencia 3, línea 2");
+                        if (!r.AsistenciaRegistrada || !r.RequiereRevision || r.Decision.PuedeAdmitir)
+                            throw new Exception("Se esperaba entrada registrada «a revisar»: registrada=" + r.AsistenciaRegistrada + ", revisar=" + r.RequiereRevision + ", " + r.Decision.Estado + " " + r.Decision.DetalleTecnico);
+                        if (PresentacionCargaHistorica.Describir(r).Titulo != "Entrada histórica registrada (a revisar)")
+                            throw new Exception("La presentación no indica «a revisar».");
+                    }
+                    long fila = Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.Asistencias WHERE IdMiembro = " + id + " AND Origen = N'CONTINGENCIA' AND RequiereRevision = 1;");
+                    long audit = Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'ASISTENCIA_CONTINGENCIA' AND detalle LIKE N'%SocioId=" + id + ";%Decision=PendienteInicio%Resultado=REGISTRADA%Revision=A_REVISAR%';");
+                    if (fila != 1 || audit != 1) throw new Exception("Fila a revisar=" + fila + ", auditoría=" + audit);
                 });
 
                 Ejecutar(resultados, "SQL: entrada manual sin sesión no toca SQL (AutorizacionException) y no deja filas", () =>
@@ -1230,6 +1477,28 @@ namespace Gym_System.Tests
             }
 
             return resultados;
+        }
+
+        private static TimeZoneInfo ZonaDelServidor(string cs)
+        {
+            DateTime local;
+            DateTime utc;
+            using (SqlConnection conn = new SqlConnection(cs))
+            {
+                conn.Open();
+                using (SqlCommand cmd = new SqlCommand("SELECT SYSDATETIME(), SYSUTCDATETIME();", conn))
+                using (SqlDataReader rd = cmd.ExecuteReader())
+                {
+                    rd.Read();
+                    local = rd.GetDateTime(0);
+                    utc = DateTime.SpecifyKind(rd.GetDateTime(1), DateTimeKind.Utc);
+                }
+            }
+            foreach (TimeZoneInfo z in new[] { TimeZoneInfo.Local, TimeZoneInfo.Utc })
+            {
+                if (Math.Abs((TimeZoneInfo.ConvertTimeFromUtc(utc, z) - local).TotalSeconds) < 90) return z;
+            }
+            throw new Exception("No se encontró una zona que coincida con la hora local del servidor SQL.");
         }
 
         private static long IdSocio(string cs, string nombre)
@@ -1498,24 +1767,28 @@ CREATE TABLE dbo.Asistencias (id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY, IdMi
     CONSTRAINT CK_Asistencias_Origen CHECK (Origen IN (N'HUELLA', N'MANUAL')),
     CONSTRAINT CK_Asistencias_ManualConOperador CHECK (Origen <> N'MANUAL' OR (OperadorId IS NOT NULL AND Motivo IS NOT NULL)),
     CONSTRAINT FK_Asistencias_Miembro FOREIGN KEY (IdMiembro) REFERENCES dbo.Miembros(id) ON DELETE SET NULL);
-INSERT INTO dbo.Asistencias (Origen, NombreSocioHistorico) VALUES (N'HUELLA', N'Entrada previa');
+INSERT INTO dbo.Asistencias (FechaHora, FechaUtc, Origen, NombreSocioHistorico) VALUES ('2026-11-01T04:00:00', '2026-11-01T10:00:00', N'HUELLA', N'Entrada previa');
 "@)
                 Invoke-SqlBatches -Connection $cleanConn -SqlScript $mig004Text
                 $upgradeOk = ([int](Invoke-SqlScalar -Connection $cleanConn -Sql @"
 SET NOCOUNT ON;
 DECLARE @ok INT = 0;
-IF COL_LENGTH(N'dbo.Asistencias', N'Origen') = 40 AND COL_LENGTH(N'dbo.Asistencias', N'FechaRegistroUtc') IS NOT NULL AND (SELECT COUNT(*) FROM dbo.Asistencias) = 1 SET @ok += 1;
+IF COL_LENGTH(N'dbo.Asistencias', N'Origen') = 40 AND COL_LENGTH(N'dbo.Asistencias', N'FechaRegistroUtc') IS NOT NULL AND COL_LENGTH(N'dbo.Asistencias', N'RequiereRevision') IS NOT NULL AND (SELECT COUNT(*) FROM dbo.Asistencias) = 1
+    AND EXISTS (SELECT 1 FROM dbo.Asistencias WHERE NombreSocioHistorico = N'Entrada previa' AND FechaRegistroUtc = '2026-11-01T10:00:00' AND FechaUtc = '2026-11-01T10:00:00' AND RequiereRevision = 0) SET @ok += 1;
 DECLARE @op BIGINT = (SELECT TOP 1 id FROM dbo.Operadores);
 IF @op IS NULL BEGIN INSERT INTO dbo.Operadores (usuario, nombreCompleto, rol, claveHash, claveSal) VALUES (N'admin.upg', N'Admin Upgrade', N'admin', N'H', N'S'); SET @op = SCOPE_IDENTITY(); END;
 BEGIN TRY INSERT INTO dbo.Asistencias (Origen, OperadorId, OperadorUsuario, Motivo, NombreSocioHistorico) VALUES (N'CONTINGENCIA', @op, N'admin.upg', N'Hoja de contingencia 1', N'Socio Upg'); SET @ok += 1; END TRY BEGIN CATCH END CATCH;
 BEGIN TRY INSERT INTO dbo.Asistencias (Origen, NombreSocioHistorico) VALUES (N'CONTINGENCIA', N'Sin operador'); END TRY BEGIN CATCH IF ERROR_NUMBER() = 547 SET @ok += 1; END CATCH;
 SELECT @ok;
 "@) -eq 3)
-                Assert-Check "SQL: 004 sobre una versión previa de la tabla amplía Origen a NVARCHAR(20), añade FechaRegistroUtc y CHECKs con CONTINGENCIA" $upgradeOk "Conserva filas; CONTINGENCIA con operador y motivo se acepta, sin operador se rechaza"
+                Assert-Check "SQL: 004 sobre una versión previa de la tabla amplía Origen, deriva FechaRegistroUtc de la fecha existente (no la de migración) y añade CHECKs con CONTINGENCIA" $upgradeOk "La fila previa conserva FechaUtc=FechaRegistroUtc=2026-11-01 10:00; CONTINGENCIA con operador y motivo se acepta, sin operador se rechaza"
 
-                [void](Invoke-SqlScalar -Connection $cleanConn -Sql "CREATE ROLE [rl_GymAppRuntime]; DROP TABLE dbo.Asistencias;")
+                # Doble ejecución sobre la tabla YA actualizada (sin borrarla), ahora con el rol existente.
+                [void](Invoke-SqlScalar -Connection $cleanConn -Sql "CREATE ROLE [rl_GymAppRuntime];")
                 Invoke-SqlBatches -Connection $cleanConn -SqlScript $mig004Text
                 Invoke-SqlBatches -Connection $cleanConn -SqlScript $mig004Text
+                $rerunOk = ([int](Invoke-SqlScalar -Connection $cleanConn -Sql "SELECT CASE WHEN (SELECT COUNT(*) FROM dbo.Asistencias) = 2 AND EXISTS (SELECT 1 FROM dbo.Asistencias WHERE NombreSocioHistorico = N'Entrada previa' AND FechaRegistroUtc = '2026-11-01T10:00:00') AND OBJECT_ID(N'dbo.usp_Asistencia_RegistrarContingencia', N'P') IS NOT NULL AND OBJECT_ID(N'dbo.TR_Asistencias_ContingenciaSoloPorProcedimiento', N'TR') IS NOT NULL AND EXISTS (SELECT 1 FROM sys.database_permissions WHERE major_id = OBJECT_ID(N'dbo.usp_Asistencia_RegistrarContingencia') AND grantee_principal_id = DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime') AND permission_name = N'EXECUTE' AND state = 'G') THEN 1 ELSE 0 END;") -eq 1)
+                Assert-Check "SQL: 004 dos veces más sobre la tabla actualizada es idempotente (filas y fechas intactas, procedimiento, trigger y EXECUTE)" $rerunOk "Comprobado sin borrar la tabla"
                 $permOk = ([int](Invoke-SqlScalar -Connection $cleanConn -Sql @"
 SELECT CASE WHEN OBJECT_ID(N'dbo.Asistencias', N'U') IS NOT NULL AND (
     SELECT COUNT(*) FROM sys.database_permissions p
@@ -1607,7 +1880,9 @@ INSERT INTO dbo.Miembros (nombre, estado, fechaRegistro, fechaInicio, fechaFin, 
     (N'Socio Cascada', N'Activo', '2026-01-01', DATEADD(DAY, -10, @Hoy), DATEADD(DAY, 20, @Hoy), @Plan),
     (N'Socio Sin Plan Con Fecha', N'Activo', '2026-01-01', DATEADD(DAY, -10, @Hoy), DATEADD(DAY, 20, @Hoy), NULL),
     (N'Socio Contingencia', N'Activo', '2026-01-01', DATEADD(DAY, -10, @Hoy), DATEADD(DAY, 20, @Hoy), @Plan),
-    (N'Socio Vencio Ayer', N'Activo', '2026-01-01', DATEADD(DAY, -31, @Hoy), DATEADD(DAY, -1, @Hoy), @Plan);
+    (N'Socio Vencio Ayer', N'Activo', '2026-01-01', DATEADD(DAY, -31, @Hoy), DATEADD(DAY, -1, @Hoy), @Plan),
+    (N'Socio Historial', N'Sin Membresía', '2026-01-01', NULL, NULL, NULL),
+    (N'Socio Sin Historial', N'Activo', '2026-01-01', DATEADD(DAY, -40, @Hoy), DATEADD(DAY, -10, @Hoy), @Plan);
 SELECT 1;
 "@)
 
@@ -1645,6 +1920,47 @@ SELECT CASE WHEN @Denegados = 2 AND @CascadaOk = 1 THEN 1 ELSE 0 END;
                 }
                 $modoAuth = if ($isIntegratedOnly) { "EXECUTE AS USER [$runtimeLogin] (LocalDB, solo Windows)" } else { "login SQL dedicado [$runtimeLogin]" }
                 Assert-Check "SQL: el login restringido inserta asistencia, recibe 229 en UPDATE/DELETE y la baja del socio aplica SET NULL" $rawOk "Verificado con $modoAuth"
+
+                # Hueco cerrado en servidor: el rol de la app no puede crear filas CONTINGENCIA sin el procedimiento que valida y audita.
+                $contRawSql = @"
+SET NOCOUNT ON;
+DECLARE @ok INT = 0;
+DECLARE @m BIGINT = (SELECT TOP 1 id FROM dbo.Miembros WHERE nombre = N'Socio Vigente');
+DECLARE @AuditAntes BIGINT = (SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones);
+BEGIN TRY
+    INSERT INTO dbo.Asistencias (IdMiembro, FechaHora, FechaUtc, Origen, OperadorId, OperadorUsuario, Motivo, NombreSocioHistorico)
+    VALUES (@m, DATEADD(HOUR, -2, SYSDATETIME()), DATEADD(HOUR, -2, SYSUTCDATETIME()), N'CONTINGENCIA', $adminOpId, N'admin.sql.asis', N'Insert directo sin auditoria', N'Socio Vigente');
+END TRY BEGIN CATCH IF ERROR_NUMBER() = 50099 SET @ok += 1; END CATCH;
+DECLARE @id BIGINT, @ya BIT, @fe DATETIME2(3);
+DECLARE @f DATETIME2(3) = DATEADD(HOUR, -2, SYSUTCDATETIME());
+DECLARE @i DATETIME2(3) = DATEADD(HOUR, -3, SYSUTCDATETIME());
+DECLARE @x DATETIME2(3) = DATEADD(HOUR, -1, SYSUTCDATETIME());
+DECLARE @fut DATETIME2(3) = DATEADD(MINUTE, 1, SYSUTCDATETIME());
+BEGIN TRY
+    EXEC dbo.usp_Asistencia_RegistrarContingencia @IdMiembro = @m, @FechaHora = @f, @FechaUtc = @f, @InicioLocal = @i, @FinLocal = @x, @InicioUtc = @i, @FinUtc = @x,
+        @VentanaSegundos = 300, @OperadorId = $recepOpId, @Motivo = N'Hoja de contingencia R', @NombreSocio = N'Socio Vigente', @Decision = N'Admitir', @RequiereRevision = 0,
+        @AsistenciaId = @id OUTPUT, @YaRegistrada = @ya OUTPUT, @FechaHoraExistente = @fe OUTPUT;
+END TRY BEGIN CATCH IF ERROR_NUMBER() = 50097 SET @ok += 1; END CATCH;
+BEGIN TRY
+    EXEC dbo.usp_Asistencia_RegistrarContingencia @IdMiembro = @m, @FechaHora = @fut, @FechaUtc = @fut, @InicioLocal = @i, @FinLocal = @fut, @InicioUtc = @i, @FinUtc = @fut,
+        @VentanaSegundos = 300, @OperadorId = $adminOpId, @Motivo = N'Hoja de contingencia F', @NombreSocio = N'Socio Vigente', @Decision = N'Admitir', @RequiereRevision = 0,
+        @AsistenciaId = @id OUTPUT, @YaRegistrada = @ya OUTPUT, @FechaHoraExistente = @fe OUTPUT;
+END TRY BEGIN CATCH IF ERROR_NUMBER() = 50094 SET @ok += 1; END CATCH;
+IF NOT EXISTS (SELECT 1 FROM dbo.Asistencias WHERE Origen = N'CONTINGENCIA') AND (SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones) = @AuditAntes SET @ok += 1;
+SELECT @ok;
+"@
+                $contOk = $false
+                if (-not $isIntegratedOnly) {
+                    $rtConn2 = New-Object System.Data.SqlClient.SqlConnection($runtimeDbBuilder.ConnectionString)
+                    $rtConn2.Open()
+                    try { $contOk = ([int](Invoke-SqlScalar -Connection $rtConn2 -Sql $contRawSql) -eq 4) } finally { $rtConn2.Close(); $rtConn2.Dispose() }
+                } else {
+                    $contOk = ([int](Invoke-SqlScalar -Connection $adminConn -Sql "EXECUTE AS USER = N'$runtimeLogin';`n$contRawSql`nREVERT;") -eq 4)
+                }
+                Assert-Check "SQL: con el login restringido, el INSERT directo de una fila CONTINGENCIA falla (50099) y el procedimiento rechaza operador no admin (50097) y hora futura (50094)" $contOk "Verificado con $modoAuth; sin filas CONTINGENCIA ni auditoría parcial"
+
+                $execOk = ([int](Invoke-SqlScalar -Connection $adminConn -Sql "SELECT CASE WHEN EXISTS (SELECT 1 FROM sys.database_permissions WHERE major_id = OBJECT_ID(N'dbo.usp_Asistencia_RegistrarContingencia') AND grantee_principal_id = DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime') AND permission_name = N'EXECUTE' AND state = 'G') THEN 1 ELSE 0 END;") -eq 1)
+                Assert-Check "SQL: Configure-SqlLeastPrivilege.sql concede EXECUTE del procedimiento de contingencia a rl_GymAppRuntime" $execOk "GRANT EXECUTE presente"
             } finally {
                 $adminConn.Close()
                 $adminConn.Dispose()
