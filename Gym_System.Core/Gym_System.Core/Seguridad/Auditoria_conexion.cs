@@ -171,14 +171,17 @@ namespace Gym_System.Core
                         FROM dbo.AuditoriaArchivoTrimestral AS a
                         WHERE a.trimestre = o.trimestre
                           AND o.id <= a.hastaAuditoriaId
-                          AND o.fechaUtc <= a.archivadoUtc
+                          AND o.operacion <> N'AUDITORIA_ARCHIVAR_TRIMESTRE'
                         ORDER BY a.hastaAuditoriaId ASC, a.id ASC
                     ) AS a
                     WHERE (@DesdeUtc IS NULL OR o.fechaUtc >= @DesdeUtc)
                       AND (@HastaUtc IS NULL OR o.fechaUtc < @HastaUtc)
                       AND (@Categoria IS NULL OR o.categoria = @Categoria)
                       AND (@Trimestre IS NULL OR o.trimestre = @Trimestre)
-                      AND (@IncluirArchivados = 1 OR a.archivadoUtc IS NULL)
+                      AND (
+                          @IncluirArchivados = 1
+                          OR (o.operacion <> N'AUDITORIA_ARCHIVAR_TRIMESTRE' AND a.archivadoUtc IS NULL)
+                      )
                     ORDER BY o.fechaUtc DESC, o.id DESC";
 
                 using (SqlCommand cmd = new SqlCommand(query, conn))
@@ -249,9 +252,9 @@ namespace Gym_System.Core
                         FROM dbo.AuditoriaArchivoTrimestral AS a
                         WHERE a.trimestre = o.trimestre
                           AND o.id <= a.hastaAuditoriaId
-                          AND o.fechaUtc <= a.archivadoUtc
                         ORDER BY a.hastaAuditoriaId ASC, a.id ASC
                     ) AS a
+                    WHERE o.operacion <> N'AUDITORIA_ARCHIVAR_TRIMESTRE'
                     GROUP BY o.trimestre
                     ORDER BY o.trimestre DESC";
 
@@ -278,9 +281,9 @@ namespace Gym_System.Core
         }
 
         /// <summary>
-        /// Inserta un corte inmutable en dbo.AuditoriaArchivoTrimestral (hastaAuditoriaId + archivadoUtc)
+        /// Inserta un corte inmutable en dbo.AuditoriaArchivoTrimestral por hastaAuditoriaId (MAX(id) del trimestre)
         /// y su evento de auditoría dentro de una misma transacción.
-        /// Nunca marca como revisados eventos posteriores al corte ni ejecuta UPDATE/DELETE sobre dbo.AuditoriaOperaciones.
+        /// Nunca marca como revisados eventos con id posterior al corte ni ejecuta UPDATE/DELETE sobre dbo.AuditoriaOperaciones.
         /// </summary>
         public int MarcarTrimestreArchivado(string trimestre, long adminOperadorId, DateTime archivadoUtc, EventoAuditoria eventoArchivo)
         {
@@ -313,10 +316,9 @@ namespace Gym_System.Core
                             SELECT
                                 COUNT_BIG(*) AS totalPendientes,
                                 ISNULL(MAX(id), 0) AS maxIdPendiente
-                            FROM dbo.AuditoriaOperaciones
+                            FROM dbo.AuditoriaOperaciones WITH (HOLDLOCK)
                             WHERE trimestre = @Trimestre
                               AND id > @UltimoIdArchivado
-                              AND fechaUtc <= @ArchivadoUtc
                               AND operacion <> N'AUDITORIA_ARCHIVAR_TRIMESTRE'";
 
                         long totalEventos = 0;
@@ -325,7 +327,6 @@ namespace Gym_System.Core
                         {
                             cmdPendientes.Parameters.Add("@Trimestre", SqlDbType.Char, 7).Value = trimestre;
                             cmdPendientes.Parameters.Add("@UltimoIdArchivado", SqlDbType.BigInt).Value = ultimoIdArchivado;
-                            cmdPendientes.Parameters.Add("@ArchivadoUtc", SqlDbType.DateTime2).Value = archivadoUtc;
                             using (SqlDataReader reader = cmdPendientes.ExecuteReader())
                             {
                                 if (reader.Read())
@@ -370,7 +371,7 @@ namespace Gym_System.Core
                             cmdArchivo.Parameters.Add("@HastaAuditoriaId", SqlDbType.BigInt).Value = maxIdPendiente;
                             cmdArchivo.Parameters.Add("@TotalEventos", SqlDbType.BigInt).Value = totalEventos;
                             cmdArchivo.Parameters.Add("@Observacion", SqlDbType.NVarChar, 300).Value =
-                                "Revisión y archivado trimestral sin borrado automático (corte por id/fecha)";
+                                "Revisión y archivado trimestral sin borrado automático (corte por id)";
                             cmdArchivo.ExecuteNonQuery();
                         }
 

@@ -1,6 +1,9 @@
 ﻿[CmdletBinding()]
 param(
-    [string]$RepoRoot
+    [string]$RepoRoot,
+    [string]$SqlServerInstance = "",
+    [string]$DatabaseName = "",
+    [switch]$RequireSql
 )
 
 if ([string]::IsNullOrWhiteSpace($RepoRoot)) {
@@ -83,6 +86,15 @@ Assert-Check "Migración 002 transaccional, idempotente y con PBKDF2 >= 600k" (
     ($migrationText -match 'claveIteraciones\s*>=\s*600000')
 ) "Migración 002 atómica, idempotente, con auditoría append-only y >= 600,000 iteraciones"
 
+Assert-Check "Issue #30 #3: Migración 002 evita Msg 207 con SQL dinámico y rellena hastaAuditoriaId sin desmarcar revisiones previas" (
+    (-not ($migrationText -match 'DF_AuditoriaArchivoTrimestral_HastaId\s+DEFAULT\s*\(\s*0\s*\)')) -and
+    ($migrationText -match 'ADD\s+hastaAuditoriaId\s+BIGINT\s+NULL') -and
+    ($migrationText -match 'EXEC\s+sp_executesql[\s\S]*?MAX\s*\(\s*o\.id\s*\)[\s\S]*?o\.fechaUtc\s*<=\s*a\.archivadoUtc') -and
+    ($migrationText -match 'EXEC\s+sp_executesql[\s\S]*?ALTER\s+COLUMN\s+hastaAuditoriaId\s+BIGINT\s+NOT\s+NULL') -and
+    ($migrationText -match 'EXEC\s+sp_executesql[\s\S]*?CK_AuditoriaArchivoTrimestral_HastaIdNoNegativo[\s\S]*?CHECK\s*\(\s*hastaAuditoriaId\s*>=\s*0\s*\)') -and
+    ($migrationText -match 'EXEC\s+sp_executesql[\s\S]*?CREATE\s+INDEX\s+IX_AuditoriaArchivoTrimestral_Trimestre_HastaId')
+) "Migración 002 agrega hastaAuditoriaId en SQL dinámico (sin Msg 207/1911) y rellena filas existentes con MAX(o.id) donde fechaUtc <= archivadoUtc"
+
 Assert-Check "Bloqueante #8: FK_ExcepcionesAcceso_Miembro usa ON DELETE SET NULL" (
     ($migrationText -match 'FK_ExcepcionesAcceso_Miembro[\s\S]*?ON\s+DELETE\s+SET\s+NULL') -and
     ($schemaText -match 'FK_ExcepcionesAcceso_Miembro[\s\S]*?ON\s+DELETE\s+SET\s+NULL') -and
@@ -99,16 +111,44 @@ Assert-Check "Auditoría append-only: sin UPDATE ni DELETE sobre dbo.AuditoriaOp
     (-not ($schemaText -match '(UPDATE|DELETE\s+FROM)\s+(dbo\.)?AuditoriaOperaciones'))
 ) "Retención trimestral append-only en dbo.AuditoriaArchivoTrimestral"
 
+$leastPrivNoComments = [System.Text.RegularExpressions.Regex]::Replace(
+    [System.Text.RegularExpressions.Regex]::Replace($leastPrivText, '/\*[\s\S]*?\*/', ''),
+    '--[^\r\n]*',
+    ''
+)
+$denyDbMatches = [System.Text.RegularExpressions.Regex]::Matches(
+    $leastPrivNoComments,
+    '(?is)\bDENY\b(?<perms>[^;]+?)\bTO\b'
+)
+$tieneDenyPeligrosoEnBd = $false
+foreach ($m in $denyDbMatches) {
+    $permsPart = $m.Groups['perms'].Value
+    # Solo inspeccionar DENYs a nivel de base de datos (sin cláusula ON <objeto>)
+    if ($permsPart -notmatch '(?i)\bON\b') {
+        if ($permsPart -match '(?i)\b(CONTROL|CONNECT|SELECT|INSERT)\b') {
+            $tieneDenyPeligrosoEnBd = $true
+        }
+    }
+}
+
 Assert-Check "Script Configure-SqlLeastPrivilege.sql deniega UPDATE/DELETE en auditoría, usa DDL válidos y falla cerrado" (
-    ($leastPrivText -match '\$\(AppSqlUser\)') -and
-    ($leastPrivText -match 'RAISERROR') -and
-    ($leastPrivText -match 'DENY\s+UPDATE,\s*DELETE\s+ON\s+dbo\.AuditoriaOperaciones') -and
-    ($leastPrivText -match 'DENY\s+UPDATE,\s*DELETE\s+ON\s+dbo\.AuditoriaArchivoTrimestral') -and
-    ($leastPrivText -match 'DENY\s+DELETE\s+ON\s+dbo\.Operadores') -and
-    (-not ($leastPrivText -match 'DENY[\s\S]{0,80}\bDROP\b')) -and
-    ($leastPrivText -match 'DENY\s+ALTER') -and
-    ($leastPrivText -match '\bCONTROL\b')
-) "Login SQL dedicado sin UPDATE/DELETE en auditoría, sin DENY DROP inválido y con revocación de roles amplios"
+    ($leastPrivNoComments -match '\$\(AppSqlUser\)') -and
+    ($leastPrivNoComments -match 'RAISERROR') -and
+    ($leastPrivNoComments -match 'DENY\s+UPDATE,\s*DELETE\s+ON\s+dbo\.AuditoriaOperaciones') -and
+    ($leastPrivNoComments -match 'DENY\s+UPDATE,\s*DELETE\s+ON\s+dbo\.AuditoriaArchivoTrimestral') -and
+    ($leastPrivNoComments -match 'DENY\s+DELETE\s+ON\s+dbo\.Operadores') -and
+    ($leastPrivNoComments -match 'DENY\s+DELETE\s+ON\s+dbo\.Membresias') -and
+    (-not ($leastPrivNoComments -match 'DENY[\s\S]{0,80}\bDROP\b')) -and
+    ($leastPrivNoComments -match 'DENY\s+ALTER') -and
+    ($leastPrivNoComments -match '\bCREATE\s+TABLE\b') -and
+    ($leastPrivNoComments -match '\bTAKE\s+OWNERSHIP\b')
+) "Login SQL dedicado sin UPDATE/DELETE en auditoría, sin DELETE en Operadores/Membresias, sin DENY DROP inválido y con revocación de roles amplios"
+
+Assert-Check "Issue #30 #1: Configure-SqlLeastPrivilege.sql NO incluye DENY CONTROL ni DENY CONNECT a nivel de base" (
+    (-not $tieneDenyPeligrosoEnBd) -and
+    ($leastPrivNoComments -match 'REVOKE\s+CONTROL\s+FROM\s+\[rl_GymAppRuntime\]') -and
+    ($leastPrivNoComments -match 'GRANT\s+CONNECT\s+TO')
+) "El rol [rl_GymAppRuntime] no tiene DENY CONTROL/CONNECT/SELECT/INSERT a nivel de base y conserva CONNECT operativo"
 
 $deployDocText = Get-Content -LiteralPath (Join-Path $RepoRoot "Docs\DEPLOYMENT.md") -Raw
 Assert-Check "Sol r2 #2: Docs/DEPLOYMENT.md no concede db_datawriter y documenta rl_GymAppRuntime + revocación" (
@@ -143,19 +183,23 @@ Assert-Check "Login antes de MainWindow y mensaje claro ante BD no migrada" (
 ) "App exige LoginWindow antes de MainWindow y LoginWindow informa claramente si falta migración 002"
 
 $registroFormsCsPath = Join-Path $RepoRoot "Sistema_Gimnasio\Seguridad\RegistroFormulariosAbiertos.cs"
+$registroFormsCs = if (Test-Path -LiteralPath $registroFormsCsPath) { Get-Content -LiteralPath $registroFormsCsPath -Raw } else { "" }
 $formAgregarCs = Get-Content -LiteralPath (Join-Path $RepoRoot "Sistema_Gimnasio\FormAgregar.cs") -Raw
 $formEditarCs = Get-Content -LiteralPath (Join-Path $RepoRoot "Sistema_Gimnasio\FormEditar.cs") -Raw
 $visitasViewCs = Get-Content -LiteralPath (Join-Path $RepoRoot "Sistema_Gimnasio\VisitasView.xaml.cs") -Raw
 
-Assert-Check "Bloqueante #3 y Sol r2 #3 (UI): MonitorInactividad no renueva sesión vencida y MainWindow cierra ventanas WPF y diálogos WinForms" (
+Assert-Check "Bloqueante #3, Sol r2 #3 e Issue #30 #2 (UI): MonitorInactividad no renueva sesión vencida, oculta/cierra ShowDialog() y difiere login" (
     ($monitorCs -match 'if\s*\(\s*!SesionOperador\.RegistrarActividad') -and
     ($mainCs -match 'CerrarVentanasSecundariasAbiertas') -and
     ($mainCs -match 'Application\.Current\.Windows') -and
+    ($mainCs -match 'Dispatcher\.BeginInvoke\s*\(') -and
     (Test-Path -LiteralPath $registroFormsCsPath) -and
+    ($registroFormsCs -match 'formulario\.Visible\s*=\s*false') -and
+    ($registroFormsCs -match 'formulario\.Hide\s*\(') -and
     ($mainCs -match 'RegistroFormulariosAbiertos\.CerrarTodos\s*\(') -and
     ($formAgregarCs -match 'RegistroFormulariosAbiertos\.Registrar\s*\(') -and
     ($formEditarCs -match 'RegistroFormulariosAbiertos\.Registrar\s*\(')
-) "MonitorInactividad dispara bloqueo si ya venció y MainWindow cierra ventanas WPF y FormAgregar/FormEditar al bloquear"
+) "MonitorInactividad dispara bloqueo si ya venció; RegistroFormulariosAbiertos oculta/cierra diálogos ShowDialog() y MainWindow difiere LoginWindow con BeginInvoke"
 
 Assert-Check "Sol r2 #4 y #5 (UI): VisitasView conserva formulario ante fallo SQL en autorización y MiembrosView protege ActualizarEstados" (
     ($visitasViewCs -match 'catch\s*\(\s*Exception\s+ex\s*\)') -and
@@ -177,16 +221,20 @@ $visConnText = Get-Content -LiteralPath (Join-Path $RepoRoot "Gym_System.Core\Gy
 $miemConnText = Get-Content -LiteralPath (Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core\Miembros_Conexion.cs") -Raw
 $excConnText = Get-Content -LiteralPath (Join-Path $seguridadDir "ExcepcionesAcceso.cs") -Raw
 
-Assert-Check "Auditoria_conexion estrictamente append-only con corte por hastaAuditoriaId y fecha (Sol r2 #6)" (
+Assert-Check "Auditoria_conexion append-only con corte consistente por id y exclusión de evento de archivo (Sol r2 #6 / Issue #30 #4)" (
     (-not ($auditoriaConnText -match 'UPDATE\s+dbo\.Auditoria')) -and
     (-not ($auditoriaConnText -match 'DELETE\s+FROM\s+dbo\.Auditoria')) -and
     ($auditoriaConnText -match 'INSERT\s+INTO\s+dbo\.AuditoriaArchivoTrimestral') -and
     ($auditoriaConnText -match 'o\.id\s*<=\s*a\.hastaAuditoriaId') -and
-    ($auditoriaConnText -match 'o\.fechaUtc\s*<=\s*a\.archivadoUtc') -and
+    (-not ($auditoriaConnText -match 'o\.fechaUtc\s*<=\s*a\.archivadoUtc')) -and
+    (-not ($auditoriaConnText -match 'fechaUtc\s*<=\s*@ArchivadoUtc')) -and
+    ($auditoriaConnText -match "WHERE\s+o\.operacion\s*<>\s*N'AUDITORIA_ARCHIVAR_TRIMESTRE'") -and
+    ($auditoriaConnText -match "o\.operacion\s*<>\s*N'AUDITORIA_ARCHIVAR_TRIMESTRE'\s+AND\s+a\.archivadoUtc\s+IS\s+NULL") -and
+    ($auditoriaConnText -match "AND\s+id\s*>\s*@UltimoIdArchivado[\s\S]{0,120}AND\s+operacion\s*<>\s*N'AUDITORIA_ARCHIVAR_TRIMESTRE'") -and
     ($migrationText -match 'hastaAuditoriaId\s+BIGINT\s+NOT\s+NULL') -and
     ($schemaText -match 'hastaAuditoriaId\s+BIGINT\s+NOT\s+NULL') -and
     (-not ($schemaText -match 'UQ_AuditoriaArchivoTrimestral_Trimestre'))
-) "Auditoria_conexion y esquema SQL usan corte por hastaAuditoriaId + archivadoUtc sin UPDATE/DELETE ni bloqueo de revisiones posteriores"
+) "Auditoria_conexion usa corte consistente solo por id (sin filtrar fechaUtc <= archivadoUtc) y excluye AUDITORIA_ARCHIVAR_TRIMESTRE de pendientes en resumen y selección"
 
 Assert-Check "Sol r2 #5 (SQL): ActualizarEstadosMasivo audita atómicamente operador y filas afectadas" (
     ($miemConnText -match 'ActualizarEstadosMasivo[\s\S]*?BeginTransaction\s*\([\s\S]*?SocioActualizarEstadosMasivo[\s\S]*?FilasActualizadas[\s\S]*?Auditoria\.RegistrarEnTransaccion')
@@ -316,8 +364,13 @@ namespace Gym_System.Tests
 
         private CorteArchivo ResolverCorte(EventoAuditoria e)
         {
+            if (e.Operacion == OperacionAuditoria.AuditoriaArchivarTrimestre)
+            {
+                return null;
+            }
+
             return _cortes
-                .Where(c => c.Trimestre == e.Trimestre && e.Id <= c.HastaAuditoriaId && e.FechaUtc <= c.ArchivadoUtc)
+                .Where(c => c.Trimestre == e.Trimestre && e.Id <= c.HastaAuditoriaId)
                 .OrderBy(c => c.HastaAuditoriaId)
                 .FirstOrDefault();
         }
@@ -359,7 +412,10 @@ namespace Gym_System.Tests
                 if (hastaUtc.HasValue) q = q.Where(e => e.FechaUtc < hastaUtc.Value);
                 if (!string.IsNullOrWhiteSpace(categoria)) q = q.Where(e => e.Categoria == categoria);
                 if (!string.IsNullOrWhiteSpace(trimestre)) q = q.Where(e => e.Trimestre == trimestre);
-                if (!incluirArchivados) q = q.Where(e => !e.ArchivadoUtc.HasValue);
+                if (!incluirArchivados)
+                {
+                    q = q.Where(e => e.Operacion != OperacionAuditoria.AuditoriaArchivarTrimestre && !e.ArchivadoUtc.HasValue);
+                }
                 return q.OrderByDescending(e => e.FechaUtc).ThenByDescending(e => e.Id).Take(limite).ToList();
             }
         }
@@ -369,13 +425,18 @@ namespace Gym_System.Tests
             lock (_sync)
             {
                 return Eventos
+                    .Where(e => e.Operacion != OperacionAuditoria.AuditoriaArchivarTrimestre)
                     .GroupBy(e => e.Trimestre)
                     .OrderByDescending(g => g.Key)
                     .Select(g =>
                     {
                         long total = g.LongCount();
                         long archivados = g.LongCount(e => ResolverCorte(e) != null);
-                        DateTime? ultima = _cortes.Where(c => c.Trimestre == g.Key).Select(c => (DateTime?)c.ArchivadoUtc).Max();
+                        DateTime? ultima = g
+                            .Select(e => ResolverCorte(e))
+                            .Where(c => c != null)
+                            .Select(c => (DateTime?)c.ArchivadoUtc)
+                            .Max();
                         return new ResumenTrimestreAuditoria
                         {
                             Trimestre = g.Key,
@@ -403,7 +464,6 @@ namespace Gym_System.Tests
                     .Where(e =>
                         e.Trimestre == trimestre &&
                         e.Id > ultimoId &&
-                        e.FechaUtc <= archivadoUtc &&
                         e.Operacion != OperacionAuditoria.AuditoriaArchivarTrimestre)
                     .ToList();
 
@@ -1039,10 +1099,86 @@ namespace Gym_System.Tests
                     fallos.Add("Sol r2 #6: primer corte de archivo 2026-Q3 no archivó eventos previos.");
                 }
 
+                // Issue #30 #4: inmediatamente tras archivar, el propio evento AUDITORIA_ARCHIVAR_TRIMESTRE NO debe contar como pendiente
+                ResumenTrimestreAuditoria resumenTrasCorte1 = Auditoria.ObtenerResumenTrimestral().FirstOrDefault(r => r.Trimestre == "2026-Q3");
+                if (resumenTrasCorte1 == null || resumenTrasCorte1.EventosPendientesArchivo != 0)
+                {
+                    fallos.Add("Issue #30 #4: el evento AUDITORIA_ARCHIVAR_TRIMESTRE contó como pendiente en el resumen de 2026-Q3 (pendientes=" + (resumenTrasCorte1 != null ? resumenTrasCorte1.EventosPendientesArchivo.ToString() : "null") + ").");
+                }
+                List<EventoAuditoria> activosTrasCorte1 = Auditoria.Consultar(trimestre: "2026-Q3", incluirArchivados: false);
+                if (activosTrasCorte1.Count != 0)
+                {
+                    fallos.Add("Issue #30 #4: Consultar(incluirArchivados: false) devolvió " + activosTrasCorte1.Count + " evento(s) tras archivar 2026-Q3 (incluyendo el evento de archivo).");
+                }
+
                 int reArchivadoInmediatoQ3 = Auditoria.ArchivarTrimestre("2026-Q3", fechaCorteQ3.AddMinutes(2));
                 if (reArchivadoInmediatoQ3 != 0)
                 {
                     fallos.Add("Sol r2 #6: re-archivar 2026-Q3 sin nuevos eventos no fue idempotente (devolvió " + reArchivadoInmediatoQ3 + ").");
+                }
+
+                // --- Issue #30 #4: Prueba con ids/fechas desordenados (relojes desfasados entre estaciones) ---
+                // Evento 1 tiene id menor pero fechaUtc POSTERIOR al instante de archivo (reloj adelantado +5 min).
+                // Evento 2 tiene id mayor y fechaUtc ANTERIOR al instante de archivo.
+                // Con el corte consistente solo por id, ambos deben archivarse sin quedar ninguno huérfano.
+                DateTime baseQ1 = new DateTime(2026, 2, 15, 16, 0, 0, DateTimeKind.Utc);
+                EventoAuditoria q1RelojAdelantado = Auditoria.Registrar(
+                    CategoriaAuditoria.Cobro,
+                    OperacionAuditoria.CobroPlan,
+                    "Pago",
+                    201,
+                    null,
+                    "Cobro con reloj adelantado (+5 min)",
+                    ResultadoAuditoria.Exitoso,
+                    baseQ1.AddMinutes(5));
+                EventoAuditoria q1RelojNormal = Auditoria.Registrar(
+                    CategoriaAuditoria.Cobro,
+                    OperacionAuditoria.CobroVisita,
+                    "Visita",
+                    202,
+                    null,
+                    "Cobro con reloj normal",
+                    ResultadoAuditoria.Exitoso,
+                    baseQ1);
+
+                if (q1RelojAdelantado.Id >= q1RelojNormal.Id || q1RelojAdelantado.FechaUtc <= q1RelojNormal.FechaUtc)
+                {
+                    fallos.Add("Issue #30 #4: no se pudo construir escenario con ids y fechas desordenados.");
+                }
+
+                int archivadosQ1Corte1 = Auditoria.ArchivarTrimestre("2026-Q1", baseQ1.AddMinutes(1));
+                ResumenTrimestreAuditoria resumenQ1Corte1 = Auditoria.ObtenerResumenTrimestral().FirstOrDefault(r => r.Trimestre == "2026-Q1");
+                List<EventoAuditoria> activosQ1Corte1 = Auditoria.Consultar(trimestre: "2026-Q1", incluirArchivados: false);
+                if (archivadosQ1Corte1 != 2 || resumenQ1Corte1 == null || resumenQ1Corte1.EventosArchivados != 2 || resumenQ1Corte1.EventosPendientesArchivo != 0 || activosQ1Corte1.Count != 0)
+                {
+                    fallos.Add("Issue #30 #4: corte con ids/fechas desordenados dejó cobro huérfano o contó evento de archivo como pendiente (archivados=" + archivadosQ1Corte1 + ", resumenPend=" + (resumenQ1Corte1 != null ? resumenQ1Corte1.EventosPendientesArchivo.ToString() : "null") + ", activos=" + activosQ1Corte1.Count + ").");
+                }
+
+                // Evento 3 llega DESPUÉS del archivo (id mayor), pero con reloj atrasado (-10 min respecto al corte):
+                // DEBE quedar pendiente en resumen y selección, y archivarse en el siguiente corte.
+                EventoAuditoria q1PosteriorRelojAtrasado = Auditoria.Registrar(
+                    CategoriaAuditoria.Cobro,
+                    OperacionAuditoria.CobroPlan,
+                    "Pago",
+                    203,
+                    null,
+                    "Cobro posterior al corte con reloj atrasado (-10 min)",
+                    ResultadoAuditoria.Exitoso,
+                    baseQ1.AddMinutes(-10));
+
+                ResumenTrimestreAuditoria resumenQ1Pend = Auditoria.ObtenerResumenTrimestral().FirstOrDefault(r => r.Trimestre == "2026-Q1");
+                List<EventoAuditoria> activosQ1Pend = Auditoria.Consultar(trimestre: "2026-Q1", incluirArchivados: false);
+                if (resumenQ1Pend == null || resumenQ1Pend.EventosPendientesArchivo != 1 || resumenQ1Pend.EventosArchivados != 2 ||
+                    activosQ1Pend.Count != 1 || activosQ1Pend[0].Id != q1PosteriorRelojAtrasado.Id)
+                {
+                    fallos.Add("Issue #30 #4: cobro posterior con id mayor y fecha anterior al corte no apareció como único pendiente.");
+                }
+
+                int archivadosQ1Corte2 = Auditoria.ArchivarTrimestre("2026-Q1", baseQ1.AddMinutes(2));
+                ResumenTrimestreAuditoria resumenQ1Final = Auditoria.ObtenerResumenTrimestral().FirstOrDefault(r => r.Trimestre == "2026-Q1");
+                if (archivadosQ1Corte2 != 1 || resumenQ1Final == null || resumenQ1Final.EventosPendientesArchivo != 0 || resumenQ1Final.EventosArchivados != 3)
+                {
+                    fallos.Add("Issue #30 #4: el segundo corte en 2026-Q1 no archivó exactamente el evento tardío con reloj atrasado (archivados=" + archivadosQ1Corte2 + ").");
                 }
 
                 // Cobro posterior dentro del MISMO trimestre 2026-Q3 (5 min después, misma sesión vigente): NO debe quedar marcado como revisado/archivado
@@ -1187,9 +1323,9 @@ if ($null -ne $compiledAssembly) {
 }
 
 # ---------------------------------------------------------
-# 3. Prueba en tiempo de ejecución de cierre de formularios WinForms (Sol r2 #3)
+# 3. Prueba en tiempo de ejecución de cierre de formularios WinForms modales con ShowDialog() (Sol r2 #3 / Issue #30 #2)
 # ---------------------------------------------------------
-Write-Host "`n--- Sección 3: Cierre de Formularios WinForms al Bloquear (Sol r2 #3) ---" -ForegroundColor Yellow
+Write-Host "`n--- Sección 3: Cierre de Formularios WinForms Modales (ShowDialog) al Bloquear ---" -ForegroundColor Yellow
 
 if ($cscExe -and (Test-Path -LiteralPath $registroFormsCsPath)) {
     $wfTempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("WinFormsLockTests_" + [System.Guid]::NewGuid().ToString("N"))
@@ -1201,6 +1337,7 @@ using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Windows.Forms;
+using System.Windows.Threading;
 using Sistema_Gimnasio.Seguridad;
 
 namespace Gym_System.Tests
@@ -1216,41 +1353,35 @@ namespace Gym_System.Tests
             {
                 try
                 {
-                    Form formAgregarSim = new Form { Text = "FormAgregarSim", ShowInTaskbar = false, Opacity = 0 };
-                    Form formEditarSim = new Form { Text = "FormEditarSim", ShowInTaskbar = false, Opacity = 0 };
-
-                    bool cerradoAgregar = false;
-                    bool cerradoEditar = false;
-                    formAgregarSim.FormClosed += (s, e) => cerradoAgregar = true;
-                    formEditarSim.FormClosed += (s, e) => cerradoEditar = true;
-
-                    RegistroFormulariosAbiertos.Registrar(formAgregarSim);
-                    RegistroFormulariosAbiertos.Registrar(formEditarSim);
-                    formAgregarSim.Show();
-                    formEditarSim.Show();
-
-                    if (RegistroFormulariosAbiertos.CantidadRegistrados != 2)
-                    {
-                        fallos.Add("Se esperaban 2 formularios WinForms registrados y hubo " + RegistroFormulariosAbiertos.CantidadRegistrados + ".");
-                    }
-
-                    int cerrados = RegistroFormulariosAbiertos.CerrarTodos();
-                    Application.DoEvents();
-
-                    if (cerrados < 2 || !cerradoAgregar || !cerradoEditar || RegistroFormulariosAbiertos.CantidadRegistrados != 0)
-                    {
-                        fallos.Add("CerrarTodos no cerró todos los formularios WinForms registrados (cerrados=" + cerrados + ", agregar=" + cerradoAgregar + ", editar=" + cerradoEditar + ", restantes=" + RegistroFormulariosAbiertos.CantidadRegistrados + ").");
-                    }
+                    ProbarModalShowDialog("FormEditarSim", probarLoginDiferido: false, fallos: fallos);
+                    ProbarModalShowDialog("FormAgregarSim", probarLoginDiferido: true, fallos: fallos);
                 }
                 catch (Exception ex)
                 {
                     errorSta = ex;
                 }
+                finally
+                {
+                    try
+                    {
+                        Dispatcher current = Dispatcher.FromThread(Thread.CurrentThread);
+                        if (current != null && !current.HasShutdownStarted && !current.HasShutdownFinished)
+                        {
+                            current.InvokeShutdown();
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
             });
 
             sta.SetApartmentState(ApartmentState.STA);
             sta.Start();
-            sta.Join();
+            if (!sta.Join(15000))
+            {
+                fallos.Add("Timeout (15s) en prueba STA WinForms con ShowDialog().");
+            }
 
             if (errorSta != null)
             {
@@ -1259,24 +1390,443 @@ namespace Gym_System.Tests
 
             return fallos;
         }
+
+        private static void ProbarModalShowDialog(string nombre, bool probarLoginDiferido, List<string> fallos)
+        {
+            using (Form formSim = new Form
+            {
+                Text = nombre,
+                ShowInTaskbar = false,
+                Opacity = 0,
+                StartPosition = FormStartPosition.Manual,
+                Left = -2000,
+                Top = -2000,
+                Width = 200,
+                Height = 120
+            })
+            using (System.Windows.Forms.Timer timerBloqueo = new System.Windows.Forms.Timer { Interval = 50 })
+            using (System.Windows.Forms.Timer timerWatchdog = new System.Windows.Forms.Timer { Interval = 5000 })
+            {
+                bool eraModal = false;
+                bool eraVisibleAntes = false;
+                int registradosAntes = 0;
+                int cerrados = 0;
+                bool visibleDespuesDeCerrar = true;
+                bool cerradoEvento = false;
+                bool showDialogTermino = false;
+                bool loginEjecutado = false;
+                bool showDialogYaTerminoAlAbrirLogin = false;
+                bool visibleAlAbrirLogin = true;
+
+                formSim.FormClosed += (s, e) => cerradoEvento = true;
+                RegistroFormulariosAbiertos.Registrar(formSim);
+
+                timerBloqueo.Tick += (s, e) =>
+                {
+                    timerBloqueo.Stop();
+                    eraModal = formSim.Modal;
+                    eraVisibleAntes = formSim.Visible;
+                    registradosAntes = RegistroFormulariosAbiertos.CantidadRegistrados;
+
+                    cerrados = RegistroFormulariosAbiertos.CerrarTodos();
+                    visibleDespuesDeCerrar = !formSim.IsDisposed && formSim.Visible;
+
+                    if (probarLoginDiferido)
+                    {
+                        Dispatcher.CurrentDispatcher.BeginInvoke(
+                            DispatcherPriority.Normal,
+                            new Action(() =>
+                            {
+                                loginEjecutado = true;
+                                showDialogYaTerminoAlAbrirLogin = showDialogTermino;
+                                visibleAlAbrirLogin = !formSim.IsDisposed && formSim.Visible;
+                            }));
+                    }
+                };
+
+                timerWatchdog.Tick += (s, e) =>
+                {
+                    timerWatchdog.Stop();
+                    if (!formSim.IsDisposed)
+                    {
+                        formSim.DialogResult = DialogResult.Abort;
+                        formSim.Visible = false;
+                        formSim.Close();
+                    }
+                };
+
+                formSim.Shown += (s, e) =>
+                {
+                    timerWatchdog.Start();
+                    timerBloqueo.Start();
+                };
+
+                DialogResult resultado = formSim.ShowDialog();
+                showDialogTermino = true;
+                timerBloqueo.Stop();
+                timerWatchdog.Stop();
+
+                if (probarLoginDiferido)
+                {
+                    DispatcherFrame frame = new DispatcherFrame();
+                    Dispatcher.CurrentDispatcher.BeginInvoke(
+                        DispatcherPriority.Background,
+                        new Action(() => frame.Continue = false));
+                    Dispatcher.PushFrame(frame);
+                }
+
+                if (!eraModal || !eraVisibleAntes || registradosAntes != 1)
+                {
+                    fallos.Add(nombre + ": el diálogo no arrancó modal/visible/registrado (modal=" + eraModal + ", visibleAntes=" + eraVisibleAntes + ", registrados=" + registradosAntes + ").");
+                }
+
+                if (cerrados < 1 || visibleDespuesDeCerrar || resultado != DialogResult.Cancel || !cerradoEvento || RegistroFormulariosAbiertos.CantidadRegistrados != 0)
+                {
+                    fallos.Add(nombre + ": CerrarTodos no ocultó y cerró el diálogo ShowDialog() de inmediato (cerrados=" + cerrados + ", visibleDespues=" + visibleDespuesDeCerrar + ", resultado=" + resultado + ", closed=" + cerradoEvento + ", restantes=" + RegistroFormulariosAbiertos.CantidadRegistrados + ").");
+                }
+
+                if (probarLoginDiferido && (!loginEjecutado || !showDialogYaTerminoAlAbrirLogin || visibleAlAbrirLogin))
+                {
+                    fallos.Add(nombre + ": el login diferido con BeginInvoke no esperó a que ShowDialog() terminara con el formulario oculto (ejecutado=" + loginEjecutado + ", terminoAntes=" + showDialogYaTerminoAlAbrirLogin + ", visibleAlAbrirLogin=" + visibleAlAbrirLogin + ").");
+                }
+            }
+        }
     }
 }
 '@
     try {
+        Add-Type -AssemblyName WindowsBase
+        $windowsBasePath = [System.Windows.Threading.Dispatcher].Assembly.Location
         [System.IO.File]::WriteAllText($wfHarnessPath, $wfCode, (New-Object System.Text.UTF8Encoding($false)))
-        $wfOut = & $cscExe /nologo /target:library "/out:$wfDll" /r:System.dll /r:System.Windows.Forms.dll "$registroFormsCsPath" "$wfHarnessPath" 2>&1
+        $wfOut = & $cscExe /nologo /target:library "/out:$wfDll" /r:System.dll /r:System.Windows.Forms.dll "/r:$windowsBasePath" "$registroFormsCsPath" "$wfHarnessPath" 2>&1
         if (Test-Path -LiteralPath $wfDll) {
             $wfAsm = [System.Reflection.Assembly]::Load([System.IO.File]::ReadAllBytes($wfDll))
             $wfFallos = $wfAsm.GetType("Gym_System.Tests.WinFormsLockRunner").GetMethod("Ejecutar").Invoke($null, $null)
-            Assert-Check "Sol r2 #3: RegistroFormulariosAbiertos cierra diálogos WinForms al bloquear" ($wfFallos.Count -eq 0) `
-                $(if ($wfFallos.Count -eq 0) { "FormAgregar/FormEditar simulados se registraron y cerraron automáticamente con CerrarTodos()" } else { "Fallos: $($wfFallos -join ' | ')" })
+            Assert-Check "Sol r2 #3 / Issue #30 #2: RegistroFormulariosAbiertos oculta y cierra diálogos WinForms ShowDialog() antes del login" ($wfFallos.Count -eq 0) `
+                $(if ($wfFallos.Count -eq 0) { "FormEditar/FormAgregar simulados abiertos con ShowDialog() se ocultaron (Visible=false), devolvieron Cancel y permitieron login diferido con BeginInvoke" } else { "Fallos: $($wfFallos -join ' | ')" })
         } else {
-            Assert-Check "Sol r2 #3: Compilación de RegistroFormulariosAbiertos" $false "Error: $($wfOut -join '; ')"
+            Assert-Check "Sol r2 #3 / Issue #30 #2: Compilación de RegistroFormulariosAbiertos" $false "Error: $($wfOut -join '; ')"
         }
     } catch {
-        Assert-Check "Sol r2 #3: Prueba WinForms RegistroFormulariosAbiertos" $false "Excepción: $($_.Exception.Message)"
+        Assert-Check "Sol r2 #3 / Issue #30 #2: Prueba WinForms ShowDialog() RegistroFormulariosAbiertos" $false "Excepción: $($_.Exception.Message)"
     } finally {
         Remove-Item -LiteralPath $wfTempDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# ---------------------------------------------------------
+# 4. Prueba de integración opcional con SQL Server aislado (privilegios mínimos rl_GymAppRuntime)
+# ---------------------------------------------------------
+Write-Host "`n--- Sección 4: Prueba SQL Opcional (Conexión y Privilegios Mínimos de rl_GymAppRuntime) ---" -ForegroundColor Yellow
+
+if ([string]::IsNullOrWhiteSpace($SqlServerInstance)) {
+    if ($RequireSql) {
+        Assert-Check "Parámetro -SqlServerInstance requerido" $false "Se especificó -RequireSql pero falta -SqlServerInstance (ej. '.\SQLEXPRESS01')"
+    } else {
+        Write-Host "[SKIP] Prueba SQL de privilegios mínimos omitida (no se indicó -SqlServerInstance). Para ejecutarla en Windows con SQL Server:" -ForegroundColor DarkYellow
+        Write-Host "       powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-operadores-auditoria.ps1 -SqlServerInstance '.\SQLEXPRESS01' -RequireSql" -ForegroundColor DarkYellow
+    }
+} else {
+    $testDbName = if ([string]::IsNullOrWhiteSpace($DatabaseName)) {
+        "SistemaGimnasio_TestSeguridad_" + [System.Guid]::NewGuid().ToString("N").Substring(0, 8)
+    } else {
+        $DatabaseName.Trim()
+    }
+
+    if ($testDbName -ieq "SistemaGimnasio" -or $testDbName -ieq "[SistemaGimnasio]") {
+        Assert-Check "Guardrail de base aislada" $false "Prohibido ejecutar pruebas de integración sobre la base de producción 'SistemaGimnasio'."
+    } else {
+        $runtimeLogin = "GymAppRuntimeTest_" + [System.Guid]::NewGuid().ToString("N").Substring(0, 8)
+        $runtimePassword = "GymTest#2026!" + [System.Guid]::NewGuid().ToString("N").Substring(0, 8)
+
+        $masterConnBuilder = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
+        $masterConnBuilder["Data Source"] = $SqlServerInstance
+        $masterConnBuilder["Initial Catalog"] = "master"
+        $masterConnBuilder["Integrated Security"] = $true
+        $masterConnBuilder["Connect Timeout"] = 10
+
+        $testConnBuilder = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
+        $testConnBuilder["Data Source"] = $SqlServerInstance
+        $testConnBuilder["Initial Catalog"] = $testDbName
+        $testConnBuilder["Integrated Security"] = $true
+        $testConnBuilder["Connect Timeout"] = 10
+
+        $runtimeConnBuilder = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
+        $runtimeConnBuilder["Data Source"] = $SqlServerInstance
+        $runtimeConnBuilder["Initial Catalog"] = $testDbName
+        $runtimeConnBuilder["Integrated Security"] = $false
+        $runtimeConnBuilder["User ID"] = $runtimeLogin
+        $runtimeConnBuilder["Password"] = $runtimePassword
+        $runtimeConnBuilder["Connect Timeout"] = 10
+
+        $dbCreated = $false
+        $loginCreated = $false
+
+        try {
+            $masterConn = New-Object System.Data.SqlClient.SqlConnection($masterConnBuilder.ConnectionString)
+            $masterConn.Open()
+            try {
+                $cmdCreateDb = $masterConn.CreateCommand()
+                $cmdCreateDb.CommandText = "CREATE DATABASE [$testDbName];"
+                [void]$cmdCreateDb.ExecuteNonQuery()
+                $dbCreated = $true
+
+                $cmdCreateLogin = $masterConn.CreateCommand()
+                $cmdCreateLogin.CommandText = "CREATE LOGIN [$runtimeLogin] WITH PASSWORD = N'$runtimePassword', CHECK_POLICY = ON, CHECK_EXPIRATION = OFF;"
+                [void]$cmdCreateLogin.ExecuteNonQuery()
+                $loginCreated = $true
+            } finally {
+                $masterConn.Close()
+                $masterConn.Dispose()
+            }
+
+            $setupConn = New-Object System.Data.SqlClient.SqlConnection($testConnBuilder.ConnectionString)
+            $setupConn.Open()
+            try {
+                # Crear tablas base + aplicar migración 002 + aplicar Configure-SqlLeastPrivilege.sql
+                $cmdBase = $setupConn.CreateCommand()
+                $cmdBase.CommandText = @"
+CREATE TABLE dbo.Membresias (id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY, nombre NVARCHAR(100) NOT NULL, duracion INT NOT NULL, precio DECIMAL(10,2) NOT NULL, unidadDuracion NVARCHAR(20) NOT NULL, activa BIT NOT NULL DEFAULT (1), fechaRetiro DATETIME NULL);
+CREATE TABLE dbo.Miembros (id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY, nombre NVARCHAR(100) NOT NULL, telefono NVARCHAR(20) NULL, direccion NVARCHAR(200) NULL, edad INT NULL, estado NVARCHAR(20) NULL DEFAULT ('Activo'), fechaRegistro DATETIME NOT NULL, fechaInicio DATETIME NULL, fechaFin DATETIME NULL, idMembresia BIGINT NULL, huella NVARCHAR(MAX) NULL);
+CREATE TABLE dbo.Pagos (id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY, IdMembresia BIGINT NOT NULL, Fecha DATETIME NOT NULL, Monto DECIMAL(10,2) NOT NULL);
+CREATE TABLE dbo.Visitas (id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY, nombre NVARCHAR(100) NOT NULL, fecha DATETIME NOT NULL, precio DECIMAL(10,2) NOT NULL);
+"@
+                [void]$cmdBase.ExecuteNonQuery()
+
+                # Simular esquema previo intermedio (AuditoriaArchivoTrimestral sin hastaAuditoriaId y con revisión existente)
+                # para verificar que la migración 002 evita Msg 207, rellena hastaAuditoriaId y es idempotente.
+                $cmdLegacy = $setupConn.CreateCommand()
+                $cmdLegacy.CommandText = @"
+CREATE TABLE dbo.Operadores (
+    id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+    usuario NVARCHAR(50) NOT NULL UNIQUE,
+    nombreCompleto NVARCHAR(120) NOT NULL,
+    rol NVARCHAR(20) NOT NULL,
+    claveHash NVARCHAR(256) NOT NULL,
+    claveSal NVARCHAR(128) NOT NULL,
+    claveIteraciones INT NOT NULL DEFAULT (600000),
+    claveAlgoritmo NVARCHAR(40) NOT NULL DEFAULT (N'PBKDF2-SHA256'),
+    activo BIT NOT NULL DEFAULT (1),
+    requiereCambioClave BIT NOT NULL DEFAULT (0),
+    fechaCreacionUtc DATETIME2(0) NOT NULL DEFAULT (SYSUTCDATETIME()),
+    fechaActualizacionUtc DATETIME2(0) NULL,
+    ultimoAccesoUtc DATETIME2(0) NULL,
+    creadoPorOperadorId BIGINT NULL
+);
+INSERT INTO dbo.Operadores (usuario, nombreCompleto, rol, claveHash, claveSal)
+VALUES (N'admin.mig.test', N'Admin Migracion', N'admin', N'HASH_MIG', N'SAL_MIG');
+
+CREATE TABLE dbo.AuditoriaOperaciones (
+    id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+    fechaUtc DATETIME2(0) NOT NULL,
+    operadorId BIGINT NULL,
+    operadorUsuario NVARCHAR(50) NOT NULL,
+    operadorRol NVARCHAR(20) NOT NULL,
+    categoria NVARCHAR(30) NOT NULL,
+    operacion NVARCHAR(60) NOT NULL,
+    entidad NVARCHAR(40) NULL,
+    entidadId BIGINT NULL,
+    motivo NVARCHAR(300) NULL,
+    detalle NVARCHAR(500) NULL,
+    resultado NVARCHAR(20) NOT NULL DEFAULT (N'EXITOSO'),
+    trimestre CHAR(7) NOT NULL
+);
+INSERT INTO dbo.AuditoriaOperaciones (fechaUtc, operadorId, operadorUsuario, operadorRol, categoria, operacion, trimestre)
+VALUES
+    ('2026-06-10 10:00:00', 1, N'admin.mig.test', N'admin', N'COBRO', N'COBRO_PLAN', '2026-Q2'),
+    ('2026-06-20 12:00:00', 1, N'admin.mig.test', N'admin', N'COBRO', N'COBRO_VISITA', '2026-Q2'),
+    ('2026-06-30 23:30:00', 1, N'admin.mig.test', N'admin', N'COBRO', N'COBRO_PLAN', '2026-Q2');
+
+CREATE TABLE dbo.AuditoriaArchivoTrimestral (
+    id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+    trimestre CHAR(7) NOT NULL,
+    archivadoUtc DATETIME2(0) NOT NULL,
+    archivadoPorOperadorId BIGINT NOT NULL,
+    totalEventosAlArchivar BIGINT NOT NULL,
+    observacion NVARCHAR(300) NULL,
+    CONSTRAINT UQ_AuditoriaArchivoTrimestral_Trimestre UNIQUE (trimestre),
+    CONSTRAINT FK_AuditoriaArchivoTrimestral_Operador FOREIGN KEY (archivadoPorOperadorId) REFERENCES dbo.Operadores(id)
+);
+INSERT INTO dbo.AuditoriaArchivoTrimestral (trimestre, archivadoUtc, archivadoPorOperadorId, totalEventosAlArchivar, observacion)
+VALUES ('2026-Q2', '2026-06-30 23:00:00', 1, 2, N'Revision previa');
+"@
+                [void]$cmdLegacy.ExecuteNonQuery()
+
+                $migBatches = [System.Text.RegularExpressions.Regex]::Split($migrationText, '(?im)^\s*GO\s*$')
+                # Ejecutar migración 002 dos veces (upgrade desde esquema previo + re-ejecución idempotente)
+                for ($run = 1; $run -le 2; $run++) {
+                    foreach ($batch in $migBatches) {
+                        if (-not [string]::IsNullOrWhiteSpace($batch)) {
+                            $cmdMig = $setupConn.CreateCommand()
+                            $cmdMig.CommandText = $batch
+                            [void]$cmdMig.ExecuteNonQuery()
+                        }
+                    }
+                }
+
+                $cmdVerifyBackfill = $setupConn.CreateCommand()
+                $cmdVerifyBackfill.CommandText = "SELECT hastaAuditoriaId FROM dbo.AuditoriaArchivoTrimestral WHERE trimestre = '2026-Q2';"
+                $backfilledHastaId = [long]$cmdVerifyBackfill.ExecuteScalar()
+                Assert-Check "SQL aislado (Issue #30 #3): Migración 002 sin Msg 207 e idempotente rellena hastaAuditoriaId previo" ($backfilledHastaId -eq 2) `
+                    $(if ($backfilledHastaId -eq 2) { "hastaAuditoriaId rellenado correctamente a 2 (MAX id con fechaUtc <= archivadoUtc) sin desmarcar revisiones previas" } else { "Se esperaba hastaAuditoriaId=2 y se obtuvo $backfilledHastaId" })
+
+                $leastPrivRendered = $leastPrivText.Replace('$(AppSqlUser)', $runtimeLogin)
+                $lpBatches = [System.Text.RegularExpressions.Regex]::Split($leastPrivRendered, '(?im)^\s*GO\s*$')
+                foreach ($batch in $lpBatches) {
+                    if (-not [string]::IsNullOrWhiteSpace($batch)) {
+                        $cmdLp = $setupConn.CreateCommand()
+                        $cmdLp.CommandText = $batch
+                        [void]$cmdLp.ExecuteNonQuery()
+                    }
+                }
+            } finally {
+                $setupConn.Close()
+                $setupConn.Dispose()
+            }
+
+            # Conectar con el login dedicado (rl_GymAppRuntime) y comprobar SELECT/INSERT/UPDATE y DENYs
+            $rtConn = New-Object System.Data.SqlClient.SqlConnection($runtimeConnBuilder.ConnectionString)
+            $rtConn.Open()
+            try {
+                $cmdCheck = $rtConn.CreateCommand()
+                $cmdCheck.CommandText = @"
+SET NOCOUNT ON;
+IF OBJECT_ID(N'dbo.Operadores', N'U') IS NULL
+    OR OBJECT_ID(N'dbo.AuditoriaOperaciones', N'U') IS NULL
+    OR OBJECT_ID(N'dbo.AuditoriaArchivoTrimestral', N'U') IS NULL
+    OR OBJECT_ID(N'dbo.ExcepcionesAcceso', N'U') IS NULL
+    THROW 50001, N'OBJECT_ID devolvió NULL para el login de runtime.', 1;
+
+INSERT INTO dbo.Operadores (usuario, nombreCompleto, rol, claveHash, claveSal, claveIteraciones, claveAlgoritmo)
+VALUES (N'admin.sql.test', N'Admin SQL Test', N'admin', N'HASH_TEST', N'SAL_TEST', 600000, N'PBKDF2-SHA256');
+DECLARE @OpId BIGINT = SCOPE_IDENTITY();
+UPDATE dbo.Operadores SET ultimoAccesoUtc = SYSUTCDATETIME() WHERE id = @OpId;
+
+INSERT INTO dbo.Membresias (nombre, duracion, precio, unidadDuracion)
+VALUES (N'Plan Runtime', 1, 500.00, N'Meses');
+DECLARE @MemId BIGINT = SCOPE_IDENTITY();
+UPDATE dbo.Membresias SET precio = 550.00 WHERE id = @MemId;
+
+INSERT INTO dbo.Miembros (nombre, telefono, direccion, edad, fechaRegistro, idMembresia)
+VALUES (N'Socio Runtime', N'5550001111', N'Calle 1', 30, GETDATE(), @MemId);
+DECLARE @MiemId BIGINT = SCOPE_IDENTITY();
+UPDATE dbo.Miembros SET edad = 31 WHERE id = @MiemId;
+
+INSERT INTO dbo.Pagos (IdMembresia, Fecha, Monto) VALUES (@MemId, GETDATE(), 550.00);
+INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visita Runtime', GETDATE(), 60.00);
+INSERT INTO dbo.ExcepcionesAcceso (miembroId, socioReferencia, decision, motivo, operadorId, operadorUsuario)
+VALUES (@MiemId, N'Ref', N'PERMITIDO', N'Motivo valido prueba', @OpId, N'admin.sql.test');
+INSERT INTO dbo.AuditoriaOperaciones (operadorId, operadorUsuario, operadorRol, categoria, operacion, resultado, trimestre)
+VALUES (@OpId, N'admin.sql.test', N'admin', N'COBRO', N'COBRO_PLAN', N'EXITOSO', '2026-Q3');
+DECLARE @AudId BIGINT = SCOPE_IDENTITY();
+INSERT INTO dbo.AuditoriaArchivoTrimestral (trimestre, archivadoPorOperadorId, hastaAuditoriaId, totalEventosAlArchivar)
+VALUES ('2026-Q3', @OpId, @AudId, 1);
+
+DELETE FROM dbo.Miembros WHERE id = @MiemId;
+SELECT COUNT(*) FROM dbo.Operadores WHERE usuario = N'admin.sql.test';
+"@
+                $opsCount = [int]$cmdCheck.ExecuteScalar()
+                Assert-Check "SQL aislado (Issue #30 #1): login rl_GymAppRuntime conecta y ejecuta SELECT/INSERT/UPDATE permitidos" ($opsCount -eq 1) `
+                    $(if ($opsCount -eq 1) { "Conexión con [$runtimeLogin] exitosa; SELECT/INSERT/UPDATE/DELETE permitidos funcionan" } else { "Conteo inesperado en dbo.Operadores: $opsCount" })
+
+                $cmdDenies = $rtConn.CreateCommand()
+                $cmdDenies.CommandText = @"
+SET NOCOUNT ON;
+DECLARE @Denegados INT = 0;
+BEGIN TRY UPDATE dbo.AuditoriaOperaciones SET detalle = N'x'; END TRY BEGIN CATCH IF ERROR_NUMBER() = 229 SET @Denegados += 1; END CATCH;
+BEGIN TRY DELETE FROM dbo.AuditoriaOperaciones; END TRY BEGIN CATCH IF ERROR_NUMBER() = 229 SET @Denegados += 1; END CATCH;
+BEGIN TRY UPDATE dbo.AuditoriaArchivoTrimestral SET observacion = N'x'; END TRY BEGIN CATCH IF ERROR_NUMBER() = 229 SET @Denegados += 1; END CATCH;
+BEGIN TRY DELETE FROM dbo.AuditoriaArchivoTrimestral; END TRY BEGIN CATCH IF ERROR_NUMBER() = 229 SET @Denegados += 1; END CATCH;
+BEGIN TRY DELETE FROM dbo.Operadores; END TRY BEGIN CATCH IF ERROR_NUMBER() = 229 SET @Denegados += 1; END CATCH;
+BEGIN TRY DELETE FROM dbo.Membresias; END TRY BEGIN CATCH IF ERROR_NUMBER() = 229 SET @Denegados += 1; END CATCH;
+BEGIN TRY CREATE TABLE dbo.TablaNoPermitida (id INT); END TRY BEGIN CATCH IF ERROR_NUMBER() = 262 SET @Denegados += 1; END CATCH;
+SELECT @Denegados;
+"@
+                $denegadosCount = [int]$cmdDenies.ExecuteScalar()
+                Assert-Check "SQL aislado (Issue #30 #1): rl_GymAppRuntime bloquea UPDATE/DELETE en auditoría, DELETE en Operadores/Membresias y DDL" ($denegadosCount -eq 7) `
+                    $(if ($denegadosCount -eq 7) { "Los 7 intentos prohibidos fueron denegados por SQL Server (Msg 229/262)" } else { "Solo se denegaron $denegadosCount de 7 operaciones prohibidas" })
+
+                # SQL Test adicional (Issue #30 #4): validar corte por id con fechas desordenadas y exclusión de AUDITORIA_ARCHIVAR_TRIMESTRE
+                $cmdAudSql = $rtConn.CreateCommand()
+                $cmdAudSql.CommandText = @"
+SET NOCOUNT ON;
+DECLARE @OpId BIGINT = (SELECT TOP 1 id FROM dbo.Operadores WHERE usuario = N'admin.sql.test');
+
+INSERT INTO dbo.AuditoriaOperaciones (fechaUtc, operadorId, operadorUsuario, operadorRol, categoria, operacion, trimestre)
+VALUES
+    ('2026-02-15 16:05:00', @OpId, N'admin.sql.test', N'admin', N'COBRO', N'COBRO_PLAN', '2026-Q1'),
+    ('2026-02-15 16:00:00', @OpId, N'admin.sql.test', N'admin', N'COBRO', N'COBRO_VISITA', '2026-Q1');
+
+DECLARE @UltimoId BIGINT = (SELECT ISNULL(MAX(hastaAuditoriaId), 0) FROM dbo.AuditoriaArchivoTrimestral WITH (UPDLOCK, HOLDLOCK) WHERE trimestre = '2026-Q1');
+DECLARE @Total BIGINT, @MaxId BIGINT;
+SELECT @Total = COUNT_BIG(*), @MaxId = ISNULL(MAX(id), 0)
+FROM dbo.AuditoriaOperaciones WITH (HOLDLOCK)
+WHERE trimestre = '2026-Q1' AND id > @UltimoId AND operacion <> N'AUDITORIA_ARCHIVAR_TRIMESTRE';
+
+INSERT INTO dbo.AuditoriaArchivoTrimestral (trimestre, archivadoUtc, archivadoPorOperadorId, hastaAuditoriaId, totalEventosAlArchivar, observacion)
+VALUES ('2026-Q1', '2026-02-15 16:01:00', @OpId, @MaxId, @Total, N'Corte por id');
+
+INSERT INTO dbo.AuditoriaOperaciones (fechaUtc, operadorId, operadorUsuario, operadorRol, categoria, operacion, trimestre)
+VALUES ('2026-02-15 16:01:00', @OpId, N'admin.sql.test', N'admin', N'OPERADOR', N'AUDITORIA_ARCHIVAR_TRIMESTRE', '2026-Q1');
+
+DECLARE @PendientesDespues BIGINT;
+SELECT @PendientesDespues = SUM(CASE WHEN a.archivadoUtc IS NULL THEN 1 ELSE 0 END)
+FROM dbo.AuditoriaOperaciones AS o
+OUTER APPLY (
+    SELECT TOP (1) a.archivadoUtc
+    FROM dbo.AuditoriaArchivoTrimestral AS a
+    WHERE a.trimestre = o.trimestre AND o.id <= a.hastaAuditoriaId
+    ORDER BY a.hastaAuditoriaId ASC, a.id ASC
+) AS a
+WHERE o.operacion <> N'AUDITORIA_ARCHIVAR_TRIMESTRE'
+  AND o.trimestre = '2026-Q1';
+
+SELECT CASE WHEN @Total = 2 AND @PendientesDespues = 0 THEN 1 ELSE 0 END;
+"@
+                $audSqlOk = ([int]$cmdAudSql.ExecuteScalar() -eq 1)
+                Assert-Check "SQL aislado (Issue #30 #4): corte trimestral por id maneja relojes desfasados y excluye evento de archivo de pendientes" $audSqlOk `
+                    $(if ($audSqlOk) { "2 cobros con ids/fechas desordenados archivados y 0 pendientes tras insertar AUDITORIA_ARCHIVAR_TRIMESTRE" } else { "Inconsistencia en corte trimestral SQL por id" })
+            } finally {
+                $rtConn.Close()
+                $rtConn.Dispose()
+            }
+        } catch {
+            Assert-Check "SQL aislado (Issue #30 #1): ejecución contra '$SqlServerInstance'" $false "Error: $($_.Exception.Message)"
+        } finally {
+            [System.Data.SqlClient.SqlConnection]::ClearAllPools()
+            if ($dbCreated) {
+                try {
+                    $dropConn = New-Object System.Data.SqlClient.SqlConnection($masterConnBuilder.ConnectionString)
+                    $dropConn.Open()
+                    try {
+                        $cmdDropDb = $dropConn.CreateCommand()
+                        $cmdDropDb.CommandText = "ALTER DATABASE [$testDbName] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$testDbName];"
+                        [void]$cmdDropDb.ExecuteNonQuery()
+                    } finally {
+                        $dropConn.Close()
+                        $dropConn.Dispose()
+                    }
+                } catch {
+                    Write-Host "[WARN] No se pudo eliminar la base temporal [$testDbName]: $($_.Exception.Message)" -ForegroundColor Yellow
+                }
+            }
+            if ($loginCreated) {
+                try {
+                    $dropLoginConn = New-Object System.Data.SqlClient.SqlConnection($masterConnBuilder.ConnectionString)
+                    $dropLoginConn.Open()
+                    try {
+                        $cmdDropLogin = $dropLoginConn.CreateCommand()
+                        $cmdDropLogin.CommandText = "IF EXISTS (SELECT 1 FROM sys.server_principals WHERE name = N'$runtimeLogin') DROP LOGIN [$runtimeLogin];"
+                        [void]$cmdDropLogin.ExecuteNonQuery()
+                    } finally {
+                        $dropLoginConn.Close()
+                        $dropLoginConn.Dispose()
+                    }
+                } catch {
+                    Write-Host "[WARN] No se pudo eliminar el login temporal [$runtimeLogin]: $($_.Exception.Message)" -ForegroundColor Yellow
+                }
+            }
+        }
     }
 }
 

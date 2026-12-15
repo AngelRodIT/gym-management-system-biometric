@@ -172,9 +172,31 @@ BEGIN TRY
     BEGIN
         IF COL_LENGTH(N'dbo.AuditoriaArchivoTrimestral', N'hastaAuditoriaId') IS NULL
         BEGIN
+            -- Agregar inicialmente como NULL para rellenar revisiones previas con el máximo id
+            -- de auditoría con fechaUtc <= archivadoUtc (sin desmarcar revisiones previas con 0).
             ALTER TABLE dbo.AuditoriaArchivoTrimestral
-            ADD hastaAuditoriaId BIGINT NOT NULL
-                CONSTRAINT DF_AuditoriaArchivoTrimestral_HastaId DEFAULT (0);
+            ADD hastaAuditoriaId BIGINT NULL;
+
+            EXEC sp_executesql N'
+                UPDATE a
+                SET hastaAuditoriaId = ISNULL(
+                    (
+                        SELECT MAX(o.id)
+                        FROM dbo.AuditoriaOperaciones AS o
+                        WHERE o.trimestre = a.trimestre
+                          AND o.fechaUtc <= a.archivadoUtc
+                          AND o.operacion <> N''AUDITORIA_ARCHIVAR_TRIMESTRE''
+                    ),
+                    0
+                )
+                FROM dbo.AuditoriaArchivoTrimestral AS a
+                WHERE a.hastaAuditoriaId IS NULL;
+            ';
+
+            EXEC sp_executesql N'
+                ALTER TABLE dbo.AuditoriaArchivoTrimestral
+                ALTER COLUMN hastaAuditoriaId BIGINT NOT NULL;
+            ';
         END;
 
         IF NOT EXISTS (
@@ -184,9 +206,12 @@ BEGIN TRY
               AND parent_object_id = OBJECT_ID(N'dbo.AuditoriaArchivoTrimestral')
         )
         BEGIN
-            ALTER TABLE dbo.AuditoriaArchivoTrimestral
-            WITH CHECK ADD CONSTRAINT CK_AuditoriaArchivoTrimestral_HastaIdNoNegativo
-            CHECK (hastaAuditoriaId >= 0);
+            -- SQL dinámico para evitar Msg 207 al compilar el CHECK en el mismo lote donde se agregó la columna.
+            EXEC sp_executesql N'
+                ALTER TABLE dbo.AuditoriaArchivoTrimestral
+                WITH CHECK ADD CONSTRAINT CK_AuditoriaArchivoTrimestral_HastaIdNoNegativo
+                CHECK (hastaAuditoriaId >= 0);
+            ';
         END;
 
         IF EXISTS (
@@ -208,8 +233,11 @@ BEGIN TRY
           AND object_id = OBJECT_ID(N'dbo.AuditoriaArchivoTrimestral')
     )
     BEGIN
-        CREATE INDEX IX_AuditoriaArchivoTrimestral_Trimestre_HastaId
-            ON dbo.AuditoriaArchivoTrimestral (trimestre, hastaAuditoriaId ASC, id ASC);
+        -- SQL dinámico para evitar Msg 1911/207 si la columna hastaAuditoriaId se agregó en este mismo lote.
+        EXEC sp_executesql N'
+            CREATE INDEX IX_AuditoriaArchivoTrimestral_Trimestre_HastaId
+                ON dbo.AuditoriaArchivoTrimestral (trimestre, hastaAuditoriaId ASC, id ASC);
+        ';
     END;
 
     -- 4. Tabla dbo.ExcepcionesAcceso (excepciones de acceso con motivo obligatorio y ON DELETE SET NULL en miembroId)

@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Windows;
 using System.Windows.Input;
+using System.Windows.Threading;
 using Gym_System.Core;
 using Sistema_Gimnasio.Seguridad;
 using Sistema_Gimnasio.Views;
@@ -11,6 +12,7 @@ namespace Sistema_Gimnasio
     {
         private readonly MonitorInactividad _monitorInactividad;
         private SistemaAcceso _ventanaAcceso;
+        private bool _bloqueoEnCurso;
 
         public MainWindow()
         {
@@ -77,6 +79,12 @@ namespace Sistema_Gimnasio
 
         private void BloquearPorInactividadOCambio(bool porInactividad, string mensajeBloqueo)
         {
+            if (_bloqueoEnCurso)
+            {
+                return;
+            }
+
+            _bloqueoEnCurso = true;
             string usuarioPrevio = SesionOperador.Actual != null ? SesionOperador.Actual.Usuario : null;
 
             _monitorInactividad.Detener();
@@ -94,23 +102,47 @@ namespace Sistema_Gimnasio
             MainContent.Content = null;
             this.Hide();
 
-            LoginWindow desbloqueo = new LoginWindow(
-                modoDesbloqueo: true,
-                mensajeBloqueo: mensajeBloqueo,
-                usuarioSugerido: porInactividad ? usuarioPrevio : null);
+            // Diferir LoginWindow.ShowDialog() para permitir que cualquier bucle modal activo
+            // (FormAgregar/FormEditar en WinForms o diálogos WPF) termine antes de mostrar el login.
+            Dispatcher.BeginInvoke(
+                DispatcherPriority.Normal,
+                new Action(() => MostrarLoginDesbloqueo(porInactividad, mensajeBloqueo, usuarioPrevio)));
+        }
 
-            bool? resultado = desbloqueo.ShowDialog();
-            if (resultado == true && SesionOperador.EstaAutenticado)
+        private void MostrarLoginDesbloqueo(bool porInactividad, string mensajeBloqueo, string usuarioPrevio)
+        {
+            try
             {
-                AplicarContextoOperador();
-                CargarVistaInicial();
-                this.Show();
-                this.Activate();
-                _monitorInactividad.ReanudarTrasDesbloqueo();
+                if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
+                {
+                    return;
+                }
+
+                // Garantizar que ningún diálogo WinForms o ventana auxiliar permanezca visible antes del login.
+                CerrarVentanasSecundariasAbiertas();
+
+                LoginWindow desbloqueo = new LoginWindow(
+                    modoDesbloqueo: true,
+                    mensajeBloqueo: mensajeBloqueo,
+                    usuarioSugerido: porInactividad ? usuarioPrevio : null);
+
+                bool? resultado = desbloqueo.ShowDialog();
+                if (resultado == true && SesionOperador.EstaAutenticado)
+                {
+                    AplicarContextoOperador();
+                    CargarVistaInicial();
+                    this.Show();
+                    this.Activate();
+                    _monitorInactividad.ReanudarTrasDesbloqueo();
+                }
+                else if (Application.Current != null)
+                {
+                    Application.Current.Shutdown(0);
+                }
             }
-            else
+            finally
             {
-                Application.Current.Shutdown(0);
+                _bloqueoEnCurso = false;
             }
         }
 

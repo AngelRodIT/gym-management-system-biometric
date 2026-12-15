@@ -115,8 +115,14 @@ BEGIN TRY
     GRANT SELECT, INSERT ON dbo.AuditoriaArchivoTrimestral TO [rl_GymAppRuntime];
     DENY UPDATE, DELETE ON dbo.AuditoriaArchivoTrimestral TO [rl_GymAppRuntime];
 
-    -- Denegar permisos DDL y de control válidos a nivel de base de datos
-    -- (Nota: DROP no es un permiso de BD válido en SQL Server; ALTER/CONTROL/CREATE cubren DDL y borrado de objetos)
+    -- Garantizar que el usuario conserve CONNECT y limpiar cualquier DENY previo de CONTROL a nivel de base
+    -- (DENY CONTROL en base de datos implica DENY CONNECT/SELECT/INSERT/UPDATE/DELETE y bloquearía la app).
+    REVOKE CONTROL FROM [rl_GymAppRuntime];
+    SET @Sql = N'REVOKE CONTROL FROM ' + @QuotedUser + N'; GRANT CONNECT TO ' + @QuotedUser + N';';
+    EXEC sp_executesql @Sql;
+
+    -- Denegar permisos DDL y de toma de propiedad válidos a nivel de base de datos sin implicar CONNECT ni DML
+    -- (Nota: DROP no es un permiso de BD válido en SQL Server; ALTER/CREATE/TAKE OWNERSHIP cubren DDL sin afectar CONNECT/SELECT/INSERT/UPDATE)
     DENY ALTER,
          ALTER ANY SCHEMA,
          ALTER ANY USER,
@@ -125,7 +131,6 @@ BEGIN TRY
          CREATE VIEW,
          CREATE PROCEDURE,
          CREATE FUNCTION,
-         CONTROL,
          TAKE OWNERSHIP
     TO [rl_GymAppRuntime];
 
