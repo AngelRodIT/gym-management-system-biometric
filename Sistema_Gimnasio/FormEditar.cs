@@ -386,8 +386,10 @@ namespace Sistema_Gimnasio
                     DataRow row = dt.Rows[0];
                     string nombreCargado = row["nombre"] == DBNull.Value ? string.Empty : row["nombre"].ToString();
                     string edadTextoCargada = row["edad"] == DBNull.Value ? string.Empty : row["edad"].ToString();
-                    string direccionCargada = row["direccion"] == DBNull.Value ? string.Empty : row["direccion"].ToString();
-                    string telefonoCargado = row["telefono"] == DBNull.Value ? string.Empty : row["telefono"].ToString();
+                    bool direccionEraNull = row["direccion"] == DBNull.Value;
+                    string direccionCargada = direccionEraNull ? string.Empty : row["direccion"].ToString();
+                    bool telefonoEraNull = row["telefono"] == DBNull.Value;
+                    string telefonoCargado = telefonoEraNull ? string.Empty : row["telefono"].ToString();
 
                     int edadNumerica;
                     int? edadOriginal = (!string.IsNullOrWhiteSpace(edadTextoCargada) &&
@@ -400,7 +402,9 @@ namespace Sistema_Gimnasio
                         telefonoCargado,
                         direccionCargada,
                         edadTextoCargada,
-                        edadOriginal);
+                        edadOriginal,
+                        telefonoEraNull,
+                        direccionEraNull);
 
                     NombreText.Text = nombreCargado;
                     EdadText.Text = edadTextoCargada;

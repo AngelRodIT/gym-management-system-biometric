@@ -420,6 +420,100 @@ namespace Gym_System.Tests
                 {
                     fallos.Add("Edición diferencial no rechazó la edad cuando el operador sí la modificó a 'abc'.");
                 }
+
+                // 5e. Hallazgo Sol: edad NULL -> 32 con fallo ambiguo -> vuelve a vacío + dirección corregida:
+                // debe guardar ambos (edad explícitamente a NULL y dirección nueva) sin bloquear por obligatoriedad.
+                {
+                    RepositorioMiembrosFalso repoNull = new RepositorioMiembrosFalso
+                    {
+                        ErrorEnActualizar = new IOException("Corte simulado tras UPDATE de edad=32")
+                    };
+                    MiembrosRegistroServicio svcEdadNull = new MiembrosRegistroServicio(repoNull, () => fechaFija);
+
+                    MiembroGuardadoResultado resFalloEdad32 = svcEdadNull.GuardarEdicion(
+                        21,
+                        "Socio Histórico 01",
+                        "555.010.2030",
+                        "Dirección Antigua 10",
+                        "32",
+                        originalesHistoricos);
+
+                    if (resFalloEdad32.Exito || !resFalloEdad32.PermitirReintento)
+                    {
+                        fallos.Add("Intento con edad=32 fallido no habilitó reintento.");
+                    }
+
+                    repoNull.ErrorEnActualizar = null;
+                    MiembroGuardadoResultado resRevertEdadYDir = svcEdadNull.GuardarEdicion(
+                        21,
+                        "Socio Histórico 01",
+                        "555.010.2030",
+                        "Calle Corregida 777",
+                        "",
+                        originalesHistoricos);
+
+                    if (!resRevertEdadYDir.Exito || !resRevertEdadYDir.PersistenciaEjecutada ||
+                        repoNull.ActualizacionesParciales.Count != 1)
+                    {
+                        fallos.Add("Revertir edad histórica NULL a vacío tras fallo ambiguo bloqueó el guardado de edad NULL y dirección corregida.");
+                    }
+                    else
+                    {
+                        MiembroEdicionSolicitud sol = repoNull.ActualizacionesParciales[0];
+                        MiembrosValidacionResultado valSol = MiembrosValidador.ValidarSolicitudEdicionParcial(sol);
+                        if (!sol.ActualizarEdad || !sol.ReenvioValorOriginalEdad || sol.Edad.HasValue ||
+                            !sol.ActualizarDireccion || sol.ReenvioValorOriginalDireccion || sol.Direccion != "Calle Corregida 777" ||
+                            !valSol.EsValido || valSol.EdadValidada.HasValue || valSol.DireccionNormalizada != "Calle Corregida 777")
+                        {
+                            fallos.Add("La solicitud tras revertir edad NULL + editar dirección no envió edad=NULL y dirección corregida.");
+                        }
+                    }
+
+                    // Mismo patrón para teléfono histórico NULL (NULL -> valor -> fallo ambiguo -> vacío + dirección corregida)
+                    MiembroDatosOriginales originalesTelNull = new MiembroDatosOriginales(
+                        "Socio Histórico 02",
+                        "",
+                        "Dirección Antigua 20",
+                        "30",
+                        30,
+                        telefonoEraNull: true,
+                        direccionEraNull: false);
+                    MiembrosRegistroServicio svcTelNull = new MiembrosRegistroServicio(repoNull, () => fechaFija);
+                    repoNull.ErrorEnActualizar = new IOException("Corte simulado tras UPDATE de teléfono");
+                    MiembroGuardadoResultado resFalloTel = svcTelNull.GuardarEdicion(
+                        22,
+                        "Socio Histórico 02",
+                        "555.010.2030",
+                        "Dirección Antigua 20",
+                        "30",
+                        originalesTelNull);
+
+                    repoNull.ErrorEnActualizar = null;
+                    MiembroGuardadoResultado resRevertTelYDir = svcTelNull.GuardarEdicion(
+                        22,
+                        "Socio Histórico 02",
+                        "",
+                        "Calle Nueva 888",
+                        "30",
+                        originalesTelNull);
+
+                    if (resFalloTel.Exito || !resRevertTelYDir.Exito || !resRevertTelYDir.PersistenciaEjecutada ||
+                        repoNull.ActualizacionesParciales.Count != 2)
+                    {
+                        fallos.Add("Revertir teléfono histórico NULL tras fallo ambiguo bloqueó el guardado.");
+                    }
+                    else
+                    {
+                        MiembroEdicionSolicitud solTel = repoNull.ActualizacionesParciales[1];
+                        MiembrosValidacionResultado valSolTel = MiembrosValidador.ValidarSolicitudEdicionParcial(solTel);
+                        if (!solTel.ActualizarTelefono || !solTel.ReenvioValorOriginalTelefono || solTel.Telefono != null ||
+                            !solTel.ActualizarDireccion || solTel.Direccion != "Calle Nueva 888" ||
+                            !valSolTel.EsValido || valSolTel.TelefonoNormalizado != null)
+                        {
+                            fallos.Add("La solicitud tras revertir teléfono NULL + editar dirección no envió telefono=NULL y dirección nueva.");
+                        }
+                    }
+                }
             }
 
             // 6. Fallo SQL en alta: muestra aviso claro, NO consulta por similitud, reintenta con INSERT nuevo y respeta cambios
@@ -778,7 +872,7 @@ WHERE id = $idSocio;
 "@
                 [void]$cmdSeedVigencia.ExecuteNonQuery()
 
-                $originalesSql = [Activator]::CreateInstance($originalesType, @("Socio Sintético SQL", "555.010.2030", "Av. Sintética 100", "", $null))
+                $originalesSql = [Activator]::CreateInstance($originalesType, @("Socio Sintético SQL", "555.010.2030", "Av. Sintética 100", "", $null, $false, $false))
                 $servicioEditSql = [Activator]::CreateInstance($servicioType, @($conexionSql, $null))
 
                 $cmdTrigUpd = $verifyConn.CreateCommand()
@@ -794,16 +888,19 @@ END;
 "@
                 [void]$cmdTrigUpd.ExecuteNonQuery()
 
-                $resFalloEdit = $servicioEditSql.GuardarEdicion($idSocio, "Socio Sintético SQL", "555.010.2030", "Calle Editada 200", "", $originalesSql)
+                # Simula intento ambiguo cambiando edad NULL -> 32
+                $resFalloEdit = $servicioEditSql.GuardarEdicion($idSocio, "Socio Sintético SQL", "555.010.2030", "Av. Sintética 100", "32", $originalesSql)
 
                 $cmdDropTrigUpd = $verifyConn.CreateCommand()
                 $cmdDropTrigUpd.CommandText = "DROP TRIGGER dbo.TR_Miembros_SimularFalloUpdate;"
                 [void]$cmdDropTrigUpd.ExecuteNonQuery()
 
-                # Si el operador devuelve la dirección al valor original tras el fallo ambiguo, aún debe ejecutar UPDATE explícitamente
-                $resRevertSql = $servicioEditSql.GuardarEdicion($idSocio, "Socio Sintético SQL", "555.010.2030", "Av. Sintética 100", "", $originalesSql)
+                # Simula que SQL sí había guardado edad=32 antes del corte
+                $cmdSimularEdad32 = $verifyConn.CreateCommand()
+                $cmdSimularEdad32.CommandText = "UPDATE dbo.Miembros SET edad = 32 WHERE id = $idSocio;"
+                [void]$cmdSimularEdad32.ExecuteNonQuery()
 
-                # Y luego una edición válida persiste el nuevo valor sin tocar vigencia ni huella
+                # El operador vuelve a dejar edad vacía (NULL histórico) y corrige la dirección -> guarda ambos (edad vuelve a NULL y dirección se actualiza)
                 $resRetryEdit = $servicioEditSql.GuardarEdicion($idSocio, "Socio Sintético SQL", "555.010.2030", "Calle Editada 200", "", $originalesSql)
 
                 $cmdRead = $verifyConn.CreateCommand()
@@ -823,10 +920,9 @@ END;
                 $reader.Close()
 
                 $okEditSql = (-not $resFalloEdit.Exito) -and $resFalloEdit.ConservarFormulario -and $resFalloEdit.PermitirReintento -and
-                             $resRevertSql.Exito -and $resRevertSql.PersistenciaEjecutada -and
                              $resRetryEdit.Exito -and $resRetryEdit.PersistenciaEjecutada -and $editRowOk
-                Assert-Check "SQL aislado - Edición diferencial conserva históricos, vigencia, huella y reenvía tras fallo ambiguo" $okEditSql `
-                    $(if ($okEditSql) { "Edición de dirección sobre socio histórico manejó fallo SQL, reenvió reversión explícita y preservó vigencia y huella" } else { "Fallo en flujo SQL de edición diferencial/vigencia" })
+                Assert-Check "SQL aislado - Reversión de edad NULL tras fallo ambiguo + edición dirección conserva vigencia y huella" $okEditSql `
+                    $(if ($okEditSql) { "Edad revertida explícitamente a NULL, dirección actualizada y vigencia/huella preservadas" } else { "Fallo en flujo SQL de reversión de edad NULL y edición diferencial" })
             } finally {
                 $verifyConn.Close()
                 $verifyConn.Dispose()

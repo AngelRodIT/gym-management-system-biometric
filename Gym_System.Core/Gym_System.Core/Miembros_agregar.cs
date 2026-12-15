@@ -49,19 +49,25 @@ namespace Gym_System.Core
         public string Direccion { get; }
         public string EdadTexto { get; }
         public int? EdadOriginal { get; }
+        public bool TelefonoEraNull { get; }
+        public bool DireccionEraNull { get; }
 
         public MiembroDatosOriginales(
             string nombre,
             string telefono,
             string direccion,
             string edadTexto,
-            int? edadOriginal = null)
+            int? edadOriginal = null,
+            bool telefonoEraNull = false,
+            bool direccionEraNull = false)
         {
             Nombre = nombre ?? string.Empty;
             Telefono = telefono ?? string.Empty;
             Direccion = direccion ?? string.Empty;
             EdadTexto = edadTexto ?? string.Empty;
             EdadOriginal = edadOriginal;
+            TelefonoEraNull = telefonoEraNull || telefono == null;
+            DireccionEraNull = direccionEraNull || direccion == null;
         }
     }
 
@@ -73,12 +79,16 @@ namespace Gym_System.Core
     {
         public long IdUsuario { get; set; }
         public bool ActualizarNombre { get; set; }
+        public bool ReenvioValorOriginalNombre { get; set; }
         public string Nombre { get; set; }
         public bool ActualizarTelefono { get; set; }
+        public bool ReenvioValorOriginalTelefono { get; set; }
         public string Telefono { get; set; }
         public bool ActualizarDireccion { get; set; }
+        public bool ReenvioValorOriginalDireccion { get; set; }
         public string Direccion { get; set; }
         public bool ActualizarEdad { get; set; }
+        public bool ReenvioValorOriginalEdad { get; set; }
         public int? Edad { get; set; }
 
         public bool TieneCambios
@@ -257,20 +267,16 @@ namespace Gym_System.Core
         }
 
         /// <summary>
-        /// Valida únicamente los campos modificados respecto a los datos originales cargados en edición
-        /// (o aquellos que estuvieron en un intento previo de guardado fallido/ambiguo).
-        /// Un valor histórico sin cambios que no participó en un intento fallido nunca bloquea el guardado.
+        /// Valida únicamente los campos modificados respecto a los datos originales cargados en edición.
+        /// Un valor igual al original cargado (incluso histórico vacío o NULL tras un fallo ambiguo)
+        /// nunca bloquea el guardado.
         /// </summary>
         public static MiembrosValidacionResultado ValidarDatosEdicion(
             string nombreTexto,
             string telefonoTexto,
             string direccionTexto,
             string edadTexto,
-            MiembroDatosOriginales originales,
-            bool forzarNombre = false,
-            bool forzarTelefono = false,
-            bool forzarDireccion = false,
-            bool forzarEdad = false)
+            MiembroDatosOriginales originales)
         {
             if (originales == null)
             {
@@ -279,28 +285,28 @@ namespace Gym_System.Core
 
             string nombreFinal = originales.Nombre;
             string errorNombre = null;
-            if (forzarNombre || EsCampoModificado(nombreTexto, originales.Nombre))
+            if (EsCampoModificado(nombreTexto, originales.Nombre))
             {
                 errorNombre = ValidarNombre(nombreTexto, out nombreFinal);
             }
 
             string telefonoFinal = originales.Telefono;
             string errorTelefono = null;
-            if (forzarTelefono || EsCampoModificado(telefonoTexto, originales.Telefono))
+            if (EsCampoModificado(telefonoTexto, originales.Telefono))
             {
                 errorTelefono = ValidarTelefono(telefonoTexto, out telefonoFinal);
             }
 
             string direccionFinal = originales.Direccion;
             string errorDireccion = null;
-            if (forzarDireccion || EsCampoModificado(direccionTexto, originales.Direccion))
+            if (EsCampoModificado(direccionTexto, originales.Direccion))
             {
                 errorDireccion = ValidarDireccion(direccionTexto, out direccionFinal);
             }
 
             int? edadFinal = originales.EdadOriginal;
             string errorEdad = null;
-            if (forzarEdad || EsCampoModificado(edadTexto, originales.EdadTexto))
+            if (EsCampoModificado(edadTexto, originales.EdadTexto))
             {
                 int edadParseada;
                 errorEdad = ValidarEdad(edadTexto, out edadParseada);
@@ -414,35 +420,85 @@ namespace Gym_System.Core
             string errorNombre = null;
             if (solicitud.ActualizarNombre)
             {
-                errorNombre = ValidarNombre(solicitud.Nombre, out nombreNormalizado);
+                if (solicitud.ReenvioValorOriginalNombre)
+                {
+                    string valorOriginalNombre = solicitud.Nombre ?? string.Empty;
+                    if (valorOriginalNombre.Length > NombreLongitudMaxima)
+                    {
+                        errorNombre = "El nombre no puede superar " + NombreLongitudMaxima + " caracteres.";
+                    }
+                    else
+                    {
+                        nombreNormalizado = valorOriginalNombre;
+                    }
+                }
+                else
+                {
+                    errorNombre = ValidarNombre(solicitud.Nombre, out nombreNormalizado);
+                }
             }
 
             string telefonoNormalizado = null;
             string errorTelefono = null;
             if (solicitud.ActualizarTelefono)
             {
-                errorTelefono = ValidarTelefono(solicitud.Telefono, out telefonoNormalizado);
+                if (solicitud.ReenvioValorOriginalTelefono)
+                {
+                    if (solicitud.Telefono != null && solicitud.Telefono.Length > TelefonoLongitudMaxima)
+                    {
+                        errorTelefono = "El teléfono no puede superar " + TelefonoLongitudMaxima + " caracteres.";
+                    }
+                    else
+                    {
+                        telefonoNormalizado = solicitud.Telefono;
+                    }
+                }
+                else
+                {
+                    errorTelefono = ValidarTelefono(solicitud.Telefono, out telefonoNormalizado);
+                }
             }
 
             string direccionNormalizada = null;
             string errorDireccion = null;
             if (solicitud.ActualizarDireccion)
             {
-                errorDireccion = ValidarDireccion(solicitud.Direccion, out direccionNormalizada);
+                if (solicitud.ReenvioValorOriginalDireccion)
+                {
+                    if (solicitud.Direccion != null && solicitud.Direccion.Length > DireccionLongitudMaxima)
+                    {
+                        errorDireccion = "La dirección no puede superar " + DireccionLongitudMaxima + " caracteres.";
+                    }
+                    else
+                    {
+                        direccionNormalizada = solicitud.Direccion;
+                    }
+                }
+                else
+                {
+                    errorDireccion = ValidarDireccion(solicitud.Direccion, out direccionNormalizada);
+                }
             }
 
             int? edadValidada = null;
             string errorEdad = null;
             if (solicitud.ActualizarEdad)
             {
-                int edadParseada;
-                string edadTexto = solicitud.Edad.HasValue
-                    ? solicitud.Edad.Value.ToString(CultureInfo.InvariantCulture)
-                    : string.Empty;
-                errorEdad = ValidarEdad(edadTexto, out edadParseada);
-                if (errorEdad == null)
+                if (solicitud.ReenvioValorOriginalEdad)
                 {
-                    edadValidada = edadParseada;
+                    edadValidada = solicitud.Edad;
+                }
+                else
+                {
+                    int edadParseada;
+                    string edadTexto = solicitud.Edad.HasValue
+                        ? solicitud.Edad.Value.ToString(CultureInfo.InvariantCulture)
+                        : string.Empty;
+                    errorEdad = ValidarEdad(edadTexto, out edadParseada);
+                    if (errorEdad == null)
+                    {
+                        edadValidada = edadParseada;
+                    }
                 }
             }
 
@@ -812,11 +868,7 @@ namespace Gym_System.Core
                         telefonoTexto,
                         direccionTexto,
                         edadTexto,
-                        originales,
-                        _nombreConFalloAmbiguo,
-                        _telefonoConFalloAmbiguo,
-                        _direccionConFalloAmbiguo,
-                        _edadConFalloAmbiguo)
+                        originales)
                     : MiembrosValidador.ValidarDatosPersonales(nombreTexto, telefonoTexto, direccionTexto, edadTexto);
 
                 if (idUsuario <= 0)
@@ -837,17 +889,35 @@ namespace Gym_System.Core
 
                 if (originales != null)
                 {
+                    bool nombreModificado = MiembrosValidador.EsCampoModificado(nombreTexto, originales.Nombre);
+                    bool telefonoModificado = MiembrosValidador.EsCampoModificado(telefonoTexto, originales.Telefono);
+                    bool direccionModificada = MiembrosValidador.EsCampoModificado(direccionTexto, originales.Direccion);
+                    bool edadModificada = MiembrosValidador.EsCampoModificado(edadTexto, originales.EdadTexto);
+
+                    bool reenvioOriginalNombre = !nombreModificado && _nombreConFalloAmbiguo;
+                    bool reenvioOriginalTelefono = !telefonoModificado && _telefonoConFalloAmbiguo;
+                    bool reenvioOriginalDireccion = !direccionModificada && _direccionConFalloAmbiguo;
+                    bool reenvioOriginalEdad = !edadModificada && _edadConFalloAmbiguo;
+
                     MiembroEdicionSolicitud solicitud = new MiembroEdicionSolicitud
                     {
                         IdUsuario = idUsuario,
-                        ActualizarNombre = _nombreConFalloAmbiguo || MiembrosValidador.EsCampoModificado(nombreTexto, originales.Nombre),
-                        Nombre = validacion.NombreNormalizado,
-                        ActualizarTelefono = _telefonoConFalloAmbiguo || MiembrosValidador.EsCampoModificado(telefonoTexto, originales.Telefono),
-                        Telefono = validacion.TelefonoNormalizado,
-                        ActualizarDireccion = _direccionConFalloAmbiguo || MiembrosValidador.EsCampoModificado(direccionTexto, originales.Direccion),
-                        Direccion = validacion.DireccionNormalizada,
-                        ActualizarEdad = _edadConFalloAmbiguo || MiembrosValidador.EsCampoModificado(edadTexto, originales.EdadTexto),
-                        Edad = validacion.EdadValidada
+                        ActualizarNombre = nombreModificado || reenvioOriginalNombre,
+                        ReenvioValorOriginalNombre = reenvioOriginalNombre,
+                        Nombre = reenvioOriginalNombre ? originales.Nombre : validacion.NombreNormalizado,
+                        ActualizarTelefono = telefonoModificado || reenvioOriginalTelefono,
+                        ReenvioValorOriginalTelefono = reenvioOriginalTelefono,
+                        Telefono = reenvioOriginalTelefono
+                            ? (originales.TelefonoEraNull ? null : originales.Telefono)
+                            : validacion.TelefonoNormalizado,
+                        ActualizarDireccion = direccionModificada || reenvioOriginalDireccion,
+                        ReenvioValorOriginalDireccion = reenvioOriginalDireccion,
+                        Direccion = reenvioOriginalDireccion
+                            ? (originales.DireccionEraNull ? null : originales.Direccion)
+                            : validacion.DireccionNormalizada,
+                        ActualizarEdad = edadModificada || reenvioOriginalEdad,
+                        ReenvioValorOriginalEdad = reenvioOriginalEdad,
+                        Edad = reenvioOriginalEdad ? originales.EdadOriginal : validacion.EdadValidada
                     };
 
                     Miembros_agregar miembroActualizado = new Miembros_agregar

@@ -207,19 +207,23 @@ namespace Gym_System.Core
 
                         if (solicitud.ActualizarNombre)
                         {
-                            command.Parameters.Add("@nombre", SqlDbType.NVarChar, MiembrosValidador.NombreLongitudMaxima).Value = validacion.NombreNormalizado;
+                            command.Parameters.Add("@nombre", SqlDbType.NVarChar, MiembrosValidador.NombreLongitudMaxima).Value =
+                                validacion.NombreNormalizado ?? string.Empty;
                         }
                         if (solicitud.ActualizarTelefono)
                         {
-                            command.Parameters.Add("@telefono", SqlDbType.NVarChar, MiembrosValidador.TelefonoLongitudMaxima).Value = validacion.TelefonoNormalizado;
+                            command.Parameters.Add("@telefono", SqlDbType.NVarChar, MiembrosValidador.TelefonoLongitudMaxima).Value =
+                                validacion.TelefonoNormalizado != null ? (object)validacion.TelefonoNormalizado : DBNull.Value;
                         }
                         if (solicitud.ActualizarDireccion)
                         {
-                            command.Parameters.Add("@direccion", SqlDbType.NVarChar, MiembrosValidador.DireccionLongitudMaxima).Value = validacion.DireccionNormalizada;
+                            command.Parameters.Add("@direccion", SqlDbType.NVarChar, MiembrosValidador.DireccionLongitudMaxima).Value =
+                                validacion.DireccionNormalizada != null ? (object)validacion.DireccionNormalizada : DBNull.Value;
                         }
                         if (solicitud.ActualizarEdad)
                         {
-                            command.Parameters.Add("@edad", SqlDbType.Int).Value = validacion.EdadValidada.Value;
+                            command.Parameters.Add("@edad", SqlDbType.Int).Value =
+                                validacion.EdadValidada.HasValue ? (object)validacion.EdadValidada.Value : DBNull.Value;
                         }
 
                         int rowsAffected = command.ExecuteNonQuery();
