@@ -142,9 +142,10 @@ Assert-Check "RetirarMembresia is transactional with UPDLOCK" (($membresiasConex
 Assert-Check "ObtenerMembresiasActivas filters activa = 1" ($membresiasConexionText -match 'ObtenerMembresiasActivas[\s\S]*?WHERE\s+activa\s*=\s*1') `
     "ObtenerMembresiasActivas filtra exclusivamente planes activos"
 
-$vigentesExcludesFuture = $membresiasConexionText -match 'ContarSociosVigentesPorMembresia[\s\S]*?WHERE\s+idMembresia\s*=\s*@id[\s\S]*?AND\s*\(\s*fechaInicio\s+IS\s+NULL\s+OR\s+fechaInicio\s*<=\s*@fecha\s*\)'
-Assert-Check "ContarSociosVigentesPorMembresia excludes future-start plans (Issue #28)" $vigentesExcludesFuture `
-    $(if ($vigentesExcludesFuture) { "ContarSociosVigentesPorMembresia exige (fechaInicio IS NULL OR fechaInicio <= @fecha) y excluye planes que empiezan manana" } else { "ContarSociosVigentesPorMembresia no filtra fechaInicio <= @fecha" })
+$vigentesExcludesFuture = ($membresiasConexionText -match 'ConsultaContarSociosVigentesPorMembresia\s*=\s*@"[\s\S]*?WHERE\s+idMembresia\s*=\s*@id[\s\S]*?AND\s*\(\s*fechaInicio\s+IS\s+NULL\s+OR\s+fechaInicio\s*<=\s*@fecha\s*\)[\s\S]*?AND\s*\(\s*\(\s*fechaFin\s+IS\s+NOT\s+NULL\s+AND\s+fechaFin\s*>=\s*@fecha\s*\)\s*OR\s*\(\s*fechaFin\s+IS\s+NULL\s+AND\s+estado\s*=\s*N''Activo''\s*\)\s*\)') -and
+                          ($membresiasConexionText -match 'ContarSociosVigentesPorMembresia\s*\([\s\S]*?new\s+SqlCommand\s*\(\s*ConsultaContarSociosVigentesPorMembresia\s*,\s*connection\s*\)')
+Assert-Check "ContarSociosVigentesPorMembresia uses single SQL predicate excluding future-start plans (Issue #28)" $vigentesExcludesFuture `
+    $(if ($vigentesExcludesFuture) { "ContarSociosVigentesPorMembresia usa ConsultaContarSociosVigentesPorMembresia con (fechaInicio IS NULL OR fechaInicio <= @fecha) y excluye planes que empiezan manana" } else { "ContarSociosVigentesPorMembresia no usa ConsultaContarSociosVigentesPorMembresia o no filtra fechaInicio <= @fecha" })
 
 Assert-Check "RegistrarPago rejects retired plans" ($miembrosConexionText -match 'FROM\s+Membresias[\s\S]*?WHERE\s+Id\s*=\s*@IdMembresia\s+AND\s+activa\s*=\s*1') `
     "RegistrarPago valida activa = 1 en la membresia dentro de la transaccion"
@@ -318,7 +319,14 @@ namespace Gym_System.Tests
                      ($msgSinSocios -match 'Plan Basico') -and ($msgSinSocios -match 'No hay socios vigentes')
             Assert-Check "ConstruirMensajeConfirmacionRetiro seam test" $msgOk "Mensaje de confirmacion informa cobros nuevos, pagos y socios vigentes"
 
-            # Issue #28: Vigencia de socio debe excluir planes que empiezan manana
+            # Issue #28: Verificar el texto SQL compilado exacto (ConsultaContarSociosVigentesPorMembresia)
+            # y ejercitar la equivalencia de su predicado WHERE junto con EsSocioVigenteEnFecha.
+            $sqlQueryConst = [string]$connType.GetField("ConsultaContarSociosVigentesPorMembresia").GetRawConstantValue()
+            $sqlNorm = ($sqlQueryConst -replace '\s+', ' ').Trim()
+            $sqlPredicateExact = ($sqlNorm -eq "SELECT COUNT(*) FROM dbo.Miembros WHERE idMembresia = @id AND (fechaInicio IS NULL OR fechaInicio <= @fecha) AND ( (fechaFin IS NOT NULL AND fechaFin >= @fecha) OR (fechaFin IS NULL AND estado = N'Activo') )")
+            Assert-Check "Compiled SQL ConsultaContarSociosVigentesPorMembresia matches exact predicate (Issue #28)" $sqlPredicateExact `
+                $(if ($sqlPredicateExact) { "ConsultaContarSociosVigentesPorMembresia compilada coincide exactamente con el predicado esperado (incluye fechaInicio <= @fecha)" } else { "Predicado SQL compilado inesperado: $sqlNorm" })
+
             $vigenteMethod = $connType.GetMethod("EsSocioVigenteEnFecha")
             $refDate = [DateTime]::new(2026, 6, 15, 12, 0, 0)
             $vigActivoHoy = [bool]$vigenteMethod.Invoke($null, [object[]]@([Nullable[DateTime]]::new($refDate.AddDays(-10)), [Nullable[DateTime]]::new($refDate.AddDays(20)), "Activo", $refDate))
@@ -442,8 +450,8 @@ namespace Gym_System.Tests
 # ---------------------------------------------------------
 # Test 5: Optional live SQL Server verification via sqlcmd
 # ---------------------------------------------------------
+Write-Host "`n--- Test 5: Ejecucion SQL Server aislada via sqlcmd ---" -ForegroundColor Yellow
 if (-not [string]::IsNullOrWhiteSpace($SqlServerInstance)) {
-    Write-Host "`n--- Test 5: Ejecucion SQL Server aislada via sqlcmd ---" -ForegroundColor Yellow
     $sqlcmd = Get-Command sqlcmd -ErrorAction SilentlyContinue
     if ($null -eq $sqlcmd) {
         Assert-Check "sqlcmd available for SQL Server verification" $false "sqlcmd no encontrado en PATH"
@@ -471,6 +479,9 @@ if (-not [string]::IsNullOrWhiteSpace($SqlServerInstance)) {
             Pop-Location
         }
     }
+} else {
+    Write-Host "[SKIP] Fase SQL en vivo (scripts/verify-retiro-planes.sql) omitida por falta de -SqlServerInstance. Para ejecutarla en Windows con SQL Server:" -ForegroundColor DarkYellow
+    Write-Host "       powershell -ExecutionPolicy Bypass -File scripts/test-retiro-planes.ps1 -SqlServerInstance '.\SQLEXPRESS01'" -ForegroundColor DarkYellow
 }
 
 } catch {
@@ -478,7 +489,7 @@ if (-not [string]::IsNullOrWhiteSpace($SqlServerInstance)) {
     Assert-Check "Unhandled exception guard in test-retiro-planes.ps1" $false "Excepcion no controlada: $($_.Exception.Message) $errPos"
 }
 
-$minimumExpectedChecks = if ($cscExe) { 35 } else { 27 }
+$minimumExpectedChecks = if ($cscExe) { 36 } else { 27 }
 if ($totalChecks -lt $minimumExpectedChecks) {
     Assert-Check "Minimum executed check count ($minimumExpectedChecks)" $false "Solo se ejecutaron $totalChecks comprobaciones (posible terminacion prematura)."
 }

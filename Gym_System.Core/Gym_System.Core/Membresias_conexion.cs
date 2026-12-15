@@ -329,8 +329,24 @@ namespace Gym_System.Data
         }
 
         /// <summary>
-        /// Evalúa si un socio tiene vigencia activa en la fecha de referencia indicada,
-        /// excluyendo planes cuya fechaInicio aún no ha llegado (p. ej. inician mañana).
+        /// Consulta SQL única empleada por <see cref="ContarSociosVigentesPorMembresia"/>.
+        /// Comparte exactamente el mismo predicado que <see cref="EsSocioVigenteEnFecha"/>:
+        /// exige (fechaInicio IS NULL OR fechaInicio &lt;= @fecha) y vigencia activa en @fecha.
+        /// </summary>
+        public const string ConsultaContarSociosVigentesPorMembresia = @"
+                    SELECT COUNT(*)
+                    FROM dbo.Miembros
+                    WHERE idMembresia = @id
+                      AND (fechaInicio IS NULL OR fechaInicio <= @fecha)
+                      AND (
+                          (fechaFin IS NOT NULL AND fechaFin >= @fecha)
+                          OR (fechaFin IS NULL AND estado = N'Activo')
+                      )";
+
+        /// <summary>
+        /// Evalúa en memoria exactamente el mismo predicado de vigencia que
+        /// <see cref="ConsultaContarSociosVigentesPorMembresia"/>, excluyendo planes
+        /// cuya fechaInicio aún no ha llegado (p. ej. inician mañana).
         /// </summary>
         public static bool EsSocioVigenteEnFecha(
             DateTime? fechaInicio,
@@ -368,17 +384,7 @@ namespace Gym_System.Data
 
             using (SqlConnection connection = new SqlConnection(connectionString))
             {
-                const string query = @"
-                    SELECT COUNT(*)
-                    FROM dbo.Miembros
-                    WHERE idMembresia = @id
-                      AND (fechaInicio IS NULL OR fechaInicio <= @fecha)
-                      AND (
-                          (fechaFin IS NOT NULL AND fechaFin >= @fecha)
-                          OR (fechaFin IS NULL AND estado = N'Activo')
-                      )";
-
-                using (SqlCommand cmd = new SqlCommand(query, connection))
+                using (SqlCommand cmd = new SqlCommand(ConsultaContarSociosVigentesPorMembresia, connection))
                 {
                     cmd.Parameters.Add("@id", SqlDbType.BigInt).Value = idMembresia;
                     cmd.Parameters.Add("@fecha", SqlDbType.DateTime).Value = fecha;
