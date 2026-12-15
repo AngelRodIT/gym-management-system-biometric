@@ -103,7 +103,7 @@
                                 <Button x:Name="editButton" Style="{StaticResource gridEditButton}" Click="editButton_Click">
                                     <Icon:PackIconMaterial Kind="PencilOutline " Style="{StaticResource gridButtonIcon}"/>
                                 </Button>
-                                <Button x:Name="trashButton" Style="{StaticResource gridRemoveButton}" Click="trashButton_Click">
+                                <Button x:Name="trashButton" Style="{StaticResource gridRemoveButton}" Click="trashButton_Click" Loaded="trashButton_Loaded">
                                     <Icon:PackIconMaterial Kind="TrashCanOutline" Style="{StaticResource gridButtonIcon}"/>
                                 </Button>
                                 <Button x:Name="payButton" Style="{StaticResource gridPayButton}" Click="payButton_Click">

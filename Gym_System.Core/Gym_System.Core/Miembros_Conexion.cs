@@ -1,9 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Configuration;
 using System.Data;
 using System.Data.SqlClient;
+using System.Globalization;
 using System.Text;
-using System.Configuration;
 
 namespace Gym_System.Core
 {
@@ -37,6 +38,10 @@ namespace Gym_System.Core
 
         public void InsertarMiembro(Miembros_agregar miembro)
         {
+            OperadorAutenticado operador = Autorizacion.Exigir(
+                PermisoOperacion.AltaSocio,
+                "Registrar nuevo socio");
+
             MiembrosValidacionResultado validacion = MiembrosValidador.ValidarEntidadParaAlta(miembro);
             if (!validacion.EsValido)
             {
@@ -52,55 +57,84 @@ namespace Gym_System.Core
                 try
                 {
                     connection.Open();
-
-                    const string query = @"
-                INSERT INTO dbo.Miembros
-                  (nombre, telefono, direccion, edad,
-                   estado, fechaRegistro, fechaInicio,
-                   fechaFin, idMembresia, huella)
-                VALUES
-                  (@nombre, @telefono, @direccion, @edad,
-                   @estado, @fechaRegistro, @fechaInicio,
-                   @fechaFin, @idMembresia, @huella);
-                SELECT CAST(SCOPE_IDENTITY() AS BIGINT);";
-
-                    using (SqlCommand command = new SqlCommand(query, connection))
+                    using (SqlTransaction transaccion = connection.BeginTransaction())
                     {
-                        command.Parameters.Add("@nombre", SqlDbType.NVarChar, MiembrosValidador.NombreLongitudMaxima).Value = validacion.NombreNormalizado;
-                        command.Parameters.Add("@telefono", SqlDbType.NVarChar, MiembrosValidador.TelefonoLongitudMaxima).Value = validacion.TelefonoNormalizado;
-                        command.Parameters.Add("@direccion", SqlDbType.NVarChar, MiembrosValidador.DireccionLongitudMaxima).Value = validacion.DireccionNormalizada;
-                        command.Parameters.Add("@edad", SqlDbType.Int).Value = validacion.EdadValidada.Value;
-                        command.Parameters.Add("@estado", SqlDbType.NVarChar, MiembrosValidador.EstadoLongitudMaxima).Value = estadoNormalizado;
-                        command.Parameters.Add("@fechaRegistro", SqlDbType.DateTime).Value = miembro.FechaRegistro;
-                        command.Parameters.Add("@fechaInicio", SqlDbType.DateTime).Value = miembro.FechaInicio.HasValue ? (object)miembro.FechaInicio.Value : DBNull.Value;
-                        command.Parameters.Add("@fechaFin", SqlDbType.DateTime).Value = miembro.FechaFin.HasValue ? (object)miembro.FechaFin.Value : DBNull.Value;
-                        command.Parameters.Add("@idMembresia", SqlDbType.BigInt).Value = miembro.IdMembresia.HasValue ? (object)miembro.IdMembresia.Value : DBNull.Value;
-                        command.Parameters.Add("@huella", SqlDbType.NVarChar, -1).Value =
-                            !string.IsNullOrEmpty(miembro.TemplateHuella)
-                                ? (object)miembro.TemplateHuella
-                                : DBNull.Value;
-
-                        object scalarResult = command.ExecuteScalar();
-                        if (scalarResult == null || scalarResult == DBNull.Value)
+                        try
                         {
-                            throw new InvalidOperationException("No se insertó ninguna fila.");
-                        }
+                            const string query = @"
+                        INSERT INTO dbo.Miembros
+                          (nombre, telefono, direccion, edad,
+                           estado, fechaRegistro, fechaInicio,
+                           fechaFin, idMembresia, huella)
+                        VALUES
+                          (@nombre, @telefono, @direccion, @edad,
+                           @estado, @fechaRegistro, @fechaInicio,
+                           @fechaFin, @idMembresia, @huella);
+                        SELECT CAST(SCOPE_IDENTITY() AS BIGINT);";
 
-                        long nuevoId = Convert.ToInt64(scalarResult);
-                        if (nuevoId <= 0)
+                            long nuevoId;
+                            using (SqlCommand command = new SqlCommand(query, connection, transaccion))
+                            {
+                                command.Parameters.Add("@nombre", SqlDbType.NVarChar, MiembrosValidador.NombreLongitudMaxima).Value = validacion.NombreNormalizado;
+                                command.Parameters.Add("@telefono", SqlDbType.NVarChar, MiembrosValidador.TelefonoLongitudMaxima).Value = validacion.TelefonoNormalizado;
+                                command.Parameters.Add("@direccion", SqlDbType.NVarChar, MiembrosValidador.DireccionLongitudMaxima).Value = validacion.DireccionNormalizada;
+                                command.Parameters.Add("@edad", SqlDbType.Int).Value = validacion.EdadValidada.Value;
+                                command.Parameters.Add("@estado", SqlDbType.NVarChar, MiembrosValidador.EstadoLongitudMaxima).Value = estadoNormalizado;
+                                command.Parameters.Add("@fechaRegistro", SqlDbType.DateTime).Value = miembro.FechaRegistro;
+                                command.Parameters.Add("@fechaInicio", SqlDbType.DateTime).Value = miembro.FechaInicio.HasValue ? (object)miembro.FechaInicio.Value : DBNull.Value;
+                                command.Parameters.Add("@fechaFin", SqlDbType.DateTime).Value = miembro.FechaFin.HasValue ? (object)miembro.FechaFin.Value : DBNull.Value;
+                                command.Parameters.Add("@idMembresia", SqlDbType.BigInt).Value = miembro.IdMembresia.HasValue ? (object)miembro.IdMembresia.Value : DBNull.Value;
+                                command.Parameters.Add("@huella", SqlDbType.NVarChar, -1).Value =
+                                    !string.IsNullOrEmpty(miembro.TemplateHuella)
+                                        ? (object)miembro.TemplateHuella
+                                        : DBNull.Value;
+
+                                object scalarResult = command.ExecuteScalar();
+                                if (scalarResult == null || scalarResult == DBNull.Value)
+                                {
+                                    throw new InvalidOperationException("No se insertó ninguna fila.");
+                                }
+
+                                nuevoId = Convert.ToInt64(scalarResult);
+                                if (nuevoId <= 0)
+                                {
+                                    throw new InvalidOperationException("No se obtuvo un identificador válido para el socio insertado.");
+                                }
+                            }
+
+                            // Auditoría atómica sin plantilla biométrica ni datos innecesarios
+                            EventoAuditoria evento = Auditoria.ConstruirEvento(
+                                CategoriaAuditoria.Socio,
+                                OperacionAuditoria.SocioCrear,
+                                entidad: "Miembro",
+                                entidadId: nuevoId,
+                                motivo: null,
+                                detalle: "SocioId=" + nuevoId + "; Estado=" + estadoNormalizado,
+                                resultado: ResultadoAuditoria.Exitoso,
+                                operadorExplicito: operador);
+
+                            Auditoria.RegistrarEnTransaccion(connection, transaccion, evento);
+                            transaccion.Commit();
+
+                            miembro.id = nuevoId;
+                            miembro.Nombre = validacion.NombreNormalizado;
+                            miembro.Telefono = validacion.TelefonoNormalizado;
+                            miembro.Direccion = validacion.DireccionNormalizada;
+                            miembro.Edad = validacion.EdadValidada.Value;
+                            miembro.Estado = estadoNormalizado;
+
+                            NotificadorCambioMiembro.Notificar();
+                        }
+                        catch
                         {
-                            throw new InvalidOperationException("No se obtuvo un identificador válido para el socio insertado.");
+                            try { transaccion.Rollback(); } catch { }
+                            throw;
                         }
-
-                        miembro.id = nuevoId;
-                        miembro.Nombre = validacion.NombreNormalizado;
-                        miembro.Telefono = validacion.TelefonoNormalizado;
-                        miembro.Direccion = validacion.DireccionNormalizada;
-                        miembro.Edad = validacion.EdadValidada.Value;
-                        miembro.Estado = estadoNormalizado;
-
-                        NotificadorCambioMiembro.Notificar();
                     }
+                }
+                catch (AutorizacionException)
+                {
+                    throw;
                 }
                 catch (Exception ex)
                 {
@@ -109,9 +143,12 @@ namespace Gym_System.Core
             }
         }
 
-
         public void ActualizarMiembro(Miembros_agregar miembro)
         {
+            OperadorAutenticado operador = Autorizacion.Exigir(
+                PermisoOperacion.EditarSocio,
+                "Editar datos de socio");
+
             MiembrosValidacionResultado validacion = MiembrosValidador.ValidarEntidadParaEdicion(miembro);
             if (!validacion.EsValido)
             {
@@ -123,37 +160,64 @@ namespace Gym_System.Core
                 try
                 {
                     connection.Open();
-
-                    const string query = @"
-                UPDATE dbo.Miembros
-                SET
-                    nombre = @nombre,
-                    edad = @edad,
-                    direccion = @direccion,
-                    telefono = @telefono
-                WHERE id = @id";
-
-                    using (SqlCommand command = new SqlCommand(query, connection))
+                    using (SqlTransaction transaccion = connection.BeginTransaction())
                     {
-                        command.Parameters.Add("@id", SqlDbType.BigInt).Value = miembro.id;
-                        command.Parameters.Add("@nombre", SqlDbType.NVarChar, MiembrosValidador.NombreLongitudMaxima).Value = validacion.NombreNormalizado;
-                        command.Parameters.Add("@edad", SqlDbType.Int).Value = validacion.EdadValidada.Value;
-                        command.Parameters.Add("@direccion", SqlDbType.NVarChar, MiembrosValidador.DireccionLongitudMaxima).Value = validacion.DireccionNormalizada;
-                        command.Parameters.Add("@telefono", SqlDbType.NVarChar, MiembrosValidador.TelefonoLongitudMaxima).Value = validacion.TelefonoNormalizado;
-
-                        int rowsAffected = command.ExecuteNonQuery();
-                        if (rowsAffected <= 0)
+                        try
                         {
-                            throw new InvalidOperationException("No se actualizó el miembro.");
+                            const string query = @"
+                        UPDATE dbo.Miembros
+                        SET
+                            nombre = @nombre,
+                            edad = @edad,
+                            direccion = @direccion,
+                            telefono = @telefono
+                        WHERE id = @id";
+
+                            using (SqlCommand command = new SqlCommand(query, connection, transaccion))
+                            {
+                                command.Parameters.Add("@id", SqlDbType.BigInt).Value = miembro.id;
+                                command.Parameters.Add("@nombre", SqlDbType.NVarChar, MiembrosValidador.NombreLongitudMaxima).Value = validacion.NombreNormalizado;
+                                command.Parameters.Add("@edad", SqlDbType.Int).Value = validacion.EdadValidada.Value;
+                                command.Parameters.Add("@direccion", SqlDbType.NVarChar, MiembrosValidador.DireccionLongitudMaxima).Value = validacion.DireccionNormalizada;
+                                command.Parameters.Add("@telefono", SqlDbType.NVarChar, MiembrosValidador.TelefonoLongitudMaxima).Value = validacion.TelefonoNormalizado;
+
+                                int rowsAffected = command.ExecuteNonQuery();
+                                if (rowsAffected <= 0)
+                                {
+                                    throw new InvalidOperationException("No se actualizó el miembro.");
+                                }
+                            }
+
+                            EventoAuditoria evento = Auditoria.ConstruirEvento(
+                                CategoriaAuditoria.Socio,
+                                OperacionAuditoria.SocioEditar,
+                                entidad: "Miembro",
+                                entidadId: miembro.id,
+                                motivo: null,
+                                detalle: "SocioId=" + miembro.id + "; Campos=nombre,telefono,direccion,edad",
+                                resultado: ResultadoAuditoria.Exitoso,
+                                operadorExplicito: operador);
+
+                            Auditoria.RegistrarEnTransaccion(connection, transaccion, evento);
+                            transaccion.Commit();
+
+                            miembro.Nombre = validacion.NombreNormalizado;
+                            miembro.Telefono = validacion.TelefonoNormalizado;
+                            miembro.Direccion = validacion.DireccionNormalizada;
+                            miembro.Edad = validacion.EdadValidada.Value;
+
+                            NotificadorCambioMiembro.Notificar();
                         }
-
-                        miembro.Nombre = validacion.NombreNormalizado;
-                        miembro.Telefono = validacion.TelefonoNormalizado;
-                        miembro.Direccion = validacion.DireccionNormalizada;
-                        miembro.Edad = validacion.EdadValidada.Value;
-
-                        NotificadorCambioMiembro.Notificar();
+                        catch
+                        {
+                            try { transaccion.Rollback(); } catch { }
+                            throw;
+                        }
                     }
+                }
+                catch (AutorizacionException)
+                {
+                    throw;
                 }
                 catch (Exception ex)
                 {
@@ -164,6 +228,10 @@ namespace Gym_System.Core
 
         public void ActualizarMiembroCampos(MiembroEdicionSolicitud solicitud)
         {
+            OperadorAutenticado operador = Autorizacion.Exigir(
+                PermisoOperacion.EditarSocio,
+                "Editar campos de socio");
+
             MiembrosValidacionResultado validacion = MiembrosValidador.ValidarSolicitudEdicionParcial(solicitud);
             if (!validacion.EsValido)
             {
@@ -176,21 +244,26 @@ namespace Gym_System.Core
             }
 
             List<string> asignaciones = new List<string>();
+            List<string> camposAudit = new List<string>();
             if (solicitud.ActualizarNombre)
             {
                 asignaciones.Add("nombre = @nombre");
+                camposAudit.Add("nombre");
             }
             if (solicitud.ActualizarTelefono)
             {
                 asignaciones.Add("telefono = @telefono");
+                camposAudit.Add("telefono");
             }
             if (solicitud.ActualizarDireccion)
             {
                 asignaciones.Add("direccion = @direccion");
+                camposAudit.Add("direccion");
             }
             if (solicitud.ActualizarEdad)
             {
                 asignaciones.Add("edad = @edad");
+                camposAudit.Add("edad");
             }
 
             string query = "UPDATE dbo.Miembros SET " + string.Join(", ", asignaciones) + " WHERE id = @id";
@@ -200,40 +273,67 @@ namespace Gym_System.Core
                 try
                 {
                     connection.Open();
-
-                    using (SqlCommand command = new SqlCommand(query, connection))
+                    using (SqlTransaction transaccion = connection.BeginTransaction())
                     {
-                        command.Parameters.Add("@id", SqlDbType.BigInt).Value = solicitud.IdUsuario;
+                        try
+                        {
+                            using (SqlCommand command = new SqlCommand(query, connection, transaccion))
+                            {
+                                command.Parameters.Add("@id", SqlDbType.BigInt).Value = solicitud.IdUsuario;
 
-                        if (solicitud.ActualizarNombre)
-                        {
-                            command.Parameters.Add("@nombre", SqlDbType.NVarChar, MiembrosValidador.NombreLongitudMaxima).Value =
-                                validacion.NombreNormalizado ?? string.Empty;
-                        }
-                        if (solicitud.ActualizarTelefono)
-                        {
-                            command.Parameters.Add("@telefono", SqlDbType.NVarChar, MiembrosValidador.TelefonoLongitudMaxima).Value =
-                                validacion.TelefonoNormalizado != null ? (object)validacion.TelefonoNormalizado : DBNull.Value;
-                        }
-                        if (solicitud.ActualizarDireccion)
-                        {
-                            command.Parameters.Add("@direccion", SqlDbType.NVarChar, MiembrosValidador.DireccionLongitudMaxima).Value =
-                                validacion.DireccionNormalizada != null ? (object)validacion.DireccionNormalizada : DBNull.Value;
-                        }
-                        if (solicitud.ActualizarEdad)
-                        {
-                            command.Parameters.Add("@edad", SqlDbType.Int).Value =
-                                validacion.EdadValidada.HasValue ? (object)validacion.EdadValidada.Value : DBNull.Value;
-                        }
+                                if (solicitud.ActualizarNombre)
+                                {
+                                    command.Parameters.Add("@nombre", SqlDbType.NVarChar, MiembrosValidador.NombreLongitudMaxima).Value =
+                                        validacion.NombreNormalizado ?? string.Empty;
+                                }
+                                if (solicitud.ActualizarTelefono)
+                                {
+                                    command.Parameters.Add("@telefono", SqlDbType.NVarChar, MiembrosValidador.TelefonoLongitudMaxima).Value =
+                                        validacion.TelefonoNormalizado != null ? (object)validacion.TelefonoNormalizado : DBNull.Value;
+                                }
+                                if (solicitud.ActualizarDireccion)
+                                {
+                                    command.Parameters.Add("@direccion", SqlDbType.NVarChar, MiembrosValidador.DireccionLongitudMaxima).Value =
+                                        validacion.DireccionNormalizada != null ? (object)validacion.DireccionNormalizada : DBNull.Value;
+                                }
+                                if (solicitud.ActualizarEdad)
+                                {
+                                    command.Parameters.Add("@edad", SqlDbType.Int).Value =
+                                        validacion.EdadValidada.HasValue ? (object)validacion.EdadValidada.Value : DBNull.Value;
+                                }
 
-                        int rowsAffected = command.ExecuteNonQuery();
-                        if (rowsAffected <= 0)
-                        {
-                            throw new InvalidOperationException("No se actualizó el miembro.");
-                        }
+                                int rowsAffected = command.ExecuteNonQuery();
+                                if (rowsAffected <= 0)
+                                {
+                                    throw new InvalidOperationException("No se actualizó el miembro.");
+                                }
+                            }
 
-                        NotificadorCambioMiembro.Notificar();
+                            EventoAuditoria evento = Auditoria.ConstruirEvento(
+                                CategoriaAuditoria.Socio,
+                                OperacionAuditoria.SocioEditar,
+                                entidad: "Miembro",
+                                entidadId: solicitud.IdUsuario,
+                                motivo: null,
+                                detalle: "SocioId=" + solicitud.IdUsuario + "; Campos=" + string.Join(",", camposAudit),
+                                resultado: ResultadoAuditoria.Exitoso,
+                                operadorExplicito: operador);
+
+                            Auditoria.RegistrarEnTransaccion(connection, transaccion, evento);
+                            transaccion.Commit();
+
+                            NotificadorCambioMiembro.Notificar();
+                        }
+                        catch
+                        {
+                            try { transaccion.Rollback(); } catch { }
+                            throw;
+                        }
                     }
+                }
+                catch (AutorizacionException)
+                {
+                    throw;
                 }
                 catch (Exception ex)
                 {
@@ -244,6 +344,8 @@ namespace Gym_System.Core
 
         public DataTable ObtenerMiembros()
         {
+            Autorizacion.Exigir(PermisoOperacion.VerSocios, "Consultar lista de socios");
+
             DataTable dt = new DataTable();
 
             using (SqlConnection connection = new SqlConnection(connectionString))
@@ -278,6 +380,8 @@ namespace Gym_System.Core
 
         public DataTable ObtenerUsuarioPorId(long idUsuario)
         {
+            Autorizacion.Exigir(PermisoOperacion.VerSocios, "Consultar detalle de socio");
+
             using (SqlConnection connection = new SqlConnection(connectionString))
             {
                 string query = "SELECT * FROM Miembros WHERE id = @Id";
@@ -294,29 +398,69 @@ namespace Gym_System.Core
 
         public bool EliminarUsuario(long idUsuario)
         {
+            OperadorAutenticado operador = Autorizacion.Exigir(
+                PermisoOperacion.EliminarSocio,
+                "Eliminar socio");
+
             using (SqlConnection connection = new SqlConnection(connectionString))
             {
-                string query = "DELETE FROM Miembros WHERE id = @id";
-                SqlCommand cmd = new SqlCommand(query, connection);
-                cmd.Parameters.AddWithValue("@id", idUsuario);
-
                 connection.Open();
-                int rowsAffected = cmd.ExecuteNonQuery();
-                if (rowsAffected > 0)
+                using (SqlTransaction transaccion = connection.BeginTransaction())
                 {
-                    NotificadorCambioMiembro.Notificar();
+                    try
+                    {
+                        string query = "DELETE FROM Miembros WHERE id = @id";
+                        int rowsAffected;
+                        using (SqlCommand cmd = new SqlCommand(query, connection, transaccion))
+                        {
+                            cmd.Parameters.Add("@id", SqlDbType.BigInt).Value = idUsuario;
+                            rowsAffected = cmd.ExecuteNonQuery();
+                        }
+
+                        if (rowsAffected <= 0)
+                        {
+                            transaccion.Rollback();
+                            return false;
+                        }
+
+                        EventoAuditoria evento = Auditoria.ConstruirEvento(
+                            CategoriaAuditoria.Socio,
+                            OperacionAuditoria.SocioEliminar,
+                            entidad: "Miembro",
+                            entidadId: idUsuario,
+                            motivo: null,
+                            detalle: "SocioId=" + idUsuario + "; Operacion=Baja",
+                            resultado: ResultadoAuditoria.Exitoso,
+                            operadorExplicito: operador);
+
+                        Auditoria.RegistrarEnTransaccion(connection, transaccion, evento);
+                        transaccion.Commit();
+
+                        NotificadorCambioMiembro.Notificar();
+                        return true;
+                    }
+                    catch
+                    {
+                        try { transaccion.Rollback(); } catch { }
+                        throw;
+                    }
                 }
-                return rowsAffected > 0;
             }
         }
+
         /// <summary>
-        /// Registra un pago y actualiza la membresía del miembro de forma atómica y thread-safe.
+        /// Registra un pago y actualiza la membresía del miembro de forma atómica y thread-safe,
+        /// incluyendo el registro de auditoría COBRO_PLAN dentro de la misma transacción SQL.
         /// Consulta la vigencia actual del miembro bajo la misma transacción (con bloqueo UPDLOCK/ROWLOCK)
         /// y calcula la nueva vigencia preservando días activos restantes mediante VigenciaCalculador.
         /// Valida filas afectadas para garantizar que el miembro exista antes de registrar el pago.
         /// </summary>
         public bool RegistrarPago(long idMiembro, long idMembresia, DateTime? fechaPago = null, decimal? monto = null)
         {
+            OperadorAutenticado operador = Autorizacion.Exigir(
+                PermisoOperacion.CobrarPlan,
+                "Cobrar plan de membresía");
+
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
                 conn.Open();
@@ -354,13 +498,14 @@ namespace Gym_System.Core
                             return false;
                         }
 
-                        // 2. Consultar duración, unidad y precio de la membresía activa bajo la transacción
+                        // 2. Consultar duración, unidad, precio y nombre de la membresía activa bajo la transacción
                         int duracion = 0;
                         string unidadDuracion = "Meses";
                         decimal precioMembresia = 0;
+                        string nombreMembresia = string.Empty;
                         bool membresiaExiste = false;
 
-                        string queryMembresia = "SELECT Duracion, UnidadDuracion, Precio FROM Membresias WITH (UPDLOCK, ROWLOCK) WHERE Id = @IdMembresia AND activa = 1";
+                        string queryMembresia = "SELECT Duracion, UnidadDuracion, Precio, Nombre FROM Membresias WITH (UPDLOCK, ROWLOCK) WHERE Id = @IdMembresia AND activa = 1";
                         using (SqlCommand cmdMembresia = new SqlCommand(queryMembresia, conn, transaccion))
                         {
                             cmdMembresia.Parameters.AddWithValue("@IdMembresia", idMembresia);
@@ -373,6 +518,8 @@ namespace Gym_System.Core
                                     unidadDuracion = reader.IsDBNull(1) ? "Meses" : reader.GetString(1);
                                     if (!reader.IsDBNull(2))
                                         precioMembresia = reader.GetDecimal(2);
+                                    if (!reader.IsDBNull(3))
+                                        nombreMembresia = reader.GetString(3);
                                 }
                             }
                         }
@@ -418,21 +565,45 @@ namespace Gym_System.Core
                             }
                         }
 
-                        // 5. Insertar registro en la tabla Pagos
-                        string insertPago = "INSERT INTO Pagos (IdMembresia, Fecha, Monto) VALUES (@IdMembresia, @Fecha, @Monto)";
+                        // 5. Insertar registro en la tabla Pagos y obtener su ID
+                        long idPagoInsertado;
+                        string insertPago = "INSERT INTO Pagos (IdMembresia, Fecha, Monto) OUTPUT INSERTED.id VALUES (@IdMembresia, @Fecha, @Monto)";
                         using (SqlCommand cmdPago = new SqlCommand(insertPago, conn, transaccion))
                         {
                             cmdPago.Parameters.AddWithValue("@IdMembresia", idMembresia);
                             cmdPago.Parameters.AddWithValue("@Fecha", fechaOperacion);
                             cmdPago.Parameters.AddWithValue("@Monto", montoFinal);
 
-                            int rowsPago = cmdPago.ExecuteNonQuery();
-                            if (rowsPago <= 0)
+                            object insertedPago = cmdPago.ExecuteScalar();
+                            idPagoInsertado = insertedPago != null && insertedPago != DBNull.Value ? Convert.ToInt64(insertedPago) : 0L;
+                            if (idPagoInsertado <= 0)
                             {
                                 transaccion.Rollback();
                                 return false;
                             }
                         }
+
+                        // 6. Registrar auditoría COBRO_PLAN dentro de la misma transacción atómica
+                        string detalleCobro = string.Format(
+                            CultureInfo.InvariantCulture,
+                            "SocioId={0}; PlanId={1}; Plan={2}; Monto={3:0.00} MXN; Fecha={4:yyyy-MM-dd}",
+                            idMiembro,
+                            idMembresia,
+                            nombreMembresia,
+                            montoFinal,
+                            fechaOperacion);
+
+                        EventoAuditoria evento = Auditoria.ConstruirEvento(
+                            CategoriaAuditoria.Cobro,
+                            OperacionAuditoria.CobroPlan,
+                            entidad: "Pago",
+                            entidadId: idPagoInsertado,
+                            motivo: null,
+                            detalle: detalleCobro,
+                            resultado: ResultadoAuditoria.Exitoso,
+                            operadorExplicito: operador);
+
+                        Auditoria.RegistrarEnTransaccion(conn, transaccion, evento);
 
                         transaccion.Commit();
                         NotificadorCambioMiembro.Notificar();
@@ -447,9 +618,10 @@ namespace Gym_System.Core
             }
         }
 
-
         public int ActualizarEstadosMasivo(DateTime? fechaReferencia = null)
         {
+            Autorizacion.Exigir(PermisoOperacion.EditarSocio, "Actualizar estados de vigencia masivo");
+
             DateTime fecha = fechaReferencia ?? DateTime.Now;
 
             using (SqlConnection conn = new SqlConnection(connectionString))
@@ -475,6 +647,8 @@ namespace Gym_System.Core
 
         public List<Miembros_agregar> ObtenerTodosLosMiembros()
         {
+            Autorizacion.Exigir(PermisoOperacion.VerSocios, "Consultar vigencias de socios");
+
             List<Miembros_agregar> lista = new List<Miembros_agregar>();
 
             using (SqlConnection conn = new SqlConnection(connectionString))
@@ -498,9 +672,10 @@ namespace Gym_System.Core
             return lista;
         }
 
-
         public void ActualizarEstadoMiembro(long id, string nuevoEstado)
         {
+            Autorizacion.Exigir(PermisoOperacion.EditarSocio, "Actualizar estado de socio");
+
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
                 conn.Open();
@@ -515,29 +690,77 @@ namespace Gym_System.Core
 
         public bool RegistrarPagoHistorial(long idMembresia, DateTime fechaPago, decimal monto)
         {
+            OperadorAutenticado operador = Autorizacion.Exigir(
+                PermisoOperacion.CobrarPlan,
+                "Registrar historial de cobro de plan");
+
             try
             {
                 using (SqlConnection connection = new SqlConnection(connectionString))
                 {
-                    string query = "INSERT INTO Pagos (IdMembresia, Fecha, Monto) VALUES (@IdMembresia, @Fecha, @Monto)";
-
-                    using (SqlCommand cmd = new SqlCommand(query, connection))
+                    connection.Open();
+                    using (SqlTransaction transaccion = connection.BeginTransaction())
                     {
-                        cmd.Parameters.AddWithValue("@IdMembresia", idMembresia);
-                        cmd.Parameters.AddWithValue("@Fecha", fechaPago); 
-                        cmd.Parameters.AddWithValue("@Monto", monto);
+                        try
+                        {
+                            string query = "INSERT INTO Pagos (IdMembresia, Fecha, Monto) OUTPUT INSERTED.id VALUES (@IdMembresia, @Fecha, @Monto)";
 
-                        connection.Open();
-                        int result = cmd.ExecuteNonQuery();
-                        return result > 0;
+                            long idPago;
+                            using (SqlCommand cmd = new SqlCommand(query, connection, transaccion))
+                            {
+                                cmd.Parameters.AddWithValue("@IdMembresia", idMembresia);
+                                cmd.Parameters.AddWithValue("@Fecha", fechaPago);
+                                cmd.Parameters.AddWithValue("@Monto", monto);
+
+                                object inserted = cmd.ExecuteScalar();
+                                idPago = inserted != null && inserted != DBNull.Value ? Convert.ToInt64(inserted) : 0L;
+                            }
+
+                            if (idPago <= 0)
+                            {
+                                transaccion.Rollback();
+                                return false;
+                            }
+
+                            string detalle = string.Format(
+                                CultureInfo.InvariantCulture,
+                                "PlanId={0}; Monto={1:0.00} MXN; Fecha={2:yyyy-MM-dd}",
+                                idMembresia,
+                                monto,
+                                fechaPago);
+
+                            EventoAuditoria evento = Auditoria.ConstruirEvento(
+                                CategoriaAuditoria.Cobro,
+                                OperacionAuditoria.CobroPlan,
+                                entidad: "Pago",
+                                entidadId: idPago,
+                                motivo: null,
+                                detalle: detalle,
+                                resultado: ResultadoAuditoria.Exitoso,
+                                operadorExplicito: operador);
+
+                            Auditoria.RegistrarEnTransaccion(connection, transaccion, evento);
+                            transaccion.Commit();
+                            return true;
+                        }
+                        catch
+                        {
+                            try { transaccion.Rollback(); } catch { }
+                            throw;
+                        }
                     }
                 }
+            }
+            catch (AutorizacionException)
+            {
+                throw;
             }
             catch (Exception)
             {
                 return false;
             }
         }
+
         /// <summary>
         /// Obtiene la plantilla biométrica (XML) asociada a un miembro desde la base de datos.
         /// La huella se almacena como NVARCHAR(MAX) en formato XML serializado por el SDK DigitalPersona.
@@ -546,6 +769,8 @@ namespace Gym_System.Core
         /// <returns>Cadena XML de la huella, o null si no se encuentra o es nula.</returns>
         public string ObtenerHuella(long idMiembro)
         {
+            Autorizacion.Exigir(PermisoOperacion.OperarAcceso, "Consultar plantilla biométrica de socio");
+
             string plantillaHuella = null;
             string query = "SELECT huella FROM Miembros WHERE id = @id";
 
@@ -565,10 +790,5 @@ namespace Gym_System.Core
 
             return plantillaHuella;
         }
-
-
-
-
-
     }
 }

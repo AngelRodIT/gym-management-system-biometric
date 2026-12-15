@@ -113,6 +113,10 @@ namespace Sistema_Gimnasio
                 DialogResult = true;
                 Close();
             }
+            catch (EsquemaNoMigradoException ex)
+            {
+                MostrarError(ex.Message);
+            }
             catch (Exception ex)
             {
                 MostrarError("No se pudo verificar las credenciales en SQL Server: " + ex.Message);

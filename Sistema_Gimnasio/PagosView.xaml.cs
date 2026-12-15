@@ -69,6 +69,7 @@ namespace Sistema_Gimnasio
 
         public PagosView()
         {
+            Autorizacion.Exigir(PermisoOperacion.VerReportesIngresos, "Abrir reportes de ingresos");
             InitializeComponent();
             DataContext = this;
             CargarDatos(DateTime.Today, DateTime.Today);

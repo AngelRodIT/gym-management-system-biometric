@@ -7,6 +7,7 @@ namespace Sistema_Gimnasio.Seguridad
 {
     /// <summary>
     /// Supervisa la actividad del operador en WPF y dispara el bloqueo automático tras 10 minutos sin interacción.
+    /// Si la sesión ya venció antes de recibir un nuevo evento de entrada, NO la renueva y dispara el bloqueo de inmediato.
     /// </summary>
     public sealed class MonitorInactividad : IDisposable
     {
@@ -48,7 +49,7 @@ namespace Sistema_Gimnasio.Seguridad
 
             _activo = true;
             _bloqueoEnCurso = false;
-            SesionOperador.RegistrarActividad();
+            SesionOperador.RegistrarActividad(limite: _tiempoLimite);
             InputManager.Current.PreProcessInput += InputManager_PreProcessInput;
             _timer.Start();
         }
@@ -68,7 +69,7 @@ namespace Sistema_Gimnasio.Seguridad
         public void ReanudarTrasDesbloqueo()
         {
             _bloqueoEnCurso = false;
-            SesionOperador.RegistrarActividad();
+            SesionOperador.RegistrarActividad(limite: _tiempoLimite);
             if (!_activo && !_dispuesto)
             {
                 Iniciar();
@@ -77,7 +78,7 @@ namespace Sistema_Gimnasio.Seguridad
 
         private void InputManager_PreProcessInput(object sender, PreProcessInputEventArgs e)
         {
-            if (!_activo || _bloqueoEnCurso || e == null || e.StagingItem == null)
+            if (!_activo || _bloqueoEnCurso || !SesionOperador.EstaAutenticado || e == null || e.StagingItem == null)
             {
                 return;
             }
@@ -85,7 +86,11 @@ namespace Sistema_Gimnasio.Seguridad
             InputEventArgs input = e.StagingItem.Input;
             if (input is KeyboardEventArgs || input is MouseButtonEventArgs || input is MouseWheelEventArgs || input is MouseEventArgs)
             {
-                SesionOperador.RegistrarActividad();
+                // Nunca renovar una sesión ya vencida: si expiró, disparar bloqueo inmediato.
+                if (!SesionOperador.RegistrarActividad(limite: _tiempoLimite))
+                {
+                    DispararBloqueo();
+                }
             }
         }
 
@@ -98,12 +103,22 @@ namespace Sistema_Gimnasio.Seguridad
 
             if (SesionOperador.EstaInactiva(_tiempoLimite))
             {
-                _bloqueoEnCurso = true;
-                EventHandler handler = InactividadDetectada;
-                if (handler != null)
-                {
-                    handler(this, EventArgs.Empty);
-                }
+                DispararBloqueo();
+            }
+        }
+
+        private void DispararBloqueo()
+        {
+            if (_bloqueoEnCurso)
+            {
+                return;
+            }
+
+            _bloqueoEnCurso = true;
+            EventHandler handler = InactividadDetectada;
+            if (handler != null)
+            {
+                handler(this, EventArgs.Empty);
             }
         }
 

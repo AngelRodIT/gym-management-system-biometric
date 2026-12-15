@@ -56,7 +56,7 @@ namespace Sistema_Gimnasio
             {
                 try
                 {
-                    OperadorAutenticado operador = Autorizacion.Exigir(
+                    Autorizacion.Exigir(
                         PermisoOperacion.CobrarPlan,
                         "Cobrar plan de membresía");
 
@@ -66,38 +66,12 @@ namespace Sistema_Gimnasio
                     long idMembresia = seleccionada.id;
                     decimal monto = seleccionada.Precio;
 
-                    // Registro atómico transaccional: calcula vigencia restante bajo bloqueo SQL,
-                    // actualiza fechas del miembro, estado Activo e inserta pago en una sola transacción.
+                    // Registro atómico transaccional: valida CobrarPlan en Core, calcula vigencia bajo bloqueo SQL,
+                    // actualiza fechas del miembro, estado Activo, inserta pago y audita COBRO_PLAN en una sola transacción.
                     bool exito = conexion.RegistrarPago(_idMiembro, idMembresia, fechaPago, monto);
 
                     if (exito)
                     {
-                        try
-                        {
-                            string detalle = string.Format(
-                                CultureInfo.InvariantCulture,
-                                "SocioId={0}; PlanId={1}; Plan={2}; Monto={3:0.00} MXN; Fecha={4:yyyy-MM-dd}",
-                                _idMiembro,
-                                idMembresia,
-                                seleccionada.Nombre,
-                                monto,
-                                fechaPago);
-
-                            Auditoria.Registrar(
-                                CategoriaAuditoria.Cobro,
-                                OperacionAuditoria.CobroPlan,
-                                entidad: "Pago",
-                                entidadId: null,
-                                motivo: null,
-                                detalle: detalle,
-                                resultado: ResultadoAuditoria.Exitoso,
-                                operadorExplicito: operador);
-                        }
-                        catch
-                        {
-                            // El cobro ya se confirmó; si falla el registro auxiliar de auditoría, no impedir la notificación de cobro.
-                        }
-
                         BiometricApp.BiometricCache.Invalidar();
                         MessageBox.Show("Pago registrado exitosamente.", "Éxito", MessageBoxButton.OK, MessageBoxImage.Information);
                         this.Close();

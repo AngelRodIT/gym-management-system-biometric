@@ -445,7 +445,7 @@ namespace Gym_System.Core
                 return VisitasCobroResultado.FalloPersistencia(validacion, mensajeError);
             }
 
-            if (!(_repositorio is Visitas_conexion))
+            if (!(_repositorio is Visitas_conexion) && Auditoria.TieneRepositorioPersonalizado)
             {
                 string detalle = string.Format(
                     CultureInfo.InvariantCulture,
@@ -453,7 +453,7 @@ namespace Gym_System.Core
                     visita.Precio,
                     visita.Fecha.Value);
 
-                Auditoria.Registrar(
+                Auditoria.RegistrarInterno(
                     CategoriaAuditoria.Cobro,
                     OperacionAuditoria.CobroVisita,
                     entidad: "Visita",

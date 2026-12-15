@@ -57,7 +57,6 @@ namespace Gym_System.Core
             }
 
             Visitas_agregar visitaValidada = validacion.VisitaValidada;
-            long idInsertado;
 
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
@@ -67,40 +66,63 @@ namespace Gym_System.Core
                     configurarConexion(conn);
                 }
 
-                const string query = "INSERT INTO dbo.Visitas (nombre, fecha, precio) OUTPUT INSERTED.id VALUES (@Nombre, @Fecha, @Precio)";
-
-                using (SqlCommand cmd = new SqlCommand(query, conn))
+                using (SqlTransaction transaccion = conn.BeginTransaction())
                 {
-                    cmd.Parameters.Add("@Nombre", SqlDbType.NVarChar, VisitasValidador.NombreLongitudMaxima).Value = visitaValidada.Nombre;
-                    cmd.Parameters.Add("@Fecha", SqlDbType.DateTime).Value = visitaValidada.Fecha.Value;
+                    try
+                    {
+                        // OUTPUT INSERTED.id devuelve el identificador incluso con SET NOCOUNT ON,
+                        // evitando falsos fallos por conteo de filas (-1) y duplicados al reintentar.
+                        const string query = "INSERT INTO dbo.Visitas (nombre, fecha, precio) OUTPUT INSERTED.id VALUES (@Nombre, @Fecha, @Precio)";
 
-                    SqlParameter precioParam = cmd.Parameters.Add("@Precio", SqlDbType.Decimal);
-                    precioParam.Precision = 10;
-                    precioParam.Scale = 2;
-                    precioParam.Value = visitaValidada.Precio;
+                        long idInsertado;
+                        using (SqlCommand cmd = new SqlCommand(query, conn, transaccion))
+                        {
+                            cmd.Parameters.Add("@Nombre", SqlDbType.NVarChar, VisitasValidador.NombreLongitudMaxima).Value = visitaValidada.Nombre;
+                            cmd.Parameters.Add("@Fecha", SqlDbType.DateTime).Value = visitaValidada.Fecha.Value;
 
-                    object inserted = cmd.ExecuteScalar();
-                    idInsertado = inserted != null && inserted != DBNull.Value ? Convert.ToInt64(inserted) : 0L;
+                            SqlParameter precioParam = cmd.Parameters.Add("@Precio", SqlDbType.Decimal);
+                            precioParam.Precision = 10;
+                            precioParam.Scale = 2;
+                            precioParam.Value = visitaValidada.Precio;
+
+                            object inserted = cmd.ExecuteScalar();
+                            idInsertado = inserted != null && inserted != DBNull.Value ? Convert.ToInt64(inserted) : 0L;
+                        }
+
+                        if (idInsertado <= 0)
+                        {
+                            transaccion.Rollback();
+                            throw new InvalidOperationException("No se pudo persistir el registro de la visita en SQL Server.");
+                        }
+
+                        string detalle = string.Format(
+                            CultureInfo.InvariantCulture,
+                            "Monto={0:0.00} MXN; Fecha={1:yyyy-MM-dd}",
+                            visitaValidada.Precio,
+                            visitaValidada.Fecha.Value);
+
+                        EventoAuditoria evento = Auditoria.ConstruirEvento(
+                            CategoriaAuditoria.Cobro,
+                            OperacionAuditoria.CobroVisita,
+                            entidad: "Visita",
+                            entidadId: idInsertado,
+                            motivo: null,
+                            detalle: detalle,
+                            resultado: ResultadoAuditoria.Exitoso,
+                            operadorExplicito: operador);
+
+                        Auditoria.RegistrarEnTransaccion(conn, transaccion, evento);
+                        transaccion.Commit();
+
+                        visita.id = idInsertado;
+                    }
+                    catch
+                    {
+                        try { transaccion.Rollback(); } catch { }
+                        throw;
+                    }
                 }
             }
-
-            visita.id = idInsertado;
-
-            string detalle = string.Format(
-                CultureInfo.InvariantCulture,
-                "Monto={0:0.00} MXN; Fecha={1:yyyy-MM-dd}",
-                visitaValidada.Precio,
-                visitaValidada.Fecha.Value);
-
-            Auditoria.Registrar(
-                CategoriaAuditoria.Cobro,
-                OperacionAuditoria.CobroVisita,
-                entidad: "Visita",
-                entidadId: idInsertado,
-                motivo: null,
-                detalle: detalle,
-                resultado: ResultadoAuditoria.Exitoso,
-                operadorExplicito: operador);
         }
 
         internal static void EjecutarInsercion(IDbCommand cmd)

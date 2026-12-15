@@ -59,9 +59,17 @@ namespace Sistema_Gimnasio.Views
         // Lógica para agregar miembro 
         private void addButton_Click(object sender, RoutedEventArgs e)
         {
-            FormAgregar formAgregar = new FormAgregar();
-
-            formAgregar.ShowDialog();
+            try
+            {
+                Autorizacion.Exigir(PermisoOperacion.AltaSocio, "Registrar nuevo socio");
+                FormAgregar formAgregar = new FormAgregar();
+                formAgregar.ShowDialog();
+                CargarMiembros();
+            }
+            catch (AutorizacionException ex)
+            {
+                System.Windows.MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
         }
 
          private void membersDataGrid_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -107,20 +115,50 @@ namespace Sistema_Gimnasio.Views
         // Lógica para editar un miembro
         private void editButton_Click(object sender, RoutedEventArgs e)
         {
-            if (membersDataGrid.SelectedItem is DataRowView selectedRow)
+            try
             {
-                long idUsuario = (long)selectedRow.Row["id"]; 
-                FormEditar formEditar = new FormEditar(idUsuario); 
-                formEditar.ShowDialog();
+                Autorizacion.Exigir(PermisoOperacion.EditarSocio, "Editar socio");
+
+                if (membersDataGrid.SelectedItem is DataRowView selectedRow)
+                {
+                    long idUsuario = (long)selectedRow.Row["id"];
+                    FormEditar formEditar = new FormEditar(idUsuario);
+                    formEditar.ShowDialog();
+                    CargarMiembros();
+                }
+                else
+                {
+                    System.Windows.MessageBox.Show("Seleccione un miembro para editar.");
+                }
             }
-            else
+            catch (AutorizacionException ex)
             {
-                System.Windows.MessageBox.Show("Seleccione un miembro para editar.");
+                System.Windows.MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
         }
-        // Lógica para borrar un miembro
+        private void trashButton_Loaded(object sender, RoutedEventArgs e)
+        {
+            if (sender is Button btn)
+            {
+                bool puedeEliminar = Autorizacion.TienePermisoActual(PermisoOperacion.EliminarSocio);
+                btn.Visibility = puedeEliminar ? Visibility.Visible : Visibility.Collapsed;
+                btn.IsEnabled = puedeEliminar;
+            }
+        }
+
+        // Lógica para borrar un miembro (solo administración)
         private void trashButton_Click(object sender, RoutedEventArgs e)
         {
+            try
+            {
+                Autorizacion.Exigir(PermisoOperacion.EliminarSocio, "Eliminar socio");
+            }
+            catch (AutorizacionException ex)
+            {
+                System.Windows.MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
             if (membersDataGrid.SelectedItem is DataRowView selectedRow)
             {
                 long idUsuario = (long)selectedRow.Row["id"];
@@ -151,6 +189,10 @@ namespace Sistema_Gimnasio.Views
                             System.Windows.MessageBox.Show("No se pudo eliminar el usuario.", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
                         }
                     }
+                    catch (AutorizacionException ex)
+                    {
+                        System.Windows.MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    }
                     catch (Exception ex)
                     {
                         System.Windows.MessageBox.Show("Error al eliminar el usuario: " + ex.Message, "Error", MessageBoxButton.OK, MessageBoxImage.Error);
@@ -163,23 +205,31 @@ namespace Sistema_Gimnasio.Views
             }
         }
 
-
         private void payButton_Click(object sender, RoutedEventArgs e)
         {
-            if (membersDataGrid.SelectedItem is DataRowView selectedRow)
+            try
             {
-                long idUsuario = (long)selectedRow.Row["id"];
+                Autorizacion.Exigir(PermisoOperacion.CobrarPlan, "Cobrar plan de membresía");
 
-                // Abrir la nueva ventana WPF como ventana emergente 
-                PagoButWindow pagoWindow = new PagoButWindow(idUsuario);
-                pagoWindow.ShowDialog();
+                if (membersDataGrid.SelectedItem is DataRowView selectedRow)
+                {
+                    long idUsuario = (long)selectedRow.Row["id"];
 
-                // Actualizar los estados de los miembros tras el pago y refrescar el DataGrid
-                ActualizarEstados_Automatico();
+                    // Abrir la nueva ventana WPF como ventana emergente
+                    PagoButWindow pagoWindow = new PagoButWindow(idUsuario);
+                    pagoWindow.ShowDialog();
+
+                    // Actualizar los estados de los miembros tras el pago y refrescar el DataGrid
+                    ActualizarEstados_Automatico();
+                }
+                else
+                {
+                    System.Windows.MessageBox.Show("Seleccione un miembro para registrar el pago.");
+                }
             }
-            else
+            catch (AutorizacionException ex)
             {
-                System.Windows.MessageBox.Show("Seleccione un miembro para registrar el pago.");
+                System.Windows.MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
         }
 
