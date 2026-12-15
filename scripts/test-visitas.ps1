@@ -691,6 +691,7 @@ namespace Gym_System.Tests
             {
                 RepositorioVisitasFalso repo = new RepositorioVisitasFalso();
                 VisitasView view = new VisitasView(repo);
+                view.datePickerPago.ApplyTemplate();
                 view.txtNombre.Text = "Visitante Sin Precio";
                 view.txtPrecio.Text = "";
                 view.datePickerPago.SelectedDate = fechaPrevia;
@@ -718,6 +719,7 @@ namespace Gym_System.Tests
             {
                 RepositorioVisitasFalso repo = new RepositorioVisitasFalso();
                 VisitasView view = new VisitasView(repo);
+                view.datePickerPago.ApplyTemplate();
                 view.txtNombre.Text = "Visitante Formato";
                 view.txtPrecio.Text = "50,50";
                 view.datePickerPago.SelectedDate = fechaPrevia;
@@ -738,6 +740,7 @@ namespace Gym_System.Tests
             {
                 RepositorioVisitasFalso repo = new RepositorioVisitasFalso();
                 VisitasView view = new VisitasView(repo);
+                view.datePickerPago.ApplyTemplate();
                 view.txtNombre.Text = "Visitante Negativo";
                 view.txtPrecio.Text = "-25.00";
                 view.datePickerPago.SelectedDate = fechaPrevia;
@@ -759,6 +762,7 @@ namespace Gym_System.Tests
             {
                 RepositorioVisitasFalso repo = new RepositorioVisitasFalso();
                 VisitasView view = new VisitasView(repo);
+                view.datePickerPago.ApplyTemplate();
                 view.txtNombre.Text = "Visitante Sin Fecha";
                 view.txtPrecio.Text = "50.00";
                 view.datePickerPago.SelectedDate = null;
@@ -771,7 +775,11 @@ namespace Gym_System.Tests
                     view.txtNombre.Text != "Visitante Sin Fecha" || view.txtPrecio.Text != "50.00" ||
                     view.datePickerPago.SelectedDate.HasValue)
                 {
-                    fallos.Add("WPF 3d (fecha faltante): no mostró error en Fecha o no conservó los 3 controles.");
+                    fallos.Add(
+                        "WPF 3d (fecha faltante): inv=" + repo.Invocaciones +
+                        ", errFecha=" + view.txtErrorFecha.Visibility +
+                        " ('" + view.txtErrorFecha.Text + "'), dpText='" + view.datePickerPago.Text +
+                        "', sel=" + view.datePickerPago.SelectedDate);
                 }
             }
 
@@ -780,6 +788,7 @@ namespace Gym_System.Tests
             {
                 RepositorioVisitasFalso repo = new RepositorioVisitasFalso();
                 VisitasView view = new VisitasView(repo);
+                view.datePickerPago.ApplyTemplate();
                 view.txtNombre.Text = "";
                 view.txtPrecio.Text = "abc";
                 view.datePickerPago.SelectedDate = null;
@@ -793,7 +802,12 @@ namespace Gym_System.Tests
                     view.borderEstadoFormulario.Visibility != Visibility.Collapsed ||
                     view.txtNombre.Text != "" || view.txtPrecio.Text != "abc" || view.datePickerPago.SelectedDate.HasValue)
                 {
-                    fallos.Add("WPF 3e (3 errores simultáneos): no mostró los 3 mensajes inline o no conservó los 3 controles.");
+                    fallos.Add(
+                        "WPF 3e (3 errores simultáneos): inv=" + repo.Invocaciones +
+                        ", errNom=" + view.txtErrorNombre.Visibility +
+                        ", errPre=" + view.txtErrorPrecio.Visibility +
+                        ", errFec=" + view.txtErrorFecha.Visibility +
+                        ", dpText='" + view.datePickerPago.Text + "'");
                 }
 
                 // Corregir campo por campo debe limpiar el mensaje inline correspondiente
@@ -836,6 +850,7 @@ namespace Gym_System.Tests
                     ErrorSimulado = new InvalidOperationException("Fallo SQL simulado en formulario WPF")
                 };
                 VisitasView view = new VisitasView(repo);
+                view.datePickerPago.ApplyTemplate();
                 view.txtNombre.Text = "Visitante Fallo WPF";
                 view.txtPrecio.Text = "$120.50";
                 view.datePickerPago.SelectedDate = fechaPrevia;
