@@ -10,7 +10,8 @@
 | Categoría | Síntoma Principal | Causa Frecuente | Solución Rápida |
 | :--- | :--- | :--- | :--- |
 | **Base de Datos** | Error 26 / 40 al iniciar la app | Servicio SQL detenido o protocolo TCP inactivo | Iniciar servicio `MSSQL$SQLEXPRESS01` y habilitar TCP/IP. |
-| **Base de Datos** | Error 18456 (*Login failed*) | Usuario de Windows sin permisos en `SistemaGimnasio` | Asignar roles `db_datareader` y `db_datawriter` al usuario. |
+| **Base de Datos** | Error 18456 (*Login failed*) | Cuenta de operación sin login o sin permisos en `SistemaGimnasio` | Asignar **solo** el rol `[rl_GymAppRuntime]` con `scripts/Configure-SqlLeastPrivilege.sql` (nunca `db_datawriter`). |
+| **Instalación** | `Install-Gym.ps1` termina con código 1 o 2 | Paquete alterado, SDK ausente, migración fallida o diagnóstico con errores | Ver sección 6 y `estado\registro-puesto-*.json`. |
 | **Hardware** | Lector no enciende luz roja | Falta driver RTE del fabricante o cable USB suelto | Instalar DigitalPersona RTE y conectar a puerto USB directo. |
 | **Hardware** | Error `DP_DEVICE_FAILURE` | Fluctuación de voltaje USB o desconexión en caliente | Desconectar y reconectar lector; el software recupera sin reiniciar. |
 | **Biometría** | Huella no reconocida | Prisma sucio, dedo muy reseco o enrolamiento deficiente | Limpiar prisma con microfibra; re-enrolar con 4 tomas consistentes. |
@@ -70,19 +71,11 @@ System.Data.SqlClient.SqlException: Error de inicio de sesión del usuario 'DOMI
 El usuario de Windows que inició sesión en el equipo no cuenta con un Login en SQL Server o carece de permisos sobre la base de datos `SistemaGimnasio`.
 
 #### Solución
-Ejecute en SSMS o `sqlcmd` con una cuenta administradora:
-```sql
-USE master;
-GO
-CREATE LOGIN [DOMINIO\usuario] FROM WINDOWS;
-GO
-USE SistemaGimnasio;
-GO
-CREATE USER [Operador] FOR LOGIN [DOMINIO\usuario];
-ALTER ROLE db_datareader ADD MEMBER [Operador];
-ALTER ROLE db_datawriter ADD MEMBER [Operador];
-GO
+No conceda `db_datareader` ni `db_datawriter`: con esos roles la cuenta podría alterar `dbo.AuditoriaOperaciones`, `dbo.Operadores` o `dbo.Pagos` desde SSMS. Con una cuenta administradora, cree el login (Windows o SQL) si no existe y asígnele **solo** el rol granular `[rl_GymAppRuntime]`:
+```powershell
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -v AppSqlUser="DOMINIO\usuario" -i "scripts/Configure-SqlLeastPrivilege.sql"
 ```
+También puede hacerlo `Install-Gym.ps1 -AppSqlUser "DOMINIO\usuario"` (ver [DEPLOYMENT.md](DEPLOYMENT.md), secciones 4.3 y 10.4). El diagnóstico `Install-Gym.ps1 -DiagnoseOnly` avisa si falta el rol.
 
 ---
 
@@ -226,3 +219,58 @@ Si el comando genérico `msbuild` no se reconoce en su terminal, utilice la ruta
 ```powershell
 & "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\MSBuild\Current\Bin\MSBuild.exe" Sistema_Gimnasio.sln /p:Configuration=Debug
 ```
+
+---
+
+## 6. Instalación, Actualización y Reversión (`Install-Gym.ps1`)
+
+Cada ejecución de [scripts/Install-Gym.ps1](../scripts/Install-Gym.ps1) deja dos archivos:
+
+- `<InstallRoot>\logs\install-<fechaUTC>.log`: transcripción completa de la ejecución.
+- `<InstallRoot>\estado\registro-puesto-<fechaUTC>.json`: verificación inicial, con cada comprobación marcada como `OK`, `AVISO` o `ERROR`.
+
+El estado de la instalación (versión activa, versión previa, respaldo previo a la migración e historial) está en `<InstallRoot>\estado\instalacion.json`.
+
+### 6.1. Códigos de salida
+
+| Código | Significado | Qué hacer |
+| :--- | :--- | :--- |
+| `0` | Operación completada; el diagnóstico no tiene errores. | Nada. Los `AVISO` (p. ej. el lector desconectado) no bloquean la operación. |
+| `1` | Operación cancelada o fallida (falla cerrada). | Lea el mensaje `[ERROR]` y la transcripción. La versión activa no cambió. |
+| `2` | Operación completada, pero el diagnóstico tiene errores. | Revise las comprobaciones `ERROR` del registro del puesto antes de operar. |
+
+### 6.2. Mensajes frecuentes
+
+| Mensaje | Causa | Solución |
+| :--- | :--- | :--- |
+| `Paquete alterado o incompleto ... SHA-256 no coincide` | El `.zip` se dañó o alguien lo modificó tras generarlo. | Vuelva a descargar el artefacto de la CI y compare el hash con el archivo `.zip.sha256`. |
+| `Faltan DLL del SDK DigitalPersona` | No se indicó `-VendorSdkPath` o la carpeta no contiene las 4 DLL. | Obtenga el SDK por el canal oficial (`vendor-sdk\LEEME.txt`) y repita con `-VendorSdkPath`. |
+| `La base [SistemaGimnasio] no existe` | La instancia es incorrecta o es la primera instalación. | Verifique `-ServerInstance`. Si es la primera instalación, use `-InitializeDatabase`. |
+| `Se requiere -BackupDirectory` | La base ya existe y hace falta un respaldo previo a la migración. | Indique una carpeta en la que pueda escribir la cuenta del servicio SQL (p. ej. `NT Service\MSSQL$SQLEXPRESS01`). |
+| `Backup-Database.ps1 terminó con código ...` | El respaldo o `RESTORE VERIFYONLY` falló; consulte [OPERATIONS.md](OPERATIONS.md). | Corrija los permisos o el espacio de `-BackupDirectory`. No se migró nada. |
+| `Migración fallida; la base se restauró al estado previo` | Una migración lanzó un error. | La base y la aplicación siguen como antes. Revise el error SQL en la transcripción. |
+| `No se encontró sqlcmd.exe` | Faltan las herramientas de línea de comandos de SQL Server. | Instálelas o indique `-SqlcmdPath`. |
+| `No hay versión previa conservada` | Se pidió `-Rollback` sin `app.anterior` (solo se conserva un nivel). | Reinstale la versión deseada con su paquete. |
+
+### 6.3. Diagnóstico del puesto (`-DiagnoseOnly`)
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Install-Gym.ps1 -DiagnoseOnly
+```
+
+| Comprobación con `ERROR`/`AVISO` | Interpretación |
+| :--- | :--- |
+| `.NET Framework 4.8` | Instale .NET Framework 4.8 desde el canal oficial de Microsoft. |
+| `SDK fabricante ... Versión de ensamblado distinta` | Las DLL no corresponden a la versión del SDK con la que se compiló. Use las indicadas en `manifest.json`. |
+| `Lector U.are.U 4500` en `AVISO` | El lector no está conectado o no se reconoce; ver sección 2.1 (`USB\VID_05BA&PID_000A`). |
+| `RTE/driver DigitalPersona` en `AVISO` | Falta el RTE del fabricante; ver [DEPLOYMENT.md](DEPLOYMENT.md), sección 6. |
+| `Compatibilidad lector/arquitectura` en `AVISO` | No hay bibliotecas nativas (`dpfpdd.dll`, `dpfj.dll`) para los bits del proceso. `AnyCPU` en Windows x64 se ejecuta a 64 bits y necesita el RTE x64; `AnyCPU-32BitPreferred` o `x86` necesitan el RTE x86. |
+| `Conexión SQL con la cadena de la aplicación` | Ver secciones 1.1 y 1.2. La prueba usa exactamente la cadena de `Sistema_Gimnasio.exe.config`. |
+| `Migraciones detectadas` | La base no tiene 001..003. Reinstale con el paquete o aplique `database/migrations` en orden. |
+| `Privilegios de la cuenta que ejecuta el diagnóstico` en `AVISO` | Es lo esperado al instalar como DBA. La recepción **nunca** debe operar con esa cuenta. |
+
+### 6.4. Reversión (`-Rollback`)
+
+- Cierre la aplicación en todos los puestos antes de revertir: la restauración usa `SINGLE_USER WITH ROLLBACK IMMEDIATE` y desconecta las sesiones abiertas.
+- Si la restauración falla, el script intenta devolver la base a `MULTI_USER` y termina con código 1. La aplicación activa no se rota.
+- Los movimientos registrados después de la actualización solo quedan en el respaldo de seguridad (`ultimoRespaldoSeguridadReversion` en `instalacion.json`). Para recuperarlos, use un simulacro aislado ([scripts/restore-drill.sql](../scripts/restore-drill.sql)) y no restaure sobre producción.
