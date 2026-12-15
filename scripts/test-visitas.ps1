@@ -90,10 +90,11 @@ if ($allFilesExist) {
 
     $conexionHardened = ($conexionText -match 'VisitasValidador\.ValidarVisita') -and
                         (-not ($conexionText -match 'filasAfectadas\s*<=\s*0')) -and
+                        ($conexionText -match 'OUTPUT\s+INSERTED\.id\s+INTO\s+@Insertado') -and
                         ($conexionText -match 'SqlDbType\.Decimal') -and
                         ($conexionText -match '<\s*@FinMesExclusivo')
-    Assert-Check "Visitas_conexion valida, tipa parámetros, tolera NOCOUNT ON y usa rango semiabierto" $conexionHardened `
-        $(if ($conexionHardened) { "Visitas_conexion valida antes de SQL, usa parámetros tipados, no rechaza ExecuteNonQuery() == -1 (SET NOCOUNT ON) y aplica < @FinMesExclusivo" } else { "Falta alguna salvaguarda o persiste dependencia de filasAfectadas <= 0 en Visitas_conexion.cs" })
+    Assert-Check "Visitas_conexion valida, tipa parámetros, usa OUTPUT INTO, tolera NOCOUNT ON y usa rango semiabierto" $conexionHardened `
+        $(if ($conexionHardened) { "Visitas_conexion valida antes de SQL, usa parámetros tipados y OUTPUT INSERTED.id INTO @Insertado, no rechaza ExecuteNonQuery() == -1 (SET NOCOUNT ON) y aplica < @FinMesExclusivo" } else { "Falta alguna salvaguarda (OUTPUT INTO @Insertado, validación o rango semiabierto) en Visitas_conexion.cs" })
 }
 
 # ---------------------------------------------------------
@@ -986,9 +987,9 @@ END;
 
                 $okSqlC = (-not $resFalloSql.Exito) -and (-not $resFalloSql.PersistenciaEjecutada) -and
                           $resFalloSql.ConservarFormulario -and ($null -eq $resFalloSql.MensajeConfirmacion) -and
-                          (-not [string]::IsNullOrWhiteSpace($resFalloSql.ErrorPersistencia)) -and ($countC -eq 1) -and ($auditCountC -eq 1)
+                          ($resFalloSql.ErrorPersistencia -like '*Fallo simulado de escritura SQL*') -and ($countC -eq 1) -and ($auditCountC -eq 1)
                 Assert-Check "SQL aislado - Fallo de escritura conserva formulario sin confirmación" $okSqlC `
-                    $(if ($okSqlC) { "Error SQL capturado de forma controlada; formulario conservado y conteo intacto (Visitas=$countC, Auditoria=$auditCountC)" } else { "Fallo al manejar error SQL (Exito=$($resFalloSql.Exito), Conservar=$($resFalloSql.ConservarFormulario), Count=$countC, AuditCount=$auditCountC)" })
+                    $(if ($okSqlC) { "Error SQL del trigger capturado de forma controlada; formulario conservado y conteo intacto (Visitas=$countC, Auditoria=$auditCountC)" } else { "Fallo al manejar error SQL (Exito=$($resFalloSql.Exito), Conservar=$($resFalloSql.ConservarFormulario), Count=$countC, AuditCount=$auditCountC, Error=$($resFalloSql.ErrorPersistencia))" })
 
                 # SQL Test D: ObtenerVisitasDelMesActual incluye último día del mes con hora 23:59:59
                 $ahora = Get-Date
@@ -1018,6 +1019,60 @@ END;
                           ($resNocount.MensajeConfirmacion -like '*$75.00 MXN*') -and ($countDespuesNocount -eq ($countAntesNocount + 1))
                 Assert-Check "SQL aislado - SET NOCOUNT ON persiste sin falso fallo ni duplicados" $okSqlE `
                     $(if ($okSqlE) { "INSERT bajo SET NOCOUNT ON confirmó éxito, limpió formulario y registró 1 fila nueva" } else { "Fallo bajo SET NOCOUNT ON (Exito=$($resNocount.Exito), Conservar=$($resNocount.ConservarFormulario), FilasAntes=$countAntesNocount, FilasDespues=$countDespuesNocount, Error=$($resNocount.ErrorPersistencia))" })
+
+                # SQL Test F (Issue #30 #5): Trigger AFTER INSERT habilitado ejerce OUTPUT INSERTED.id INTO @Insertado (evita Error 334)
+                $cmdCreateLog = $verifyConn.CreateCommand()
+                $cmdCreateLog.CommandText = @"
+CREATE TABLE dbo.VisitasTriggerLog
+(
+    logId INT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+    visitaId BIGINT NOT NULL
+);
+"@
+                [void]$cmdCreateLog.ExecuteNonQuery()
+
+                $cmdTrigOk = $verifyConn.CreateCommand()
+                $cmdTrigOk.CommandText = @"
+CREATE TRIGGER dbo.TR_Visitas_AuditoriaOutputInto
+ON dbo.Visitas
+AFTER INSERT
+AS
+BEGIN
+    SET NOCOUNT ON;
+    INSERT INTO dbo.VisitasTriggerLog (visitaId)
+    SELECT i.id FROM inserted AS i;
+END;
+"@
+                [void]$cmdTrigOk.ExecuteNonQuery()
+
+                try {
+                    $countAntesTrig = [int]$cmdCount.ExecuteScalar()
+                    $auditAntesTrig = [int]$cmdAuditCount.ExecuteScalar()
+                    $resTrigOk = $servicioSql.RegistrarCobro("Visitante Trigger OutputInto", "85.00", $fechaPrueba, $false)
+                    $countDespuesTrig = [int]$cmdCount.ExecuteScalar()
+                    $auditDespuesTrig = [int]$cmdAuditCount.ExecuteScalar()
+
+                    $cmdTrigLogMatch = $verifyConn.CreateCommand()
+                    $cmdTrigLogMatch.CommandText = @"
+SELECT COUNT(*)
+FROM dbo.VisitasTriggerLog AS l
+INNER JOIN dbo.Visitas AS v ON v.id = l.visitaId
+WHERE v.nombre = N'Visitante Trigger OutputInto';
+"@
+                    $trigLogCount = [int]$cmdTrigLogMatch.ExecuteScalar()
+
+                    $okSqlF = $resTrigOk.Exito -and $resTrigOk.PersistenciaEjecutada -and (-not $resTrigOk.ConservarFormulario) -and
+                              ($resTrigOk.MensajeConfirmacion -like '*$85.00 MXN*') -and
+                              ($countDespuesTrig -eq ($countAntesTrig + 1)) -and
+                              ($auditDespuesTrig -eq ($auditAntesTrig + 1)) -and
+                              ($trigLogCount -eq 1)
+                    Assert-Check "SQL aislado (Issue #30 #5) - Trigger AFTER INSERT activo ejerce OUTPUT INTO @Insertado sin Error 334" $okSqlF `
+                        $(if ($okSqlF) { "INSERT con trigger AFTER INSERT habilitado persistió visita, auditoría y registro en VisitasTriggerLog" } else { "Fallo con trigger AFTER INSERT (Exito=$($resTrigOk.Exito), VisitasAntes=$countAntesTrig, VisitasDespues=$countDespuesTrig, AuditAntes=$auditAntesTrig, AuditDespues=$auditDespuesTrig, TrigLog=$trigLogCount, Error=$($resTrigOk.ErrorPersistencia))" })
+                } finally {
+                    $cmdCleanTrig = $verifyConn.CreateCommand()
+                    $cmdCleanTrig.CommandText = "IF OBJECT_ID(N'dbo.TR_Visitas_AuditoriaOutputInto', N'TR') IS NOT NULL DROP TRIGGER dbo.TR_Visitas_AuditoriaOutputInto; IF OBJECT_ID(N'dbo.VisitasTriggerLog', N'U') IS NOT NULL DROP TABLE dbo.VisitasTriggerLog;"
+                    [void]$cmdCleanTrig.ExecuteNonQuery()
+                }
             } finally {
                 $verifyConn.Close()
                 $verifyConn.Dispose()
