@@ -156,8 +156,14 @@ function Compare-Lines($Expected, $Actual) {
 }
 
 function Get-DirFingerprint([string]$Dir) {
-    $lines = foreach ($f in (Get-ChildItem -LiteralPath $Dir -Recurse -File | Sort-Object FullName)) {
-        $rel = $f.FullName.Substring($Dir.Length).TrimStart('\')
+    # La raíz se obtiene enumerando su carpeta padre para que su FullName use la misma forma (nombres largos
+    # frente a 8.3, p. ej. RUNNER~1) que los archivos enumerados; si no, las rutas relativas quedarían desplazadas.
+    $leaf = Split-Path -Leaf $Dir
+    $rootItem = Get-ChildItem -LiteralPath (Split-Path -Parent $Dir) -Directory | Where-Object { $_.Name -eq $leaf } | Select-Object -First 1
+    if ($null -eq $rootItem) { return "" }
+    $root = $rootItem.FullName.TrimEnd('\')
+    $lines = foreach ($f in (Get-ChildItem -LiteralPath $root -Recurse -File | Sort-Object FullName)) {
+        $rel = $f.FullName.Substring($root.Length).TrimStart('\')
         if ($rel -match '\.config$') { continue }
         "$rel=" + (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash
     }
@@ -612,7 +618,7 @@ GO
             $state = Get-Content -LiteralPath $stateFile -Raw -Encoding UTF8 | ConvertFrom-Json
             $dbAfterFail = Get-DbFingerprint $SqlServerInstance $dbName
             Assert-Check "Actualización con migración fallida termina con error" (($r.ExitCode -eq 1) -and ($r.Output -match 'Migraci.n fallida')) "código $($r.ExitCode)"
-            if ($r.ExitCode -ne 1) { Show-ChildOutput $r "Install-Gym (actualización fallida)" }
+            if (($r.ExitCode -ne 1) -or ($r.Output -notmatch 'Migraci.n fallida')) { Show-ChildOutput $r "Install-Gym (actualización fallida)" }
             Assert-Check "Tras la falla: base restaurada al estado previo" ($dbAfterFail -eq $dbFingerprintV2) $(if ($dbAfterFail -ne $dbFingerprintV2) { Compare-Lines ($dbFingerprintV2 -split "`n") ($dbAfterFail -split "`n") } else { "huella idéntica a la v2" })
             $appAfterFail = Get-DirFingerprint $appDir
             if ($appAfterFail -ne $appFingerprintV2) { Write-Host "      Diferencias app: $(Compare-Lines ($appFingerprintV2 -split "`n") ($appAfterFail -split "`n"))" }
@@ -624,7 +630,7 @@ GO
             # ---------- 3e. Reversión ----------
             $r = Invoke-ChildScript $installScript ($baseArgs + @("-Rollback", "-BackupDirectory", $backupDir))
             Assert-Check "Reversión v2 -> v1 (código 0)" ($r.ExitCode -eq 0) "código $($r.ExitCode)"
-            if ($r.ExitCode -ne 0) { Show-ChildOutput $r "Install-Gym -Rollback" }
+            if (($r.ExitCode -ne 0) -or ($r.Output -notmatch 'RESTORE_DONE|restaurada')) { Show-ChildOutput $r "Install-Gym -Rollback" }
             $state = Get-Content -LiteralPath $stateFile -Raw -Encoding UTF8 | ConvertFrom-Json
             Assert-Check "Estado tras revertir: activa v1, sin previa" (([string]$state.actual.version -eq [string]$manifestV1.version) -and ($null -eq $state.anterior)) "actual=$($state.actual.version)"
             $appAfter = Get-DirFingerprint $appDir
