@@ -172,7 +172,7 @@ GO
 > Si en un entorno de laboratorio o servicio dedicado requiere usar una cuenta Windows concreta sin login SQL, aplique `scripts/Configure-SqlLeastPrivilege.sql` pasando ese principal en `-v AppSqlUser=...` para asignarle **únicamente** el rol granular `[rl_GymAppRuntime]` (nunca `db_datawriter`).
 
 ### 4.3. Escenario 2: Autenticación SQL Server con Rol `[rl_GymAppRuntime]` (Recomendado para Producción)
-Cree un login SQL dedicado exclusivamente a la aplicación y aplique el script idempotente [scripts/Configure-SqlLeastPrivilege.sql](../scripts/Configure-SqlLeastPrivilege.sql), que crea el rol `[rl_GymAppRuntime]`, revoca cualquier membresía previa en `db_owner`/`db_ddladmin`/`db_datareader`/`db_datawriter`, concede solo permisos granulares por tabla y deniega `UPDATE`/`DELETE` sobre las tablas de auditoría y permisos DDL (`ALTER`, `ALTER ANY SCHEMA`, `CONTROL`, etc.):
+Cree un login SQL dedicado exclusivamente a la aplicación y aplique el script idempotente [scripts/Configure-SqlLeastPrivilege.sql](../scripts/Configure-SqlLeastPrivilege.sql), que crea el rol `[rl_GymAppRuntime]`, revoca cualquier membresía previa en `db_owner`/`db_ddladmin`/`db_datareader`/`db_datawriter`, concede solo permisos granulares por tabla y deniega `UPDATE`/`DELETE` sobre las tablas de auditoría y permisos DDL (`ALTER`, `ALTER ANY SCHEMA`, `CREATE TABLE`, `TAKE OWNERSHIP`, etc., sin `DENY CONTROL` ni `DENY CONNECT` a nivel de base):
 
 ```sql
 USE master;

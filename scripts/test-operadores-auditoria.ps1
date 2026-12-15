@@ -1,6 +1,9 @@
 ﻿[CmdletBinding()]
 param(
-    [string]$RepoRoot
+    [string]$RepoRoot,
+    [string]$SqlServerInstance = "",
+    [string]$DatabaseName = "",
+    [switch]$RequireSql
 )
 
 if ([string]::IsNullOrWhiteSpace($RepoRoot)) {
@@ -99,16 +102,44 @@ Assert-Check "Auditoría append-only: sin UPDATE ni DELETE sobre dbo.AuditoriaOp
     (-not ($schemaText -match '(UPDATE|DELETE\s+FROM)\s+(dbo\.)?AuditoriaOperaciones'))
 ) "Retención trimestral append-only en dbo.AuditoriaArchivoTrimestral"
 
+$leastPrivNoComments = [System.Text.RegularExpressions.Regex]::Replace(
+    [System.Text.RegularExpressions.Regex]::Replace($leastPrivText, '/\*[\s\S]*?\*/', ''),
+    '--[^\r\n]*',
+    ''
+)
+$denyDbMatches = [System.Text.RegularExpressions.Regex]::Matches(
+    $leastPrivNoComments,
+    '(?is)\bDENY\b(?<perms>[^;]+?)\bTO\b'
+)
+$tieneDenyPeligrosoEnBd = $false
+foreach ($m in $denyDbMatches) {
+    $permsPart = $m.Groups['perms'].Value
+    # Solo inspeccionar DENYs a nivel de base de datos (sin cláusula ON <objeto>)
+    if ($permsPart -notmatch '(?i)\bON\b') {
+        if ($permsPart -match '(?i)\b(CONTROL|CONNECT|SELECT|INSERT)\b') {
+            $tieneDenyPeligrosoEnBd = $true
+        }
+    }
+}
+
 Assert-Check "Script Configure-SqlLeastPrivilege.sql deniega UPDATE/DELETE en auditoría, usa DDL válidos y falla cerrado" (
-    ($leastPrivText -match '\$\(AppSqlUser\)') -and
-    ($leastPrivText -match 'RAISERROR') -and
-    ($leastPrivText -match 'DENY\s+UPDATE,\s*DELETE\s+ON\s+dbo\.AuditoriaOperaciones') -and
-    ($leastPrivText -match 'DENY\s+UPDATE,\s*DELETE\s+ON\s+dbo\.AuditoriaArchivoTrimestral') -and
-    ($leastPrivText -match 'DENY\s+DELETE\s+ON\s+dbo\.Operadores') -and
-    (-not ($leastPrivText -match 'DENY[\s\S]{0,80}\bDROP\b')) -and
-    ($leastPrivText -match 'DENY\s+ALTER') -and
-    ($leastPrivText -match '\bCONTROL\b')
-) "Login SQL dedicado sin UPDATE/DELETE en auditoría, sin DENY DROP inválido y con revocación de roles amplios"
+    ($leastPrivNoComments -match '\$\(AppSqlUser\)') -and
+    ($leastPrivNoComments -match 'RAISERROR') -and
+    ($leastPrivNoComments -match 'DENY\s+UPDATE,\s*DELETE\s+ON\s+dbo\.AuditoriaOperaciones') -and
+    ($leastPrivNoComments -match 'DENY\s+UPDATE,\s*DELETE\s+ON\s+dbo\.AuditoriaArchivoTrimestral') -and
+    ($leastPrivNoComments -match 'DENY\s+DELETE\s+ON\s+dbo\.Operadores') -and
+    ($leastPrivNoComments -match 'DENY\s+DELETE\s+ON\s+dbo\.Membresias') -and
+    (-not ($leastPrivNoComments -match 'DENY[\s\S]{0,80}\bDROP\b')) -and
+    ($leastPrivNoComments -match 'DENY\s+ALTER') -and
+    ($leastPrivNoComments -match '\bCREATE\s+TABLE\b') -and
+    ($leastPrivNoComments -match '\bTAKE\s+OWNERSHIP\b')
+) "Login SQL dedicado sin UPDATE/DELETE en auditoría, sin DELETE en Operadores/Membresias, sin DENY DROP inválido y con revocación de roles amplios"
+
+Assert-Check "Issue #30 #1: Configure-SqlLeastPrivilege.sql NO incluye DENY CONTROL ni DENY CONNECT a nivel de base" (
+    (-not $tieneDenyPeligrosoEnBd) -and
+    ($leastPrivNoComments -match 'REVOKE\s+CONTROL\s+FROM\s+\[rl_GymAppRuntime\]') -and
+    ($leastPrivNoComments -match 'GRANT\s+CONNECT\s+TO')
+) "El rol [rl_GymAppRuntime] no tiene DENY CONTROL/CONNECT/SELECT/INSERT a nivel de base y conserva CONNECT operativo"
 
 $deployDocText = Get-Content -LiteralPath (Join-Path $RepoRoot "Docs\DEPLOYMENT.md") -Raw
 Assert-Check "Sol r2 #2: Docs/DEPLOYMENT.md no concede db_datawriter y documenta rl_GymAppRuntime + revocación" (
@@ -1277,6 +1308,213 @@ namespace Gym_System.Tests
         Assert-Check "Sol r2 #3: Prueba WinForms RegistroFormulariosAbiertos" $false "Excepción: $($_.Exception.Message)"
     } finally {
         Remove-Item -LiteralPath $wfTempDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# ---------------------------------------------------------
+# 4. Prueba de integración opcional con SQL Server aislado (privilegios mínimos rl_GymAppRuntime)
+# ---------------------------------------------------------
+Write-Host "`n--- Sección 4: Prueba SQL Opcional (Conexión y Privilegios Mínimos de rl_GymAppRuntime) ---" -ForegroundColor Yellow
+
+if ([string]::IsNullOrWhiteSpace($SqlServerInstance)) {
+    if ($RequireSql) {
+        Assert-Check "Parámetro -SqlServerInstance requerido" $false "Se especificó -RequireSql pero falta -SqlServerInstance (ej. '.\SQLEXPRESS01')"
+    } else {
+        Write-Host "[SKIP] Prueba SQL de privilegios mínimos omitida (no se indicó -SqlServerInstance). Para ejecutarla en Windows con SQL Server:" -ForegroundColor DarkYellow
+        Write-Host "       powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-operadores-auditoria.ps1 -SqlServerInstance '.\SQLEXPRESS01' -RequireSql" -ForegroundColor DarkYellow
+    }
+} else {
+    $testDbName = if ([string]::IsNullOrWhiteSpace($DatabaseName)) {
+        "SistemaGimnasio_TestSeguridad_" + [System.Guid]::NewGuid().ToString("N").Substring(0, 8)
+    } else {
+        $DatabaseName.Trim()
+    }
+
+    if ($testDbName -ieq "SistemaGimnasio" -or $testDbName -ieq "[SistemaGimnasio]") {
+        Assert-Check "Guardrail de base aislada" $false "Prohibido ejecutar pruebas de integración sobre la base de producción 'SistemaGimnasio'."
+    } else {
+        $runtimeLogin = "GymAppRuntimeTest_" + [System.Guid]::NewGuid().ToString("N").Substring(0, 8)
+        $runtimePassword = "GymTest#2026!" + [System.Guid]::NewGuid().ToString("N").Substring(0, 8)
+
+        $masterConnBuilder = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
+        $masterConnBuilder["Data Source"] = $SqlServerInstance
+        $masterConnBuilder["Initial Catalog"] = "master"
+        $masterConnBuilder["Integrated Security"] = $true
+        $masterConnBuilder["Connect Timeout"] = 10
+
+        $testConnBuilder = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
+        $testConnBuilder["Data Source"] = $SqlServerInstance
+        $testConnBuilder["Initial Catalog"] = $testDbName
+        $testConnBuilder["Integrated Security"] = $true
+        $testConnBuilder["Connect Timeout"] = 10
+
+        $runtimeConnBuilder = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
+        $runtimeConnBuilder["Data Source"] = $SqlServerInstance
+        $runtimeConnBuilder["Initial Catalog"] = $testDbName
+        $runtimeConnBuilder["Integrated Security"] = $false
+        $runtimeConnBuilder["User ID"] = $runtimeLogin
+        $runtimeConnBuilder["Password"] = $runtimePassword
+        $runtimeConnBuilder["Connect Timeout"] = 10
+
+        $dbCreated = $false
+        $loginCreated = $false
+
+        try {
+            $masterConn = New-Object System.Data.SqlClient.SqlConnection($masterConnBuilder.ConnectionString)
+            $masterConn.Open()
+            try {
+                $cmdCreateDb = $masterConn.CreateCommand()
+                $cmdCreateDb.CommandText = "CREATE DATABASE [$testDbName];"
+                [void]$cmdCreateDb.ExecuteNonQuery()
+                $dbCreated = $true
+
+                $cmdCreateLogin = $masterConn.CreateCommand()
+                $cmdCreateLogin.CommandText = "CREATE LOGIN [$runtimeLogin] WITH PASSWORD = N'$runtimePassword', CHECK_POLICY = ON, CHECK_EXPIRATION = OFF;"
+                [void]$cmdCreateLogin.ExecuteNonQuery()
+                $loginCreated = $true
+            } finally {
+                $masterConn.Close()
+                $masterConn.Dispose()
+            }
+
+            $setupConn = New-Object System.Data.SqlClient.SqlConnection($testConnBuilder.ConnectionString)
+            $setupConn.Open()
+            try {
+                # Crear tablas base + aplicar migración 002 + aplicar Configure-SqlLeastPrivilege.sql
+                $cmdBase = $setupConn.CreateCommand()
+                $cmdBase.CommandText = @"
+CREATE TABLE dbo.Membresias (id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY, nombre NVARCHAR(100) NOT NULL, duracion INT NOT NULL, precio DECIMAL(10,2) NOT NULL, unidadDuracion NVARCHAR(20) NOT NULL, activa BIT NOT NULL DEFAULT (1), fechaRetiro DATETIME NULL);
+CREATE TABLE dbo.Miembros (id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY, nombre NVARCHAR(100) NOT NULL, telefono NVARCHAR(20) NULL, direccion NVARCHAR(200) NULL, edad INT NULL, estado NVARCHAR(20) NULL DEFAULT ('Activo'), fechaRegistro DATETIME NOT NULL, fechaInicio DATETIME NULL, fechaFin DATETIME NULL, idMembresia BIGINT NULL, huella NVARCHAR(MAX) NULL);
+CREATE TABLE dbo.Pagos (id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY, IdMembresia BIGINT NOT NULL, Fecha DATETIME NOT NULL, Monto DECIMAL(10,2) NOT NULL);
+CREATE TABLE dbo.Visitas (id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY, nombre NVARCHAR(100) NOT NULL, fecha DATETIME NOT NULL, precio DECIMAL(10,2) NOT NULL);
+"@
+                [void]$cmdBase.ExecuteNonQuery()
+
+                $migBatches = [System.Text.RegularExpressions.Regex]::Split($migrationText, '(?im)^\s*GO\s*$')
+                foreach ($batch in $migBatches) {
+                    if (-not [string]::IsNullOrWhiteSpace($batch)) {
+                        $cmdMig = $setupConn.CreateCommand()
+                        $cmdMig.CommandText = $batch
+                        [void]$cmdMig.ExecuteNonQuery()
+                    }
+                }
+
+                $leastPrivRendered = $leastPrivText.Replace('$(AppSqlUser)', $runtimeLogin)
+                $lpBatches = [System.Text.RegularExpressions.Regex]::Split($leastPrivRendered, '(?im)^\s*GO\s*$')
+                foreach ($batch in $lpBatches) {
+                    if (-not [string]::IsNullOrWhiteSpace($batch)) {
+                        $cmdLp = $setupConn.CreateCommand()
+                        $cmdLp.CommandText = $batch
+                        [void]$cmdLp.ExecuteNonQuery()
+                    }
+                }
+            } finally {
+                $setupConn.Close()
+                $setupConn.Dispose()
+            }
+
+            # Conectar con el login dedicado (rl_GymAppRuntime) y comprobar SELECT/INSERT/UPDATE y DENYs
+            $rtConn = New-Object System.Data.SqlClient.SqlConnection($runtimeConnBuilder.ConnectionString)
+            $rtConn.Open()
+            try {
+                $cmdCheck = $rtConn.CreateCommand()
+                $cmdCheck.CommandText = @"
+SET NOCOUNT ON;
+IF OBJECT_ID(N'dbo.Operadores', N'U') IS NULL
+    OR OBJECT_ID(N'dbo.AuditoriaOperaciones', N'U') IS NULL
+    OR OBJECT_ID(N'dbo.AuditoriaArchivoTrimestral', N'U') IS NULL
+    OR OBJECT_ID(N'dbo.ExcepcionesAcceso', N'U') IS NULL
+    THROW 50001, N'OBJECT_ID devolvió NULL para el login de runtime.', 1;
+
+INSERT INTO dbo.Operadores (usuario, nombreCompleto, rol, claveHash, claveSal, claveIteraciones, claveAlgoritmo)
+VALUES (N'admin.sql.test', N'Admin SQL Test', N'admin', N'HASH_TEST', N'SAL_TEST', 600000, N'PBKDF2-SHA256');
+DECLARE @OpId BIGINT = SCOPE_IDENTITY();
+UPDATE dbo.Operadores SET ultimoAccesoUtc = SYSUTCDATETIME() WHERE id = @OpId;
+
+INSERT INTO dbo.Membresias (nombre, duracion, precio, unidadDuracion)
+VALUES (N'Plan Runtime', 1, 500.00, N'Meses');
+DECLARE @MemId BIGINT = SCOPE_IDENTITY();
+UPDATE dbo.Membresias SET precio = 550.00 WHERE id = @MemId;
+
+INSERT INTO dbo.Miembros (nombre, telefono, direccion, edad, fechaRegistro, idMembresia)
+VALUES (N'Socio Runtime', N'5550001111', N'Calle 1', 30, GETDATE(), @MemId);
+DECLARE @MiemId BIGINT = SCOPE_IDENTITY();
+UPDATE dbo.Miembros SET edad = 31 WHERE id = @MiemId;
+
+INSERT INTO dbo.Pagos (IdMembresia, Fecha, Monto) VALUES (@MemId, GETDATE(), 550.00);
+INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visita Runtime', GETDATE(), 60.00);
+INSERT INTO dbo.ExcepcionesAcceso (miembroId, socioReferencia, decision, motivo, operadorId, operadorUsuario)
+VALUES (@MiemId, N'Ref', N'PERMITIDO', N'Motivo valido prueba', @OpId, N'admin.sql.test');
+INSERT INTO dbo.AuditoriaOperaciones (operadorId, operadorUsuario, operadorRol, categoria, operacion, resultado, trimestre)
+VALUES (@OpId, N'admin.sql.test', N'admin', N'COBRO', N'COBRO_PLAN', N'EXITOSO', '2026-Q3');
+DECLARE @AudId BIGINT = SCOPE_IDENTITY();
+INSERT INTO dbo.AuditoriaArchivoTrimestral (trimestre, archivadoPorOperadorId, hastaAuditoriaId, totalEventosAlArchivar)
+VALUES ('2026-Q3', @OpId, @AudId, 1);
+
+DELETE FROM dbo.Miembros WHERE id = @MiemId;
+SELECT COUNT(*) FROM dbo.Operadores;
+"@
+                $opsCount = [int]$cmdCheck.ExecuteScalar()
+                Assert-Check "SQL aislado (Issue #30 #1): login rl_GymAppRuntime conecta y ejecuta SELECT/INSERT/UPDATE permitidos" ($opsCount -eq 1) `
+                    $(if ($opsCount -eq 1) { "Conexión con [$runtimeLogin] exitosa; SELECT/INSERT/UPDATE/DELETE permitidos funcionan" } else { "Conteo inesperado en dbo.Operadores: $opsCount" })
+
+                $cmdDenies = $rtConn.CreateCommand()
+                $cmdDenies.CommandText = @"
+SET NOCOUNT ON;
+DECLARE @Denegados INT = 0;
+BEGIN TRY UPDATE dbo.AuditoriaOperaciones SET detalle = N'x'; END TRY BEGIN CATCH IF ERROR_NUMBER() = 229 SET @Denegados += 1; END CATCH;
+BEGIN TRY DELETE FROM dbo.AuditoriaOperaciones; END TRY BEGIN CATCH IF ERROR_NUMBER() = 229 SET @Denegados += 1; END CATCH;
+BEGIN TRY UPDATE dbo.AuditoriaArchivoTrimestral SET observacion = N'x'; END TRY BEGIN CATCH IF ERROR_NUMBER() = 229 SET @Denegados += 1; END CATCH;
+BEGIN TRY DELETE FROM dbo.AuditoriaArchivoTrimestral; END TRY BEGIN CATCH IF ERROR_NUMBER() = 229 SET @Denegados += 1; END CATCH;
+BEGIN TRY DELETE FROM dbo.Operadores; END TRY BEGIN CATCH IF ERROR_NUMBER() = 229 SET @Denegados += 1; END CATCH;
+BEGIN TRY DELETE FROM dbo.Membresias; END TRY BEGIN CATCH IF ERROR_NUMBER() = 229 SET @Denegados += 1; END CATCH;
+BEGIN TRY CREATE TABLE dbo.TablaNoPermitida (id INT); END TRY BEGIN CATCH IF ERROR_NUMBER() = 262 SET @Denegados += 1; END CATCH;
+SELECT @Denegados;
+"@
+                $denegadosCount = [int]$cmdDenies.ExecuteScalar()
+                Assert-Check "SQL aislado (Issue #30 #1): rl_GymAppRuntime bloquea UPDATE/DELETE en auditoría, DELETE en Operadores/Membresias y DDL" ($denegadosCount -eq 7) `
+                    $(if ($denegadosCount -eq 7) { "Los 7 intentos prohibidos fueron denegados por SQL Server (Msg 229/262)" } else { "Solo se denegaron $denegadosCount de 7 operaciones prohibidas" })
+            } finally {
+                $rtConn.Close()
+                $rtConn.Dispose()
+            }
+        } catch {
+            Assert-Check "SQL aislado (Issue #30 #1): ejecución contra '$SqlServerInstance'" $false "Error: $($_.Exception.Message)"
+        } finally {
+            [System.Data.SqlClient.SqlConnection]::ClearAllPools()
+            if ($dbCreated) {
+                try {
+                    $dropConn = New-Object System.Data.SqlClient.SqlConnection($masterConnBuilder.ConnectionString)
+                    $dropConn.Open()
+                    try {
+                        $cmdDropDb = $dropConn.CreateCommand()
+                        $cmdDropDb.CommandText = "ALTER DATABASE [$testDbName] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$testDbName];"
+                        [void]$cmdDropDb.ExecuteNonQuery()
+                    } finally {
+                        $dropConn.Close()
+                        $dropConn.Dispose()
+                    }
+                } catch {
+                    Write-Host "[WARN] No se pudo eliminar la base temporal [$testDbName]: $($_.Exception.Message)" -ForegroundColor Yellow
+                }
+            }
+            if ($loginCreated) {
+                try {
+                    $dropLoginConn = New-Object System.Data.SqlClient.SqlConnection($masterConnBuilder.ConnectionString)
+                    $dropLoginConn.Open()
+                    try {
+                        $cmdDropLogin = $dropLoginConn.CreateCommand()
+                        $cmdDropLogin.CommandText = "IF EXISTS (SELECT 1 FROM sys.server_principals WHERE name = N'$runtimeLogin') DROP LOGIN [$runtimeLogin];"
+                        [void]$cmdDropLogin.ExecuteNonQuery()
+                    } finally {
+                        $dropLoginConn.Close()
+                        $dropLoginConn.Dispose()
+                    }
+                } catch {
+                    Write-Host "[WARN] No se pudo eliminar el login temporal [$runtimeLogin]: $($_.Exception.Message)" -ForegroundColor Yellow
+                }
+            }
+        }
     }
 }
 
