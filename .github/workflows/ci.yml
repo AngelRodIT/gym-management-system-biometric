@@ -100,6 +100,12 @@ jobs:
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-socios.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Ejecutar pruebas automatizadas de respaldo y auditoría (Issue #7)
+        id: test_backup
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-backup.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Registrar resumen y comprobaciones fuera del runner
         if: always()
         env:
@@ -108,6 +114,7 @@ jobs:
           OUTCOME_PHASE3: ${{ steps.test_phase3.outcome }}
           OUTCOME_PHASE4: ${{ steps.test_phase4.outcome }}
           OUTCOME_SOCIOS: ${{ steps.test_socios.outcome }}
+          OUTCOME_BACKUP: ${{ steps.test_backup.outcome }}
         run: |
           $summaryLines = @(
             '## Resumen de Verificación en Windows (`windows-latest`)',
@@ -120,12 +127,13 @@ jobs:
             ('| `scripts/test-phase3.ps1` | {0} |' -f $env:OUTCOME_PHASE3),
             ('| `scripts/test-phase4.ps1` | {0} |' -f $env:OUTCOME_PHASE4),
             ('| `scripts/test-socios.ps1` | {0} |' -f $env:OUTCOME_SOCIOS),
+            ('| `scripts/test-backup.ps1` | {0} |' -f $env:OUTCOME_BACKUP),
             '',
             '### Comprobaciones NO ejecutables en CI (requieren entorno Windows fuera del runner)',
             '| Comprobación | Motivo de exclusión en CI | Dónde validar |',
             '| :--- | :--- | :--- |',
             '| Ejecución de `database/SistemaGimnasio.sql` y pruebas SQL en vivo (`RegistrarPago`, `ActualizarEstadosMasivo`, reportes) | El runner no cuenta con la instancia SQL Server objetivo (`.\SQLEXPRESS01`) ni ejecuta integración en vivo contra BD. | Instancia SQL Server local o aislada de pruebas (`Docs/DEPLOYMENT.md`). |',
-            '| Respaldo real (`scripts/backup-database.sql`, `scripts/Backup-Database.ps1` sin `-WhatIf`) y simulacro de restauración (`scripts/restore-drill.sql`) | Requieren motor SQL Server activo y almacenamiento para archivos `.bak`. En CI solo se validan guardrails estáticos y `-WhatIf`. | Estación o servidor SQL de pruebas (`Docs/OPERATIONS.md`). |',
+            '| Respaldo real (`scripts/backup-database.sql`, `scripts/Backup-Database.ps1` sin `-WhatIf`) y simulacro de restauración (`scripts/restore-drill.sql`) | Requieren motor SQL Server activo y almacenamiento para archivos `.bak`. En CI se validan guardrails estáticos, `-WhatIf`, expansión `sqlcmd`, rutas relativas, ACL fail-closed y retención parcial con `sqlcmd` simulado. | Estación o servidor SQL de pruebas (`Docs/OPERATIONS.md`). |',
             '| Captura óptica, enrolamiento de 4 tomas, desconexión USB (`DP_DEVICE_FAILURE`) y runtime DigitalPersona RTE | Requieren hardware físico DigitalPersona U.are.U 4500 (`VID_05BA&PID_000A`) y drivers propietarios del fabricante. En CI Fase 3 valida únicamente seams y mocks en memoria. | Puesto de recepción con lector físico (`Docs/DEPLOYMENT.md`, `Docs/TROUBLESHOOTING.md`). |',
             '',
             '> **Privacidad:** En CI y en pruebas públicas solo se usan datos sintéticos y mocks; nunca datos reales de socios, secretos ni plantillas biométricas.'
