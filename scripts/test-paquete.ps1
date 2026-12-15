@@ -553,8 +553,10 @@ try {
             (Test-Path -LiteralPath (Join-Path $extractV1 "scripts\Install-Gym.ps1")) -and (Test-Path -LiteralPath (Join-Path $extractV1 "scripts\Backup-Database.ps1"))
         )
         $repoMigrations = @(Get-ChildItem -LiteralPath (Join-Path $RepoRoot "database\migrations") -Filter "*.sql" | Sort-Object Name | ForEach-Object { $_.Name })
-        Assert-Check "Paquete incluye esquema inicial y migraciones en orden" (
-            (Test-Path -LiteralPath (Join-Path $extractV1 "database\SistemaGimnasio.sql")) -and ((@($manifestV1.migraciones) -join ",") -eq ($repoMigrations -join ","))
+        Assert-Check "Paquete incluye esquema inicial y migraciones 001..004 en orden" (
+            (Test-Path -LiteralPath (Join-Path $extractV1 "database\SistemaGimnasio.sql")) -and
+            ($repoMigrations -contains "004_asistencia.sql") -and
+            ((@($manifestV1.migraciones) -join ",") -eq ($repoMigrations -join ","))
         ) (@($manifestV1.migraciones) -join ", ")
         $forbidden = @(Get-ChildItem -LiteralPath $extractV1 -Recurse -File -Force | Where-Object { $_.Extension -in @(".pdb", ".bak", ".mdf", ".ldf", ".user") })
         Assert-Check "Paquete sin símbolos de depuración, respaldos ni bases" ($forbidden.Count -eq 0) (($forbidden | ForEach-Object { $_.Name }) -join ", ")
@@ -636,8 +638,8 @@ try {
             Write-Utf8File $curScript (Get-IsolatedSchemaScript (Get-Content -LiteralPath (Join-Path $RepoRoot "database\SistemaGimnasio.sql") -Raw -Encoding UTF8) $curDb) $true
             [void](Invoke-GymSqlcmd -SqlcmdExe $sqlcmdExe -ServerInstance $testInstance -Database $histDb -InputFile $histScript -Description "Base inicial histórica v1")
             [void](Invoke-GymSqlcmd -SqlcmdExe $sqlcmdExe -ServerInstance $testInstance -Database $curDb -InputFile $curScript -Description "database/SistemaGimnasio.sql")
-            Assert-Check "Base inicial histórica v1 creada (sin columnas de 001..003)" (
-                [int](Invoke-SqlScalar $testInstance $histDb "SELECT CASE WHEN COL_LENGTH(N'dbo.Membresias', N'activa') IS NULL AND OBJECT_ID(N'dbo.Operadores') IS NULL AND COL_LENGTH(N'dbo.Pagos', N'ReferenciaOperacion') IS NULL THEN 1 ELSE 0 END;") -eq 1
+            Assert-Check "Base inicial histórica v1 creada (sin objetos/columnas de 001..004)" (
+                [int](Invoke-SqlScalar $testInstance $histDb "SELECT CASE WHEN COL_LENGTH(N'dbo.Membresias', N'activa') IS NULL AND OBJECT_ID(N'dbo.Operadores') IS NULL AND COL_LENGTH(N'dbo.Pagos', N'ReferenciaOperacion') IS NULL AND OBJECT_ID(N'dbo.Asistencias') IS NULL THEN 1 ELSE 0 END;") -eq 1
             )
             Invoke-SqlNonQuery $testInstance $histDb @"
 INSERT INTO dbo.Membresias (nombre, duracion, precio, unidadDuracion) VALUES (N'Mensual Ensayo', 1, 350.00, N'Meses'), (N'Anual Ensayo', 12, 3200.00, N'Meses');
@@ -775,10 +777,11 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visita Sintética', '2
             ) $(if ($record) { "errores=$($record.errores) avisos=$($record.avisos) bits=$($record.bitsProcesoAplicacion)" } else { "sin registro" })
             $dbChecks = [int](Invoke-SqlScalar $testInstance $dbName @"
 SELECT CASE WHEN COL_LENGTH(N'dbo.Membresias', N'activa') IS NOT NULL AND OBJECT_ID(N'dbo.Operadores') IS NOT NULL AND COL_LENGTH(N'dbo.Pagos', N'ReferenciaOperacion') IS NOT NULL
+ AND OBJECT_ID(N'dbo.Asistencias', N'U') IS NOT NULL AND OBJECT_ID(N'dbo.usp_Asistencia_RegistrarContingencia', N'P') IS NOT NULL AND OBJECT_ID(N'dbo.TR_Asistencias_ContingenciaSoloPorProcedimiento', N'TR') IS NOT NULL
  AND DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime') IS NOT NULL AND IS_ROLEMEMBER(N'rl_GymAppRuntime', N'$runtimeLogin') = 1
  AND ISNULL(IS_ROLEMEMBER(N'db_datawriter', N'$runtimeLogin'), 0) = 0 AND ISNULL(IS_ROLEMEMBER(N'db_owner', N'$runtimeLogin'), 0) = 0 THEN 1 ELSE 0 END;
 "@)
-            Assert-Check "Base creada, migrada y con rl_GymAppRuntime para la cuenta de operación" ($dbChecks -eq 1) "Login $runtimeLogin solo en rl_GymAppRuntime"
+            Assert-Check "Base creada, migrada (001..004) y con rl_GymAppRuntime para la cuenta de operación" ($dbChecks -eq 1) "Login $runtimeLogin solo en rl_GymAppRuntime"
 
             $r = Invoke-ChildScript $installScript ($baseArgs + @("-PackagePath", $zipV1, "-BackupDirectory", $backupDir))
             Assert-Check "Misma versión sin -Force: no hace cambios" (($r.ExitCode -eq 0) -and ($r.Output -match 'ya est. activa')) "código $($r.ExitCode)"

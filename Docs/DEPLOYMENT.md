@@ -335,7 +335,7 @@ Finalizada la instalación y configuración, ejecute la siguiente batería de va
 4. **Prueba de Acceso Biométrico:**
    - Abra la ventana de **Sistema de Acceso**.
    - Coloque el dedo recién enrolado en el lector.
-   - Compruebe que la caché in-memory (`BiometricCache`) reconozca al socio en tiempo submétrico (< 100 ms) y muestre su estado de vigencia.
+   - Compruebe que la caché in-memory (`BiometricCache`) reconozca al socio en tiempo submétrico (< 100 ms) y que la vista de acceso muestre la decisión (admitir / no admitir), el motivo y el siguiente paso con datos vigentes de SQL ([Docs/ASISTENCIA.md](ASISTENCIA.md)).
 
 ---
 
@@ -488,7 +488,7 @@ El resultado queda en `estado\registro-puesto-<fechaUTC>.json` con cada comproba
 - SDK DigitalPersona en `app\` (versión y hash frente al manifiesto).
 - **Lector** `USB\VID_05BA&PID_000A`: dispositivo, estado y **driver** (proveedor, versión, fecha y firma), RTE instalado y bibliotecas nativas (`dpfpdd.dll`, `dpfj.dll`) de la bitness requerida. A partir de esos datos se calcula la **compatibilidad lector/arquitectura**.
 - Cadena `GymDbConnection` con la contraseña oculta y paridad con `BiometricApp.exe.config`.
-- Conexión SQL **con la misma cadena que usa la aplicación**, tablas base, migraciones 001..003, presencia de `rl_GymAppRuntime` y aviso si la cuenta actual es `sysadmin`/`db_owner`.
+- Conexión SQL **con la misma cadena que usa la aplicación**, tablas base, migraciones 001..004, presencia de `rl_GymAppRuntime` y aviso si la cuenta actual es `sysadmin`/`db_owner`.
 
 Códigos de salida de `Install-Gym.ps1`: `0` correcto, `1` operación fallida o cancelada (falla cerrada), `2` operación completada con errores de diagnóstico. Si obtiene `2`, revise [TROUBLESHOOTING.md](TROUBLESHOOTING.md) (sección 6) antes de operar.
 
@@ -496,7 +496,7 @@ Códigos de salida de `Install-Gym.ps1`: `0` correcto, `1` operación fallida o 
 
 [scripts/test-paquete.ps1](../scripts/test-paquete.ps1) se ejecuta en el job `Build Release (Windows)`, después de generar el paquete, con `-RequireSql` (sin SKIP). Crea y destruye su propia **instancia LocalDB efímera de nombre único** por corrida (rechaza `MSSQLLocalDB` o cualquier instancia preexistente para no borrar nunca bases del usuario). El ensayo cubre:
 
-- **Migraciones desde la base inicial:** parte del esquema histórico v1 previo a las migraciones ([scripts/fixtures/SistemaGimnasio_v1_inicial.sql](../scripts/fixtures/SistemaGimnasio_v1_inicial.sql)) con datos sintéticos, y de `database/SistemaGimnasio.sql`. Aplica 001..003, comprueba que una segunda ejecución no cambia el esquema ni los datos, que ambas rutas llegan al mismo esquema y que se conservan los datos.
+- **Migraciones desde la base inicial:** parte del esquema histórico v1 previo a las migraciones ([scripts/fixtures/SistemaGimnasio_v1_inicial.sql](../scripts/fixtures/SistemaGimnasio_v1_inicial.sql)) con datos sintéticos, y de `database/SistemaGimnasio.sql`. Aplica 001..004, comprueba que una segunda ejecución no cambia el esquema ni los datos, que ambas rutas llegan al mismo esquema y que se conservan los datos.
 - **Integridad, credenciales, SDK y ACL:** rechaza `.exe.config` con credenciales en `Build-Package.ps1`, rechaza `.zip` sin `.sha256` o con hash alterado, rechaza archivos ocultos no declarados en modo directorio (`-Force`), rechaza SDK con versión o SHA-256 distinto antes de tocar SQL, aplica y verifica ACL restringida en `InstallRoot` y rechaza `BackupDirectory` con ACL insegura (`-AllowedAclPrincipals`) o ruta local en modo red.
 - **Instalación y humo:** casos de falla cerrada, registro del puesto, rol `rl_GymAppRuntime`, reinstalación con respaldo real y **arranque de humo** verificando la ventana principal esperada (`Inicio de sesión — Gimnasio Zona Fitness`, handle visible) y la ausencia de diálogos de error.
 - **Actualización, conservación cifrada y compensación:** actualización a v2 conservando `connectionStrings` cifrada (`configProtectionProvider`), verificación de alineación instancia/base, actualización con migración fallida y **fallo inyectado al renombrar (archivo bloqueado)** con compensación completa de base y carpetas.
@@ -546,3 +546,15 @@ Reversión (-Rollback) app + base:                     [ ] OK
 Respaldo previo a migración (ruta/hash):              ____________________
 Incidencias y acciones:           ____________________
 ```
+
+---
+
+## 11. Registro de Asistencia (Migración 004)
+
+En una base existente, tras las migraciones `001`, `002` y `003`, aplique la migración idempotente y atómica [database/migrations/004_asistencia.sql](../database/migrations/004_asistencia.sql):
+
+```powershell
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/004_asistencia.sql"
+```
+
+Crea `dbo.Asistencias`, separada de `dbo.Visitas`. Si `[rl_GymAppRuntime]` ya existe, concede `SELECT, INSERT` y deniega `UPDATE, DELETE`; re-ejecutar [scripts/Configure-SqlLeastPrivilege.sql](../scripts/Configure-SqlLeastPrivilege.sql) es idempotente. La ventana anti-duplicado se ajusta con `AsistenciaVentanaMinutos` en `Sistema_Gimnasio/App.config` (5 minutos por defecto). El día del gimnasio lo define `ZonaHorariaGimnasio`, con un identificador de zona de Windows; si se deja vacío, se usa la hora local del servidor SQL. Configure la misma zona horaria y NTP en el servidor SQL y en todos los puestos, o fije el mismo `ZonaHorariaGimnasio` en cada puesto ([Docs/OPERATIONS.md §6.6](OPERATIONS.md)). Regla de acceso, ventana y flujo manual: [Docs/ASISTENCIA.md](ASISTENCIA.md). Contingencia ante SQL caído: [Docs/OPERATIONS.md §6](OPERATIONS.md).

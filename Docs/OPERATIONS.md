@@ -484,7 +484,8 @@ sequenceDiagram
 ```
 
 ### 5.1. Beneficios Operativos
-- **Cero Consultas SQL repetitivas por escaneo:** Tras la precarga inicial, el lector compara en memoria contra la lista de plantillas, reduciendo el tráfico de red y la carga sobre SQL Server a cero durante el acceso continuo.
+- **Cero recargas de plantillas por escaneo:** Tras la precarga inicial, el lector compara en memoria contra la lista de plantillas, sin volver a leer ni deserializar huellas de SQL Server durante el acceso continuo.
+- **La caché solo identifica:** desde la issue #9 el nombre, plan y vigencia guardados en la caché ya no deciden el acceso. Tras identificar al socio, `ServicioAsistencia` hace una consulta breve a SQL Server para tomar la decisión con datos vigentes y registrar la asistencia (ver [ASISTENCIA.md](ASISTENCIA.md)).
 - **Inmutabilidad Thread-Safe:** El matching opera sobre una instantánea inmutable copy-on-write, previniendo condiciones de carrera con la recepción.
 
 ### 5.2. Mecanismo de Cooldown ante Caídas de SQL Server
@@ -493,3 +494,80 @@ Si la conexión de red con SQL Server se interrumpe temporalmente:
 2. Durante el periodo de enfriamiento (configurable, por defecto 5 segundos), los siguientes intentos de escaneo no saturan la base de datos con reintentos fallidos en bucle ni congelan el hilo del lector.
 3. La interfaz reporta de forma segura el fallo de comunicación sin arrojar excepciones no controladas.
 4. Una vez restablecido SQL Server y expirado el tiempo de enfriamiento, el siguiente escaneo recarga automáticamente la caché y normaliza la operación.
+
+---
+
+## 6. Contingencia de Acceso ante SQL Server Caído o Lector Sin Respuesta
+
+La decisión de acceso se toma siempre con los datos vigentes de SQL Server ([ASISTENCIA.md](ASISTENCIA.md)). Sin base de datos el sistema no puede saber si un plan sigue vigente, así que **nunca admite automáticamente**.
+
+### 6.1. Cómo se reconoce
+
+- La vista de acceso muestra en ámbar **«NO ADMITIR: datos no disponibles»** (estado `DatosNoDisponibles`) con el siguiente paso «No admitir automáticamente. Aplicar la contingencia…».
+- Ocurre igual con la huella y con la entrada manual. La entrada manual tampoco registra nada mientras SQL esté caído.
+- Causas típicas: servicio SQL detenido, red caída, base en mantenimiento u `OFFLINE`, credenciales del login de la aplicación revocadas.
+
+### 6.2. Lector sin respuesta (SQL disponible)
+
+1. Usar el bloque **«Entrada manual (sin lector)»** de la vista de acceso: ID de socio y motivo (p. ej. «lector sin respuesta»).
+2. El sistema aplica la misma regla que con la huella, registra la asistencia con origen `MANUAL` a nombre del operador y deja la auditoría `ASISTENCIA_MANUAL` en la misma transacción. Un intento no admitido también queda auditado como `DENEGADO`.
+
+### 6.3. SQL Server caído: registro en papel
+
+1. **Avisar al responsable** del gimnasio y a soporte. Anotar la hora de inicio de la caída.
+2. **Decidir la admisión manualmente** solo con evidencia verificable (comprobante de pago reciente, credencial). Si hay duda, no admitir.
+3. **Registrar cada entrada en la hoja de contingencia** (formato en papel, una línea por persona):
+
+   | Fecha y hora | ID de socio | Nombre | Evidencia revisada | Operador | Firma |
+   | :--- | :--- | :--- | :--- | :--- | :--- |
+
+   La hoja contiene datos personales: se guarda bajo llave y se destruye una vez cargada y verificada.
+4. **No** registrar pases de día ni cobros en papel como si fueran asistencia. Los cobros siguen su propio procedimiento.
+
+### 6.4. Carga posterior autorizada (con la hora real de la hoja)
+
+Cuando SQL vuelva a estar disponible y la vista de acceso muestre decisiones normales, un **administrador** (permiso `CargarAsistenciaContingencia`) carga la hoja desde el bloque **«Carga de hoja de contingencia»** de la vista de acceso. Ese bloque solo es visible para administración.
+
+- **Requisito:** `ZonaHorariaGimnasio` debe estar configurada (§6.6). Sin ella la carga se rechaza con un mensaje explícito.
+- El resultado se muestra en el propio bloque, en tono neutro: «Entrada histórica registrada», «a revisar», «ya registrada» o «no registrada». Nunca aparece como «ADMITIR» en el panel de decisión, porque la persona de la hoja ya no está en recepción.
+
+1. Anotar el **periodo de caída** (inicio y fin, `dd/MM/aaaa HH:mm`, hora del gimnasio) a partir del aviso del paso 6.3.1 y del registro de soporte.
+2. Por cada línea de la hoja, introducir el ID de socio, la **hora anotada en papel** y un motivo con la referencia de la hoja (p. ej. `hoja 3, línea 7`). El sistema:
+   - convierte la hora de papel a UTC con la regla de la zona **en esa fecha**, no con el desfase actual, así que reintentar después de un cambio de horario no duplica;
+   - rechaza una hora **inexistente** (el reloj se adelantó). Para una hora **repetida** (el reloj se atrasó) hay que indicar en el selector si fue la primera o la segunda vez;
+   - rechaza una hora **futura**, comparada al segundo con el servidor, una hora fuera del periodo de caída, una caída de más de 7 días o una caída de hace más de 30 días;
+   - evalúa la regla en la **fecha de la hoja**. Si el plan actual no la cubre, por ejemplo porque el socio renovó después, consulta el **historial de pagos** (`dbo.Pagos`, con duración histórica). Si tampoco lo confirma, la entrada se registra **«a revisar»** (`RequiereRevision = 1`) en lugar de perderse;
+   - registra la asistencia con origen `CONTINGENCIA` y esa hora en `FechaHora`. `FechaRegistroUtc` guarda cuándo se cargó;
+   - aplica la ventana anti-duplicado **alrededor de la hora declarada**: dos entradas reales del mismo socio a las 09:00 y a las 10:00 se conservan las dos, y cargar dos veces la misma línea no la duplica (`DUPLICADA_EN_VENTANA`);
+   - audita cada intento como `ASISTENCIA_CONTINGENCIA`, con operador, motivo, hora declarada, periodo de caída y `Revision=A_REVISAR` cuando corresponde.
+   - Inserta mediante el procedimiento `dbo.usp_Asistencia_RegistrarContingencia` (`EXECUTE AS OWNER`), que **valida en el servidor** (administrador activo, hora no futura, periodo, ventana) e inserta la entrada y su auditoría en la misma transacción. Un trigger rechaza cualquier `INSERT` directo de filas `CONTINGENCIA` por el rol de la aplicación.
+3. Si el sistema responde «no registrada» (socio inexistente) o «a revisar» (vigencia no confirmada), registrar una **excepción de acceso** con motivo que cite la hoja y la línea. No forzar la asistencia de otra forma.
+
+#### Conciliación antes de destruir la hoja
+
+1. En **Auditoría**, filtrar la categoría `ACCESO` en el periodo de carga y contar los eventos `ASISTENCIA_CONTINGENCIA`. Debe haber exactamente uno por línea de la hoja (`REGISTRADA`, `DUPLICADA_EN_VENTANA` o `NO_ADMITIDO`).
+2. Revisar cada diferencia:
+   - **Faltan eventos:** cargar las líneas pendientes.
+   - **`DUPLICADA_EN_VENTANA` de una línea distinta:** dos líneas del mismo socio con menos de la ventana configurada entre ellas (5 min por defecto) cuentan como una entrada. Anotarlo en la hoja.
+   - **`NO_ADMITIDO` o `Revision=A_REVISAR`:** comprobar que existe la excepción de acceso del punto 3. Para encontrar las entradas a revisar en SQL: `SELECT * FROM dbo.Asistencias WHERE RequiereRevision = 1`.
+3. El responsable firma la hoja como conciliada, con la fecha y el número de líneas, eventos y excepciones. Solo entonces se destruye la hoja. Hasta ese momento se guarda bajo llave.
+
+### 6.5. Verificación automatizada
+
+`scripts/test-asistencia.ps1` simula la caída de dos formas: una conexión a un servidor inaccesible (suite en memoria) y la base de pruebas puesta en `OFFLINE` durante el acceso (suite SQL en vivo, obligatoria en CI). La prueba `OFFLINE` cubre:
+
+- la huella y la entrada manual;
+- la apertura de la vista con la revalidación real del operador contra `dbo.Operadores`;
+- la caché biométrica vacía o invalidada, que debe señalar `DatosNoDisponibles` en lugar de un simple error del lector.
+
+En todos los casos exige `DatosNoDisponibles`, que no se admita y que no se cree ninguna entrada.
+
+### 6.6. Calendario común (zona horaria del gimnasio)
+
+El «día» que decide si un plan está vigente lo define `ZonaHorariaGimnasio` en `Sistema_Gimnasio/App.config`, con un identificador de zona de Windows (p. ej. `Central Standard Time (Mexico)`). Si se deja vacío, se usa la hora local del servidor SQL. Mantener alineados SQL y puestos:
+
+- Configurar la **misma zona horaria de Windows** en el servidor SQL y en todos los puestos, con sincronización NTP (`w32tm /query /status`).
+- Si el servidor SQL está en otra zona (p. ej. alojado en UTC), configurar `ZonaHorariaGimnasio` en todos los puestos con el mismo valor.
+- Un identificador de zona desconocido no se ignora: la vista de acceso muestra `DatosNoDisponibles` hasta que se corrija.
+- La carga de la hoja de contingencia **exige** `ZonaHorariaGimnasio`, porque convierte horas pasadas con la regla de horario de verano de cada fecha.
+
