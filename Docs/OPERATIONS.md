@@ -311,8 +311,13 @@ El resultado queda en `backup-drill-result.json` y `backup-drill-summary.md` (ar
    INSERT INTO dbo.Miembros (nombre, telefono, direccion, edad, estado, fechaRegistro, fechaInicio, fechaFin, idMembresia, huella)
    VALUES (N'Socio Sintetico 01', N'5550000001', N'Domicilio Prueba 1', 28, N'Activo', GETDATE(), GETDATE(), DATEADD(DAY, 30, GETDATE()), @IdPlan, NULL);
 
-   INSERT INTO dbo.Pagos (IdMembresia, Fecha, Monto)
-   VALUES (@IdPlan, GETDATE(), 500.00);
+   -- Desde la migración 005 todo pago nuevo exige medio de pago y operador (CK_Pagos_Comprobante_Obligatorio)
+   INSERT INTO dbo.Operadores (usuario, nombreCompleto, rol, claveHash, claveSal)
+   VALUES (N'recep.sintetica', N'Recepcion Sintetica', N'recepcion', N'HASH_SINTETICO', N'SAL_SINTETICA');
+   DECLARE @IdOperador BIGINT = SCOPE_IDENTITY();
+
+   INSERT INTO dbo.Pagos (IdMembresia, IdMiembro, Fecha, Monto, MedioPago, OperadorId, OperadorUsuario, OperadorNombreHistorico)
+   VALUES (@IdPlan, (SELECT TOP 1 id FROM dbo.Miembros WHERE nombre = N'Socio Sintetico 01'), GETDATE(), 500.00, N'Efectivo', @IdOperador, N'recep.sintetica', N'Recepcion Sintetica');
 
    INSERT INTO dbo.Visitas (nombre, fecha, precio)
    VALUES (N'Visitante Sintetico 01', GETDATE(), 80.00);
