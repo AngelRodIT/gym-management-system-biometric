@@ -8,9 +8,10 @@
    sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i database/migrations/003_cobro_idempotente.sql
 
  PROPÓSITO:
- - Vincula cada cobro nuevo de dbo.Pagos a un socio (IdMiembro, FK ON DELETE NO ACTION),
-   conservando intactos los pagos históricos anteriores con IdMiembro = NULL
-   (vinculación desconocida) y ReferenciaOperacion = NULL.
+ - Vincula cada cobro nuevo de dbo.Pagos a un socio (IdMiembro, FK ON DELETE SET NULL)
+   y captura su instantánea histórica de nombre (NombreSocioHistorico), conservando
+   intactos los pagos históricos anteriores con IdMiembro = NULL y ReferenciaOperacion = NULL
+   (vinculación desconocida) y permitiendo dar de baja socios sin perder sus pagos.
  - Agrega ReferenciaOperacion NVARCHAR(64) NULL con índice UNIQUE filtrado
    (UX_Pagos_ReferenciaOperacion WHERE ReferenciaOperacion IS NOT NULL) para
    garantizar idempotencia en SQL Server sin impedir múltiples pagos legados con NULL.
@@ -52,8 +53,8 @@ SELECT @PagosAntes = COUNT_BIG(*), @TotalPagosAntes = ISNULL(SUM(Monto), 0.00) F
 BEGIN TRY
     BEGIN TRANSACTION;
 
-    -- 1. Agregar columnas de vinculación a socio, referencia única y snapshot histórico del plan
-    --    (NULL permitido para conservar todos los pagos anteriores con vinculación desconocida).
+    -- 1. Agregar columnas de vinculación a socio, referencia única y snapshots históricos
+    --    (NULL permitido para conservar pagos anteriores con vinculación desconocida y soportar baja de socio).
     IF COL_LENGTH(N'dbo.Pagos', N'IdMiembro') IS NULL
     BEGIN
         ALTER TABLE dbo.Pagos
@@ -64,6 +65,12 @@ BEGIN TRY
     BEGIN
         ALTER TABLE dbo.Pagos
         ADD ReferenciaOperacion NVARCHAR(64) NULL;
+    END;
+
+    IF COL_LENGTH(N'dbo.Pagos', N'NombreSocioHistorico') IS NULL
+    BEGIN
+        ALTER TABLE dbo.Pagos
+        ADD NombreSocioHistorico NVARCHAR(100) NULL;
     END;
 
     IF COL_LENGTH(N'dbo.Pagos', N'NombrePlanHistorico') IS NULL
@@ -90,14 +97,25 @@ BEGIN TRY
         ADD UnidadDuracionHistorico NVARCHAR(20) NULL;
     END;
 
-    -- 2. Clave foránea FK_Pago_Miembro con ON DELETE NO ACTION en lote compilado separado (evita Msg 207)
+    -- Backfill defensivo solo si hubiera filas previas con ReferenciaOperacion ya poblada pero sin NombreSocioHistorico
+    EXEC sp_executesql N'
+        UPDATE p
+        SET NombreSocioHistorico = COALESCE(NULLIF(LTRIM(RTRIM(m.nombre)), N''''), N''Socio desconocido'')
+        FROM dbo.Pagos AS p
+        LEFT JOIN dbo.Miembros AS m ON p.IdMiembro = m.id
+        WHERE p.ReferenciaOperacion IS NOT NULL
+          AND (p.NombreSocioHistorico IS NULL OR LEN(LTRIM(RTRIM(p.NombreSocioHistorico))) = 0);
+    ';
+
+    -- 2. Clave foránea FK_Pago_Miembro con ON DELETE SET NULL (delete_referential_action = 2)
+    --    en lote compilado separado (evita Msg 207) para permitir baja de socios conservando los pagos.
     DECLARE @DeleteActionMiembro TINYINT = NULL;
     SELECT @DeleteActionMiembro = fk.delete_referential_action
     FROM sys.foreign_keys AS fk
     WHERE fk.name = N'FK_Pago_Miembro'
       AND fk.parent_object_id = OBJECT_ID(N'dbo.Pagos');
 
-    IF @DeleteActionMiembro IS NOT NULL AND @DeleteActionMiembro <> 0
+    IF @DeleteActionMiembro IS NOT NULL AND @DeleteActionMiembro <> 2
     BEGIN
         EXEC sp_executesql N'
             ALTER TABLE dbo.Pagos
@@ -113,7 +131,7 @@ BEGIN TRY
             WITH CHECK ADD CONSTRAINT FK_Pago_Miembro
             FOREIGN KEY (IdMiembro)
             REFERENCES dbo.Miembros(id)
-            ON DELETE NO ACTION;
+            ON DELETE SET NULL;
         ';
     END;
 
@@ -132,12 +150,28 @@ BEGIN TRY
         ';
     END;
 
-    IF NOT EXISTS (
-        SELECT 1
-        FROM sys.check_constraints
-        WHERE name = N'CK_Pagos_OperacionCompleta'
-          AND parent_object_id = OBJECT_ID(N'dbo.Pagos')
-    )
+    -- Asegurar que CK_Pagos_OperacionCompleta exija NombreSocioHistorico y snapshot de plan,
+    -- permitiendo IdMiembro NULL cuando un socio sea dado de baja (ON DELETE SET NULL).
+    DECLARE @CheckDef NVARCHAR(MAX) = NULL;
+    SELECT @CheckDef = cc.definition
+    FROM sys.check_constraints AS cc
+    WHERE cc.name = N'CK_Pagos_OperacionCompleta'
+      AND cc.parent_object_id = OBJECT_ID(N'dbo.Pagos');
+
+    IF @CheckDef IS NOT NULL
+        AND (
+            @CheckDef NOT LIKE N'%NombreSocioHistorico%'
+            OR @CheckDef LIKE N'%IdMiembro%IS NOT NULL%'
+        )
+    BEGIN
+        EXEC sp_executesql N'
+            ALTER TABLE dbo.Pagos
+            DROP CONSTRAINT CK_Pagos_OperacionCompleta;
+        ';
+        SET @CheckDef = NULL;
+    END;
+
+    IF @CheckDef IS NULL
     BEGIN
         EXEC sp_executesql N'
             ALTER TABLE dbo.Pagos
@@ -146,7 +180,8 @@ BEGIN TRY
                 ReferenciaOperacion IS NULL
                 OR (
                     LEN(LTRIM(RTRIM(ReferenciaOperacion))) > 0
-                    AND IdMiembro IS NOT NULL
+                    AND NombreSocioHistorico IS NOT NULL
+                    AND LEN(LTRIM(RTRIM(NombreSocioHistorico))) > 0
                     AND NombrePlanHistorico IS NOT NULL
                     AND LEN(LTRIM(RTRIM(NombrePlanHistorico))) > 0
                     AND PrecioPlanHistorico IS NOT NULL

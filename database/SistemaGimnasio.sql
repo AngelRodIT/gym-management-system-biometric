@@ -111,6 +111,8 @@ CREATE TABLE dbo.Pagos
 
     ReferenciaOperacion NVARCHAR(64) NULL,
 
+    NombreSocioHistorico NVARCHAR(100) NULL,
+
     NombrePlanHistorico NVARCHAR(100) NULL,
 
     PrecioPlanHistorico DECIMAL(10,2) NULL,
@@ -127,7 +129,8 @@ CREATE TABLE dbo.Pagos
             ReferenciaOperacion IS NULL
             OR (
                 LEN(LTRIM(RTRIM(ReferenciaOperacion))) > 0
-                AND IdMiembro IS NOT NULL
+                AND NombreSocioHistorico IS NOT NULL
+                AND LEN(LTRIM(RTRIM(NombreSocioHistorico))) > 0
                 AND NombrePlanHistorico IS NOT NULL
                 AND LEN(LTRIM(RTRIM(NombrePlanHistorico))) > 0
                 AND PrecioPlanHistorico IS NOT NULL
@@ -190,7 +193,7 @@ ALTER TABLE dbo.Pagos
 ADD CONSTRAINT FK_Pago_Miembro
 FOREIGN KEY(IdMiembro)
 REFERENCES dbo.Miembros(id)
-ON DELETE NO ACTION;
+ON DELETE SET NULL;
 GO
 
 
