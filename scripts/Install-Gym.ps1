@@ -94,6 +94,12 @@ $script:TranscriptStarted = $false
 
 function Write-Step([string]$Message) { Write-Host "`n==> $Message" -ForegroundColor Cyan }
 
+function Move-GymDirectoryAtomic([string]$Source, [string]$Destination) {
+    # Usa [System.IO.Directory]::Move (Win32 MoveFileW) en lugar de Move-Item: en NTFS dentro del mismo
+    # volumen es atómico y nunca cae en copia+borrado parcial archivo a archivo si hay un archivo bloqueado.
+    [System.IO.Directory]::Move($Source, $Destination)
+}
+
 function Save-JsonFile([string]$Path, $Object) {
     $parent = Split-Path -Parent $Path
     if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
@@ -552,15 +558,15 @@ function Invoke-PendingOperationRecovery($State, [string]$StatePath, [string]$In
     $prevSavedDir = if ($op.Contains("carpetaRespaldoAnterior")) { [string]$op.carpetaRespaldoAnterior } else { "" }
     if (-not (Test-Path -LiteralPath $AppDir -PathType Container)) {
         if (-not [string]::IsNullOrWhiteSpace($revertedDir) -and (Test-Path -LiteralPath $revertedDir -PathType Container)) {
-            Move-Item -LiteralPath $revertedDir -Destination $AppDir
+            Move-GymDirectoryAtomic $revertedDir $AppDir
             Write-Host "  [OK] Carpeta app restaurada desde $revertedDir" -ForegroundColor Green
         } elseif (($op.tipo -in @("actualizacion", "instalacion")) -and (Test-Path -LiteralPath $PreviousDir -PathType Container)) {
-            Move-Item -LiteralPath $PreviousDir -Destination $AppDir
+            Move-GymDirectoryAtomic $PreviousDir $AppDir
             Write-Host "  [OK] Carpeta app restaurada desde $PreviousDir" -ForegroundColor Green
         }
     }
     if (-not (Test-Path -LiteralPath $PreviousDir -PathType Container) -and -not [string]::IsNullOrWhiteSpace($prevSavedDir) -and (Test-Path -LiteralPath $prevSavedDir -PathType Container)) {
-        Move-Item -LiteralPath $prevSavedDir -Destination $PreviousDir
+        Move-GymDirectoryAtomic $prevSavedDir $PreviousDir
         Write-Host "  [OK] Carpeta app.anterior restaurada desde $prevSavedDir" -ForegroundColor Green
     }
     foreach ($tmpDir in @((Join-Path $InstallRootPath "app.nueva"), (Join-Path $InstallRootPath "app.restaurando"), $prevSavedDir, $revertedDir)) {
@@ -784,9 +790,9 @@ function Invoke-GymInstallMain {
         $movedActiveToReverted = $false
         $movedStagingToActive = $false
         try {
-            Move-Item -LiteralPath $appDir -Destination $revertedDir
+            Move-GymDirectoryAtomic $appDir $revertedDir
             $movedActiveToReverted = $true
-            Move-Item -LiteralPath $stagingRestoreDir -Destination $appDir
+            Move-GymDirectoryAtomic $stagingRestoreDir $appDir
             $movedStagingToActive = $true
         } catch {
             $actErr = $_.Exception.Message
@@ -800,7 +806,7 @@ function Invoke-GymInstallMain {
                 Remove-Item -LiteralPath $appDir -Recurse -Force -ErrorAction SilentlyContinue
             }
             if ($movedActiveToReverted -and (Test-Path -LiteralPath $revertedDir) -and -not (Test-Path -LiteralPath $appDir)) {
-                Move-Item -LiteralPath $revertedDir -Destination $appDir -ErrorAction SilentlyContinue
+                try { Move-GymDirectoryAtomic $revertedDir $appDir } catch { }
             }
             if (Test-Path -LiteralPath $stagingRestoreDir) {
                 Remove-Item -LiteralPath $stagingRestoreDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -1033,13 +1039,13 @@ function Invoke-GymInstallMain {
         try {
             if ($isUpdate -or $hadOrphanApp) {
                 if (Test-Path -LiteralPath $previousDir) {
-                    Move-Item -LiteralPath $previousDir -Destination $prevBackupFolder
+                    Move-GymDirectoryAtomic $previousDir $prevBackupFolder
                     $movedOldPrev = $true
                 }
-                Move-Item -LiteralPath $appDir -Destination $previousDir
+                Move-GymDirectoryAtomic $appDir $previousDir
                 $movedActiveToPrev = $true
             }
-            Move-Item -LiteralPath $newAppDir -Destination $appDir
+            Move-GymDirectoryAtomic $newAppDir $appDir
             $movedNewToActive = $true
         } catch {
             $actFailure = $_.Exception.Message
@@ -1053,10 +1059,10 @@ function Invoke-GymInstallMain {
                 Remove-Item -LiteralPath $appDir -Recurse -Force -ErrorAction SilentlyContinue
             }
             if ($movedActiveToPrev -and (Test-Path -LiteralPath $previousDir) -and -not (Test-Path -LiteralPath $appDir)) {
-                Move-Item -LiteralPath $previousDir -Destination $appDir -ErrorAction SilentlyContinue
+                try { Move-GymDirectoryAtomic $previousDir $appDir } catch { }
             }
             if ($movedOldPrev -and (Test-Path -LiteralPath $prevBackupFolder) -and -not (Test-Path -LiteralPath $previousDir)) {
-                Move-Item -LiteralPath $prevBackupFolder -Destination $previousDir -ErrorAction SilentlyContinue
+                try { Move-GymDirectoryAtomic $prevBackupFolder $previousDir } catch { }
             }
             if (Test-Path -LiteralPath $newAppDir) {
                 Remove-Item -LiteralPath $newAppDir -Recurse -Force -ErrorAction SilentlyContinue

@@ -754,7 +754,7 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visita Sintética', '2
             $r = Invoke-ChildScript $installScript ($baseArgs + @("-PackagePath", $zipV1, "-BackupDirectory", $backupDir, "-VendorSdkPath", $sdkDir, "-InitializeDatabase", "-DataDirectory", $dbFilesMain, "-AppSqlUser", $runtimeLogin))
             Assert-Check "Instalación nueva del paquete v1 (código 0)" ($r.ExitCode -eq 0) "código $($r.ExitCode)"
             if ($r.ExitCode -ne 0) { Show-ChildOutput $r "Install-Gym (instalación)" }
-            $mainPhysicalFiles = @(Get-SqlRows $testInstance "master" "SELECT physical_name FROM sys.master_files WHERE database_id = DB_ID(N'$dbName');")
+            $mainPhysicalFiles = (Get-SqlRows $testInstance "master" "SELECT physical_name FROM sys.master_files WHERE database_id = DB_ID(N'$dbName');").ToArray()
             $allInIsolatedDir = ($mainPhysicalFiles.Count -ge 2) -and (@($mainPhysicalFiles | Where-Object {
                 $leafFile = Split-Path -Leaf $_
                 $parentLeaf = Split-Path -Leaf (Split-Path -Parent $_)
