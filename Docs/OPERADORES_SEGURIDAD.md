@@ -11,7 +11,7 @@ Las restricciones se aplican directamente en `Gym_System.Core` mediante `Autoriz
 | Operación | Permiso Core | `recepcion` | `admin` |
 | :--- | :--- | :---: | :---: |
 | Consultar planes activos para cobro | `VerPlanesActivos` | Sí | Sí |
-| Cobrar plan de membresía (`RegistrarPago` y `RegistrarPagoHistorial`) | `CobrarPlan` | Sí | Sí |
+| Cobrar plan de membresía (`RegistrarPago`, `RegistrarPagoHistorial`, `PrepararResumenCobro` y consulta/reimpresión de comprobantes internos) | `CobrarPlan` | Sí | Sí |
 | Cobrar visita / ver visitas | `CobrarVisita`, `VerVisitas` | Sí | Sí |
 | Consultar, dar de alta y editar socios | `VerSocios`, `AltaSocio`, `EditarSocio` | Sí | Sí |
 | Operar acceso y registrar excepciones con motivo | `OperarAcceso`, `RegistrarExcepcionAcceso` | Sí | Sí |

@@ -1,0 +1,79 @@
+# Resumen de Cobro y Comprobante Interno (No Fiscal)
+
+Este documento recoge las decisiones por defecto, el diseño de esquema, las reglas de validación y el flujo de interfaz para mostrar el resumen previo al cobro y emitir comprobantes internos (issue #13). El comprobante interno **no sustituye ni constituye facturación fiscal**.
+
+---
+
+## 1. Decisiones por Defecto
+
+1. **Resumen previo a confirmar:**
+   - Antes de persistir el pago, `PagoButWindow` consulta al servidor (`Miembro_Conexion.PrepararResumenCobro`) y muestra **socio**, **plan** (nombre y duración), **monto**, **medio de pago**, **fecha de pago** y **nueva vigencia** calculada con la misma regla determinista del servidor ([VigenciaCalculador.cs](../Gym_System.Core/Gym_System.Core/VigenciaCalculador.cs)), indicando si conserva días restantes en renovaciones anticipadas.
+   - Al confirmar, se envía al servidor la instantánea mostrada (`InstantaneaPlanMostrado`). Dentro de la misma transacción SQL bajo bloqueo (`UPDLOCK, ROWLOCK`), el servidor compara precio, duración, unidad, nombre, estado activo y nueva vigencia resultante contra lo mostrado.
+   - Si el plan o la vigencia cambiaron entre el resumen y la confirmación, el servidor revierte sin crear ningún pago y lanza `PlanModificadoDuranteCobroException` con el resumen actualizado (o `null` si el plan fue retirado). La interfaz informa exactamente qué cambió y exige **reconfirmar**; nunca cobra con datos distintos de los mostrados.
+   - Si el pago ya se había confirmado previamente en un intento anterior con la misma `ReferenciaOperacion` (reintento idempotente tras timeout), el servidor recupera el pago ya registrado aunque el plan haya cambiado después.
+
+2. **Medio de pago obligatorio (lista configurable — acordar con recepción):**
+   - Cada cobro nuevo exige seleccionar explícitamente un medio de pago de la lista configurada; no se preselecciona ninguno por defecto.
+   - Lista por defecto: **`Efectivo`**, **`Tarjeta`**, **`Transferencia`**.
+   - Se configura en [Sistema_Gimnasio/App.config](../Sistema_Gimnasio/App.config) mediante `<add key="MediosPagoPermitidos" value="Efectivo,Tarjeta,Transferencia" />` y se valida en `Gym_System.Core` (`MedioPagoCatalogo.NormalizarYValidar`) y en SQL Server (`dbo.Pagos.MedioPago`).
+   - **Nota operativa:** la lista definitiva de medios de pago aceptados debe acordarse con recepción antes del despliegue en producción.
+
+3. **Comprobante interno (no fiscal) y reconsulta/reimpresión:**
+   - **Folio legible y único:** columna calculada persistida `dbo.Pagos.FolioComprobante` (`NOT NULL`) derivada del `id` del pago con formato `COMP-000001` (6 dígitos con relleno para `id < 1000000` y número completo a partir de `1000000`), respaldada por el índice único `UX_Pagos_FolioComprobante`. Al ser calculada y persistida, no requiere `UPDATE` sobre `dbo.Pagos` y mantiene el modelo append-only de `rl_GymAppRuntime`.
+   - **Contenido:** folio, concepto (plan y duración), fecha, monto, medio de pago, socio, nueva vigencia, operador y referencia de operación, más la leyenda explícita `DOCUMENTO INTERNO — NO VÁLIDO COMO COMPROBANTE FISCAL`.
+   - **Reconsulta y reimpresión sin nuevo cargo:** desde [MiembrosView.xaml](../Sistema_Gimnasio/MiembrosView.xaml) (botón de comprobantes por socio) se abre [HistorialComprobantesWindow.xaml](../Sistema_Gimnasio/HistorialComprobantesWindow.xaml), que consulta únicamente en modo lectura (`ObtenerComprobantesPorMiembro`, `ObtenerComprobantePorPagoId`, `ObtenerComprobantePorReferencia` y `ObtenerComprobantePorFolio`) y abre [ComprobanteWindow.xaml](../Sistema_Gimnasio/ComprobanteWindow.xaml) con el sello de reimpresión.
+   - **Impresión WPF sin dependencias nuevas:** [ComprobanteDocumentoBuilder.cs](../Sistema_Gimnasio/ComprobanteDocumentoBuilder.cs) construye un `FlowDocument` nativo de WPF y lo imprime mediante `PrintDialog`, sin añadir paquetes NuGet.
+
+4. **Estados de la interfaz mientras se guarda (`CoordinadorEstadoCobro`):**
+   - **Selección:** captura de plan activo, medio de pago obligatorio y fecha.
+   - **Resumen:** muestra los datos calculados por el servidor y exige confirmación explícita (o volver a modificar).
+   - **En curso:** todos los controles y botones quedan bloqueados, se muestra progreso y se impide el cierre accidental mientras la operación se ejecuta en segundo plano.
+   - **Confirmado:** muestra el comprobante interno emitido con opciones para visualizar e imprimir.
+   - **Resultado incierto:** ante timeout o pérdida de conexión, **bloquea un nuevo cobro**, conserva la misma `ReferenciaOperacion` pendiente y ofrece **«Verificar estado del cobro»** (`ObtenerPagoPorReferencia`). Si el pago ya se había guardado, muestra directamente su comprobante sin duplicar el cargo; si todavía no existe en SQL, habilita reintentar con la **misma referencia**.
+
+---
+
+## 2. Esquema y Migración 005
+
+- **Instalación nueva:** [database/SistemaGimnasio.sql](../database/SistemaGimnasio.sql) incluye todas las columnas, restricciones `CHECK`, clave foránea `FK_Pago_Operador` e índice único `UX_Pagos_FolioComprobante`.
+- **Actualización de base existente (tras 001–004):** ejecutar la migración atómica e idempotente [database/migrations/005_comprobantes.sql](../database/migrations/005_comprobantes.sql):
+
+```powershell
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/005_comprobantes.sql"
+```
+
+Columnas añadidas a `dbo.Pagos`:
+
+| Columna | Tipo | Propósito |
+| :--- | :--- | :--- |
+| `MedioPago` | `NVARCHAR(40) NULL` | Medio de pago elegido (`NULL` permitido solo para filas anteriores a 005; obligatorio en cobros nuevos). |
+| `OperadorId` | `BIGINT NULL` | FK `FK_Pago_Operador` (`ON DELETE NO ACTION`) al operador que registró el cobro. |
+| `OperadorUsuario` | `NVARCHAR(50) NULL` | Usuario del operador al momento del cobro. |
+| `OperadorNombreHistorico` | `NVARCHAR(120) NULL` | Nombre completo histórico del operador para el comprobante. |
+| `VigenciaInicioHistorico` | `DATETIME NULL` | Inicio de vigencia otorgado en ese cobro. |
+| `VigenciaFinHistorico` | `DATETIME NULL` | Fin de vigencia otorgado en ese cobro. |
+| `FolioComprobante` | `AS (...) PERSISTED NOT NULL` | Folio legible único (`COMP-000001`) con índice `UX_Pagos_FolioComprobante`. |
+
+---
+
+## 3. Permisos SQL y de Operadores
+
+- **Rol SQL `rl_GymAppRuntime`** ([scripts/Configure-SqlLeastPrivilege.sql](../scripts/Configure-SqlLeastPrivilege.sql)): mantiene `GRANT SELECT, INSERT ON dbo.Pagos` y `DENY UPDATE, DELETE ON dbo.Pagos`. Los comprobantes no pueden editarse ni borrarse desde la aplicación.
+- **Permisos Core:**
+  - `PrepararResumenCobro`, `RegistrarPago`, `RegistrarPagoIdempotente`, `ObtenerPagoPorReferencia`, `ObtenerComprobantesPorMiembro`, `ObtenerComprobantePorPagoId`, `ObtenerComprobantePorReferencia` y `ObtenerComprobantePorFolio` exigen `PermisoOperacion.CobrarPlan` (`recepcion` y `admin`).
+  - `ObtenerPagosPorMiembro` (historial financiero general) permanece reservado a `admin` (`PermisoOperacion.VerReportesIngresos`).
+
+---
+
+## 4. Verificación Automatizada y Validación en Recepción
+
+Suite automatizada (estáticas, en memoria y SQL Server en vivo con migraciones 001–005 y rol restringido):
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-comprobantes.ps1 -SqlServerInstance "(localdb)\MSSQLLocalDB" -RequireSql
+```
+
+**Validación pendiente en el puesto de recepción:**
+- Confirmar la lista final de medios de pago (`MediosPagoPermitidos`) con recepción.
+- Probar la impresión física del `FlowDocument` mediante `PrintDialog` en la impresora del puesto de recepción.
+- Verificar en vivo el flujo completo (resumen, cambio de plan en otro puesto, resultado incierto con desconexión y reimpresión desde el historial del socio).

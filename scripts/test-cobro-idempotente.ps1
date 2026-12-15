@@ -211,7 +211,7 @@ try {
         ($pagoButText -match 'Cobro ya registrado') -and
         ($pagoButText -match 'DescartarPendiente') -and
         ($pagoButText -match 'ConfirmarCompletado') -and
-        ($pagoButText -match 'conexion\.RegistrarPago\s*\(\s*_idMiembro\s*,\s*idMembresia\s*,\s*fechaPago\s*,\s*monto\s*,\s*referenciaOperacion\s*\)') -and
+        ($pagoButText -match 'conexion\.RegistrarPago\s*\(\s*_idMiembro\s*,\s*idMembresia\s*,\s*fechaPago\s*,\s*monto\s*,\s*referenciaOperacion(?:\s*,\s*[^)]*)?\)') -and
         ($pagoButText -match 'BiometricApp\.BiometricCache\.Invalidar\s*\(\s*\)') -and
         (-not ($pagoButText -match 'RegistrarPagoHistorial')) -and
         (-not ($pagoButText -match 'Auditoria\.Registrar'))

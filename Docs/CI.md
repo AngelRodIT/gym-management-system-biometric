@@ -18,7 +18,7 @@ Consta de dos trabajos independientes que devuelven estado visible en cada PR:
 | Check en GitHub | Alcance |
 | :--- | :--- |
 | **`Build Release (Windows)`** | Checkout limpio, restauración de paquetes NuGet (`packages.config`) con MSBuild, compilación de [Sistema_Gimnasio.sln](../Sistema_Gimnasio.sln) en `Release` (`Any CPU`) y verificación de los binarios generados (`Gym_System.Core.dll`, `BiometricApp.exe`, `Sistema_Gimnasio.exe`). |
-| **`Verificación y Pruebas (Windows)`** | Ejecución en Windows PowerShell 5.1 (.NET Framework 4.8) de [scripts/verify-reproducibility.ps1](../scripts/verify-reproducibility.ps1), [scripts/test-phase2.ps1](../scripts/test-phase2.ps1), [scripts/test-phase3.ps1](../scripts/test-phase3.ps1), [scripts/test-phase4.ps1](../scripts/test-phase4.ps1), [scripts/test-socios.ps1](../scripts/test-socios.ps1), [scripts/test-retiro-planes.ps1](../scripts/test-retiro-planes.ps1), [scripts/test-visitas.ps1](../scripts/test-visitas.ps1), [scripts/test-ingresos-reportes.ps1](../scripts/test-ingresos-reportes.ps1), [scripts/test-operadores-auditoria.ps1](../scripts/test-operadores-auditoria.ps1), [scripts/test-backup.ps1](../scripts/test-backup.ps1), [scripts/test-cobro-idempotente.ps1](../scripts/test-cobro-idempotente.ps1) y [scripts/test-asistencia.ps1](../scripts/test-asistencia.ps1) (ambos incluyendo fase SQL Server en vivo obligatoria contra `(localdb)\MSSQLLocalDB`), más el registro explícito en el *Job Summary* de las pruebas excluidas del runner. |
+| **`Verificación y Pruebas (Windows)`** | Ejecución en Windows PowerShell 5.1 (.NET Framework 4.8) de [scripts/verify-reproducibility.ps1](../scripts/verify-reproducibility.ps1), [scripts/test-phase2.ps1](../scripts/test-phase2.ps1), [scripts/test-phase3.ps1](../scripts/test-phase3.ps1), [scripts/test-phase4.ps1](../scripts/test-phase4.ps1), [scripts/test-socios.ps1](../scripts/test-socios.ps1), [scripts/test-retiro-planes.ps1](../scripts/test-retiro-planes.ps1), [scripts/test-visitas.ps1](../scripts/test-visitas.ps1), [scripts/test-ingresos-reportes.ps1](../scripts/test-ingresos-reportes.ps1), [scripts/test-operadores-auditoria.ps1](../scripts/test-operadores-auditoria.ps1), [scripts/test-backup.ps1](../scripts/test-backup.ps1), [scripts/test-cobro-idempotente.ps1](../scripts/test-cobro-idempotente.ps1), [scripts/test-asistencia.ps1](../scripts/test-asistencia.ps1) y [scripts/test-comprobantes.ps1](../scripts/test-comprobantes.ps1) (los tres últimos incluyendo fase SQL Server en vivo obligatoria contra `(localdb)\MSSQLLocalDB`), más el registro explícito en el *Job Summary* de las pruebas excluidas del runner. |
 
 Ambos trabajos corren en paralelo; el trabajo de scripts se ejecuta sobre un checkout limpio (sin directorio `packages/`) para mantener determinista la auditoría dinámica de enlaces Markdown de Fase 4.
 
@@ -44,13 +44,14 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-cobro-idemp
 # (Con SQL Server LocalDB o instancia SQL aislada:)
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-cobro-idempotente.ps1 -SqlServerInstance "(localdb)\MSSQLLocalDB" -RequireSql
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-asistencia.ps1 -SqlServerInstance "(localdb)\MSSQLLocalDB" -RequireSql
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-comprobantes.ps1 -SqlServerInstance "(localdb)\MSSQLLocalDB" -RequireSql
 
 # 2. Restauración de NuGet y compilación Release (desde Developer PowerShell)
 msbuild Sistema_Gimnasio.sln /t:restore /p:RestorePackagesConfig=true /nologo
 msbuild Sistema_Gimnasio.sln /t:Build /p:Configuration=Release '/p:Platform=Any CPU' /m /nologo
 ```
 
-Los scripts que compilan seams en memoria con Roslyn (`verify-reproducibility.ps1`, `test-phase2.ps1`, `test-phase3.ps1`, `test-socios.ps1`, `test-retiro-planes.ps1`, `test-visitas.ps1`, `test-ingresos-reportes.ps1`, `test-operadores-auditoria.ps1`, `test-cobro-idempotente.ps1` y `test-asistencia.ps1`) localizan `csc.exe` automáticamente vía `vswhere.exe` y rutas estándar de Visual Studio (Enterprise, Professional, Community y BuildTools). Si en un entorno personalizado se requiere fijar otra ruta, puede definirse la variable de entorno `ROSLYN_CSC_PATH`.
+Los scripts que compilan seams en memoria con Roslyn (`verify-reproducibility.ps1`, `test-phase2.ps1`, `test-phase3.ps1`, `test-socios.ps1`, `test-retiro-planes.ps1`, `test-visitas.ps1`, `test-ingresos-reportes.ps1`, `test-operadores-auditoria.ps1`, `test-cobro-idempotente.ps1`, `test-asistencia.ps1` y `test-comprobantes.ps1`) localizan `csc.exe` automáticamente vía `vswhere.exe` y rutas estándar de Visual Studio (Enterprise, Professional, Community y BuildTools). Si en un entorno personalizado se requiere fijar otra ruta, puede definirse la variable de entorno `ROSLYN_CSC_PATH`.
 
 ---
 
