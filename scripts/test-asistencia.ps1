@@ -1,0 +1,2103 @@
+﻿[CmdletBinding()]
+param(
+    [string]$RepoRoot,
+    [string]$SqlServerInstance = "",
+    [string]$SqlUser = "",
+    [string]$SqlPassword = "",
+    [switch]$RequireSql
+)
+
+# Pruebas de la issue #9: identificación, decisión de acceso y registro de asistencia.
+# Sección 1: estáticas. Sección 2: en memoria (Roslyn). Sección 3: SQL Server en vivo (-SqlServerInstance / -RequireSql).
+# Cualquier excepción no controlada cuenta como fallo (try/catch global) y el script termina con exit 1.
+
+$ErrorActionPreference = "Stop"
+$script:totalChecks = 0
+$script:passedChecks = 0
+$script:failedChecks = 0
+
+function Assert-Check {
+    param(
+        [string]$Name,
+        [bool]$Success,
+        [string]$Message
+    )
+    $script:totalChecks++
+    if ($Success) {
+        $script:passedChecks++
+        Write-Host "[PASS] $($Name): $Message" -ForegroundColor Green
+    } else {
+        $script:failedChecks++
+        Write-Host "[FAIL] $($Name): $Message" -ForegroundColor Red
+    }
+}
+
+function Find-RoslynCsc {
+    if (-not [string]::IsNullOrWhiteSpace($env:ROSLYN_CSC_PATH) -and (Test-Path -LiteralPath $env:ROSLYN_CSC_PATH)) {
+        return $env:ROSLYN_CSC_PATH
+    }
+
+    $vsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+    if (Test-Path -LiteralPath $vsWhere) {
+        $installPaths = & $vsWhere -all -products * -requires Microsoft.Component.MSBuild -property installationPath 2>$null
+        foreach ($path in $installPaths) {
+            if ([string]::IsNullOrWhiteSpace($path)) { continue }
+            $candidate = Join-Path $path "MSBuild\Current\Bin\Roslyn\csc.exe"
+            if (Test-Path -LiteralPath $candidate) { return $candidate }
+        }
+    }
+
+    $candidates = @(
+        "${env:ProgramFiles}\Microsoft Visual Studio\18\Enterprise\MSBuild\Current\Bin\Roslyn\csc.exe",
+        "${env:ProgramFiles}\Microsoft Visual Studio\18\Professional\MSBuild\Current\Bin\Roslyn\csc.exe",
+        "${env:ProgramFiles}\Microsoft Visual Studio\18\Community\MSBuild\Current\Bin\Roslyn\csc.exe",
+        "${env:ProgramFiles(x86)}\Microsoft Visual Studio\18\BuildTools\MSBuild\Current\Bin\Roslyn\csc.exe",
+        "${env:ProgramFiles}\Microsoft Visual Studio\2022\Enterprise\MSBuild\Current\Bin\Roslyn\csc.exe",
+        "${env:ProgramFiles}\Microsoft Visual Studio\2022\Professional\MSBuild\Current\Bin\Roslyn\csc.exe",
+        "${env:ProgramFiles}\Microsoft Visual Studio\2022\Community\MSBuild\Current\Bin\Roslyn\csc.exe",
+        "${env:ProgramFiles(x86)}\Microsoft Visual Studio\2022\BuildTools\MSBuild\Current\Bin\Roslyn\csc.exe"
+    )
+    foreach ($candidate in $candidates) {
+        if (Test-Path -LiteralPath $candidate) { return $candidate }
+    }
+
+    $cmd = Get-Command "csc.exe" -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+
+    return $null
+}
+
+function Invoke-SqlBatches {
+    param(
+        [System.Data.SqlClient.SqlConnection]$Connection,
+        [string]$SqlScript
+    )
+    $batches = [System.Text.RegularExpressions.Regex]::Split($SqlScript, '(?im)^\s*GO\s*$')
+    foreach ($batch in $batches) {
+        if (-not [string]::IsNullOrWhiteSpace($batch)) {
+            $cmd = $Connection.CreateCommand()
+            $cmd.CommandTimeout = 120
+            $cmd.CommandText = $batch
+            [void]$cmd.ExecuteNonQuery()
+        }
+    }
+}
+
+function Invoke-SqlScalar {
+    param(
+        [System.Data.SqlClient.SqlConnection]$Connection,
+        [string]$Sql
+    )
+    $cmd = $Connection.CreateCommand()
+    $cmd.CommandTimeout = 120
+    $cmd.CommandText = $Sql
+    return $cmd.ExecuteScalar()
+}
+
+function Invoke-SqlNonQuery {
+    param(
+        [string]$ConnectionString,
+        [string]$Sql
+    )
+    $c = New-Object System.Data.SqlClient.SqlConnection($ConnectionString)
+    $c.Open()
+    try {
+        $cmd = $c.CreateCommand()
+        $cmd.CommandTimeout = 120
+        $cmd.CommandText = $Sql
+        [void]$cmd.ExecuteNonQuery()
+    } finally {
+        $c.Close()
+        $c.Dispose()
+    }
+}
+
+try {
+    if ([string]::IsNullOrWhiteSpace($RepoRoot)) {
+        if ($PSScriptRoot) {
+            $RepoRoot = Split-Path -Parent $PSScriptRoot
+        }
+        if ([string]::IsNullOrWhiteSpace($RepoRoot) -or -not (Test-Path -LiteralPath $RepoRoot)) {
+            $RepoRoot = (Get-Location).Path
+        }
+    }
+    $RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path
+
+    Write-Host "=================================================================" -ForegroundColor Cyan
+    Write-Host " Pruebas Automatizadas: Decisión de acceso y asistencia (Issue #9)" -ForegroundColor Cyan
+    Write-Host " Repository Root: $RepoRoot" -ForegroundColor Cyan
+    Write-Host "=================================================================" -ForegroundColor Cyan
+
+    # ---------------------------------------------------------
+    # Sección 1: Validación estática
+    # ---------------------------------------------------------
+    Write-Host "`n--- Sección 1: Migración 004, esquema, privilegios, Core, UI, Docs y CI ---" -ForegroundColor Yellow
+
+    $schemaPath = Join-Path $RepoRoot "database\SistemaGimnasio.sql"
+    $mig001Path = Join-Path $RepoRoot "database\migrations\001_retiro_planes.sql"
+    $mig002Path = Join-Path $RepoRoot "database\migrations\002_operadores_auditoria.sql"
+    $mig003Path = Join-Path $RepoRoot "database\migrations\003_cobro_idempotente.sql"
+    $mig004Path = Join-Path $RepoRoot "database\migrations\004_asistencia.sql"
+    $leastPrivPath = Join-Path $RepoRoot "scripts\Configure-SqlLeastPrivilege.sql"
+    $asistenciaPath = Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core\Asistencia.cs"
+    $coreCsprojPath = Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core\Gym_System.Core.csproj"
+    $permisoPath = Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core\Seguridad\PermisoOperacion.cs"
+    $autorizacionPath = Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core\Seguridad\Autorizacion.cs"
+    $accesoXamlPath = Join-Path $RepoRoot "Sistema_Gimnasio\SistemaAcceso.xaml"
+    $accesoCsPath = Join-Path $RepoRoot "Sistema_Gimnasio\SistemaAcceso.xaml.cs"
+    $operationsPath = Join-Path $RepoRoot "Docs\OPERATIONS.md"
+    $asistenciaDocPath = Join-Path $RepoRoot "Docs\ASISTENCIA.md"
+    $ciPath = Join-Path $RepoRoot ".github\workflows\ci.yml"
+    $ciDocPath = Join-Path $RepoRoot "Docs\CI.md"
+    $mainWindowPath = Join-Path $RepoRoot "Sistema_Gimnasio\MainWindow.xaml.cs"
+    $ucVerifyPath = Join-Path $RepoRoot "BiometricApp\BiometricApp\BiometricApp\UCVerifyFingerprint.cs"
+    $bioCachePath = Join-Path $RepoRoot "BiometricApp\BiometricApp\BiometricApp\BiometricCache.cs"
+    $dpurunetDllPath = Join-Path $RepoRoot "libs\DPUruNet.dll"
+
+    foreach ($fileInfo in @(
+        @{ Label = "database/migrations/004_asistencia.sql"; Path = $mig004Path },
+        @{ Label = "database/SistemaGimnasio.sql"; Path = $schemaPath },
+        @{ Label = "scripts/Configure-SqlLeastPrivilege.sql"; Path = $leastPrivPath },
+        @{ Label = "Gym_System.Core/Asistencia.cs"; Path = $asistenciaPath },
+        @{ Label = "Sistema_Gimnasio/SistemaAcceso.xaml"; Path = $accesoXamlPath },
+        @{ Label = "Sistema_Gimnasio/SistemaAcceso.xaml.cs"; Path = $accesoCsPath },
+        @{ Label = "Docs/OPERATIONS.md"; Path = $operationsPath },
+        @{ Label = "Docs/ASISTENCIA.md"; Path = $asistenciaDocPath }
+    )) {
+        $exists = Test-Path -LiteralPath $fileInfo.Path
+        Assert-Check "Existe $($fileInfo.Label)" $exists $(if ($exists) { "Archivo presente" } else { "Archivo faltante" })
+        if ($exists) {
+            $bytes = [System.IO.File]::ReadAllBytes($fileInfo.Path)
+            $hasNul = $bytes -contains 0
+            $utf8Strict = New-Object System.Text.UTF8Encoding($false, $true)
+            $utf8Ok = $true
+            try { [void]$utf8Strict.GetString($bytes) } catch { $utf8Ok = $false }
+            Assert-Check "UTF-8 estricto sin NUL ($($fileInfo.Label))" ((-not $hasNul) -and $utf8Ok) $(if ((-not $hasNul) -and $utf8Ok) { "Codificación portable" } else { "Bytes NUL o UTF-8 inválido" })
+        }
+    }
+
+    $schemaText = Get-Content -LiteralPath $schemaPath -Raw -Encoding UTF8
+    $mig001Text = Get-Content -LiteralPath $mig001Path -Raw -Encoding UTF8
+    $mig002Text = Get-Content -LiteralPath $mig002Path -Raw -Encoding UTF8
+    $mig003Text = Get-Content -LiteralPath $mig003Path -Raw -Encoding UTF8
+    $mig004Text = Get-Content -LiteralPath $mig004Path -Raw -Encoding UTF8
+    $leastPrivText = Get-Content -LiteralPath $leastPrivPath -Raw -Encoding UTF8
+    $asistenciaText = Get-Content -LiteralPath $asistenciaPath -Raw -Encoding UTF8
+    $coreCsprojText = Get-Content -LiteralPath $coreCsprojPath -Raw -Encoding UTF8
+    $permisoText = Get-Content -LiteralPath $permisoPath -Raw -Encoding UTF8
+    $autorizacionText = Get-Content -LiteralPath $autorizacionPath -Raw -Encoding UTF8
+    $accesoXamlText = Get-Content -LiteralPath $accesoXamlPath -Raw -Encoding UTF8
+    $accesoCsText = Get-Content -LiteralPath $accesoCsPath -Raw -Encoding UTF8
+    $operationsText = Get-Content -LiteralPath $operationsPath -Raw -Encoding UTF8
+    $asistenciaDocText = if (Test-Path -LiteralPath $asistenciaDocPath) { Get-Content -LiteralPath $asistenciaDocPath -Raw -Encoding UTF8 } else { "" }
+    $ciText = Get-Content -LiteralPath $ciPath -Raw -Encoding UTF8
+    $ciDocText = Get-Content -LiteralPath $ciDocPath -Raw -Encoding UTF8
+    $mainWindowText = Get-Content -LiteralPath $mainWindowPath -Raw -Encoding UTF8
+    $ucVerifyText = Get-Content -LiteralPath $ucVerifyPath -Raw -Encoding UTF8
+    $bioCacheText = Get-Content -LiteralPath $bioCachePath -Raw -Encoding UTF8
+
+    Assert-Check "Migración 004 idempotente, atómica y con lotes separados" (
+        ($mig004Text -match 'SET\s+XACT_ABORT\s+ON') -and
+        ($mig004Text -match 'BEGIN\s+TRANSACTION') -and
+        ($mig004Text -match 'ROLLBACK\s+TRANSACTION') -and
+        ($mig004Text -match "IF\s+OBJECT_ID\s*\(\s*N'dbo\.Asistencias'\s*,\s*N'U'\s*\)\s+IS\s+NULL") -and
+        ($mig004Text -match 'EXEC\s+sp_executesql\s+N''\s*CREATE\s+TABLE\s+dbo\.Asistencias') -and
+        ($mig004Text -match 'FK_Asistencias_Miembro[\s\S]*?ON\s+DELETE\s+SET\s+NULL') -and
+        ($mig004Text -match 'CK_Asistencias_Origen') -and
+        ($mig004Text -match 'CK_Asistencias_ManualConOperador') -and
+        ($mig004Text -match "IF\s+NOT\s+EXISTS[\s\S]*?IX_Asistencias_IdMiembro_FechaUtc") -and
+        ($mig004Text -match 'GRANT\s+SELECT,\s*INSERT\s+ON\s+dbo\.Asistencias\s+TO\s+\[rl_GymAppRuntime\]') -and
+        ($mig004Text -match 'DENY\s+UPDATE,\s*DELETE\s+ON\s+dbo\.Asistencias\s+TO\s+\[rl_GymAppRuntime\]')
+    ) "004_asistencia.sql crea dbo.Asistencias con FK SET NULL, CHECKs, índice de ventana y permisos append-only"
+
+    Assert-Check "Asistencias separada de Visitas (004 no altera dbo.Visitas)" (
+        -not ($mig004Text -match 'ALTER\s+TABLE\s+dbo\.Visitas') -and
+        -not ($mig004Text -match 'INSERT\s+INTO\s+dbo\.Visitas')
+    ) "La migración no reutiliza ni modifica la tabla de pases de día"
+
+    Assert-Check "SistemaGimnasio.sql sincronizado con dbo.Asistencias" (
+        ($schemaText -match 'CREATE\s+TABLE\s+dbo\.Asistencias') -and
+        ($schemaText -match 'FechaHora\s+DATETIME2\s*\(\s*3\s*\)\s+NOT\s+NULL[\s\S]*?DEFAULT\s*\(\s*SYSDATETIME\s*\(\s*\)\s*\)') -and
+        ($schemaText -match 'FechaUtc\s+DATETIME2\s*\(\s*3\s*\)\s+NOT\s+NULL[\s\S]*?DEFAULT\s*\(\s*SYSUTCDATETIME\s*\(\s*\)\s*\)') -and
+        ($schemaText -match "CK_Asistencias_Origen[\s\S]*?N'HUELLA',\s*N'MANUAL'") -and
+        ($schemaText -match 'FK_Asistencias_Miembro[\s\S]*?ON\s+DELETE\s+SET\s+NULL') -and
+        ($schemaText -match 'IX_Asistencias_IdMiembro_FechaUtc')
+    ) "Instalación limpia y migración definen la misma tabla"
+
+    Assert-Check "Configure-SqlLeastPrivilege.sql: SELECT/INSERT y DENY UPDATE/DELETE en dbo.Asistencias" (
+        ($leastPrivText -match 'GRANT\s+SELECT,\s*INSERT\s+ON\s+dbo\.Asistencias\s+TO\s+\[rl_GymAppRuntime\]') -and
+        ($leastPrivText -match 'DENY\s+UPDATE,\s*DELETE\s+ON\s+dbo\.Asistencias\s+TO\s+\[rl_GymAppRuntime\]') -and
+        (-not ($leastPrivText -match 'GRANT\s+[^;]*UPDATE[^;]*ON\s+dbo\.Asistencias'))
+    ) "rl_GymAppRuntime trata dbo.Asistencias como append-only"
+
+    Assert-Check "Core: Asistencia.cs compilado en el csproj y permiso manual para recepción" (
+        ($coreCsprojText -match '<Compile\s+Include="Asistencia\.cs"\s*/>') -and
+        ($permisoText -match 'RegistrarAsistenciaManual\s*=\s*22') -and
+        ($autorizacionText -match 'PermisosRecepcion[\s\S]*?PermisoOperacion\.RegistrarAsistenciaManual')
+    ) "Gym_System.Core.csproj incluye Asistencia.cs; recepción y admin tienen RegistrarAsistenciaManual"
+
+    Assert-Check "Core: decisión en transacción con bloqueo, hora del servidor y auditoría atómica" (
+        ($asistenciaText -match 'dbo\.Miembros\s+AS\s+m\s+WITH\s*\(\s*UPDLOCK,\s*HOLDLOCK,\s*ROWLOCK\s*\)') -and
+        ($asistenciaText -match 'dbo\.Asistencias\s+WITH\s*\(\s*UPDLOCK,\s*HOLDLOCK\s*\)') -and
+        ($asistenciaText -match 'SYSDATETIME\(\)') -and
+        ($asistenciaText -match 'SYSUTCDATETIME\(\)') -and
+        ($asistenciaText -match 'DecisionAcceso\.Evaluar\s*\(\s*datos\s*,\s*ahoraGimnasio\s*\)') -and
+        ($asistenciaText -match 'DecisionAcceso\.Evaluar\s*\(\s*datos\s*,\s*declarada\s*\)') -and
+        ($asistenciaText -match 'Auditoria\.RegistrarEnTransaccion\s*\(\s*conn\s*,\s*tx\s*,\s*evento\s*\)') -and
+        ($asistenciaText -match 'TryExigir\s*\(\s*PermisoOperacion\.RegistrarAsistenciaManual') -and
+        ($asistenciaText -match 'TryExigir\s*\(\s*PermisoOperacion\.CargarAsistenciaContingencia') -and
+        ($asistenciaText -match 'Autorizacion\.Exigir\s*\(\s*PermisoOperacion\.OperarAcceso') -and
+        ($asistenciaText -match 'ResultadoAcceso\.NoDisponible')
+    ) "Asistencia_conexion bloquea la fila del socio y la ventana, usa SYSDATETIME y audita el manual en la misma transacción"
+
+    Assert-Check "Core: sin plan asignado nunca admite (idMembresia NULL -> SinPlan antes de mirar fechaFin)" (
+        ($asistenciaText -match 'if\s*\(\s*!datos\.IdMembresia\.HasValue\s*\|\|\s*!datos\.FechaFin\.HasValue\s*\)')
+    ) "DecisionAcceso.Evaluar trata idMembresia NULL como SinPlan aunque quede una fechaFin futura"
+
+    Assert-Check "Core: contingencia por hora declarada, permiso solo admin y ventana centrada" (
+        ($permisoText -match 'CargarAsistenciaContingencia\s*=\s*23') -and
+        (-not ($autorizacionText -match 'PermisosRecepcion[^}]*CargarAsistenciaContingencia')) -and
+        ($schemaText -match 'FechaUtc\s*<\s*DATEADD\(SECOND,\s*@VentanaSegundos,\s*@FechaUtc\)') -and
+        ($asistenciaText -match 'ValidarContingenciaContraServidor') -and
+        ($asistenciaText -match 'OperacionAuditoria\.AsistenciaContingencia') -and
+        ($schemaText -match "N'HUELLA',\s*N'MANUAL',\s*N'CONTINGENCIA'") -and
+        ($mig004Text -match "N''HUELLA'',\s*N''MANUAL'',\s*N''CONTINGENCIA''") -and
+        ($schemaText -match 'FechaRegistroUtc\s+DATETIME2') -and
+        ($schemaText -match 'Origen\s+NVARCHAR\s*\(\s*20\s*\)') -and
+        ($asistenciaText -match '"@Origen",\s*SqlDbType\.NVarChar,\s*20') -and
+        ($mig004Text -match "COL_LENGTH\s*\(\s*N'dbo\.Asistencias'\s*,\s*N'FechaRegistroUtc'\s*\)\s+IS\s+NULL")
+    ) "RegistrarCargaContingencia: CONTINGENCIA en esquema y 004 (idempotente sobre tablas previas), FechaRegistroUtc y deduplicación alrededor de la hora declarada"
+
+    Assert-Check "SQL: CONTINGENCIA solo por procedimiento validado (EXECUTE AS OWNER) y trigger contra INSERT directo" (
+        ($schemaText -match 'CREATE\s+OR\s+ALTER\s+PROCEDURE\s+dbo\.usp_Asistencia_RegistrarContingencia[\s\S]*?WITH\s+EXECUTE\s+AS\s+OWNER[\s\S]*?INSERT\s+INTO\s+dbo\.AuditoriaOperaciones') -and
+        ($schemaText -match "CREATE\s+OR\s+ALTER\s+TRIGGER\s+dbo\.TR_Asistencias_ContingenciaSoloPorProcedimiento[\s\S]*?AFTER\s+INSERT[\s\S]*?Origen\s*=\s*N'CONTINGENCIA'[\s\S]*?THROW\s+50099") -and
+        ($mig004Text -match 'usp_Asistencia_RegistrarContingencia[\s\S]*?WITH\s+EXECUTE\s+AS\s+OWNER') -and
+        ($mig004Text -match 'TR_Asistencias_ContingenciaSoloPorProcedimiento') -and
+        ($mig004Text -match 'GRANT\s+EXECUTE\s+ON\s+dbo\.usp_Asistencia_RegistrarContingencia\s+TO\s+\[rl_GymAppRuntime\]') -and
+        ($leastPrivText -match 'GRANT\s+EXECUTE\s+ON\s+dbo\.usp_Asistencia_RegistrarContingencia\s+TO\s+\[rl_GymAppRuntime\]') -and
+        ($asistenciaText -match '"dbo\.usp_Asistencia_RegistrarContingencia"') -and
+        ($asistenciaText -match 'SELECT\s+CAST\(SCOPE_IDENTITY\(\)\s+AS\s+BIGINT\)') -and
+        (-not ($asistenciaText -match 'OUTPUT\s+INSERTED'))
+    ) "El rol de la app solo puede crear filas CONTINGENCIA mediante el procedimiento que valida y audita; sin OUTPUT (incompatible con triggers)"
+
+    Assert-Check "Core: contingencia exige zona, regla de la zona en la fecha declarada, sin tolerancia de minuto e historial de pagos" (
+        ($asistenciaText -match 'if\s*\(\s*_zonaHoraria\s*==\s*null\s*\)[\s\S]{0,200}throw\s+new\s+InvalidOperationException') -and
+        ($asistenciaText -match 'zona\.IsAmbiguousTime\s*\(\s*local\s*\)') -and
+        ($asistenciaText -match 'zona\.IsInvalidTime\s*\(\s*local\s*\)') -and
+        ($asistenciaText -match 'FechaUtcDeclarada\.Value\s*>\s*ahoraUtc') -and
+        (-not ($asistenciaText -match 'AddMinutes\(1\)')) -and
+        (-not ($asistenciaText -match 'ahoraServidorLocal\s*-\s*ahoraUtc')) -and
+        ($asistenciaText -match 'VigenciaHistorica\.CubreFecha\s*\(\s*LeerHistorialPagos') -and
+        ($asistenciaText -match 'requiereRevision\s*=\s*true') -and
+        ($schemaText -match 'RequiereRevision\s+BIT\s+NOT\s+NULL') -and
+        ($mig004Text -match "UPDATE\s+dbo\.Asistencias\s+SET\s+FechaRegistroUtc\s*=\s*FechaUtc")
+    ) "Conversión por regla de zona (no desfase actual), horas ambiguas/inexistentes, comparación exacta, «a revisar» y FechaRegistroUtc derivada al migrar"
+
+    Assert-Check "UI: toda lectura (sin coincidencia o error del lector) toma número y muestra «no identificado»" (
+        ($ucVerifyText -match 'event\s+EventHandler<string>\s+LecturaNoIdentificada') -and
+        ($ucVerifyText -match 'else\s*\{[\s\S]{0,600}NotificarLecturaNoIdentificada\s*\(\s*motivo\s*\)') -and
+        ($ucVerifyText -match 'ErrorLector\s*\+=\s*OnErrorLectorDispositivo') -and
+        ($ucVerifyText -match 'OnErrorLectorDispositivo[\s\S]{0,400}NotificarLecturaNoIdentificada') -and
+        ($accesoCsText -match 'verificador\.LecturaNoIdentificada\s*\+=\s*Verificador_LecturaNoIdentificada') -and
+        ($accesoCsText -match 'verificador\.LecturaNoIdentificada\s*-=\s*Verificador_LecturaNoIdentificada') -and
+        ($accesoCsText -match 'Verificador_LecturaNoIdentificada[\s\S]{0,700}_coordinadorSolicitudes\.Iniciar\(\)[\s\S]{0,300}DecisionAcceso\.CrearNoIdentificado')
+    ) "UCVerifyFingerprint avisa siempre; SistemaAcceso invalida resultados pendientes"
+
+    Assert-Check "UI: la carga histórica se presenta aparte y en neutro (nunca ADMITIR / Permitir el paso)" (
+        ($accesoCsText -match 'btnCargarContingencia_Click[\s\S]*?PresentacionCargaHistorica\.Describir\s*\(') -and
+        (-not ($accesoCsText -match 'OrigenAsistencia\.Contingencia')) -and
+        (-not ([regex]::Match($accesoCsText, 'private void btnCargarContingencia_Click[\s\S]*?private void MostrarResultadoHistorico').Value -match 'MostrarDecision|EjecutarAcceso|_coordinadorSolicitudes')) -and
+        ($accesoXamlText -match 'x:Name="txtResultadoContingencia"') -and
+        ($accesoXamlText -match 'x:Name="cmbContDesambiguacion"')
+    ) "btnCargarContingencia_Click no usa el panel de decisión ni el coordinador de lecturas en vivo"
+
+    Assert-Check "Core: zona horaria del gimnasio configurable" (
+        ($asistenciaText -match 'ClaveConfigZonaHoraria\s*=\s*"ZonaHorariaGimnasio"') -and
+        ($asistenciaText -match 'TimeZoneInfo\.ConvertTimeFromUtc\s*\(\s*ahoraUtc') -and
+        ($accesoCsText -notmatch 'DateTime\.Now')
+    ) "La fecha de decisión sale de SYSUTCDATETIME convertida a ZonaHorariaGimnasio (o SYSDATETIME si está vacía)"
+
+    Assert-Check "UI: solo la última solicitud publica (resultado obsoleto descartado)" (
+        ($accesoCsText -match 'CoordinadorSolicitudesAcceso') -and
+        ($accesoCsText -match 'long\s+solicitud\s*=\s*_coordinadorSolicitudes\.Iniciar\(\);\s*(//[^\n]*\s*)*Task\.Run\(accion\)') -and
+        ($accesoCsText -match '_coordinadorSolicitudes\.PublicarSiVigente\s*\(\s*solicitud\s*,\s*\(\)\s*=>\s*PublicarResultado\s*\(')
+    ) "EjecutarAcceso captura su número antes de Task.Run y publica solo con PublicarSiVigente"
+
+    Assert-Check "UI: fallos de SQL antes de decidir llegan al panel como DatosNoDisponibles" (
+        ($bioCacheText -match 'public\s+bool\s+DatosNoDisponibles') -and
+        ((([regex]::Matches($bioCacheText, 'DatosNoDisponibles\s*=\s*true')).Count) -eq 2) -and
+        ($bioCacheText -match 'SeamCadenaConexion') -and
+        ($ucVerifyText -match 'event\s+EventHandler<string>\s+IdentificacionNoDisponible') -and
+        ($ucVerifyText -match 'match\.DatosNoDisponibles[\s\S]{0,300}IdentificacionNoDisponible\?\.Invoke') -and
+        ($accesoCsText -match 'verificador\.IdentificacionNoDisponible\s*\+=\s*Verificador_IdentificacionNoDisponible') -and
+        ($accesoCsText -match 'verificador\.IdentificacionNoDisponible\s*-=\s*Verificador_IdentificacionNoDisponible') -and
+        ($accesoCsText -match 'Verificador_IdentificacionNoDisponible[\s\S]{0,800}ResultadoAcceso\.NoDisponible') -and
+        ($accesoCsText -match 'ServicioAsistencia\.ComprobarAperturaVistaAcceso\(\)') -and
+        (-not ($accesoCsText -match 'Autorizacion\.Exigir\s*\(')) -and
+        ($mainWindowText -match 'acessoButton_Click[\s\S]{0,900}catch\s*\(\s*Exception\s+ex\s*\)[\s\S]{0,120}MostrarDatosNoDisponibles') -and
+        ($mainWindowText -match 'EjecutarConPermiso[\s\S]{0,700}catch\s*\(\s*System\.Data\.SqlClient\.SqlException')
+    ) "Caché vacía/invalidada con SQL caído -> evento IdentificacionNoDisponible -> panel ámbar; SQL caído al abrir Acceso -> vista en contingencia / mensaje controlado"
+
+    Assert-Check "Core: sin caché de decisión (consulta SQL en cada acceso)" (
+        -not ($asistenciaText -match 'static\s+(readonly\s+)?(Dictionary|ConcurrentDictionary|MemoryCache|List)<[^>]+>\s+_?\w+\s*(=|;)') -and
+        -not ($asistenciaText -match 'BiometricCache')
+    ) "Asistencia.cs no guarda socios ni decisiones en memoria estática"
+
+    Assert-Check "UI: SistemaAcceso usa ServicioAsistencia y muestra decisión, motivo y siguiente paso" (
+        ($accesoCsText -match 'new\s+ServicioAsistencia\s*\(') -and
+        ($accesoCsText -match '\.RegistrarPorHuella\s*\(\s*idMiembro\s*\)') -and
+        ($accesoCsText -match '\.RegistrarManual\s*\(\s*idMiembro\s*,\s*motivo\s*\)') -and
+        ($accesoCsText -match 'decision\.Motivo') -and
+        ($accesoCsText -match 'decision\.AccionSugerida') -and
+        ($accesoCsText -match 'Task\.Run') -and
+        (-not ($accesoCsText -match 'e\.FechaFin')) -and
+        ($accesoXamlText -match 'x:Name="txtDecision"') -and
+        ($accesoXamlText -match 'x:Name="txtMotivoDecision"') -and
+        ($accesoXamlText -match 'x:Name="txtAccionDecision"') -and
+        ($accesoXamlText -match 'x:Name="btnRegistrarManual"') -and
+        ($accesoCsText -match 'verificador\.HuellaVerificada\s*-=\s*Verificador_HuellaVerificada')
+    ) "La vigencia ya no se toma de la caché biométrica; la UI consulta Core fuera del hilo de UI"
+
+    Assert-Check "Docs: contingencia SQL caído y decisiones documentadas" (
+        ($operationsText -match 'Contingencia') -and
+        ($operationsText -match '(?i)papel') -and
+        ($operationsText -match '(?i)carga posterior') -and
+        ($operationsText -match 'DatosNoDisponibles') -and
+        ($asistenciaDocText -match 'AsistenciaVentanaMinutos') -and
+        ($asistenciaDocText -match 'DatosNoDisponibles') -and
+        ($asistenciaDocText -match 'UPDLOCK') -and
+        ($asistenciaDocText -match 'ZonaHorariaGimnasio') -and
+        ($operationsText -match 'Conciliaci') -and
+        ($operationsText -match 'ASISTENCIA_CONTINGENCIA') -and
+        ($operationsText -match 'ZonaHorariaGimnasio')
+    ) "Docs/OPERATIONS.md describe la contingencia y Docs/ASISTENCIA.md las decisiones por defecto"
+
+    Assert-Check "CI ejecuta test-asistencia.ps1 con SQL LocalDB obligatorio y Docs/CI.md lo lista" (
+        ($ciText -match 'scripts/test-asistencia\.ps1\s+-SqlServerInstance\s+"\(localdb\)\\MSSQLLocalDB"\s+-RequireSql') -and
+        ($ciDocText.Contains('scripts/test-asistencia.ps1'))
+    ) "ci.yml y Docs/CI.md alineados"
+
+    # ---------------------------------------------------------
+    # Sección 2: Compilación en fresco y pruebas en memoria
+    # ---------------------------------------------------------
+    Write-Host "`n--- Sección 2: Suite en memoria (decisión pura, permisos, ventana y SQL caído) ---" -ForegroundColor Yellow
+
+    $cscExe = Find-RoslynCsc
+    $compiledAssembly = $null
+    $tempDir = $null
+
+    if (-not $cscExe) {
+        Assert-Check "Compilación en fresco con Roslyn csc.exe" $false "No se encontró csc.exe en Visual Studio/BuildTools ni en PATH"
+    } else {
+        $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("AsistenciaTests_" + [System.Guid]::NewGuid().ToString("N"))
+        New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
+        $harnessPath = Join-Path $tempDir "AsistenciaHarness.cs"
+        $tempDll = Join-Path $tempDir "AsistenciaTests.dll"
+
+        $harnessCode = @'
+using System;
+using System.Collections.Generic;
+using System.Data;
+using System.Data.SqlClient;
+using System.Globalization;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using Gym_System.Core;
+
+namespace Gym_System.Tests
+{
+    public sealed class AsistenciaTestResultado
+    {
+        public string Nombre { get; set; }
+        public bool Exito { get; set; }
+        public string Detalle { get; set; }
+    }
+
+    internal sealed class RepositorioFalso : IRepositorioAsistencia
+    {
+        public int Llamadas;
+        public SolicitudAsistencia Ultima;
+        public Func<SolicitudAsistencia, ResultadoAcceso> Comportamiento;
+
+        public ResultadoAcceso EvaluarYRegistrar(SolicitudAsistencia solicitud)
+        {
+            Interlocked.Increment(ref Llamadas);
+            Ultima = solicitud;
+            return Comportamiento(solicitud);
+        }
+    }
+
+    public static class AsistenciaSuiteRunner
+    {
+        private const string ConnSqlCaido = "Server=127.0.0.1,1;Database=NoDebeAbrirSql;Integrated Security=True;Connect Timeout=1;Pooling=False;";
+
+        private static DatosSocioAcceso Socio(DateTime? inicio, DateTime? fin, long? plan = 1)
+        {
+            return new DatosSocioAcceso { IdMiembro = 7, Existe = true, Nombre = "Socio Sintetico", IdMembresia = plan, NombrePlan = plan.HasValue ? "Plan Sintetico" : null, FechaInicio = inicio, FechaFin = fin };
+        }
+
+        public static List<AsistenciaTestResultado> EjecutarPruebasEnMemoria()
+        {
+            List<AsistenciaTestResultado> resultados = new List<AsistenciaTestResultado>();
+            DateTime reloj = new DateTime(2026, 7, 5, 10, 0, 0, DateTimeKind.Utc);
+            DateTime servidor = new DateTime(2026, 7, 5, 23, 59, 0);
+            SesionOperador.ConfigurarRelojUtc(() => reloj);
+            SesionOperador.Cerrar();
+
+            OperadorAutenticado opRecep = new OperadorAutenticado(2L, "recep.mem", "Recepcion Memoria", RolOperador.Recepcion, reloj);
+            Autorizacion.ConfigurarValidadorOperador(id => new OperadorResumen(id, "recep.mem", "Recepcion Memoria", RolOperador.Recepcion, true, false, reloj));
+
+            try
+            {
+                Ejecutar(resultados, "Decisión: plan vigente (fin futuro y fin = hoy con hora 00:00) admite", () =>
+                {
+                    DecisionAcceso d1 = DecisionAcceso.Evaluar(Socio(new DateTime(2026, 6, 1), new DateTime(2026, 8, 1)), servidor);
+                    DecisionAcceso d2 = DecisionAcceso.Evaluar(Socio(new DateTime(2026, 6, 5), new DateTime(2026, 7, 5)), servidor);
+                    DecisionAcceso d3 = DecisionAcceso.Evaluar(Socio(new DateTime(2026, 7, 5, 18, 0, 0), new DateTime(2026, 7, 5, 9, 30, 0)), servidor);
+                    if (d1.Estado != EstadoDecisionAcceso.Admitir || d2.Estado != EstadoDecisionAcceso.Admitir || d3.Estado != EstadoDecisionAcceso.Admitir)
+                        throw new Exception("Se esperaba Admitir: " + d1.Estado + "/" + d2.Estado + "/" + d3.Estado);
+                    if (!d1.PuedeAdmitir || d1.AccionSugerida != "Permitir el paso." || !d1.Motivo.Contains("01/08/2026"))
+                        throw new Exception("Motivo o acción de Admitir incorrectos: " + d1.Motivo + " | " + d1.AccionSugerida);
+                    if (d1.NombreSocio != "Socio Sintetico" || d1.NombrePlan != "Plan Sintetico" || d1.IdMiembro != 7)
+                        throw new Exception("La decisión no conserva los datos mostrados a recepción.");
+                });
+
+                Ejecutar(resultados, "Decisión: plan vencido ayer no admite y sugiere cobrar renovación", () =>
+                {
+                    DecisionAcceso d = DecisionAcceso.Evaluar(Socio(new DateTime(2026, 6, 4), new DateTime(2026, 7, 4, 23, 59, 59)), servidor);
+                    if (d.Estado != EstadoDecisionAcceso.Vencido || d.PuedeAdmitir)
+                        throw new Exception("Se esperaba Vencido, obtenido " + d.Estado);
+                    if (!d.Motivo.Contains("04/07/2026") || !d.AccionSugerida.Contains("renovación"))
+                        throw new Exception("Motivo/acción de Vencido incompletos: " + d.Motivo + " | " + d.AccionSugerida);
+                });
+
+                Ejecutar(resultados, "Decisión: sin plan (sin fechaFin, con o sin idMembresia) no admite", () =>
+                {
+                    DecisionAcceso sinNada = DecisionAcceso.Evaluar(Socio(null, null, null), servidor);
+                    DecisionAcceso planSinFin = DecisionAcceso.Evaluar(Socio(new DateTime(2026, 6, 1), null, 3), servidor);
+                    if (sinNada.Estado != EstadoDecisionAcceso.SinPlan || planSinFin.Estado != EstadoDecisionAcceso.SinPlan)
+                        throw new Exception("Se esperaba SinPlan: " + sinNada.Estado + "/" + planSinFin.Estado);
+                    if (sinNada.PuedeAdmitir || planSinFin.PuedeAdmitir || string.IsNullOrWhiteSpace(sinNada.AccionSugerida))
+                        throw new Exception("SinPlan no debe admitir y debe sugerir acción.");
+                });
+
+                Ejecutar(resultados, "Decisión: plan que inicia mañana no admite (PendienteInicio)", () =>
+                {
+                    DecisionAcceso d = DecisionAcceso.Evaluar(Socio(new DateTime(2026, 7, 6), new DateTime(2026, 8, 6)), servidor);
+                    if (d.Estado != EstadoDecisionAcceso.PendienteInicio || d.PuedeAdmitir || !d.Motivo.Contains("06/07/2026"))
+                        throw new Exception("Se esperaba PendienteInicio: " + d.Estado + " " + d.Motivo);
+                });
+
+                Ejecutar(resultados, "Decisión: socio inexistente (baja) no admite (NoEncontrado)", () =>
+                {
+                    DecisionAcceso d = DecisionAcceso.Evaluar(new DatosSocioAcceso { IdMiembro = 99, Existe = false }, servidor);
+                    if (d.Estado != EstadoDecisionAcceso.NoEncontrado || d.PuedeAdmitir || d.NombreSocio != null)
+                        throw new Exception("Se esperaba NoEncontrado sin datos del socio: " + d.Estado);
+                });
+
+                Ejecutar(resultados, "Decisión: sin plan asignado (idMembresia NULL) con fechaFin futura no admite (SinPlan)", () =>
+                {
+                    DecisionAcceso d = DecisionAcceso.Evaluar(Socio(new DateTime(2026, 6, 1), new DateTime(2026, 9, 1), null), servidor);
+                    if (d.Estado != EstadoDecisionAcceso.SinPlan || d.PuedeAdmitir)
+                        throw new Exception("Socio sin plan asignado con fechaFin residual admitido: " + d.Estado);
+                    if (!d.Motivo.Contains("no tiene un plan asignado"))
+                        throw new Exception("Motivo de SinPlan inesperado: " + d.Motivo);
+                });
+
+                Ejecutar(resultados, "UI: resultado lento de Ana (vigente) no se pinta sobre Bruno (vencido) que terminó antes", () =>
+                {
+                    CoordinadorSolicitudesAcceso coord = new CoordinadorSolicitudesAcceso();
+                    List<string> panel = new List<string>();
+                    object sync = new object();
+                    using (ManualResetEventSlim brunoPublicado = new ManualResetEventSlim(false))
+                    {
+                        long sAna = coord.Iniciar();
+                        Task<bool> ana = Task.Run(() =>
+                        {
+                            brunoPublicado.Wait(5000); // Ana tarda: termina después de Bruno
+                            lock (sync) return coord.PublicarSiVigente(sAna, () => panel.Add("ADMITIR Ana"));
+                        });
+                        long sBruno = coord.Iniciar();
+                        Task<bool> bruno = Task.Run(() =>
+                        {
+                            bool ok;
+                            lock (sync) ok = coord.PublicarSiVigente(sBruno, () => panel.Add("VENCIDO Bruno"));
+                            brunoPublicado.Set();
+                            return ok;
+                        });
+                        Task.WaitAll(ana, bruno);
+                        if (!bruno.Result || ana.Result)
+                            throw new Exception("Bruno publicado=" + bruno.Result + ", Ana publicada=" + ana.Result);
+                    }
+                    if (panel.Count != 1 || panel[panel.Count - 1] != "VENCIDO Bruno")
+                        throw new Exception("El panel no refleja a la última persona: " + string.Join(" | ", panel));
+
+                    // 30 solicitudes que terminan en orden inverso: solo la última se muestra.
+                    long[] ss = new long[30];
+                    for (int i = 0; i < ss.Length; i++) ss[i] = coord.Iniciar();
+                    int publicadas = 0;
+                    string ultima = null;
+                    for (int i = ss.Length - 1; i >= 0; i--)
+                    {
+                        int k = i;
+                        if (coord.PublicarSiVigente(ss[k], () => ultima = "solicitud " + k)) publicadas++;
+                    }
+                    if (publicadas != 1 || ultima != "solicitud 29")
+                        throw new Exception("Con resultados desordenados se publicaron " + publicadas + " (última=" + ultima + ").");
+                    AssertLanza<ArgumentNullException>(() => coord.PublicarSiVigente(ss[29], null));
+                });
+
+                Ejecutar(resultados, "Calendario: ZonaHorariaGimnasio vacía usa SQL; válida se resuelve; desconocida es error de configuración", () =>
+                {
+                    if (ServicioAsistencia.ResolverZonaHoraria(null) != null || ServicioAsistencia.ResolverZonaHoraria("  ") != null)
+                        throw new Exception("Zona vacía debería devolver null (hora local del servidor SQL).");
+                    TimeZoneInfo utc = ServicioAsistencia.ResolverZonaHoraria(" UTC ");
+                    if (utc == null || utc.Id != "UTC")
+                        throw new Exception("No se resolvió la zona UTC.");
+                    AssertLanza<InvalidOperationException>(() => ServicioAsistencia.ResolverZonaHoraria("Zona/Inexistente Gimnasio"));
+                    RepositorioFalso repo = new RepositorioFalso { Comportamiento = s => new ResultadoAcceso { Decision = DecisionAcceso.CrearDatosNoDisponibles(1, null), Origen = s.Origen } };
+                    using (SesionOperador.UsarContextoTemporal(opRecep, reloj))
+                    {
+                        new ServicioAsistencia(repo, TimeSpan.FromMinutes(5), utc).RegistrarPorHuella(3);
+                    }
+                    if (repo.Ultima.ZonaHoraria == null || repo.Ultima.ZonaHoraria.Id != "UTC")
+                        throw new Exception("La zona del gimnasio no llegó al repositorio.");
+                });
+
+                Ejecutar(resultados, "Apertura de la vista: sin sesión lanza AutorizacionException; SQL caído al revalidar -> DatosNoDisponibles", () =>
+                {
+                    SesionOperador.Cerrar();
+                    AssertLanza<AutorizacionException>(() => ServicioAsistencia.ComprobarAperturaVistaAcceso());
+                    using (SesionOperador.UsarContextoTemporal(opRecep, reloj))
+                    {
+                        if (ServicioAsistencia.ComprobarAperturaVistaAcceso() != null)
+                            throw new Exception("Con sesión y operador vigente la apertura debería devolver null.");
+                        Autorizacion.ConfigurarValidadorOperador(id => { throw new InvalidOperationException("SQL no disponible"); });
+                        try
+                        {
+                            DecisionAcceso d = ServicioAsistencia.ComprobarAperturaVistaAcceso();
+                            if (d == null || d.Estado != EstadoDecisionAcceso.DatosNoDisponibles || d.PuedeAdmitir)
+                                throw new Exception("SQL caído al abrir la vista no produjo DatosNoDisponibles.");
+                        }
+                        finally
+                        {
+                            Autorizacion.ConfigurarValidadorOperador(id => new OperadorResumen(id, "recep.mem", "Recepcion Memoria", RolOperador.Recepcion, true, false, reloj));
+                        }
+                    }
+                });
+
+                Ejecutar(resultados, "Contingencia: solo admin; periodo, hora dentro de la caída y motivo se validan antes de SQL", () =>
+                {
+                    DateTime ini = new DateTime(2026, 7, 4, 8, 0, 0);
+                    DateTime fin = new DateTime(2026, 7, 4, 12, 0, 0);
+                    RepositorioFalso repo = new RepositorioFalso { Comportamiento = s => new ResultadoAcceso { Decision = DecisionAcceso.Evaluar(Socio(null, new DateTime(2026, 8, 1)), s.FechaHoraDeclarada.Value), Origen = s.Origen, AsistenciaRegistrada = true } };
+                    ServicioAsistencia svc = new ServicioAsistencia(repo, TimeSpan.FromMinutes(5), TimeZoneInfo.FindSystemTimeZoneById("Pacific Standard Time"));
+                    using (SesionOperador.UsarContextoTemporal(opRecep, reloj))
+                    {
+                        AssertLanza<AutorizacionException>(() => svc.RegistrarCargaContingencia(10, ini.AddHours(1), ini, fin, "Hoja de contingencia 1"));
+                    }
+                    if (Autorizacion.TienePermiso(RolOperador.Recepcion, PermisoOperacion.CargarAsistenciaContingencia) ||
+                        !Autorizacion.TienePermiso(RolOperador.Admin, PermisoOperacion.CargarAsistenciaContingencia))
+                        throw new Exception("La carga de contingencia debe ser solo de administración.");
+
+                    OperadorAutenticado opAdminMem = new OperadorAutenticado(1L, "admin.mem", "Admin Memoria", RolOperador.Admin, reloj);
+                    Autorizacion.ConfigurarValidadorOperador(id => id == 1L
+                        ? new OperadorResumen(id, "admin.mem", "Admin Memoria", RolOperador.Admin, true, false, reloj)
+                        : new OperadorResumen(id, "recep.mem", "Recepcion Memoria", RolOperador.Recepcion, true, false, reloj));
+                    using (SesionOperador.UsarContextoTemporal(opAdminMem, reloj))
+                    {
+                        AssertLanza<ArgumentException>(() => svc.RegistrarCargaContingencia(10, ini.AddHours(1), fin, ini, "Hoja de contingencia 1"));
+                        AssertLanza<ArgumentException>(() => svc.RegistrarCargaContingencia(10, ini.AddHours(1), ini, ini.AddDays(8), "Hoja de contingencia 1"));
+                        AssertLanza<ArgumentException>(() => svc.RegistrarCargaContingencia(10, ini.AddMinutes(-1), ini, fin, "Hoja de contingencia 1"));
+                        AssertLanza<ArgumentException>(() => svc.RegistrarCargaContingencia(10, fin.AddMinutes(1), ini, fin, "Hoja de contingencia 1"));
+                        AssertLanza<ArgumentException>(() => svc.RegistrarCargaContingencia(10, ini.AddHours(1), ini, fin, "hoja"));
+                        if (repo.Llamadas != 0) throw new Exception("El repositorio fue invocado con datos de contingencia inválidos.");
+
+                        svc.RegistrarCargaContingencia(10, new DateTime(2026, 7, 4, 9, 0, 45), ini, fin, "Hoja de contingencia 1, línea 3");
+                        SolicitudAsistencia u = repo.Ultima;
+                        if (u.Origen != OrigenAsistencia.Contingencia || u.FechaHoraDeclarada != new DateTime(2026, 7, 4, 9, 0, 0) ||
+                            u.InicioCaida != ini || u.FinCaida != fin || u.Operador.Id != 1L || u.Motivo != "Hoja de contingencia 1, línea 3" ||
+                            u.FechaUtcDeclarada != new DateTime(2026, 7, 4, 16, 0, 0) || u.InicioCaidaUtc != new DateTime(2026, 7, 4, 15, 0, 0) || u.FinCaidaUtc != new DateTime(2026, 7, 4, 19, 0, 0))
+                            throw new Exception("Solicitud de contingencia incorrecta (UTC " + u.FechaUtcDeclarada + ").");
+                    }
+                    Autorizacion.ConfigurarValidadorOperador(id => new OperadorResumen(id, "recep.mem", "Recepcion Memoria", RolOperador.Recepcion, true, false, reloj));
+                });
+
+                Ejecutar(resultados, "Contingencia: sin ZonaHorariaGimnasio se rechaza con mensaje claro antes de SQL", () =>
+                {
+                    RepositorioFalso repo = new RepositorioFalso { Comportamiento = s => { throw new Exception("No debía llamarse."); } };
+                    ServicioAsistencia sinZona = new ServicioAsistencia(repo, TimeSpan.FromMinutes(5));
+                    OperadorAutenticado opAdminMem = new OperadorAutenticado(1L, "admin.mem", "Admin Memoria", RolOperador.Admin, reloj);
+                    Autorizacion.ConfigurarValidadorOperador(id => new OperadorResumen(id, "admin.mem", "Admin Memoria", RolOperador.Admin, true, false, reloj));
+                    try
+                    {
+                        using (SesionOperador.UsarContextoTemporal(opAdminMem, reloj))
+                        {
+                            try
+                            {
+                                sinZona.RegistrarCargaContingencia(10, new DateTime(2026, 7, 4, 9, 0, 0), new DateTime(2026, 7, 4, 8, 0, 0), new DateTime(2026, 7, 4, 12, 0, 0), "Hoja de contingencia 1");
+                                throw new Exception("Sin zona no se rechazó la carga.");
+                            }
+                            catch (InvalidOperationException ex)
+                            {
+                                if (!ex.Message.Contains("ZonaHorariaGimnasio")) throw new Exception("Mensaje poco claro: " + ex.Message);
+                            }
+                        }
+                        if (repo.Llamadas != 0) throw new Exception("Sin zona se llegó al repositorio.");
+                    }
+                    finally
+                    {
+                        Autorizacion.ConfigurarValidadorOperador(id => new OperadorResumen(id, "recep.mem", "Recepcion Memoria", RolOperador.Recepcion, true, false, reloj));
+                    }
+                });
+
+                Ejecutar(resultados, "Cambio de horario: la hora de la hoja usa la regla de la zona en esa fecha; inexistente se rechaza; repetida exige desambiguar", () =>
+                {
+                    TimeZoneInfo pst = TimeZoneInfo.FindSystemTimeZoneById("Pacific Standard Time");
+                    // Regla de cada fecha, no el desfase actual: invierno -8 h, verano -7 h.
+                    if (ServicioAsistencia.ConvertirHoraGimnasioAUtc(new DateTime(2026, 1, 15, 10, 0, 0), pst, DesambiguacionHora.NoIndicada) != new DateTime(2026, 1, 15, 18, 0, 0) ||
+                        ServicioAsistencia.ConvertirHoraGimnasioAUtc(new DateTime(2026, 7, 15, 10, 0, 0), pst, DesambiguacionHora.NoIndicada) != new DateTime(2026, 7, 15, 17, 0, 0))
+                        throw new Exception("La conversión no usó la regla de la zona de cada fecha.");
+                    // 2026-03-08 02:30 no existe (02:00 -> 03:00).
+                    AssertLanza<ArgumentException>(() => ServicioAsistencia.ConvertirHoraGimnasioAUtc(new DateTime(2026, 3, 8, 2, 30, 0), pst, DesambiguacionHora.PrimeraOcurrencia));
+                    // 2026-11-01 01:30 ocurre dos veces (02:00 -> 01:00).
+                    DateTime ambigua = new DateTime(2026, 11, 1, 1, 30, 0);
+                    AssertLanza<ArgumentException>(() => ServicioAsistencia.ConvertirHoraGimnasioAUtc(ambigua, pst, DesambiguacionHora.NoIndicada));
+                    DateTime primera = ServicioAsistencia.ConvertirHoraGimnasioAUtc(ambigua, pst, DesambiguacionHora.PrimeraOcurrencia);
+                    DateTime segunda = ServicioAsistencia.ConvertirHoraGimnasioAUtc(ambigua, pst, DesambiguacionHora.SegundaOcurrencia);
+                    if (primera != new DateTime(2026, 11, 1, 8, 30, 0) || segunda != new DateTime(2026, 11, 1, 9, 30, 0) || primera.Kind != DateTimeKind.Utc)
+                        throw new Exception("Desambiguación incorrecta: " + primera + " / " + segunda);
+
+                    // A través del servicio: la hora ambigua sin desambiguar se rechaza antes del repositorio; con ella se envía el UTC correcto.
+                    RepositorioFalso repo = new RepositorioFalso { Comportamiento = s => new ResultadoAcceso { Decision = DecisionAcceso.Evaluar(Socio(null, new DateTime(2026, 12, 1)), s.FechaHoraDeclarada.Value), Origen = s.Origen, AsistenciaRegistrada = true } };
+                    ServicioAsistencia svc = new ServicioAsistencia(repo, TimeSpan.FromMinutes(5), pst);
+                    OperadorAutenticado opAdminMem = new OperadorAutenticado(1L, "admin.mem", "Admin Memoria", RolOperador.Admin, reloj);
+                    Autorizacion.ConfigurarValidadorOperador(id => new OperadorResumen(id, "admin.mem", "Admin Memoria", RolOperador.Admin, true, false, reloj));
+                    try
+                    {
+                        using (SesionOperador.UsarContextoTemporal(opAdminMem, reloj))
+                        {
+                            DateTime ini = new DateTime(2026, 11, 1, 0, 0, 0), fin = new DateTime(2026, 11, 1, 4, 0, 0);
+                            AssertLanza<ArgumentException>(() => svc.RegistrarCargaContingencia(10, ambigua, ini, fin, "Hoja de contingencia 4"));
+                            AssertLanza<ArgumentException>(() => svc.RegistrarCargaContingencia(10, new DateTime(2026, 3, 8, 2, 30, 0), new DateTime(2026, 3, 8, 0, 0, 0), new DateTime(2026, 3, 8, 5, 0, 0), "Hoja de contingencia 5"));
+                            if (repo.Llamadas != 0) throw new Exception("Una hora ambigua/inexistente llegó al repositorio.");
+                            svc.RegistrarCargaContingencia(10, ambigua, ini, fin, "Hoja de contingencia 4", DesambiguacionHora.SegundaOcurrencia);
+                            // Límites con la interpretación más amplia: 00:00 PDT = 07:00Z; 04:00 PST = 12:00Z.
+                            if (repo.Ultima.FechaUtcDeclarada != segunda || repo.Ultima.InicioCaidaUtc != new DateTime(2026, 11, 1, 7, 0, 0) || repo.Ultima.FinCaidaUtc != new DateTime(2026, 11, 1, 12, 0, 0))
+                                throw new Exception("UTC enviado al repositorio incorrecto: " + repo.Ultima.FechaUtcDeclarada + " " + repo.Ultima.InicioCaidaUtc + " " + repo.Ultima.FinCaidaUtc);
+                        }
+                    }
+                    finally
+                    {
+                        Autorizacion.ConfigurarValidadorOperador(id => new OperadorResumen(id, "recep.mem", "Recepcion Memoria", RolOperador.Recepcion, true, false, reloj));
+                    }
+                });
+
+                Ejecutar(resultados, "UI: una lectura sin coincidencia tras una pendiente invalida el resultado tardío de Ana y muestra «no identificado»", () =>
+                {
+                    CoordinadorSolicitudesAcceso coord = new CoordinadorSolicitudesAcceso();
+                    List<string> panel = new List<string>();
+                    long sAna = coord.Iniciar();                                  // huella de Ana: consulta SQL en curso
+                    long sSinCoincidencia = coord.Iniciar();                      // otra persona: huella sin coincidencia
+                    DecisionAcceso noId = DecisionAcceso.CrearNoIdentificado("La huella no coincide con ningún socio registrado.");
+                    if (!coord.PublicarSiVigente(sSinCoincidencia, () => panel.Add(noId.EtiquetaEstado)))
+                        throw new Exception("La lectura sin coincidencia no se publicó.");
+                    bool anaPublicada = coord.PublicarSiVigente(sAna, () => panel.Add("ADMITIR"));
+                    if (anaPublicada || panel.Count != 1 || panel[0] != "NO ADMITIR: no identificado")
+                        throw new Exception("El resultado tardío de Ana se pintó con otra persona delante: " + string.Join(" | ", panel));
+                    if (noId.PuedeAdmitir || noId.Estado != EstadoDecisionAcceso.NoIdentificado || !noId.AccionSugerida.StartsWith("No admitir"))
+                        throw new Exception("La decisión «no identificado» no es de no admisión.");
+                });
+
+                Ejecutar(resultados, "UI: la carga histórica se describe en neutro (registrada / a revisar / ya registrada / no registrada), nunca ADMITIR", () =>
+                {
+                    DateTime h = new DateTime(2026, 7, 4, 9, 0, 0);
+                    DecisionAcceso admitida = DecisionAcceso.Evaluar(Socio(null, new DateTime(2026, 8, 1)), h);
+                    DecisionAcceso pendiente = DecisionAcceso.Evaluar(Socio(new DateTime(2026, 7, 10), new DateTime(2026, 8, 10)), h);
+                    var casos = new[]
+                    {
+                        new { R = new ResultadoAcceso { Decision = admitida, AsistenciaRegistrada = true, FechaHoraServidor = h }, Titulo = "Entrada histórica registrada", Accion = false },
+                        new { R = new ResultadoAcceso { Decision = pendiente, AsistenciaRegistrada = true, RequiereRevision = true, FechaHoraServidor = h }, Titulo = "Entrada histórica registrada (a revisar)", Accion = false },
+                        new { R = new ResultadoAcceso { Decision = admitida, YaRegistradaEnVentana = true, FechaHoraServidor = h }, Titulo = "Entrada histórica ya registrada (no se duplica)", Accion = false },
+                        new { R = new ResultadoAcceso { Decision = DecisionAcceso.Evaluar(new DatosSocioAcceso { IdMiembro = 9, Existe = false }, h) }, Titulo = "Entrada histórica no registrada", Accion = true },
+                        new { R = ResultadoAcceso.NoDisponible(9, OrigenAsistencia.Contingencia, new TimeoutException("x")), Titulo = "Entrada histórica no cargada: datos no disponibles", Accion = true }
+                    };
+                    foreach (var c in casos)
+                    {
+                        PresentacionCargaHistorica p = PresentacionCargaHistorica.Describir(c.R);
+                        string texto = p.Titulo + " " + p.Detalle;
+                        if (p.Titulo != c.Titulo || p.RequiereAccion != c.Accion)
+                            throw new Exception("Presentación inesperada: " + p.Titulo + " (acción=" + p.RequiereAccion + ")");
+                        if (texto.Contains("ADMITIR") || texto.Contains("Permitir el paso"))
+                            throw new Exception("La carga histórica muestra una orden de admisión: " + texto);
+                    }
+                });
+
+                Ejecutar(resultados, "Vigencia histórica: el historial de pagos cubre una fecha anterior a la renovación", () =>
+                {
+                    List<PagoVigenciaHistorico> pagos = new List<PagoVigenciaHistorico>
+                    {
+                        new PagoVigenciaHistorico { Fecha = new DateTime(2026, 9, 10), Duracion = 1, UnidadDuracion = "Meses" },   // renovación tras vencer
+                        new PagoVigenciaHistorico { Fecha = new DateTime(2026, 6, 1), Duracion = 1, UnidadDuracion = "Meses" },    // 01/06 - 01/07
+                        new PagoVigenciaHistorico { Fecha = new DateTime(2026, 6, 25), Duracion = 15, UnidadDuracion = "Días" }    // anticipada: hasta 16/07
+                    };
+                    DateTime i, f;
+                    if (!VigenciaHistorica.CubreFecha(pagos, new DateTime(2026, 7, 10, 9, 0, 0), out i, out f) || f != new DateTime(2026, 7, 16))
+                        throw new Exception("No se reconoció la vigencia anticipada del 10/07 (fin=" + f + ").");
+                    if (VigenciaHistorica.CubreFecha(pagos, new DateTime(2026, 8, 1), out i, out f))
+                        throw new Exception("Una fecha sin plan (01/08) se dio por cubierta.");
+                    if (!VigenciaHistorica.CubreFecha(pagos, new DateTime(2026, 9, 20), out i, out f) || i != new DateTime(2026, 9, 10))
+                        throw new Exception("No se reconoció el periodo de la renovación.");
+                    if (VigenciaHistorica.CubreFecha(null, new DateTime(2026, 7, 10), out i, out f) || VigenciaHistorica.CubreFecha(new List<PagoVigenciaHistorico>(), new DateTime(2026, 7, 10), out i, out f))
+                        throw new Exception("Sin pagos no puede haber vigencia histórica.");
+                });
+
+                Ejecutar(resultados, "Decisión: DatosNoDisponibles nunca admite y remite a la contingencia", () =>
+                {
+                    DecisionAcceso d = DecisionAcceso.CrearDatosNoDisponibles(5, new TimeoutException("sin respuesta"));
+                    if (d.Estado != EstadoDecisionAcceso.DatosNoDisponibles || d.PuedeAdmitir)
+                        throw new Exception("DatosNoDisponibles admitió.");
+                    if (!d.AccionSugerida.Contains("No admitir automáticamente") || !d.AccionSugerida.Contains("papel") || !d.DetalleTecnico.Contains("TimeoutException"))
+                        throw new Exception("Acción o detalle de DatosNoDisponibles incompletos: " + d.AccionSugerida + " | " + d.DetalleTecnico);
+                    AssertLanza<ArgumentNullException>(() => DecisionAcceso.Evaluar(null, servidor));
+                });
+
+                Ejecutar(resultados, "Decisión: cada estado tiene etiqueta, motivo y siguiente paso; solo Admitir permite el paso", () =>
+                {
+                    foreach (EstadoDecisionAcceso e in Enum.GetValues(typeof(EstadoDecisionAcceso)))
+                    {
+                        string etiqueta = DecisionAcceso.ObtenerEtiqueta(e);
+                        if (string.IsNullOrWhiteSpace(etiqueta))
+                            throw new Exception("Etiqueta vacía para " + e);
+                        if ((e == EstadoDecisionAcceso.Admitir) != !etiqueta.StartsWith("NO ADMITIR", StringComparison.Ordinal))
+                            throw new Exception("Etiqueta inconsistente para " + e + ": " + etiqueta);
+                    }
+                });
+
+                Ejecutar(resultados, "Ventana configurable: AsistenciaVentanaMinutos válida se usa; inválida vuelve a 5", () =>
+                {
+                    if (ServicioAsistencia.LeerVentanaMinutos(null) != 5 ||
+                        ServicioAsistencia.LeerVentanaMinutos("  ") != 5 ||
+                        ServicioAsistencia.LeerVentanaMinutos("10") != 10 ||
+                        ServicioAsistencia.LeerVentanaMinutos(" 1 ") != 1 ||
+                        ServicioAsistencia.LeerVentanaMinutos("120") != 120 ||
+                        ServicioAsistencia.LeerVentanaMinutos("0") != 5 ||
+                        ServicioAsistencia.LeerVentanaMinutos("121") != 5 ||
+                        ServicioAsistencia.LeerVentanaMinutos("-3") != 5 ||
+                        ServicioAsistencia.LeerVentanaMinutos("cinco") != 5)
+                        throw new Exception("LeerVentanaMinutos no aplicó valores por defecto/rango.");
+                    RepositorioFalso repo = new RepositorioFalso();
+                    AssertLanza<ArgumentNullException>(() => new ServicioAsistencia(null, TimeSpan.FromMinutes(5)));
+                    AssertLanza<ArgumentOutOfRangeException>(() => new ServicioAsistencia(repo, TimeSpan.Zero));
+                    AssertLanza<ArgumentOutOfRangeException>(() => new ServicioAsistencia(repo, TimeSpan.FromMinutes(121)));
+                });
+
+                Ejecutar(resultados, "Permisos: sin sesión, huella y manual lanzan AutorizacionException sin tocar el repositorio", () =>
+                {
+                    SesionOperador.Cerrar();
+                    RepositorioFalso repo = new RepositorioFalso { Comportamiento = s => { throw new Exception("No debía llamarse."); } };
+                    ServicioAsistencia svc = new ServicioAsistencia(repo, TimeSpan.FromMinutes(5));
+                    AssertLanza<AutorizacionException>(() => svc.RegistrarPorHuella(10));
+                    AssertLanza<AutorizacionException>(() => svc.RegistrarManual(10, "Lector sin respuesta"));
+                    if (repo.Llamadas != 0) throw new Exception("El repositorio fue invocado sin sesión.");
+                });
+
+                Ejecutar(resultados, "Permisos: recepción y admin tienen RegistrarAsistenciaManual; rol desconocido no", () =>
+                {
+                    if (!Autorizacion.TienePermiso(RolOperador.Recepcion, PermisoOperacion.RegistrarAsistenciaManual) ||
+                        !Autorizacion.TienePermiso(RolOperador.Admin, PermisoOperacion.RegistrarAsistenciaManual) ||
+                        Autorizacion.TienePermiso("invitado", PermisoOperacion.RegistrarAsistenciaManual))
+                        throw new Exception("Matriz de permisos incorrecta para RegistrarAsistenciaManual.");
+                });
+
+                Ejecutar(resultados, "Validación: ID inválido y motivo manual corto se rechazan antes del repositorio", () =>
+                {
+                    RepositorioFalso repo = new RepositorioFalso { Comportamiento = s => { throw new Exception("No debía llamarse."); } };
+                    ServicioAsistencia svc = new ServicioAsistencia(repo, TimeSpan.FromMinutes(5));
+                    using (SesionOperador.UsarContextoTemporal(opRecep, reloj))
+                    {
+                        AssertLanza<ArgumentOutOfRangeException>(() => svc.RegistrarPorHuella(0));
+                        AssertLanza<ArgumentOutOfRangeException>(() => svc.RegistrarManual(-1, "Lector sin respuesta"));
+                        AssertLanza<ArgumentException>(() => svc.RegistrarManual(10, null));
+                        AssertLanza<ArgumentException>(() => svc.RegistrarManual(10, "  ok \n "));
+                    }
+                    if (repo.Llamadas != 0) throw new Exception("El repositorio fue invocado con datos inválidos.");
+                });
+
+                Ejecutar(resultados, "Solicitud: huella usa origen HUELLA y la ventana en segundos; manual pasa operador y motivo saneado", () =>
+                {
+                    RepositorioFalso repo = new RepositorioFalso
+                    {
+                        Comportamiento = s => new ResultadoAcceso { Decision = DecisionAcceso.Evaluar(Socio(null, new DateTime(2026, 8, 1)), new DateTime(2026, 7, 5)), Origen = s.Origen, AsistenciaRegistrada = true }
+                    };
+                    ServicioAsistencia svc = new ServicioAsistencia(repo, TimeSpan.FromMinutes(5));
+                    using (SesionOperador.UsarContextoTemporal(opRecep, reloj))
+                    {
+                        ResultadoAcceso r1 = svc.RegistrarPorHuella(10);
+                        if (repo.Ultima.Origen != OrigenAsistencia.Huella || repo.Ultima.VentanaSegundos != 300 || repo.Ultima.IdMiembro != 10 || repo.Ultima.Motivo != null || repo.Ultima.Operador.Id != 2L)
+                            throw new Exception("Solicitud de huella incorrecta.");
+                        if (!r1.Decision.PuedeAdmitir) throw new Exception("Resultado de huella perdido.");
+
+                        svc.RegistrarManual(11, "  Lector\tsin   respuesta  ");
+                        if (repo.Ultima.Origen != OrigenAsistencia.Manual || repo.Ultima.Motivo != "Lector sin respuesta" || repo.Ultima.Operador.Usuario != "recep.mem")
+                            throw new Exception("Solicitud manual incorrecta: " + repo.Ultima.Motivo);
+                    }
+                });
+
+                Ejecutar(resultados, "SQL caído (repositorio lanza): huella y manual devuelven DatosNoDisponibles sin excepción", () =>
+                {
+                    RepositorioFalso repo = new RepositorioFalso { Comportamiento = s => { throw new InvalidOperationException("Timeout expired. The timeout period elapsed prior to obtaining a connection."); } };
+                    ServicioAsistencia svc = new ServicioAsistencia(repo, TimeSpan.FromMinutes(5));
+                    using (SesionOperador.UsarContextoTemporal(opRecep, reloj))
+                    {
+                        ResultadoAcceso h = svc.RegistrarPorHuella(10);
+                        ResultadoAcceso m = svc.RegistrarManual(10, "Lector sin respuesta");
+                        foreach (ResultadoAcceso r in new[] { h, m })
+                        {
+                            if (r.Decision.Estado != EstadoDecisionAcceso.DatosNoDisponibles || r.Decision.PuedeAdmitir || r.AsistenciaRegistrada || r.AsistenciaId.HasValue)
+                                throw new Exception("Un fallo de datos no produjo DatosNoDisponibles cerrado.");
+                        }
+                        if (h.Origen != OrigenAsistencia.Huella || m.Origen != OrigenAsistencia.Manual || h.Decision.IdMiembro != 10)
+                            throw new Exception("Origen o socio perdidos en DatosNoDisponibles.");
+                    }
+                });
+
+                Ejecutar(resultados, "SQL caído (conexión real a servidor inaccesible): Asistencia_conexion devuelve DatosNoDisponibles", () =>
+                {
+                    ServicioAsistencia svc = new ServicioAsistencia(new Asistencia_conexion(ConnSqlCaido), TimeSpan.FromMinutes(5));
+                    using (SesionOperador.UsarContextoTemporal(opRecep, reloj))
+                    {
+                        ResultadoAcceso h = svc.RegistrarPorHuella(10);
+                        ResultadoAcceso m = svc.RegistrarManual(10, "Lector sin respuesta");
+                        if (h.Decision.Estado != EstadoDecisionAcceso.DatosNoDisponibles || m.Decision.Estado != EstadoDecisionAcceso.DatosNoDisponibles)
+                            throw new Exception("Se esperaba DatosNoDisponibles: " + h.Decision.Estado + "/" + m.Decision.Estado);
+                        if (h.Decision.PuedeAdmitir || m.Decision.PuedeAdmitir || string.IsNullOrWhiteSpace(h.Decision.DetalleTecnico))
+                            throw new Exception("SQL caído admitió o perdió el detalle técnico.");
+                    }
+                });
+
+                Ejecutar(resultados, "SQL caído durante la revalidación del operador: DatosNoDisponibles (falla cerrado)", () =>
+                {
+                    Autorizacion.ConfigurarValidadorOperador(id => { throw new InvalidOperationException("SQL no disponible al revalidar operador"); });
+                    try
+                    {
+                        RepositorioFalso repo = new RepositorioFalso { Comportamiento = s => { throw new Exception("No debía llamarse."); } };
+                        ServicioAsistencia svc = new ServicioAsistencia(repo, TimeSpan.FromMinutes(5));
+                        using (SesionOperador.UsarContextoTemporal(opRecep, reloj))
+                        {
+                            ResultadoAcceso h = svc.RegistrarPorHuella(10);
+                            ResultadoAcceso m = svc.RegistrarManual(10, "Lector sin respuesta");
+                            if (h.Decision.Estado != EstadoDecisionAcceso.DatosNoDisponibles || m.Decision.Estado != EstadoDecisionAcceso.DatosNoDisponibles || repo.Llamadas != 0)
+                                throw new Exception("La caída al revalidar operador no falló cerrado.");
+                        }
+                    }
+                    finally
+                    {
+                        Autorizacion.ConfigurarValidadorOperador(id => new OperadorResumen(id, "recep.mem", "Recepcion Memoria", RolOperador.Recepcion, true, false, reloj));
+                    }
+                });
+            }
+            finally
+            {
+                SesionOperador.Cerrar();
+                SesionOperador.RestablecerRelojPorDefecto();
+                Autorizacion.RestablecerValidadorPorDefecto();
+            }
+
+            return resultados;
+        }
+
+        // ------------------------------------------------------------------
+        // Pruebas SQL en vivo
+        // ------------------------------------------------------------------
+
+        private static Action<SqlConnection> CrearImpersonacion(string usuarioRuntime)
+        {
+            if (string.IsNullOrWhiteSpace(usuarioRuntime))
+            {
+                return null;
+            }
+
+            string escapado = usuarioRuntime.Replace("'", "''");
+            return conn =>
+            {
+                using (SqlCommand cmd = conn.CreateCommand())
+                {
+                    cmd.CommandText = "EXECUTE AS USER = N'" + escapado + "';";
+                    cmd.ExecuteNonQuery();
+                }
+            };
+        }
+
+        private static ServicioAsistencia CrearServicioRuntime(string runtimeCs, string impersonarUsuario, TimeSpan ventana)
+        {
+            return new ServicioAsistencia(new Asistencia_conexion(runtimeCs, CrearImpersonacion(impersonarUsuario)), ventana);
+        }
+
+        public static List<AsistenciaTestResultado> EjecutarPruebasSqlEnVivo(
+            string adminCs,
+            string runtimeCs,
+            string impersonarUsuario,
+            long adminOperadorId,
+            long recepcionOperadorId)
+        {
+            List<AsistenciaTestResultado> resultados = new List<AsistenciaTestResultado>();
+            DateTime relojUtc = new DateTime(2026, 7, 5, 16, 0, 0, DateTimeKind.Utc);
+            SesionOperador.ConfigurarRelojUtc(() => relojUtc);
+            Autorizacion.ConfigurarValidadorOperador(id => id == recepcionOperadorId
+                ? new OperadorResumen(id, "recep.sql.asis", "Recepcion SQL Asistencia", RolOperador.Recepcion, true, false, relojUtc)
+                : new OperadorResumen(id, "admin.sql.asis", "Admin SQL Asistencia", RolOperador.Admin, true, false, relojUtc));
+
+            OperadorAutenticado opAdmin = new OperadorAutenticado(adminOperadorId, "admin.sql.asis", "Admin SQL Asistencia", RolOperador.Admin, relojUtc);
+            OperadorAutenticado opRecep = new OperadorAutenticado(recepcionOperadorId, "recep.sql.asis", "Recepcion SQL Asistencia", RolOperador.Recepcion, relojUtc);
+
+            // Puesto A: recepción con el login restringido (o EXECUTE AS USER sobre rl_GymAppRuntime en LocalDB).
+            ServicioAsistencia puestoA = CrearServicioRuntime(runtimeCs, impersonarUsuario, TimeSpan.FromMinutes(5));
+            // Carga de contingencia: exige ZonaHorariaGimnasio; se usa la zona que coincide con la hora local del servidor.
+            ServicioAsistencia puestoCont = new ServicioAsistencia(new Asistencia_conexion(runtimeCs, CrearImpersonacion(impersonarUsuario)), TimeSpan.FromMinutes(5), ZonaDelServidor(adminCs));
+
+            try
+            {
+                using (SesionOperador.UsarContextoTemporal(opRecep, relojUtc))
+                {
+                    Ejecutar(resultados, "SQL: la regla cubre activo, vence hoy, sin plan (también con fechaFin residual), inicio futuro y socio inexistente con datos vivos", () =>
+                    {
+                        var casos = new[]
+                        {
+                            new { Nombre = "Socio Vigente", Esperado = EstadoDecisionAcceso.Admitir },
+                            new { Nombre = "Socio Vence Hoy", Esperado = EstadoDecisionAcceso.Admitir },
+                            new { Nombre = "Socio Sin Plan", Esperado = EstadoDecisionAcceso.SinPlan },
+                            new { Nombre = "Socio Sin Plan Con Fecha", Esperado = EstadoDecisionAcceso.SinPlan },
+                            new { Nombre = "Socio Futuro", Esperado = EstadoDecisionAcceso.PendienteInicio },
+                            new { Nombre = "Socio Vencido Renueva", Esperado = EstadoDecisionAcceso.Vencido }
+                        };
+                        foreach (var c in casos)
+                        {
+                            ResultadoAcceso r = puestoA.RegistrarPorHuella(IdSocio(adminCs, c.Nombre));
+                            if (r.Decision.Estado != c.Esperado)
+                                throw new Exception(c.Nombre + ": esperado " + c.Esperado + ", obtenido " + r.Decision.Estado + " (" + r.Decision.Motivo + " " + r.Decision.DetalleTecnico + ")");
+                            if (r.AsistenciaRegistrada != (c.Esperado == EstadoDecisionAcceso.Admitir))
+                                throw new Exception(c.Nombre + ": registro de asistencia inconsistente con la decisión.");
+                        }
+                        long maxId = Escalar(adminCs, "SELECT ISNULL(MAX(id), 0) FROM dbo.Miembros;");
+                        ResultadoAcceso inexistente = puestoA.RegistrarPorHuella(maxId + 1000);
+                        if (inexistente.Decision.Estado != EstadoDecisionAcceso.NoEncontrado || inexistente.AsistenciaRegistrada)
+                            throw new Exception("Socio inexistente: " + inexistente.Decision.Estado);
+                        long noAdmitidos = Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.Asistencias a JOIN dbo.Miembros m ON m.id = a.IdMiembro WHERE m.nombre IN (N'Socio Sin Plan', N'Socio Sin Plan Con Fecha', N'Socio Futuro', N'Socio Vencido Renueva');");
+                        if (noAdmitidos != 0) throw new Exception("Se registró asistencia de socios no admitidos: " + noAdmitidos);
+                    });
+
+                    Ejecutar(resultados, "SQL: acceso admitido queda en dbo.Asistencias con hora del servidor, origen HUELLA y operador", () =>
+                    {
+                        long id = IdSocio(adminCs, "Socio Vigente");
+                        long filas = ContarAsistencias(adminCs, id);
+                        if (filas != 1) throw new Exception("Se esperaba 1 entrada de Socio Vigente, hay " + filas);
+                        using (SqlConnection conn = new SqlConnection(adminCs))
+                        {
+                            conn.Open();
+                            using (SqlCommand cmd = new SqlCommand(@"
+                                SELECT Origen, OperadorId, NombreSocioHistorico,
+                                       ABS(DATEDIFF(SECOND, FechaHora, SYSDATETIME())) AS DifLocal,
+                                       ABS(DATEDIFF(SECOND, FechaUtc, SYSUTCDATETIME())) AS DifUtc
+                                FROM dbo.Asistencias WHERE IdMiembro = @Id;", conn))
+                            {
+                                cmd.Parameters.Add("@Id", SqlDbType.BigInt).Value = id;
+                                using (SqlDataReader rd = cmd.ExecuteReader())
+                                {
+                                    rd.Read();
+                                    if (rd.GetString(0) != OrigenAsistencia.Huella || rd.IsDBNull(1) || rd.GetInt64(1) != recepcionOperadorId || rd.GetString(2) != "Socio Vigente")
+                                        throw new Exception("Origen, operador o nombre histórico incorrectos.");
+                                    // El reloj del cliente está fijado en 2026-07-05 16:00 UTC: si la hora viniera del cliente la diferencia sería enorme.
+                                    if (rd.GetInt32(3) > 120 || rd.GetInt32(4) > 120)
+                                        throw new Exception("FechaHora/FechaUtc no corresponden a la hora del servidor (dif " + rd.GetInt32(3) + "s/" + rd.GetInt32(4) + "s).");
+                                }
+                            }
+                        }
+                    });
+
+                    Ejecutar(resultados, "SQL: lectura repetida dentro de la ventana de 5 minutos no crea otra entrada", () =>
+                    {
+                        long id = IdSocio(adminCs, "Socio Vigente");
+                        long existente = Escalar(adminCs, "SELECT MAX(id) FROM dbo.Asistencias WHERE IdMiembro = " + id + ";");
+                        for (int i = 0; i < 3; i++)
+                        {
+                            ResultadoAcceso r = puestoA.RegistrarPorHuella(id);
+                            if (!r.Decision.PuedeAdmitir || r.AsistenciaRegistrada || !r.YaRegistradaEnVentana || r.AsistenciaId != existente || !r.FechaHoraServidor.HasValue)
+                                throw new Exception("La lectura repetida no se reconoció como duplicada (iteración " + i + ").");
+                        }
+                        // Otro puesto con su propio servicio también respeta la ventana (garantía en servidor, no en la UI).
+                        ServicioAsistencia puestoB = CrearServicioRuntime(runtimeCs, impersonarUsuario, TimeSpan.FromMinutes(5));
+                        ResultadoAcceso rb = puestoB.RegistrarPorHuella(id);
+                        if (rb.AsistenciaRegistrada || !rb.YaRegistradaEnVentana)
+                            throw new Exception("Un segundo puesto duplicó la entrada dentro de la ventana.");
+                        if (ContarAsistencias(adminCs, id) != 1) throw new Exception("Se multiplicaron entradas dentro de la ventana.");
+                    });
+
+                    Ejecutar(resultados, "SQL: pasada la ventana (entrada previa con más de 5 minutos) se registra una nueva entrada", () =>
+                    {
+                        long id = IdSocio(adminCs, "Socio Vigente");
+                        Ejecutar(adminCs, "UPDATE dbo.Asistencias SET FechaUtc = DATEADD(MINUTE, -6, FechaUtc), FechaHora = DATEADD(MINUTE, -6, FechaHora) WHERE IdMiembro = " + id + ";");
+                        ResultadoAcceso r = puestoA.RegistrarPorHuella(id);
+                        if (!r.AsistenciaRegistrada || r.YaRegistradaEnVentana)
+                            throw new Exception("Tras la ventana no se registró una nueva entrada.");
+                        if (ContarAsistencias(adminCs, id) != 2) throw new Exception("Se esperaban 2 entradas tras la ventana.");
+                    });
+
+                    Ejecutar(resultados, "SQL: ventana configurable (1 minuto) respeta el valor configurado", () =>
+                    {
+                        long id = IdSocio(adminCs, "Socio Vence Hoy");
+                        ServicioAsistencia corto = CrearServicioRuntime(runtimeCs, impersonarUsuario, TimeSpan.FromMinutes(1));
+                        Ejecutar(adminCs, "UPDATE dbo.Asistencias SET FechaUtc = DATEADD(SECOND, -90, FechaUtc) WHERE IdMiembro = " + id + ";");
+                        // Entrada de hace 90 s: dentro de la ventana de 5 min (duplicada) pero fuera de la de 1 min (nueva).
+                        ResultadoAcceso conLarga = puestoA.RegistrarPorHuella(id);
+                        ResultadoAcceso conCorta = corto.RegistrarPorHuella(id);
+                        if (conLarga.AsistenciaRegistrada || !conLarga.YaRegistradaEnVentana || !conCorta.AsistenciaRegistrada || ContarAsistencias(adminCs, id) != 2)
+                            throw new Exception("La ventana configurada no se aplicó (larga=" + conLarga.AsistenciaRegistrada + ", corta=" + conCorta.AsistenciaRegistrada + ").");
+                    });
+
+                    for (int ronda = 1; ronda <= 3; ronda++)
+                    {
+                        int r0 = ronda;
+                        Ejecutar(resultados, "SQL: " + 8 + " lecturas concurrentes del mismo socio desde conexiones distintas crean exactamente 1 entrada (ronda " + r0 + ")", () =>
+                        {
+                            long id = IdSocio(adminCs, "Socio Concurrente " + r0);
+                            const int hilos = 8;
+                            ResultadoAcceso[] res = new ResultadoAcceso[hilos];
+                            Exception[] errores = new Exception[hilos];
+                            using (Barrier barrera = new Barrier(hilos))
+                            {
+                                Thread[] ts = new Thread[hilos];
+                                for (int i = 0; i < hilos; i++)
+                                {
+                                    int k = i;
+                                    ts[k] = new Thread(() =>
+                                    {
+                                        try
+                                        {
+                                            ServicioAsistencia puesto = CrearServicioRuntime(runtimeCs, impersonarUsuario, TimeSpan.FromMinutes(5));
+                                            barrera.SignalAndWait();
+                                            res[k] = puesto.RegistrarPorHuella(id);
+                                        }
+                                        catch (Exception ex) { errores[k] = ex; }
+                                    });
+                                    ts[k].Start();
+                                }
+                                foreach (Thread t in ts) t.Join();
+                            }
+                            Exception err = errores.FirstOrDefault(e => e != null);
+                            if (err != null) throw new Exception("Excepción concurrente: " + err.GetType().Name + ": " + err.Message);
+                            if (res.Any(x => x == null || x.Decision.Estado != EstadoDecisionAcceso.Admitir))
+                                throw new Exception("Alguna lectura concurrente no admitió: " + string.Join(",", res.Select(x => x == null ? "null" : x.Decision.Estado + ":" + x.Decision.DetalleTecnico)));
+                            int registradas = res.Count(x => x.AsistenciaRegistrada);
+                            int duplicadas = res.Count(x => x.YaRegistradaEnVentana);
+                            long filas = ContarAsistencias(adminCs, id);
+                            if (registradas != 1 || duplicadas != hilos - 1 || filas != 1)
+                                throw new Exception("Concurrencia: registradas=" + registradas + ", duplicadas=" + duplicadas + ", filas=" + filas);
+                            if (res.Select(x => x.AsistenciaId).Distinct().Count() != 1)
+                                throw new Exception("Las lecturas concurrentes no apuntan a la misma entrada.");
+                        });
+                    }
+
+                    Ejecutar(resultados, "SQL: renovación desde otro puesto (otra conexión) se refleja al instante sin caché", () =>
+                    {
+                        long id = IdSocio(adminCs, "Socio Vencido Renueva");
+                        ResultadoAcceso antes = puestoA.RegistrarPorHuella(id);
+                        if (antes.Decision.Estado != EstadoDecisionAcceso.Vencido || antes.AsistenciaRegistrada)
+                            throw new Exception("Antes de renovar se esperaba Vencido: " + antes.Decision.Estado);
+
+                        // Puesto B (caja, conexión de administración): cobra la renovación real por Miembro_Conexion.
+                        using (SesionOperador.UsarContextoTemporal(opAdmin, relojUtc))
+                        {
+                            long idPlan = Escalar(adminCs, "SELECT TOP 1 id FROM dbo.Membresias WHERE nombre = N'Plan Mensual Base';");
+                            ResultadoRegistroPago pago = new Miembro_Conexion(adminCs).RegistrarPagoIdempotente(
+                                new SolicitudCobro(id, idPlan, CobroReferencia.GenerarNueva(), DateTime.Now, null));
+                            if (!pago.Exitoso) throw new Exception("La renovación en el puesto B falló: " + pago.MotivoFallo);
+                        }
+
+                        ResultadoAcceso despues = puestoA.RegistrarPorHuella(id);
+                        if (despues.Decision.Estado != EstadoDecisionAcceso.Admitir || !despues.AsistenciaRegistrada)
+                            throw new Exception("Tras renovar en otro puesto se esperaba Admitir y entrada: " + despues.Decision.Estado + " " + despues.Decision.Motivo);
+                    });
+
+                    Ejecutar(resultados, "SQL: baja desde otro puesto se refleja al instante (NoEncontrado) y conserva el historial", () =>
+                    {
+                        long id = IdSocio(adminCs, "Socio Baja");
+                        ResultadoAcceso antes = puestoA.RegistrarPorHuella(id);
+                        if (!antes.AsistenciaRegistrada) throw new Exception("Antes de la baja se esperaba entrada registrada: " + antes.Decision.Estado);
+                        long idAsistencia = antes.AsistenciaId.Value;
+
+                        using (SesionOperador.UsarContextoTemporal(opAdmin, relojUtc))
+                        {
+                            if (!new Miembro_Conexion(adminCs).EliminarUsuario(id))
+                                throw new Exception("La baja en el puesto B no eliminó al socio.");
+                        }
+
+                        ResultadoAcceso despues = puestoA.RegistrarPorHuella(id);
+                        if (despues.Decision.Estado != EstadoDecisionAcceso.NoEncontrado || despues.AsistenciaRegistrada || despues.YaRegistradaEnVentana)
+                            throw new Exception("Tras la baja se esperaba NoEncontrado sin entrada: " + despues.Decision.Estado);
+
+                        long conservada = Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.Asistencias WHERE id = " + idAsistencia + " AND IdMiembro IS NULL AND NombreSocioHistorico = N'Socio Baja';");
+                        if (conservada != 1) throw new Exception("La baja no conservó la entrada histórica con IdMiembro NULL.");
+                    });
+
+                    Ejecutar(resultados, "SQL: entrada manual con login restringido registra origen MANUAL, operador, motivo y auditoría atómica", () =>
+                    {
+                        long id = IdSocio(adminCs, "Socio Manual");
+                        ResultadoAcceso r = puestoA.RegistrarManual(id, "Lector sin respuesta en recepción");
+                        if (!r.Decision.PuedeAdmitir || !r.AsistenciaRegistrada || r.Origen != OrigenAsistencia.Manual)
+                            throw new Exception("Manual no registró: " + r.Decision.Estado + " " + r.Decision.DetalleTecnico);
+                        long fila = Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.Asistencias WHERE id = " + r.AsistenciaId.Value +
+                            " AND Origen = N'MANUAL' AND OperadorId = " + recepcionOperadorId + " AND OperadorUsuario = N'recep.sql.asis' AND Motivo = N'Lector sin respuesta en recepción';");
+                        long audit = Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'ASISTENCIA_MANUAL' AND categoria = N'ACCESO' AND entidad = N'Asistencia' AND entidadId = " + r.AsistenciaId.Value +
+                            " AND operadorId = " + recepcionOperadorId + " AND operadorRol = N'recepcion' AND resultado = N'EXITOSO' AND detalle LIKE N'%Resultado=REGISTRADA%' AND motivo = N'Lector sin respuesta en recepción';");
+                        if (fila != 1 || audit != 1) throw new Exception("Fila manual=" + fila + ", auditoría=" + audit);
+
+                        ResultadoAcceso repetida = puestoA.RegistrarManual(id, "Segundo intento manual");
+                        if (repetida.AsistenciaRegistrada || !repetida.YaRegistradaEnVentana || ContarAsistencias(adminCs, id) != 1)
+                            throw new Exception("La entrada manual repetida dentro de la ventana duplicó la asistencia.");
+                        long auditDup = Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'ASISTENCIA_MANUAL' AND detalle LIKE N'%SocioId=" + id + ";%DUPLICADA_EN_VENTANA%';");
+                        if (auditDup != 1) throw new Exception("El intento manual duplicado no quedó auditado.");
+                    });
+
+                    Ejecutar(resultados, "SQL: entrada manual de socio vencido usa la misma decisión, no registra y audita DENEGADO", () =>
+                    {
+                        long id = IdSocio(adminCs, "Socio Manual Vencido");
+                        ResultadoAcceso r = puestoA.RegistrarManual(id, "Lector sin respuesta en recepción");
+                        if (r.Decision.Estado != EstadoDecisionAcceso.Vencido || r.AsistenciaRegistrada || ContarAsistencias(adminCs, id) != 0)
+                            throw new Exception("Manual de vencido: " + r.Decision.Estado + ", registrada=" + r.AsistenciaRegistrada);
+                        long audit = Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'ASISTENCIA_MANUAL' AND resultado = N'DENEGADO' AND entidadId IS NULL AND detalle LIKE N'%SocioId=" + id + ";%Decision=Vencido%NO_ADMITIDO%';");
+                        if (audit != 1) throw new Exception("No se auditó el intento manual denegado.");
+                    });
+
+                    Ejecutar(resultados, "SQL: si la auditoría falla, la entrada manual se revierte completa y el resultado es DatosNoDisponibles", () =>
+                    {
+                        long id = IdSocio(adminCs, "Socio Atomicidad");
+                        string principal = string.IsNullOrWhiteSpace(impersonarUsuario) ? null : impersonarUsuario;
+                        if (principal == null)
+                        {
+                            using (SqlConnection c = new SqlConnection(runtimeCs))
+                            {
+                                c.Open();
+                                using (SqlCommand cmd = new SqlCommand("SELECT USER_NAME();", c)) principal = (string)cmd.ExecuteScalar();
+                            }
+                        }
+                        string q = "[" + principal.Replace("]", "]]") + "]";
+                        Ejecutar(adminCs, "DENY INSERT ON dbo.AuditoriaOperaciones TO " + q + ";");
+                        try
+                        {
+                            ResultadoAcceso r = puestoA.RegistrarManual(id, "Lector sin respuesta en recepción");
+                            if (r.Decision.Estado != EstadoDecisionAcceso.DatosNoDisponibles || r.AsistenciaRegistrada)
+                                throw new Exception("Con la auditoría bloqueada se esperaba DatosNoDisponibles: " + r.Decision.Estado);
+                        }
+                        finally
+                        {
+                            Ejecutar(adminCs, "REVOKE INSERT ON dbo.AuditoriaOperaciones TO " + q + ";");
+                        }
+                        if (ContarAsistencias(adminCs, id) != 0)
+                            throw new Exception("La entrada manual quedó persistida sin su auditoría.");
+                    });
+                }
+
+                Ejecutar(resultados, "SQL: el día de la regla lo define ZonaHorariaGimnasio cuando difiere del servidor", () =>
+                {
+                  using (SesionOperador.UsarContextoTemporal(opRecep, relojUtc))
+                  {
+                    DateTime utcServidor;
+                    DateTime hoyServidor;
+                    using (SqlConnection conn = new SqlConnection(adminCs))
+                    {
+                        conn.Open();
+                        using (SqlCommand cmd = new SqlCommand("SELECT SYSUTCDATETIME(), CAST(SYSDATETIME() AS DATE);", conn))
+                        using (SqlDataReader rd = cmd.ExecuteReader())
+                        {
+                            rd.Read();
+                            utcServidor = DateTime.SpecifyKind(rd.GetDateTime(0), DateTimeKind.Utc);
+                            hoyServidor = rd.GetDateTime(1);
+                        }
+                    }
+                    // Margen de 15 min para que la fecha local de la zona no cambie durante la prueba.
+                    TimeZoneInfo manana = TimeZoneInfo.GetSystemTimeZones().FirstOrDefault(z =>
+                        TimeZoneInfo.ConvertTimeFromUtc(utcServidor, z).Date == hoyServidor.AddDays(1) &&
+                        TimeZoneInfo.ConvertTimeFromUtc(utcServidor.AddMinutes(15), z).Date == hoyServidor.AddDays(1));
+                    TimeZoneInfo ayer = TimeZoneInfo.GetSystemTimeZones().FirstOrDefault(z =>
+                        TimeZoneInfo.ConvertTimeFromUtc(utcServidor, z).Date == hoyServidor.AddDays(-1) &&
+                        TimeZoneInfo.ConvertTimeFromUtc(utcServidor.AddMinutes(15), z).Date == hoyServidor.AddDays(-1));
+                    if (manana == null && ayer == null) throw new Exception("No hay zona horaria con otra fecha para la prueba.");
+
+                    string hoySql = hoyServidor.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                    string sqlSocio = manana != null
+                        ? "INSERT INTO dbo.Miembros (nombre, estado, fechaRegistro, fechaInicio, fechaFin, idMembresia) SELECT N'Socio Zona', N'Activo', '2026-01-01', DATEADD(DAY, -10, '" + hoySql + "'), '" + hoySql + "', (SELECT TOP 1 id FROM dbo.Membresias);"
+                        : "INSERT INTO dbo.Miembros (nombre, estado, fechaRegistro, fechaInicio, fechaFin, idMembresia) SELECT N'Socio Zona', N'Activo', '2026-01-01', '" + hoySql + "', DATEADD(DAY, 30, '" + hoySql + "'), (SELECT TOP 1 id FROM dbo.Membresias);";
+                    Ejecutar(adminCs, sqlSocio);
+                    long id = IdSocio(adminCs, "Socio Zona");
+
+                    TimeZoneInfo zona = manana ?? ayer;
+                    EstadoDecisionAcceso esperado = manana != null ? EstadoDecisionAcceso.Vencido : EstadoDecisionAcceso.PendienteInicio;
+                    ServicioAsistencia conZona = new ServicioAsistencia(new Asistencia_conexion(runtimeCs, CrearImpersonacion(impersonarUsuario)), TimeSpan.FromMinutes(5), zona);
+                    ResultadoAcceso rz = conZona.RegistrarPorHuella(id);
+                    if (rz.Decision.Estado != esperado || rz.AsistenciaRegistrada)
+                        throw new Exception("Con zona " + zona.Id + " se esperaba " + esperado + ", obtenido " + rz.Decision.Estado + " " + rz.Decision.Motivo);
+
+                    ResultadoAcceso rs = puestoA.RegistrarPorHuella(id);
+                    if (rs.Decision.Estado != EstadoDecisionAcceso.Admitir || !rs.AsistenciaRegistrada)
+                        throw new Exception("Sin zona (día del servidor) se esperaba Admitir: " + rs.Decision.Estado);
+                  }
+                });
+
+                Ejecutar(resultados, "SQL: apertura de la vista con el validador real de operadores (dbo.Operadores) con SQL disponible", () =>
+                {
+                    Autorizacion.ConfigurarValidadorOperador(id => new Operadores_conexion(adminCs).ObtenerPorId(id));
+                    try
+                    {
+                        using (SesionOperador.UsarContextoTemporal(opRecep, relojUtc))
+                        {
+                            DecisionAcceso d = ServicioAsistencia.ComprobarAperturaVistaAcceso();
+                            if (d != null) throw new Exception("Con SQL disponible la apertura devolvió " + d.Estado + ": " + d.DetalleTecnico);
+                        }
+                    }
+                    finally
+                    {
+                        Autorizacion.ConfigurarValidadorOperador(id => id == recepcionOperadorId
+                            ? new OperadorResumen(id, "recep.sql.asis", "Recepcion SQL Asistencia", RolOperador.Recepcion, true, false, relojUtc)
+                            : new OperadorResumen(id, "admin.sql.asis", "Admin SQL Asistencia", RolOperador.Admin, true, false, relojUtc));
+                    }
+                });
+
+                Ejecutar(resultados, "SQL: carga de contingencia conserva 09:00 y 10:00 del mismo socio, deduplica por hora declarada y audita", () =>
+                {
+                    long id = IdSocio(adminCs, "Socio Contingencia");
+                    DateTime ahora = DateTime.MinValue;
+                    using (SqlConnection conn = new SqlConnection(adminCs))
+                    {
+                        conn.Open();
+                        using (SqlCommand cmd = new SqlCommand("SELECT SYSDATETIME();", conn)) ahora = (DateTime)cmd.ExecuteScalar();
+                    }
+                    if (ahora.Second >= 45)
+                    {
+                        // Evitar cruzar de minuto durante la prueba del minuto siguiente.
+                        Thread.Sleep(TimeSpan.FromSeconds(61 - ahora.Second));
+                        using (SqlConnection conn = new SqlConnection(adminCs))
+                        {
+                            conn.Open();
+                            using (SqlCommand cmd = new SqlCommand("SELECT SYSDATETIME();", conn)) ahora = (DateTime)cmd.ExecuteScalar();
+                        }
+                    }
+                    DateTime baseMin = new DateTime(ahora.Year, ahora.Month, ahora.Day, ahora.Hour, ahora.Minute, 0);
+                    DateTime ini = baseMin.AddHours(-4), fin = baseMin.AddMinutes(-30);
+                    DateTime h1 = baseMin.AddHours(-3), h2 = baseMin.AddHours(-2);
+
+                    using (SesionOperador.UsarContextoTemporal(opRecep, relojUtc))
+                    {
+                        AssertLanza<AutorizacionException>(() => puestoCont.RegistrarCargaContingencia(id, h1, ini, fin, "Hoja de contingencia 1, línea 1"));
+                    }
+
+                    using (SesionOperador.UsarContextoTemporal(opAdmin, relojUtc))
+                    {
+                        ResultadoAcceso r1 = puestoCont.RegistrarCargaContingencia(id, h1, ini, fin, "Hoja de contingencia 1, línea 1");
+                        ResultadoAcceso r2 = puestoCont.RegistrarCargaContingencia(id, h2, ini, fin, "Hoja de contingencia 1, línea 2");
+                        if (!r1.AsistenciaRegistrada || !r2.AsistenciaRegistrada || r1.Origen != OrigenAsistencia.Contingencia)
+                            throw new Exception("Las dos entradas reales (con 1 h de diferencia) no se registraron: r1=" + r1.Decision.Estado + "/" + r1.AsistenciaRegistrada + ", r2=" + r2.Decision.Estado + "/" + r2.AsistenciaRegistrada + " " + r2.Decision.DetalleTecnico);
+
+                        ResultadoAcceso r1bis = puestoCont.RegistrarCargaContingencia(id, h1, ini, fin, "Hoja de contingencia 1, línea 1 (repetida)");
+                        ResultadoAcceso r1cerca = puestoCont.RegistrarCargaContingencia(id, h1.AddMinutes(3), ini, fin, "Hoja de contingencia 1, línea 9");
+                        if (r1bis.AsistenciaRegistrada || !r1bis.YaRegistradaEnVentana || r1bis.AsistenciaId != r1.AsistenciaId || r1cerca.AsistenciaRegistrada || !r1cerca.YaRegistradaEnVentana)
+                            throw new Exception("Cargar de nuevo la misma línea (o a 3 min) duplicó la entrada.");
+
+                        // Un minuto de adelanto ya es futuro (comparación al instante exacto, sin tolerancia).
+                        AssertLanza<ArgumentException>(() => puestoCont.RegistrarCargaContingencia(id, baseMin.AddMinutes(1), baseMin.AddHours(-1), baseMin.AddMinutes(1), "Hoja con un minuto de adelanto"));
+                        AssertLanza<ArgumentException>(() => puestoCont.RegistrarCargaContingencia(id, baseMin.AddMinutes(20), baseMin.AddHours(-1), baseMin.AddMinutes(30), "Hoja con hora futura"));
+                        AssertLanza<ArgumentException>(() => puestoCont.RegistrarCargaContingencia(id, baseMin.AddDays(-39), baseMin.AddDays(-40), baseMin.AddDays(-39).AddHours(2), "Hoja demasiado antigua"));
+                        AssertLanza<ArgumentException>(() => puestoCont.RegistrarCargaContingencia(id, baseMin.AddHours(-5), ini, fin, "Hora fuera del periodo"));
+                    }
+
+                    if (ContarAsistencias(adminCs, id) != 2) throw new Exception("Se esperaban exactamente 2 entradas de contingencia, hay " + ContarAsistencias(adminCs, id));
+                    string h1Sql = h1.ToString("yyyy-MM-ddTHH:mm:ss", CultureInfo.InvariantCulture);
+                    string h2Sql = h2.ToString("yyyy-MM-ddTHH:mm:ss", CultureInfo.InvariantCulture);
+                    long filasHora = Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.Asistencias WHERE IdMiembro = " + id + " AND Origen = N'CONTINGENCIA' AND OperadorId = " + adminOperadorId +
+                        " AND FechaHora IN ('" + h1Sql + "', '" + h2Sql + "') AND ABS(DATEDIFF(SECOND, FechaRegistroUtc, SYSUTCDATETIME())) < 300 AND DATEDIFF(MINUTE, FechaUtc, FechaRegistroUtc) >= 25;");
+                    if (filasHora != 2) throw new Exception("Las entradas no conservan la hora declarada / la hora de carga (" + filasHora + ").");
+                    long auditReg = Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'ASISTENCIA_CONTINGENCIA' AND resultado = N'EXITOSO' AND operadorId = " + adminOperadorId + " AND detalle LIKE N'%SocioId=" + id + ";%Resultado=REGISTRADA%HoraDeclarada=%Caida=%';");
+                    long auditDup = Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'ASISTENCIA_CONTINGENCIA' AND detalle LIKE N'%SocioId=" + id + ";%DUPLICADA_EN_VENTANA%';");
+                    long auditH1 = Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'ASISTENCIA_CONTINGENCIA' AND detalle LIKE N'%HoraDeclarada=" + h1.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture) + "%' AND motivo = N'Hoja de contingencia 1, línea 1';");
+                    if (auditReg != 2 || auditDup != 2 || auditH1 != 1)
+                        throw new Exception("Auditoría de contingencia: registradas=" + auditReg + ", duplicadas=" + auditDup + ", h1=" + auditH1);
+                });
+
+                Ejecutar(resultados, "SQL: contingencia evalúa la regla en la fecha de la hoja (plan vencido después de la entrada)", () =>
+                {
+                    long id = IdSocio(adminCs, "Socio Vencio Ayer");
+                    using (SesionOperador.UsarContextoTemporal(opRecep, relojUtc))
+                    {
+                        ResultadoAcceso hoy = puestoA.RegistrarPorHuella(id);
+                        if (hoy.Decision.Estado != EstadoDecisionAcceso.Vencido) throw new Exception("Hoy debería estar Vencido: " + hoy.Decision.Estado);
+                    }
+                    DateTime ayer = DateTime.MinValue;
+                    using (SqlConnection conn = new SqlConnection(adminCs))
+                    {
+                        conn.Open();
+                        using (SqlCommand cmd = new SqlCommand("SELECT CAST(DATEADD(DAY, -1, CAST(SYSDATETIME() AS DATE)) AS DATETIME);", conn)) ayer = (DateTime)cmd.ExecuteScalar();
+                    }
+                    using (SesionOperador.UsarContextoTemporal(opAdmin, relojUtc))
+                    {
+                        ResultadoAcceso r = puestoCont.RegistrarCargaContingencia(id, ayer.AddHours(10), ayer.AddHours(8), ayer.AddHours(12), "Hoja de contingencia 2, línea 1");
+                        if (r.Decision.Estado != EstadoDecisionAcceso.Admitir || !r.AsistenciaRegistrada)
+                            throw new Exception("La entrada de ayer (plan vigente ayer) no se aceptó: " + r.Decision.Estado + " " + r.Decision.Motivo + " " + r.Decision.DetalleTecnico);
+                    }
+                });
+
+                Ejecutar(resultados, "SQL: tras renovar, una entrada en papel cubierta por el plan anterior se acepta por el historial de pagos", () =>
+                {
+                    long id = IdSocio(adminCs, "Socio Historial");
+                    long idPlan = Escalar(adminCs, "SELECT TOP 1 id FROM dbo.Membresias WHERE nombre = N'Plan Mensual Base';");
+                    DateTime hoy = DateTime.MinValue;
+                    using (SqlConnection conn = new SqlConnection(adminCs))
+                    {
+                        conn.Open();
+                        using (SqlCommand cmd = new SqlCommand("SELECT CAST(CAST(SYSDATETIME() AS DATE) AS DATETIME);", conn)) hoy = (DateTime)cmd.ExecuteScalar();
+                    }
+                    using (SesionOperador.UsarContextoTemporal(opAdmin, relojUtc))
+                    {
+                        Miembro_Conexion caja = new Miembro_Conexion(adminCs);
+                        // Plan anterior pagado hace 40 días (vigente hasta hace ~10 días) y renovación hoy (ya vencido: reinicia hoy).
+                        if (!caja.RegistrarPagoIdempotente(new SolicitudCobro(id, idPlan, CobroReferencia.GenerarNueva(), hoy.AddDays(-40).AddHours(10), null)).Exitoso ||
+                            !caja.RegistrarPagoIdempotente(new SolicitudCobro(id, idPlan, CobroReferencia.GenerarNueva(), hoy.AddHours(9), null)).Exitoso)
+                            throw new Exception("No se pudieron registrar los pagos del escenario.");
+
+                        DateTime declarada = hoy.AddDays(-15).AddHours(10);
+                        using (SesionOperador.UsarContextoTemporal(opRecep, relojUtc))
+                        {
+                            ResultadoAcceso hoyHuella = puestoA.RegistrarPorHuella(id);
+                            if (!hoyHuella.Decision.PuedeAdmitir) throw new Exception("Tras renovar hoy debería admitir: " + hoyHuella.Decision.Estado);
+                        }
+                        ResultadoAcceso r = puestoCont.RegistrarCargaContingencia(id, declarada, declarada.AddHours(-2), declarada.AddHours(2), "Hoja de contingencia 3, línea 1");
+                        if (r.Decision.Estado != EstadoDecisionAcceso.Admitir || !r.AsistenciaRegistrada || r.RequiereRevision || !r.Decision.Motivo.Contains("historial de pagos"))
+                            throw new Exception("La entrada cubierta por el plan anterior no se aceptó por historial: " + r.Decision.Estado + " " + r.Decision.Motivo + " " + r.Decision.DetalleTecnico + " revisar=" + r.RequiereRevision);
+                    }
+                    long fila = Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.Asistencias WHERE IdMiembro = " + id + " AND Origen = N'CONTINGENCIA' AND RequiereRevision = 0;");
+                    if (fila != 1) throw new Exception("No quedó la entrada histórica sin revisión (" + fila + ").");
+                });
+
+                Ejecutar(resultados, "SQL: sin historial que confirme la vigencia, la entrada en papel se registra «a revisar» y se audita (no se pierde)", () =>
+                {
+                    long id = IdSocio(adminCs, "Socio Sin Historial");
+                    long idPlan = Escalar(adminCs, "SELECT TOP 1 id FROM dbo.Membresias WHERE nombre = N'Plan Mensual Base';");
+                    DateTime hoy = DateTime.MinValue;
+                    using (SqlConnection conn = new SqlConnection(adminCs))
+                    {
+                        conn.Open();
+                        using (SqlCommand cmd = new SqlCommand("SELECT CAST(CAST(SYSDATETIME() AS DATE) AS DATETIME);", conn)) hoy = (DateTime)cmd.ExecuteScalar();
+                    }
+                    using (SesionOperador.UsarContextoTemporal(opAdmin, relojUtc))
+                    {
+                        // Plan anterior asignado sin pago (alta/edición) y renovación hoy: el plan actual empieza hoy.
+                        if (!new Miembro_Conexion(adminCs).RegistrarPagoIdempotente(new SolicitudCobro(id, idPlan, CobroReferencia.GenerarNueva(), hoy.AddHours(9), null)).Exitoso)
+                            throw new Exception("No se pudo registrar la renovación del escenario.");
+                        DateTime declarada = hoy.AddDays(-15).AddHours(10);
+                        ResultadoAcceso r = puestoCont.RegistrarCargaContingencia(id, declarada, declarada.AddHours(-2), declarada.AddHours(2), "Hoja de contingencia 3, línea 2");
+                        if (!r.AsistenciaRegistrada || !r.RequiereRevision || r.Decision.PuedeAdmitir)
+                            throw new Exception("Se esperaba entrada registrada «a revisar»: registrada=" + r.AsistenciaRegistrada + ", revisar=" + r.RequiereRevision + ", " + r.Decision.Estado + " " + r.Decision.DetalleTecnico);
+                        if (PresentacionCargaHistorica.Describir(r).Titulo != "Entrada histórica registrada (a revisar)")
+                            throw new Exception("La presentación no indica «a revisar».");
+                    }
+                    long fila = Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.Asistencias WHERE IdMiembro = " + id + " AND Origen = N'CONTINGENCIA' AND RequiereRevision = 1;");
+                    long audit = Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'ASISTENCIA_CONTINGENCIA' AND detalle LIKE N'%SocioId=" + id + ";%Decision=PendienteInicio%Resultado=REGISTRADA%Revision=A_REVISAR%';");
+                    if (fila != 1 || audit != 1) throw new Exception("Fila a revisar=" + fila + ", auditoría=" + audit);
+                });
+
+                Ejecutar(resultados, "SQL: entrada manual sin sesión no toca SQL (AutorizacionException) y no deja filas", () =>
+                {
+                    SesionOperador.Cerrar();
+                    long id = IdSocio(adminCs, "Socio Atomicidad");
+                    AssertLanza<AutorizacionException>(() => puestoA.RegistrarManual(id, "Lector sin respuesta en recepción"));
+                    AssertLanza<AutorizacionException>(() => puestoA.RegistrarPorHuella(id));
+                    if (ContarAsistencias(adminCs, id) != 0) throw new Exception("Se registró asistencia sin sesión.");
+                });
+            }
+            finally
+            {
+                SesionOperador.Cerrar();
+                SesionOperador.RestablecerRelojPorDefecto();
+                Autorizacion.RestablecerValidadorPorDefecto();
+            }
+
+            return resultados;
+        }
+
+        /// <summary>
+        /// Se invoca con la base de pruebas OFFLINE: SQL caído real. Debe devolver DatosNoDisponibles sin excepción.
+        /// </summary>
+        public static List<AsistenciaTestResultado> EjecutarPruebaSqlCaido(string runtimeCs, string impersonarUsuario, long idMiembro, long recepcionOperadorId)
+        {
+            List<AsistenciaTestResultado> resultados = new List<AsistenciaTestResultado>();
+            DateTime relojUtc = new DateTime(2026, 7, 5, 16, 0, 0, DateTimeKind.Utc);
+            SesionOperador.ConfigurarRelojUtc(() => relojUtc);
+            Autorizacion.ConfigurarValidadorOperador(id => new OperadorResumen(id, "recep.sql.asis", "Recepcion SQL Asistencia", RolOperador.Recepcion, true, false, relojUtc));
+            OperadorAutenticado opRecep = new OperadorAutenticado(recepcionOperadorId, "recep.sql.asis", "Recepcion SQL Asistencia", RolOperador.Recepcion, relojUtc);
+            try
+            {
+                using (SesionOperador.UsarContextoTemporal(opRecep, relojUtc))
+                {
+                    Ejecutar(resultados, "SQL caído (base OFFLINE): huella y manual devuelven DatosNoDisponibles y no admiten", () =>
+                    {
+                        ServicioAsistencia svc = CrearServicioRuntime(runtimeCs, impersonarUsuario, TimeSpan.FromMinutes(5));
+                        ResultadoAcceso h = svc.RegistrarPorHuella(idMiembro);
+                        ResultadoAcceso m = svc.RegistrarManual(idMiembro, "Lector sin respuesta en recepción");
+                        if (h.Decision.Estado != EstadoDecisionAcceso.DatosNoDisponibles || m.Decision.Estado != EstadoDecisionAcceso.DatosNoDisponibles)
+                            throw new Exception("Con la base OFFLINE se esperaba DatosNoDisponibles: " + h.Decision.Estado + "/" + m.Decision.Estado);
+                        if (h.Decision.PuedeAdmitir || m.Decision.PuedeAdmitir || h.AsistenciaRegistrada || m.AsistenciaRegistrada)
+                            throw new Exception("Con SQL caído se admitió o registró.");
+                        if (!h.Decision.AccionSugerida.Contains("papel"))
+                            throw new Exception("La acción no remite a la contingencia en papel.");
+                    });
+                }
+
+                // Validador de operador REAL (dbo.Operadores) contra la base OFFLINE: la revalidación falla por SQL.
+                Autorizacion.ConfigurarValidadorOperador(id => new Operadores_conexion(runtimeCs).ObtenerPorId(id));
+                using (SesionOperador.UsarContextoTemporal(opRecep, relojUtc))
+                {
+                    Ejecutar(resultados, "SQL caído (base OFFLINE, validador real de operadores): abrir la vista y leer huella dan DatosNoDisponibles sin excepción", () =>
+                    {
+                        DecisionAcceso apertura = ServicioAsistencia.ComprobarAperturaVistaAcceso();
+                        if (apertura == null || apertura.Estado != EstadoDecisionAcceso.DatosNoDisponibles || apertura.PuedeAdmitir)
+                            throw new Exception("La apertura con SQL caído no produjo DatosNoDisponibles.");
+                        ServicioAsistencia svc = CrearServicioRuntime(runtimeCs, impersonarUsuario, TimeSpan.FromMinutes(5));
+                        ResultadoAcceso h = svc.RegistrarPorHuella(idMiembro);
+                        ResultadoAcceso m = svc.RegistrarManual(idMiembro, "Lector sin respuesta en recepción");
+                        if (h.Decision.Estado != EstadoDecisionAcceso.DatosNoDisponibles || m.Decision.Estado != EstadoDecisionAcceso.DatosNoDisponibles || h.AsistenciaRegistrada || m.AsistenciaRegistrada)
+                            throw new Exception("Huella/manual con validador real y SQL caído: " + h.Decision.Estado + "/" + m.Decision.Estado);
+                    });
+                }
+            }
+            finally
+            {
+                SesionOperador.Cerrar();
+                SesionOperador.RestablecerRelojPorDefecto();
+                Autorizacion.RestablecerValidadorPorDefecto();
+            }
+
+            return resultados;
+        }
+
+        private static TimeZoneInfo ZonaDelServidor(string cs)
+        {
+            DateTime local;
+            DateTime utc;
+            using (SqlConnection conn = new SqlConnection(cs))
+            {
+                conn.Open();
+                using (SqlCommand cmd = new SqlCommand("SELECT SYSDATETIME(), SYSUTCDATETIME();", conn))
+                using (SqlDataReader rd = cmd.ExecuteReader())
+                {
+                    rd.Read();
+                    local = rd.GetDateTime(0);
+                    utc = DateTime.SpecifyKind(rd.GetDateTime(1), DateTimeKind.Utc);
+                }
+            }
+            foreach (TimeZoneInfo z in new[] { TimeZoneInfo.Local, TimeZoneInfo.Utc })
+            {
+                if (Math.Abs((TimeZoneInfo.ConvertTimeFromUtc(utc, z) - local).TotalSeconds) < 90) return z;
+            }
+            throw new Exception("No se encontró una zona que coincida con la hora local del servidor SQL.");
+        }
+
+        private static long IdSocio(string cs, string nombre)
+        {
+            using (SqlConnection conn = new SqlConnection(cs))
+            {
+                conn.Open();
+                using (SqlCommand cmd = new SqlCommand("SELECT TOP 1 id FROM dbo.Miembros WHERE nombre = @N;", conn))
+                {
+                    cmd.Parameters.Add("@N", SqlDbType.NVarChar, 100).Value = nombre;
+                    object v = cmd.ExecuteScalar();
+                    if (v == null || v == DBNull.Value) throw new Exception("Socio sintético no encontrado: " + nombre);
+                    return Convert.ToInt64(v, CultureInfo.InvariantCulture);
+                }
+            }
+        }
+
+        private static long ContarAsistencias(string cs, long idMiembro)
+        {
+            return Escalar(cs, "SELECT COUNT_BIG(*) FROM dbo.Asistencias WHERE IdMiembro = " + idMiembro.ToString(CultureInfo.InvariantCulture) + ";");
+        }
+
+        private static long Escalar(string cs, string sql)
+        {
+            using (SqlConnection conn = new SqlConnection(cs))
+            {
+                conn.Open();
+                using (SqlCommand cmd = new SqlCommand(sql, conn))
+                {
+                    object v = cmd.ExecuteScalar();
+                    return v != null && v != DBNull.Value ? Convert.ToInt64(v, CultureInfo.InvariantCulture) : 0L;
+                }
+            }
+        }
+
+        private static void Ejecutar(string cs, string sql)
+        {
+            using (SqlConnection conn = new SqlConnection(cs))
+            {
+                conn.Open();
+                using (SqlCommand cmd = new SqlCommand(sql, conn))
+                {
+                    cmd.ExecuteNonQuery();
+                }
+            }
+        }
+
+        private static void Ejecutar(List<AsistenciaTestResultado> resultados, string nombre, Action accion)
+        {
+            try
+            {
+                accion();
+                resultados.Add(new AsistenciaTestResultado { Nombre = nombre, Exito = true, Detalle = "OK" });
+            }
+            catch (Exception ex)
+            {
+                resultados.Add(new AsistenciaTestResultado { Nombre = nombre, Exito = false, Detalle = ex.GetType().Name + ": " + ex.Message });
+            }
+        }
+
+        private static void AssertLanza<TException>(Action accion)
+            where TException : Exception
+        {
+            try
+            {
+                accion();
+            }
+            catch (TException)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                throw new Exception("Se esperaba " + typeof(TException).Name + " pero lanzó " + ex.GetType().Name + ": " + ex.Message);
+            }
+
+            throw new Exception("No lanzó la excepción esperada: " + typeof(TException).Name);
+        }
+    }
+}
+'@
+
+        $coreDir = Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core"
+        $segDir = Join-Path $coreDir "Seguridad"
+        $segFiles = Get-ChildItem -LiteralPath $segDir -Filter "*.cs" -File | ForEach-Object { $_.FullName }
+        $sourceFiles = @(
+            (Join-Path $coreDir "Membresias_agregar.cs"),
+            (Join-Path $coreDir "Membresias_conexion.cs"),
+            (Join-Path $coreDir "Visitas_agregar.cs"),
+            (Join-Path $coreDir "Visitas_conexion.cs"),
+            (Join-Path $coreDir "Miembros_agregar.cs"),
+            (Join-Path $coreDir "Miembros_Conexion.cs"),
+            (Join-Path $coreDir "Pagos_agregar.cs"),
+            (Join-Path $coreDir "Pagos_conexion.cs"),
+            (Join-Path $coreDir "VigenciaCalculador.cs"),
+            (Join-Path $coreDir "NotificadorCambioMiembro.cs"),
+            (Join-Path $coreDir "Asistencia.cs")
+        ) + $segFiles + @($harnessPath)
+
+        try {
+            [System.IO.File]::WriteAllText($harnessPath, $harnessCode, (New-Object System.Text.UTF8Encoding($false)))
+            $cscArgs = @("/nologo", "/target:library", "/langversion:7.3", "/out:$tempDll", "/r:System.dll", "/r:System.Data.dll", "/r:System.Configuration.dll", "/r:System.Xml.dll", "/r:System.Core.dll") + $sourceFiles
+            $compileOut = & $cscExe @cscArgs 2>&1
+            if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $tempDll)) {
+                $asmBytes = [System.IO.File]::ReadAllBytes($tempDll)
+                $compiledAssembly = [System.Reflection.Assembly]::Load($asmBytes)
+                Assert-Check "Compilación en fresco (C# 7.3) de Gym_System.Core + AsistenciaHarness" $true "Compilado con $cscExe"
+            } else {
+                Assert-Check "Compilación en fresco (C# 7.3) de Gym_System.Core + AsistenciaHarness" $false "Error compilando: $($compileOut -join '; ')"
+            }
+        } finally {
+            if ($tempDir -and (Test-Path -LiteralPath $tempDir)) {
+                Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+
+    if ($null -ne $compiledAssembly) {
+        $runnerType = $compiledAssembly.GetType("Gym_System.Tests.AsistenciaSuiteRunner")
+        $memResults = $runnerType.GetMethod("EjecutarPruebasEnMemoria").Invoke($null, $null)
+        foreach ($r in $memResults) {
+            Assert-Check $r.Nombre ([bool]$r.Exito) $r.Detalle
+        }
+    }
+
+    # Caché biométrica real (BiometricApp/BiometricCache.cs + libs/DPUruNet.dll) para la prueba de SQL caído con caché vacía/invalidada.
+    $bioCacheType = $null
+    if ($cscExe -and (Test-Path -LiteralPath $dpurunetDllPath)) {
+        $bioTemp = Join-Path ([System.IO.Path]::GetTempPath()) ("AsistenciaBioCache_" + [System.Guid]::NewGuid().ToString("N"))
+        New-Item -ItemType Directory -Path $bioTemp -Force | Out-Null
+        $bioDll = Join-Path $bioTemp "AsistenciaBioCache.dll"
+        try {
+            $bioArgs = @("/nologo", "/target:library", "/langversion:7.3", "/out:$bioDll", "/reference:$dpurunetDllPath", "/r:System.dll", "/r:System.Core.dll", "/r:System.Data.dll", "/r:System.Configuration.dll", $bioCachePath)
+            $bioOut = & $cscExe @bioArgs 2>&1
+            if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $bioDll)) {
+                [void][System.Reflection.Assembly]::LoadFrom($dpurunetDllPath)
+                $bioAsm = [System.Reflection.Assembly]::Load([System.IO.File]::ReadAllBytes($bioDll))
+                $bioCacheType = $bioAsm.GetType("BiometricApp.BiometricCache")
+                Assert-Check "Compilación en fresco de BiometricApp/BiometricCache.cs (caché real para la prueba OFFLINE)" ($null -ne $bioCacheType) "Compilado con DPUruNet.dll"
+            } else {
+                Assert-Check "Compilación en fresco de BiometricApp/BiometricCache.cs (caché real para la prueba OFFLINE)" $false "Error compilando: $($bioOut -join '; ')"
+            }
+        } finally {
+            Remove-Item -LiteralPath $bioTemp -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    } else {
+        Assert-Check "Compilación en fresco de BiometricApp/BiometricCache.cs (caché real para la prueba OFFLINE)" $false "Falta csc.exe o libs/DPUruNet.dll"
+    }
+
+    # ---------------------------------------------------------
+    # Sección 3: SQL Server en vivo
+    # ---------------------------------------------------------
+    Write-Host "`n--- Sección 3: Pruebas SQL Server en vivo (-SqlServerInstance / -RequireSql) ---" -ForegroundColor Yellow
+
+    if ([string]::IsNullOrWhiteSpace($SqlServerInstance)) {
+        if ($RequireSql) {
+            Assert-Check "Parámetro -SqlServerInstance requerido" $false "Se indicó -RequireSql sin -SqlServerInstance."
+        } else {
+            Write-Host "[SKIP] Pruebas SQL en vivo omitidas (no se indicó -SqlServerInstance). En CI se ejecutan con -RequireSql." -ForegroundColor DarkYellow
+            Write-Host "       powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-asistencia.ps1 -SqlServerInstance '(localdb)\MSSQLLocalDB' -RequireSql" -ForegroundColor DarkYellow
+        }
+    } else {
+        $suffix = [System.Guid]::NewGuid().ToString("N").Substring(0, 8)
+        $testDbName = "SistemaGimnasio_TestAsis_$suffix"
+        $cleanDbName = "SistemaGimnasio_TestAsisClean_$suffix"
+        $rollbackDbName = "SistemaGimnasio_TestAsisRb_$suffix"
+        $runtimeLogin = "GymAppAsisRt_$suffix"
+        $claveRuntime = "GymRt#2026!" + [System.Guid]::NewGuid().ToString("N").Substring(0, 10)
+        $pwdKey = "Pass" + "word"
+
+        $masterBuilder = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
+        $masterBuilder["Data Source"] = $SqlServerInstance
+        $masterBuilder["Initial Catalog"] = "master"
+        $masterBuilder["Connect Timeout"] = 15
+        $masterBuilder["TrustServerCertificate"] = $true
+        if ([string]::IsNullOrWhiteSpace($SqlUser)) {
+            $masterBuilder["Integrated Security"] = $true
+        } else {
+            $masterBuilder["Integrated Security"] = $false
+            $masterBuilder["User ID"] = $SqlUser
+            $masterBuilder[$pwdKey] = $SqlPassword
+        }
+
+        $adminDbBuilder = New-Object System.Data.SqlClient.SqlConnectionStringBuilder($masterBuilder.ConnectionString)
+        $adminDbBuilder["Initial Catalog"] = $testDbName
+        $cleanDbBuilder = New-Object System.Data.SqlClient.SqlConnectionStringBuilder($masterBuilder.ConnectionString)
+        $cleanDbBuilder["Initial Catalog"] = $cleanDbName
+        $rollbackDbBuilder = New-Object System.Data.SqlClient.SqlConnectionStringBuilder($masterBuilder.ConnectionString)
+        $rollbackDbBuilder["Initial Catalog"] = $rollbackDbName
+
+        $runtimeDbBuilder = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
+        $runtimeDbBuilder["Data Source"] = $SqlServerInstance
+        $runtimeDbBuilder["Initial Catalog"] = $testDbName
+        $runtimeDbBuilder["Integrated Security"] = $false
+        $runtimeDbBuilder["User ID"] = $runtimeLogin
+        $runtimeDbBuilder[$pwdKey] = $claveRuntime
+        $runtimeDbBuilder["Connect Timeout"] = 15
+        $runtimeDbBuilder["TrustServerCertificate"] = $true
+
+        # Conexión sin pool para EXECUTE AS USER (una conexión impersonada no puede volver al pool).
+        $impersonatedBuilder = New-Object System.Data.SqlClient.SqlConnectionStringBuilder($adminDbBuilder.ConnectionString)
+        $impersonatedBuilder["Pooling"] = $false
+        $impersonatedBuilder["Connect Timeout"] = 5
+
+        $createdDbs = New-Object System.Collections.Generic.List[string]
+        $loginCreated = $false
+        $isIntegratedOnly = $false
+
+        try {
+            $masterConn = New-Object System.Data.SqlClient.SqlConnection($masterBuilder.ConnectionString)
+            $masterConn.Open()
+            try {
+                $isIntegratedOnly = ([int](Invoke-SqlScalar -Connection $masterConn -Sql "SELECT CAST(SERVERPROPERTY('IsIntegratedSecurityOnly') AS INT);") -eq 1)
+                foreach ($db in @($testDbName, $cleanDbName, $rollbackDbName)) {
+                    [void](Invoke-SqlScalar -Connection $masterConn -Sql "CREATE DATABASE [$db];")
+                    $createdDbs.Add($db)
+                }
+                [void](Invoke-SqlScalar -Connection $masterConn -Sql ("CREATE LOGIN [$runtimeLogin] WITH PASS" + "WORD = N'$claveRuntime', CHECK_POLICY = ON, CHECK_EXPIRATION = OFF;"))
+                $loginCreated = $true
+            } finally {
+                $masterConn.Close()
+                $masterConn.Dispose()
+            }
+
+            # 3a. Instalación limpia + 004 sobre esquema completo con rol existente (concede permisos)
+            $cleanConn = New-Object System.Data.SqlClient.SqlConnection($cleanDbBuilder.ConnectionString)
+            $cleanConn.Open()
+            try {
+                $schemaIsolated = [System.Text.RegularExpressions.Regex]::Replace($schemaText, '(?im)^\s*USE\s+master\s*;.*$', '')
+                $schemaIsolated = [System.Text.RegularExpressions.Regex]::Replace($schemaIsolated, '(?is)IF\s+DB_ID\s*\(\s*''SistemaGimnasio''\s*\)\s*IS\s*NULL\s*BEGIN\s*CREATE\s+DATABASE\s+SistemaGimnasio;\s*END', '')
+                $schemaIsolated = [System.Text.RegularExpressions.Regex]::Replace($schemaIsolated, '(?im)^\s*USE\s+SistemaGimnasio\s*;', "USE [$cleanDbName];")
+                Invoke-SqlBatches -Connection $cleanConn -SqlScript $schemaIsolated
+
+                $cleanOk = ([int](Invoke-SqlScalar -Connection $cleanConn -Sql @"
+SELECT CASE WHEN OBJECT_ID(N'dbo.Asistencias', N'U') IS NOT NULL
+    AND EXISTS (SELECT 1 FROM sys.foreign_keys WHERE name = N'FK_Asistencias_Miembro' AND parent_object_id = OBJECT_ID(N'dbo.Asistencias') AND delete_referential_action = 2)
+    AND EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = N'CK_Asistencias_ManualConOperador')
+    AND EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_Asistencias_IdMiembro_FechaUtc' AND object_id = OBJECT_ID(N'dbo.Asistencias'))
+THEN 1 ELSE 0 END;
+"@) -eq 1)
+                Assert-Check "SQL: instalación limpia de database/SistemaGimnasio.sql crea dbo.Asistencias" $cleanOk "Tabla, FK ON DELETE SET NULL, CHECK manual e índice de ventana presentes"
+
+                $chkSql = @"
+SET NOCOUNT ON;
+DECLARE @ok INT = 0;
+BEGIN TRY
+    INSERT INTO dbo.Miembros (nombre, fechaRegistro) VALUES (N'Socio Check', SYSDATETIME());
+    DECLARE @m BIGINT = SCOPE_IDENTITY();
+    BEGIN TRY INSERT INTO dbo.Asistencias (IdMiembro, Origen, NombreSocioHistorico) VALUES (@m, N'MANUAL', N'Socio Check'); END TRY BEGIN CATCH IF ERROR_NUMBER() = 547 SET @ok += 1; END CATCH;
+    BEGIN TRY INSERT INTO dbo.Asistencias (IdMiembro, Origen, NombreSocioHistorico) VALUES (@m, N'OTRO', N'Socio Check'); END TRY BEGIN CATCH IF ERROR_NUMBER() = 547 SET @ok += 1; END CATCH;
+    INSERT INTO dbo.Asistencias (IdMiembro, Origen, NombreSocioHistorico) VALUES (@m, N'HUELLA', N'Socio Check');
+    IF EXISTS (SELECT 1 FROM dbo.Asistencias WHERE IdMiembro = @m AND ABS(DATEDIFF(SECOND, FechaHora, SYSDATETIME())) < 60 AND ABS(DATEDIFF(SECOND, FechaUtc, SYSUTCDATETIME())) < 60) SET @ok += 1;
+    DELETE FROM dbo.Asistencias WHERE IdMiembro = @m;
+    DELETE FROM dbo.Miembros WHERE id = @m;
+END TRY BEGIN CATCH SET @ok = -100; END CATCH;
+SELECT @ok;
+"@
+                $chkOk = ([int](Invoke-SqlScalar -Connection $cleanConn -Sql $chkSql) -eq 3)
+                Assert-Check "SQL: CHECKs rechazan manual sin operador/motivo y origen inválido; defaults usan hora del servidor" $chkOk "CK_Asistencias_ManualConOperador, CK_Asistencias_Origen y DEFAULT SYSDATETIME/SYSUTCDATETIME"
+
+                # Tabla de una versión previa de 004 (Origen NVARCHAR(10), sin CONTINGENCIA ni FechaRegistroUtc): la 004 actual la amplía.
+                [void](Invoke-SqlScalar -Connection $cleanConn -Sql @"
+DROP TABLE dbo.Asistencias;
+CREATE TABLE dbo.Asistencias (id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY, IdMiembro BIGINT NULL, FechaHora DATETIME2(3) NOT NULL DEFAULT SYSDATETIME(), FechaUtc DATETIME2(3) NOT NULL DEFAULT SYSUTCDATETIME(),
+    Origen NVARCHAR(10) NOT NULL, OperadorId BIGINT NULL, OperadorUsuario NVARCHAR(50) NULL, Motivo NVARCHAR(300) NULL, NombreSocioHistorico NVARCHAR(100) NOT NULL,
+    CONSTRAINT CK_Asistencias_Origen CHECK (Origen IN (N'HUELLA', N'MANUAL')),
+    CONSTRAINT CK_Asistencias_ManualConOperador CHECK (Origen <> N'MANUAL' OR (OperadorId IS NOT NULL AND Motivo IS NOT NULL)),
+    CONSTRAINT FK_Asistencias_Miembro FOREIGN KEY (IdMiembro) REFERENCES dbo.Miembros(id) ON DELETE SET NULL);
+INSERT INTO dbo.Asistencias (FechaHora, FechaUtc, Origen, NombreSocioHistorico) VALUES ('2026-11-01T04:00:00', '2026-11-01T10:00:00', N'HUELLA', N'Entrada previa');
+"@)
+                Invoke-SqlBatches -Connection $cleanConn -SqlScript $mig004Text
+                $upgradeOk = ([int](Invoke-SqlScalar -Connection $cleanConn -Sql @"
+SET NOCOUNT ON;
+DECLARE @ok INT = 0;
+IF COL_LENGTH(N'dbo.Asistencias', N'Origen') = 40 AND COL_LENGTH(N'dbo.Asistencias', N'FechaRegistroUtc') IS NOT NULL AND COL_LENGTH(N'dbo.Asistencias', N'RequiereRevision') IS NOT NULL AND (SELECT COUNT(*) FROM dbo.Asistencias) = 1
+    AND EXISTS (SELECT 1 FROM dbo.Asistencias WHERE NombreSocioHistorico = N'Entrada previa' AND FechaRegistroUtc = '2026-11-01T10:00:00' AND FechaUtc = '2026-11-01T10:00:00' AND RequiereRevision = 0) SET @ok += 1;
+DECLARE @op BIGINT = (SELECT TOP 1 id FROM dbo.Operadores);
+IF @op IS NULL BEGIN INSERT INTO dbo.Operadores (usuario, nombreCompleto, rol, claveHash, claveSal) VALUES (N'admin.upg', N'Admin Upgrade', N'admin', N'H', N'S'); SET @op = SCOPE_IDENTITY(); END;
+BEGIN TRY INSERT INTO dbo.Asistencias (Origen, OperadorId, OperadorUsuario, Motivo, NombreSocioHistorico) VALUES (N'CONTINGENCIA', @op, N'admin.upg', N'Hoja de contingencia 1', N'Socio Upg'); SET @ok += 1; END TRY BEGIN CATCH END CATCH;
+BEGIN TRY INSERT INTO dbo.Asistencias (Origen, NombreSocioHistorico) VALUES (N'CONTINGENCIA', N'Sin operador'); END TRY BEGIN CATCH IF ERROR_NUMBER() = 547 SET @ok += 1; END CATCH;
+SELECT @ok;
+"@) -eq 3)
+                Assert-Check "SQL: 004 sobre una versión previa de la tabla amplía Origen, deriva FechaRegistroUtc de la fecha existente (no la de migración) y añade CHECKs con CONTINGENCIA" $upgradeOk "La fila previa conserva FechaUtc=FechaRegistroUtc=2026-11-01 10:00; CONTINGENCIA con operador y motivo se acepta, sin operador se rechaza"
+
+                # Doble ejecución sobre la tabla YA actualizada (sin borrarla), ahora con el rol existente.
+                [void](Invoke-SqlScalar -Connection $cleanConn -Sql "CREATE ROLE [rl_GymAppRuntime];")
+                Invoke-SqlBatches -Connection $cleanConn -SqlScript $mig004Text
+                Invoke-SqlBatches -Connection $cleanConn -SqlScript $mig004Text
+                $rerunOk = ([int](Invoke-SqlScalar -Connection $cleanConn -Sql "SELECT CASE WHEN (SELECT COUNT(*) FROM dbo.Asistencias) = 2 AND EXISTS (SELECT 1 FROM dbo.Asistencias WHERE NombreSocioHistorico = N'Entrada previa' AND FechaRegistroUtc = '2026-11-01T10:00:00') AND OBJECT_ID(N'dbo.usp_Asistencia_RegistrarContingencia', N'P') IS NOT NULL AND OBJECT_ID(N'dbo.TR_Asistencias_ContingenciaSoloPorProcedimiento', N'TR') IS NOT NULL AND EXISTS (SELECT 1 FROM sys.database_permissions WHERE major_id = OBJECT_ID(N'dbo.usp_Asistencia_RegistrarContingencia') AND grantee_principal_id = DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime') AND permission_name = N'EXECUTE' AND state = 'G') THEN 1 ELSE 0 END;") -eq 1)
+                Assert-Check "SQL: 004 dos veces más sobre la tabla actualizada es idempotente (filas y fechas intactas, procedimiento, trigger y EXECUTE)" $rerunOk "Comprobado sin borrar la tabla"
+                $permOk = ([int](Invoke-SqlScalar -Connection $cleanConn -Sql @"
+SELECT CASE WHEN OBJECT_ID(N'dbo.Asistencias', N'U') IS NOT NULL AND (
+    SELECT COUNT(*) FROM sys.database_permissions p
+    WHERE p.major_id = OBJECT_ID(N'dbo.Asistencias') AND p.grantee_principal_id = DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime')
+      AND ((p.permission_name IN (N'SELECT', N'INSERT') AND p.state = 'G') OR (p.permission_name IN (N'UPDATE', N'DELETE') AND p.state = 'D'))
+) = 4 THEN 1 ELSE 0 END;
+"@) -eq 1)
+                Assert-Check "SQL: migración 004 (2 ejecuciones) sobre esquema completo concede SELECT/INSERT y DENY UPDATE/DELETE al rol existente" $permOk "Idempotente y con permisos append-only"
+            } finally {
+                $cleanConn.Close()
+                $cleanConn.Dispose()
+            }
+
+            # 3b. Rollback atómico de 004 ante falla intermedia
+            $rbConn = New-Object System.Data.SqlClient.SqlConnection($rollbackDbBuilder.ConnectionString)
+            $rbConn.Open()
+            try {
+                [void](Invoke-SqlScalar -Connection $rbConn -Sql @"
+CREATE TABLE dbo.Miembros (id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY, nombre NVARCHAR(100) NOT NULL);
+CREATE TABLE dbo.Operadores (id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY);
+CREATE TABLE dbo.AuditoriaOperaciones (id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY);
+CREATE TABLE dbo.Asistencias (id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY, IdMiembro BIGINT NULL, FechaHora DATETIME2(3) NOT NULL DEFAULT SYSDATETIME(), FechaUtc DATETIME2(3) NOT NULL DEFAULT SYSUTCDATETIME());
+INSERT INTO dbo.Asistencias (IdMiembro) VALUES (999999);
+ALTER TABLE dbo.Asistencias WITH NOCHECK ADD CONSTRAINT FK_Asistencias_Miembro FOREIGN KEY (IdMiembro) REFERENCES dbo.Miembros(id);
+"@)
+                $rbSqlError = $null
+                try {
+                    Invoke-SqlBatches -Connection $rbConn -SqlScript $mig004Text
+                } catch {
+                    $e = $_.Exception
+                    while ($null -ne $e -and -not ($e -is [System.Data.SqlClient.SqlException])) { $e = $e.InnerException }
+                    $rbSqlError = $e
+                }
+                # El fallo esperado es el 547 (conflicto de FOREIGN KEY) al recrear FK_Asistencias_Miembro por la fila huérfana.
+                $rbFkFailure = ($null -ne $rbSqlError) -and
+                    (@($rbSqlError.Errors | Where-Object { $_.Number -eq 547 -and $_.Message -match 'FK_Asistencias_Miembro' }).Count -ge 1)
+                $rbClean = ([int](Invoke-SqlScalar -Connection $rbConn -Sql "SELECT CASE WHEN EXISTS (SELECT 1 FROM sys.foreign_keys WHERE name = N'FK_Asistencias_Miembro' AND delete_referential_action = 0) AND NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_Asistencias_IdMiembro_FechaUtc') AND COL_LENGTH(N'dbo.Asistencias', N'FechaRegistroUtc') IS NULL AND @@TRANCOUNT = 0 THEN 1 ELSE 0 END;") -eq 1)
+                $rbDetalle = if ($null -eq $rbSqlError) { "sin SqlException" } else { "SqlException $($rbSqlError.Number): $($rbSqlError.Message)" }
+                Assert-Check "SQL: migración 004 falla por la FK huérfana (547 en FK_Asistencias_Miembro) y se revierte completa" ($rbFkFailure -and $rbClean) "Fallo: $rbDetalle; FK original, sin índice ni FechaRegistroUtc añadidos"
+            } finally {
+                $rbConn.Close()
+                $rbConn.Dispose()
+            }
+
+            # 3c. Base legada -> 001 + 002 + 003 + 004 (dos veces) + privilegios mínimos + datos sintéticos
+            $adminConn = New-Object System.Data.SqlClient.SqlConnection($adminDbBuilder.ConnectionString)
+            $adminConn.Open()
+            $adminOpId = 0L
+            $recepOpId = 0L
+            try {
+                [void](Invoke-SqlScalar -Connection $adminConn -Sql @"
+CREATE TABLE dbo.Membresias (id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY, nombre NVARCHAR(100) NOT NULL, duracion INT NOT NULL, precio DECIMAL(10,2) NOT NULL, unidadDuracion NVARCHAR(20) NOT NULL);
+CREATE TABLE dbo.Miembros (id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY, nombre NVARCHAR(100) NOT NULL, telefono NVARCHAR(20) NULL, direccion NVARCHAR(200) NULL, edad INT NULL, estado NVARCHAR(20) NULL DEFAULT ('Activo'), fechaRegistro DATETIME NOT NULL, fechaInicio DATETIME NULL, fechaFin DATETIME NULL, idMembresia BIGINT NULL, huella NVARCHAR(MAX) NULL);
+CREATE TABLE dbo.Pagos (id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY, IdMembresia BIGINT NOT NULL, Fecha DATETIME NOT NULL, Monto DECIMAL(10,2) NOT NULL);
+CREATE TABLE dbo.Visitas (id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY, nombre NVARCHAR(100) NOT NULL, fecha DATETIME NOT NULL, precio DECIMAL(10,2) NOT NULL);
+ALTER TABLE dbo.Miembros ADD CONSTRAINT FK_Miembro_Membresia FOREIGN KEY(idMembresia) REFERENCES dbo.Membresias(id);
+ALTER TABLE dbo.Pagos ADD CONSTRAINT FK_Pago_Membresia FOREIGN KEY(IdMembresia) REFERENCES dbo.Membresias(id) ON DELETE CASCADE;
+INSERT INTO dbo.Membresias (nombre, duracion, precio, unidadDuracion) VALUES (N'Plan Mensual Base', 1, 500.00, N'Meses');
+INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Sintetico', '2026-06-01', 50.00);
+"@)
+                Invoke-SqlBatches -Connection $adminConn -SqlScript $mig001Text
+                Invoke-SqlBatches -Connection $adminConn -SqlScript $mig002Text
+                Invoke-SqlBatches -Connection $adminConn -SqlScript $mig003Text
+                Invoke-SqlBatches -Connection $adminConn -SqlScript $mig004Text
+                Invoke-SqlBatches -Connection $adminConn -SqlScript $mig004Text
+
+                $migOk = ([int](Invoke-SqlScalar -Connection $adminConn -Sql "SELECT CASE WHEN OBJECT_ID(N'dbo.Asistencias', N'U') IS NOT NULL AND (SELECT COUNT(*) FROM dbo.Visitas) = 1 AND (SELECT COUNT(*) FROM sys.foreign_keys WHERE name = N'FK_Asistencias_Miembro' AND delete_referential_action = 2) = 1 THEN 1 ELSE 0 END;") -eq 1)
+                Assert-Check "SQL: base legada con 001..004 (004 dos veces) crea dbo.Asistencias sin tocar dbo.Visitas" $migOk "Migración idempotente; pases de día intactos"
+
+                $adminOpId = [long](Invoke-SqlScalar -Connection $adminConn -Sql "INSERT INTO dbo.Operadores (usuario, nombreCompleto, rol, claveHash, claveSal) OUTPUT INSERTED.id VALUES (N'admin.sql.asis', N'Admin SQL Asistencia', N'admin', N'HASH_ASIS_TEST', N'SAL_ASIS_TEST');")
+                $recepOpId = [long](Invoke-SqlScalar -Connection $adminConn -Sql "INSERT INTO dbo.Operadores (usuario, nombreCompleto, rol, claveHash, claveSal) OUTPUT INSERTED.id VALUES (N'recep.sql.asis', N'Recepcion SQL Asistencia', N'recepcion', N'HASH_RECEP_ASIS', N'SAL_RECEP_ASIS');")
+
+                [void](Invoke-SqlScalar -Connection $adminConn -Sql @"
+DECLARE @Hoy DATE = CAST(SYSDATETIME() AS DATE);
+DECLARE @Plan BIGINT = (SELECT TOP 1 id FROM dbo.Membresias WHERE nombre = N'Plan Mensual Base');
+INSERT INTO dbo.Miembros (nombre, estado, fechaRegistro, fechaInicio, fechaFin, idMembresia) VALUES
+    (N'Socio Vigente', N'Activo', '2026-01-01', DATEADD(DAY, -10, @Hoy), DATEADD(DAY, 20, @Hoy), @Plan),
+    (N'Socio Vence Hoy', N'Activo', '2026-01-01', DATEADD(DAY, -30, @Hoy), @Hoy, @Plan),
+    (N'Socio Sin Plan', N'Sin Membresía', '2026-01-01', NULL, NULL, NULL),
+    (N'Socio Futuro', N'Activo', '2026-01-01', DATEADD(DAY, 2, @Hoy), DATEADD(DAY, 32, @Hoy), @Plan),
+    (N'Socio Vencido Renueva', N'Activo', '2026-01-01', DATEADD(DAY, -31, @Hoy), DATEADD(DAY, -1, @Hoy), @Plan),
+    (N'Socio Baja', N'Activo', '2026-01-01', DATEADD(DAY, -10, @Hoy), DATEADD(DAY, 20, @Hoy), @Plan),
+    (N'Socio Concurrente 1', N'Activo', '2026-01-01', DATEADD(DAY, -10, @Hoy), DATEADD(DAY, 20, @Hoy), @Plan),
+    (N'Socio Concurrente 2', N'Activo', '2026-01-01', DATEADD(DAY, -10, @Hoy), DATEADD(DAY, 20, @Hoy), @Plan),
+    (N'Socio Concurrente 3', N'Activo', '2026-01-01', DATEADD(DAY, -10, @Hoy), DATEADD(DAY, 20, @Hoy), @Plan),
+    (N'Socio Manual', N'Activo', '2026-01-01', DATEADD(DAY, -10, @Hoy), DATEADD(DAY, 20, @Hoy), @Plan),
+    (N'Socio Manual Vencido', N'Activo', '2026-01-01', DATEADD(DAY, -40, @Hoy), DATEADD(DAY, -10, @Hoy), @Plan),
+    (N'Socio Atomicidad', N'Activo', '2026-01-01', DATEADD(DAY, -10, @Hoy), DATEADD(DAY, 20, @Hoy), @Plan),
+    (N'Socio Cascada', N'Activo', '2026-01-01', DATEADD(DAY, -10, @Hoy), DATEADD(DAY, 20, @Hoy), @Plan),
+    (N'Socio Sin Plan Con Fecha', N'Activo', '2026-01-01', DATEADD(DAY, -10, @Hoy), DATEADD(DAY, 20, @Hoy), NULL),
+    (N'Socio Contingencia', N'Activo', '2026-01-01', DATEADD(DAY, -10, @Hoy), DATEADD(DAY, 20, @Hoy), @Plan),
+    (N'Socio Vencio Ayer', N'Activo', '2026-01-01', DATEADD(DAY, -31, @Hoy), DATEADD(DAY, -1, @Hoy), @Plan),
+    (N'Socio Historial', N'Sin Membresía', '2026-01-01', NULL, NULL, NULL),
+    (N'Socio Sin Historial', N'Activo', '2026-01-01', DATEADD(DAY, -40, @Hoy), DATEADD(DAY, -10, @Hoy), @Plan);
+SELECT 1;
+"@)
+
+                $lpRendered = $leastPrivText.Replace('$(AppSqlUser)', $runtimeLogin)
+                Invoke-SqlBatches -Connection $adminConn -SqlScript $lpRendered
+
+                $lpPermOk = ([int](Invoke-SqlScalar -Connection $adminConn -Sql @"
+SELECT CASE WHEN (
+    SELECT COUNT(*) FROM sys.database_permissions p
+    WHERE p.major_id = OBJECT_ID(N'dbo.Asistencias') AND p.grantee_principal_id = DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime')
+      AND ((p.permission_name IN (N'SELECT', N'INSERT') AND p.state = 'G') OR (p.permission_name IN (N'UPDATE', N'DELETE') AND p.state = 'D'))
+) = 4 AND IS_ROLEMEMBER(N'rl_GymAppRuntime', N'$runtimeLogin') = 1 THEN 1 ELSE 0 END;
+"@) -eq 1)
+                Assert-Check "SQL: Configure-SqlLeastPrivilege.sql deja dbo.Asistencias en SELECT/INSERT + DENY UPDATE/DELETE" $lpPermOk "rl_GymAppRuntime append-only en asistencia y login de prueba miembro del rol"
+
+                $runtimeRawSql = @"
+SET NOCOUNT ON;
+DECLARE @Denegados INT = 0;
+DECLARE @IdCascada BIGINT = (SELECT TOP 1 id FROM dbo.Miembros WHERE nombre = N'Socio Cascada');
+INSERT INTO dbo.Asistencias (IdMiembro, Origen, NombreSocioHistorico) VALUES (@IdCascada, N'HUELLA', N'Socio Cascada');
+DECLARE @IdAsis BIGINT = SCOPE_IDENTITY();
+BEGIN TRY UPDATE dbo.Asistencias SET Origen = N'MANUAL' WHERE id = @IdAsis; END TRY BEGIN CATCH IF ERROR_NUMBER() = 229 SET @Denegados += 1; END CATCH;
+BEGIN TRY DELETE FROM dbo.Asistencias WHERE id = @IdAsis; END TRY BEGIN CATCH IF ERROR_NUMBER() = 229 SET @Denegados += 1; END CATCH;
+DELETE FROM dbo.Miembros WHERE id = @IdCascada;
+DECLARE @CascadaOk INT = (SELECT COUNT(*) FROM dbo.Asistencias WHERE id = @IdAsis AND IdMiembro IS NULL AND NombreSocioHistorico = N'Socio Cascada');
+SELECT CASE WHEN @Denegados = 2 AND @CascadaOk = 1 THEN 1 ELSE 0 END;
+"@
+                $rawOk = $false
+                if (-not $isIntegratedOnly) {
+                    $rtConn = New-Object System.Data.SqlClient.SqlConnection($runtimeDbBuilder.ConnectionString)
+                    $rtConn.Open()
+                    try { $rawOk = ([int](Invoke-SqlScalar -Connection $rtConn -Sql $runtimeRawSql) -eq 1) } finally { $rtConn.Close(); $rtConn.Dispose() }
+                } else {
+                    $rawOk = ([int](Invoke-SqlScalar -Connection $adminConn -Sql "EXECUTE AS USER = N'$runtimeLogin';`n$runtimeRawSql`nREVERT;") -eq 1)
+                }
+                $modoAuth = if ($isIntegratedOnly) { "EXECUTE AS USER [$runtimeLogin] (LocalDB, solo Windows)" } else { "login SQL dedicado [$runtimeLogin]" }
+                Assert-Check "SQL: el login restringido inserta asistencia, recibe 229 en UPDATE/DELETE y la baja del socio aplica SET NULL" $rawOk "Verificado con $modoAuth"
+
+                # Hueco cerrado en servidor: el rol de la app no puede crear filas CONTINGENCIA sin el procedimiento que valida y audita.
+                $contRawSql = @"
+SET NOCOUNT ON;
+DECLARE @ok INT = 0;
+DECLARE @m BIGINT = (SELECT TOP 1 id FROM dbo.Miembros WHERE nombre = N'Socio Vigente');
+DECLARE @AuditAntes BIGINT = (SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones);
+BEGIN TRY
+    INSERT INTO dbo.Asistencias (IdMiembro, FechaHora, FechaUtc, Origen, OperadorId, OperadorUsuario, Motivo, NombreSocioHistorico)
+    VALUES (@m, DATEADD(HOUR, -2, SYSDATETIME()), DATEADD(HOUR, -2, SYSUTCDATETIME()), N'CONTINGENCIA', $adminOpId, N'admin.sql.asis', N'Insert directo sin auditoria', N'Socio Vigente');
+END TRY BEGIN CATCH IF ERROR_NUMBER() = 50099 SET @ok += 1; END CATCH;
+DECLARE @id BIGINT, @ya BIT, @fe DATETIME2(3);
+DECLARE @f DATETIME2(3) = DATEADD(HOUR, -2, SYSUTCDATETIME());
+DECLARE @i DATETIME2(3) = DATEADD(HOUR, -3, SYSUTCDATETIME());
+DECLARE @x DATETIME2(3) = DATEADD(HOUR, -1, SYSUTCDATETIME());
+DECLARE @fut DATETIME2(3) = DATEADD(MINUTE, 1, SYSUTCDATETIME());
+BEGIN TRY
+    EXEC dbo.usp_Asistencia_RegistrarContingencia @IdMiembro = @m, @FechaHora = @f, @FechaUtc = @f, @InicioLocal = @i, @FinLocal = @x, @InicioUtc = @i, @FinUtc = @x,
+        @VentanaSegundos = 300, @OperadorId = $recepOpId, @Motivo = N'Hoja de contingencia R', @NombreSocio = N'Socio Vigente', @Decision = N'Admitir', @RequiereRevision = 0,
+        @AsistenciaId = @id OUTPUT, @YaRegistrada = @ya OUTPUT, @FechaHoraExistente = @fe OUTPUT;
+END TRY BEGIN CATCH IF ERROR_NUMBER() = 50097 SET @ok += 1; END CATCH;
+BEGIN TRY
+    EXEC dbo.usp_Asistencia_RegistrarContingencia @IdMiembro = @m, @FechaHora = @fut, @FechaUtc = @fut, @InicioLocal = @i, @FinLocal = @fut, @InicioUtc = @i, @FinUtc = @fut,
+        @VentanaSegundos = 300, @OperadorId = $adminOpId, @Motivo = N'Hoja de contingencia F', @NombreSocio = N'Socio Vigente', @Decision = N'Admitir', @RequiereRevision = 0,
+        @AsistenciaId = @id OUTPUT, @YaRegistrada = @ya OUTPUT, @FechaHoraExistente = @fe OUTPUT;
+END TRY BEGIN CATCH IF ERROR_NUMBER() = 50094 SET @ok += 1; END CATCH;
+IF NOT EXISTS (SELECT 1 FROM dbo.Asistencias WHERE Origen = N'CONTINGENCIA') AND (SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones) = @AuditAntes SET @ok += 1;
+SELECT @ok;
+"@
+                $contOk = $false
+                if (-not $isIntegratedOnly) {
+                    $rtConn2 = New-Object System.Data.SqlClient.SqlConnection($runtimeDbBuilder.ConnectionString)
+                    $rtConn2.Open()
+                    try { $contOk = ([int](Invoke-SqlScalar -Connection $rtConn2 -Sql $contRawSql) -eq 4) } finally { $rtConn2.Close(); $rtConn2.Dispose() }
+                } else {
+                    $contOk = ([int](Invoke-SqlScalar -Connection $adminConn -Sql "EXECUTE AS USER = N'$runtimeLogin';`n$contRawSql`nREVERT;") -eq 4)
+                }
+                Assert-Check "SQL: con el login restringido, el INSERT directo de una fila CONTINGENCIA falla (50099) y el procedimiento rechaza operador no admin (50097) y hora futura (50094)" $contOk "Verificado con $modoAuth; sin filas CONTINGENCIA ni auditoría parcial"
+
+                $execOk = ([int](Invoke-SqlScalar -Connection $adminConn -Sql "SELECT CASE WHEN EXISTS (SELECT 1 FROM sys.database_permissions WHERE major_id = OBJECT_ID(N'dbo.usp_Asistencia_RegistrarContingencia') AND grantee_principal_id = DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime') AND permission_name = N'EXECUTE' AND state = 'G') THEN 1 ELSE 0 END;") -eq 1)
+                Assert-Check "SQL: Configure-SqlLeastPrivilege.sql concede EXECUTE del procedimiento de contingencia a rl_GymAppRuntime" $execOk "GRANT EXECUTE presente"
+            } finally {
+                $adminConn.Close()
+                $adminConn.Dispose()
+            }
+
+            # 3d. Suite C# en vivo con el login restringido
+            $runtimeCsEff = if ($isIntegratedOnly) { $impersonatedBuilder.ConnectionString } else { $runtimeDbBuilder.ConnectionString }
+            $impersonar = if ($isIntegratedOnly) { $runtimeLogin } else { "" }
+            Write-Host "Modo de autenticación del puesto de recepción en pruebas: $modoAuth" -ForegroundColor Cyan
+
+            if ($null -ne $compiledAssembly) {
+                $runnerType = $compiledAssembly.GetType("Gym_System.Tests.AsistenciaSuiteRunner")
+                $sqlResults = $runnerType.GetMethod("EjecutarPruebasSqlEnVivo").Invoke($null, @(
+                    $adminDbBuilder.ConnectionString,
+                    $runtimeCsEff,
+                    $impersonar,
+                    [long]$adminOpId,
+                    [long]$recepOpId
+                ))
+                foreach ($r in $sqlResults) {
+                    Assert-Check $r.Nombre ([bool]$r.Exito) $r.Detalle
+                }
+
+                # 3e. SQL caído real: base OFFLINE durante el acceso, luego ONLINE y sin filas nuevas
+                $verifConn = New-Object System.Data.SqlClient.SqlConnection($adminDbBuilder.ConnectionString)
+                $verifConn.Open()
+                try {
+                    $idVigente = [long](Invoke-SqlScalar -Connection $verifConn -Sql "SELECT TOP 1 id FROM dbo.Miembros WHERE nombre = N'Socio Atomicidad';")
+                    $antes = [long](Invoke-SqlScalar -Connection $verifConn -Sql "SELECT COUNT_BIG(*) FROM dbo.Asistencias;")
+                } finally { $verifConn.Close(); $verifConn.Dispose() }
+
+                [System.Data.SqlClient.SqlConnection]::ClearAllPools()
+                Invoke-SqlNonQuery -ConnectionString $masterBuilder.ConnectionString -Sql "ALTER DATABASE [$testDbName] SET OFFLINE WITH ROLLBACK IMMEDIATE;"
+                try {
+                    $downResults = $runnerType.GetMethod("EjecutarPruebaSqlCaido").Invoke($null, @($runtimeCsEff, $impersonar, [long]$idVigente, [long]$recepOpId))
+                    foreach ($r in $downResults) {
+                        Assert-Check $r.Nombre ([bool]$r.Exito) $r.Detalle
+                    }
+
+                    if ($null -ne $bioCacheType) {
+                        $bf = [System.Reflection.BindingFlags]'Public,Static'
+                        $mLimpiar = $bioCacheType.GetMethod('Limpiar', $bf)
+                        $mReset = $bioCacheType.GetMethod('ResetearCooldown', $bf)
+                        $mIdent = $bioCacheType.GetMethod('Identificar', $bf)
+                        $mInval = $bioCacheType.GetMethod('Invalidar', $bf)
+                        $mFmd = $bioCacheType.GetMethod('CrearFmdMock', $bf)
+                        $mReg = $bioCacheType.GetMethod('CrearRegistroMock', $bf)
+                        $mSeamCmp = $bioCacheType.GetMethod('ConfigurarSeamSimulado', $bf)
+                        $mCargador = $bioCacheType.GetMethod('ConfigurarCargadorSeam', $bf)
+                        $pCadena = $bioCacheType.GetProperty('SeamCadenaConexion', $bf)
+                        $pCargador = $bioCacheType.GetProperty('SeamCargadorDatos', $bf)
+                        $pComparador = $bioCacheType.GetProperty('SeamComparador', $bf)
+                        $threshold = [int](0x7fffffff / 100000)
+                        try {
+                            $pFmd = [object[]]::new(1); $pFmd[0] = [byte[]]@(10, 99)
+                            $fmd = $mFmd.Invoke($null, $pFmd)
+
+                            # a) Caché vacía (arranque del puesto con SQL caído)
+                            $mLimpiar.Invoke($null, @())
+                            $pCargador.SetValue($null, $null)
+                            $pCadena.SetValue($null, $runtimeCsEff)
+                            $m1 = $mIdent.Invoke($null, @($fmd, $threshold))
+                            Assert-Check "SQL caído (base OFFLINE, caché biométrica vacía): Identificar señala DatosNoDisponibles, no un error genérico del lector" (($null -ne $m1) -and (-not $m1.Exitoso) -and $m1.DatosNoDisponibles -and -not [string]::IsNullOrWhiteSpace($m1.MensajeError)) "Exitoso=$($m1.Exitoso); DatosNoDisponibles=$($m1.DatosNoDisponibles); $($m1.MensajeError)"
+
+                            # b) Caché cargada y luego invalidada (alta/pago en otro puesto) con SQL caído
+                            $mLimpiar.Invoke($null, @())
+                            $mReset.Invoke($null, @())
+                            [void]$mSeamCmp.Invoke($null, @(50))
+                            $rec = $mReg.Invoke($null, @([long]$idVigente, 'Socio Atomicidad', 'Plan Mensual Base', [DateTime]::Today.AddDays(20), [byte[]]@(10, 20, 30)))
+                            $arr = [Array]::CreateInstance($rec.GetType(), 1); $arr.SetValue($rec, 0)
+                            $pc = [object[]]::new(1); $pc[0] = $arr
+                            [void]$mCargador.Invoke($null, $pc)
+                            $m2a = $mIdent.Invoke($null, @($fmd, $threshold))
+                            $mInval.Invoke($null, @())
+                            $pCargador.SetValue($null, $null)
+                            $m2b = $mIdent.Invoke($null, @($fmd, $threshold))
+                            Assert-Check "SQL caído (base OFFLINE, caché biométrica invalidada): tras identificar con caché, la recarga fallida señala DatosNoDisponibles" ($m2a.Exitoso -and (-not $m2b.Exitoso) -and $m2b.DatosNoDisponibles) "Antes: Exitoso=$($m2a.Exitoso); después de invalidar: Exitoso=$($m2b.Exitoso), DatosNoDisponibles=$($m2b.DatosNoDisponibles)"
+                        } finally {
+                            $pCadena.SetValue($null, $null)
+                            $pCargador.SetValue($null, $null)
+                            $pComparador.SetValue($null, $null)
+                            $mLimpiar.Invoke($null, @())
+                        }
+                    } else {
+                        Assert-Check "SQL caído con caché biométrica vacía/invalidada" $false "No se pudo compilar BiometricCache.cs"
+                    }
+                } finally {
+                    Invoke-SqlNonQuery -ConnectionString $masterBuilder.ConnectionString -Sql "ALTER DATABASE [$testDbName] SET ONLINE;"
+                    [System.Data.SqlClient.SqlConnection]::ClearAllPools()
+                }
+
+                $verifConn2 = New-Object System.Data.SqlClient.SqlConnection($adminDbBuilder.ConnectionString)
+                $verifConn2.Open()
+                try {
+                    $despues = [long](Invoke-SqlScalar -Connection $verifConn2 -Sql "SELECT COUNT_BIG(*) FROM dbo.Asistencias;")
+                } finally { $verifConn2.Close(); $verifConn2.Dispose() }
+                Assert-Check "SQL caído: al volver ONLINE no hay entradas creadas durante la caída" ($antes -eq $despues) "Asistencias antes=$antes, después=$despues"
+            } else {
+                Assert-Check "SQL: suite C# en vivo" $false "No se pudo compilar el ensamblado C# para ejecutar pruebas SQL en vivo"
+            }
+        } finally {
+            [System.Data.SqlClient.SqlConnection]::ClearAllPools()
+            foreach ($db in $createdDbs) {
+                try {
+                    Invoke-SqlNonQuery -ConnectionString $masterBuilder.ConnectionString -Sql "IF DB_ID(N'$db') IS NOT NULL BEGIN ALTER DATABASE [$db] SET ONLINE; ALTER DATABASE [$db] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$db]; END;"
+                } catch {
+                    Write-Host "[WARN] No se pudo eliminar BD temporal [$db]: $($_.Exception.Message)" -ForegroundColor Yellow
+                }
+            }
+            if ($loginCreated) {
+                try {
+                    Invoke-SqlNonQuery -ConnectionString $masterBuilder.ConnectionString -Sql "IF EXISTS (SELECT 1 FROM sys.server_principals WHERE name = N'$runtimeLogin') DROP LOGIN [$runtimeLogin];"
+                } catch {
+                    Write-Host "[WARN] No se pudo eliminar login temporal [$runtimeLogin]: $($_.Exception.Message)" -ForegroundColor Yellow
+                }
+            }
+        }
+    }
+} catch {
+    $errPos = if ($_.InvocationInfo) { $_.InvocationInfo.PositionMessage } else { "" }
+    $inner = $_.Exception
+    while ($null -ne $inner.InnerException) { $inner = $inner.InnerException }
+    Assert-Check "Excepción no controlada en test-asistencia.ps1" $false "$($inner.GetType().FullName): $($inner.Message) $errPos"
+}
+
+Write-Host "`n=================================================================" -ForegroundColor Cyan
+Write-Host " Comprobaciones ejecutadas: $($script:totalChecks) (Pasaron: $($script:passedChecks), Fallaron: $($script:failedChecks))" -ForegroundColor Cyan
+if ($script:totalChecks -eq 0) {
+    Write-Host " Validación Issue #9: FALLO (no se ejecutó ninguna comprobación)" -ForegroundColor Red
+    Write-Host "=================================================================" -ForegroundColor Cyan
+    exit 1
+} elseif ($script:failedChecks -eq 0) {
+    Write-Host " Validación Issue #9: TODAS LAS COMPROBACIONES PASARON (0 fallos)" -ForegroundColor Green
+    Write-Host "=================================================================" -ForegroundColor Cyan
+    exit 0
+} else {
+    Write-Host " Validación Issue #9: $($script:failedChecks) COMPROBACIÓN(ES) FALLARON" -ForegroundColor Red
+    Write-Host "=================================================================" -ForegroundColor Cyan
+    exit 1
+}

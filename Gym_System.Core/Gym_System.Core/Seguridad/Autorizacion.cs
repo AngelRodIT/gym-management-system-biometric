@@ -48,6 +48,7 @@ namespace Gym_System.Core
             PermisoOperacion.EditarSocio,
             PermisoOperacion.OperarAcceso,
             PermisoOperacion.RegistrarExcepcionAcceso,
+            PermisoOperacion.RegistrarAsistenciaManual,
             PermisoOperacion.VerPlanesActivos
         };
 
