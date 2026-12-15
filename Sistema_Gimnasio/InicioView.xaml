@@ -119,41 +119,37 @@
                     <RowDefinition Height="*"/>
                     <RowDefinition Height="*"/>
                 </Grid.RowDefinitions>
-                <!--Grafico Ingresos Semanalmente-->
-                <Grid Grid.Row="0" Margin="10,10,10,10" >
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*"/>
-                    </Grid.ColumnDefinitions>
+                <!--Grafico Ingresos Semanalmente (mes actual)-->
+                <Grid Grid.Row="0" Margin="10,10,10,10">
                     <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
                         <RowDefinition Height="*"/>
                     </Grid.RowDefinitions>
-                    <Wpf:CartesianChart Grid.Column="2" Grid.Row="0" Series="{Binding SeriesCollection}"  Background="WhiteSmoke" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" >
+                    <TextBlock Grid.Row="0" Text="Ingresos por semana (mes actual)" FontSize="12" FontWeight="Bold" HorizontalAlignment="Center" Margin="0,0,0,5"/>
+                    <Wpf:CartesianChart Grid.Row="1" Series="{Binding SeriesCollection}" Background="WhiteSmoke" HorizontalAlignment="Stretch" VerticalAlignment="Stretch">
                         <Wpf:CartesianChart.AxisX>
-                            <Wpf:Axis  ShowLabels="False" Labels="{Binding LabelsSemanaActual}"/>
+                            <Wpf:Axis ShowLabels="True" Labels="{Binding LabelsSemanaActual}"/>
                         </Wpf:CartesianChart.AxisX>
                         <Wpf:CartesianChart.AxisY>
                             <Wpf:Axis />
                         </Wpf:CartesianChart.AxisY>
                     </Wpf:CartesianChart>
-                    <TextBlock Grid.Column="2" Grid.Row="1" Text="Ingresos por semana" FontSize="12" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,0,0,5"/>
                 </Grid>
-                <!--Grafico Ingreso ultimos días-->
-                <Grid Grid.Row="1" Margin="10,10,10,10" >
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*"/>
-            </Grid.ColumnDefinitions>
-            <Grid.RowDefinitions>
-                <RowDefinition Height="*"/>
-            </Grid.RowDefinitions>
-                    <Wpf:CartesianChart Grid.Column="2" Grid.Row="0" Series="{Binding SeriesCollection1}"  Background="WhiteSmoke" HorizontalAlignment="Stretch" VerticalAlignment="Stretch"  >
-                <Wpf:CartesianChart.AxisX>
-                    <Wpf:Axis  ShowLabels="False" Labels="{Binding LabelsSemanasMes}"/>
-                </Wpf:CartesianChart.AxisX>
-                <Wpf:CartesianChart.AxisY>
-                    <Wpf:Axis />
-                </Wpf:CartesianChart.AxisY>
-            </Wpf:CartesianChart>
-                    <TextBlock Grid.Column="2" Grid.Row="1" Text="Ingresos en los últimos días" FontSize="12" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,0,0,5"/>
+                <!--Grafico Ingreso semana actual (Lunes a Domingo)-->
+                <Grid Grid.Row="1" Margin="10,10,10,10">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+                    <TextBlock Grid.Row="0" Text="Ingresos de la semana actual (Lun–Dom)" FontSize="12" FontWeight="Bold" HorizontalAlignment="Center" Margin="0,0,0,5"/>
+                    <Wpf:CartesianChart Grid.Row="1" Series="{Binding SeriesCollection1}" Background="WhiteSmoke" HorizontalAlignment="Stretch" VerticalAlignment="Stretch">
+                        <Wpf:CartesianChart.AxisX>
+                            <Wpf:Axis ShowLabels="True" Labels="{Binding LabelsSemanasMes}"/>
+                        </Wpf:CartesianChart.AxisX>
+                        <Wpf:CartesianChart.AxisY>
+                            <Wpf:Axis />
+                        </Wpf:CartesianChart.AxisY>
+                    </Wpf:CartesianChart>
                 </Grid>
             </Grid>
         </Grid>

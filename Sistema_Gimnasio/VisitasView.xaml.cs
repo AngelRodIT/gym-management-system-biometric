@@ -3,7 +3,9 @@ using System.Data;
 using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Media;
+using System.Windows.Threading;
 using Gym_System.Core;
 
 namespace Sistema_Gimnasio
@@ -23,7 +25,9 @@ namespace Sistema_Gimnasio
 
         private VisitasCobroServicio _servicioVisitas;
         private Func<DataTable> _cargarVisitasMes;
-        private bool _fechaTextoInvalido;
+        private DatePickerTextBox _datePickerTextBox;
+        private string _textoFechaInvalido;
+        private bool _actualizandoFechaInternamente;
 
         private Brush _bordeOriginalNombre;
         private Brush _bordeOriginalPrecio;
@@ -83,8 +87,22 @@ namespace Sistema_Gimnasio
             _bordeOriginalPrecio = txtPrecio.BorderBrush;
             _bordeOriginalFecha = datePickerPago.BorderBrush;
 
-            datePickerPago.SelectedDate = DateTime.Today;
-            _fechaTextoInvalido = false;
+            datePickerPago.Loaded += datePickerPago_Loaded;
+            EstablecerFechaSeleccionadaInterna(DateTime.Today);
+        }
+
+        private void EstablecerFechaSeleccionadaInterna(DateTime? fecha)
+        {
+            _textoFechaInvalido = null;
+            _actualizandoFechaInternamente = true;
+            try
+            {
+                datePickerPago.SelectedDate = fecha;
+            }
+            finally
+            {
+                _actualizandoFechaInternamente = false;
+            }
         }
 
         private void regPagoButton_Click(object sender, RoutedEventArgs e)
@@ -158,25 +176,26 @@ namespace Sistema_Gimnasio
 
         private void ResolverFechaFormulario(out DateTime? fechaSeleccionada, out bool fechaTextoInvalido)
         {
-            string textoFecha = (datePickerPago.Text ?? string.Empty).Trim();
+            if (!string.IsNullOrEmpty(_textoFechaInvalido))
+            {
+                RestaurarTextoFechaInvalidaEnControl();
+                fechaSeleccionada = null;
+                fechaTextoInvalido = true;
+                return;
+            }
+
+            DatePickerTextBox textBox = ObtenerDatePickerTextBox();
+            string textoFecha = (textBox != null ? textBox.Text : datePickerPago.Text ?? string.Empty).Trim();
 
             if (string.IsNullOrEmpty(textoFecha))
             {
-                if (datePickerPago.IsLoaded || !datePickerPago.SelectedDate.HasValue)
-                {
-                    _fechaTextoInvalido = false;
-                    fechaSeleccionada = null;
-                    fechaTextoInvalido = false;
-                    return;
-                }
-
-                _fechaTextoInvalido = false;
-                fechaSeleccionada = datePickerPago.SelectedDate.Value.Date;
+                fechaSeleccionada = null;
                 fechaTextoInvalido = false;
                 return;
             }
 
-            if (!_fechaTextoInvalido && datePickerPago.SelectedDate.HasValue)
+            if (datePickerPago.SelectedDate.HasValue &&
+                CoincideConFechaSeleccionada(textoFecha, datePickerPago.SelectedDate.Value))
             {
                 fechaSeleccionada = datePickerPago.SelectedDate.Value.Date;
                 fechaTextoInvalido = false;
@@ -186,18 +205,25 @@ namespace Sistema_Gimnasio
             DateTime fechaParseada;
             if (IntentarParsearFechaTexto(textoFecha, out fechaParseada))
             {
-                _fechaTextoInvalido = false;
                 fechaSeleccionada = fechaParseada.Date;
                 fechaTextoInvalido = false;
                 return;
             }
 
-            _fechaTextoInvalido = true;
+            MarcarFechaInvalida(textoFecha);
+            RestaurarTextoFechaInvalidaEnControl();
             fechaSeleccionada = null;
             fechaTextoInvalido = true;
         }
 
-        private static bool IntentarParsearFechaTexto(string textoFecha, out DateTime fecha)
+        private bool CoincideConFechaSeleccionada(string textoFecha, DateTime fechaSeleccionada)
+        {
+            CultureInfo culturaControl = ObtenerCulturaDatePicker();
+            return string.Equals(textoFecha, fechaSeleccionada.ToString("d", culturaControl), StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(textoFecha, VisitasValidador.FormatearFecha(fechaSeleccionada), StringComparison.OrdinalIgnoreCase);
+        }
+
+        private bool IntentarParsearFechaTexto(string textoFecha, out DateTime fecha)
         {
             if (DateTime.TryParseExact(
                 textoFecha,
@@ -209,12 +235,123 @@ namespace Sistema_Gimnasio
                 return true;
             }
 
-            if (DateTime.TryParse(textoFecha, CultureInfo.CurrentCulture, DateTimeStyles.None, out fecha))
+            if (DateTime.TryParse(textoFecha, VisitasValidador.CulturaGimnasio, DateTimeStyles.None, out fecha))
             {
                 return true;
             }
 
-            return DateTime.TryParse(textoFecha, VisitasValidador.CulturaGimnasio, DateTimeStyles.None, out fecha);
+            return DateTime.TryParse(textoFecha, ObtenerCulturaDatePicker(), DateTimeStyles.None, out fecha);
+        }
+
+        private CultureInfo ObtenerCulturaDatePicker()
+        {
+            try
+            {
+                if (datePickerPago != null &&
+                    datePickerPago.Language != null &&
+                    !string.IsNullOrWhiteSpace(datePickerPago.Language.IetfLanguageTag))
+                {
+                    return datePickerPago.Language.GetSpecificCulture();
+                }
+            }
+            catch (InvalidOperationException)
+            {
+            }
+
+            return VisitasValidador.CulturaGimnasio;
+        }
+
+        private DatePickerTextBox ObtenerDatePickerTextBox()
+        {
+            if (_datePickerTextBox != null)
+            {
+                return _datePickerTextBox;
+            }
+
+            if (datePickerPago.Template == null)
+            {
+                datePickerPago.ApplyTemplate();
+            }
+
+            DatePickerTextBox textBox = datePickerPago.Template != null
+                ? datePickerPago.Template.FindName("PART_TextBox", datePickerPago) as DatePickerTextBox
+                : null;
+
+            if (textBox != null)
+            {
+                _datePickerTextBox = textBox;
+                _datePickerTextBox.TextChanged += datePickerPagoTextBox_TextChanged;
+            }
+
+            return _datePickerTextBox;
+        }
+
+        private void MarcarFechaInvalida(string textoInvalido)
+        {
+            string textoPreservado = textoInvalido != null ? textoInvalido.Trim() : string.Empty;
+            bool esSoloEspacios = string.IsNullOrEmpty(textoPreservado);
+
+            _textoFechaInvalido = esSoloEspacios ? null : textoPreservado;
+
+            // Descarta la fecha anterior para impedir que WPF o el formulario la reutilicen
+            // mientras el texto siga siendo inválido, y evita que el rollback de WPF borre el error.
+            _actualizandoFechaInternamente = true;
+            try
+            {
+                if (datePickerPago.SelectedDate.HasValue)
+                {
+                    datePickerPago.SelectedDate = null;
+                }
+
+                DatePickerTextBox textBox = ObtenerDatePickerTextBox();
+                if (textBox != null && textBox.Text.Length > 0)
+                {
+                    textBox.Text = string.Empty;
+                }
+            }
+            finally
+            {
+                _actualizandoFechaInternamente = false;
+            }
+
+            if (esSoloEspacios)
+            {
+                return;
+            }
+
+            MostrarErrorCampo(
+                txtErrorFecha,
+                "La fecha ingresada no es válida. Usa el formato " + VisitasValidador.FormatoFecha + ".",
+                datePickerPago);
+
+            datePickerPago.Dispatcher.BeginInvoke(
+                new Action(RestaurarTextoFechaInvalidaEnControl),
+                DispatcherPriority.DataBind);
+        }
+
+        private void RestaurarTextoFechaInvalidaEnControl()
+        {
+            if (string.IsNullOrEmpty(_textoFechaInvalido))
+            {
+                return;
+            }
+
+            DatePickerTextBox textBox = ObtenerDatePickerTextBox();
+            if (textBox == null || string.Equals(textBox.Text, _textoFechaInvalido, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            _actualizandoFechaInternamente = true;
+            try
+            {
+                textBox.Text = _textoFechaInvalido;
+                textBox.CaretIndex = _textoFechaInvalido.Length;
+            }
+            finally
+            {
+                _actualizandoFechaInternamente = false;
+            }
         }
 
         private void MostrarErroresValidacion(VisitasValidacionResultado validacion)
@@ -290,8 +427,7 @@ namespace Sistema_Gimnasio
         {
             txtNombre.Text = string.Empty;
             txtPrecio.Text = string.Empty;
-            datePickerPago.SelectedDate = DateTime.Today;
-            _fechaTextoInvalido = false;
+            EstablecerFechaSeleccionadaInterna(DateTime.Today);
             LimpiarErroresCampos();
         }
 
@@ -336,20 +472,38 @@ namespace Sistema_Gimnasio
             LimpiarErrorCampo(txtErrorPrecio, txtPrecio, _bordeOriginalPrecio);
         }
 
+        private void datePickerPago_Loaded(object sender, RoutedEventArgs e)
+        {
+            ObtenerDatePickerTextBox();
+            RestaurarTextoFechaInvalidaEnControl();
+        }
+
+        private void datePickerPagoTextBox_TextChanged(object sender, TextChangedEventArgs e)
+        {
+            if (_actualizandoFechaInternamente)
+            {
+                return;
+            }
+
+            _textoFechaInvalido = null;
+            LimpiarErrorCampo(txtErrorFecha, datePickerPago, _bordeOriginalFecha);
+        }
+
         private void datePickerPago_SelectedDateChanged(object sender, SelectionChangedEventArgs e)
         {
-            _fechaTextoInvalido = false;
+            if (_actualizandoFechaInternamente)
+            {
+                return;
+            }
+
+            _textoFechaInvalido = null;
             LimpiarErrorCampo(txtErrorFecha, datePickerPago, _bordeOriginalFecha);
         }
 
         private void datePickerPago_DateValidationError(object sender, DatePickerDateValidationErrorEventArgs e)
         {
-            _fechaTextoInvalido = true;
             e.ThrowException = false;
-            MostrarErrorCampo(
-                txtErrorFecha,
-                "La fecha ingresada no es válida. Usa el formato " + VisitasValidador.FormatoFecha + ".",
-                datePickerPago);
+            MarcarFechaInvalida(e.Text);
         }
 
         private void CargarVisitas(bool preservarConfirmacion)

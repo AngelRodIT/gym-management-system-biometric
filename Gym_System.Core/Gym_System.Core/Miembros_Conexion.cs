@@ -7,56 +7,104 @@ using System.Configuration;
 
 namespace Gym_System.Core
 {
-    public class Miembro_Conexion
+    public class Miembro_Conexion : IRepositorioMiembros
     {
-        private string connectionString = ConfigurationManager.ConnectionStrings["GymDbConnection"].ConnectionString;
+        private readonly string connectionString;
+
+        public Miembro_Conexion()
+        {
+            ConnectionStringSettings settings = ConfigurationManager.ConnectionStrings["GymDbConnection"];
+            if (settings == null || string.IsNullOrWhiteSpace(settings.ConnectionString))
+            {
+                throw new InvalidOperationException("No se encontró la cadena de conexión 'GymDbConnection' en la configuración.");
+            }
+
+            connectionString = settings.ConnectionString;
+        }
+
+        /// <summary>
+        /// Constructor con cadena de conexión explícita (seam para pruebas con SQL aislado).
+        /// </summary>
+        public Miembro_Conexion(string customConnectionString)
+        {
+            if (string.IsNullOrWhiteSpace(customConnectionString))
+            {
+                throw new ArgumentException("La cadena de conexión no puede estar vacía.", nameof(customConnectionString));
+            }
+
+            connectionString = customConnectionString;
+        }
+
         public void InsertarMiembro(Miembros_agregar miembro)
         {
+            MiembrosValidacionResultado validacion = MiembrosValidador.ValidarEntidadParaAlta(miembro);
+            if (!validacion.EsValido)
+            {
+                throw new ArgumentException(validacion.ResumenErrores, nameof(miembro));
+            }
+
+            string estadoNormalizado = !string.IsNullOrWhiteSpace(miembro.Estado)
+                ? miembro.Estado.Trim()
+                : "Activo";
+
             using (SqlConnection connection = new SqlConnection(connectionString))
             {
                 try
                 {
                     connection.Open();
 
-                    string query = @"
-                INSERT INTO Miembros 
+                    const string query = @"
+                INSERT INTO dbo.Miembros
                   (nombre, telefono, direccion, edad,
                    estado, fechaRegistro, fechaInicio,
                    fechaFin, idMembresia, huella)
-                VALUES 
+                VALUES
                   (@nombre, @telefono, @direccion, @edad,
                    @estado, @fechaRegistro, @fechaInicio,
-                   @fechaFin, @idMembresia, @huella)";
+                   @fechaFin, @idMembresia, @huella);
+                SELECT CAST(SCOPE_IDENTITY() AS BIGINT);";
 
                     using (SqlCommand command = new SqlCommand(query, connection))
                     {
-                        command.Parameters.AddWithValue("@nombre", miembro.Nombre);
-                        command.Parameters.AddWithValue("@telefono", miembro.Telefono);
-                        command.Parameters.AddWithValue("@direccion", miembro.Direccion);
-                        command.Parameters.AddWithValue("@edad", miembro.Edad);
-                        command.Parameters.AddWithValue("@estado", !string.IsNullOrEmpty(miembro.Estado) ? miembro.Estado : "Activo");
-                        command.Parameters.AddWithValue("@fechaRegistro", miembro.FechaRegistro);
-                        command.Parameters.AddWithValue("@fechaInicio", miembro.FechaInicio.HasValue ? (object)miembro.FechaInicio.Value : DBNull.Value);
-                        command.Parameters.AddWithValue("@fechaFin", miembro.FechaFin.HasValue ? (object)miembro.FechaFin.Value : DBNull.Value);
-                        command.Parameters.AddWithValue("@idMembresia", miembro.IdMembresia.HasValue ? (object)miembro.IdMembresia.Value : DBNull.Value);
+                        command.Parameters.Add("@nombre", SqlDbType.NVarChar, MiembrosValidador.NombreLongitudMaxima).Value = validacion.NombreNormalizado;
+                        command.Parameters.Add("@telefono", SqlDbType.NVarChar, MiembrosValidador.TelefonoLongitudMaxima).Value = validacion.TelefonoNormalizado;
+                        command.Parameters.Add("@direccion", SqlDbType.NVarChar, MiembrosValidador.DireccionLongitudMaxima).Value = validacion.DireccionNormalizada;
+                        command.Parameters.Add("@edad", SqlDbType.Int).Value = validacion.EdadValidada.Value;
+                        command.Parameters.Add("@estado", SqlDbType.NVarChar, MiembrosValidador.EstadoLongitudMaxima).Value = estadoNormalizado;
+                        command.Parameters.Add("@fechaRegistro", SqlDbType.DateTime).Value = miembro.FechaRegistro;
+                        command.Parameters.Add("@fechaInicio", SqlDbType.DateTime).Value = miembro.FechaInicio.HasValue ? (object)miembro.FechaInicio.Value : DBNull.Value;
+                        command.Parameters.Add("@fechaFin", SqlDbType.DateTime).Value = miembro.FechaFin.HasValue ? (object)miembro.FechaFin.Value : DBNull.Value;
+                        command.Parameters.Add("@idMembresia", SqlDbType.BigInt).Value = miembro.IdMembresia.HasValue ? (object)miembro.IdMembresia.Value : DBNull.Value;
+                        command.Parameters.Add("@huella", SqlDbType.NVarChar, -1).Value =
+                            !string.IsNullOrEmpty(miembro.TemplateHuella)
+                                ? (object)miembro.TemplateHuella
+                                : DBNull.Value;
 
-                        // Conversión segura del template de huella
-                        command.Parameters.AddWithValue("@huella",
-        !string.IsNullOrEmpty(miembro.TemplateHuella)
-            ? (object)miembro.TemplateHuella
-            : DBNull.Value);
-
-                        int rows = command.ExecuteNonQuery();
-                        if (rows <= 0)
+                        object scalarResult = command.ExecuteScalar();
+                        if (scalarResult == null || scalarResult == DBNull.Value)
                         {
-                            throw new Exception("No se insertó ninguna fila.");
+                            throw new InvalidOperationException("No se insertó ninguna fila.");
                         }
+
+                        long nuevoId = Convert.ToInt64(scalarResult);
+                        if (nuevoId <= 0)
+                        {
+                            throw new InvalidOperationException("No se obtuvo un identificador válido para el socio insertado.");
+                        }
+
+                        miembro.id = nuevoId;
+                        miembro.Nombre = validacion.NombreNormalizado;
+                        miembro.Telefono = validacion.TelefonoNormalizado;
+                        miembro.Direccion = validacion.DireccionNormalizada;
+                        miembro.Edad = validacion.EdadValidada.Value;
+                        miembro.Estado = estadoNormalizado;
+
                         NotificadorCambioMiembro.Notificar();
                     }
                 }
                 catch (Exception ex)
                 {
-                    throw new Exception("Error al insertar miembro: " + ex.Message);
+                    throw new Exception("Error al insertar miembro: " + ex.Message, ex);
                 }
             }
         }
@@ -64,40 +112,132 @@ namespace Gym_System.Core
 
         public void ActualizarMiembro(Miembros_agregar miembro)
         {
+            MiembrosValidacionResultado validacion = MiembrosValidador.ValidarEntidadParaEdicion(miembro);
+            if (!validacion.EsValido)
+            {
+                throw new ArgumentException(validacion.ResumenErrores, nameof(miembro));
+            }
+
             using (SqlConnection connection = new SqlConnection(connectionString))
             {
                 try
                 {
                     connection.Open();
 
-                    string query = @"
-                UPDATE Miembros
-                SET 
+                    const string query = @"
+                UPDATE dbo.Miembros
+                SET
                     nombre = @nombre,
                     edad = @edad,
                     direccion = @direccion,
                     telefono = @telefono
-                WHERE id = @id"; 
+                WHERE id = @id";
 
                     using (SqlCommand command = new SqlCommand(query, connection))
                     {
-                        command.Parameters.AddWithValue("@id", miembro.id); 
-                        command.Parameters.AddWithValue("@nombre", miembro.Nombre);
-                        command.Parameters.AddWithValue("@edad", miembro.Edad);
-                        command.Parameters.AddWithValue("@direccion", miembro.Direccion);
-                        command.Parameters.AddWithValue("@telefono", miembro.Telefono);
+                        command.Parameters.Add("@id", SqlDbType.BigInt).Value = miembro.id;
+                        command.Parameters.Add("@nombre", SqlDbType.NVarChar, MiembrosValidador.NombreLongitudMaxima).Value = validacion.NombreNormalizado;
+                        command.Parameters.Add("@edad", SqlDbType.Int).Value = validacion.EdadValidada.Value;
+                        command.Parameters.Add("@direccion", SqlDbType.NVarChar, MiembrosValidador.DireccionLongitudMaxima).Value = validacion.DireccionNormalizada;
+                        command.Parameters.Add("@telefono", SqlDbType.NVarChar, MiembrosValidador.TelefonoLongitudMaxima).Value = validacion.TelefonoNormalizado;
 
                         int rowsAffected = command.ExecuteNonQuery();
                         if (rowsAffected <= 0)
                         {
-                            throw new Exception("No se actualizó el miembro.");
+                            throw new InvalidOperationException("No se actualizó el miembro.");
                         }
+
+                        miembro.Nombre = validacion.NombreNormalizado;
+                        miembro.Telefono = validacion.TelefonoNormalizado;
+                        miembro.Direccion = validacion.DireccionNormalizada;
+                        miembro.Edad = validacion.EdadValidada.Value;
+
                         NotificadorCambioMiembro.Notificar();
                     }
                 }
                 catch (Exception ex)
                 {
-                    throw new Exception("Error al actualizar el miembro: " + ex.Message);
+                    throw new Exception("Error al actualizar el miembro: " + ex.Message, ex);
+                }
+            }
+        }
+
+        public void ActualizarMiembroCampos(MiembroEdicionSolicitud solicitud)
+        {
+            MiembrosValidacionResultado validacion = MiembrosValidador.ValidarSolicitudEdicionParcial(solicitud);
+            if (!validacion.EsValido)
+            {
+                throw new ArgumentException(validacion.ResumenErrores, nameof(solicitud));
+            }
+
+            if (!solicitud.TieneCambios)
+            {
+                return;
+            }
+
+            List<string> asignaciones = new List<string>();
+            if (solicitud.ActualizarNombre)
+            {
+                asignaciones.Add("nombre = @nombre");
+            }
+            if (solicitud.ActualizarTelefono)
+            {
+                asignaciones.Add("telefono = @telefono");
+            }
+            if (solicitud.ActualizarDireccion)
+            {
+                asignaciones.Add("direccion = @direccion");
+            }
+            if (solicitud.ActualizarEdad)
+            {
+                asignaciones.Add("edad = @edad");
+            }
+
+            string query = "UPDATE dbo.Miembros SET " + string.Join(", ", asignaciones) + " WHERE id = @id";
+
+            using (SqlConnection connection = new SqlConnection(connectionString))
+            {
+                try
+                {
+                    connection.Open();
+
+                    using (SqlCommand command = new SqlCommand(query, connection))
+                    {
+                        command.Parameters.Add("@id", SqlDbType.BigInt).Value = solicitud.IdUsuario;
+
+                        if (solicitud.ActualizarNombre)
+                        {
+                            command.Parameters.Add("@nombre", SqlDbType.NVarChar, MiembrosValidador.NombreLongitudMaxima).Value =
+                                validacion.NombreNormalizado ?? string.Empty;
+                        }
+                        if (solicitud.ActualizarTelefono)
+                        {
+                            command.Parameters.Add("@telefono", SqlDbType.NVarChar, MiembrosValidador.TelefonoLongitudMaxima).Value =
+                                validacion.TelefonoNormalizado != null ? (object)validacion.TelefonoNormalizado : DBNull.Value;
+                        }
+                        if (solicitud.ActualizarDireccion)
+                        {
+                            command.Parameters.Add("@direccion", SqlDbType.NVarChar, MiembrosValidador.DireccionLongitudMaxima).Value =
+                                validacion.DireccionNormalizada != null ? (object)validacion.DireccionNormalizada : DBNull.Value;
+                        }
+                        if (solicitud.ActualizarEdad)
+                        {
+                            command.Parameters.Add("@edad", SqlDbType.Int).Value =
+                                validacion.EdadValidada.HasValue ? (object)validacion.EdadValidada.Value : DBNull.Value;
+                        }
+
+                        int rowsAffected = command.ExecuteNonQuery();
+                        if (rowsAffected <= 0)
+                        {
+                            throw new InvalidOperationException("No se actualizó el miembro.");
+                        }
+
+                        NotificadorCambioMiembro.Notificar();
+                    }
+                }
+                catch (Exception ex)
+                {
+                    throw new Exception("Error al actualizar el miembro: " + ex.Message, ex);
                 }
             }
         }

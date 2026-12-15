@@ -89,11 +89,11 @@ if ($allFilesExist) {
         $(if ($noUiInCore) { "Visitas_agregar.cs y Visitas_conexion.cs están desacoplados de UI" } else { "Se detectó acoplamiento a UI en Core de visitas" })
 
     $conexionHardened = ($conexionText -match 'VisitasValidador\.ValidarVisita') -and
-                        ($conexionText -match 'filasAfectadas\s*<=\s*0') -and
+                        (-not ($conexionText -match 'filasAfectadas\s*<=\s*0')) -and
                         ($conexionText -match 'SqlDbType\.Decimal') -and
                         ($conexionText -match '<\s*@FinMesExclusivo')
-    Assert-Check "Visitas_conexion valida, tipa parámetros y usa rango semiabierto" $conexionHardened `
-        $(if ($conexionHardened) { "Visitas_conexion valida antes de SQL, usa parámetros tipados, verifica filas afectadas y aplica < @FinMesExclusivo" } else { "Falta alguna salvaguarda en Visitas_conexion.cs" })
+    Assert-Check "Visitas_conexion valida, tipa parámetros, tolera NOCOUNT ON y usa rango semiabierto" $conexionHardened `
+        $(if ($conexionHardened) { "Visitas_conexion valida antes de SQL, usa parámetros tipados, no rechaza ExecuteNonQuery() == -1 (SET NOCOUNT ON) y aplica < @FinMesExclusivo" } else { "Falta alguna salvaguarda o persiste dependencia de filasAfectadas <= 0 en Visitas_conexion.cs" })
 }
 
 # ---------------------------------------------------------
@@ -146,7 +146,77 @@ if (-not $cscExe) {
     $harnessCode = @'
 using System;
 using System.Collections.Generic;
+using System.Data;
+using System.Data.SqlClient;
+using System.Threading;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Markup;
+using System.Windows.Threading;
 using Gym_System.Core;
+using Sistema_Gimnasio;
+
+namespace Sistema_Gimnasio
+{
+    public partial class VisitasView
+    {
+        internal TextBox txtNombre;
+        internal TextBlock txtErrorNombre;
+        internal TextBox txtPrecio;
+        internal TextBlock txtErrorPrecio;
+        internal DatePicker datePickerPago;
+        internal TextBlock txtErrorFecha;
+        internal Button regPagoButton;
+        internal Border borderEstadoFormulario;
+        internal TextBlock txtEstadoFormulario;
+        internal DataGrid visitasDataGrid;
+
+        private void InitializeComponent()
+        {
+            Language = XmlLanguage.GetLanguage("es-MX");
+
+            txtNombre = new TextBox { MaxLength = 100 };
+            txtNombre.TextChanged += txtNombre_TextChanged;
+            txtErrorNombre = new TextBlock { Visibility = Visibility.Collapsed };
+
+            txtPrecio = new TextBox();
+            txtPrecio.TextChanged += txtPrecio_TextChanged;
+            txtErrorPrecio = new TextBlock { Visibility = Visibility.Collapsed };
+
+            datePickerPago = new DatePicker();
+            datePickerPago.SelectedDateChanged += datePickerPago_SelectedDateChanged;
+            datePickerPago.DateValidationError += datePickerPago_DateValidationError;
+            txtErrorFecha = new TextBlock { Visibility = Visibility.Collapsed };
+
+            regPagoButton = new Button { Content = "Registrar Pago" };
+            regPagoButton.Click += regPagoButton_Click;
+
+            txtEstadoFormulario = new TextBlock();
+            borderEstadoFormulario = new Border
+            {
+                Child = txtEstadoFormulario,
+                Visibility = Visibility.Collapsed
+            };
+
+            visitasDataGrid = new DataGrid();
+            visitasDataGrid.SelectionChanged += visitasDataGrid_SelectionChanged;
+
+            StackPanel panel = new StackPanel();
+            panel.Children.Add(txtNombre);
+            panel.Children.Add(txtErrorNombre);
+            panel.Children.Add(txtPrecio);
+            panel.Children.Add(txtErrorPrecio);
+            panel.Children.Add(datePickerPago);
+            panel.Children.Add(txtErrorFecha);
+            panel.Children.Add(regPagoButton);
+            panel.Children.Add(borderEstadoFormulario);
+            panel.Children.Add(visitasDataGrid);
+
+            Content = panel;
+        }
+    }
+}
 
 namespace Gym_System.Tests
 {
@@ -173,6 +243,55 @@ namespace Gym_System.Tests
         public List<EventoAuditoria> Consultar(DateTime? desdeUtc, DateTime? hastaUtc, string categoria, string trimestre, bool incluirArchivados, int limite) { return new List<EventoAuditoria>(); }
         public List<ResumenTrimestreAuditoria> ObtenerResumenTrimestral() { return new List<ResumenTrimestreAuditoria>(); }
         public int MarcarTrimestreArchivado(string trimestre, long adminOperadorId, DateTime archivadoUtc) { return 0; }
+    }
+
+    public sealed class ComandoFalsoNocount : IDbCommand
+    {
+        public int RetornoExecuteNonQuery { get; set; } = -1;
+        public Exception ErrorSimulado { get; set; }
+        public int InvocacionesExecuteNonQuery { get; private set; }
+
+        public IDbConnection Connection { get; set; }
+        public IDbTransaction Transaction { get; set; }
+        public string CommandText { get; set; }
+        public int CommandTimeout { get; set; }
+        public CommandType CommandType { get; set; }
+        public IDataParameterCollection Parameters { get { return null; } }
+        public UpdateRowSource UpdatedRowSource { get; set; }
+
+        public void Prepare() { }
+        public void Cancel() { }
+        public IDbDataParameter CreateParameter() { return null; }
+
+        public int ExecuteNonQuery()
+        {
+            InvocacionesExecuteNonQuery++;
+            if (ErrorSimulado != null)
+            {
+                throw ErrorSimulado;
+            }
+            return RetornoExecuteNonQuery;
+        }
+
+        public IDataReader ExecuteReader() { return null; }
+        public IDataReader ExecuteReader(CommandBehavior behavior) { return null; }
+        public object ExecuteScalar() { return null; }
+        public void Dispose() { }
+    }
+
+    public sealed class RepositorioViaComando : IRepositorioVisitas
+    {
+        private readonly IDbCommand _comando;
+
+        public RepositorioViaComando(IDbCommand comando)
+        {
+            _comando = comando;
+        }
+
+        public void InsertarVisita(Visitas_agregar visita)
+        {
+            Visitas_conexion.EjecutarInsercion(_comando);
+        }
     }
 
     public static class VisitasSuiteRunner
@@ -318,7 +437,216 @@ namespace Gym_System.Tests
                 }
             }
 
+            // 11. SET NOCOUNT ON (ExecuteNonQuery() devuelve -1) debe considerarse éxito sin duplicar en reintento
+            {
+                ComandoFalsoNocount cmdNocount = new ComandoFalsoNocount { RetornoExecuteNonQuery = -1 };
+                RepositorioViaComando repoNocount = new RepositorioViaComando(cmdNocount);
+                VisitasCobroServicio svcNocount = new VisitasCobroServicio(repoNocount);
+                VisitasCobroResultado resNocount = svcNocount.RegistrarCobro("Visitante NOCOUNT", "75.00", fechaValida, false);
+                if (!resNocount.Exito || !resNocount.PersistenciaEjecutada || resNocount.ConservarFormulario ||
+                    cmdNocount.InvocacionesExecuteNonQuery != 1 ||
+                    string.IsNullOrWhiteSpace(resNocount.MensajeConfirmacion) ||
+                    resNocount.ErrorPersistencia != null)
+                {
+                    fallos.Add("ExecuteNonQuery() == -1 (SET NOCOUNT ON) no se trató como éxito; habría conservado el formulario y duplicado el cobro.");
+                }
+
+                ComandoFalsoNocount cmdFallo = new ComandoFalsoNocount
+                {
+                    ErrorSimulado = new InvalidOperationException("Error SQL simulado bajo NOCOUNT")
+                };
+                VisitasCobroServicio svcFallo = new VisitasCobroServicio(new RepositorioViaComando(cmdFallo));
+                VisitasCobroResultado resFallo = svcFallo.RegistrarCobro("Visitante NOCOUNT Fallo", "75.00", fechaValida, false);
+                if (resFallo.Exito || resFallo.PersistenciaEjecutada || !resFallo.ConservarFormulario ||
+                    resFallo.MensajeConfirmacion != null || string.IsNullOrWhiteSpace(resFallo.ErrorPersistencia))
+                {
+                    fallos.Add("Una excepción real en EjecutarInsercion no conservó el formulario ni suprimió la confirmación.");
+                }
+            }
+
             return fallos;
+        }
+
+        public static Visitas_conexion CrearConexionConNocountOn(string connectionString)
+        {
+            return new Visitas_conexion(connectionString, conn =>
+            {
+                using (SqlCommand cmd = new SqlCommand("SET NOCOUNT ON;", conn))
+                {
+                    cmd.ExecuteNonQuery();
+                }
+            });
+        }
+
+        public static List<string> EjecutarPruebasFormularioWpf()
+        {
+            List<string> fallos = new List<string>();
+            Exception errorSta = null;
+
+            Thread hiloSta = new Thread(() =>
+            {
+                try
+                {
+                    EjecutarEscenariosDatePickerWpf(fallos);
+                }
+                catch (Exception ex)
+                {
+                    errorSta = ex;
+                }
+                finally
+                {
+                    Dispatcher.CurrentDispatcher.InvokeShutdown();
+                }
+            });
+
+            hiloSta.SetApartmentState(ApartmentState.STA);
+            hiloSta.Start();
+            hiloSta.Join();
+
+            if (errorSta != null)
+            {
+                fallos.Add("Excepción al ejecutar pruebas WPF de VisitasView: " + errorSta.Message);
+            }
+
+            return fallos;
+        }
+
+        private static void EjecutarEscenariosDatePickerWpf(List<string> fallos)
+        {
+            DateTime fechaPrevia = new DateTime(2026, 7, 23);
+
+            // Escenario WPF 1: Con fecha previa seleccionada, escribir 31/02/2026 (DateValidationError + rollback WPF)
+            // y pulsar Registrar Pago debe bloquear el guardado, mantener el texto digitado y el estado de error.
+            {
+                RepositorioVisitasFalso repo = new RepositorioVisitasFalso();
+                VisitasView view = new VisitasView(repo);
+                view.datePickerPago.SelectedDate = fechaPrevia;
+                view.datePickerPago.ApplyTemplate();
+
+                DatePickerTextBox textBox = view.datePickerPago.Template != null
+                    ? view.datePickerPago.Template.FindName("PART_TextBox", view.datePickerPago) as DatePickerTextBox
+                    : null;
+
+                view.txtNombre.Text = "Visitante Fecha Invalida";
+                view.txtPrecio.Text = "50.00";
+
+                // Dispara la ruta real de WPF DatePicker: SetSelectedDate -> ParseText -> DateValidationError -> rollback.
+                view.datePickerPago.Text = "31/02/2026";
+                view.regPagoButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+
+                if (repo.Invocaciones != 0)
+                {
+                    fallos.Add("WPF Escenario 1: guardó la visita con la fecha anterior tras escribir 31/02/2026.");
+                }
+                if (view.datePickerPago.SelectedDate.HasValue)
+                {
+                    fallos.Add("WPF Escenario 1: no descartó SelectedDate anterior tras DateValidationError.");
+                }
+                if (view.txtErrorFecha.Visibility != Visibility.Visible || string.IsNullOrWhiteSpace(view.txtErrorFecha.Text))
+                {
+                    fallos.Add("WPF Escenario 1: no mostró el error inline junto a datePickerPago.");
+                }
+                if (view.txtNombre.Text != "Visitante Fecha Invalida" || view.txtPrecio.Text != "50.00")
+                {
+                    fallos.Add("WPF Escenario 1: no conservó Nombre y Precio al rechazar 31/02/2026.");
+                }
+                if (textBox != null && (textBox.Text != "31/02/2026" || view.datePickerPago.Text != "31/02/2026"))
+                {
+                    fallos.Add("WPF Escenario 1: no conservó el texto digitado '31/02/2026' (actual='" + textBox.Text + "').");
+                }
+
+                // Procesar cola Dispatcher y pulsar Registrar Pago una segunda vez sin corregir: debe seguir bloqueado.
+                ProcesarColaDispatcher();
+                view.regPagoButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                if (repo.Invocaciones != 0 || view.txtErrorFecha.Visibility != Visibility.Visible)
+                {
+                    fallos.Add("WPF Escenario 1 (reintento sin corregir): permitió guardar o borró el error sin corregir la fecha.");
+                }
+                if (textBox != null && textBox.Text != "31/02/2026")
+                {
+                    fallos.Add("WPF Escenario 1 (reintento sin corregir): perdió el texto digitado '31/02/2026'.");
+                }
+
+                // Corregir escribiendo incluso la misma fecha previa (23/07/2026) debe limpiar el error y permitir guardar.
+                if (textBox != null)
+                {
+                    textBox.Text = "23/07/2026";
+                }
+                else
+                {
+                    view.datePickerPago.Text = "23/07/2026";
+                }
+
+                if (view.txtErrorFecha.Visibility != Visibility.Collapsed)
+                {
+                    fallos.Add("WPF Escenario 1 (corrección): no limpió el error inline al corregir la fecha.");
+                }
+
+                view.regPagoButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                if (repo.Invocaciones != 1 || repo.Registradas.Count != 1 || repo.Registradas[0].Fecha != fechaPrevia)
+                {
+                    fallos.Add("WPF Escenario 1 (corrección): no permitió guardar tras corregir la fecha a 23/07/2026.");
+                }
+                if (view.borderEstadoFormulario.Visibility != Visibility.Visible ||
+                    view.txtNombre.Text.Length != 0 || view.txtPrecio.Text.Length != 0)
+                {
+                    fallos.Add("WPF Escenario 1 (corrección): no confirmó ni limpió el formulario tras persistir.");
+                }
+            }
+
+            // Escenario WPF 2: Texto inválido escrito en PART_TextBox sin perder foco antes de pulsar Registrar Pago,
+            // seguido de corrección seleccionando la misma fecha anterior desde el calendario.
+            {
+                RepositorioVisitasFalso repo = new RepositorioVisitasFalso();
+                VisitasView view = new VisitasView(repo);
+                view.datePickerPago.SelectedDate = fechaPrevia;
+                view.datePickerPago.ApplyTemplate();
+
+                DatePickerTextBox textBox = view.datePickerPago.Template != null
+                    ? view.datePickerPago.Template.FindName("PART_TextBox", view.datePickerPago) as DatePickerTextBox
+                    : null;
+
+                if (textBox != null)
+                {
+                    view.txtNombre.Text = "Visitante Sin LostFocus";
+                    view.txtPrecio.Text = "80.00";
+                    textBox.Text = "31/02/2026";
+
+                    view.regPagoButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                    if (repo.Invocaciones != 0 || view.datePickerPago.SelectedDate.HasValue ||
+                        textBox.Text != "31/02/2026" || view.txtErrorFecha.Visibility != Visibility.Visible)
+                    {
+                        fallos.Add("WPF Escenario 2: permitió guardar o descartó '31/02/2026' sin LostFocus previo.");
+                    }
+
+                    // Seleccionar de nuevo la fecha anterior (23/07/2026) como haría el calendario desplegable.
+                    view.datePickerPago.SelectedDate = fechaPrevia;
+                    if (view.txtErrorFecha.Visibility != Visibility.Collapsed)
+                    {
+                        fallos.Add("WPF Escenario 2 (calendario): no limpió el error al seleccionar la fecha anterior.");
+                    }
+
+                    view.regPagoButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                    if (repo.Invocaciones != 1 || repo.Registradas.Count != 1 || repo.Registradas[0].Fecha != fechaPrevia)
+                    {
+                        fallos.Add("WPF Escenario 2 (calendario): no guardó tras seleccionar la fecha válida 23/07/2026.");
+                    }
+                }
+            }
+        }
+
+        private static void ProcesarColaDispatcher()
+        {
+            DispatcherFrame frame = new DispatcherFrame();
+            Dispatcher.CurrentDispatcher.BeginInvoke(
+                DispatcherPriority.Background,
+                new DispatcherOperationCallback(f =>
+                {
+                    ((DispatcherFrame)f).Continue = false;
+                    return null;
+                }),
+                frame);
+            Dispatcher.PushFrame(frame);
         }
 
         private static void VerificarRechazo(
@@ -361,23 +689,31 @@ namespace Gym_System.Tests
 '@
 
     try {
+        Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Xaml
+        $wpfRefArgs = @(
+            [System.Windows.Controls.DatePicker].Assembly.Location,
+            [System.Windows.UIElement].Assembly.Location,
+            [System.Windows.DependencyObject].Assembly.Location,
+            [System.Xaml.XamlReader].Assembly.Location
+        ) | Select-Object -Unique | ForEach-Object { "/r:$_" }
+
         [System.IO.File]::WriteAllText($harnessPath, $harnessCode, (New-Object System.Text.UTF8Encoding($false)))
         $seguridadDir = Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core\Seguridad"
         $segFiles = @()
         if (Test-Path -LiteralPath $seguridadDir) {
             $segFiles = Get-ChildItem -LiteralPath $seguridadDir -Filter "*.cs" -File | ForEach-Object { $_.FullName }
         }
-        $cscArgs = @("/nologo", "/target:library", "/out:$tempDll", "/r:System.Data.dll", "/r:System.Configuration.dll", "/r:System.Xml.dll", "/r:System.Core.dll", "$visitasAgregarPath", "$visitasConexionPath", "$harnessPath") + $segFiles
+        $cscArgs = @("/nologo", "/target:library", "/out:$tempDll", "/r:System.Data.dll", "/r:System.Configuration.dll", "/r:System.Xml.dll", "/r:System.Core.dll") + $wpfRefArgs + @("$visitasAgregarPath", "$visitasConexionPath", "$visitasViewCsPath", "$harnessPath") + $segFiles
         $compileOut = & $cscExe @cscArgs 2>&1
         if (Test-Path -LiteralPath $tempDll) {
             $bytes = [System.IO.File]::ReadAllBytes($tempDll)
             $compiledAssembly = [System.Reflection.Assembly]::Load($bytes)
-            Assert-Check "Compilación en fresco de Visitas Core" $true "Compilado con $cscExe"
+            Assert-Check "Compilación en fresco de Visitas Core y VisitasView" $true "Compilado con $cscExe"
         } else {
-            Assert-Check "Compilación en fresco de Visitas Core" $false "Error de compilación: $($compileOut -join '; ')"
+            Assert-Check "Compilación en fresco de Visitas Core y VisitasView" $false "Error de compilación: $($compileOut -join '; ')"
         }
     } catch {
-        Assert-Check "Compilación en fresco de Visitas Core" $false "Excepción al compilar: $($_.Exception.Message)"
+        Assert-Check "Compilación en fresco de Visitas Core y VisitasView" $false "Excepción al compilar: $($_.Exception.Message)"
     } finally {
         Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -387,10 +723,19 @@ if ($null -ne $compiledAssembly) {
     try {
         $runnerType = $compiledAssembly.GetType("Gym_System.Tests.VisitasSuiteRunner")
         $fallos = $runnerType.GetMethod("EjecutarPruebasUnitarias").Invoke($null, $null)
-        Assert-Check "Suite unitaria y seams de VisitasValidador/VisitasCobroServicio" ($fallos.Count -eq 0) `
-            $(if ($fallos.Count -eq 0) { "Todos los casos de validación, formato MXN, conservación de formulario y orden de confirmación pasaron" } else { "Fallos: $($fallos -join ' | ')" })
+        Assert-Check "Suite unitaria y seams de VisitasValidador/VisitasCobroServicio/NOCOUNT" ($fallos.Count -eq 0) `
+            $(if ($fallos.Count -eq 0) { "Todos los casos de validación, formato MXN, conservación de formulario, NOCOUNT ON y orden de confirmación pasaron" } else { "Fallos: $($fallos -join ' | ')" })
     } catch {
-        Assert-Check "Suite unitaria y seams de VisitasValidador/VisitasCobroServicio" $false "Excepción al ejecutar suite: $($_.Exception.Message)"
+        Assert-Check "Suite unitaria y seams de VisitasValidador/VisitasCobroServicio/NOCOUNT" $false "Excepción al ejecutar suite: $($_.Exception.Message)"
+    }
+
+    try {
+        $runnerType = $compiledAssembly.GetType("Gym_System.Tests.VisitasSuiteRunner")
+        $fallosWpf = $runnerType.GetMethod("EjecutarPruebasFormularioWpf").Invoke($null, $null)
+        Assert-Check "Suite WPF de VisitasView (DatePicker fecha inválida 31/02/2026)" ($fallosWpf.Count -eq 0) `
+            $(if ($fallosWpf.Count -eq 0) { "VisitasView rechaza 31/02/2026 tras DateValidationError, conserva el texto digitado y permite guardar al corregir" } else { "Fallos WPF: $($fallosWpf -join ' | ')" })
+    } catch {
+        Assert-Check "Suite WPF de VisitasView (DatePicker fecha inválida 31/02/2026)" $false "Excepción al ejecutar pruebas WPF: $($_.Exception.Message)"
     }
 }
 
@@ -550,6 +895,19 @@ END;
                 }
                 Assert-Check "SQL aislado - ObtenerVisitasDelMesActual usa rango semiabierto" $encontroFinMes `
                     $(if ($encontroFinMes) { "Visita del último día del mes a las 23:59:59 recuperada correctamente" } else { "La visita del último día del mes con hora 23:59:59 quedó excluida" })
+
+                # SQL Test E: SET NOCOUNT ON (ExecuteNonQuery devuelve -1) persiste sin falso fallo ni duplicación
+                $countAntesNocount = [int]$cmdCount.ExecuteScalar()
+                $runnerTypeSql = $compiledAssembly.GetType("Gym_System.Tests.VisitasSuiteRunner")
+                $conexionNocount = $runnerTypeSql.GetMethod("CrearConexionConNocountOn").Invoke($null, @($testConnBuilder.ConnectionString))
+                $servicioNocount = [Activator]::CreateInstance($servicioType, @($conexionNocount))
+                $resNocount = $servicioNocount.RegistrarCobro("Visitante NOCOUNT ON", "75.00", $fechaPrueba, $false)
+                $countDespuesNocount = [int]$cmdCount.ExecuteScalar()
+
+                $okSqlE = $resNocount.Exito -and $resNocount.PersistenciaEjecutada -and (-not $resNocount.ConservarFormulario) -and
+                          ($resNocount.MensajeConfirmacion -like '*$75.00 MXN*') -and ($countDespuesNocount -eq ($countAntesNocount + 1))
+                Assert-Check "SQL aislado - SET NOCOUNT ON persiste sin falso fallo ni duplicados" $okSqlE `
+                    $(if ($okSqlE) { "INSERT bajo SET NOCOUNT ON (ExecuteNonQuery == -1) confirmó éxito, limpió formulario y registró 1 fila nueva" } else { "Fallo bajo SET NOCOUNT ON (Exito=$($resNocount.Exito), Conservar=$($resNocount.ConservarFormulario), FilasAntes=$countAntesNocount, FilasDespues=$countDespuesNocount, Error=$($resNocount.ErrorPersistencia))" })
             } finally {
                 $verifyConn.Close()
                 $verifyConn.Dispose()
