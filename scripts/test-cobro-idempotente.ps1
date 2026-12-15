@@ -206,7 +206,7 @@ try {
 
     Assert-Check "PagoButWindow reutiliza referencia pendiente de app, consulta ObtenerPagoPorReferencia y permite descarte explícito" (
         ($pagoButText -match 'ControlReintentoCobro') -and
-        ($pagoButText -match 'ObtenerOReutilizarReferencia[\s\S]{0,160}out\s+eraPendiente') -and
+        ($pagoButText -match 'ObtenerOReutilizarReferencia\s*\(\s*_idMiembro\s*,\s*idMembresia\s*,\s*fechaPago\s*,\s*monto\s*,\s*out\s+eraPendiente\s*\)') -and
         ($pagoButText -match 'conexion\.ObtenerPagoPorReferencia\s*\(\s*referenciaOperacion\s*\)') -and
         ($pagoButText -match 'Cobro ya registrado') -and
         ($pagoButText -match 'DescartarPendiente') -and
