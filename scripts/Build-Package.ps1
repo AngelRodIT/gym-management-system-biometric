@@ -141,11 +141,17 @@ try {
     $appDir = Join-Path $staging "app"
     New-Item -ItemType Directory -Path $appDir -Force | Out-Null
     $excludedPatterns = @('\.pdb$', '\.xml$', '\.vshost\.', '(^|[\\/])app\.publish([\\/]|$)', '\.application$')
-    foreach ($f in (Get-ChildItem -LiteralPath $BinDirectory -Recurse -File)) {
+    foreach ($f in (Get-ChildItem -LiteralPath $BinDirectory -Recurse -File -Force)) {
         $rel = Get-GymRelativePath -Root $BinDirectory -FullPath $f.FullName
         $skip = $false
         foreach ($p in $excludedPatterns) { if ($rel -match $p) { $skip = $true; break } }
         if ($skip) { continue }
+        if ($f.Extension -ieq ".config") {
+            $credCheck = Test-GymConfigHasCredentials -ConfigPath $f.FullName
+            if ($credCheck.HasCredentials) {
+                throw "El archivo '$rel' no puede empaquetarse porque $($credCheck.Reasons -join '; '). El paquete debe incluir únicamente plantillas de configuración sin credenciales."
+            }
+        }
         if ($vendorNames -contains $f.Name) {
             $vendorFiles.Add([ordered]@{
                 nombre = $f.Name
@@ -196,6 +202,14 @@ try {
     $configDir = Join-Path $staging "config"
     New-Item -ItemType Directory -Path $configDir -Force | Out-Null
     foreach ($t in (Get-ChildItem -LiteralPath (Join-Path $RepoRoot "deploy\entornos") -Filter "*.psd1" -File)) {
+        $tData = Import-PowerShellDataFile -LiteralPath $t.FullName
+        foreach ($tk in @($tData.Keys)) {
+            if ($tk -match '(?i)pass|pwd|secret|token') { throw "La plantilla de entorno '$($t.Name)' no debe contener secretos (clave '$tk')." }
+        }
+        $tRaw = Get-Content -LiteralPath $t.FullName -Raw -Encoding UTF8
+        if ($tRaw -match '(?i)(?:password|pwd)\s*=\s*[^;''"\s<]') {
+            throw "La plantilla de entorno '$($t.Name)' contiene credenciales en texto plano."
+        }
         Copy-Item -LiteralPath $t.FullName -Destination $configDir
     }
     $docsDir = Join-Path $staging "docs"
@@ -223,7 +237,7 @@ try {
 
     # --- Manifiesto ---
     $fileEntries = @()
-    foreach ($f in (Get-ChildItem -LiteralPath $staging -Recurse -File | Sort-Object FullName)) {
+    foreach ($f in (Get-ChildItem -LiteralPath $staging -Recurse -File -Force | Sort-Object FullName)) {
         $fileEntries += [ordered]@{
             ruta = (Get-GymRelativePath -Root $staging -FullPath $f.FullName)
             sha256 = (Get-GymFileSha256 -Path $f.FullName)

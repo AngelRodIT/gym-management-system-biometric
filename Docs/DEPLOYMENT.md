@@ -250,9 +250,9 @@ El lector **DigitalPersona U.are.U 4500** es un sensor óptico USB de alta preci
 ### 6.2. Instalación de Drivers en el Sistema Operativo
 1. Desconecte el lector USB del equipo antes de iniciar la instalación de los controladores.
 2. Ejecute el instalador oficial del fabricante (`Setup.exe` provisto por HID Global).
-3. Seleccione la arquitectura correspondiente al sistema operativo:
-   - Para Windows de 64 bits (x64), instale el paquete RTE x64.
-   - Si utiliza sistemas operativos de 32 bits (x86), seleccione el paquete RTE x86.
+3. Instale el paquete **RTE x86** (32 bits), tanto en Windows de 64 bits (x64) como en Windows de 32 bits (x86):
+   - Aunque el proyecto compila en plataforma `AnyCPU`, MSBuild genera `Sistema_Gimnasio.exe` como **`AnyCPU-32BitPreferred`**, por lo que la aplicación siempre se ejecuta como proceso de **32 bits** (incluso en Windows x64) y carga las bibliotecas nativas de 32 bits (`SysWOW64` en Windows x64; `System32` en Windows x86). Consulte la sección 10.1 y la salida de `Install-Gym.ps1 -DiagnoseOnly` (`bitsProcesoAplicacion`).
+   - Solo sería necesario el RTE x64 si en el futuro se recompilara explícitamente el ejecutable como proceso de 64 bits (`x64` o `AnyCPU` con `Prefer32Bit=false`).
 4. Complete el asistente de instalación y reinicie el equipo si el instalador lo solicita.
 5. Conecte el lector DigitalPersona U.are.U 4500 en un puerto USB directo del equipo (evite concentradores o *hubs* USB pasivos sin alimentación).
 
@@ -275,7 +275,7 @@ El repositorio incluye en la carpeta `libs/` los ensamblados administrados de in
 Las DLLs de `libs/` son wrappers administrados en C#/.NET. Estas librerías delegan la interacción física y el procesamiento matemático a los módulos nativos C++ instalados en el sistema por el RTE oficial (`dpfpapi.dll`, `dpfpenrl.dll`, `dpfpver.dll` en `%WINDIR%\System32` o `%WINDIR%\SysWOW64`).
 
 > [!NOTE]
-> Los proyectos del repositorio están configurados para compilar en plataforma **AnyCPU**. Los wrappers de `libs/` negocian en tiempo de ejecución la carga de los componentes nativos según la bitedad del proceso (32 o 64 bits).
+> Los proyectos del repositorio compilan en plataforma **AnyCPU** con preferencia de 32 bits (**`AnyCPU-32BitPreferred`**), por lo que en Windows x64 el proceso se ejecuta a **32 bits** y los wrappers de `libs/` cargan las bibliotecas nativas x86 del **RTE DigitalPersona x86** (ubicadas en `%WINDIR%\SysWOW64` en Windows x64 o `%WINDIR%\System32` en Windows x86). Ver sección 10.1.
 
 ### 6.5. Validación del Lector desde la Aplicación
 1. **Detección Automática:** Al abrir la ventana de control de acceso ([SistemaAcceso.xaml.cs](../Sistema_Gimnasio/SistemaAcceso.xaml.cs)), el componente `FingerprintManager` inicializa la colección de lectores mediante `ReaderCollection.GetReaders()`.
@@ -373,7 +373,9 @@ El script deja en `artifacts/` estos dos archivos (la carpeta está en `.gitigno
 - `SistemaGimnasio-<...>.zip.sha256`, con el hash del paquete para comprobarlo al copiarlo al puesto.
 
 > [!IMPORTANT]
-> **Arquitectura real del build:** la cabecera PE del `Sistema_Gimnasio.exe` compilado en CI es **`AnyCPU-32BitPreferred`**: MSBuild compila con `/platform:anycpu32bitpreferred` porque el proyecto no fija `Prefer32Bit=false`. Por eso la aplicación se ejecuta como **proceso de 32 bits también en Windows x64** y necesita el **RTE DigitalPersona x86**, con las bibliotecas nativas en `SysWOW64`. El nombre del paquete y el diagnóstico (`bitsProcesoAplicacion`) lo indican. Esto matiza la nota de la sección 6.4: los envoltorios cargan los componentes nativos según la bitness del proceso, que aquí es de 32 bits.
+> **Arquitectura real del build:** la cabecera PE del `Sistema_Gimnasio.exe` compilado en CI es **`AnyCPU-32BitPreferred`**: MSBuild compila con `/platform:anycpu32bitpreferred` porque el proyecto no fija `Prefer32Bit=false`. Por eso la aplicación se ejecuta como **proceso de 32 bits también en Windows x64** y necesita el **RTE DigitalPersona x86**, con las bibliotecas nativas en `SysWOW64` (ver secciones 6.2 y 6.4). El nombre del paquete y el diagnóstico (`bitsProcesoAplicacion`) lo confirman.
+
+`Build-Package.ps1` rechaza cualquier `.exe.config` o plantilla `.psd1` que contenga credenciales (`Password`, `Pwd`, `User ID`, `Uid`) o secciones cifradas, de modo que el paquete nunca incluye secretos.
 
 La CI publica ambos archivos como artefacto de cada ejecución, con el nombre del paquete y 30 días de retención.
 
@@ -393,7 +395,7 @@ Contenido del paquete:
 
 - **Procedencia:** las DLL `DPUruNet.dll`, `DPCtlUruNet.dll`, `DPXUru.dll` y `DPCtlXUru.dll` de `libs/` son los envoltorios .NET del **U.are.U SDK** de **HID Global / DigitalPersona (Crossmatch)**. El RTE nativo y el driver del lector vienen del instalador oficial del fabricante (sección 6.1).
 - **Derechos de redistribución:** el repositorio no contiene ninguna licencia ni permiso del fabricante que autorice redistribuir estas DLL. Por eso **el paquete las excluye**. El manifiesto (`sdkFabricante.archivosRequeridos`) registra el nombre, la versión de ensamblado y el SHA-256 de las DLL usadas al compilar.
-- **Cómo obtenerlas:** se descargan del portal de HID Global o se toman del medio entregado con el lector. Después se instala con `-VendorSdkPath "<carpeta del SDK>"`. `Install-Gym.ps1` copia las DLL a `app/` y el diagnóstico compara su versión y su hash con el manifiesto: una versión de ensamblado distinta da ERROR y un hash distinto con la misma versión da AVISO. Si faltan las DLL, la instalación **falla cerrada**, salvo que se pase `-AllowMissingVendorSdk`. En las actualizaciones se reutilizan las DLL de la versión activa.
+- **Cómo obtenerlas:** se descargan del portal de HID Global o se toman del medio entregado con el lector. Después se instala con `-VendorSdkPath "<carpeta del SDK>"`. `Install-Gym.ps1` copia las DLL a `app.nueva` y valida **antes de migrar o activar** que la **versión de ensamblado y el SHA-256 coincidan exactamente** con el manifiesto (`sdkFabricante.archivosRequeridos`). Cualquier discrepancia o ausencia falla cerrada sin cambios (con `-AllowMissingVendorSdk` se permite únicamente la ausencia, nunca DLL alteradas o de otra versión; el diagnóstico lo marca como `ERROR`). En las actualizaciones se reutilizan y revalidan las DLL de la versión activa.
 - Para incluir las DLL en el paquete en el futuro, el titular debe archivar antes el acuerdo de licencia del U.are.U SDK que lo autorice.
 
 ### 10.3. Configuración por entorno
@@ -403,10 +405,12 @@ Contenido del paquete:
 | Plantilla | Escenario |
 | :--- | :--- |
 | `entorno-monopuesto.psd1` | Recepción todo en uno con SQL Server Express local (`.\SQLEXPRESS01`) y autenticación integrada. |
-| `entorno-red.psd1` | Terminal contra un servidor SQL en la LAN con el login dedicado `GymAppRuntimeUser`. |
-| `entorno-ensayo.psd1` | Ensayo aislado con `(localdb)\MSSQLLocalDB`, igual que la CI. |
+| `entorno-red.psd1` | Terminal contra un servidor SQL en la LAN con el login dedicado `GymAppRuntimeUser` y respaldos en **ruta UNC compartida** (`\\SERVIDOR-GYM\RespaldosGym$`). |
+| `entorno-ensayo.psd1` | Plantilla de referencia para ensayo local aislado (en CI `test-paquete.ps1` crea y destruye automáticamente una instancia LocalDB única por corrida). |
 
-Las plantillas **no admiten secretos**: el instalador rechaza claves que contengan `pass`, `pwd`, `secret` o `token`. En una instalación nueva, el instalador escribe `GymDbConnection` con autenticación integrada contra `ServerInstance` en `Sistema_Gimnasio.exe.config` (y en `BiometricApp.exe.config`, si existe). Con autenticación SQL, la contraseña se escribe a mano en esos archivos (sección 5) y se protegen con NTFS. **En cada actualización y reversión se conservan las `connectionStrings` del puesto.**
+Las plantillas **no admiten secretos**: el instalador y `Build-Package.ps1` rechazan claves que contengan `pass`, `pwd`, `secret` o `token`. En una instalación nueva, el instalador escribe `GymDbConnection` con autenticación integrada contra `ServerInstance` en `Sistema_Gimnasio.exe.config` (y en `BiometricApp.exe.config`, si existe). Con autenticación SQL, la contraseña se escribe a mano en esos archivos (sección 5), se protegen con NTFS y se recomienda cifrar la sección con `aspnet_regiis -pef "connectionStrings"`. **En cada actualización y reversión se conservan las `connectionStrings` del puesto, incluidas las secciones cifradas (`configProtectionProvider`) de forma íntegra sin reemplazarlas nunca por autenticación integrada.**
+
+En **modo red** (instancia SQL remota), `-BackupDirectory` **debe ser una ruta UNC compartida** (`\\servidor\recurso\...`) accesible en lectura y escritura tanto por la cuenta del servicio SQL Server como por el administrador que ejecuta `Install-Gym.ps1` en el puesto, con ACL NTFS y permisos de recurso compartido restringidos (indique `-BackupAllowedPrincipals` / `BackupAllowedPrincipals` con la cuenta autorizada del servicio SQL). El instalador rechaza rutas locales (p. ej. `D:\...`) en modo red y valida mediante hash que SQL Server y el puesto ven exactamente el mismo archivo.
 
 ### 10.4. Instalación nueva
 
@@ -423,14 +427,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Install-Gym.ps1 `
 
 El instalador hace lo siguiente:
 
-1. Verifica el SHA-256 y el tamaño de cada archivo del paquete. Si encuentra un archivo alterado, faltante o no declarado, cancela sin hacer cambios.
-2. Comprueba que .NET Framework 4.8 esté instalado (Release ≥ 528040) y que exista `sqlcmd`.
-3. Si la base no existe, la crea desde `database\SistemaGimnasio.sql`, pero **solo con `-InitializeDatabase`**. Sin esa opción falla cerrada, para no crear una base vacía en una instancia equivocada.
-4. Aplica las migraciones idempotentes en orden. Si se indicó `-AppSqlUser`, aplica `Configure-SqlLeastPrivilege.sql` (rol `[rl_GymAppRuntime]`, sección 4.3).
-5. Copia la aplicación a `<InstallRoot>\app`, incorpora el SDK y escribe la configuración.
-6. Registra la versión, el commit, la arquitectura y las migraciones en `<InstallRoot>\estado\instalacion.json`, y ejecuta la **verificación inicial** (10.7).
+1. Aplica y verifica una **ACL NTFS restringida** en `InstallRoot` (herencia deshabilitada; solo `SYSTEM` y `Administradores` escriben; `BUILTIN\Users` solo lectura y ejecución en `InstallRoot`/`app`/`estado`/`logs`; `staging` solo `SYSTEM` y `Administradores`). Si no puede asegurar la ACL, falla cerrada.
+2. Verifica el archivo `.sha256` publicado del `.zip` **antes de extraer nada** (si falta o no coincide, falla cerrada). En modo directorio (y tras extraer), inventaría todos los archivos con `-Force` (incluidos ocultos) y rechaza cualquier archivo alterado, faltante o no declarado en `manifest.json`.
+3. Comprueba que .NET Framework 4.8 esté instalado (Release ≥ 528040) y que exista `sqlcmd`.
+4. Prepara `app.nueva`, valida **versión y SHA-256 exactos** del SDK DigitalPersona y configura `connectionStrings` **antes de tocar la base de datos**.
+5. Si la base no existe, la crea desde `database\SistemaGimnasio.sql`, pero **solo con `-InitializeDatabase`**. Sin esa opción falla cerrada, para no crear una base vacía en una instancia equivocada.
+6. Aplica las migraciones idempotentes en orden. Si se indicó `-AppSqlUser`, aplica `Configure-SqlLeastPrivilege.sql` (rol `[rl_GymAppRuntime]`, sección 4.3).
+7. Activa `app.nueva` como `app`, revalida la ACL, registra la versión, el commit, la arquitectura y las migraciones en `<InstallRoot>\estado\instalacion.json`, y ejecuta la **verificación inicial** (10.7).
 
-Estructura en el puesto (`InstallRoot`, por defecto `C:\Program Files\SistemaGimnasio`): `app\` (versión activa), `app.anterior\` (versión previa para revertir), `estado\` (estado, manifiestos y registros del puesto) y `logs\` (transcripción de cada ejecución).
+Estructura en el puesto (`InstallRoot`, por defecto `C:\Program Files\SistemaGimnasio`): `app\` (versión activa), `app.anterior\` (versión previa para revertir), `estado\` (estado, manifiestos y registros del puesto), `logs\` (transcripción de cada ejecución) y `staging\` (extracción temporal, solo `SYSTEM` y `Administradores`).
 
 Tras la instalación, dé de alta el primer administrador con [scripts/Initialize-FirstAdmin.ps1](../scripts/Initialize-FirstAdmin.ps1) y arranque la aplicación con la **cuenta de operación** de Windows. Esa cuenta no es administradora y su login SQL solo pertenece a `rl_GymAppRuntime`.
 
@@ -438,25 +443,32 @@ Tras la instalación, dé de alta el primer administrador con [scripts/Initializ
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Install-Gym.ps1 `
-    -PackagePath .\SistemaGimnasio-1.0.1.0-def5678-AnyCPU.zip `
+    -PackagePath .\SistemaGimnasio-1.0.1.0-def5678-AnyCPU-32BitPreferred.zip `
     -BackupDirectory "D:\Respaldos\SistemaGimnasio"
 ```
 
-1. Antes de migrar, toma un **respaldo verificado** invocando [scripts/Backup-Database.ps1](../scripts/Backup-Database.ps1) sin modificarlo (`BACKUP ... WITH CHECKSUM` y `RESTORE VERIFYONLY`). Registra la ruta y el SHA-256 del `.bak` en `respaldoPrevioMigracion` **antes** de migrar. La cuenta del servicio SQL debe poder escribir en `-BackupDirectory`.
-2. Aplica las migraciones. **Si alguna falla**, restaura la base desde ese respaldo, deja la aplicación activa sin tocar, conserva el respaldo que permite revertir la versión activa y termina con código 1.
-3. Prepara la nueva versión en `app.nueva`, con el SDK de la versión activa y su configuración. Después rota las carpetas: `app` pasa a `app.anterior` y `app.nueva` pasa a `app`. Solo se conserva **un nivel** de versión previa.
+1. Antes de tocar la base de datos: valida `.sha256` y manifiesto (`-Force`), asegura ACL de `InstallRoot`, prepara `app.nueva`, valida versión y SHA-256 exactos del SDK, conserva `connectionStrings` (incluida sección cifrada verbatim) y **verifica que la cadena `GymDbConnection` de la aplicación y `-ServerInstance` apunten exactamente a la misma instancia (`@@SERVERNAME`) y base (`SistemaGimnasio`)**; en modo red exige ruta UNC compartida y verifica acceso compartido por hash.
+2. Antes de migrar, toma un **respaldo verificado** invocando [scripts/Backup-Database.ps1](../scripts/Backup-Database.ps1) con `-RequireRestrictedAcl`, `-AllowedAclPrincipals` y `-SkipRetention` (para no borrar copias previas). Registra en `instalacion.json` el archivo, SHA-256, `@@SERVERNAME`, `DatabaseName` e identidad `RESTORE HEADERONLY` (`ServerName`, `DatabaseName`, `BindingID`, `FamilyGUID`) junto a `operacionEnCurso` **antes** de migrar.
+3. Aplica las migraciones y luego activa `app.nueva` (`app` → `app.anterior`, `app.nueva` → `app`). **Si falla una migración o la activación (p. ej. archivo bloqueado)**, el instalador **compensa automáticamente**: restaura la base desde el respaldo previo, devuelve las carpetas anteriores intactas y deja `instalacion.json` coherente en la versión previa. Solo se conserva **un nivel** de versión previa.
 
 Si la versión del paquete ya está activa, el instalador no hace cambios. Use `-Force` para reinstalarla.
 
-### 10.6. Reversión (`-Rollback`)
+### 10.6. Reversión (`-Rollback`) y recuperación de operaciones interrumpidas (`-RecoverOnly`)
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Install-Gym.ps1 -Rollback -BackupDirectory "D:\Respaldos\SistemaGimnasio"
 ```
 
-1. Exige que existan `app.anterior` y la versión previa registrada. Si no, falla cerrada.
-2. Si hay un respaldo previo a la migración **de la versión activa**, primero toma un respaldo de seguridad del estado actual (`ultimoRespaldoSeguridadReversion`). Después comprueba el SHA-256 del respaldo previo y lo restaura con `RESTORE VERIFYONLY` + `RESTORE DATABASE ... WITH REPLACE, CHECKSUM`, en modo `SINGLE_USER WITH ROLLBACK IMMEDIATE`. **Cierre la aplicación en todos los puestos antes de revertir.**
-3. Reactiva `app.anterior` conservando las `connectionStrings` vigentes y registra la reversión en el historial.
+1. Exige que existan `app.anterior`, la versión previa registrada y (salvo `-SkipDatabase` explícito) un `respaldoPrevioMigracion` correspondiente exactamente a la versión activa. Si falta o pertenece a otra versión, **falla cerrada sin cambios**.
+2. **Antes de tomar el respaldo de seguridad o tocar la base:** verifica que el `.bak` requerido existe, su SHA-256 coincide, SQL Server y el puesto ven el mismo archivo, `RESTORE HEADERONLY` coincide con la instancia (`@@SERVERNAME`), base (`SistemaGimnasio`) e identidad (`BindingID`/`FamilyGUID`) destino (rechaza restaurar en otra instancia o en otra base) y supera `RESTORE VERIFYONLY WITH CHECKSUM`. Además prepara `app.restaurando` con las `connectionStrings` vigentes (incluidas secciones cifradas).
+3. Toma un respaldo de seguridad del estado actual con `Backup-Database.ps1 -RequireRestrictedAcl -AllowedAclPrincipals ... -SkipRetention` (sin retención, para no borrar nunca el `.bak` requerido aunque tenga >14 días) y **persiste `ultimoRespaldoSeguridadReversion` y `operacionEnCurso` en `instalacion.json` ANTES de ejecutar `RESTORE`**.
+4. Restaura la base con `SINGLE_USER WITH ROLLBACK IMMEDIATE` → `RESTORE DATABASE ... WITH REPLACE, CHECKSUM, RECOVERY` → `MULTI_USER`, y activa `app.restaurando` como `app`. **Si falla la activación** (p. ej. archivo bloqueado), compensa automáticamente: re-restaura la base desde el respaldo de seguridad, mantiene `app` y `app.anterior` intactas y deja el estado coherente. **Cierre la aplicación en todos los puestos antes de revertir.**
+5. **Recuperación ante interrupción (corte de red tras `SINGLE_USER` o durante `RESTORE`):** si el proceso se interrumpe a medias, `operacionEnCurso` queda persistida en `instalacion.json`. En el siguiente arranque (`Install-Gym.ps1 -RecoverOnly`, `-Rollback` o actualización), el instalador detecta automáticamente la operación pendiente, recupera carpetas si hiciera falta, **re-restaura el respaldo registrado** (incluso si la base quedó en `SINGLE_USER` o `RESTORING`) y devuelve la base a `ONLINE` y `MULTI_USER`. `-DiagnoseOnly` también señala como `ERROR` cualquier operación pendiente sin recuperar.
+
+```powershell
+# Recuperar manualmente una operación interrumpida y verificar el estado del puesto:
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Install-Gym.ps1 -RecoverOnly -ServerInstance .\SQLEXPRESS01
+```
 
 > [!WARNING]
 > Restaurar la base **descarta los cambios hechos después de la actualización**, como cobros, altas y visitas. Esos datos quedan solo en el respaldo de seguridad. Revierta cuanto antes o recupere esos movimientos a mano desde el respaldo de seguridad con un simulacro aislado ([scripts/restore-drill.sql](../scripts/restore-drill.sql), [OPERATIONS.md](OPERATIONS.md)).
@@ -482,12 +494,13 @@ Códigos de salida de `Install-Gym.ps1`: `0` correcto, `1` operación fallida o 
 
 ### 10.8. Ensayo automatizado en CI
 
-[scripts/test-paquete.ps1](../scripts/test-paquete.ps1) se ejecuta en el job `Build Release (Windows)`, después de generar el paquete, contra `(localdb)\MSSQLLocalDB` con `-RequireSql`. Con esa opción no se permite ningún SKIP. El ensayo cubre:
+[scripts/test-paquete.ps1](../scripts/test-paquete.ps1) se ejecuta en el job `Build Release (Windows)`, después de generar el paquete, con `-RequireSql` (sin SKIP). Crea y destruye su propia **instancia LocalDB efímera de nombre único** por corrida (rechaza `MSSQLLocalDB` o cualquier instancia preexistente para no borrar nunca bases del usuario). El ensayo cubre:
 
 - **Migraciones desde la base inicial:** parte del esquema histórico v1 previo a las migraciones ([scripts/fixtures/SistemaGimnasio_v1_inicial.sql](../scripts/fixtures/SistemaGimnasio_v1_inicial.sql)) con datos sintéticos, y de `database/SistemaGimnasio.sql`. Aplica 001..003, comprueba que una segunda ejecución no cambia el esquema ni los datos, que ambas rutas llegan al mismo esquema y que se conservan los datos.
-- **Instalación** en una carpeta temporal. Casos de falla cerrada: base inexistente sin `-InitializeDatabase`, paquete alterado y SDK ausente. Comprueba el registro del puesto, el rol `rl_GymAppRuntime` de la cuenta de operación, la reinstalación con respaldo y un **arranque de humo** de `Sistema_Gimnasio.exe`.
-- **Actualización simulada** a un paquete v2 con un binario y una migración nuevos. Comprueba que se conservan la configuración y la versión previa, y una actualización fallida con restauración automática.
-- **Reversión:** comprueba que la aplicación vuelve a los binarios exactos de la v1 y la base al estado exacto previo a la actualización (huella de esquema y `CHECKSUM_AGG` por tabla). Una segunda reversión falla cerrada.
+- **Integridad, credenciales, SDK y ACL:** rechaza `.exe.config` con credenciales en `Build-Package.ps1`, rechaza `.zip` sin `.sha256` o con hash alterado, rechaza archivos ocultos no declarados en modo directorio (`-Force`), rechaza SDK con versión o SHA-256 distinto antes de tocar SQL, aplica y verifica ACL restringida en `InstallRoot` y rechaza `BackupDirectory` con ACL insegura (`-AllowedAclPrincipals`) o ruta local en modo red.
+- **Instalación y humo:** casos de falla cerrada, registro del puesto, rol `rl_GymAppRuntime`, reinstalación con respaldo real y **arranque de humo** verificando la ventana principal esperada (`Inicio de sesión — Gimnasio Zona Fitness`, handle visible) y la ausencia de diálogos de error.
+- **Actualización, conservación cifrada y compensación:** actualización a v2 conservando `connectionStrings` cifrada (`configProtectionProvider`), verificación de alineación instancia/base, actualización con migración fallida y **fallo inyectado al renombrar (archivo bloqueado)** con compensación completa de base y carpetas.
+- **Reversión y recuperación de interrupción:** rechaza `-Rollback` sin registro válido, con `.bak` alterado (antes de respaldar), o contra otra instancia/base (`RESTORE HEADERONLY`); conserva `.bak` con >14 días de antigüedad gracias a `-SkipRetention`; prueba fallo inyectado al renombrar en `-Rollback` con compensación y **recuperación automática (`-RecoverOnly`) tras interrupción en `SINGLE_USER` y `RESTORING`**; confirma vuelta exacta a binarios v1 y huella de base v1.
 
 Cualquier excepción no controlada cuenta como fallo. El resumen final informa del número de checks.
 

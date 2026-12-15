@@ -243,14 +243,17 @@ El estado de la instalación (versión activa, versión previa, respaldo previo 
 
 | Mensaje | Causa | Solución |
 | :--- | :--- | :--- |
-| `Paquete alterado o incompleto ... SHA-256 no coincide` | El `.zip` se dañó o alguien lo modificó tras generarlo. | Vuelva a descargar el artefacto de la CI y compare el hash con el archivo `.zip.sha256`. |
-| `Faltan DLL del SDK DigitalPersona` | No se indicó `-VendorSdkPath` o la carpeta no contiene las 4 DLL. | Obtenga el SDK por el canal oficial (`vendor-sdk\LEEME.txt`) y repita con `-VendorSdkPath`. |
+| `Paquete alterado o incompleto ... SHA-256 no coincide` / `Falta el archivo de verificación SHA-256` | Falta el `.zip.sha256`, el `.zip` se dañó o hay archivos alterados/ocultos no declarados en el manifiesto. | Descargue juntos el `.zip` y el `.zip.sha256` desde la CI sin añadir ni modificar archivos. |
+| `Validación del SDK DigitalPersona fallida` | Faltan DLL o su versión de ensamblado / SHA-256 no coincide exactamente con `manifest.json`. | Obtenga las DLL oficiales exactas (`vendor-sdk\LEEME.txt`) y repita con `-VendorSdkPath`. |
 | `La base [SistemaGimnasio] no existe` | La instancia es incorrecta o es la primera instalación. | Verifique `-ServerInstance`. Si es la primera instalación, use `-InitializeDatabase`. |
-| `Se requiere -BackupDirectory` | La base ya existe y hace falta un respaldo previo a la migración. | Indique una carpeta en la que pueda escribir la cuenta del servicio SQL (p. ej. `NT Service\MSSQL$SQLEXPRESS01`). |
-| `Backup-Database.ps1 terminó con código ...` | El respaldo o `RESTORE VERIFYONLY` falló; consulte [OPERATIONS.md](OPERATIONS.md). | Corrija los permisos o el espacio de `-BackupDirectory`. No se migró nada. |
-| `Migración fallida; la base se restauró al estado previo` | Una migración lanzó un error. | La base y la aplicación siguen como antes. Revise el error SQL en la transcripción. |
+| `Se requiere -BackupDirectory` / `En modo red ... ruta UNC compartida` | Falta `-BackupDirectory` o se indicó una ruta local en modo red. | En monopuesto use una carpeta NTFS restringida; en modo red use una ruta UNC compartida (`\\servidor\recurso\...`) accesible por SQL y el puesto. |
+| `ERROR DE SEGURIDAD DE DESTINO` / `No se pudo asegurar la ACL restringida` | `InstallRoot` o `-BackupDirectory` tiene permisos amplios (`Everyone`, `Users`, herencia) o falta elevación de Administrador. | Ejecute como Administrador y restrinja las ACL NTFS de `-BackupDirectory` (`-BackupAllowedPrincipals`). |
+| `La cadena GymDbConnection ... apunta a la instancia/base ... distinta` | `Sistema_Gimnasio.exe.config` y `-ServerInstance` apuntan a instancias o bases distintas. | Corrija `-ServerInstance` o la configuración de la app antes de actualizar. |
+| `Backup-Database.ps1 terminó con código ...` | El respaldo, la ACL (`-AllowedAclPrincipals`) o `RESTORE VERIFYONLY` falló; consulte [OPERATIONS.md](OPERATIONS.md). | Corrija los permisos o el espacio de `-BackupDirectory`. No se migró nada. |
+| `Migración fallida` / `Activación fallida; la base y las carpetas fueron compensadas` | Una migración falló o un archivo en `app\` estaba bloqueado al renombrar. | Cierre la aplicación/procesos que usen `app\`, revise la transcripción y reintente; base y app siguen alineadas en la versión previa. |
 | `No se encontró sqlcmd.exe` | Faltan las herramientas de línea de comandos de SQL Server. | Instálelas o indique `-SqlcmdPath`. |
-| `No hay versión previa conservada` | Se pidió `-Rollback` sin `app.anterior` (solo se conserva un nivel). | Reinstale la versión deseada con su paquete. |
+| `No hay versión previa conservada` / `No hay un respaldo previo a la migración registrado` | Se pidió `-Rollback` sin `app.anterior` o sin registro de respaldo correspondiente a la versión activa. | Reinstale la versión deseada con su paquete (o use `-SkipDatabase` solo si busca revertir explícitamente solo los binarios). |
+| `RESTORE HEADERONLY indica ... restauración rechazada` | El `.bak` corresponde a otra instancia SQL (`@@SERVERNAME`) u otra base (`FamilyGUID`/`BindingID`). | Verifique `-ServerInstance` y que el respaldo corresponda a la base destino. |
 
 ### 6.3. Diagnóstico del puesto (`-DiagnoseOnly`)
 
@@ -269,8 +272,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Install-Gym.ps1 -Dia
 | `Migraciones detectadas` | La base no tiene 001..003. Reinstale con el paquete o aplique `database/migrations` en orden. |
 | `Privilegios de la cuenta que ejecuta el diagnóstico` en `AVISO` | Es lo esperado al instalar como DBA. La recepción **nunca** debe operar con esa cuenta. |
 
-### 6.4. Reversión (`-Rollback`)
+### 6.4. Reversión (`-Rollback`) y recuperación tras interrupción (`-RecoverOnly`)
 
 - Cierre la aplicación en todos los puestos antes de revertir: la restauración usa `SINGLE_USER WITH ROLLBACK IMMEDIATE` y desconecta las sesiones abiertas.
-- Si la restauración falla, el script intenta devolver la base a `MULTI_USER` y termina con código 1. La aplicación activa no se rota.
+- Antes de ejecutar `RESTORE`, `Install-Gym.ps1` persiste el respaldo de seguridad (`ultimoRespaldoSeguridadReversion`, creado con `-SkipRetention`) y `operacionEnCurso` en `estado\instalacion.json`.
+- Si falla la activación de carpetas (p. ej. archivo bloqueado), el script compensa automáticamente re-restaurando el respaldo de seguridad y conservando `app` y `app.anterior` en la versión previa.
+- Si el proceso o la red se interrumpen tras `SINGLE_USER` o en medio de `RESTORE` (dejando la base en `SINGLE_USER` o `RESTORING`), `operacionEnCurso` queda registrada. Al ejecutar `Install-Gym.ps1 -RecoverOnly` (o al repetir `-Rollback`/actualización), el instalador detecta automáticamente la operación a medias, re-restaura el respaldo registrado y devuelve la base a `ONLINE` y `MULTI_USER`.
 - Los movimientos registrados después de la actualización solo quedan en el respaldo de seguridad (`ultimoRespaldoSeguridadReversion` en `instalacion.json`). Para recuperarlos, use un simulacro aislado ([scripts/restore-drill.sql](../scripts/restore-drill.sql)) y no restaure sobre producción.
