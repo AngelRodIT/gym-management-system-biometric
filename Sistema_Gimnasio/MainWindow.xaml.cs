@@ -304,13 +304,34 @@ namespace Sistema_Gimnasio
 
         private void acessoButton_Click(object sender, RoutedEventArgs e)
         {
-            EjecutarConPermiso(PermisoOperacion.OperarAcceso, "Abrir sistema de acceso", () =>
+            // SistemaAcceso comprueba el permiso (ServicioAsistencia.ComprobarAperturaVistaAcceso). Si SQL no responde
+            // al revalidar al operador, la vista se abre en modo contingencia (DatosNoDisponibles) en vez de lanzar.
+            try
             {
                 CerrarVentanaAccesoSiAbierta();
                 _ventanaAcceso = new SistemaAcceso();
                 _ventanaAcceso.Closed += (s, args) => _ventanaAcceso = null;
                 _ventanaAcceso.Show();
-            });
+            }
+            catch (AutorizacionException ex)
+            {
+                MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+            catch (Exception ex)
+            {
+                MostrarDatosNoDisponibles("Abrir sistema de acceso", ex);
+            }
+        }
+
+        private static void MostrarDatosNoDisponibles(string contexto, Exception ex)
+        {
+            MessageBox.Show(
+                "No se pudo completar \"" + contexto + "\" porque la base de datos no está disponible.\n\n" +
+                "No admitir automáticamente: aplicar la contingencia en papel (Docs/OPERATIONS.md §6) y avisar al responsable.\n\n" +
+                "Detalle: " + ex.Message,
+                "Datos no disponibles",
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
         }
 
         private void usuariosButton_Click(object sender, RoutedEventArgs e)
@@ -368,6 +389,15 @@ namespace Sistema_Gimnasio
             catch (AutorizacionException ex)
             {
                 MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+            catch (System.Data.SqlClient.SqlException ex)
+            {
+                // La revalidación del operador consulta SQL: si SQL cae, mensaje controlado en lugar de excepción no manejada.
+                MostrarDatosNoDisponibles(contexto, ex);
+            }
+            catch (InvalidOperationException ex)
+            {
+                MostrarDatosNoDisponibles(contexto, ex);
             }
         }
     }

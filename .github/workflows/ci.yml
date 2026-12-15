@@ -156,6 +156,31 @@ jobs:
             exit 1
           }
 
+      - name: Ejecutar pruebas automatizadas de decisión de acceso y asistencia (Issue #9 + SQL LocalDB)
+        id: test_asistencia
+        run: |
+          $sqllocaldb = $null
+          $cmdLocalDb = Get-Command sqllocaldb.exe -ErrorAction SilentlyContinue
+          if ($null -ne $cmdLocalDb) {
+            $sqllocaldb = $cmdLocalDb.Source
+          } else {
+            $foundLocalDb = Get-ChildItem -Path "C:\Program Files\Microsoft SQL Server\*\Tools\Binn\SqlLocalDB.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+            if ($null -ne $foundLocalDb) { $sqllocaldb = $foundLocalDb.FullName }
+          }
+
+          if ($null -ne $sqllocaldb) {
+            & $sqllocaldb start MSSQLLocalDB
+            if ($LASTEXITCODE -ne 0) {
+              & $sqllocaldb create MSSQLLocalDB -s
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-asistencia.ps1 -SqlServerInstance "(localdb)\MSSQLLocalDB" -RequireSql
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Error "SqlLocalDB.exe no encontrado en windows-latest; no se pudo ejecutar la fase SQL en vivo."
+            exit 1
+          }
+
       - name: Simulacro medido de respaldo/restauración en otra instancia LocalDB, tarea programada y ACL (Issue #7)
         id: test_backup_drill
         run: |
@@ -184,6 +209,7 @@ jobs:
           OUTCOME_OPERADORES: ${{ steps.test_operadores_auditoria.outcome }}
           OUTCOME_BACKUP: ${{ steps.test_backup.outcome }}
           OUTCOME_COBRO_IDEMPOTENTE: ${{ steps.test_cobro_idempotente.outcome }}
+          OUTCOME_ASISTENCIA: ${{ steps.test_asistencia.outcome }}
           OUTCOME_BACKUP_DRILL: ${{ steps.test_backup_drill.outcome }}
         run: |
           $summaryLines = @(
@@ -203,6 +229,7 @@ jobs:
             ('| `scripts/test-operadores-auditoria.ps1` | {0} |' -f $env:OUTCOME_OPERADORES),
             ('| `scripts/test-backup.ps1` | {0} |' -f $env:OUTCOME_BACKUP),
             ('| `scripts/test-cobro-idempotente.ps1` | {0} |' -f $env:OUTCOME_COBRO_IDEMPOTENTE),
+            ('| `scripts/test-asistencia.ps1` | {0} |' -f $env:OUTCOME_ASISTENCIA),
             ('| `scripts/test-backup-drill.ps1` (respaldo real, restauración en otra instancia LocalDB, RTO/RPO, tarea programada y ACL) | {0} |' -f $env:OUTCOME_BACKUP_DRILL),
             '',
             '### Comprobaciones NO ejecutables en CI (requieren entorno Windows fuera del runner)',
