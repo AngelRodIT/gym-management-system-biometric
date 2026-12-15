@@ -100,6 +100,30 @@ jobs:
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-socios.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Ejecutar pruebas automatizadas de retiro de planes (Issue #2)
+        id: test_retiro_planes
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-retiro-planes.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Ejecutar pruebas automatizadas de visitas (Issue #5)
+        id: test_visitas
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-visitas.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Ejecutar pruebas automatizadas de ingresos y reportes (Issue #3)
+        id: test_ingresos
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-ingresos-reportes.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Ejecutar pruebas automatizadas de operadores, permisos y auditoría (#10)
+        id: test_operadores_auditoria
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-operadores-auditoria.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Ejecutar pruebas automatizadas de respaldo y auditoría (Issue #7)
         id: test_backup
         run: |
@@ -114,6 +138,10 @@ jobs:
           OUTCOME_PHASE3: ${{ steps.test_phase3.outcome }}
           OUTCOME_PHASE4: ${{ steps.test_phase4.outcome }}
           OUTCOME_SOCIOS: ${{ steps.test_socios.outcome }}
+          OUTCOME_RETIRO_PLANES: ${{ steps.test_retiro_planes.outcome }}
+          OUTCOME_VISITAS: ${{ steps.test_visitas.outcome }}
+          OUTCOME_INGRESOS: ${{ steps.test_ingresos.outcome }}
+          OUTCOME_OPERADORES: ${{ steps.test_operadores_auditoria.outcome }}
           OUTCOME_BACKUP: ${{ steps.test_backup.outcome }}
         run: |
           $summaryLines = @(
@@ -127,6 +155,10 @@ jobs:
             ('| `scripts/test-phase3.ps1` | {0} |' -f $env:OUTCOME_PHASE3),
             ('| `scripts/test-phase4.ps1` | {0} |' -f $env:OUTCOME_PHASE4),
             ('| `scripts/test-socios.ps1` | {0} |' -f $env:OUTCOME_SOCIOS),
+            ('| `scripts/test-retiro-planes.ps1` | {0} |' -f $env:OUTCOME_RETIRO_PLANES),
+            ('| `scripts/test-visitas.ps1` | {0} |' -f $env:OUTCOME_VISITAS),
+            ('| `scripts/test-ingresos-reportes.ps1` | {0} |' -f $env:OUTCOME_INGRESOS),
+            ('| `scripts/test-operadores-auditoria.ps1` | {0} |' -f $env:OUTCOME_OPERADORES),
             ('| `scripts/test-backup.ps1` | {0} |' -f $env:OUTCOME_BACKUP),
             '',
             '### Comprobaciones NO ejecutables en CI (requieren entorno Windows fuera del runner)',

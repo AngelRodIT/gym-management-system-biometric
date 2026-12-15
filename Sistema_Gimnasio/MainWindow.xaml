@@ -9,12 +9,12 @@
         <BooleanToVisibilityConverter x:Key="BoolToVis"/>
     </Window.Resources>
     <!-- Design: C# WPF UI | How to Design Flat Data Table Dashboard in WPF (Customize Datagrid) -->
-    <Border Background="White" CornerRadius="30" 
-            MouseDown= "Border_MouseDown" 
-            MouseLeftButtonDown= "Border_MouseLeftButtonDown" Margin="0,0,0,-6">
+    <Border Background="White" CornerRadius="30"
+            MouseDown="Border_MouseDown"
+            MouseLeftButtonDown="Border_MouseLeftButtonDown" Margin="0,0,0,-6">
         <Grid>
             <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="200" />
+                <ColumnDefinition Width="210" />
                 <ColumnDefinition Width="*" />
             </Grid.ColumnDefinitions>
 
@@ -28,21 +28,52 @@
             <Button Margin="20 28 0 35" Style="{StaticResource topButton}">
                 <Icon:PackIconMaterial Kind="Menu" Width="15" Height="15"/>
             </Button>
-            <!--Panel de Inicio-->
-            <Grid Grid.Column="1" HorizontalAlignment="Right" VerticalAlignment="Top" Height="32" Margin="0,10,10,0">
+            <!--Panel superior: operador actual y controles de ventana-->
+            <Grid Grid.Column="1" HorizontalAlignment="Right" VerticalAlignment="Top" Height="36" Margin="0,10,14,0">
                 <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
                     <ColumnDefinition Width="Auto"/>
                     <ColumnDefinition Width="Auto"/>
                     <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
 
-                <Button x:Name="minimizeButton" Grid.Column="0" Style="{DynamicResource topButton}" Click="minimizeButton_Click">
+                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,14,0">
+                    <Border Background="#EDF2EA" BorderBrush="#465C2E" BorderThickness="1" CornerRadius="12" Padding="10,4" Margin="0,0,8,0">
+                        <TextBlock x:Name="txtOperadorActual"
+                                   Text="Operador"
+                                   Foreground="#282E26"
+                                   FontSize="12"
+                                   FontWeight="SemiBold"/>
+                    </Border>
+                    <Button x:Name="cambiarClaveButton"
+                            ToolTip="Cambiar mi contraseña"
+                            Style="{DynamicResource topButton}"
+                            Margin="0,0,4,0"
+                            Click="cambiarClaveButton_Click">
+                        <Icon:PackIconMaterial Kind="Key" Width="14" Height="14"/>
+                    </Button>
+                    <Button x:Name="bloquearButton"
+                            ToolTip="Bloquear sesión ahora"
+                            Style="{DynamicResource topButton}"
+                            Margin="0,0,4,0"
+                            Click="bloquearButton_Click">
+                        <Icon:PackIconMaterial Kind="Lock" Width="14" Height="14"/>
+                    </Button>
+                    <Button x:Name="cerrarSesionButton"
+                            ToolTip="Cerrar sesión / Cambiar operador"
+                            Style="{DynamicResource topButton}"
+                            Click="cerrarSesionButton_Click">
+                        <Icon:PackIconMaterial Kind="Logout" Width="14" Height="14"/>
+                    </Button>
+                </StackPanel>
+
+                <Button x:Name="minimizeButton" Grid.Column="1" Style="{DynamicResource topButton}" Click="minimizeButton_Click">
                     <Icon:PackIconMaterial Kind="WindowMinimize" Width="15" Height="15"/>
                 </Button>
-                <Button x:Name="maximizingButton" Grid.Column="1" Style="{DynamicResource topButton}" Click="maximizingButton_Click">
+                <Button x:Name="maximizingButton" Grid.Column="2" Style="{DynamicResource topButton}" Click="maximizingButton_Click">
                     <Icon:PackIconMaterial Kind="WindowMaximize" Width="15" Height="15"/>
                 </Button>
-                <Button x:Name="closeButton" Grid.Column="2" Style="{DynamicResource topButton}" Click="closeButton_Click_1">
+                <Button x:Name="closeButton" Grid.Column="3" Style="{DynamicResource topButton}" Click="closeButton_Click_1">
                     <Icon:PackIconMaterial Kind="Close" Width="15" Height="15"/>
                 </Button>
             </Grid>
@@ -63,7 +94,7 @@
                     <TextBlock Text="Gimnasio Zona Fitness" Foreground="White" FontSize="18" FontWeight="SemiBold"
                                DockPanel.Dock="Top" TextAlignment="Center" />
                     <!--Separador del menú-->
-                    <Separator Margin="25" DockPanel.Dock="Top" Height="0.8" Background="#465C2E"/>
+                    <Separator Margin="18" DockPanel.Dock="Top" Height="0.8" Background="#465C2E"/>
                     <!--Botones del menú-->
                     <StackPanel DockPanel.Dock="Top">
                         <Button x:Name="InicioButton" Style="{StaticResource menuButton}" Click="InicioButton_Click">
@@ -109,18 +140,36 @@
                             </StackPanel>
                         </Button>
                     </StackPanel>
-                    <!--Boton Visitas-->
-                    <StackPanel VerticalAlignment="Bottom" DockPanel.Dock="Top">
-                        <Button x:Name="accesoButton"  Style="{StaticResource menuButton}" Click="acessoButton_Click">
+                    <!--Boton Sistema de acceso-->
+                    <StackPanel DockPanel.Dock="Top">
+                        <Button x:Name="accesoButton" Style="{StaticResource menuButton}" Click="acessoButton_Click">
                             <StackPanel Orientation="Horizontal">
                                 <Icon:PackIconMaterial Kind="Application" Style="{StaticResource menuButtonIcon}"/>
                                 <TextBlock Text="Sistema de acceso"/>
                             </StackPanel>
                         </Button>
                     </StackPanel>
+                    <!--Boton Usuarios (solo admin)-->
+                    <StackPanel DockPanel.Dock="Top">
+                        <Button x:Name="usuariosButton" Style="{StaticResource menuButton}" Click="usuariosButton_Click">
+                            <StackPanel Orientation="Horizontal">
+                                <Icon:PackIconMaterial Kind="AccountMultiple" Style="{StaticResource menuButtonIcon}"/>
+                                <TextBlock Text="Usuarios"/>
+                            </StackPanel>
+                        </Button>
+                    </StackPanel>
+                    <!--Boton Auditoria (solo admin)-->
+                    <StackPanel DockPanel.Dock="Top">
+                        <Button x:Name="auditoriaButton" Style="{StaticResource menuButton}" Click="auditoriaButton_Click">
+                            <StackPanel Orientation="Horizontal">
+                                <Icon:PackIconMaterial Kind="FileDocument" Style="{StaticResource menuButtonIcon}"/>
+                                <TextBlock Text="Auditoría"/>
+                            </StackPanel>
+                        </Button>
+                    </StackPanel>
 
                 </DockPanel>
-                
+
             </Border>
             <ContentControl x:Name="MainContent"
                 Grid.Column="1"
@@ -129,6 +178,6 @@
                 HorizontalAlignment="Stretch"
                 VerticalAlignment="Stretch"/>
         </Grid>
-        
+
     </Border>
 </Window>

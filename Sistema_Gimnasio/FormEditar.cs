@@ -4,6 +4,7 @@ using System.Drawing;
 using System.Globalization;
 using System.Windows.Forms;
 using Gym_System.Core;
+using Sistema_Gimnasio.Seguridad;
 
 namespace Sistema_Gimnasio
 {
@@ -45,6 +46,7 @@ namespace Sistema_Gimnasio
             _repositorioFactory = repositorioFactory ?? throw new ArgumentNullException(nameof(repositorioFactory));
 
             InitializeComponent();
+            RegistroFormulariosAbiertos.Registrar(this);
 
             NombreText.TextChanged += (s, e) => ValidarCampoNombreEnVivo();
             TelefonoText.TextChanged += (s, e) => ValidarCampoTelefonoEnVivo();

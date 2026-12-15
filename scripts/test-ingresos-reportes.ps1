@@ -396,9 +396,13 @@ namespace Gym_System.Tests
 
     try {
         [System.IO.File]::WriteAllText($harnessPath, $harnessCode, (New-Object System.Text.UTF8Encoding($false)))
-        $compileOutput = & $cscExe /nologo /target:library `
-            /r:System.dll /r:System.Core.dll /r:System.Data.dll /r:System.Configuration.dll /r:System.Xml.dll `
-            "/out:$tempDll" "$pagosAgregarPath" "$pagosConexionPath" "$harnessPath" 2>&1
+        $seguridadDir = Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core\Seguridad"
+        $segFiles = @()
+        if (Test-Path -LiteralPath $seguridadDir) {
+            $segFiles = Get-ChildItem -LiteralPath $seguridadDir -Filter "*.cs" -File | ForEach-Object { $_.FullName }
+        }
+        $cscArgs = @("/nologo", "/target:library", "/r:System.dll", "/r:System.Core.dll", "/r:System.Data.dll", "/r:System.Configuration.dll", "/r:System.Xml.dll", "/out:$tempDll", "$pagosAgregarPath", "$pagosConexionPath", "$harnessPath") + $segFiles
+        $compileOutput = & $cscExe @cscArgs 2>&1
 
         if (Test-Path -LiteralPath $tempDll) {
             Assert-Check "Compilación Roslyn de Pagos_conexion + harness" $true "Compilado en fresco sin errores ($cscExe)"

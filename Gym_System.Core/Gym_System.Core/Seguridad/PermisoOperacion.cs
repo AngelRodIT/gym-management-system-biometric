@@ -1,0 +1,38 @@
+namespace Gym_System.Core
+{
+    /// <summary>
+    /// Matriz de permisos operativos verificados en la capa Core.
+    /// </summary>
+    public enum PermisoOperacion
+    {
+        // Cobros (recepción y administración)
+        CobrarPlan = 1,
+        CobrarVisita = 2,
+        VerVisitas = 3,
+
+        // Socios (recepción: consulta, alta y edición; administración: también baja)
+        VerSocios = 10,
+        AltaSocio = 11,
+        EditarSocio = 12,
+        EliminarSocio = 13,
+
+        // Acceso (recepción y administración)
+        OperarAcceso = 20,
+        RegistrarExcepcionAcceso = 21,
+
+        // Planes (recepción solo lee planes activos para cobrar; administración gestiona el catálogo)
+        VerPlanesActivos = 30,
+        VerCatalogoPlanes = 31,
+        CrearPlan = 32,
+        EditarPlan = 33,
+        RetirarPlan = 34,
+
+        // Reportes de ingresos (solo administración)
+        VerReportesIngresos = 40,
+
+        // Administración de operadores y auditoría (solo administración)
+        GestionarOperadores = 50,
+        VerAuditoria = 51,
+        ArchivarAuditoria = 52
+    }
+}

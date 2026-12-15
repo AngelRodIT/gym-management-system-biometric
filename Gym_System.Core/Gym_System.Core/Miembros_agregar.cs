@@ -840,6 +840,10 @@ namespace Gym_System.Core
 
             try
             {
+                OperadorAutenticado operador = Autorizacion.Exigir(
+                    PermisoOperacion.AltaSocio,
+                    "Registrar nuevo socio");
+
                 if (_altaConfirmada)
                 {
                     return MiembroGuardadoResultado.AltaYaConfirmada(_miembroConfirmado);
@@ -879,10 +883,27 @@ namespace Gym_System.Core
                 {
                     _repositorio.InsertarMiembro(persona);
                 }
+                catch (AutorizacionException)
+                {
+                    throw;
+                }
                 catch (Exception ex)
                 {
                     string mensajeError = MensajeFalloConfirmacionAlta + " Detalle: " + ex.Message;
                     return MiembroGuardadoResultado.FalloPersistencia(validacion, mensajeError);
+                }
+
+                if (!(_repositorio is Miembro_Conexion) && Auditoria.TieneRepositorioPersonalizado)
+                {
+                    Auditoria.RegistrarInterno(
+                        CategoriaAuditoria.Socio,
+                        OperacionAuditoria.SocioCrear,
+                        entidad: "Miembro",
+                        entidadId: persona.id > 0 ? (long?)persona.id : null,
+                        motivo: null,
+                        detalle: "SocioId=" + persona.id + "; Estado=" + estadoNormalizado,
+                        resultado: ResultadoAuditoria.Exitoso,
+                        operadorExplicito: operador);
                 }
 
                 _altaConfirmada = true;
@@ -912,6 +933,10 @@ namespace Gym_System.Core
 
             try
             {
+                OperadorAutenticado operador = Autorizacion.Exigir(
+                    PermisoOperacion.EditarSocio,
+                    "Editar datos de socio");
+
                 MiembrosValidacionResultado validacion = originales != null
                     ? MiembrosValidador.ValidarDatosEdicion(
                         nombreTexto,
@@ -993,6 +1018,10 @@ namespace Gym_System.Core
                     {
                         _repositorio.ActualizarMiembroCampos(solicitud);
                     }
+                    catch (AutorizacionException)
+                    {
+                        throw;
+                    }
                     catch (Exception ex)
                     {
                         // El estado en SQL para estos campos es ahora ambiguo: si el operador
@@ -1005,6 +1034,19 @@ namespace Gym_System.Core
 
                         string mensajeError = MensajeFalloConfirmacionEdicion + " Detalle: " + ex.Message;
                         return MiembroGuardadoResultado.FalloPersistencia(validacion, mensajeError);
+                    }
+
+                    if (!(_repositorio is Miembro_Conexion) && Auditoria.TieneRepositorioPersonalizado)
+                    {
+                        Auditoria.RegistrarInterno(
+                            CategoriaAuditoria.Socio,
+                            OperacionAuditoria.SocioEditar,
+                            entidad: "Miembro",
+                            entidadId: idUsuario,
+                            motivo: null,
+                            detalle: "SocioId=" + idUsuario + "; EdicionParcial=true",
+                            resultado: ResultadoAuditoria.Exitoso,
+                            operadorExplicito: operador);
                     }
 
                     _nombreConFalloAmbiguo = false;
@@ -1029,10 +1071,27 @@ namespace Gym_System.Core
                 {
                     _repositorio.ActualizarMiembro(miembro);
                 }
+                catch (AutorizacionException)
+                {
+                    throw;
+                }
                 catch (Exception ex)
                 {
                     string mensajeError = MensajeFalloConfirmacionEdicion + " Detalle: " + ex.Message;
                     return MiembroGuardadoResultado.FalloPersistencia(validacion, mensajeError);
+                }
+
+                if (!(_repositorio is Miembro_Conexion) && Auditoria.TieneRepositorioPersonalizado)
+                {
+                    Auditoria.RegistrarInterno(
+                        CategoriaAuditoria.Socio,
+                        OperacionAuditoria.SocioEditar,
+                        entidad: "Miembro",
+                        entidadId: idUsuario,
+                        motivo: null,
+                        detalle: "SocioId=" + idUsuario + "; EdicionCompleta=true",
+                        resultado: ResultadoAuditoria.Exitoso,
+                        operadorExplicito: operador);
                 }
 
                 string confirmacion = "Datos del socio actualizados correctamente: " + miembro.Nombre + ".";

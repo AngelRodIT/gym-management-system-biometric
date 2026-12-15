@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Data;
+using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
 using Gym_System.Core;
@@ -9,10 +10,23 @@ namespace Sistema_Gimnasio.Views
 {
     public partial class MembresiasView : UserControl
     {
+        private long? _idPlanEnEdicion;
+
         public MembresiasView()
         {
             InitializeComponent();
+            AplicarPermisosVista();
             CargarMembresia();
+        }
+
+        private void AplicarPermisosVista()
+        {
+            bool puedeCrearOEditar = Autorizacion.TienePermisoActual(PermisoOperacion.CrearPlan)
+                                     || Autorizacion.TienePermisoActual(PermisoOperacion.EditarPlan);
+            if (addButton != null)
+            {
+                addButton.IsEnabled = puedeCrearOEditar;
+            }
         }
 
         private void retireButton_Click(object sender, RoutedEventArgs e)
@@ -60,6 +74,8 @@ namespace Sistema_Gimnasio.Views
 
             try
             {
+                Autorizacion.Exigir(PermisoOperacion.RetirarPlan, "Retirar plan de membresía");
+
                 Membresias_conexion conexion = new Membresias_conexion();
                 int sociosVigentes = conexion.ContarSociosVigentesPorMembresia(idMembresia);
                 string mensajeConfirmacion = Membresias_conexion.ConstruirMensajeConfirmacionRetiro(nombrePlan, sociosVigentes);
@@ -83,6 +99,7 @@ namespace Sistema_Gimnasio.Views
                             MessageBoxButton.OK,
                             MessageBoxImage.Information
                         );
+                        LimpiarFormularioEdicion();
                         CargarMembresia();
                     }
                     else
@@ -96,6 +113,15 @@ namespace Sistema_Gimnasio.Views
                         CargarMembresia();
                     }
                 }
+            }
+            catch (AutorizacionException ex)
+            {
+                System.Windows.MessageBox.Show(
+                    ex.Message,
+                    "Acceso denegado",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Warning
+                );
             }
             catch (Exception ex)
             {
@@ -124,9 +150,54 @@ namespace Sistema_Gimnasio.Views
 
         private void editButton_Click(object sender, RoutedEventArgs e)
         {
+            try
+            {
+                Autorizacion.Exigir(PermisoOperacion.EditarPlan, "Editar plan de membresía");
+
+                DataRowView selectedRow = (sender as FrameworkElement)?.DataContext as DataRowView
+                                          ?? membershipsDataGrid.SelectedItem as DataRowView;
+
+                if (selectedRow == null || !long.TryParse(selectedRow.Row["id"]?.ToString(), out long idPlan))
+                {
+                    MessageBox.Show("Selecciona un plan válido para editar.", "Aviso", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return;
+                }
+
+                _idPlanEnEdicion = idPlan;
+                txtNombre.Text = selectedRow.Row["Nombre"]?.ToString() ?? string.Empty;
+                txtDuracion.Text = selectedRow.Row["Duracion"]?.ToString() ?? string.Empty;
+                txtPrecio.Text = selectedRow.Row["Precio"] != DBNull.Value
+                    ? Convert.ToDecimal(selectedRow.Row["Precio"]).ToString("0.00", CultureInfo.InvariantCulture)
+                    : string.Empty;
+
+                string unidad = selectedRow.Row["UnidadDuracion"]?.ToString() ?? "Días";
+                for (int i = 0; i < cbUnidadTiempo.Items.Count; i++)
+                {
+                    ComboBoxItem item = cbUnidadTiempo.Items[i] as ComboBoxItem;
+                    if (item != null && string.Equals(item.Content?.ToString(), unidad, StringComparison.OrdinalIgnoreCase))
+                    {
+                        cbUnidadTiempo.SelectedIndex = i;
+                        break;
+                    }
+                }
+
+                MessageBox.Show(
+                    "Plan cargado en el formulario lateral para edición. Modifica los campos y pulsa 'Agregar Membresia' para guardar los cambios.",
+                    "Modo edición de plan",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Information);
+            }
+            catch (AutorizacionException ex)
+            {
+                MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Error al preparar edición del plan: " + ex.Message, "Error", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
         }
 
-        // Botón de agregar membresía
+        // Botón de agregar o guardar edición de membresía
         private void addButton_Click(object sender, RoutedEventArgs e)
         {
             try
@@ -135,33 +206,64 @@ namespace Sistema_Gimnasio.Views
 
                 membresia.Nombre = txtNombre.Text;
 
-                if (!int.TryParse(txtDuracion.Text, out int duracion))
+                if (!int.TryParse(txtDuracion.Text, out int duracion) || duracion <= 0)
                 {
-                    MessageBox.Show("La duración debe ser un número.");
+                    MessageBox.Show("La duración debe ser un número entero mayor a cero.");
                     return;
                 }
                 membresia.Duracion = duracion;
 
-                if (!decimal.TryParse(txtPrecio.Text, out decimal precio))
+                if (!decimal.TryParse(txtPrecio.Text, NumberStyles.Number, CultureInfo.InvariantCulture, out decimal precio)
+                    && !decimal.TryParse(txtPrecio.Text, out precio))
                 {
                     MessageBox.Show("El precio debe ser un número válido.");
                     return;
                 }
                 membresia.Precio = precio;
 
-                // Obtener la unidad de duración desde el ComboBox
-                membresia.UnidadDuracion = ((ComboBoxItem)cbUnidadTiempo.SelectedItem).Content.ToString();
+                ComboBoxItem unidadSeleccionada = cbUnidadTiempo.SelectedItem as ComboBoxItem;
+                membresia.UnidadDuracion = unidadSeleccionada != null ? unidadSeleccionada.Content.ToString() : "Días";
 
                 Membresias_conexion conexion = new Membresias_conexion();
-                conexion.InsertarMembresia(membresia);
-
-                MessageBox.Show("Membresía agregada correctamente.");
-                CargarMembresia();
+                if (_idPlanEnEdicion.HasValue)
+                {
+                    membresia.id = _idPlanEnEdicion.Value;
+                    bool editado = conexion.EditarMembresia(membresia);
+                    if (editado)
+                    {
+                        MessageBox.Show("Membresía actualizada correctamente.", "Éxito", MessageBoxButton.OK, MessageBoxImage.Information);
+                        LimpiarFormularioEdicion();
+                        CargarMembresia();
+                    }
+                    else
+                    {
+                        MessageBox.Show("No se pudo actualizar la membresía seleccionada.", "Aviso", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    }
+                }
+                else
+                {
+                    conexion.InsertarMembresia(membresia);
+                    MessageBox.Show("Membresía agregada correctamente.", "Éxito", MessageBoxButton.OK, MessageBoxImage.Information);
+                    LimpiarFormularioEdicion();
+                    CargarMembresia();
+                }
+            }
+            catch (AutorizacionException ex)
+            {
+                MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
             catch (Exception ex)
             {
-                MessageBox.Show("Error al agregar la membresía: " + ex.Message);
+                MessageBox.Show("Error al guardar la membresía: " + ex.Message, "Error", MessageBoxButton.OK, MessageBoxImage.Error);
             }
+        }
+
+        private void LimpiarFormularioEdicion()
+        {
+            _idPlanEnEdicion = null;
+            txtNombre.Text = string.Empty;
+            txtDuracion.Text = string.Empty;
+            txtPrecio.Text = string.Empty;
         }
 
         private void CargarMembresia()
@@ -181,6 +283,11 @@ namespace Sistema_Gimnasio.Views
                 {
                     System.Windows.MessageBox.Show("La tabla devuelta es null.");
                 }
+            }
+            catch (AutorizacionException ex)
+            {
+                membershipsDataGrid.ItemsSource = null;
+                System.Windows.MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
             catch (Exception ex)
             {

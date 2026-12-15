@@ -5,24 +5,90 @@
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
         xmlns:wf="clr-namespace:System.Windows.Forms;assembly=System.Windows.Forms"
         xmlns:wfi="clr-namespace:System.Windows.Forms.Integration;assembly=WindowsFormsIntegration"
-
         xmlns:local="clr-namespace:Sistema_Gimnasio"
         mc:Ignorable="d"
-        Title="SistemaAcceso" Height="600" Width="542">
-    <Grid Margin="0,0,27,-6" >
-        <Grid.ColumnDefinitions>
-            <ColumnDefinition/>
-        </Grid.ColumnDefinitions>
+        Title="Sistema de Acceso"
+        Height="720"
+        Width="580"
+        WindowStartupLocation="CenterScreen">
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
         <StackPanel Margin="20,20,20,20">
-            <TextBlock Text="Escanee su huella digital" FontSize="20" FontWeight="Bold" Margin="0,0,0,20"/>
-            <!-- Aquí iría la imagen de la huella y detalles -->
-            <Grid>
+            <TextBlock Text="Escanee su huella digital" FontSize="20" FontWeight="Bold" Margin="0,0,0,14"/>
+            <Grid MinHeight="220">
                 <wfi:WindowsFormsHost Name="winFormsHost" />
             </Grid>
-            <TextBlock x:Name="txtNombre" Text="Nombre:  " FontSize="18"/>
+            <TextBlock x:Name="txtNombre" Text="Nombre:  " FontSize="18" Margin="0,8,0,0"/>
             <TextBlock x:Name="txtMembresia" Text="Membresia:  " FontSize="14"/>
             <TextBlock x:Name="txtFechaFin" Text="Fecha Fin:  " FontSize="14"/>
-            <TextBlock x:Name="txtEstado"  FontSize="14" Text="Estado:  "/>
+            <TextBlock x:Name="txtEstado" FontSize="14" Text="Estado:  "/>
+
+            <Separator Margin="0,16,0,14"/>
+
+            <!-- Registro de excepción de acceso con motivo obligatorio -->
+            <Border Background="#F4F6F4" BorderBrush="#D1D5DB" BorderThickness="1" CornerRadius="8" Padding="14">
+                <StackPanel>
+                    <TextBlock Text="Excepción de acceso (motivo obligatorio)"
+                               FontSize="15"
+                               FontWeight="SemiBold"
+                               Foreground="#1F2937"
+                               Margin="0,0,0,6"/>
+                    <TextBlock Text="Registra pases manuales o denegaciones excepcionales atribuidos al operador actual. Nunca se almacenan huellas en auditoría."
+                               FontSize="12"
+                               Foreground="#4B5563"
+                               TextWrapping="Wrap"
+                               Margin="0,0,0,10"/>
+
+                    <Grid Margin="0,0,0,8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="120"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0" Margin="0,0,8,0">
+                            <TextBlock Text="ID Socio (opcional)" FontSize="12" Foreground="#374151"/>
+                            <TextBox x:Name="txtExcepcionSocioId" Height="28" Padding="6,4" Margin="0,3,0,0"/>
+                        </StackPanel>
+                        <StackPanel Grid.Column="1">
+                            <TextBlock Text="Referencia / Nombre (opcional)" FontSize="12" Foreground="#374151"/>
+                            <TextBox x:Name="txtExcepcionReferencia" Height="28" Padding="6,4" MaxLength="100" Margin="0,3,0,0"/>
+                        </StackPanel>
+                    </Grid>
+
+                    <Grid Margin="0,0,0,8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="160"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0" Margin="0,0,8,0">
+                            <TextBlock Text="Decisión" FontSize="12" Foreground="#374151"/>
+                            <ComboBox x:Name="cmbDecisionExcepcion" Height="28" Margin="0,3,0,0" SelectedIndex="0">
+                                <ComboBoxItem Content="PERMITIDO"/>
+                                <ComboBoxItem Content="DENEGADO"/>
+                            </ComboBox>
+                        </StackPanel>
+                        <StackPanel Grid.Column="1">
+                            <TextBlock Text="Motivo (obligatorio, mín. 5 caracteres)" FontSize="12" Foreground="#374151"/>
+                            <TextBox x:Name="txtMotivoExcepcion" Height="28" Padding="6,4" MaxLength="300" Margin="0,3,0,0"/>
+                        </StackPanel>
+                    </Grid>
+
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,4,0,0">
+                        <Button x:Name="btnRegistrarExcepcion"
+                                Content="Registrar excepción"
+                                Background="#465C2E"
+                                Foreground="White"
+                                Padding="14,6"
+                                BorderThickness="0"
+                                Cursor="Hand"
+                                Click="btnRegistrarExcepcion_Click"/>
+                    </StackPanel>
+
+                    <TextBlock x:Name="txtEstadoExcepcion"
+                               FontSize="12"
+                               TextWrapping="Wrap"
+                               Margin="0,8,0,0"
+                               Visibility="Collapsed"/>
+                </StackPanel>
+            </Border>
         </StackPanel>
-    </Grid>
+    </ScrollViewer>
 </Window>
