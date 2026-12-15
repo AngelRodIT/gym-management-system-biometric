@@ -117,14 +117,15 @@ namespace Sistema_Gimnasio
         private void CerrarVentanasSecundariasAbiertas()
         {
             CerrarVentanaAccesoSiAbierta();
+            RegistroFormulariosAbiertos.CerrarTodos();
 
             if (Application.Current == null)
             {
                 return;
             }
 
-            // Cerrar cualquier ventana auxiliar abierta (AuditoriaWindow, UsuariosWindow, CambiarClaveWindow, PagoButWindow, etc.)
-            // para impedir que permanezca visible tras el bloqueo de sesión.
+            // Cerrar cualquier ventana auxiliar WPF abierta (AuditoriaWindow, UsuariosWindow, CambiarClaveWindow, PagoButWindow, etc.)
+            // además de los diálogos WinForms cerrados arriba (FormAgregar, FormEditar), para impedir que permanezcan visibles tras el bloqueo.
             Window[] ventanas = new Window[Application.Current.Windows.Count];
             Application.Current.Windows.CopyTo(ventanas, 0);
             for (int i = 0; i < ventanas.Length; i++)

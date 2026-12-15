@@ -16,6 +16,7 @@ using System.Windows.Navigation;
 using System.Windows.Shapes;
 using Gym_System.Core;
 using Gym_System.Data;
+using Sistema_Gimnasio.Seguridad;
 
 namespace Sistema_Gimnasio.Views
 {
@@ -62,9 +63,16 @@ namespace Sistema_Gimnasio.Views
             try
             {
                 Autorizacion.Exigir(PermisoOperacion.AltaSocio, "Registrar nuevo socio");
-                FormAgregar formAgregar = new FormAgregar();
-                formAgregar.ShowDialog();
-                CargarMiembros();
+                using (FormAgregar formAgregar = new FormAgregar())
+                {
+                    RegistroFormulariosAbiertos.Registrar(formAgregar);
+                    formAgregar.ShowDialog();
+                }
+
+                if (SesionOperador.EstaAutenticado)
+                {
+                    CargarMiembros();
+                }
             }
             catch (AutorizacionException ex)
             {
@@ -122,9 +130,16 @@ namespace Sistema_Gimnasio.Views
                 if (membersDataGrid.SelectedItem is DataRowView selectedRow)
                 {
                     long idUsuario = (long)selectedRow.Row["id"];
-                    FormEditar formEditar = new FormEditar(idUsuario);
-                    formEditar.ShowDialog();
-                    CargarMiembros();
+                    using (FormEditar formEditar = new FormEditar(idUsuario))
+                    {
+                        RegistroFormulariosAbiertos.Registrar(formEditar);
+                        formEditar.ShowDialog();
+                    }
+
+                    if (SesionOperador.EstaAutenticado)
+                    {
+                        CargarMiembros();
+                    }
                 }
                 else
                 {

@@ -306,6 +306,7 @@
   </ItemGroup>
   <ItemGroup>
     <Compile Include="Seguridad\MonitorInactividad.cs" />
+    <Compile Include="Seguridad\RegistroFormulariosAbiertos.cs" />
     <Compile Include="LoginWindow.xaml.cs">
       <DependentUpon>LoginWindow.xaml</DependentUpon>
     </Compile>
