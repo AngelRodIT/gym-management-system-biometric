@@ -412,8 +412,9 @@ namespace Gym_System.Core
         }
 
         /// <summary>
-        /// Registra en dbo.AuditoriaArchivoTrimestral (append-only) la revisión/archivado de un trimestre calendario
-        /// SIN actualizar ni eliminar ningún registro de dbo.AuditoriaOperaciones.
+        /// Registra en dbo.AuditoriaArchivoTrimestral (append-only) un corte de revisión/archivado por trimestre
+        /// hasta el último id/fecha registrados al momento de la revisión, SIN marcar como revisados eventos
+        /// posteriores del mismo trimestre ni actualizar/eliminar registros de dbo.AuditoriaOperaciones.
         /// </summary>
         public static int ArchivarTrimestre(string trimestre, DateTime? ahoraUtc = null)
         {

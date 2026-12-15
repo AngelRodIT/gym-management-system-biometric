@@ -273,13 +273,16 @@ CREATE TABLE dbo.AuditoriaArchivoTrimestral
 
     archivadoPorOperadorId BIGINT NOT NULL,
 
+    hastaAuditoriaId BIGINT NOT NULL,
+
     totalEventosAlArchivar BIGINT NOT NULL,
 
     observacion NVARCHAR(300) NULL,
 
-    CONSTRAINT UQ_AuditoriaArchivoTrimestral_Trimestre UNIQUE (trimestre),
     CONSTRAINT CK_AuditoriaArchivoTrimestral_Trimestre
         CHECK (trimestre LIKE '[0-9][0-9][0-9][0-9]-Q[1-4]'),
+    CONSTRAINT CK_AuditoriaArchivoTrimestral_HastaIdNoNegativo
+        CHECK (hastaAuditoriaId >= 0),
     CONSTRAINT CK_AuditoriaArchivoTrimestral_TotalNoNegativo
         CHECK (totalEventosAlArchivar >= 0),
     CONSTRAINT FK_AuditoriaArchivoTrimestral_Operador
@@ -287,6 +290,10 @@ CREATE TABLE dbo.AuditoriaArchivoTrimestral
         REFERENCES dbo.Operadores(id)
         ON DELETE NO ACTION
 );
+GO
+
+CREATE INDEX IX_AuditoriaArchivoTrimestral_Trimestre_HastaId
+    ON dbo.AuditoriaArchivoTrimestral (trimestre, hastaAuditoriaId ASC, id ASC);
 GO
 
 

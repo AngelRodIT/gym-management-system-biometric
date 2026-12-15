@@ -164,8 +164,16 @@ namespace Gym_System.Core
                         a.archivadoUtc,
                         a.archivadoPorOperadorId
                     FROM dbo.AuditoriaOperaciones AS o
-                    LEFT JOIN dbo.AuditoriaArchivoTrimestral AS a
-                        ON a.trimestre = o.trimestre
+                    OUTER APPLY (
+                        SELECT TOP (1)
+                            a.archivadoUtc,
+                            a.archivadoPorOperadorId
+                        FROM dbo.AuditoriaArchivoTrimestral AS a
+                        WHERE a.trimestre = o.trimestre
+                          AND o.id <= a.hastaAuditoriaId
+                          AND o.fechaUtc <= a.archivadoUtc
+                        ORDER BY a.hastaAuditoriaId ASC, a.id ASC
+                    ) AS a
                     WHERE (@DesdeUtc IS NULL OR o.fechaUtc >= @DesdeUtc)
                       AND (@HastaUtc IS NULL OR o.fechaUtc < @HastaUtc)
                       AND (@Categoria IS NULL OR o.categoria = @Categoria)
@@ -235,8 +243,15 @@ namespace Gym_System.Core
                         SUM(CASE WHEN a.archivadoUtc IS NOT NULL THEN 1 ELSE 0 END) AS archivados,
                         MAX(a.archivadoUtc) AS ultimaFechaArchivadoUtc
                     FROM dbo.AuditoriaOperaciones AS o
-                    LEFT JOIN dbo.AuditoriaArchivoTrimestral AS a
-                        ON a.trimestre = o.trimestre
+                    OUTER APPLY (
+                        SELECT TOP (1)
+                            a.archivadoUtc
+                        FROM dbo.AuditoriaArchivoTrimestral AS a
+                        WHERE a.trimestre = o.trimestre
+                          AND o.id <= a.hastaAuditoriaId
+                          AND o.fechaUtc <= a.archivadoUtc
+                        ORDER BY a.hastaAuditoriaId ASC, a.id ASC
+                    ) AS a
                     GROUP BY o.trimestre
                     ORDER BY o.trimestre DESC";
 
@@ -263,8 +278,9 @@ namespace Gym_System.Core
         }
 
         /// <summary>
-        /// Inserta un registro inmutable en dbo.AuditoriaArchivoTrimestral y su evento de auditoría dentro de una misma transacción.
-        /// Nunca ejecuta UPDATE ni DELETE sobre dbo.AuditoriaOperaciones.
+        /// Inserta un corte inmutable en dbo.AuditoriaArchivoTrimestral (hastaAuditoriaId + archivadoUtc)
+        /// y su evento de auditoría dentro de una misma transacción.
+        /// Nunca marca como revisados eventos posteriores al corte ni ejecuta UPDATE/DELETE sobre dbo.AuditoriaOperaciones.
         /// </summary>
         public int MarcarTrimestreArchivado(string trimestre, long adminOperadorId, DateTime archivadoUtc, EventoAuditoria eventoArchivo)
         {
@@ -281,37 +297,46 @@ namespace Gym_System.Core
                 {
                     try
                     {
-                        const string queryExiste = @"
-                            SELECT COUNT(*)
+                        const string queryUltimoCorte = @"
+                            SELECT ISNULL(MAX(hastaAuditoriaId), 0)
                             FROM dbo.AuditoriaArchivoTrimestral WITH (UPDLOCK, HOLDLOCK)
                             WHERE trimestre = @Trimestre";
 
-                        int yaArchivado;
-                        using (SqlCommand cmdExiste = new SqlCommand(queryExiste, conn, tx))
+                        long ultimoIdArchivado;
+                        using (SqlCommand cmdCorte = new SqlCommand(queryUltimoCorte, conn, tx))
                         {
-                            cmdExiste.Parameters.Add("@Trimestre", SqlDbType.Char, 7).Value = trimestre;
-                            yaArchivado = Convert.ToInt32(cmdExiste.ExecuteScalar());
+                            cmdCorte.Parameters.Add("@Trimestre", SqlDbType.Char, 7).Value = trimestre;
+                            ultimoIdArchivado = Convert.ToInt64(cmdCorte.ExecuteScalar());
                         }
 
-                        if (yaArchivado > 0)
-                        {
-                            tx.Rollback();
-                            return 0;
-                        }
-
-                        const string queryContar = @"
-                            SELECT COUNT_BIG(*)
+                        const string queryPendientes = @"
+                            SELECT
+                                COUNT_BIG(*) AS totalPendientes,
+                                ISNULL(MAX(id), 0) AS maxIdPendiente
                             FROM dbo.AuditoriaOperaciones
-                            WHERE trimestre = @Trimestre";
+                            WHERE trimestre = @Trimestre
+                              AND id > @UltimoIdArchivado
+                              AND fechaUtc <= @ArchivadoUtc
+                              AND operacion <> N'AUDITORIA_ARCHIVAR_TRIMESTRE'";
 
-                        long totalEventos;
-                        using (SqlCommand cmdContar = new SqlCommand(queryContar, conn, tx))
+                        long totalEventos = 0;
+                        long maxIdPendiente = 0;
+                        using (SqlCommand cmdPendientes = new SqlCommand(queryPendientes, conn, tx))
                         {
-                            cmdContar.Parameters.Add("@Trimestre", SqlDbType.Char, 7).Value = trimestre;
-                            totalEventos = Convert.ToInt64(cmdContar.ExecuteScalar());
+                            cmdPendientes.Parameters.Add("@Trimestre", SqlDbType.Char, 7).Value = trimestre;
+                            cmdPendientes.Parameters.Add("@UltimoIdArchivado", SqlDbType.BigInt).Value = ultimoIdArchivado;
+                            cmdPendientes.Parameters.Add("@ArchivadoUtc", SqlDbType.DateTime2).Value = archivadoUtc;
+                            using (SqlDataReader reader = cmdPendientes.ExecuteReader())
+                            {
+                                if (reader.Read())
+                                {
+                                    totalEventos = reader.GetInt64(0);
+                                    maxIdPendiente = reader.GetInt64(1);
+                                }
+                            }
                         }
 
-                        if (totalEventos <= 0)
+                        if (totalEventos <= 0 || maxIdPendiente <= ultimoIdArchivado)
                         {
                             tx.Rollback();
                             return 0;
@@ -323,6 +348,7 @@ namespace Gym_System.Core
                                 trimestre,
                                 archivadoUtc,
                                 archivadoPorOperadorId,
+                                hastaAuditoriaId,
                                 totalEventosAlArchivar,
                                 observacion
                             )
@@ -331,6 +357,7 @@ namespace Gym_System.Core
                                 @Trimestre,
                                 @ArchivadoUtc,
                                 @AdminId,
+                                @HastaAuditoriaId,
                                 @TotalEventos,
                                 @Observacion
                             )";
@@ -340,19 +367,17 @@ namespace Gym_System.Core
                             cmdArchivo.Parameters.Add("@Trimestre", SqlDbType.Char, 7).Value = trimestre;
                             cmdArchivo.Parameters.Add("@ArchivadoUtc", SqlDbType.DateTime2).Value = archivadoUtc;
                             cmdArchivo.Parameters.Add("@AdminId", SqlDbType.BigInt).Value = adminOperadorId;
+                            cmdArchivo.Parameters.Add("@HastaAuditoriaId", SqlDbType.BigInt).Value = maxIdPendiente;
                             cmdArchivo.Parameters.Add("@TotalEventos", SqlDbType.BigInt).Value = totalEventos;
                             cmdArchivo.Parameters.Add("@Observacion", SqlDbType.NVarChar, 300).Value =
-                                "Revisión y archivado trimestral sin borrado automático";
+                                "Revisión y archivado trimestral sin borrado automático (corte por id/fecha)";
                             cmdArchivo.ExecuteNonQuery();
                         }
 
-                        if (eventoArchivo != null)
-                        {
-                            eventoArchivo.Detalle = AuditoriaSanitizador.Sanitizar(
-                                "Trimestre=" + trimestre + "; EventosArchivados=" + totalEventos,
-                                AuditoriaSanitizador.MaxLongitudDetalle);
-                            InsertarInterno(conn, tx, eventoArchivo);
-                        }
+                        eventoArchivo.Detalle = AuditoriaSanitizador.Sanitizar(
+                            "Trimestre=" + trimestre + "; EventosArchivados=" + totalEventos + "; HastaAuditoriaId=" + maxIdPendiente,
+                            AuditoriaSanitizador.MaxLongitudDetalle);
+                        InsertarInterno(conn, tx, eventoArchivo);
 
                         tx.Commit();
                         return totalEventos > int.MaxValue ? int.MaxValue : (int)totalEventos;

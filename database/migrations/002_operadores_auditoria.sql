@@ -142,7 +142,7 @@ BEGIN TRY
             ON dbo.AuditoriaOperaciones (trimestre, categoria, fechaUtc DESC);
     END;
 
-    -- 3. Tabla dbo.AuditoriaArchivoTrimestral (append-only: registra revisiones/archivados trimestrales sin UPDATE/DELETE)
+    -- 3. Tabla dbo.AuditoriaArchivoTrimestral (append-only: registra cortes de revisión/archivado trimestral por hastaAuditoriaId sin UPDATE/DELETE)
     IF OBJECT_ID(N'dbo.AuditoriaArchivoTrimestral', N'U') IS NULL
     BEGIN
         CREATE TABLE dbo.AuditoriaArchivoTrimestral
@@ -152,12 +152,14 @@ BEGIN TRY
             archivadoUtc DATETIME2(0) NOT NULL
                 CONSTRAINT DF_AuditoriaArchivoTrimestral_ArchivadoUtc DEFAULT (SYSUTCDATETIME()),
             archivadoPorOperadorId BIGINT NOT NULL,
+            hastaAuditoriaId BIGINT NOT NULL,
             totalEventosAlArchivar BIGINT NOT NULL,
             observacion NVARCHAR(300) NULL,
 
-            CONSTRAINT UQ_AuditoriaArchivoTrimestral_Trimestre UNIQUE (trimestre),
             CONSTRAINT CK_AuditoriaArchivoTrimestral_Trimestre
                 CHECK (trimestre LIKE '[0-9][0-9][0-9][0-9]-Q[1-4]'),
+            CONSTRAINT CK_AuditoriaArchivoTrimestral_HastaIdNoNegativo
+                CHECK (hastaAuditoriaId >= 0),
             CONSTRAINT CK_AuditoriaArchivoTrimestral_TotalNoNegativo
                 CHECK (totalEventosAlArchivar >= 0),
             CONSTRAINT FK_AuditoriaArchivoTrimestral_Operador
@@ -165,6 +167,49 @@ BEGIN TRY
                 REFERENCES dbo.Operadores(id)
                 ON DELETE NO ACTION
         );
+    END
+    ELSE
+    BEGIN
+        IF COL_LENGTH(N'dbo.AuditoriaArchivoTrimestral', N'hastaAuditoriaId') IS NULL
+        BEGIN
+            ALTER TABLE dbo.AuditoriaArchivoTrimestral
+            ADD hastaAuditoriaId BIGINT NOT NULL
+                CONSTRAINT DF_AuditoriaArchivoTrimestral_HastaId DEFAULT (0);
+        END;
+
+        IF NOT EXISTS (
+            SELECT 1
+            FROM sys.check_constraints
+            WHERE name = N'CK_AuditoriaArchivoTrimestral_HastaIdNoNegativo'
+              AND parent_object_id = OBJECT_ID(N'dbo.AuditoriaArchivoTrimestral')
+        )
+        BEGIN
+            ALTER TABLE dbo.AuditoriaArchivoTrimestral
+            WITH CHECK ADD CONSTRAINT CK_AuditoriaArchivoTrimestral_HastaIdNoNegativo
+            CHECK (hastaAuditoriaId >= 0);
+        END;
+
+        IF EXISTS (
+            SELECT 1
+            FROM sys.key_constraints
+            WHERE name = N'UQ_AuditoriaArchivoTrimestral_Trimestre'
+              AND parent_object_id = OBJECT_ID(N'dbo.AuditoriaArchivoTrimestral')
+        )
+        BEGIN
+            ALTER TABLE dbo.AuditoriaArchivoTrimestral
+            DROP CONSTRAINT UQ_AuditoriaArchivoTrimestral_Trimestre;
+        END;
+    END;
+
+    IF NOT EXISTS (
+        SELECT 1
+        FROM sys.indexes
+        WHERE name = N'IX_AuditoriaArchivoTrimestral_Trimestre_HastaId'
+          AND object_id = OBJECT_ID(N'dbo.AuditoriaArchivoTrimestral')
+    )
+    BEGIN
+        CREATE INDEX IX_AuditoriaArchivoTrimestral_Trimestre_HastaId
+            ON dbo.AuditoriaArchivoTrimestral (trimestre, hastaAuditoriaId ASC, id ASC);
     END;
 
     -- 4. Tabla dbo.ExcepcionesAcceso (excepciones de acceso con motivo obligatorio y ON DELETE SET NULL en miembroId)
