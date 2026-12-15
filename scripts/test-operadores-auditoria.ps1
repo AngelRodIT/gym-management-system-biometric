@@ -174,19 +174,23 @@ Assert-Check "Login antes de MainWindow y mensaje claro ante BD no migrada" (
 ) "App exige LoginWindow antes de MainWindow y LoginWindow informa claramente si falta migración 002"
 
 $registroFormsCsPath = Join-Path $RepoRoot "Sistema_Gimnasio\Seguridad\RegistroFormulariosAbiertos.cs"
+$registroFormsCs = if (Test-Path -LiteralPath $registroFormsCsPath) { Get-Content -LiteralPath $registroFormsCsPath -Raw } else { "" }
 $formAgregarCs = Get-Content -LiteralPath (Join-Path $RepoRoot "Sistema_Gimnasio\FormAgregar.cs") -Raw
 $formEditarCs = Get-Content -LiteralPath (Join-Path $RepoRoot "Sistema_Gimnasio\FormEditar.cs") -Raw
 $visitasViewCs = Get-Content -LiteralPath (Join-Path $RepoRoot "Sistema_Gimnasio\VisitasView.xaml.cs") -Raw
 
-Assert-Check "Bloqueante #3 y Sol r2 #3 (UI): MonitorInactividad no renueva sesión vencida y MainWindow cierra ventanas WPF y diálogos WinForms" (
+Assert-Check "Bloqueante #3, Sol r2 #3 e Issue #30 #2 (UI): MonitorInactividad no renueva sesión vencida, oculta/cierra ShowDialog() y difiere login" (
     ($monitorCs -match 'if\s*\(\s*!SesionOperador\.RegistrarActividad') -and
     ($mainCs -match 'CerrarVentanasSecundariasAbiertas') -and
     ($mainCs -match 'Application\.Current\.Windows') -and
+    ($mainCs -match 'Dispatcher\.BeginInvoke\s*\(') -and
     (Test-Path -LiteralPath $registroFormsCsPath) -and
+    ($registroFormsCs -match 'formulario\.Visible\s*=\s*false') -and
+    ($registroFormsCs -match 'formulario\.Hide\s*\(') -and
     ($mainCs -match 'RegistroFormulariosAbiertos\.CerrarTodos\s*\(') -and
     ($formAgregarCs -match 'RegistroFormulariosAbiertos\.Registrar\s*\(') -and
     ($formEditarCs -match 'RegistroFormulariosAbiertos\.Registrar\s*\(')
-) "MonitorInactividad dispara bloqueo si ya venció y MainWindow cierra ventanas WPF y FormAgregar/FormEditar al bloquear"
+) "MonitorInactividad dispara bloqueo si ya venció; RegistroFormulariosAbiertos oculta/cierra diálogos ShowDialog() y MainWindow difiere LoginWindow con BeginInvoke"
 
 Assert-Check "Sol r2 #4 y #5 (UI): VisitasView conserva formulario ante fallo SQL en autorización y MiembrosView protege ActualizarEstados" (
     ($visitasViewCs -match 'catch\s*\(\s*Exception\s+ex\s*\)') -and
@@ -1218,9 +1222,9 @@ if ($null -ne $compiledAssembly) {
 }
 
 # ---------------------------------------------------------
-# 3. Prueba en tiempo de ejecución de cierre de formularios WinForms (Sol r2 #3)
+# 3. Prueba en tiempo de ejecución de cierre de formularios WinForms modales con ShowDialog() (Sol r2 #3 / Issue #30 #2)
 # ---------------------------------------------------------
-Write-Host "`n--- Sección 3: Cierre de Formularios WinForms al Bloquear (Sol r2 #3) ---" -ForegroundColor Yellow
+Write-Host "`n--- Sección 3: Cierre de Formularios WinForms Modales (ShowDialog) al Bloquear ---" -ForegroundColor Yellow
 
 if ($cscExe -and (Test-Path -LiteralPath $registroFormsCsPath)) {
     $wfTempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("WinFormsLockTests_" + [System.Guid]::NewGuid().ToString("N"))
@@ -1232,6 +1236,7 @@ using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Windows.Forms;
+using System.Windows.Threading;
 using Sistema_Gimnasio.Seguridad;
 
 namespace Gym_System.Tests
@@ -1247,41 +1252,35 @@ namespace Gym_System.Tests
             {
                 try
                 {
-                    Form formAgregarSim = new Form { Text = "FormAgregarSim", ShowInTaskbar = false, Opacity = 0 };
-                    Form formEditarSim = new Form { Text = "FormEditarSim", ShowInTaskbar = false, Opacity = 0 };
-
-                    bool cerradoAgregar = false;
-                    bool cerradoEditar = false;
-                    formAgregarSim.FormClosed += (s, e) => cerradoAgregar = true;
-                    formEditarSim.FormClosed += (s, e) => cerradoEditar = true;
-
-                    RegistroFormulariosAbiertos.Registrar(formAgregarSim);
-                    RegistroFormulariosAbiertos.Registrar(formEditarSim);
-                    formAgregarSim.Show();
-                    formEditarSim.Show();
-
-                    if (RegistroFormulariosAbiertos.CantidadRegistrados != 2)
-                    {
-                        fallos.Add("Se esperaban 2 formularios WinForms registrados y hubo " + RegistroFormulariosAbiertos.CantidadRegistrados + ".");
-                    }
-
-                    int cerrados = RegistroFormulariosAbiertos.CerrarTodos();
-                    Application.DoEvents();
-
-                    if (cerrados < 2 || !cerradoAgregar || !cerradoEditar || RegistroFormulariosAbiertos.CantidadRegistrados != 0)
-                    {
-                        fallos.Add("CerrarTodos no cerró todos los formularios WinForms registrados (cerrados=" + cerrados + ", agregar=" + cerradoAgregar + ", editar=" + cerradoEditar + ", restantes=" + RegistroFormulariosAbiertos.CantidadRegistrados + ").");
-                    }
+                    ProbarModalShowDialog("FormEditarSim", probarLoginDiferido: false, fallos: fallos);
+                    ProbarModalShowDialog("FormAgregarSim", probarLoginDiferido: true, fallos: fallos);
                 }
                 catch (Exception ex)
                 {
                     errorSta = ex;
                 }
+                finally
+                {
+                    try
+                    {
+                        Dispatcher current = Dispatcher.FromThread(Thread.CurrentThread);
+                        if (current != null && !current.HasShutdownStarted && !current.HasShutdownFinished)
+                        {
+                            current.InvokeShutdown();
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
             });
 
             sta.SetApartmentState(ApartmentState.STA);
             sta.Start();
-            sta.Join();
+            if (!sta.Join(15000))
+            {
+                fallos.Add("Timeout (15s) en prueba STA WinForms con ShowDialog().");
+            }
 
             if (errorSta != null)
             {
@@ -1290,22 +1289,125 @@ namespace Gym_System.Tests
 
             return fallos;
         }
+
+        private static void ProbarModalShowDialog(string nombre, bool probarLoginDiferido, List<string> fallos)
+        {
+            using (Form formSim = new Form
+            {
+                Text = nombre,
+                ShowInTaskbar = false,
+                Opacity = 0,
+                StartPosition = FormStartPosition.Manual,
+                Left = -2000,
+                Top = -2000,
+                Width = 200,
+                Height = 120
+            })
+            using (System.Windows.Forms.Timer timerBloqueo = new System.Windows.Forms.Timer { Interval = 50 })
+            using (System.Windows.Forms.Timer timerWatchdog = new System.Windows.Forms.Timer { Interval = 5000 })
+            {
+                bool eraModal = false;
+                bool eraVisibleAntes = false;
+                int registradosAntes = 0;
+                int cerrados = 0;
+                bool visibleDespuesDeCerrar = true;
+                bool cerradoEvento = false;
+                bool showDialogTermino = false;
+                bool loginEjecutado = false;
+                bool showDialogYaTerminoAlAbrirLogin = false;
+                bool visibleAlAbrirLogin = true;
+
+                formSim.FormClosed += (s, e) => cerradoEvento = true;
+                RegistroFormulariosAbiertos.Registrar(formSim);
+
+                timerBloqueo.Tick += (s, e) =>
+                {
+                    timerBloqueo.Stop();
+                    eraModal = formSim.Modal;
+                    eraVisibleAntes = formSim.Visible;
+                    registradosAntes = RegistroFormulariosAbiertos.CantidadRegistrados;
+
+                    cerrados = RegistroFormulariosAbiertos.CerrarTodos();
+                    visibleDespuesDeCerrar = !formSim.IsDisposed && formSim.Visible;
+
+                    if (probarLoginDiferido)
+                    {
+                        Dispatcher.CurrentDispatcher.BeginInvoke(
+                            DispatcherPriority.Normal,
+                            new Action(() =>
+                            {
+                                loginEjecutado = true;
+                                showDialogYaTerminoAlAbrirLogin = showDialogTermino;
+                                visibleAlAbrirLogin = !formSim.IsDisposed && formSim.Visible;
+                            }));
+                    }
+                };
+
+                timerWatchdog.Tick += (s, e) =>
+                {
+                    timerWatchdog.Stop();
+                    if (!formSim.IsDisposed)
+                    {
+                        formSim.DialogResult = DialogResult.Abort;
+                        formSim.Visible = false;
+                        formSim.Close();
+                    }
+                };
+
+                formSim.Shown += (s, e) =>
+                {
+                    timerWatchdog.Start();
+                    timerBloqueo.Start();
+                };
+
+                DialogResult resultado = formSim.ShowDialog();
+                showDialogTermino = true;
+                timerBloqueo.Stop();
+                timerWatchdog.Stop();
+
+                if (probarLoginDiferido)
+                {
+                    DispatcherFrame frame = new DispatcherFrame();
+                    Dispatcher.CurrentDispatcher.BeginInvoke(
+                        DispatcherPriority.Background,
+                        new Action(() => frame.Continue = false));
+                    Dispatcher.PushFrame(frame);
+                }
+
+                if (!eraModal || !eraVisibleAntes || registradosAntes != 1)
+                {
+                    fallos.Add(nombre + ": el diálogo no arrancó modal/visible/registrado (modal=" + eraModal + ", visibleAntes=" + eraVisibleAntes + ", registrados=" + registradosAntes + ").");
+                }
+
+                if (cerrados < 1 || visibleDespuesDeCerrar || resultado != DialogResult.Cancel || !cerradoEvento || RegistroFormulariosAbiertos.CantidadRegistrados != 0)
+                {
+                    fallos.Add(nombre + ": CerrarTodos no ocultó y cerró el diálogo ShowDialog() de inmediato (cerrados=" + cerrados + ", visibleDespues=" + visibleDespuesDeCerrar + ", resultado=" + resultado + ", closed=" + cerradoEvento + ", restantes=" + RegistroFormulariosAbiertos.CantidadRegistrados + ").");
+                }
+
+                if (probarLoginDiferido && (!loginEjecutado || !showDialogYaTerminoAlAbrirLogin || visibleAlAbrirLogin))
+                {
+                    fallos.Add(nombre + ": el login diferido con BeginInvoke no esperó a que ShowDialog() terminara con el formulario oculto (ejecutado=" + loginEjecutado + ", terminoAntes=" + showDialogYaTerminoAlAbrirLogin + ", visibleAlAbrirLogin=" + visibleAlAbrirLogin + ").");
+                }
+            }
+        }
     }
 }
 '@
     try {
+        Add-Type -AssemblyName WindowsBase
+        $windowsBasePath = [System.Windows.Threading.Dispatcher].Assembly.Location
         [System.IO.File]::WriteAllText($wfHarnessPath, $wfCode, (New-Object System.Text.UTF8Encoding($false)))
-        $wfOut = & $cscExe /nologo /target:library "/out:$wfDll" /r:System.dll /r:System.Windows.Forms.dll "$registroFormsCsPath" "$wfHarnessPath" 2>&1
+        $wfOut = & $cscExe /nologo /target:library "/out:$wfDll" /r:System.dll /r:System.Windows.Forms.dll "/r:$windowsBasePath" "$registroFormsCsPath" "$wfHarnessPath" 2>&1
         if (Test-Path -LiteralPath $wfDll) {
             $wfAsm = [System.Reflection.Assembly]::Load([System.IO.File]::ReadAllBytes($wfDll))
             $wfFallos = $wfAsm.GetType("Gym_System.Tests.WinFormsLockRunner").GetMethod("Ejecutar").Invoke($null, $null)
-            Assert-Check "Sol r2 #3: RegistroFormulariosAbiertos cierra diálogos WinForms al bloquear" ($wfFallos.Count -eq 0) `
-                $(if ($wfFallos.Count -eq 0) { "FormAgregar/FormEditar simulados se registraron y cerraron automáticamente con CerrarTodos()" } else { "Fallos: $($wfFallos -join ' | ')" })
+            Assert-Check "Sol r2 #3 / Issue #30 #2: RegistroFormulariosAbiertos oculta y cierra diálogos WinForms ShowDialog() antes del login" ($wfFallos.Count -eq 0) `
+                $(if ($wfFallos.Count -eq 0) { "FormEditar/FormAgregar simulados abiertos con ShowDialog() se ocultaron (Visible=false), devolvieron Cancel y permitieron login diferido con BeginInvoke" } else { "Fallos: $($wfFallos -join ' | ')" })
         } else {
-            Assert-Check "Sol r2 #3: Compilación de RegistroFormulariosAbiertos" $false "Error: $($wfOut -join '; ')"
+            Assert-Check "Sol r2 #3 / Issue #30 #2: Compilación de RegistroFormulariosAbiertos" $false "Error: $($wfOut -join '; ')"
         }
     } catch {
-        Assert-Check "Sol r2 #3: Prueba WinForms RegistroFormulariosAbiertos" $false "Excepción: $($_.Exception.Message)"
+        Assert-Check "Sol r2 #3 / Issue #30 #2: Prueba WinForms ShowDialog() RegistroFormulariosAbiertos" $false "Excepción: $($_.Exception.Message)"
     } finally {
         Remove-Item -LiteralPath $wfTempDir -Recurse -Force -ErrorAction SilentlyContinue
     }

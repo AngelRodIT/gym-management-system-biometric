@@ -152,7 +152,21 @@ namespace Sistema_Gimnasio.Seguridad
                         formulario.DialogResult = DialogResult.Cancel;
                     }
 
-                    formulario.Close();
+                    // Ocultar de inmediato antes de cerrar para que los diálogos abiertos con ShowDialog()
+                    // (FormAgregar/FormEditar) dejen de ser visibles mientras concluye el bucle modal.
+                    formulario.Visible = false;
+                    formulario.Hide();
+
+                    if (!formulario.IsDisposed)
+                    {
+                        formulario.Close();
+                    }
+
+                    if (!formulario.IsDisposed && formulario.Visible)
+                    {
+                        formulario.Visible = false;
+                        formulario.Hide();
+                    }
                 };
 
                 if (formulario.IsHandleCreated && formulario.InvokeRequired)
