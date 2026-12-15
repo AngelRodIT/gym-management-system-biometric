@@ -31,17 +31,19 @@ BEGIN
     RETURN;
 END;
 
-DECLARE @MembresiasAntes BIGINT;
-DECLARE @MiembrosAntes BIGINT;
-DECLARE @PagosAntes BIGINT;
-DECLARE @TotalPagosAntes DECIMAL(18,2);
-
-SELECT @MembresiasAntes = COUNT_BIG(*) FROM dbo.Membresias;
-SELECT @MiembrosAntes = COUNT_BIG(*) FROM dbo.Miembros;
-SELECT @PagosAntes = COUNT_BIG(*), @TotalPagosAntes = ISNULL(SUM(Monto), 0.00) FROM dbo.Pagos;
-
 BEGIN TRY
     BEGIN TRANSACTION;
+
+    -- 0. Capturar conteos y totales base dentro de la transacción (HOLDLOCK) para
+    --    garantizar consistencia ante actividad concurrente sin alterar el resultado en BD existentes.
+    DECLARE @MembresiasAntes BIGINT;
+    DECLARE @MiembrosAntes BIGINT;
+    DECLARE @PagosAntes BIGINT;
+    DECLARE @TotalPagosAntes DECIMAL(18,2);
+
+    SELECT @MembresiasAntes = COUNT_BIG(*) FROM dbo.Membresias WITH (HOLDLOCK);
+    SELECT @MiembrosAntes = COUNT_BIG(*) FROM dbo.Miembros WITH (HOLDLOCK);
+    SELECT @PagosAntes = COUNT_BIG(*), @TotalPagosAntes = ISNULL(SUM(Monto), 0.00) FROM dbo.Pagos WITH (HOLDLOCK);
 
     -- 1. Agregar columna activa (BIT NOT NULL DEFAULT 1) si no existe
     IF COL_LENGTH(N'dbo.Membresias', N'activa') IS NULL
