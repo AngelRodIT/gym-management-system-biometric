@@ -120,35 +120,26 @@ function Get-SqlRows([string]$Instance, [string]$Database, [string]$Sql) {
 }
 
 function Get-SchemaLines([string]$Instance, [string]$Database) {
-    $sql = @"
-SELECT 'COL|' + t.name + '|' + c.name + '|' + ty.name + '|' + CAST(c.max_length AS VARCHAR(10)) + '|' + CAST(c.precision AS VARCHAR(10)) + '|' + CAST(c.scale AS VARCHAR(10)) + '|' + CAST(c.is_nullable AS VARCHAR(1)) + '|' + CAST(c.is_identity AS VARCHAR(1))
-FROM sys.tables t JOIN sys.columns c ON c.object_id = t.object_id JOIN sys.types ty ON ty.user_type_id = c.user_type_id
-WHERE t.is_ms_shipped = 0
-UNION ALL
-SELECT 'FK|' + fk.name + '|' + OBJECT_NAME(fk.parent_object_id) + '|' + OBJECT_NAME(fk.referenced_object_id) + '|' + fk.delete_referential_action_desc
-FROM sys.foreign_keys fk
-UNION ALL
-SELECT 'IX|' + OBJECT_NAME(i.object_id) + '|' + i.name + '|' + CAST(i.is_unique AS VARCHAR(1)) + '|' + ISNULL(i.filter_definition, '')
-FROM sys.indexes i JOIN sys.tables t ON t.object_id = i.object_id
-WHERE i.name IS NOT NULL AND i.is_primary_key = 0 AND t.is_ms_shipped = 0
-UNION ALL
-SELECT 'CK|' + OBJECT_NAME(ck.parent_object_id) + '|' + ck.name
-FROM sys.check_constraints ck
-UNION ALL
-SELECT 'DF|' + OBJECT_NAME(dc.parent_object_id) + '|' + COL_NAME(dc.parent_object_id, dc.parent_column_id) + '|' + dc.definition
-FROM sys.default_constraints dc
-UNION ALL
-SELECT 'OBJ|' + o.type + '|' + SCHEMA_NAME(o.schema_id) + '.' + o.name
-FROM sys.objects o WHERE o.is_ms_shipped = 0 AND o.type IN ('U', 'V', 'P', 'FN', 'IF', 'TF', 'TR');
-"@
-    return ,(@(Get-SqlRows $Instance $Database $sql) | Sort-Object)
+    # Consultas separadas y columnas sueltas (unidas en PowerShell): evita conflictos de collation entre
+    # el catálogo del sistema y la collation por defecto de la base al concatenar en T-SQL.
+    $queries = @(
+        "SELECT 'COL', t.name, c.name, ty.name, c.max_length, c.precision, c.scale, c.is_nullable, c.is_identity FROM sys.tables t JOIN sys.columns c ON c.object_id = t.object_id JOIN sys.types ty ON ty.user_type_id = c.user_type_id WHERE t.is_ms_shipped = 0;",
+        "SELECT 'FK', fk.name, OBJECT_NAME(fk.parent_object_id), OBJECT_NAME(fk.referenced_object_id), fk.delete_referential_action_desc FROM sys.foreign_keys fk;",
+        "SELECT 'IX', OBJECT_NAME(i.object_id), i.name, i.is_unique, ISNULL(i.filter_definition, N'') FROM sys.indexes i JOIN sys.tables t ON t.object_id = i.object_id WHERE i.name IS NOT NULL AND i.is_primary_key = 0 AND t.is_ms_shipped = 0;",
+        "SELECT 'CK', OBJECT_NAME(ck.parent_object_id), ck.name FROM sys.check_constraints ck;",
+        "SELECT 'DF', OBJECT_NAME(dc.parent_object_id), COL_NAME(dc.parent_object_id, dc.parent_column_id), dc.definition FROM sys.default_constraints dc;",
+        "SELECT 'OBJ', o.type, SCHEMA_NAME(o.schema_id), o.name FROM sys.objects o WHERE o.is_ms_shipped = 0 AND o.type IN ('U', 'V', 'P', 'FN', 'IF', 'TF', 'TR');"
+    )
+    $all = New-Object System.Collections.Generic.List[string]
+    foreach ($q in $queries) { foreach ($row in (Get-SqlRows $Instance $Database $q)) { $all.Add($row) } }
+    return ,(@($all) | Sort-Object)
 }
 
 function Get-DataLines([string]$Instance, [string]$Database) {
     $tables = Get-SqlRows $Instance $Database "SELECT QUOTENAME(SCHEMA_NAME(schema_id)) + '.' + QUOTENAME(name) FROM sys.tables WHERE is_ms_shipped = 0 ORDER BY 1;"
     $lines = New-Object System.Collections.Generic.List[string]
     foreach ($t in $tables) {
-        $v = Get-SqlRows $Instance $Database "SELECT CAST(COUNT_BIG(*) AS VARCHAR(20)) + '|' + ISNULL(CAST(CHECKSUM_AGG(BINARY_CHECKSUM(*)) AS VARCHAR(20)), 'null') FROM $t;"
+        $v = Get-SqlRows $Instance $Database "SELECT COUNT_BIG(*), ISNULL(CAST(CHECKSUM_AGG(BINARY_CHECKSUM(*)) AS VARCHAR(20)), 'null') FROM $t;"
         $lines.Add("$t|$($v[0])")
     }
     return ,$lines

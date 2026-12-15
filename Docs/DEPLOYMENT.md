@@ -372,6 +372,9 @@ El script deja en `artifacts/` estos dos archivos (la carpeta está en `.gitigno
 - `SistemaGimnasio-<versión>-<commit>-<arquitectura>.zip`. La versión sale de la etiqueta `vX.Y.Z` del commit, si la hay; si no, de `AssemblyFileVersion` del ejecutable. El script falla si `AssemblyInfo.cs` y el binario no coinciden.
 - `SistemaGimnasio-<...>.zip.sha256`, con el hash del paquete para comprobarlo al copiarlo al puesto.
 
+> [!IMPORTANT]
+> **Arquitectura real del build:** la cabecera PE del `Sistema_Gimnasio.exe` compilado en CI es **`AnyCPU-32BitPreferred`**: MSBuild compila con `/platform:anycpu32bitpreferred` porque el proyecto no fija `Prefer32Bit=false`. Por eso la aplicación se ejecuta como **proceso de 32 bits también en Windows x64** y necesita el **RTE DigitalPersona x86**, con las bibliotecas nativas en `SysWOW64`. El nombre del paquete y el diagnóstico (`bitsProcesoAplicacion`) lo indican. Esto matiza la nota de la sección 6.4: los envoltorios cargan los componentes nativos según la bitness del proceso, que aquí es de 32 bits.
+
 La CI publica ambos archivos como artefacto de cada ejecución, con el nombre del paquete y 30 días de retención.
 
 Contenido del paquete:
