@@ -94,6 +94,12 @@ jobs:
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-phase4.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Ejecutar pruebas automatizadas de socios (Issue #4)
+        id: test_socios
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-socios.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Registrar resumen y comprobaciones fuera del runner
         if: always()
         env:
@@ -101,6 +107,7 @@ jobs:
           OUTCOME_PHASE2: ${{ steps.test_phase2.outcome }}
           OUTCOME_PHASE3: ${{ steps.test_phase3.outcome }}
           OUTCOME_PHASE4: ${{ steps.test_phase4.outcome }}
+          OUTCOME_SOCIOS: ${{ steps.test_socios.outcome }}
         run: |
           $summaryLines = @(
             '## Resumen de Verificación en Windows (`windows-latest`)',
@@ -112,6 +119,7 @@ jobs:
             ('| `scripts/test-phase2.ps1` | {0} |' -f $env:OUTCOME_PHASE2),
             ('| `scripts/test-phase3.ps1` | {0} |' -f $env:OUTCOME_PHASE3),
             ('| `scripts/test-phase4.ps1` | {0} |' -f $env:OUTCOME_PHASE4),
+            ('| `scripts/test-socios.ps1` | {0} |' -f $env:OUTCOME_SOCIOS),
             '',
             '### Comprobaciones NO ejecutables en CI (requieren entorno Windows fuera del runner)',
             '| Comprobación | Motivo de exclusión en CI | Dónde validar |',
