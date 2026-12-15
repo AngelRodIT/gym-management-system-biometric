@@ -421,7 +421,7 @@ CREATE TABLE dbo.Asistencias
         CONSTRAINT DF_Asistencias_FechaUtc
         DEFAULT (SYSUTCDATETIME()),
 
-    Origen NVARCHAR(10) NOT NULL,
+    Origen NVARCHAR(20) NOT NULL,
 
     OperadorId BIGINT NULL,
 

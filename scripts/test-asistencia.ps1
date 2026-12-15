@@ -262,6 +262,8 @@ try {
         ($schemaText -match "N'HUELLA',\s*N'MANUAL',\s*N'CONTINGENCIA'") -and
         ($mig004Text -match "N''HUELLA'',\s*N''MANUAL'',\s*N''CONTINGENCIA''") -and
         ($schemaText -match 'FechaRegistroUtc\s+DATETIME2') -and
+        ($schemaText -match 'Origen\s+NVARCHAR\s*\(\s*20\s*\)') -and
+        ($asistenciaText -match '"@Origen",\s*SqlDbType\.NVarChar,\s*20') -and
         ($mig004Text -match "COL_LENGTH\s*\(\s*N'dbo\.Asistencias'\s*,\s*N'FechaRegistroUtc'\s*\)\s+IS\s+NULL")
     ) "RegistrarCargaContingencia: CONTINGENCIA en esquema y 004 (idempotente sobre tablas previas), FechaRegistroUtc y deduplicación alrededor de la hora declarada"
 
@@ -1023,6 +1025,8 @@ namespace Gym_System.Tests
 
                 Ejecutar(resultados, "SQL: el día de la regla lo define ZonaHorariaGimnasio cuando difiere del servidor", () =>
                 {
+                  using (SesionOperador.UsarContextoTemporal(opRecep, relojUtc))
+                  {
                     DateTime utcServidor;
                     DateTime hoyServidor;
                     using (SqlConnection conn = new SqlConnection(adminCs))
@@ -1062,6 +1066,7 @@ namespace Gym_System.Tests
                     ResultadoAcceso rs = puestoA.RegistrarPorHuella(id);
                     if (rs.Decision.Estado != EstadoDecisionAcceso.Admitir || !rs.AsistenciaRegistrada)
                         throw new Exception("Sin zona (día del servidor) se esperaba Admitir: " + rs.Decision.Estado);
+                  }
                 });
 
                 Ejecutar(resultados, "SQL: apertura de la vista con el validador real de operadores (dbo.Operadores) con SQL disponible", () =>
@@ -1484,6 +1489,29 @@ SELECT @ok;
 "@
                 $chkOk = ([int](Invoke-SqlScalar -Connection $cleanConn -Sql $chkSql) -eq 3)
                 Assert-Check "SQL: CHECKs rechazan manual sin operador/motivo y origen inválido; defaults usan hora del servidor" $chkOk "CK_Asistencias_ManualConOperador, CK_Asistencias_Origen y DEFAULT SYSDATETIME/SYSUTCDATETIME"
+
+                # Tabla de una versión previa de 004 (Origen NVARCHAR(10), sin CONTINGENCIA ni FechaRegistroUtc): la 004 actual la amplía.
+                [void](Invoke-SqlScalar -Connection $cleanConn -Sql @"
+DROP TABLE dbo.Asistencias;
+CREATE TABLE dbo.Asistencias (id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY, IdMiembro BIGINT NULL, FechaHora DATETIME2(3) NOT NULL DEFAULT SYSDATETIME(), FechaUtc DATETIME2(3) NOT NULL DEFAULT SYSUTCDATETIME(),
+    Origen NVARCHAR(10) NOT NULL, OperadorId BIGINT NULL, OperadorUsuario NVARCHAR(50) NULL, Motivo NVARCHAR(300) NULL, NombreSocioHistorico NVARCHAR(100) NOT NULL,
+    CONSTRAINT CK_Asistencias_Origen CHECK (Origen IN (N'HUELLA', N'MANUAL')),
+    CONSTRAINT CK_Asistencias_ManualConOperador CHECK (Origen <> N'MANUAL' OR (OperadorId IS NOT NULL AND Motivo IS NOT NULL)),
+    CONSTRAINT FK_Asistencias_Miembro FOREIGN KEY (IdMiembro) REFERENCES dbo.Miembros(id) ON DELETE SET NULL);
+INSERT INTO dbo.Asistencias (Origen, NombreSocioHistorico) VALUES (N'HUELLA', N'Entrada previa');
+"@)
+                Invoke-SqlBatches -Connection $cleanConn -SqlScript $mig004Text
+                $upgradeOk = ([int](Invoke-SqlScalar -Connection $cleanConn -Sql @"
+SET NOCOUNT ON;
+DECLARE @ok INT = 0;
+IF COL_LENGTH(N'dbo.Asistencias', N'Origen') = 40 AND COL_LENGTH(N'dbo.Asistencias', N'FechaRegistroUtc') IS NOT NULL AND (SELECT COUNT(*) FROM dbo.Asistencias) = 1 SET @ok += 1;
+DECLARE @op BIGINT = (SELECT TOP 1 id FROM dbo.Operadores);
+IF @op IS NULL BEGIN INSERT INTO dbo.Operadores (usuario, nombreCompleto, rol, claveHash, claveSal) VALUES (N'admin.upg', N'Admin Upgrade', N'admin', N'H', N'S'); SET @op = SCOPE_IDENTITY(); END;
+BEGIN TRY INSERT INTO dbo.Asistencias (Origen, OperadorId, OperadorUsuario, Motivo, NombreSocioHistorico) VALUES (N'CONTINGENCIA', @op, N'admin.upg', N'Hoja de contingencia 1', N'Socio Upg'); SET @ok += 1; END TRY BEGIN CATCH END CATCH;
+BEGIN TRY INSERT INTO dbo.Asistencias (Origen, NombreSocioHistorico) VALUES (N'CONTINGENCIA', N'Sin operador'); END TRY BEGIN CATCH IF ERROR_NUMBER() = 547 SET @ok += 1; END CATCH;
+SELECT @ok;
+"@) -eq 3)
+                Assert-Check "SQL: 004 sobre una versión previa de la tabla amplía Origen a NVARCHAR(20), añade FechaRegistroUtc y CHECKs con CONTINGENCIA" $upgradeOk "Conserva filas; CONTINGENCIA con operador y motivo se acepta, sin operador se rechaza"
 
                 [void](Invoke-SqlScalar -Connection $cleanConn -Sql "CREATE ROLE [rl_GymAppRuntime]; DROP TABLE dbo.Asistencias;")
                 Invoke-SqlBatches -Connection $cleanConn -SqlScript $mig004Text

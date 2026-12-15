@@ -638,7 +638,7 @@ namespace Gym_System.Core
                 cmd.Parameters.Add("@IdMiembro", SqlDbType.BigInt).Value = solicitud.IdMiembro;
                 cmd.Parameters.Add("@FechaHora", SqlDbType.DateTime2).Value = fechaLocal;
                 cmd.Parameters.Add("@FechaUtc", SqlDbType.DateTime2).Value = fechaUtc;
-                cmd.Parameters.Add("@Origen", SqlDbType.NVarChar, 10).Value = solicitud.Origen;
+                cmd.Parameters.Add("@Origen", SqlDbType.NVarChar, 20).Value = solicitud.Origen;
                 cmd.Parameters.Add("@OperadorId", SqlDbType.BigInt).Value =
                     solicitud.Operador != null ? (object)solicitud.Operador.Id : DBNull.Value;
                 cmd.Parameters.Add("@OperadorUsuario", SqlDbType.NVarChar, 50).Value =

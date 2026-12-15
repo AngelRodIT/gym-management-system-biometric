@@ -56,7 +56,7 @@ BEGIN TRY
                     CONSTRAINT DF_Asistencias_FechaHora DEFAULT (SYSDATETIME()),
                 FechaUtc DATETIME2(3) NOT NULL
                     CONSTRAINT DF_Asistencias_FechaUtc DEFAULT (SYSUTCDATETIME()),
-                Origen NVARCHAR(10) NOT NULL,
+                Origen NVARCHAR(20) NOT NULL,
                 OperadorId BIGINT NULL,
                 OperadorUsuario NVARCHAR(50) NULL,
                 Motivo NVARCHAR(300) NULL,
@@ -94,6 +94,16 @@ BEGIN TRY
             ADD FechaRegistroUtc DATETIME2(3) NOT NULL
                 CONSTRAINT DF_Asistencias_FechaRegistroUtc DEFAULT (SYSUTCDATETIME());
         ';
+    END;
+
+    -- Origen debe admitir 'CONTINGENCIA' (12 caracteres): ampliar a NVARCHAR(20) quitando antes los CHECK que dependen de la columna.
+    IF COL_LENGTH(N'dbo.Asistencias', N'Origen') IS NOT NULL AND COL_LENGTH(N'dbo.Asistencias', N'Origen') < 40
+    BEGIN
+        IF OBJECT_ID(N'dbo.CK_Asistencias_Origen', N'C') IS NOT NULL
+            EXEC sp_executesql N'ALTER TABLE dbo.Asistencias DROP CONSTRAINT CK_Asistencias_Origen;';
+        IF OBJECT_ID(N'dbo.CK_Asistencias_ManualConOperador', N'C') IS NOT NULL
+            EXEC sp_executesql N'ALTER TABLE dbo.Asistencias DROP CONSTRAINT CK_Asistencias_ManualConOperador;';
+        EXEC sp_executesql N'ALTER TABLE dbo.Asistencias ALTER COLUMN Origen NVARCHAR(20) NOT NULL;';
     END;
 
     IF EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = N'CK_Asistencias_Origen' AND parent_object_id = OBJECT_ID(N'dbo.Asistencias') AND definition NOT LIKE N'%CONTINGENCIA%')
