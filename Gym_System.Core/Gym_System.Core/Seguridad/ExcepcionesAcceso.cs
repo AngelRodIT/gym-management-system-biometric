@@ -40,7 +40,7 @@ namespace Gym_System.Core
         public string OperadorUsuario { get; set; }
     }
 
-    public interface IRepositorioExcepcionesAcceso
+    internal interface IRepositorioExcepcionesAcceso
     {
         long Insertar(ExcepcionAccesoRegistro registro, EventoAuditoria eventoAuditoria = null);
         List<ExcepcionAccesoRegistro> ObtenerRecientes(int limite);
@@ -49,8 +49,9 @@ namespace Gym_System.Core
     /// <summary>
     /// Persistencia SQL Server de excepciones de acceso con motivo registrado (dbo.ExcepcionesAcceso)
     /// y auditoría atómica dentro de la misma transacción.
+    /// Es internal para exigir el paso por ServicioExcepcionesAcceso (permiso + sanitización + auditoría).
     /// </summary>
-    public sealed class ExcepcionesAcceso_conexion : IRepositorioExcepcionesAcceso
+    internal sealed class ExcepcionesAcceso_conexion : IRepositorioExcepcionesAcceso
     {
         private readonly string connectionString;
 
@@ -77,9 +78,16 @@ namespace Gym_System.Core
 
         public long Insertar(ExcepcionAccesoRegistro registro, EventoAuditoria eventoAuditoria = null)
         {
+            Autorizacion.Exigir(PermisoOperacion.RegistrarExcepcionAcceso, "Registrar excepción de acceso");
+
             if (registro == null)
             {
                 throw new ArgumentNullException(nameof(registro));
+            }
+
+            if (eventoAuditoria == null)
+            {
+                throw new ArgumentNullException(nameof(eventoAuditoria), "Registrar excepción de acceso exige evento de auditoría atómico.");
             }
 
             using (SqlConnection conn = new SqlConnection(connectionString))
@@ -155,6 +163,8 @@ namespace Gym_System.Core
 
         public List<ExcepcionAccesoRegistro> ObtenerRecientes(int limite)
         {
+            Autorizacion.Exigir(PermisoOperacion.OperarAcceso, "Consultar excepciones de acceso recientes");
+
             List<ExcepcionAccesoRegistro> lista = new List<ExcepcionAccesoRegistro>();
 
             using (SqlConnection conn = new SqlConnection(connectionString))
@@ -217,7 +227,7 @@ namespace Gym_System.Core
         {
         }
 
-        public ServicioExcepcionesAcceso(IRepositorioExcepcionesAcceso repositorio)
+        internal ServicioExcepcionesAcceso(IRepositorioExcepcionesAcceso repositorio)
         {
             if (repositorio == null)
             {

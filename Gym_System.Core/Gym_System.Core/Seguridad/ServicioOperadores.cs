@@ -167,7 +167,7 @@ namespace Gym_System.Core
         {
         }
 
-        public ServicioOperadores(IRepositorioOperadores repositorio, ControlIntentosLogin controlIntentos = null)
+        internal ServicioOperadores(IRepositorioOperadores repositorio, ControlIntentosLogin controlIntentos = null)
         {
             if (repositorio == null)
             {

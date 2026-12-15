@@ -6,7 +6,7 @@ using System.Data.SqlClient;
 
 namespace Gym_System.Core
 {
-    public interface IRepositorioOperadores
+    internal interface IRepositorioOperadores
     {
         OperadorCredencialRegistro ObtenerPorUsuario(string usuarioNormalizado);
         OperadorResumen ObtenerPorId(long id);
@@ -43,10 +43,11 @@ namespace Gym_System.Core
 
     /// <summary>
     /// Persistencia SQL Server de cuentas de operador (dbo.Operadores).
+    /// Es internal para impedir que código externo eluda ServicioOperadores, autorización o auditoría atómica.
     /// Ejecuta escrituras junto con su evento de auditoría dentro de una misma transacción y serializa
     /// la protección del último administrador activo con UPDLOCK/HOLDLOCK.
     /// </summary>
-    public sealed class Operadores_conexion : IRepositorioOperadores
+    internal sealed class Operadores_conexion : IRepositorioOperadores
     {
         private const string MensajeEsquemaNoMigrado =
             "La base de datos no tiene aplicada la migración de operadores y auditoría (002). " +
@@ -195,6 +196,8 @@ namespace Gym_System.Core
 
         public List<OperadorResumen> ListarTodos()
         {
+            Autorizacion.Exigir(PermisoOperacion.GestionarOperadores, "Listar cuentas de operador");
+
             List<OperadorResumen> lista = new List<OperadorResumen>();
 
             try
@@ -307,6 +310,12 @@ namespace Gym_System.Core
             DateTime ahoraUtc,
             EventoAuditoria eventoAuditoria = null)
         {
+            Autorizacion.Exigir(PermisoOperacion.GestionarOperadores, "Crear cuenta de operador");
+            if (eventoAuditoria == null)
+            {
+                throw new ArgumentNullException(nameof(eventoAuditoria), "Crear operador exige evento de auditoría atómico.");
+            }
+
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
                 conn.Open();
@@ -401,6 +410,12 @@ namespace Gym_System.Core
             DateTime ahoraUtc,
             EventoAuditoria eventoAuditoria = null)
         {
+            Autorizacion.Exigir(PermisoOperacion.GestionarOperadores, "Editar cuenta de operador");
+            if (eventoAuditoria == null)
+            {
+                throw new ArgumentNullException(nameof(eventoAuditoria), "Editar operador exige evento de auditoría atómico.");
+            }
+
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
                 conn.Open();
@@ -511,6 +526,17 @@ namespace Gym_System.Core
             DateTime ahoraUtc,
             EventoAuditoria eventoAuditoria = null)
         {
+            OperadorAutenticado actual = Autorizacion.ExigirAutenticado("Actualizar contraseña de operador");
+            if (actual.Id != id || requiereCambioClave)
+            {
+                Autorizacion.Exigir(PermisoOperacion.GestionarOperadores, "Restablecer contraseña de operador");
+            }
+
+            if (eventoAuditoria == null)
+            {
+                throw new ArgumentNullException(nameof(eventoAuditoria), "Actualizar contraseña exige evento de auditoría atómico.");
+            }
+
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
                 conn.Open();

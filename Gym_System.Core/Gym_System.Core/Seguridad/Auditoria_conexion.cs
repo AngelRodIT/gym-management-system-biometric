@@ -8,9 +8,10 @@ namespace Gym_System.Core
 {
     /// <summary>
     /// Persistencia SQL Server estrictamente append-only para dbo.AuditoriaOperaciones y dbo.AuditoriaArchivoTrimestral.
+    /// Es internal para impedir consultas o inserciones eludiendo la autorización de Auditoria.
     /// No ejecuta UPDATE ni DELETE sobre ninguna tabla de auditoría.
     /// </summary>
-    public sealed class Auditoria_conexion : IRepositorioAuditoria
+    internal sealed class Auditoria_conexion : IRepositorioAuditoria
     {
         private readonly string connectionString;
 
@@ -138,6 +139,8 @@ namespace Gym_System.Core
             bool incluirArchivados,
             int limite)
         {
+            Autorizacion.Exigir(PermisoOperacion.VerAuditoria, "Consultar auditoría de operaciones");
+
             List<EventoAuditoria> eventos = new List<EventoAuditoria>();
 
             using (SqlConnection conn = new SqlConnection(connectionString))
@@ -217,6 +220,8 @@ namespace Gym_System.Core
 
         public List<ResumenTrimestreAuditoria> ObtenerResumenTrimestral()
         {
+            Autorizacion.Exigir(PermisoOperacion.VerAuditoria, "Consultar resumen trimestral de auditoría");
+
             List<ResumenTrimestreAuditoria> resumen = new List<ResumenTrimestreAuditoria>();
 
             using (SqlConnection conn = new SqlConnection(connectionString))
@@ -263,6 +268,12 @@ namespace Gym_System.Core
         /// </summary>
         public int MarcarTrimestreArchivado(string trimestre, long adminOperadorId, DateTime archivadoUtc, EventoAuditoria eventoArchivo)
         {
+            Autorizacion.Exigir(PermisoOperacion.ArchivarAuditoria, "Archivar trimestre de auditoría");
+            if (eventoArchivo == null)
+            {
+                throw new ArgumentNullException(nameof(eventoArchivo), "El archivo trimestral exige evento de auditoría atómico.");
+            }
+
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
                 conn.Open();

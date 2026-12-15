@@ -89,9 +89,9 @@ namespace Gym_System.Core
     }
 
     /// <summary>
-    /// Contrato de persistencia de auditoría estrictamente append-only (solo inserción y lectura; sin UPDATE ni DELETE).
+    /// Contrato interno de persistencia de auditoría estrictamente append-only (solo inserción y lectura; sin UPDATE ni DELETE).
     /// </summary>
-    public interface IRepositorioAuditoria
+    internal interface IRepositorioAuditoria
     {
         long Insertar(EventoAuditoria evento);
 
@@ -191,7 +191,7 @@ namespace Gym_System.Core
         private static readonly object _sync = new object();
         private static IRepositorioAuditoria _repositorio;
 
-        public static void ConfigurarRepositorio(IRepositorioAuditoria repositorio)
+        internal static void ConfigurarRepositorio(IRepositorioAuditoria repositorio)
         {
             if (repositorio == null)
             {
@@ -204,7 +204,7 @@ namespace Gym_System.Core
             }
         }
 
-        public static void RestablecerRepositorioPorDefecto()
+        internal static void RestablecerRepositorioPorDefecto()
         {
             lock (_sync)
             {
