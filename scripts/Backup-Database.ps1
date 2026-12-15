@@ -159,27 +159,72 @@ function Resolve-BackupAbsolutePath {
         throw "La ruta proporcionada está vacía."
     }
 
-    $provider = $null
-    $drive = $null
-    $providerPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath(
-        $trimmed,
-        [ref]$provider,
-        [ref]$drive
-    )
-
-    if ($null -eq $provider -or $provider.Name -ne "FileSystem") {
-        $provName = if ($null -ne $provider) { $provider.Name } else { "desconocido" }
-        throw "La ruta '$Path' no pertenece al proveedor FileSystem (proveedor: $provName)."
+    $fsLocation = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation
+    $fsBase = if ($null -ne $fsLocation -and -not [string]::IsNullOrWhiteSpace($fsLocation.ProviderPath)) {
+        $fsLocation.ProviderPath
+    } else {
+        $null
     }
 
-    if ([string]::IsNullOrWhiteSpace($providerPath)) {
-        throw "No se pudo resolver la ruta '$Path' a una ruta del sistema de archivos."
+    $isProviderQualified = $ExecutionContext.SessionState.Path.IsProviderQualified($trimmed)
+    $hasExplicitDrive = (-not $isProviderQualified) -and ($trimmed -match '^[^\\/:]+:')
+
+    if ($isProviderQualified -or $hasExplicitDrive) {
+        $provider = $null
+        $drive = $null
+        $providerPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath(
+            $trimmed,
+            [ref]$provider,
+            [ref]$drive
+        )
+
+        if ($null -eq $provider -or $provider.Name -ne "FileSystem") {
+            $provName = if ($null -ne $provider) { $provider.Name } else { "desconocido" }
+            throw "La ruta '$Path' no pertenece al proveedor FileSystem (proveedor: $provName)."
+        }
+
+        if ([string]::IsNullOrWhiteSpace($providerPath)) {
+            throw "No se pudo resolver la ruta '$Path' a una ruta del sistema de archivos."
+        }
+
+        # Si un prefijo explícito FileSystem:: acompaña una ruta relativa (p. ej. FileSystem::.\backup.log),
+        # raíz relativa (\backup.log) o relativa de unidad (FileSystem::C:rel), resolver contra FileSystem actual.
+        if (-not [System.IO.Path]::IsPathRooted($providerPath)) {
+            if ([string]::IsNullOrWhiteSpace($fsBase)) {
+                throw "No se pudo determinar la ubicación actual del proveedor FileSystem para resolver la ruta '$Path'."
+            }
+            $providerPath = [System.IO.Path]::Combine($fsBase, $providerPath)
+        } elseif ($providerPath -match '^[\\/](?![\\/])') {
+            if ([string]::IsNullOrWhiteSpace($fsBase)) {
+                throw "No se pudo determinar la ubicación actual del proveedor FileSystem para resolver la ruta '$Path'."
+            }
+            $fsRoot = [System.IO.Path]::GetPathRoot($fsBase)
+            $providerPath = [System.IO.Path]::Combine($fsRoot, $providerPath.TrimStart('\', '/'))
+        } elseif ($providerPath -match '^[A-Za-z]:(?![\\/])') {
+            $providerPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($providerPath)
+        }
+    } else {
+        # Ruta sin proveedor ni unidad PSDrive explícitos: resolver siempre contra FileSystem actual
+        # (incluso si la sesión está ubicada en otro proveedor, p. ej. HKLM:\SOFTWARE).
+        if ($trimmed -match '^[\\/]{2}') {
+            $providerPath = $trimmed
+        } else {
+            if ([string]::IsNullOrWhiteSpace($fsBase)) {
+                throw "No se pudo determinar la ubicación actual del proveedor FileSystem para resolver la ruta relativa '$Path'."
+            }
+            if ($trimmed -match '^[\\/]') {
+                $fsRoot = [System.IO.Path]::GetPathRoot($fsBase)
+                $providerPath = [System.IO.Path]::Combine($fsRoot, $trimmed.TrimStart('\', '/'))
+            } else {
+                $providerPath = [System.IO.Path]::Combine($fsBase, $trimmed)
+            }
+        }
     }
 
     $fullPath = [System.IO.Path]::GetFullPath($providerPath)
 
-    if (Test-Path -LiteralPath $fullPath) {
-        $resolvedProviderPath = (Resolve-Path -LiteralPath $fullPath).ProviderPath
+    if (Test-Path -LiteralPath "FileSystem::$fullPath") {
+        $resolvedProviderPath = (Resolve-Path -LiteralPath "FileSystem::$fullPath").ProviderPath
         if (-not [string]::IsNullOrWhiteSpace($resolvedProviderPath)) {
             $fullPath = [System.IO.Path]::GetFullPath($resolvedProviderPath)
         }
@@ -262,10 +307,12 @@ try {
     }
 
     if (-not [string]::IsNullOrWhiteSpace($LogPath)) {
+        $rawLogPath = $LogPath
         try {
-            $LogPath = Resolve-BackupAbsolutePath -Path $LogPath
+            $LogPath = Resolve-BackupAbsolutePath -Path $rawLogPath
         } catch {
-            throw "La ruta especificada en -LogPath ('$LogPath') no tiene un formato válido: $($_.Exception.Message)"
+            $LogPath = ""
+            throw "La ruta especificada en -LogPath ('$rawLogPath') no tiene un formato válido: $($_.Exception.Message)"
         }
     }
 
@@ -287,17 +334,21 @@ try {
     }
 
     if (-not [string]::IsNullOrWhiteSpace($AlertScriptPath)) {
+        $rawAlertScriptPath = $AlertScriptPath
         try {
-            $AlertScriptPath = Resolve-BackupAbsolutePath -Path $AlertScriptPath
+            $AlertScriptPath = Resolve-BackupAbsolutePath -Path $rawAlertScriptPath
         } catch {
-            throw "La ruta especificada en -AlertScriptPath ('$AlertScriptPath') no tiene un formato válido: $($_.Exception.Message)"
+            $AlertScriptPath = ""
+            throw "La ruta especificada en -AlertScriptPath ('$rawAlertScriptPath') no tiene un formato válido: $($_.Exception.Message)"
         }
         if (-not (Test-Path -LiteralPath $AlertScriptPath -PathType Leaf)) {
-            throw "No se encontró el script de alerta especificado en -AlertScriptPath ('$AlertScriptPath')."
+            $missingAlertPath = $AlertScriptPath
+            $AlertScriptPath = ""
+            throw "No se encontró el script de alerta especificado en -AlertScriptPath ('$missingAlertPath')."
         }
     }
 
-    # Resolver ruta de destino a ruta absoluta única con base en $PWD.Path sin alterar el sistema de archivos
+    # Resolver ruta de destino a ruta absoluta única con base en CurrentFileSystemLocation sin alterar el sistema de archivos
     $resolvedBackupDir = ""
     try {
         $resolvedBackupDir = Resolve-BackupAbsolutePath -Path $BackupDirectory
