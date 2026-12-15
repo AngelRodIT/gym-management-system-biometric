@@ -35,12 +35,6 @@ namespace Gym_System.Core
             connectionString = customConnectionString;
         }
 
-        /// <summary>
-        /// Seam determinista para pruebas: se ejecuta justo después de confirmar el INSERT en SQL
-        /// y antes de devolver el identificador al cliente, permitiendo simular un corte de red ambiguo.
-        /// </summary>
-        public Action SeamDespuesDeCommitInsert { get; set; }
-
         public void InsertarMiembro(Miembros_agregar miembro)
         {
             MiembrosValidacionResultado validacion = MiembrosValidador.ValidarEntidadParaAlta(miembro);
@@ -87,11 +81,6 @@ namespace Gym_System.Core
                                 : DBNull.Value;
 
                         object scalarResult = command.ExecuteScalar();
-                        if (SeamDespuesDeCommitInsert != null)
-                        {
-                            SeamDespuesDeCommitInsert();
-                        }
-
                         if (scalarResult == null || scalarResult == DBNull.Value)
                         {
                             throw new InvalidOperationException("No se insertó ninguna fila.");
@@ -116,58 +105,6 @@ namespace Gym_System.Core
                 catch (Exception ex)
                 {
                     throw new Exception("Error al insertar miembro: " + ex.Message, ex);
-                }
-            }
-        }
-
-        public long? BuscarMiembroPorIntento(
-            string nombre,
-            string telefono,
-            string templateHuella,
-            DateTime ventanaInicio,
-            DateTime ventanaFin)
-        {
-            if (string.IsNullOrWhiteSpace(nombre) || string.IsNullOrWhiteSpace(telefono))
-            {
-                return null;
-            }
-
-            using (SqlConnection connection = new SqlConnection(connectionString))
-            {
-                connection.Open();
-
-                const string query = @"
-                SELECT TOP 1 id
-                FROM dbo.Miembros
-                WHERE nombre = @nombre
-                  AND telefono = @telefono
-                  AND fechaRegistro >= @ventanaInicio
-                  AND fechaRegistro <= @ventanaFin
-                  AND (
-                      (@huella IS NULL AND huella IS NULL)
-                      OR huella = @huella
-                  )
-                ORDER BY id DESC;";
-
-                using (SqlCommand command = new SqlCommand(query, connection))
-                {
-                    command.Parameters.Add("@nombre", SqlDbType.NVarChar, MiembrosValidador.NombreLongitudMaxima).Value = nombre.Trim();
-                    command.Parameters.Add("@telefono", SqlDbType.NVarChar, MiembrosValidador.TelefonoLongitudMaxima).Value = telefono.Trim();
-                    command.Parameters.Add("@ventanaInicio", SqlDbType.DateTime).Value = ventanaInicio;
-                    command.Parameters.Add("@ventanaFin", SqlDbType.DateTime).Value = ventanaFin;
-                    command.Parameters.Add("@huella", SqlDbType.NVarChar, -1).Value =
-                        !string.IsNullOrEmpty(templateHuella)
-                            ? (object)templateHuella
-                            : DBNull.Value;
-
-                    object scalarResult = command.ExecuteScalar();
-                    if (scalarResult == null || scalarResult == DBNull.Value)
-                    {
-                        return null;
-                    }
-
-                    long idEncontrado = Convert.ToInt64(scalarResult);
-                    return idEncontrado > 0 ? (long?)idEncontrado : null;
                 }
             }
         }

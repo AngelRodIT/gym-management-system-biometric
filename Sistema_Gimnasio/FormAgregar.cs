@@ -381,8 +381,7 @@ namespace Sistema_Gimnasio
             }
             catch (Exception ex)
             {
-                string mensaje = "No se pudo completar el registro del socio. " +
-                    "Tus datos permanecen intactos; corrige el problema y pulsa Reintentar. Detalle: " + ex.Message;
+                string mensaje = MiembrosRegistroServicio.MensajeFalloConfirmacionAlta + " Detalle: " + ex.Message;
                 MostrarBannerEstado(mensaje, true, true);
                 ReintentarBut.Focus();
             }
