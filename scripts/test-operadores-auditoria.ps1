@@ -221,16 +221,20 @@ $visConnText = Get-Content -LiteralPath (Join-Path $RepoRoot "Gym_System.Core\Gy
 $miemConnText = Get-Content -LiteralPath (Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core\Miembros_Conexion.cs") -Raw
 $excConnText = Get-Content -LiteralPath (Join-Path $seguridadDir "ExcepcionesAcceso.cs") -Raw
 
-Assert-Check "Auditoria_conexion estrictamente append-only con corte por hastaAuditoriaId y fecha (Sol r2 #6)" (
+Assert-Check "Auditoria_conexion append-only con corte consistente por id y exclusión de evento de archivo (Sol r2 #6 / Issue #30 #4)" (
     (-not ($auditoriaConnText -match 'UPDATE\s+dbo\.Auditoria')) -and
     (-not ($auditoriaConnText -match 'DELETE\s+FROM\s+dbo\.Auditoria')) -and
     ($auditoriaConnText -match 'INSERT\s+INTO\s+dbo\.AuditoriaArchivoTrimestral') -and
     ($auditoriaConnText -match 'o\.id\s*<=\s*a\.hastaAuditoriaId') -and
-    ($auditoriaConnText -match 'o\.fechaUtc\s*<=\s*a\.archivadoUtc') -and
+    (-not ($auditoriaConnText -match 'o\.fechaUtc\s*<=\s*a\.archivadoUtc')) -and
+    (-not ($auditoriaConnText -match 'fechaUtc\s*<=\s*@ArchivadoUtc')) -and
+    ($auditoriaConnText -match "WHERE\s+o\.operacion\s*<>\s*N'AUDITORIA_ARCHIVAR_TRIMESTRE'") -and
+    ($auditoriaConnText -match "o\.operacion\s*<>\s*N'AUDITORIA_ARCHIVAR_TRIMESTRE'\s+AND\s+a\.archivadoUtc\s+IS\s+NULL") -and
+    ($auditoriaConnText -match "AND\s+id\s*>\s*@UltimoIdArchivado[\s\S]{0,120}AND\s+operacion\s*<>\s*N'AUDITORIA_ARCHIVAR_TRIMESTRE'") -and
     ($migrationText -match 'hastaAuditoriaId\s+BIGINT\s+NOT\s+NULL') -and
     ($schemaText -match 'hastaAuditoriaId\s+BIGINT\s+NOT\s+NULL') -and
     (-not ($schemaText -match 'UQ_AuditoriaArchivoTrimestral_Trimestre'))
-) "Auditoria_conexion y esquema SQL usan corte por hastaAuditoriaId + archivadoUtc sin UPDATE/DELETE ni bloqueo de revisiones posteriores"
+) "Auditoria_conexion usa corte consistente solo por id (sin filtrar fechaUtc <= archivadoUtc) y excluye AUDITORIA_ARCHIVAR_TRIMESTRE de pendientes en resumen y selección"
 
 Assert-Check "Sol r2 #5 (SQL): ActualizarEstadosMasivo audita atómicamente operador y filas afectadas" (
     ($miemConnText -match 'ActualizarEstadosMasivo[\s\S]*?BeginTransaction\s*\([\s\S]*?SocioActualizarEstadosMasivo[\s\S]*?FilasActualizadas[\s\S]*?Auditoria\.RegistrarEnTransaccion')
@@ -360,8 +364,13 @@ namespace Gym_System.Tests
 
         private CorteArchivo ResolverCorte(EventoAuditoria e)
         {
+            if (e.Operacion == OperacionAuditoria.AuditoriaArchivarTrimestre)
+            {
+                return null;
+            }
+
             return _cortes
-                .Where(c => c.Trimestre == e.Trimestre && e.Id <= c.HastaAuditoriaId && e.FechaUtc <= c.ArchivadoUtc)
+                .Where(c => c.Trimestre == e.Trimestre && e.Id <= c.HastaAuditoriaId)
                 .OrderBy(c => c.HastaAuditoriaId)
                 .FirstOrDefault();
         }
@@ -403,7 +412,10 @@ namespace Gym_System.Tests
                 if (hastaUtc.HasValue) q = q.Where(e => e.FechaUtc < hastaUtc.Value);
                 if (!string.IsNullOrWhiteSpace(categoria)) q = q.Where(e => e.Categoria == categoria);
                 if (!string.IsNullOrWhiteSpace(trimestre)) q = q.Where(e => e.Trimestre == trimestre);
-                if (!incluirArchivados) q = q.Where(e => !e.ArchivadoUtc.HasValue);
+                if (!incluirArchivados)
+                {
+                    q = q.Where(e => e.Operacion != OperacionAuditoria.AuditoriaArchivarTrimestre && !e.ArchivadoUtc.HasValue);
+                }
                 return q.OrderByDescending(e => e.FechaUtc).ThenByDescending(e => e.Id).Take(limite).ToList();
             }
         }
@@ -413,13 +425,18 @@ namespace Gym_System.Tests
             lock (_sync)
             {
                 return Eventos
+                    .Where(e => e.Operacion != OperacionAuditoria.AuditoriaArchivarTrimestre)
                     .GroupBy(e => e.Trimestre)
                     .OrderByDescending(g => g.Key)
                     .Select(g =>
                     {
                         long total = g.LongCount();
                         long archivados = g.LongCount(e => ResolverCorte(e) != null);
-                        DateTime? ultima = _cortes.Where(c => c.Trimestre == g.Key).Select(c => (DateTime?)c.ArchivadoUtc).Max();
+                        DateTime? ultima = g
+                            .Select(e => ResolverCorte(e))
+                            .Where(c => c != null)
+                            .Select(c => (DateTime?)c.ArchivadoUtc)
+                            .Max();
                         return new ResumenTrimestreAuditoria
                         {
                             Trimestre = g.Key,
@@ -447,7 +464,6 @@ namespace Gym_System.Tests
                     .Where(e =>
                         e.Trimestre == trimestre &&
                         e.Id > ultimoId &&
-                        e.FechaUtc <= archivadoUtc &&
                         e.Operacion != OperacionAuditoria.AuditoriaArchivarTrimestre)
                     .ToList();
 
@@ -1083,10 +1099,86 @@ namespace Gym_System.Tests
                     fallos.Add("Sol r2 #6: primer corte de archivo 2026-Q3 no archivó eventos previos.");
                 }
 
+                // Issue #30 #4: inmediatamente tras archivar, el propio evento AUDITORIA_ARCHIVAR_TRIMESTRE NO debe contar como pendiente
+                ResumenTrimestreAuditoria resumenTrasCorte1 = Auditoria.ObtenerResumenTrimestral().FirstOrDefault(r => r.Trimestre == "2026-Q3");
+                if (resumenTrasCorte1 == null || resumenTrasCorte1.EventosPendientesArchivo != 0)
+                {
+                    fallos.Add("Issue #30 #4: el evento AUDITORIA_ARCHIVAR_TRIMESTRE contó como pendiente en el resumen de 2026-Q3 (pendientes=" + (resumenTrasCorte1 != null ? resumenTrasCorte1.EventosPendientesArchivo.ToString() : "null") + ").");
+                }
+                List<EventoAuditoria> activosTrasCorte1 = Auditoria.Consultar(trimestre: "2026-Q3", incluirArchivados: false);
+                if (activosTrasCorte1.Count != 0)
+                {
+                    fallos.Add("Issue #30 #4: Consultar(incluirArchivados: false) devolvió " + activosTrasCorte1.Count + " evento(s) tras archivar 2026-Q3 (incluyendo el evento de archivo).");
+                }
+
                 int reArchivadoInmediatoQ3 = Auditoria.ArchivarTrimestre("2026-Q3", fechaCorteQ3.AddMinutes(2));
                 if (reArchivadoInmediatoQ3 != 0)
                 {
                     fallos.Add("Sol r2 #6: re-archivar 2026-Q3 sin nuevos eventos no fue idempotente (devolvió " + reArchivadoInmediatoQ3 + ").");
+                }
+
+                // --- Issue #30 #4: Prueba con ids/fechas desordenados (relojes desfasados entre estaciones) ---
+                // Evento 1 tiene id menor pero fechaUtc POSTERIOR al instante de archivo (reloj adelantado +5 min).
+                // Evento 2 tiene id mayor y fechaUtc ANTERIOR al instante de archivo.
+                // Con el corte consistente solo por id, ambos deben archivarse sin quedar ninguno huérfano.
+                DateTime baseQ1 = new DateTime(2026, 2, 15, 16, 0, 0, DateTimeKind.Utc);
+                EventoAuditoria q1RelojAdelantado = Auditoria.Registrar(
+                    CategoriaAuditoria.Cobro,
+                    OperacionAuditoria.CobroPlan,
+                    "Pago",
+                    201,
+                    null,
+                    "Cobro con reloj adelantado (+5 min)",
+                    ResultadoAuditoria.Exitoso,
+                    baseQ1.AddMinutes(5));
+                EventoAuditoria q1RelojNormal = Auditoria.Registrar(
+                    CategoriaAuditoria.Cobro,
+                    OperacionAuditoria.CobroVisita,
+                    "Visita",
+                    202,
+                    null,
+                    "Cobro con reloj normal",
+                    ResultadoAuditoria.Exitoso,
+                    baseQ1);
+
+                if (q1RelojAdelantado.Id >= q1RelojNormal.Id || q1RelojAdelantado.FechaUtc <= q1RelojNormal.FechaUtc)
+                {
+                    fallos.Add("Issue #30 #4: no se pudo construir escenario con ids y fechas desordenados.");
+                }
+
+                int archivadosQ1Corte1 = Auditoria.ArchivarTrimestre("2026-Q1", baseQ1.AddMinutes(1));
+                ResumenTrimestreAuditoria resumenQ1Corte1 = Auditoria.ObtenerResumenTrimestral().FirstOrDefault(r => r.Trimestre == "2026-Q1");
+                List<EventoAuditoria> activosQ1Corte1 = Auditoria.Consultar(trimestre: "2026-Q1", incluirArchivados: false);
+                if (archivadosQ1Corte1 != 2 || resumenQ1Corte1 == null || resumenQ1Corte1.EventosArchivados != 2 || resumenQ1Corte1.EventosPendientesArchivo != 0 || activosQ1Corte1.Count != 0)
+                {
+                    fallos.Add("Issue #30 #4: corte con ids/fechas desordenados dejó cobro huérfano o contó evento de archivo como pendiente (archivados=" + archivadosQ1Corte1 + ", resumenPend=" + (resumenQ1Corte1 != null ? resumenQ1Corte1.EventosPendientesArchivo.ToString() : "null") + ", activos=" + activosQ1Corte1.Count + ").");
+                }
+
+                // Evento 3 llega DESPUÉS del archivo (id mayor), pero con reloj atrasado (-10 min respecto al corte):
+                // DEBE quedar pendiente en resumen y selección, y archivarse en el siguiente corte.
+                EventoAuditoria q1PosteriorRelojAtrasado = Auditoria.Registrar(
+                    CategoriaAuditoria.Cobro,
+                    OperacionAuditoria.CobroPlan,
+                    "Pago",
+                    203,
+                    null,
+                    "Cobro posterior al corte con reloj atrasado (-10 min)",
+                    ResultadoAuditoria.Exitoso,
+                    baseQ1.AddMinutes(-10));
+
+                ResumenTrimestreAuditoria resumenQ1Pend = Auditoria.ObtenerResumenTrimestral().FirstOrDefault(r => r.Trimestre == "2026-Q1");
+                List<EventoAuditoria> activosQ1Pend = Auditoria.Consultar(trimestre: "2026-Q1", incluirArchivados: false);
+                if (resumenQ1Pend == null || resumenQ1Pend.EventosPendientesArchivo != 1 || resumenQ1Pend.EventosArchivados != 2 ||
+                    activosQ1Pend.Count != 1 || activosQ1Pend[0].Id != q1PosteriorRelojAtrasado.Id)
+                {
+                    fallos.Add("Issue #30 #4: cobro posterior con id mayor y fecha anterior al corte no apareció como único pendiente.");
+                }
+
+                int archivadosQ1Corte2 = Auditoria.ArchivarTrimestre("2026-Q1", baseQ1.AddMinutes(2));
+                ResumenTrimestreAuditoria resumenQ1Final = Auditoria.ObtenerResumenTrimestral().FirstOrDefault(r => r.Trimestre == "2026-Q1");
+                if (archivadosQ1Corte2 != 1 || resumenQ1Final == null || resumenQ1Final.EventosPendientesArchivo != 0 || resumenQ1Final.EventosArchivados != 3)
+                {
+                    fallos.Add("Issue #30 #4: el segundo corte en 2026-Q1 no archivó exactamente el evento tardío con reloj atrasado (archivados=" + archivadosQ1Corte2 + ").");
                 }
 
                 // Cobro posterior dentro del MISMO trimestre 2026-Q3 (5 min después, misma sesión vigente): NO debe quedar marcado como revisado/archivado
@@ -1653,6 +1745,47 @@ SELECT @Denegados;
                 $denegadosCount = [int]$cmdDenies.ExecuteScalar()
                 Assert-Check "SQL aislado (Issue #30 #1): rl_GymAppRuntime bloquea UPDATE/DELETE en auditoría, DELETE en Operadores/Membresias y DDL" ($denegadosCount -eq 7) `
                     $(if ($denegadosCount -eq 7) { "Los 7 intentos prohibidos fueron denegados por SQL Server (Msg 229/262)" } else { "Solo se denegaron $denegadosCount de 7 operaciones prohibidas" })
+
+                # SQL Test adicional (Issue #30 #4): validar corte por id con fechas desordenadas y exclusión de AUDITORIA_ARCHIVAR_TRIMESTRE
+                $cmdAudSql = $rtConn.CreateCommand()
+                $cmdAudSql.CommandText = @"
+SET NOCOUNT ON;
+DECLARE @OpId BIGINT = (SELECT TOP 1 id FROM dbo.Operadores WHERE usuario = N'admin.sql.test');
+
+INSERT INTO dbo.AuditoriaOperaciones (fechaUtc, operadorId, operadorUsuario, operadorRol, categoria, operacion, trimestre)
+VALUES
+    ('2026-02-15 16:05:00', @OpId, N'admin.sql.test', N'admin', N'COBRO', N'COBRO_PLAN', '2026-Q1'),
+    ('2026-02-15 16:00:00', @OpId, N'admin.sql.test', N'admin', N'COBRO', N'COBRO_VISITA', '2026-Q1');
+
+DECLARE @UltimoId BIGINT = (SELECT ISNULL(MAX(hastaAuditoriaId), 0) FROM dbo.AuditoriaArchivoTrimestral WITH (UPDLOCK, HOLDLOCK) WHERE trimestre = '2026-Q1');
+DECLARE @Total BIGINT, @MaxId BIGINT;
+SELECT @Total = COUNT_BIG(*), @MaxId = ISNULL(MAX(id), 0)
+FROM dbo.AuditoriaOperaciones WITH (HOLDLOCK)
+WHERE trimestre = '2026-Q1' AND id > @UltimoId AND operacion <> N'AUDITORIA_ARCHIVAR_TRIMESTRE';
+
+INSERT INTO dbo.AuditoriaArchivoTrimestral (trimestre, archivadoUtc, archivadoPorOperadorId, hastaAuditoriaId, totalEventosAlArchivar, observacion)
+VALUES ('2026-Q1', '2026-02-15 16:01:00', @OpId, @MaxId, @Total, N'Corte por id');
+
+INSERT INTO dbo.AuditoriaOperaciones (fechaUtc, operadorId, operadorUsuario, operadorRol, categoria, operacion, trimestre)
+VALUES ('2026-02-15 16:01:00', @OpId, N'admin.sql.test', N'admin', N'OPERADOR', N'AUDITORIA_ARCHIVAR_TRIMESTRE', '2026-Q1');
+
+DECLARE @PendientesDespues BIGINT;
+SELECT @PendientesDespues = SUM(CASE WHEN a.archivadoUtc IS NULL THEN 1 ELSE 0 END)
+FROM dbo.AuditoriaOperaciones AS o
+OUTER APPLY (
+    SELECT TOP (1) a.archivadoUtc
+    FROM dbo.AuditoriaArchivoTrimestral AS a
+    WHERE a.trimestre = o.trimestre AND o.id <= a.hastaAuditoriaId
+    ORDER BY a.hastaAuditoriaId ASC, a.id ASC
+) AS a
+WHERE o.operacion <> N'AUDITORIA_ARCHIVAR_TRIMESTRE'
+  AND o.trimestre = '2026-Q1';
+
+SELECT CASE WHEN @Total = 2 AND @PendientesDespues = 0 THEN 1 ELSE 0 END;
+"@
+                $audSqlOk = ([int]$cmdAudSql.ExecuteScalar() -eq 1)
+                Assert-Check "SQL aislado (Issue #30 #4): corte trimestral por id maneja relojes desfasados y excluye evento de archivo de pendientes" $audSqlOk `
+                    $(if ($audSqlOk) { "2 cobros con ids/fechas desordenados archivados y 0 pendientes tras insertar AUDITORIA_ARCHIVAR_TRIMESTRE" } else { "Inconsistencia en corte trimestral SQL por id" })
             } finally {
                 $rtConn.Close()
                 $rtConn.Dispose()
