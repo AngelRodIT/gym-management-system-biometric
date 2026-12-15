@@ -15,7 +15,7 @@
  - Emplea NOFORMAT, NOINIT con nombres únicos basados en fecha/hora/GUID para evitar cualquier riesgo de sobreescritura accidental de medios existentes.
  - Ejecuta RESTORE VERIFYONLY WITH CHECKSUM inmediatamente después del respaldo dentro de TRY/CATCH y propaga cualquier error con THROW para que sqlcmd -b aborte con error.
  - Emite los marcadores BACKUP_FILE y BACKUP_VERIFIED=OK únicamente tras superar BACKUP DATABASE y RESTORE VERIFYONLY.
- - Requiere permisos de rol 'db_backupoperator' o 'sysadmin'.
+ - Permisos mínimos reales: rol 'db_backupoperator' en [SistemaGimnasio] más permiso 'CREATE DATABASE' en master (requerido por SQL Server para RESTORE VERIFYONLY), o 'sysadmin'. Ver Docs/OPERATIONS.md.
  - No ejecuta operaciones destructivas.
 ================================================================================
 */
@@ -37,12 +37,13 @@ BEGIN
 END;
 
 -- 2. Validar parámetro obligatorio de directorio de destino (falla cerrado, sin fallbacks hardcodeados)
+--    La comparación usa concatenación para evitar que sqlcmd sustituya el marcador centinela al evaluar.
 DECLARE @DestDir NVARCHAR(4000) = N'$(BackupFolder)';
 SET @DestDir = LTRIM(RTRIM(@DestDir));
 
-IF @DestDir IS NULL OR @DestDir = N'' OR @DestDir = N'$(BackupFolder)'
+IF @DestDir IS NULL OR @DestDir = N'' OR @DestDir = (N'$' + N'(BackupFolder)')
 BEGIN
-    RAISERROR(N'ERROR CRÍTICO: Debe especificar la variable obligatoria $(BackupFolder) con la ruta de destino. El script no se ejecuta por defecto sin una carpeta explícita definida por el operador.', 16, 1);
+    RAISERROR(N'ERROR CRÍTICO: Debe especificar la variable obligatoria BackupFolder (-v BackupFolder="...") con la ruta de destino. El script no se ejecuta por defecto sin una carpeta explícita definida por el operador.', 16, 1);
     RETURN;
 END;
 

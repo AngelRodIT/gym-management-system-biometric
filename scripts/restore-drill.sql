@@ -37,14 +37,15 @@ BEGIN
 END;
 
 -- 2. Validar parámetro obligatorio del archivo de respaldo (falla cerrado)
+--    La comparación usa concatenación para evitar que sqlcmd sustituya el marcador centinela al evaluar.
 DECLARE @BackupFilePath NVARCHAR(4000) = LTRIM(RTRIM(N'$(BackupFile)'));
 
-IF @BackupFilePath IS NULL OR @BackupFilePath = N'' OR @BackupFilePath = N'$(BackupFile)'
+IF @BackupFilePath IS NULL OR @BackupFilePath = N'' OR @BackupFilePath = (N'$' + N'(BackupFile)')
 BEGIN
     PRINT N'ERROR: Debe especificar la ruta absoluta del archivo de respaldo a evaluar.';
     PRINT N'Ejemplo de invocación:';
     PRINT N'  sqlcmd -S .\SQLEXPRESS01 -E -b -v BackupFile="<Ruta_Al_Archivo_Respaldo.bak>" -v ConfirmOverwriteExistingDrillDb="NO" -i scripts/restore-drill.sql';
-    RAISERROR(N'Falta el parámetro requerido $(BackupFile). Abortando simulacro.', 16, 1);
+    RAISERROR(N'Falta el parámetro requerido BackupFile (-v BackupFile="..."). Abortando simulacro.', 16, 1);
     RETURN;
 END;
 

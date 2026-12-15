@@ -18,7 +18,7 @@ Consta de dos trabajos independientes que devuelven estado visible en cada PR:
 | Check en GitHub | Alcance |
 | :--- | :--- |
 | **`Build Release (Windows)`** | Checkout limpio, restauración de paquetes NuGet (`packages.config`) con MSBuild, compilación de [Sistema_Gimnasio.sln](../Sistema_Gimnasio.sln) en `Release` (`Any CPU`) y verificación de los binarios generados (`Gym_System.Core.dll`, `BiometricApp.exe`, `Sistema_Gimnasio.exe`). |
-| **`Verificación y Pruebas (Windows)`** | Ejecución en Windows PowerShell 5.1 (.NET Framework 4.8) de [scripts/verify-reproducibility.ps1](../scripts/verify-reproducibility.ps1), [scripts/test-phase2.ps1](../scripts/test-phase2.ps1), [scripts/test-phase3.ps1](../scripts/test-phase3.ps1) y [scripts/test-phase4.ps1](../scripts/test-phase4.ps1), más el registro explícito en el *Job Summary* de las pruebas excluidas del runner. |
+| **`Verificación y Pruebas (Windows)`** | Ejecución en Windows PowerShell 5.1 (.NET Framework 4.8) de [scripts/verify-reproducibility.ps1](../scripts/verify-reproducibility.ps1), [scripts/test-phase2.ps1](../scripts/test-phase2.ps1), [scripts/test-phase3.ps1](../scripts/test-phase3.ps1), [scripts/test-phase4.ps1](../scripts/test-phase4.ps1), [scripts/test-socios.ps1](../scripts/test-socios.ps1), [scripts/test-retiro-planes.ps1](../scripts/test-retiro-planes.ps1), [scripts/test-visitas.ps1](../scripts/test-visitas.ps1), [scripts/test-ingresos-reportes.ps1](../scripts/test-ingresos-reportes.ps1), [scripts/test-operadores-auditoria.ps1](../scripts/test-operadores-auditoria.ps1) y [scripts/test-backup.ps1](../scripts/test-backup.ps1), más el registro explícito en el *Job Summary* de las pruebas excluidas del runner. |
 
 Ambos trabajos corren en paralelo; el trabajo de scripts se ejecuta sobre un checkout limpio (sin directorio `packages/`) para mantener determinista la auditoría dinámica de enlaces Markdown de Fase 4.
 
@@ -29,18 +29,24 @@ Ambos trabajos corren en paralelo; el trabajo de scripts se ejecuta sobre un che
 Desde la raíz del repositorio en una terminal de Windows con Visual Studio / Build Tools instalado (con carga de trabajo de escritorio .NET y .NET Framework 4.8):
 
 ```powershell
-# 1. Scripts de reproducibilidad y pruebas de fases (Windows PowerShell 5.1)
+# 1. Scripts de reproducibilidad y pruebas automatizadas (Windows PowerShell 5.1)
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/verify-reproducibility.ps1
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-phase2.ps1
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-phase3.ps1
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-phase4.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-socios.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-retiro-planes.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-visitas.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-ingresos-reportes.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-operadores-auditoria.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-backup.ps1
 
 # 2. Restauración de NuGet y compilación Release (desde Developer PowerShell)
 msbuild Sistema_Gimnasio.sln /t:restore /p:RestorePackagesConfig=true /nologo
 msbuild Sistema_Gimnasio.sln /t:Build /p:Configuration=Release '/p:Platform=Any CPU' /m /nologo
 ```
 
-Los scripts que compilan seams en memoria con Roslyn (`verify-reproducibility.ps1`, `test-phase2.ps1` y `test-phase3.ps1`) localizan `csc.exe` automáticamente vía `vswhere.exe` y rutas estándar de Visual Studio (Enterprise, Professional, Community y BuildTools). Si en un entorno personalizado se requiere fijar otra ruta, puede definirse la variable de entorno `ROSLYN_CSC_PATH`.
+Los scripts que compilan seams en memoria con Roslyn (`verify-reproducibility.ps1`, `test-phase2.ps1`, `test-phase3.ps1`, `test-socios.ps1`, `test-retiro-planes.ps1`, `test-visitas.ps1`, `test-ingresos-reportes.ps1` y `test-operadores-auditoria.ps1`) localizan `csc.exe` automáticamente vía `vswhere.exe` y rutas estándar de Visual Studio (Enterprise, Professional, Community y BuildTools). Si en un entorno personalizado se requiere fijar otra ruta, puede definirse la variable de entorno `ROSLYN_CSC_PATH`.
 
 ---
 
@@ -51,7 +57,7 @@ El runner de GitHub Actions **no** sustituye la validación en una estación con
 | Área | Qué NO ejecuta CI | Guía de validación manual |
 | :--- | :--- | :--- |
 | **SQL Server en vivo** | Aplicación de [database/SistemaGimnasio.sql](../database/SistemaGimnasio.sql) en una instancia real (`.\SQLEXPRESS01` o SQL aislado) y pruebas en vivo de transacciones (`RegistrarPago`, `ActualizarEstadosMasivo`, reportes). | [DEPLOYMENT.md](DEPLOYMENT.md) |
-| **Respaldos y Restore Drill reales** | Ejecución efectiva de [scripts/backup-database.sql](../scripts/backup-database.sql), [scripts/Backup-Database.ps1](../scripts/Backup-Database.ps1) (sin `-WhatIf`) y [scripts/restore-drill.sql](../scripts/restore-drill.sql) contra almacenamiento real. En CI únicamente se validan los guardrails estáticos y el modo `-WhatIf`. | [OPERATIONS.md](OPERATIONS.md) |
+| **Respaldos y Restore Drill reales** | Ejecución efectiva de [scripts/backup-database.sql](../scripts/backup-database.sql), [scripts/Backup-Database.ps1](../scripts/Backup-Database.ps1) (sin `-WhatIf` contra SQL Server real) y [scripts/restore-drill.sql](../scripts/restore-drill.sql) contra almacenamiento real. En CI se validan guardrails estáticos, `-WhatIf`, expansión `sqlcmd`, resolución de rutas relativas, ACL fail-closed y reporte de retención parcial mediante un `sqlcmd` simulado ([scripts/test-backup.ps1](../scripts/test-backup.ps1)). | [OPERATIONS.md](OPERATIONS.md) |
 | **Lector biométrico físico y RTE** | Captura óptica real con DigitalPersona U.are.U 4500 (`VID_05BA&PID_000A`), drivers propietarios DigitalPersona RTE, enrolamiento de 4 tomas y desconexión física USB (`DP_DEVICE_FAILURE`, `DP_INVALID_DEVICE`). En CI, Fase 3 valida únicamente seams y mocks en memoria. | [DEPLOYMENT.md](DEPLOYMENT.md), [TROUBLESHOOTING.md](TROUBLESHOOTING.md), [PHASE_CONTEXT.md](PHASE_CONTEXT.md) |
 
 > [!IMPORTANT]
