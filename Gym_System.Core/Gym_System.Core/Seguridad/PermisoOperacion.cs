@@ -21,6 +21,9 @@ namespace Gym_System.Core
         RegistrarExcepcionAcceso = 21,
         RegistrarAsistenciaManual = 22,
 
+        // Carga posterior de la hoja de contingencia de asistencia (solo administración)
+        CargarAsistenciaContingencia = 23,
+
         // Planes (recepción solo lee planes activos para cobrar; administración gestiona el catálogo)
         VerPlanesActivos = 30,
         VerCatalogoPlanes = 31,

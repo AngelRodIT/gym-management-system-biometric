@@ -1,6 +1,7 @@
 using BiometricApp;
 using Gym_System.Core;
 using System;
+using System.Globalization;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -17,15 +18,41 @@ namespace Sistema_Gimnasio
         private UCVerifyFingerprint verificador;
         private ServicioExcepcionesAcceso _servicioExcepciones;
         private ServicioAsistencia _servicioAsistencia;
-        private long _secuenciaDecision;
+        private const string FormatoFechaHora = "dd/MM/yyyy HH:mm";
+
+        // Cada lectura (huella, manual o fallo de identificación) recibe un número; solo la última se publica.
+        private readonly CoordinadorSolicitudesAcceso _coordinadorSolicitudes = new CoordinadorSolicitudesAcceso();
 
         public SistemaAcceso()
         {
-            Autorizacion.Exigir(PermisoOperacion.OperarAcceso, "Abrir sistema de acceso");
+            // Lanza AutorizacionException sin permiso; si SQL no responde al revalidar al operador,
+            // la vista se abre en modo contingencia (DatosNoDisponibles) en lugar de propagar la excepción.
+            DecisionAcceso aperturaNoDisponible = ServicioAsistencia.ComprobarAperturaVistaAcceso();
             InitializeComponent();
+            ConfigurarBloqueContingencia();
             InicializarServicioExcepciones();
             InicializarServicioAsistencia();
             IniciarVerificacion();
+
+            if (aperturaNoDisponible != null)
+            {
+                MostrarDecision(new ResultadoAcceso { Decision = aperturaNoDisponible, Origen = OrigenAsistencia.Huella }, mantener: true, solicitud: _coordinadorSolicitudes.Iniciar());
+            }
+        }
+
+        private void ConfigurarBloqueContingencia()
+        {
+            bool puedeCargar;
+            try
+            {
+                puedeCargar = Autorizacion.TienePermisoActual(PermisoOperacion.CargarAsistenciaContingencia);
+            }
+            catch
+            {
+                puedeCargar = false;
+            }
+
+            bdContingencia.Visibility = puedeCargar ? Visibility.Visible : Visibility.Collapsed;
         }
 
         private void InicializarServicioAsistencia()
@@ -38,7 +65,7 @@ namespace Sistema_Gimnasio
             {
                 // Sin configuración de BD no se puede decidir: fallar cerrado y mostrar la contingencia.
                 _servicioAsistencia = null;
-                MostrarDecision(ResultadoAcceso.NoDisponible(null, OrigenAsistencia.Huella, ex), mantener: true);
+                MostrarDecision(ResultadoAcceso.NoDisponible(null, OrigenAsistencia.Huella, ex), mantener: true, solicitud: _coordinadorSolicitudes.Iniciar());
             }
         }
 
@@ -63,6 +90,7 @@ namespace Sistema_Gimnasio
                 verificador = new UCVerifyFingerprint();
                 winFormsHost.Child = verificador;
                 verificador.HuellaVerificada += Verificador_HuellaVerificada;
+                verificador.IdentificacionNoDisponible += Verificador_IdentificacionNoDisponible;
             }
             catch (Exception ex)
             {
@@ -77,6 +105,7 @@ namespace Sistema_Gimnasio
                 if (verificador != null)
                 {
                     verificador.HuellaVerificada -= Verificador_HuellaVerificada;
+                    verificador.IdentificacionNoDisponible -= Verificador_IdentificacionNoDisponible;
                     verificador.DetenerLector();
                     if (winFormsHost != null)
                     {
@@ -180,6 +209,22 @@ namespace Sistema_Gimnasio
             }));
         }
 
+        private void Verificador_IdentificacionNoDisponible(object sender, string detalle)
+        {
+            if (Dispatcher == null || Dispatcher.HasShutdownStarted) return;
+
+            // Caché biométrica vacía o invalidada y SQL caído: no se pudo ni identificar. Contingencia visible.
+            Dispatcher.BeginInvoke((Action)(() =>
+            {
+                if (!this.IsLoaded) return;
+                long solicitud = _coordinadorSolicitudes.Iniciar();
+                MostrarDecision(
+                    ResultadoAcceso.NoDisponible(null, OrigenAsistencia.Huella, new InvalidOperationException(detalle ?? "Base de datos no disponible")),
+                    mantener: false,
+                    solicitud: solicitud);
+            }));
+        }
+
         private void btnRegistrarManual_Click(object sender, RoutedEventArgs e)
         {
             string textoId = (txtManualSocioId.Text ?? string.Empty).Trim();
@@ -198,6 +243,38 @@ namespace Sistema_Gimnasio
             });
         }
 
+        private void btnCargarContingencia_Click(object sender, RoutedEventArgs e)
+        {
+            string textoId = (txtContSocioId.Text ?? string.Empty).Trim();
+            if (!long.TryParse(textoId, out long idMiembro) || idMiembro <= 0)
+            {
+                MostrarErrorEntrada("El ID de socio debe ser un número entero positivo.");
+                return;
+            }
+
+            if (!TryLeerFechaHora(txtContFechaHora.Text, out DateTime fechaHoraReal) ||
+                !TryLeerFechaHora(txtContInicio.Text, out DateTime inicioCaida) ||
+                !TryLeerFechaHora(txtContFin.Text, out DateTime finCaida))
+            {
+                MostrarErrorEntrada("Las fechas deben tener el formato " + FormatoFechaHora + " (p. ej. 15/12/2026 09:30).");
+                return;
+            }
+
+            string motivo = txtContMotivo.Text;
+            btnCargarContingencia.IsEnabled = false;
+            MostrarConsultando("Cargando la entrada de la hoja de contingencia del socio " + idMiembro + "…");
+            EjecutarAcceso(
+                () => ObtenerServicioAsistencia().RegistrarCargaContingencia(idMiembro, fechaHoraReal, inicioCaida, finCaida, motivo),
+                idMiembro,
+                OrigenAsistencia.Contingencia,
+                () => { btnCargarContingencia.IsEnabled = true; });
+        }
+
+        private static bool TryLeerFechaHora(string texto, out DateTime valor)
+        {
+            return DateTime.TryParseExact((texto ?? string.Empty).Trim(), FormatoFechaHora, CultureInfo.InvariantCulture, DateTimeStyles.None, out valor);
+        }
+
         private ServicioAsistencia ObtenerServicioAsistencia()
         {
             ServicioAsistencia servicio = _servicioAsistencia;
@@ -214,6 +291,10 @@ namespace Sistema_Gimnasio
 
         private void EjecutarAcceso(Func<ResultadoAcceso> accion, long idMiembro, string origen, Action alTerminar)
         {
+            // Número de esta solicitud: si mientras tanto llega otra lectura (otra persona), este resultado
+            // queda obsoleto y no se pinta sobre el de la persona actual.
+            long solicitud = _coordinadorSolicitudes.Iniciar();
+
             Task.Run(accion).ContinueWith(t =>
             {
                 if (Dispatcher == null || Dispatcher.HasShutdownStarted) return;
@@ -224,34 +305,7 @@ namespace Sistema_Gimnasio
                     {
                         if (!this.IsLoaded) return;
 
-                        if (t.IsFaulted)
-                        {
-                            Exception error = t.Exception != null ? t.Exception.GetBaseException() : null;
-                            if (error is AutorizacionException)
-                            {
-                                MostrarErrorEntrada(error.Message + " No se registró la entrada.");
-                            }
-                            else if (error is ArgumentException)
-                            {
-                                MostrarErrorEntrada(error.Message);
-                            }
-                            else
-                            {
-                                MostrarDecision(ResultadoAcceso.NoDisponible(idMiembro, origen, error), mantener: false);
-                            }
-
-                            return;
-                        }
-
-                        ResultadoAcceso resultado = t.Result;
-                        MostrarDecision(resultado, mantener: false);
-
-                        if (origen == OrigenAsistencia.Manual && resultado != null && resultado.Decision != null &&
-                            resultado.Decision.Estado != EstadoDecisionAcceso.DatosNoDisponibles)
-                        {
-                            txtManualSocioId.Text = string.Empty;
-                            txtManualMotivo.Text = string.Empty;
-                        }
+                        _coordinadorSolicitudes.PublicarSiVigente(solicitud, () => PublicarResultado(t, idMiembro, origen, solicitud));
                     }
                     finally
                     {
@@ -261,9 +315,47 @@ namespace Sistema_Gimnasio
             });
         }
 
+        private void PublicarResultado(Task<ResultadoAcceso> t, long idMiembro, string origen, long solicitud)
+        {
+            if (t.IsFaulted)
+            {
+                Exception error = t.Exception != null ? t.Exception.GetBaseException() : null;
+                if (error is AutorizacionException)
+                {
+                    MostrarErrorEntrada(error.Message + " No se registró la entrada.");
+                }
+                else if (error is ArgumentException)
+                {
+                    MostrarErrorEntrada(error.Message);
+                }
+                else
+                {
+                    MostrarDecision(ResultadoAcceso.NoDisponible(idMiembro, origen, error), mantener: false, solicitud: solicitud);
+                }
+
+                return;
+            }
+
+            ResultadoAcceso resultado = t.Result;
+            MostrarDecision(resultado, mantener: false, solicitud: solicitud);
+
+            bool decidido = resultado != null && resultado.Decision != null &&
+                            resultado.Decision.Estado != EstadoDecisionAcceso.DatosNoDisponibles;
+            if (decidido && origen == OrigenAsistencia.Manual)
+            {
+                txtManualSocioId.Text = string.Empty;
+                txtManualMotivo.Text = string.Empty;
+            }
+            else if (decidido && origen == OrigenAsistencia.Contingencia)
+            {
+                // Se conservan periodo de caída y motivo para cargar la siguiente línea de la misma hoja.
+                txtContSocioId.Text = string.Empty;
+                txtContFechaHora.Text = string.Empty;
+            }
+        }
+
         private void MostrarConsultando(string mensaje)
         {
-            Interlocked.Increment(ref _secuenciaDecision);
             bdDecision.Background = new SolidColorBrush(Color.FromRgb(243, 244, 246));
             bdDecision.BorderBrush = new SolidColorBrush(Color.FromRgb(209, 213, 219));
             txtDecision.Foreground = new SolidColorBrush(Color.FromRgb(55, 65, 81));
@@ -275,7 +367,8 @@ namespace Sistema_Gimnasio
 
         private void MostrarErrorEntrada(string mensaje)
         {
-            Interlocked.Increment(ref _secuenciaDecision);
+            // Un error de entrada invalida cualquier resultado pendiente anterior.
+            _coordinadorSolicitudes.Iniciar();
             bdDecision.Background = new SolidColorBrush(Color.FromRgb(254, 242, 242));
             bdDecision.BorderBrush = new SolidColorBrush(Color.FromRgb(185, 28, 28));
             txtDecision.Foreground = new SolidColorBrush(Color.FromRgb(185, 28, 28));
@@ -285,7 +378,7 @@ namespace Sistema_Gimnasio
             txtAsistencia.Text = string.Empty;
         }
 
-        private void MostrarDecision(ResultadoAcceso resultado, bool mantener)
+        private void MostrarDecision(ResultadoAcceso resultado, bool mantener, long solicitud)
         {
             if (resultado == null || resultado.Decision == null || txtDecision == null)
             {
@@ -293,7 +386,6 @@ namespace Sistema_Gimnasio
             }
 
             DecisionAcceso decision = resultado.Decision;
-            long secuencia = Interlocked.Increment(ref _secuenciaDecision);
 
             Color fondo;
             Color borde;
@@ -326,13 +418,14 @@ namespace Sistema_Gimnasio
 
             if (resultado.AsistenciaRegistrada && resultado.FechaHoraServidor.HasValue)
             {
-                txtAsistencia.Text = string.Format("Entrada registrada ({0}) a las {1:HH:mm:ss}.",
-                    resultado.Origen == OrigenAsistencia.Manual ? "manual, auditada" : "huella",
-                    resultado.FechaHoraServidor.Value);
+                string origenTexto = resultado.Origen == OrigenAsistencia.Manual
+                    ? "manual, auditada"
+                    : (resultado.Origen == OrigenAsistencia.Contingencia ? "hoja de contingencia, auditada" : "huella");
+                txtAsistencia.Text = string.Format("Entrada registrada ({0}) a las {1:dd/MM HH:mm:ss}.", origenTexto, resultado.FechaHoraServidor.Value);
             }
             else if (resultado.YaRegistradaEnVentana && resultado.FechaHoraServidor.HasValue)
             {
-                txtAsistencia.Text = string.Format("Entrada ya registrada a las {0:HH:mm:ss}; no se duplica.",
+                txtAsistencia.Text = string.Format("Entrada ya registrada a las {0:dd/MM HH:mm:ss}; no se duplica.",
                     resultado.FechaHoraServidor.Value);
             }
             else
@@ -351,13 +444,15 @@ namespace Sistema_Gimnasio
 
                 Dispatcher.BeginInvoke((Action)(() =>
                 {
-                    // Solo limpia si no llegó otra decisión mientras tanto.
-                    if (!this.IsLoaded || Interlocked.Read(ref _secuenciaDecision) != secuencia) return;
-
-                    txtNombre.Text = "Nombre: ";
-                    txtMembresia.Text = "Membresía: ";
-                    txtFechaFin.Text = "Vigencia: ";
-                    MostrarConsultando("Esperando lectura de huella…");
+                    // Solo limpia si no llegó otra solicitud mientras tanto.
+                    if (!this.IsLoaded) return;
+                    _coordinadorSolicitudes.PublicarSiVigente(solicitud, () =>
+                    {
+                        txtNombre.Text = "Nombre: ";
+                        txtMembresia.Text = "Membresía: ";
+                        txtFechaFin.Text = "Vigencia: ";
+                        MostrarConsultando("Esperando lectura de huella…");
+                    });
                 }));
             });
         }

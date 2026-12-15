@@ -12,13 +12,13 @@ Este documento describe cómo la vista de acceso decide si admite a una persona 
 
 ## 2. Regla de acceso
 
-La vigencia se compara por **día calendario del servidor SQL**. Un plan con fecha de fin igual a hoy admite durante todo el día. El campo `estado` de `dbo.Miembros` no se usa porque un proceso masivo lo recalcula y puede estar desfasado. Las fechas son la fuente de verdad.
+La vigencia se compara por **día calendario del gimnasio** (ver §8): la zona `ZonaHorariaGimnasio` si está configurada o, si no, la hora local del servidor SQL. Un plan con fecha de fin igual a hoy admite durante todo el día. El campo `estado` de `dbo.Miembros` no se usa porque un proceso masivo lo recalcula y puede estar desfasado. Las fechas son la fuente de verdad.
 
 | Estado | Cuándo | Motivo que ve recepción | Siguiente paso |
 | :--- | :--- | :--- | :--- |
 | `Admitir` | `fechaInicio` ≤ hoy ≤ `fechaFin` | Plan vigente hasta dd/MM/aaaa | Permitir el paso |
 | `Vencido` | `fechaFin` < hoy | El plan venció el dd/MM/aaaa | No admitir. Cobrar la renovación en Pagos y volver a pasar la huella; si procede, registrar una excepción con motivo |
-| `SinPlan` | Sin `fechaFin` (con o sin plan asignado) | No tiene plan contratado / sin vigencia registrada | No admitir. Ofrecer un plan o cobrar un pase de día |
+| `SinPlan` | Sin plan asignado (`idMembresia` NULL, aunque quede una `fechaFin`) o sin `fechaFin` | No tiene plan asignado / sin vigencia registrada | No admitir. Ofrecer un plan o cobrar un pase de día |
 | `PendienteInicio` | `fechaInicio` > hoy | El plan inicia el dd/MM/aaaa | No admitir hasta esa fecha; si procede, pase de día |
 | `NoEncontrado` | El socio ya no existe (baja o eliminación) | Dado de baja o eliminado | No admitir. Verificar identidad; alta o pase de día |
 | `DatosNoDisponibles` | SQL no responde, tiempo de espera, permisos o cualquier fallo de lectura | No se pudo consultar la base de datos | No admitir automáticamente. Contingencia en papel ([OPERATIONS.md §6](OPERATIONS.md)) |
@@ -36,11 +36,19 @@ Cada lectura, con huella o manual, abre una conexión y en **una sola transacci�
 
 No hay caché de socios ni de decisiones. Una renovación cobrada en otro puesto o una baja hecha desde administración se reflejan en la siguiente lectura. Las pruebas lo comprueban con dos conexiones: un puesto cobra o da de baja y el otro vuelve a leer al mismo socio.
 
-Topología supuesta: uno o varios puestos de recepción contra la misma instancia SQL Server. No se requiere coordinación entre procesos porque la garantía está en el servidor.
+Topología supuesta: uno o varios puestos de recepción contra la misma instancia SQL Server, con el mismo calendario (§8). No se requiere coordinación entre procesos porque la garantía está en el servidor.
 
 ## 4. Asistencia y ventana anti-duplicado
 
-`dbo.Asistencias` guarda por entrada: `FechaHora` (hora local del servidor), `FechaUtc`, `IdMiembro` (FK `ON DELETE SET NULL`), `NombreSocioHistorico`, `Origen` (`HUELLA` o `MANUAL`) y, en el manual, `OperadorId`, `OperadorUsuario` y `Motivo`, que son obligatorios por `CK_Asistencias_ManualConOperador`.
+`dbo.Asistencias` guarda por entrada:
+
+- `FechaHora`, la hora local del gimnasio;
+- `FechaUtc`;
+- `FechaRegistroUtc`, cuándo se grabó la fila;
+- `IdMiembro`, con FK `ON DELETE SET NULL`;
+- `NombreSocioHistorico`;
+- `Origen`: `HUELLA`, `MANUAL` o `CONTINGENCIA`;
+- en `MANUAL` y `CONTINGENCIA`, `OperadorId`, `OperadorUsuario` y `Motivo`, obligatorios por `CK_Asistencias_ManualConOperador`.
 
 - **Ventana por defecto: 5 minutos.** Se configura con `AsistenciaVentanaMinutos` en `appSettings` del `App.config` de `Sistema_Gimnasio` (entero de 1 a 120; un valor ausente o inválido usa 5):
 
@@ -60,9 +68,23 @@ Topología supuesta: uno o varios puestos de recepción contra la misma instanci
 - Requiere sesión de operador con el permiso `RegistrarAsistenciaManual` (recepción y administración) y un motivo de al menos 5 caracteres.
 - Usa la misma decisión que la huella. Si no admite, no registra asistencia.
 - Cada intento queda auditado en la misma transacción: `EXITOSO` con `Resultado=REGISTRADA` o `DUPLICADA_EN_VENTANA`, o `DENEGADO` con `Resultado=NO_ADMITIDO`. Si la auditoría falla, la entrada se revierte y la vista muestra `DatosNoDisponibles`.
+- Los permisos son: recepción y administración para la entrada manual; solo administración para la carga de contingencia (§6).
 - Las entradas por huella no generan auditoría: la fila de asistencia, con el operador de la sesión, es el registro.
 
-## 6. Permisos SQL
+## 6. Carga posterior de la hoja de contingencia
+
+`ServicioAsistencia.RegistrarCargaContingencia(idMiembro, horaReal, inicioCaida, finCaida, motivo)` solo lo puede usar administración (`CargarAsistenciaContingencia`).
+
+- **Hora real.** Registra la hora anotada en papel, no la hora de carga.
+- **Validación previa a SQL.** La hora debe caer dentro de la caída, la caída debe ser anterior a su fin y durar como máximo 7 días.
+- **Validación con la hora del servidor, dentro de la transacción.** La hora declarada no puede ser futura, el fin de la caída tampoco y la caída no puede ser de hace más de 30 días.
+- **Regla de acceso.** Se evalúa en la fecha declarada.
+- **Ventana anti-duplicado.** Se aplica alrededor de la hora declarada, antes y después, así que las entradas reales de las 09:00 y de las 10:00 del mismo socio se conservan las dos.
+- **Auditoría.** Cada intento queda como `ASISTENCIA_CONTINGENCIA`, con la hora declarada y el periodo de caída.
+
+El procedimiento operativo y la conciliación están en [OPERATIONS.md §6.4](OPERATIONS.md).
+
+## 7. Permisos SQL
 
 `rl_GymAppRuntime` tiene `SELECT, INSERT` en `dbo.Asistencias` y `DENY UPDATE, DELETE`: la asistencia es de solo inserción para la aplicación. Los concede [Configure-SqlLeastPrivilege.sql](../scripts/Configure-SqlLeastPrivilege.sql) y también la migración 004 si el rol ya existe.
 
@@ -74,6 +96,20 @@ sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/004_as
 sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -v AppSqlUser="GymAppRuntimeUser" -i "scripts/Configure-SqlLeastPrivilege.sql"
 ```
 
-## 7. Interfaz de recepción
+## 8. Calendario común
 
-`SistemaAcceso` muestra un recuadro de color: verde para admitir, rojo para no admitir y ámbar para datos no disponibles. Contiene el estado, el motivo, el siguiente paso y si la entrada se registró o ya existía. La consulta corre fuera del hilo de interfaz. Si la sesión del operador expiró, la vista lo indica y no registra nada.
+La zona horaria del gimnasio define el «día» de la regla y la `FechaHora` registrada.
+
+- **`ZonaHorariaGimnasio`** (`appSettings`, identificador de zona de Windows): si está configurada, la hora del gimnasio se obtiene convirtiendo `SYSUTCDATETIME()` del servidor a esa zona. Así el reloj sigue siendo el del servidor y el calendario es el del gimnasio, aunque SQL esté en otra zona.
+- **Vacío (por defecto):** se usa `SYSDATETIME()`, la hora local del servidor SQL.
+- **Identificador inválido:** es un error de configuración y la vista muestra `DatosNoDisponibles`.
+- **Recomendación:** misma zona de Windows y NTP en el servidor SQL y en todos los puestos, y el mismo valor de `ZonaHorariaGimnasio` en cada puesto ([OPERATIONS.md §6.6](OPERATIONS.md)).
+
+## 9. Interfaz de recepción
+
+`SistemaAcceso` muestra un recuadro de color: verde para admitir, rojo para no admitir y ámbar para datos no disponibles. Contiene el estado, el motivo, el siguiente paso y si la entrada se registró o ya existía.
+
+- La consulta corre fuera del hilo de interfaz.
+- Cada lectura recibe un número de solicitud (`CoordinadorSolicitudesAcceso`) y solo la última se muestra. Si el resultado de una persona anterior llega tarde, se descarta y no se pinta sobre el de quien está ahora en recepción.
+- Si la caché biométrica no puede cargarse porque SQL no responde, o si SQL cae antes de abrir la vista, el recuadro muestra `DatosNoDisponibles` con la contingencia, no un error genérico.
+- Si la sesión del operador expiró, la vista lo indica y no registra nada.

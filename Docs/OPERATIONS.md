@@ -524,14 +524,43 @@ La decisión de acceso se toma siempre con los datos vigentes de SQL Server ([AS
    La hoja contiene datos personales: se guarda bajo llave y se destruye una vez cargada y verificada.
 4. **No** registrar pases de día ni cobros en papel como si fueran asistencia. Los cobros siguen su propio procedimiento.
 
-### 6.4. Carga posterior autorizada
+### 6.4. Carga posterior autorizada (con la hora real de la hoja)
 
-Cuando SQL vuelva a estar disponible y la vista de acceso muestre decisiones normales:
+Cuando SQL vuelva a estar disponible y la vista de acceso muestre decisiones normales, un **administrador** (permiso `CargarAsistenciaContingencia`) carga la hoja desde el bloque **«Carga de hoja de contingencia»** de la vista de acceso. Ese bloque solo es visible para administración.
 
-1. Un operador con permiso `RegistrarAsistenciaManual` (recepción o administración), preferentemente el responsable de turno, carga cada línea con **«Entrada manual (sin lector)»** usando como motivo `Contingencia SQL <fecha> <hora en papel> hoja <n>`. La entrada queda con la hora del servidor de la carga; la hora real queda en el motivo y en la auditoría.
-2. Si el sistema responde `Vencido` o `SinPlan` para alguien admitido en papel (p. ej. su plan venció entre la entrada y la carga), registrar una **excepción de acceso** con motivo que cite la hoja de contingencia, en lugar de forzar la asistencia.
-3. Un administrador revisa en **Auditoría** (categoría `ACCESO`, operaciones `ASISTENCIA_MANUAL` y `ACCESO_EXCEPCION`) que el número de entradas cargadas coincide con la hoja, y la firma como conciliada.
+1. Anotar el **periodo de caída** (inicio y fin, `dd/MM/aaaa HH:mm`, hora del gimnasio) a partir del aviso del paso 6.3.1 y del registro de soporte.
+2. Por cada línea de la hoja, introducir el ID de socio, la **hora anotada en papel** y un motivo con la referencia de la hoja (p. ej. `hoja 3, línea 7`). El sistema:
+   - rechaza una hora **futura**, fuera del periodo de caída, una caída de más de 7 días o una caída de hace más de 30 días;
+   - evalúa la regla de acceso en la **fecha de la hoja**: un plan que venció después de la entrada sigue admitiendo esa entrada;
+   - registra la asistencia con origen `CONTINGENCIA` y esa hora en `FechaHora`. `FechaRegistroUtc` guarda cuándo se cargó;
+   - aplica la ventana anti-duplicado **alrededor de la hora declarada**: dos entradas reales del mismo socio a las 09:00 y a las 10:00 se conservan las dos, y cargar dos veces la misma línea no la duplica (`DUPLICADA_EN_VENTANA`);
+   - audita cada intento como `ASISTENCIA_CONTINGENCIA`, con operador, motivo, hora declarada y periodo de caída, también los no admitidos (`DENEGADO`).
+3. Si el sistema responde `Vencido`, `SinPlan` o `NoEncontrado` para alguien admitido en papel, registrar una **excepción de acceso** con motivo que cite la hoja y la línea. No forzar la asistencia.
+
+#### Conciliación antes de destruir la hoja
+
+1. En **Auditoría**, filtrar la categoría `ACCESO` en el periodo de carga y contar los eventos `ASISTENCIA_CONTINGENCIA`. Debe haber exactamente uno por línea de la hoja (`REGISTRADA`, `DUPLICADA_EN_VENTANA` o `NO_ADMITIDO`).
+2. Revisar cada diferencia:
+   - **Faltan eventos:** cargar las líneas pendientes.
+   - **`DUPLICADA_EN_VENTANA` de una línea distinta:** dos líneas del mismo socio con menos de la ventana configurada entre ellas (5 min por defecto) cuentan como una entrada. Anotarlo en la hoja.
+   - **`NO_ADMITIDO`:** comprobar que existe la excepción de acceso del punto 3.
+3. El responsable firma la hoja como conciliada, con la fecha y el número de líneas, eventos y excepciones. Solo entonces se destruye la hoja. Hasta ese momento se guarda bajo llave.
 
 ### 6.5. Verificación automatizada
 
-`scripts/test-asistencia.ps1` simula la caída de dos formas: una conexión a un servidor inaccesible (suite en memoria) y la base de pruebas puesta en `OFFLINE` durante el acceso (suite SQL en vivo, obligatoria en CI). En ambos casos exige `DatosNoDisponibles`, que no se admita y que no se cree ninguna entrada.
+`scripts/test-asistencia.ps1` simula la caída de dos formas: una conexión a un servidor inaccesible (suite en memoria) y la base de pruebas puesta en `OFFLINE` durante el acceso (suite SQL en vivo, obligatoria en CI). La prueba `OFFLINE` cubre:
+
+- la huella y la entrada manual;
+- la apertura de la vista con la revalidación real del operador contra `dbo.Operadores`;
+- la caché biométrica vacía o invalidada, que debe señalar `DatosNoDisponibles` en lugar de un simple error del lector.
+
+En todos los casos exige `DatosNoDisponibles`, que no se admita y que no se cree ninguna entrada.
+
+### 6.6. Calendario común (zona horaria del gimnasio)
+
+El «día» que decide si un plan está vigente lo define `ZonaHorariaGimnasio` en `Sistema_Gimnasio/App.config`, con un identificador de zona de Windows (p. ej. `Central Standard Time (Mexico)`). Si se deja vacío, se usa la hora local del servidor SQL. Mantener alineados SQL y puestos:
+
+- Configurar la **misma zona horaria de Windows** en el servidor SQL y en todos los puestos, con sincronización NTP (`w32tm /query /status`).
+- Si el servidor SQL está en otra zona (p. ej. alojado en UTC), configurar `ZonaHorariaGimnasio` en todos los puestos con el mismo valor.
+- Un identificador de zona desconocido no se ignora: la vista de acceso muestra `DatosNoDisponibles` hasta que se corrija.
+

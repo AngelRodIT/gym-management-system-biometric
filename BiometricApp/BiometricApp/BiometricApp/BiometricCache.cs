@@ -71,6 +71,13 @@ namespace BiometricApp
         public DateTime FechaFin { get; set; }
         public int Score { get; set; }
         public string MensajeError { get; set; }
+
+        /// <summary>
+        /// La identificación no pudo hacerse porque no se pudieron cargar las plantillas desde SQL Server
+        /// (caché vacía o invalidada con la base caída / en cooldown). La vista de acceso debe mostrarlo como
+        /// DatosNoDisponibles con la contingencia, no como un simple error del lector.
+        /// </summary>
+        public bool DatosNoDisponibles { get; set; }
     }
 
     /// <summary>
@@ -211,6 +218,11 @@ namespace BiometricApp
         /// Seam hook invocado durante CargarPlantillas para simular carreras concurrentes de invalidación en pruebas.
         /// </summary>
         public static Action SeamDuranteCarga { get; set; }
+
+        /// <summary>
+        /// Seam de pruebas: cadena de conexión usada en lugar de GymDbConnection (p. ej. una base de pruebas OFFLINE).
+        /// </summary>
+        public static string SeamCadenaConexion { get; set; }
 
         /// <summary>
         /// Evento notificado cuando ocurre un fallo al cargar datos desde la BD.
@@ -405,11 +417,15 @@ namespace BiometricApp
             List<BiometricRecord> nuevaLista = new List<BiometricRecord>();
             string connStr = null;
 
-            try
+            connStr = SeamCadenaConexion;
+            if (string.IsNullOrEmpty(connStr))
             {
-                connStr = ConfigurationManager.ConnectionStrings["GymDbConnection"]?.ConnectionString;
+                try
+                {
+                    connStr = ConfigurationManager.ConnectionStrings["GymDbConnection"]?.ConnectionString;
+                }
+                catch { }
             }
-            catch { }
 
             if (string.IsNullOrEmpty(connStr))
             {
@@ -485,6 +501,7 @@ namespace BiometricApp
                     return new BiometricMatchResult
                     {
                         Exitoso = false,
+                        DatosNoDisponibles = true,
                         MensajeError = "Base de datos en cooldown tras error: " + (UltimoErrorCarga ?? "Conexión rechazada")
                     };
                 }
@@ -496,6 +513,7 @@ namespace BiometricApp
                     return new BiometricMatchResult
                     {
                         Exitoso = false,
+                        DatosNoDisponibles = true,
                         MensajeError = "Error al conectar con la base de datos: " + (UltimoErrorCarga ?? "Fallo de conexión")
                     };
                 }

@@ -398,8 +398,10 @@ GO
 
 /*==========================================================
   TABLA: Asistencias (registro de entradas admitidas, separado de Visitas)
-  - FechaHora / FechaUtc: hora del servidor SQL al registrar.
-  - Origen HUELLA (lector) o MANUAL (sin lector; exige operador y motivo).
+  - FechaHora / FechaUtc: hora de la entrada (servidor SQL o zona ZonaHorariaGimnasio);
+    en CONTINGENCIA es la hora real declarada en la hoja. FechaRegistroUtc: cuándo se grabó.
+  - Origen HUELLA (lector), MANUAL (sin lector) o CONTINGENCIA (carga posterior de la hoja);
+    MANUAL y CONTINGENCIA exigen operador y motivo.
   - La ventana anti-duplicado (5 min por defecto) se garantiza en la transacción
     de Asistencia_conexion con UPDLOCK/HOLDLOCK, no con una restricción.
   - Append-only para la app: rl_GymAppRuntime solo tiene SELECT/INSERT.
@@ -429,11 +431,15 @@ CREATE TABLE dbo.Asistencias
 
     NombreSocioHistorico NVARCHAR(100) NOT NULL,
 
+    FechaRegistroUtc DATETIME2(3) NOT NULL
+        CONSTRAINT DF_Asistencias_FechaRegistroUtc
+        DEFAULT (SYSUTCDATETIME()),
+
     CONSTRAINT CK_Asistencias_Origen
-        CHECK (Origen IN (N'HUELLA', N'MANUAL')),
+        CHECK (Origen IN (N'HUELLA', N'MANUAL', N'CONTINGENCIA')),
     CONSTRAINT CK_Asistencias_ManualConOperador
         CHECK (
-            Origen <> N'MANUAL'
+            Origen = N'HUELLA'
             OR (
                 OperadorId IS NOT NULL
                 AND OperadorUsuario IS NOT NULL

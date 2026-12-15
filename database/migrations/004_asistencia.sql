@@ -8,9 +8,9 @@
    sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i database/migrations/004_asistencia.sql
 
  PROPÓSITO:
- - Crea dbo.Asistencias: una fila por entrada admitida, con hora del servidor
-   (FechaHora local y FechaUtc), IdMiembro, Origen (HUELLA / MANUAL) y operador
-   y motivo obligatorios en el flujo manual. Separada de dbo.Visitas (pases de día con precio).
+ - Crea dbo.Asistencias: una fila por entrada admitida, con FechaHora (local del gimnasio)
+   y FechaUtc, FechaRegistroUtc (cuándo se grabó), IdMiembro, Origen (HUELLA / MANUAL /
+   CONTINGENCIA) y operador y motivo obligatorios en MANUAL y CONTINGENCIA. Separada de dbo.Visitas (pases de día con precio).
  - FK_Asistencias_Miembro ON DELETE SET NULL + NombreSocioHistorico: la baja de un socio
    conserva su historial de asistencia.
  - Índice IX_Asistencias_IdMiembro_FechaUtc para la verificación de la ventana anti-duplicado
@@ -61,11 +61,13 @@ BEGIN TRY
                 OperadorUsuario NVARCHAR(50) NULL,
                 Motivo NVARCHAR(300) NULL,
                 NombreSocioHistorico NVARCHAR(100) NOT NULL,
+                FechaRegistroUtc DATETIME2(3) NOT NULL
+                    CONSTRAINT DF_Asistencias_FechaRegistroUtc DEFAULT (SYSUTCDATETIME()),
                 CONSTRAINT CK_Asistencias_Origen
-                    CHECK (Origen IN (N''HUELLA'', N''MANUAL'')),
+                    CHECK (Origen IN (N''HUELLA'', N''MANUAL'', N''CONTINGENCIA'')),
                 CONSTRAINT CK_Asistencias_ManualConOperador
                     CHECK (
-                        Origen <> N''MANUAL''
+                        Origen = N''HUELLA''
                         OR (
                             OperadorId IS NOT NULL
                             AND OperadorUsuario IS NOT NULL
@@ -81,6 +83,53 @@ BEGIN TRY
                 CONSTRAINT FK_Asistencias_Operador
                     FOREIGN KEY (OperadorId) REFERENCES dbo.Operadores(id) ON DELETE NO ACTION
             );
+        ';
+    END;
+
+    -- 1b. Bases con una versión previa de la tabla: columna FechaRegistroUtc y CHECKs con origen CONTINGENCIA
+    IF COL_LENGTH(N'dbo.Asistencias', N'FechaRegistroUtc') IS NULL
+    BEGIN
+        EXEC sp_executesql N'
+            ALTER TABLE dbo.Asistencias
+            ADD FechaRegistroUtc DATETIME2(3) NOT NULL
+                CONSTRAINT DF_Asistencias_FechaRegistroUtc DEFAULT (SYSUTCDATETIME());
+        ';
+    END;
+
+    IF EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = N'CK_Asistencias_Origen' AND parent_object_id = OBJECT_ID(N'dbo.Asistencias') AND definition NOT LIKE N'%CONTINGENCIA%')
+    BEGIN
+        EXEC sp_executesql N'ALTER TABLE dbo.Asistencias DROP CONSTRAINT CK_Asistencias_Origen;';
+    END;
+
+    IF NOT EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = N'CK_Asistencias_Origen' AND parent_object_id = OBJECT_ID(N'dbo.Asistencias'))
+        AND COL_LENGTH(N'dbo.Asistencias', N'Origen') IS NOT NULL
+    BEGIN
+        EXEC sp_executesql N'
+            ALTER TABLE dbo.Asistencias WITH CHECK ADD CONSTRAINT CK_Asistencias_Origen
+                CHECK (Origen IN (N''HUELLA'', N''MANUAL'', N''CONTINGENCIA''));
+        ';
+    END;
+
+    IF EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = N'CK_Asistencias_ManualConOperador' AND parent_object_id = OBJECT_ID(N'dbo.Asistencias') AND definition NOT LIKE N'%HUELLA%')
+    BEGIN
+        EXEC sp_executesql N'ALTER TABLE dbo.Asistencias DROP CONSTRAINT CK_Asistencias_ManualConOperador;';
+    END;
+
+    IF NOT EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = N'CK_Asistencias_ManualConOperador' AND parent_object_id = OBJECT_ID(N'dbo.Asistencias'))
+        AND COL_LENGTH(N'dbo.Asistencias', N'Motivo') IS NOT NULL
+    BEGIN
+        EXEC sp_executesql N'
+            ALTER TABLE dbo.Asistencias WITH CHECK ADD CONSTRAINT CK_Asistencias_ManualConOperador
+                CHECK (
+                    Origen = N''HUELLA''
+                    OR (
+                        OperadorId IS NOT NULL
+                        AND OperadorUsuario IS NOT NULL
+                        AND LEN(LTRIM(RTRIM(OperadorUsuario))) > 0
+                        AND Motivo IS NOT NULL
+                        AND LEN(LTRIM(RTRIM(Motivo))) >= 5
+                    )
+                );
         ';
     END;
 

@@ -36,6 +36,13 @@ namespace BiometricApp
 
         public event EventHandler<HuellaVerificadaEventArgs> HuellaVerificada;
 
+        /// <summary>
+        /// La huella no pudo identificarse porque SQL Server no respondió al cargar las plantillas
+        /// (caché vacía o invalidada). El argumento es el detalle técnico. La vista de acceso lo muestra
+        /// como DatosNoDisponibles con la contingencia.
+        /// </summary>
+        public event EventHandler<string> IdentificacionNoDisponible;
+
         #endregion
 
         #region LOAD / UNLOAD
@@ -386,6 +393,14 @@ namespace BiometricApp
                     {
                         HuellaVerificada?.Invoke(this,
                             new HuellaVerificadaEventArgs(match.IdMiembro, match.Nombre, match.Membresia, match.FechaFin));
+                    }
+                }
+                else if (match != null && match.DatosNoDisponibles)
+                {
+                    OnErrorLector(this, match.MensajeError ?? "Base de datos no disponible");
+                    if (!IsDisposed)
+                    {
+                        IdentificacionNoDisponible?.Invoke(this, match.MensajeError ?? "Base de datos no disponible");
                     }
                 }
                 else if (match != null && !match.Exitoso && !string.IsNullOrEmpty(match.MensajeError))
