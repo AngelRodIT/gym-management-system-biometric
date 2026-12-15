@@ -23,7 +23,7 @@ namespace Gym_System.Core
     }
 
     /// <summary>
-    /// Derivación y verificación de contraseñas de operador con PBKDF2-HMAC-SHA256 (estándar en .NET Framework 4.8).
+    /// Derivación y verificación de contraseñas de operador con PBKDF2-HMAC-SHA256 (600,000 iteraciones, OWASP).
     /// Nunca almacena ni registra contraseñas en texto plano.
     /// </summary>
     public static class ClaveHasher
@@ -31,10 +31,19 @@ namespace Gym_System.Core
         public const string AlgoritmoPbkdf2Sha256 = "PBKDF2-SHA256";
         public const int TamanoSalBytes = 32;
         public const int TamanoHashBytes = 32;
-        public const int IteracionesPorDefecto = 100000;
-        public const int IteracionesMinimas = 100000;
+        public const int IteracionesPorDefecto = 600000;
+        public const int IteracionesMinimas = 600000;
         public const int LongitudMinimaClave = 8;
         public const int LongitudMaximaClave = 128;
+
+        // Sal sintética fija usada únicamente para igualar tiempo de respuesta ante usuarios inexistentes/inactivos.
+        private static readonly byte[] SalDummy = new byte[TamanoSalBytes]
+        {
+            0x47, 0x79, 0x6D, 0x53, 0x79, 0x73, 0x74, 0x65,
+            0x6D, 0x50, 0x42, 0x4B, 0x44, 0x46, 0x32, 0x53,
+            0x61, 0x6C, 0x74, 0x44, 0x75, 0x6D, 0x6D, 0x79,
+            0x32, 0x30, 0x32, 0x36, 0x2D, 0x56, 0x32, 0x21
+        };
 
         public static void ValidarPoliticaClave(string clave)
         {
@@ -139,6 +148,18 @@ namespace Gym_System.Core
                 Array.Clear(hashEsperado, 0, hashEsperado.Length);
                 Array.Clear(sal, 0, sal.Length);
             }
+        }
+
+        /// <summary>
+        /// Ejecuta una derivación PBKDF2-SHA256 con sal fija para mitigar diferencias de tiempo
+        /// entre usuarios inexistentes/inactivos y usuarios existentes con contraseña incorrecta.
+        /// </summary>
+        internal static void EjecutarDerivacionSimulada(string claveIngresada, int iteraciones = IteracionesPorDefecto)
+        {
+            string entrada = string.IsNullOrEmpty(claveIngresada) ? "entrada-simulada" : claveIngresada;
+            int iter = iteraciones < IteracionesMinimas ? IteracionesPorDefecto : iteraciones;
+            byte[] hash = DerivarClave(entrada, SalDummy, iter, TamanoHashBytes);
+            Array.Clear(hash, 0, hash.Length);
         }
 
         private static byte[] DerivarClave(string clave, byte[] sal, int iteraciones, int longitudBytes)

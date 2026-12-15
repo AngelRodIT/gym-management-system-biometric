@@ -42,12 +42,13 @@ namespace Gym_System.Core
 
     public interface IRepositorioExcepcionesAcceso
     {
-        long Insertar(ExcepcionAccesoRegistro registro);
+        long Insertar(ExcepcionAccesoRegistro registro, EventoAuditoria eventoAuditoria = null);
         List<ExcepcionAccesoRegistro> ObtenerRecientes(int limite);
     }
 
     /// <summary>
-    /// Persistencia SQL Server de excepciones de acceso con motivo registrado (dbo.ExcepcionesAcceso).
+    /// Persistencia SQL Server de excepciones de acceso con motivo registrado (dbo.ExcepcionesAcceso)
+    /// y auditoría atómica dentro de la misma transacción.
     /// </summary>
     public sealed class ExcepcionesAcceso_conexion : IRepositorioExcepcionesAcceso
     {
@@ -74,7 +75,7 @@ namespace Gym_System.Core
             connectionString = customConnectionString;
         }
 
-        public long Insertar(ExcepcionAccesoRegistro registro)
+        public long Insertar(ExcepcionAccesoRegistro registro, EventoAuditoria eventoAuditoria = null)
         {
             if (registro == null)
             {
@@ -84,43 +85,70 @@ namespace Gym_System.Core
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
                 conn.Open();
-                const string query = @"
-                    INSERT INTO dbo.ExcepcionesAcceso
-                    (
-                        fechaUtc,
-                        miembroId,
-                        socioReferencia,
-                        decision,
-                        motivo,
-                        operadorId,
-                        operadorUsuario
-                    )
-                    OUTPUT INSERTED.id
-                    VALUES
-                    (
-                        @FechaUtc,
-                        @MiembroId,
-                        @SocioReferencia,
-                        @Decision,
-                        @Motivo,
-                        @OperadorId,
-                        @OperadorUsuario
-                    )";
-
-                using (SqlCommand cmd = new SqlCommand(query, conn))
+                using (SqlTransaction tx = conn.BeginTransaction())
                 {
-                    cmd.Parameters.Add("@FechaUtc", SqlDbType.DateTime2).Value = registro.FechaUtc;
-                    cmd.Parameters.Add("@MiembroId", SqlDbType.BigInt).Value =
-                        registro.MiembroId.HasValue ? (object)registro.MiembroId.Value : DBNull.Value;
-                    cmd.Parameters.Add("@SocioReferencia", SqlDbType.NVarChar, 100).Value =
-                        string.IsNullOrWhiteSpace(registro.SocioReferencia) ? (object)DBNull.Value : registro.SocioReferencia;
-                    cmd.Parameters.Add("@Decision", SqlDbType.NVarChar, 20).Value = registro.Decision;
-                    cmd.Parameters.Add("@Motivo", SqlDbType.NVarChar, AuditoriaSanitizador.MaxLongitudMotivo).Value = registro.Motivo;
-                    cmd.Parameters.Add("@OperadorId", SqlDbType.BigInt).Value = registro.OperadorId;
-                    cmd.Parameters.Add("@OperadorUsuario", SqlDbType.NVarChar, 50).Value = registro.OperadorUsuario;
+                    try
+                    {
+                        const string query = @"
+                            INSERT INTO dbo.ExcepcionesAcceso
+                            (
+                                fechaUtc,
+                                miembroId,
+                                socioReferencia,
+                                decision,
+                                motivo,
+                                operadorId,
+                                operadorUsuario
+                            )
+                            OUTPUT INSERTED.id
+                            VALUES
+                            (
+                                @FechaUtc,
+                                @MiembroId,
+                                @SocioReferencia,
+                                @Decision,
+                                @Motivo,
+                                @OperadorId,
+                                @OperadorUsuario
+                            )";
 
-                    object inserted = cmd.ExecuteScalar();
-                    return inserted != null && inserted != DBNull.Value ? Convert.ToInt64(inserted) : 0L;
+                        long nuevoId;
+                        using (SqlCommand cmd = new SqlCommand(query, conn, tx))
+                        {
+                            cmd.Parameters.Add("@FechaUtc", SqlDbType.DateTime2).Value = registro.FechaUtc;
+                            cmd.Parameters.Add("@MiembroId", SqlDbType.BigInt).Value =
+                                registro.MiembroId.HasValue ? (object)registro.MiembroId.Value : DBNull.Value;
+                            cmd.Parameters.Add("@SocioReferencia", SqlDbType.NVarChar, 100).Value =
+                                string.IsNullOrWhiteSpace(registro.SocioReferencia) ? (object)DBNull.Value : registro.SocioReferencia;
+                            cmd.Parameters.Add("@Decision", SqlDbType.NVarChar, 20).Value = registro.Decision;
+                            cmd.Parameters.Add("@Motivo", SqlDbType.NVarChar, AuditoriaSanitizador.MaxLongitudMotivo).Value = registro.Motivo;
+                            cmd.Parameters.Add("@OperadorId", SqlDbType.BigInt).Value = registro.OperadorId;
+                            cmd.Parameters.Add("@OperadorUsuario", SqlDbType.NVarChar, 50).Value = registro.OperadorUsuario;
+
+                            object inserted = cmd.ExecuteScalar();
+                            nuevoId = inserted != null && inserted != DBNull.Value ? Convert.ToInt64(inserted) : 0L;
+                        }
+
+                        if (nuevoId <= 0)
+                        {
+                            tx.Rollback();
+                            throw new InvalidOperationException("No se pudo persistir la excepción de acceso.");
+                        }
+
+                        if (eventoAuditoria != null)
+                        {
+                            eventoAuditoria.EntidadId = nuevoId;
+                            Auditoria.RegistrarEnTransaccion(conn, tx, eventoAuditoria);
+                        }
+
+                        tx.Commit();
+                        return nuevoId;
+                    }
+                    catch
+                    {
+                        try { tx.Rollback(); } catch { }
+                        throw;
+                    }
                 }
             }
         }
@@ -175,13 +203,14 @@ namespace Gym_System.Core
 
     /// <summary>
     /// Servicio Core para registrar excepciones de acceso con motivo obligatorio,
-    /// verificación de permisos y auditoría libre de huellas biométricas.
+    /// verificación de permisos y auditoría atómica libre de huellas biométricas y texto libre de socio.
     /// </summary>
     public sealed class ServicioExcepcionesAcceso
     {
         public const int LongitudMinimaMotivo = 5;
 
         private readonly IRepositorioExcepcionesAcceso _repositorio;
+        private readonly bool _esRepositorioSql;
 
         public ServicioExcepcionesAcceso()
             : this(new ExcepcionesAcceso_conexion())
@@ -196,6 +225,7 @@ namespace Gym_System.Core
             }
 
             _repositorio = repositorio;
+            _esRepositorioSql = repositorio is ExcepcionesAcceso_conexion;
         }
 
         public ExcepcionAccesoRegistro RegistrarExcepcion(
@@ -225,7 +255,7 @@ namespace Gym_System.Core
             }
 
             string referenciaLimpia = AuditoriaSanitizador.Sanitizar(socioReferencia, 100);
-            DateTime marcaUtc = ahoraUtc ?? DateTime.UtcNow;
+            DateTime marcaUtc = ahoraUtc ?? SesionOperador.ObtenerAhoraUtc();
 
             ExcepcionAccesoRegistro registro = new ExcepcionAccesoRegistro
             {
@@ -238,22 +268,36 @@ namespace Gym_System.Core
                 OperadorUsuario = operador.Usuario
             };
 
-            registro.Id = _repositorio.Insertar(registro);
+            // No copiar texto libre de nombre/referencia a dbo.AuditoriaOperaciones (minimización de datos).
+            string detalleAuditoria = "Decision=" + decisionNorm +
+                (miembroId.HasValue ? "; SocioId=" + miembroId.Value : string.Empty);
 
-            string detalle = "Decision=" + decisionNorm +
-                (miembroId.HasValue ? "; SocioId=" + miembroId.Value : string.Empty) +
-                (string.IsNullOrWhiteSpace(referenciaLimpia) ? string.Empty : "; Referencia=" + referenciaLimpia);
-
-            Auditoria.Registrar(
+            EventoAuditoria eventoAuditoria = Auditoria.ConstruirEvento(
                 CategoriaAuditoria.Acceso,
                 OperacionAuditoria.AccesoExcepcion,
                 entidad: "ExcepcionAcceso",
-                entidadId: registro.Id,
+                entidadId: null,
                 motivo: motivoLimpio,
-                detalle: detalle,
+                detalle: detalleAuditoria,
                 resultado: ResultadoAuditoria.Exitoso,
                 fechaUtc: marcaUtc,
                 operadorExplicito: operador);
+
+            registro.Id = _repositorio.Insertar(registro, eventoAuditoria);
+
+            if (!_esRepositorioSql)
+            {
+                Auditoria.RegistrarInterno(
+                    eventoAuditoria.Categoria,
+                    eventoAuditoria.Operacion,
+                    eventoAuditoria.Entidad,
+                    registro.Id,
+                    eventoAuditoria.Motivo,
+                    eventoAuditoria.Detalle,
+                    eventoAuditoria.Resultado,
+                    eventoAuditoria.FechaUtc,
+                    operador);
+            }
 
             return registro;
         }

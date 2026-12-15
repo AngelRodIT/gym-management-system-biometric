@@ -5,8 +5,150 @@ using System.Text.RegularExpressions;
 namespace Gym_System.Core
 {
     /// <summary>
+    /// Control anti fuerza bruta en memoria con bloqueo progresivo tras intentos fallidos consecutivos.
+    /// </summary>
+    public sealed class ControlIntentosLogin
+    {
+        private sealed class EstadoIntentos
+        {
+            public int FallosConsecutivos;
+            public DateTime BloqueadoHastaUtc;
+            public DateTime UltimoIntentoUtc;
+        }
+
+        public const int MaxEntradasRastreadas = 256;
+
+        private readonly object _sync = new object();
+        private readonly Dictionary<string, EstadoIntentos> _estados = new Dictionary<string, EstadoIntentos>(StringComparer.Ordinal);
+
+        public bool EstaBloqueado(string claveRastreo, DateTime ahoraUtc, out int segundosRestantes)
+        {
+            segundosRestantes = 0;
+            if (string.IsNullOrEmpty(claveRastreo))
+            {
+                return false;
+            }
+
+            lock (_sync)
+            {
+                EstadoIntentos estado;
+                if (!_estados.TryGetValue(claveRastreo, out estado))
+                {
+                    return false;
+                }
+
+                if (estado.BloqueadoHastaUtc > ahoraUtc)
+                {
+                    double secs = Math.Ceiling((estado.BloqueadoHastaUtc - ahoraUtc).TotalSeconds);
+                    segundosRestantes = secs < 1 ? 1 : (int)secs;
+                    return true;
+                }
+
+                return false;
+            }
+        }
+
+        public int RegistrarFallo(string claveRastreo, DateTime ahoraUtc)
+        {
+            if (string.IsNullOrEmpty(claveRastreo))
+            {
+                return 0;
+            }
+
+            lock (_sync)
+            {
+                if (_estados.Count >= MaxEntradasRastreadas && !_estados.ContainsKey(claveRastreo))
+                {
+                    LimpiarEntradasExpiradas(ahoraUtc);
+                    if (_estados.Count >= MaxEntradasRastreadas)
+                    {
+                        _estados.Clear();
+                    }
+                }
+
+                EstadoIntentos estado;
+                if (!_estados.TryGetValue(claveRastreo, out estado))
+                {
+                    estado = new EstadoIntentos();
+                    _estados[claveRastreo] = estado;
+                }
+
+                estado.FallosConsecutivos++;
+                estado.UltimoIntentoUtc = ahoraUtc;
+
+                int segundosBloqueo = CalcularSegundosBloqueo(estado.FallosConsecutivos);
+                if (segundosBloqueo > 0)
+                {
+                    estado.BloqueadoHastaUtc = ahoraUtc.AddSeconds(segundosBloqueo);
+                }
+
+                return segundosBloqueo;
+            }
+        }
+
+        public void Reiniciar(string claveRastreo)
+        {
+            if (string.IsNullOrEmpty(claveRastreo))
+            {
+                return;
+            }
+
+            lock (_sync)
+            {
+                _estados.Remove(claveRastreo);
+            }
+        }
+
+        public void ReiniciarTodo()
+        {
+            lock (_sync)
+            {
+                _estados.Clear();
+            }
+        }
+
+        private static int CalcularSegundosBloqueo(int fallos)
+        {
+            if (fallos >= 8)
+            {
+                return 300; // 5 minutos
+            }
+
+            if (fallos >= 5)
+            {
+                return 30;
+            }
+
+            if (fallos >= 3)
+            {
+                return 5;
+            }
+
+            return 0;
+        }
+
+        private void LimpiarEntradasExpiradas(DateTime ahoraUtc)
+        {
+            List<string> obsoletas = new List<string>();
+            foreach (KeyValuePair<string, EstadoIntentos> par in _estados)
+            {
+                if ((ahoraUtc - par.Value.UltimoIntentoUtc) > TimeSpan.FromMinutes(30))
+                {
+                    obsoletas.Add(par.Key);
+                }
+            }
+
+            for (int i = 0; i < obsoletas.Count; i++)
+            {
+                _estados.Remove(obsoletas[i]);
+            }
+        }
+    }
+
+    /// <summary>
     /// Servicio de autenticación y administración de cuentas de operador.
-    /// Aplica las restricciones de permisos en Core y registra auditoría sin contraseñas ni datos sensibles.
+    /// Aplica las restricciones de permisos en Core, anti fuerza bruta, protección concurrente del último admin
+    /// y auditoría atómica libre de contraseñas o texto libre de usuario en intentos fallidos.
     /// </summary>
     public sealed class ServicioOperadores
     {
@@ -14,14 +156,18 @@ namespace Gym_System.Core
             @"^[a-z0-9._-]{3,50}$",
             RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
+        private static readonly ControlIntentosLogin ControlGlobalIntentos = new ControlIntentosLogin();
+
         private readonly IRepositorioOperadores _repositorio;
+        private readonly ControlIntentosLogin _controlIntentos;
+        private readonly bool _esRepositorioSql;
 
         public ServicioOperadores()
-            : this(new Operadores_conexion())
+            : this(new Operadores_conexion(), ControlGlobalIntentos)
         {
         }
 
-        public ServicioOperadores(IRepositorioOperadores repositorio)
+        public ServicioOperadores(IRepositorioOperadores repositorio, ControlIntentosLogin controlIntentos = null)
         {
             if (repositorio == null)
             {
@@ -29,6 +175,8 @@ namespace Gym_System.Core
             }
 
             _repositorio = repositorio;
+            _controlIntentos = controlIntentos ?? ControlGlobalIntentos;
+            _esRepositorioSql = repositorio is Operadores_conexion;
         }
 
         public static string NormalizarYValidarUsuario(string usuario)
@@ -72,7 +220,7 @@ namespace Gym_System.Core
 
         public ResultadoAutenticacion Autenticar(string usuario, string clave, DateTime? ahoraUtc = null)
         {
-            DateTime marcaUtc = ahoraUtc ?? DateTime.UtcNow;
+            DateTime marcaUtc = ahoraUtc ?? SesionOperador.ObtenerAhoraUtc();
 
             if (string.IsNullOrWhiteSpace(usuario) || string.IsNullOrEmpty(clave))
             {
@@ -80,11 +228,44 @@ namespace Gym_System.Core
             }
 
             string usuarioNormalizado = usuario.Trim().ToLowerInvariant();
+            // Clave de rastreo anti fuerza bruta (en memoria únicamente; nunca se persiste si el usuario no existe)
+            string claveRastreo = usuarioNormalizado.Length <= 50
+                ? usuarioNormalizado
+                : usuarioNormalizado.Substring(0, 50);
+
+            int segundosRestantes;
+            if (_controlIntentos.EstaBloqueado(claveRastreo, marcaUtc, out segundosRestantes))
+            {
+                return ResultadoAutenticacion.Fallido(
+                    "Demasiados intentos fallidos. Espera " + segundosRestantes + " segundo(s) antes de volver a intentar.",
+                    bloqueadoPorIntentos: true);
+            }
+
             OperadorCredencialRegistro registro = _repositorio.ObtenerPorUsuario(usuarioNormalizado);
 
             if (registro == null || !registro.Cuenta.Activo)
             {
-                RegistrarAuditoriaLoginFallido(usuarioNormalizado, registro != null ? registro.Cuenta.Id : (long?)null, marcaUtc);
+                // Igualar costo de derivación PBKDF2-SHA256 para evitar oráculo de tiempo por existencia de cuenta
+                ClaveHasher.EjecutarDerivacionSimulada(clave);
+                int bloqueoSecs = _controlIntentos.RegistrarFallo(claveRastreo, marcaUtc);
+
+                // NUNCA persistir el texto libre tecleado si la cuenta no existe (podría ser una contraseña pegada por error)
+                if (registro != null)
+                {
+                    RegistrarAuditoriaLoginFallido(registro.Cuenta.Usuario, registro.Cuenta.Id, marcaUtc);
+                }
+                else
+                {
+                    RegistrarAuditoriaLoginFallido("desconocido", null, marcaUtc);
+                }
+
+                if (bloqueoSecs > 0)
+                {
+                    return ResultadoAutenticacion.Fallido(
+                        "Usuario o contraseña incorrectos. Acceso pausado " + bloqueoSecs + " segundo(s) por intentos fallidos.",
+                        bloqueadoPorIntentos: true);
+                }
+
                 return ResultadoAutenticacion.Fallido("Usuario o contraseña incorrectos.");
             }
 
@@ -97,11 +278,20 @@ namespace Gym_System.Core
 
             if (!claveValida)
             {
-                RegistrarAuditoriaLoginFallido(usuarioNormalizado, registro.Cuenta.Id, marcaUtc);
+                int bloqueoSecs = _controlIntentos.RegistrarFallo(claveRastreo, marcaUtc);
+                RegistrarAuditoriaLoginFallido(registro.Cuenta.Usuario, registro.Cuenta.Id, marcaUtc);
+
+                if (bloqueoSecs > 0)
+                {
+                    return ResultadoAutenticacion.Fallido(
+                        "Usuario o contraseña incorrectos. Acceso pausado " + bloqueoSecs + " segundo(s) por intentos fallidos.",
+                        bloqueadoPorIntentos: true);
+                }
+
                 return ResultadoAutenticacion.Fallido("Usuario o contraseña incorrectos.");
             }
 
-            _repositorio.RegistrarUltimoAcceso(registro.Cuenta.Id, marcaUtc);
+            _controlIntentos.Reiniciar(claveRastreo);
 
             OperadorAutenticado autenticado = new OperadorAutenticado(
                 registro.Cuenta.Id,
@@ -111,9 +301,7 @@ namespace Gym_System.Core
                 marcaUtc,
                 registro.Cuenta.RequiereCambioClave);
 
-            SesionOperador.Iniciar(autenticado, marcaUtc);
-
-            Auditoria.Registrar(
+            EventoAuditoria eventoLogin = Auditoria.ConstruirEvento(
                 CategoriaAuditoria.Sesion,
                 OperacionAuditoria.SesionLogin,
                 entidad: "Operador",
@@ -124,19 +312,36 @@ namespace Gym_System.Core
                 fechaUtc: marcaUtc,
                 operadorExplicito: autenticado);
 
+            _repositorio.RegistrarUltimoAcceso(registro.Cuenta.Id, marcaUtc, eventoLogin);
+
+            if (!_esRepositorioSql)
+            {
+                Auditoria.RegistrarInterno(
+                    eventoLogin.Categoria,
+                    eventoLogin.Operacion,
+                    eventoLogin.Entidad,
+                    eventoLogin.EntidadId,
+                    eventoLogin.Motivo,
+                    eventoLogin.Detalle,
+                    eventoLogin.Resultado,
+                    eventoLogin.FechaUtc,
+                    autenticado);
+            }
+
+            SesionOperador.Iniciar(autenticado, marcaUtc);
             return ResultadoAutenticacion.Correcto(autenticado);
         }
 
         public void CerrarSesion(bool porInactividad = false, DateTime? ahoraUtc = null)
         {
             OperadorAutenticado actual = SesionOperador.Actual;
-            DateTime marcaUtc = ahoraUtc ?? DateTime.UtcNow;
+            DateTime marcaUtc = ahoraUtc ?? SesionOperador.ObtenerAhoraUtc();
 
             if (actual != null)
             {
                 try
                 {
-                    Auditoria.Registrar(
+                    Auditoria.RegistrarInterno(
                         CategoriaAuditoria.Sesion,
                         porInactividad ? OperacionAuditoria.SesionBloqueoInactividad : OperacionAuditoria.SesionLogout,
                         entidad: "Operador",
@@ -189,7 +394,18 @@ namespace Gym_System.Core
             }
 
             ClaveHashResultado hash = ClaveHasher.GenerarHash(claveInicial);
-            DateTime marcaUtc = ahoraUtc ?? DateTime.UtcNow;
+            DateTime marcaUtc = ahoraUtc ?? SesionOperador.ObtenerAhoraUtc();
+
+            EventoAuditoria evento = Auditoria.ConstruirEvento(
+                CategoriaAuditoria.Operador,
+                OperacionAuditoria.OperadorCrear,
+                entidad: "Operador",
+                entidadId: null,
+                motivo: null,
+                detalle: "Usuario=" + usuarioNorm + "; Rol=" + rolNorm + "; RequiereCambioClave=" + requiereCambioClave,
+                resultado: ResultadoAuditoria.Exitoso,
+                fechaUtc: marcaUtc,
+                operadorExplicito: admin);
 
             long nuevoId = _repositorio.Crear(
                 usuarioNorm,
@@ -198,18 +414,22 @@ namespace Gym_System.Core
                 hash,
                 requiereCambioClave,
                 admin.Id,
-                marcaUtc);
+                marcaUtc,
+                evento);
 
-            Auditoria.Registrar(
-                CategoriaAuditoria.Operador,
-                OperacionAuditoria.OperadorCrear,
-                entidad: "Operador",
-                entidadId: nuevoId,
-                motivo: null,
-                detalle: "Usuario=" + usuarioNorm + "; Rol=" + rolNorm + "; RequiereCambioClave=" + requiereCambioClave,
-                resultado: ResultadoAuditoria.Exitoso,
-                fechaUtc: marcaUtc,
-                operadorExplicito: admin);
+            if (!_esRepositorioSql)
+            {
+                Auditoria.RegistrarInterno(
+                    evento.Categoria,
+                    evento.Operacion,
+                    evento.Entidad,
+                    nuevoId,
+                    evento.Motivo,
+                    evento.Detalle,
+                    evento.Resultado,
+                    evento.FechaUtc,
+                    admin);
+            }
 
             return new OperadorResumen(
                 nuevoId,
@@ -251,27 +471,9 @@ namespace Gym_System.Core
                 throw new ArgumentException("El rol debe ser 'admin' o 'recepcion'.", nameof(rol));
             }
 
-            bool eraAdminActivo = existente.Activo && string.Equals(existente.Rol, RolOperador.Admin, StringComparison.Ordinal);
-            bool seguiraAdminActivo = activo && string.Equals(rolNorm, RolOperador.Admin, StringComparison.Ordinal);
+            DateTime marcaUtc = ahoraUtc ?? SesionOperador.ObtenerAhoraUtc();
 
-            if (eraAdminActivo && !seguiraAdminActivo)
-            {
-                int adminsActivos = _repositorio.ContarAdministradoresActivos();
-                if (adminsActivos <= 1)
-                {
-                    throw new InvalidOperationException(
-                        "No se puede desactivar ni cambiar de rol al último administrador activo del sistema.");
-                }
-            }
-
-            DateTime marcaUtc = ahoraUtc ?? DateTime.UtcNow;
-            bool actualizado = _repositorio.ActualizarPerfil(operadorId, nombreLimpio, rolNorm, activo, marcaUtc);
-            if (!actualizado)
-            {
-                throw new InvalidOperationException("No se pudo actualizar la cuenta del operador.");
-            }
-
-            Auditoria.Registrar(
+            EventoAuditoria evento = Auditoria.ConstruirEvento(
                 CategoriaAuditoria.Operador,
                 OperacionAuditoria.OperadorEditar,
                 entidad: "Operador",
@@ -281,6 +483,47 @@ namespace Gym_System.Core
                 resultado: ResultadoAuditoria.Exitoso,
                 fechaUtc: marcaUtc,
                 operadorExplicito: admin);
+
+            bool actualizado = _repositorio.ActualizarPerfilConProteccionUltimoAdmin(
+                operadorId,
+                nombreLimpio,
+                rolNorm,
+                activo,
+                marcaUtc,
+                evento);
+
+            if (!actualizado)
+            {
+                throw new InvalidOperationException("No se pudo actualizar la cuenta del operador.");
+            }
+
+            if (!_esRepositorioSql)
+            {
+                Auditoria.RegistrarInterno(
+                    evento.Categoria,
+                    evento.Operacion,
+                    evento.Entidad,
+                    evento.EntidadId,
+                    evento.Motivo,
+                    evento.Detalle,
+                    evento.Resultado,
+                    evento.FechaUtc,
+                    admin);
+            }
+
+            // Si el propio operador en sesión fue editado (desactivado o degradado), reflejar de inmediato
+            OperadorAutenticado sesionActual = SesionOperador.Actual;
+            if (sesionActual != null && sesionActual.Id == operadorId)
+            {
+                if (!activo)
+                {
+                    SesionOperador.Cerrar();
+                }
+                else if (!string.Equals(sesionActual.Rol, rolNorm, StringComparison.Ordinal))
+                {
+                    SesionOperador.ActualizarRolEnSesion(rolNorm);
+                }
+            }
 
             return new OperadorResumen(
                 operadorId,
@@ -316,15 +559,9 @@ namespace Gym_System.Core
             }
 
             ClaveHashResultado hash = ClaveHasher.GenerarHash(nuevaClaveTemporal);
-            DateTime marcaUtc = ahoraUtc ?? DateTime.UtcNow;
+            DateTime marcaUtc = ahoraUtc ?? SesionOperador.ObtenerAhoraUtc();
 
-            bool actualizado = _repositorio.ActualizarClave(operadorId, hash, requiereCambioClave, marcaUtc);
-            if (!actualizado)
-            {
-                throw new InvalidOperationException("No se pudo restablecer la contraseña del operador.");
-            }
-
-            Auditoria.Registrar(
+            EventoAuditoria evento = Auditoria.ConstruirEvento(
                 CategoriaAuditoria.Operador,
                 OperacionAuditoria.OperadorRestablecerClave,
                 entidad: "Operador",
@@ -334,6 +571,28 @@ namespace Gym_System.Core
                 resultado: ResultadoAuditoria.Exitoso,
                 fechaUtc: marcaUtc,
                 operadorExplicito: admin);
+
+            bool actualizado = _repositorio.ActualizarClave(operadorId, hash, requiereCambioClave, marcaUtc, evento);
+            if (!actualizado)
+            {
+                throw new InvalidOperationException("No se pudo restablecer la contraseña del operador.");
+            }
+
+            _controlIntentos.Reiniciar(existente.Usuario);
+
+            if (!_esRepositorioSql)
+            {
+                Auditoria.RegistrarInterno(
+                    evento.Categoria,
+                    evento.Operacion,
+                    evento.Entidad,
+                    evento.EntidadId,
+                    evento.Motivo,
+                    evento.Detalle,
+                    evento.Resultado,
+                    evento.FechaUtc,
+                    admin);
+            }
         }
 
         public void CambiarClavePropia(string claveActual, string nuevaClave, DateTime? ahoraUtc = null)
@@ -369,13 +628,7 @@ namespace Gym_System.Core
             }
 
             ClaveHashResultado nuevoHash = ClaveHasher.GenerarHash(nuevaClave);
-            DateTime marcaUtc = ahoraUtc ?? DateTime.UtcNow;
-
-            bool actualizado = _repositorio.ActualizarClave(actual.Id, nuevoHash, false, marcaUtc);
-            if (!actualizado)
-            {
-                throw new InvalidOperationException("No se pudo actualizar la contraseña.");
-            }
+            DateTime marcaUtc = ahoraUtc ?? SesionOperador.ObtenerAhoraUtc();
 
             OperadorAutenticado actualizadoSesion = new OperadorAutenticado(
                 actual.Id,
@@ -384,9 +637,8 @@ namespace Gym_System.Core
                 actual.Rol,
                 actual.InicioSesionUtc,
                 requiereCambioClave: false);
-            SesionOperador.Iniciar(actualizadoSesion, marcaUtc);
 
-            Auditoria.Registrar(
+            EventoAuditoria evento = Auditoria.ConstruirEvento(
                 CategoriaAuditoria.Operador,
                 OperacionAuditoria.OperadorCambiarClave,
                 entidad: "Operador",
@@ -396,23 +648,48 @@ namespace Gym_System.Core
                 resultado: ResultadoAuditoria.Exitoso,
                 fechaUtc: marcaUtc,
                 operadorExplicito: actualizadoSesion);
+
+            bool actualizado = _repositorio.ActualizarClave(actual.Id, nuevoHash, false, marcaUtc, evento);
+            if (!actualizado)
+            {
+                throw new InvalidOperationException("No se pudo actualizar la contraseña.");
+            }
+
+            if (!_esRepositorioSql)
+            {
+                Auditoria.RegistrarInterno(
+                    evento.Categoria,
+                    evento.Operacion,
+                    evento.Entidad,
+                    evento.EntidadId,
+                    evento.Motivo,
+                    evento.Detalle,
+                    evento.Resultado,
+                    evento.FechaUtc,
+                    actualizadoSesion);
+            }
+
+            SesionOperador.Iniciar(actualizadoSesion, marcaUtc);
         }
 
-        private static void RegistrarAuditoriaLoginFallido(string usuarioNormalizado, long? operadorId, DateTime marcaUtc)
+        private static void RegistrarAuditoriaLoginFallido(string usuarioSeguroRegistradoODesconocido, long? operadorId, DateTime marcaUtc)
         {
             try
             {
-                Auditoria.Registrar(
+                Auditoria.RegistrarInterno(
                     CategoriaAuditoria.Sesion,
                     OperacionAuditoria.SesionLogin,
                     entidad: "Operador",
                     entidadId: operadorId,
                     motivo: null,
-                    detalle: "Intento de inicio de sesión rechazado.",
+                    detalle: operadorId.HasValue
+                        ? "Intento de inicio de sesión rechazado."
+                        : "Intento de inicio de sesión rechazado (cuenta inexistente o inactiva).",
                     resultado: ResultadoAuditoria.Denegado,
                     fechaUtc: marcaUtc,
                     operadorExplicito: null,
-                    usuarioSistemaFallback: usuarioNormalizado);
+                    usuarioSistemaFallback: usuarioSeguroRegistradoODesconocido,
+                    operadorIdFallback: operadorId);
             }
             catch
             {

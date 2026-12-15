@@ -1,12 +1,13 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.Configuration;
 
 namespace Gym_System.Core
 {
     /// <summary>
-    /// Excepción lanzada en la capa Core cuando el operador actual carece del permiso requerido
-    /// o no existe una sesión autenticada activa.
+    /// Excepción lanzada en la capa Core cuando el operador actual carece del permiso requerido,
+    /// su sesión venció por inactividad o su cuenta/rol fue revocado.
     /// </summary>
     public sealed class AutorizacionException : UnauthorizedAccessException
     {
@@ -30,9 +31,13 @@ namespace Gym_System.Core
     /// <summary>
     /// Punto central de autorización en Core. Todas las operaciones restringidas deben invocar
     /// <see cref="Exigir(PermisoOperacion, string)"/> independientemente de la visibilidad de botones en UI.
+    /// Verifica sesión activa, caducidad por inactividad (10 min) y estado/rol vigente en dbo.Operadores.
     /// </summary>
     public static class Autorizacion
     {
+        private static readonly object _syncValidador = new object();
+        private static Func<long, OperadorResumen> _validadorOperador;
+
         private static readonly HashSet<PermisoOperacion> PermisosRecepcion = new HashSet<PermisoOperacion>
         {
             PermisoOperacion.CobrarPlan,
@@ -59,6 +64,22 @@ namespace Gym_System.Core
             return todos;
         }
 
+        internal static void ConfigurarValidadorOperador(Func<long, OperadorResumen> validador)
+        {
+            lock (_syncValidador)
+            {
+                _validadorOperador = validador;
+            }
+        }
+
+        internal static void RestablecerValidadorPorDefecto()
+        {
+            lock (_syncValidador)
+            {
+                _validadorOperador = null;
+            }
+        }
+
         public static bool TienePermiso(string rol, PermisoOperacion permiso)
         {
             string normalizado = RolOperador.Normalizar(rol);
@@ -78,7 +99,7 @@ namespace Gym_System.Core
         public static bool TienePermisoActual(PermisoOperacion permiso)
         {
             OperadorAutenticado actual = SesionOperador.Actual;
-            if (actual == null)
+            if (actual == null || SesionOperador.EstaInactiva())
             {
                 return false;
             }
@@ -104,23 +125,32 @@ namespace Gym_System.Core
 
         public static OperadorAutenticado ExigirAutenticado(string contextoOperacion = null)
         {
-            OperadorAutenticado actual = SesionOperador.Actual;
-            if (actual == null)
-            {
-                string sufijo = string.IsNullOrWhiteSpace(contextoOperacion)
-                    ? string.Empty
-                    : " (" + contextoOperacion.Trim() + ")";
-                throw new AutorizacionException(
-                    "Se requiere iniciar sesión para ejecutar esta operación" + sufijo + ".",
-                    PermisoOperacion.OperarAcceso,
-                    string.Empty,
-                    string.Empty);
-            }
-
-            return actual;
+            return ValidarSesionVigenteYActiva(PermisoOperacion.OperarAcceso, contextoOperacion);
         }
 
         public static OperadorAutenticado Exigir(PermisoOperacion permiso, string contextoOperacion = null)
+        {
+            OperadorAutenticado actual = ValidarSesionVigenteYActiva(permiso, contextoOperacion);
+
+            if (!TienePermiso(actual.Rol, permiso))
+            {
+                Auditoria.RegistrarIntentoDenegadoSeguro(permiso, contextoOperacion, actual);
+
+                string descripcion = string.IsNullOrWhiteSpace(contextoOperacion)
+                    ? permiso.ToString()
+                    : contextoOperacion.Trim();
+                throw new AutorizacionException(
+                    "Permiso denegado para el rol \"" + actual.RolEtiqueta + "\" en la operación: " + descripcion + ".",
+                    permiso,
+                    actual.Rol,
+                    actual.Usuario);
+            }
+
+            SesionOperador.RegistrarActividad();
+            return actual;
+        }
+
+        private static OperadorAutenticado ValidarSesionVigenteYActiva(PermisoOperacion permiso, string contextoOperacion)
         {
             OperadorAutenticado actual = SesionOperador.Actual;
             if (actual == null)
@@ -137,21 +167,78 @@ namespace Gym_System.Core
                     string.Empty);
             }
 
-            if (!TienePermiso(actual.Rol, permiso))
+            // 1. Verificar caducidad por inactividad (10 min) directamente en Core
+            if (SesionOperador.EstaInactiva())
             {
-                Auditoria.RegistrarIntentoDenegadoSeguro(permiso, contextoOperacion, actual);
+                Auditoria.RegistrarBloqueoInactividadSeguro(actual);
+                SesionOperador.Cerrar();
 
-                string descripcion = string.IsNullOrWhiteSpace(contextoOperacion)
-                    ? permiso.ToString()
-                    : contextoOperacion.Trim();
                 throw new AutorizacionException(
-                    "Permiso denegado para el rol \"" + actual.RolEtiqueta + "\" en la operación: " + descripcion + ".",
+                    "La sesión expiró tras 10 minutos de inactividad. Inicia sesión nuevamente.",
                     permiso,
                     actual.Rol,
                     actual.Usuario);
             }
 
+            // 2. Revalidar estado activo y rol vigente en el repositorio de operadores (revocación inmediata)
+            OperadorResumen estadoVivo = ConsultarEstadoOperadorVivo(actual.Id);
+            if (estadoVivo != null)
+            {
+                if (!estadoVivo.Activo)
+                {
+                    Auditoria.RegistrarIntentoDenegadoSeguro(permiso, "Cuenta desactivada", actual);
+                    SesionOperador.Cerrar();
+
+                    throw new AutorizacionException(
+                        "Tu cuenta de operador fue desactivada. Inicia sesión con una cuenta activa.",
+                        permiso,
+                        actual.Rol,
+                        actual.Usuario);
+                }
+
+                if (!string.Equals(estadoVivo.Rol, actual.Rol, StringComparison.Ordinal))
+                {
+                    actual = SesionOperador.ActualizarRolEnSesion(estadoVivo.Rol);
+                }
+            }
+
             return actual;
+        }
+
+        private static OperadorResumen ConsultarEstadoOperadorVivo(long operadorId)
+        {
+            Func<long, OperadorResumen> validador;
+            lock (_syncValidador)
+            {
+                validador = _validadorOperador;
+            }
+
+            if (validador != null)
+            {
+                OperadorResumen cuenta = validador(operadorId);
+                if (cuenta == null)
+                {
+                    return new OperadorResumen(operadorId, "eliminado", "Eliminado", RolOperador.Recepcion, false, false, DateTime.MinValue);
+                }
+
+                return cuenta;
+            }
+
+            ConnectionStringSettings settings = ConfigurationManager.ConnectionStrings["GymDbConnection"];
+            if (settings != null && !string.IsNullOrWhiteSpace(settings.ConnectionString))
+            {
+                Operadores_conexion repo = new Operadores_conexion(settings.ConnectionString);
+                OperadorResumen cuenta = repo.ObtenerPorId(operadorId);
+                if (cuenta == null)
+                {
+                    // La cuenta fue eliminada fuera de banda: tratar como inactiva (fail-closed)
+                    return new OperadorResumen(operadorId, "eliminado", "Eliminado", RolOperador.Recepcion, false, false, DateTime.MinValue);
+                }
+
+                return cuenta;
+            }
+
+            return null;
         }
     }
 }

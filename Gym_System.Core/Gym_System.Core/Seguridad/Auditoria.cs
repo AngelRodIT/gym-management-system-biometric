@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Configuration;
+using System.Data.SqlClient;
 using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -76,7 +77,7 @@ namespace Gym_System.Core
     }
 
     /// <summary>
-    /// Resumen por trimestre calendario para la política de retención trimestral (archivado/revisión sin borrado automático).
+    /// Resumen por trimestre calendario para la política de retención trimestral (append-only sin borrado ni UPDATE en auditoría).
     /// </summary>
     public sealed class ResumenTrimestreAuditoria
     {
@@ -88,7 +89,7 @@ namespace Gym_System.Core
     }
 
     /// <summary>
-    /// Contrato de persistencia de auditoría. Por diseño de retención trimestral NO expone operaciones de borrado.
+    /// Contrato de persistencia de auditoría estrictamente append-only (solo inserción y lectura; sin UPDATE ni DELETE).
     /// </summary>
     public interface IRepositorioAuditoria
     {
@@ -104,7 +105,7 @@ namespace Gym_System.Core
 
         List<ResumenTrimestreAuditoria> ObtenerResumenTrimestral();
 
-        int MarcarTrimestreArchivado(string trimestre, long adminOperadorId, DateTime archivadoUtc);
+        int MarcarTrimestreArchivado(string trimestre, long adminOperadorId, DateTime archivadoUtc, EventoAuditoria eventoArchivo);
     }
 
     /// <summary>
@@ -179,7 +180,7 @@ namespace Gym_System.Core
 
     /// <summary>
     /// Fachada de auditoría para todos los módulos de Core y UI.
-    /// Registra quién, cuándo y qué operación se realizó, con política de retención trimestral sin borrado automático.
+    /// Registra quién, cuándo y qué operación se realizó, con soporte transaccional atómico y retención trimestral append-only.
     /// </summary>
     public static class Auditoria
     {
@@ -211,6 +212,17 @@ namespace Gym_System.Core
             }
         }
 
+        internal static bool TieneRepositorioPersonalizado
+        {
+            get
+            {
+                lock (_sync)
+                {
+                    return _repositorio != null;
+                }
+            }
+        }
+
         public static string CalcularTrimestre(DateTime fechaUtc)
         {
             int trimestre = ((fechaUtc.Month - 1) / 3) + 1;
@@ -222,7 +234,35 @@ namespace Gym_System.Core
             return !string.IsNullOrWhiteSpace(trimestre) && PatronTrimestre.IsMatch(trimestre.Trim());
         }
 
+        /// <summary>
+        /// Registra un evento de auditoría atribuido al operador autenticado actual.
+        /// No permite que código externo suplante el actor de auditoría.
+        /// </summary>
         public static EventoAuditoria Registrar(
+            string categoria,
+            string operacion,
+            string entidad = null,
+            long? entidadId = null,
+            string motivo = null,
+            string detalle = null,
+            string resultado = ResultadoAuditoria.Exitoso,
+            DateTime? fechaUtc = null)
+        {
+            OperadorAutenticado operador = SesionOperador.Actual;
+            return RegistrarInterno(
+                categoria,
+                operacion,
+                entidad,
+                entidadId,
+                motivo,
+                detalle,
+                resultado,
+                fechaUtc,
+                operador,
+                usuarioSistemaFallback: null);
+        }
+
+        internal static EventoAuditoria ConstruirEvento(
             string categoria,
             string operacion,
             string entidad = null,
@@ -232,7 +272,8 @@ namespace Gym_System.Core
             string resultado = ResultadoAuditoria.Exitoso,
             DateTime? fechaUtc = null,
             OperadorAutenticado operadorExplicito = null,
-            string usuarioSistemaFallback = null)
+            string usuarioSistemaFallback = null,
+            long? operadorIdFallback = null)
         {
             if (string.IsNullOrWhiteSpace(categoria))
             {
@@ -245,20 +286,20 @@ namespace Gym_System.Core
             }
 
             string resultadoNormalizado = NormalizarResultado(resultado);
-            DateTime marcaUtc = (fechaUtc ?? DateTime.UtcNow);
+            DateTime marcaUtc = fechaUtc ?? SesionOperador.ObtenerAhoraUtc();
             if (marcaUtc.Kind == DateTimeKind.Local)
             {
                 marcaUtc = marcaUtc.ToUniversalTime();
             }
 
             OperadorAutenticado operador = operadorExplicito ?? SesionOperador.Actual;
-            long? operadorId = operador != null ? (long?)operador.Id : null;
+            long? operadorId = operador != null ? (long?)operador.Id : operadorIdFallback;
             string operadorUsuario = operador != null
                 ? operador.Usuario
-                : (string.IsNullOrWhiteSpace(usuarioSistemaFallback) ? "anonimo" : AuditoriaSanitizador.Sanitizar(usuarioSistemaFallback, 50));
+                : (string.IsNullOrWhiteSpace(usuarioSistemaFallback) ? "sistema" : AuditoriaSanitizador.Sanitizar(usuarioSistemaFallback, 50));
             string operadorRol = operador != null ? operador.Rol : RolOperador.Sistema;
 
-            EventoAuditoria evento = new EventoAuditoria
+            return new EventoAuditoria
             {
                 FechaUtc = marcaUtc,
                 OperadorId = operadorId,
@@ -273,10 +314,63 @@ namespace Gym_System.Core
                 Resultado = resultadoNormalizado,
                 Trimestre = CalcularTrimestre(marcaUtc)
             };
+        }
+
+        internal static EventoAuditoria RegistrarInterno(
+            string categoria,
+            string operacion,
+            string entidad = null,
+            long? entidadId = null,
+            string motivo = null,
+            string detalle = null,
+            string resultado = ResultadoAuditoria.Exitoso,
+            DateTime? fechaUtc = null,
+            OperadorAutenticado operadorExplicito = null,
+            string usuarioSistemaFallback = null,
+            long? operadorIdFallback = null)
+        {
+            EventoAuditoria evento = ConstruirEvento(
+                categoria,
+                operacion,
+                entidad,
+                entidadId,
+                motivo,
+                detalle,
+                resultado,
+                fechaUtc,
+                operadorExplicito,
+                usuarioSistemaFallback,
+                operadorIdFallback);
 
             IRepositorioAuditoria repo = ResolverRepositorio(obligatorio: true);
             evento.Id = repo.Insertar(evento);
             return evento;
+        }
+
+        /// <summary>
+        /// Persiste el evento de auditoría dentro de la misma conexión y transacción SQL de la operación de negocio.
+        /// Garantiza atomicidad total: si falla la auditoría, se revierte también la operación de negocio.
+        /// </summary>
+        internal static long RegistrarEnTransaccion(SqlConnection conn, SqlTransaction tx, EventoAuditoria evento)
+        {
+            if (conn == null)
+            {
+                throw new ArgumentNullException(nameof(conn));
+            }
+
+            if (tx == null)
+            {
+                throw new ArgumentNullException(nameof(tx));
+            }
+
+            if (evento == null)
+            {
+                throw new ArgumentNullException(nameof(evento));
+            }
+
+            long id = Auditoria_conexion.InsertarEnTransaccion(conn, tx, evento);
+            evento.Id = id;
+            return id;
         }
 
         public static List<EventoAuditoria> Consultar(
@@ -317,7 +411,8 @@ namespace Gym_System.Core
         }
 
         /// <summary>
-        /// Marca como archivados/revisados los eventos de un trimestre calendario SIN eliminar ningún registro.
+        /// Registra en dbo.AuditoriaArchivoTrimestral (append-only) la revisión/archivado de un trimestre calendario
+        /// SIN actualizar ni eliminar ningún registro de dbo.AuditoriaOperaciones.
         /// </summary>
         public static int ArchivarTrimestre(string trimestre, DateTime? ahoraUtc = null)
         {
@@ -331,27 +426,25 @@ namespace Gym_System.Core
             }
 
             string trimestreNorm = trimestre.Trim().ToUpperInvariant();
-            DateTime marcaUtc = ahoraUtc ?? DateTime.UtcNow;
+            DateTime marcaUtc = ahoraUtc ?? SesionOperador.ObtenerAhoraUtc();
             if (marcaUtc.Kind == DateTimeKind.Local)
             {
                 marcaUtc = marcaUtc.ToUniversalTime();
             }
 
-            IRepositorioAuditoria repo = ResolverRepositorio(obligatorio: true);
-            int marcados = repo.MarcarTrimestreArchivado(trimestreNorm, admin.Id, marcaUtc);
-
-            Registrar(
+            EventoAuditoria eventoArchivo = ConstruirEvento(
                 CategoriaAuditoria.Operador,
                 OperacionAuditoria.AuditoriaArchivarTrimestre,
                 entidad: "Auditoria",
                 entidadId: null,
-                motivo: "Revisión y archivado trimestral sin borrado automático",
-                detalle: "Trimestre=" + trimestreNorm + "; EventosMarcados=" + marcados,
+                motivo: "Revisión y archivado trimestral append-only sin borrado automático",
+                detalle: "Trimestre=" + trimestreNorm,
                 resultado: ResultadoAuditoria.Exitoso,
                 fechaUtc: marcaUtc,
                 operadorExplicito: admin);
 
-            return marcados;
+            IRepositorioAuditoria repo = ResolverRepositorio(obligatorio: true);
+            return repo.MarcarTrimestreArchivado(trimestreNorm, admin.Id, marcaUtc, eventoArchivo);
         }
 
         internal static void RegistrarIntentoDenegadoSeguro(
@@ -367,31 +460,57 @@ namespace Gym_System.Core
                     return;
                 }
 
-                DateTime ahoraUtc = DateTime.UtcNow;
+                DateTime ahoraUtc = SesionOperador.ObtenerAhoraUtc();
                 string detalle = "Permiso=" + permiso +
                     (string.IsNullOrWhiteSpace(contextoOperacion) ? string.Empty : "; Contexto=" + contextoOperacion.Trim());
 
-                EventoAuditoria evento = new EventoAuditoria
-                {
-                    FechaUtc = ahoraUtc,
-                    OperadorId = operador != null ? (long?)operador.Id : null,
-                    OperadorUsuario = operador != null ? operador.Usuario : "anonimo",
-                    OperadorRol = operador != null ? operador.Rol : RolOperador.Sistema,
-                    Categoria = CategoriaAuditoria.Autorizacion,
-                    Operacion = OperacionAuditoria.PermisoDenegado,
-                    Entidad = "Permiso",
-                    EntidadId = (long)permiso,
-                    Motivo = null,
-                    Detalle = AuditoriaSanitizador.Sanitizar(detalle, AuditoriaSanitizador.MaxLongitudDetalle),
-                    Resultado = ResultadoAuditoria.Denegado,
-                    Trimestre = CalcularTrimestre(ahoraUtc)
-                };
+                EventoAuditoria evento = ConstruirEvento(
+                    CategoriaAuditoria.Autorizacion,
+                    OperacionAuditoria.PermisoDenegado,
+                    entidad: "Permiso",
+                    entidadId: (long)permiso,
+                    motivo: null,
+                    detalle: detalle,
+                    resultado: ResultadoAuditoria.Denegado,
+                    fechaUtc: ahoraUtc,
+                    operadorExplicito: operador,
+                    usuarioSistemaFallback: "anonimo");
 
                 repo.Insertar(evento);
             }
             catch
             {
                 // Nunca ocultar AutorizacionException por un fallo secundario de almacenamiento de auditoría.
+            }
+        }
+
+        internal static void RegistrarBloqueoInactividadSeguro(OperadorAutenticado operador)
+        {
+            try
+            {
+                IRepositorioAuditoria repo = ResolverRepositorio(obligatorio: false);
+                if (repo == null || operador == null)
+                {
+                    return;
+                }
+
+                DateTime ahoraUtc = SesionOperador.ObtenerAhoraUtc();
+                EventoAuditoria evento = ConstruirEvento(
+                    CategoriaAuditoria.Sesion,
+                    OperacionAuditoria.SesionBloqueoInactividad,
+                    entidad: "Operador",
+                    entidadId: operador.Id,
+                    motivo: "Expiración automática detectada en Core tras 10 minutos de inactividad",
+                    detalle: "Sesión expirada por inactividad.",
+                    resultado: ResultadoAuditoria.Denegado,
+                    fechaUtc: ahoraUtc,
+                    operadorExplicito: operador);
+
+                repo.Insertar(evento);
+            }
+            catch
+            {
+                // Nunca ocultar AutorizacionException por un fallo secundario de auditoría.
             }
         }
 

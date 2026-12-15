@@ -4,6 +4,7 @@ namespace Gym_System.Core
 {
     /// <summary>
     /// Mantiene el contexto de sesión del operador autenticado y el reloj de inactividad (10 minutos por defecto).
+    /// Iniciar sesión es internal para que únicamente ServicioOperadores tras verificar credenciales establezca sesión.
     /// </summary>
     public static class SesionOperador
     {
@@ -12,8 +13,36 @@ namespace Gym_System.Core
         private static readonly object _sync = new object();
         private static OperadorAutenticado _actual;
         private static DateTime _ultimaActividadUtc = DateTime.MinValue;
+        private static Func<DateTime> _proveedorRelojUtc = () => DateTime.UtcNow;
 
         public static event EventHandler<OperadorAutenticado> SesionCambiada;
+
+        internal static DateTime ObtenerAhoraUtc()
+        {
+            Func<DateTime> proveedor;
+            lock (_sync)
+            {
+                proveedor = _proveedorRelojUtc;
+            }
+
+            return proveedor != null ? proveedor() : DateTime.UtcNow;
+        }
+
+        internal static void ConfigurarRelojUtc(Func<DateTime> proveedorRelojUtc)
+        {
+            lock (_sync)
+            {
+                _proveedorRelojUtc = proveedorRelojUtc ?? (() => DateTime.UtcNow);
+            }
+        }
+
+        internal static void RestablecerRelojPorDefecto()
+        {
+            lock (_sync)
+            {
+                _proveedorRelojUtc = () => DateTime.UtcNow;
+            }
+        }
 
         public static OperadorAutenticado Actual
         {
@@ -48,14 +77,14 @@ namespace Gym_System.Core
             }
         }
 
-        public static void Iniciar(OperadorAutenticado operador, DateTime? ahoraUtc = null)
+        internal static void Iniciar(OperadorAutenticado operador, DateTime? ahoraUtc = null)
         {
             if (operador == null)
             {
                 throw new ArgumentNullException(nameof(operador));
             }
 
-            DateTime marca = ahoraUtc ?? DateTime.UtcNow;
+            DateTime marca = ahoraUtc ?? ObtenerAhoraUtc();
             lock (_sync)
             {
                 _actual = operador;
@@ -63,6 +92,30 @@ namespace Gym_System.Core
             }
 
             NotificarCambio(operador);
+        }
+
+        internal static OperadorAutenticado ActualizarRolEnSesion(string nuevoRol)
+        {
+            OperadorAutenticado actualizado = null;
+            lock (_sync)
+            {
+                if (_actual == null)
+                {
+                    return null;
+                }
+
+                actualizado = new OperadorAutenticado(
+                    _actual.Id,
+                    _actual.Usuario,
+                    _actual.NombreCompleto,
+                    nuevoRol,
+                    _actual.InicioSesionUtc,
+                    _actual.RequiereCambioClave);
+                _actual = actualizado;
+            }
+
+            NotificarCambio(actualizado);
+            return actualizado;
         }
 
         public static void Cerrar()
@@ -76,15 +129,33 @@ namespace Gym_System.Core
             NotificarCambio(null);
         }
 
-        public static void RegistrarActividad(DateTime? ahoraUtc = null)
+        /// <summary>
+        /// Renueva la marca de última actividad ÚNICAMENTE si la sesión sigue vigente.
+        /// Si la sesión ya venció por inactividad, NO renueva el reloj y devuelve false.
+        /// </summary>
+        public static bool RegistrarActividad(DateTime? ahoraUtc = null, TimeSpan? limite = null)
         {
-            DateTime marca = ahoraUtc ?? DateTime.UtcNow;
+            TimeSpan umbral = limite ?? TiempoInactividadPorDefecto;
+            if (umbral <= TimeSpan.Zero)
+            {
+                throw new ArgumentOutOfRangeException(nameof(limite), "El tiempo de inactividad debe ser mayor a cero.");
+            }
+
+            DateTime marca = ahoraUtc ?? ObtenerAhoraUtc();
             lock (_sync)
             {
-                if (_actual != null)
+                if (_actual == null)
                 {
-                    _ultimaActividadUtc = marca;
+                    return false;
                 }
+
+                if ((marca - _ultimaActividadUtc) >= umbral)
+                {
+                    return false;
+                }
+
+                _ultimaActividadUtc = marca;
+                return true;
             }
         }
 
@@ -96,7 +167,7 @@ namespace Gym_System.Core
                 throw new ArgumentOutOfRangeException(nameof(limite), "El tiempo de inactividad debe ser mayor a cero.");
             }
 
-            DateTime referencia = ahoraUtc ?? DateTime.UtcNow;
+            DateTime referencia = ahoraUtc ?? ObtenerAhoraUtc();
             lock (_sync)
             {
                 if (_actual == null)
@@ -109,13 +180,13 @@ namespace Gym_System.Core
         }
 
         /// <summary>
-        /// Establece temporalmente una sesión (útil en pruebas automatizadas) y restaura el estado previo al disponer.
+        /// Establece temporalmente una sesión (internal para pruebas del mismo ensamblado) y restaura el estado previo al disponer.
         /// </summary>
-        public static IDisposable UsarContextoTemporal(OperadorAutenticado operador, DateTime? ahoraUtc = null)
+        internal static IDisposable UsarContextoTemporal(OperadorAutenticado operador, DateTime? ahoraUtc = null)
         {
             OperadorAutenticado previo;
             DateTime actividadPrevia;
-            DateTime marca = ahoraUtc ?? DateTime.UtcNow;
+            DateTime marca = ahoraUtc ?? ObtenerAhoraUtc();
 
             lock (_sync)
             {

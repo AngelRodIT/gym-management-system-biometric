@@ -7,8 +7,8 @@ using System.Data.SqlClient;
 namespace Gym_System.Core
 {
     /// <summary>
-    /// Persistencia SQL Server para dbo.AuditoriaOperaciones.
-    /// Aplica política de retención trimestral sin borrado automático (solo inserción, consulta y marcado de archivo).
+    /// Persistencia SQL Server estrictamente append-only para dbo.AuditoriaOperaciones y dbo.AuditoriaArchivoTrimestral.
+    /// No ejecuta UPDATE ni DELETE sobre ninguna tabla de auditoría.
     /// </summary>
     public sealed class Auditoria_conexion : IRepositorioAuditoria
     {
@@ -45,63 +45,88 @@ namespace Gym_System.Core
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
                 conn.Open();
-                const string query = @"
-                    INSERT INTO dbo.AuditoriaOperaciones
-                    (
-                        fechaUtc,
-                        operadorId,
-                        operadorUsuario,
-                        operadorRol,
-                        categoria,
-                        operacion,
-                        entidad,
-                        entidadId,
-                        motivo,
-                        detalle,
-                        resultado,
-                        trimestre
-                    )
-                    OUTPUT INSERTED.id
-                    VALUES
-                    (
-                        @FechaUtc,
-                        @OperadorId,
-                        @OperadorUsuario,
-                        @OperadorRol,
-                        @Categoria,
-                        @Operacion,
-                        @Entidad,
-                        @EntidadId,
-                        @Motivo,
-                        @Detalle,
-                        @Resultado,
-                        @Trimestre
-                    )";
+                return InsertarInterno(conn, null, evento);
+            }
+        }
 
-                using (SqlCommand cmd = new SqlCommand(query, conn))
-                {
-                    cmd.Parameters.Add("@FechaUtc", SqlDbType.DateTime2).Value = evento.FechaUtc;
-                    cmd.Parameters.Add("@OperadorId", SqlDbType.BigInt).Value =
-                        evento.OperadorId.HasValue ? (object)evento.OperadorId.Value : DBNull.Value;
-                    cmd.Parameters.Add("@OperadorUsuario", SqlDbType.NVarChar, 50).Value = evento.OperadorUsuario ?? "sistema";
-                    cmd.Parameters.Add("@OperadorRol", SqlDbType.NVarChar, 20).Value = evento.OperadorRol ?? RolOperador.Sistema;
-                    cmd.Parameters.Add("@Categoria", SqlDbType.NVarChar, 30).Value = evento.Categoria;
-                    cmd.Parameters.Add("@Operacion", SqlDbType.NVarChar, 60).Value = evento.Operacion;
-                    cmd.Parameters.Add("@Entidad", SqlDbType.NVarChar, 40).Value =
-                        string.IsNullOrWhiteSpace(evento.Entidad) ? (object)DBNull.Value : evento.Entidad;
-                    cmd.Parameters.Add("@EntidadId", SqlDbType.BigInt).Value =
-                        evento.EntidadId.HasValue ? (object)evento.EntidadId.Value : DBNull.Value;
-                    cmd.Parameters.Add("@Motivo", SqlDbType.NVarChar, AuditoriaSanitizador.MaxLongitudMotivo).Value =
-                        string.IsNullOrWhiteSpace(evento.Motivo) ? (object)DBNull.Value : evento.Motivo;
-                    cmd.Parameters.Add("@Detalle", SqlDbType.NVarChar, AuditoriaSanitizador.MaxLongitudDetalle).Value =
-                        string.IsNullOrWhiteSpace(evento.Detalle) ? (object)DBNull.Value : evento.Detalle;
-                    cmd.Parameters.Add("@Resultado", SqlDbType.NVarChar, 20).Value = evento.Resultado ?? ResultadoAuditoria.Exitoso;
-                    cmd.Parameters.Add("@Trimestre", SqlDbType.Char, 7).Value =
-                        string.IsNullOrWhiteSpace(evento.Trimestre) ? Auditoria.CalcularTrimestre(evento.FechaUtc) : evento.Trimestre;
+        internal static long InsertarEnTransaccion(SqlConnection conn, SqlTransaction tx, EventoAuditoria evento)
+        {
+            if (conn == null)
+            {
+                throw new ArgumentNullException(nameof(conn));
+            }
 
-                    object inserted = cmd.ExecuteScalar();
-                    return inserted != null && inserted != DBNull.Value ? Convert.ToInt64(inserted) : 0L;
-                }
+            if (tx == null)
+            {
+                throw new ArgumentNullException(nameof(tx));
+            }
+
+            if (evento == null)
+            {
+                throw new ArgumentNullException(nameof(evento));
+            }
+
+            return InsertarInterno(conn, tx, evento);
+        }
+
+        private static long InsertarInterno(SqlConnection conn, SqlTransaction tx, EventoAuditoria evento)
+        {
+            const string query = @"
+                INSERT INTO dbo.AuditoriaOperaciones
+                (
+                    fechaUtc,
+                    operadorId,
+                    operadorUsuario,
+                    operadorRol,
+                    categoria,
+                    operacion,
+                    entidad,
+                    entidadId,
+                    motivo,
+                    detalle,
+                    resultado,
+                    trimestre
+                )
+                OUTPUT INSERTED.id
+                VALUES
+                (
+                    @FechaUtc,
+                    @OperadorId,
+                    @OperadorUsuario,
+                    @OperadorRol,
+                    @Categoria,
+                    @Operacion,
+                    @Entidad,
+                    @EntidadId,
+                    @Motivo,
+                    @Detalle,
+                    @Resultado,
+                    @Trimestre
+                )";
+
+            using (SqlCommand cmd = new SqlCommand(query, conn, tx))
+            {
+                cmd.Parameters.Add("@FechaUtc", SqlDbType.DateTime2).Value = evento.FechaUtc;
+                cmd.Parameters.Add("@OperadorId", SqlDbType.BigInt).Value =
+                    evento.OperadorId.HasValue ? (object)evento.OperadorId.Value : DBNull.Value;
+                cmd.Parameters.Add("@OperadorUsuario", SqlDbType.NVarChar, 50).Value = evento.OperadorUsuario ?? "sistema";
+                cmd.Parameters.Add("@OperadorRol", SqlDbType.NVarChar, 20).Value = evento.OperadorRol ?? RolOperador.Sistema;
+                cmd.Parameters.Add("@Categoria", SqlDbType.NVarChar, 30).Value = evento.Categoria;
+                cmd.Parameters.Add("@Operacion", SqlDbType.NVarChar, 60).Value = evento.Operacion;
+                cmd.Parameters.Add("@Entidad", SqlDbType.NVarChar, 40).Value =
+                    string.IsNullOrWhiteSpace(evento.Entidad) ? (object)DBNull.Value : evento.Entidad;
+                cmd.Parameters.Add("@EntidadId", SqlDbType.BigInt).Value =
+                    evento.EntidadId.HasValue ? (object)evento.EntidadId.Value : DBNull.Value;
+                cmd.Parameters.Add("@Motivo", SqlDbType.NVarChar, AuditoriaSanitizador.MaxLongitudMotivo).Value =
+                    string.IsNullOrWhiteSpace(evento.Motivo) ? (object)DBNull.Value : evento.Motivo;
+                cmd.Parameters.Add("@Detalle", SqlDbType.NVarChar, AuditoriaSanitizador.MaxLongitudDetalle).Value =
+                    string.IsNullOrWhiteSpace(evento.Detalle) ? (object)DBNull.Value : evento.Detalle;
+                cmd.Parameters.Add("@Resultado", SqlDbType.NVarChar, 20).Value = evento.Resultado ?? ResultadoAuditoria.Exitoso;
+                cmd.Parameters.Add("@Trimestre", SqlDbType.Char, 7).Value =
+                    string.IsNullOrWhiteSpace(evento.Trimestre) ? Auditoria.CalcularTrimestre(evento.FechaUtc) : evento.Trimestre;
+
+                object inserted = cmd.ExecuteScalar();
+                return inserted != null && inserted != DBNull.Value ? Convert.ToInt64(inserted) : 0L;
             }
         }
 
@@ -120,28 +145,30 @@ namespace Gym_System.Core
                 conn.Open();
                 const string query = @"
                     SELECT TOP (@Limite)
-                        id,
-                        fechaUtc,
-                        operadorId,
-                        operadorUsuario,
-                        operadorRol,
-                        categoria,
-                        operacion,
-                        entidad,
-                        entidadId,
-                        motivo,
-                        detalle,
-                        resultado,
-                        trimestre,
-                        archivadoUtc,
-                        archivadoPorOperadorId
-                    FROM dbo.AuditoriaOperaciones
-                    WHERE (@DesdeUtc IS NULL OR fechaUtc >= @DesdeUtc)
-                      AND (@HastaUtc IS NULL OR fechaUtc < @HastaUtc)
-                      AND (@Categoria IS NULL OR categoria = @Categoria)
-                      AND (@Trimestre IS NULL OR trimestre = @Trimestre)
-                      AND (@IncluirArchivados = 1 OR archivadoUtc IS NULL)
-                    ORDER BY fechaUtc DESC, id DESC";
+                        o.id,
+                        o.fechaUtc,
+                        o.operadorId,
+                        o.operadorUsuario,
+                        o.operadorRol,
+                        o.categoria,
+                        o.operacion,
+                        o.entidad,
+                        o.entidadId,
+                        o.motivo,
+                        o.detalle,
+                        o.resultado,
+                        o.trimestre,
+                        a.archivadoUtc,
+                        a.archivadoPorOperadorId
+                    FROM dbo.AuditoriaOperaciones AS o
+                    LEFT JOIN dbo.AuditoriaArchivoTrimestral AS a
+                        ON a.trimestre = o.trimestre
+                    WHERE (@DesdeUtc IS NULL OR o.fechaUtc >= @DesdeUtc)
+                      AND (@HastaUtc IS NULL OR o.fechaUtc < @HastaUtc)
+                      AND (@Categoria IS NULL OR o.categoria = @Categoria)
+                      AND (@Trimestre IS NULL OR o.trimestre = @Trimestre)
+                      AND (@IncluirArchivados = 1 OR a.archivadoUtc IS NULL)
+                    ORDER BY o.fechaUtc DESC, o.id DESC";
 
                 using (SqlCommand cmd = new SqlCommand(query, conn))
                 {
@@ -197,14 +224,16 @@ namespace Gym_System.Core
                 conn.Open();
                 const string query = @"
                     SELECT
-                        trimestre,
+                        o.trimestre,
                         COUNT_BIG(*) AS totalEventos,
-                        SUM(CASE WHEN archivadoUtc IS NULL THEN 1 ELSE 0 END) AS pendientesArchivo,
-                        SUM(CASE WHEN archivadoUtc IS NOT NULL THEN 1 ELSE 0 END) AS archivados,
-                        MAX(archivadoUtc) AS ultimaFechaArchivadoUtc
-                    FROM dbo.AuditoriaOperaciones
-                    GROUP BY trimestre
-                    ORDER BY trimestre DESC";
+                        SUM(CASE WHEN a.archivadoUtc IS NULL THEN 1 ELSE 0 END) AS pendientesArchivo,
+                        SUM(CASE WHEN a.archivadoUtc IS NOT NULL THEN 1 ELSE 0 END) AS archivados,
+                        MAX(a.archivadoUtc) AS ultimaFechaArchivadoUtc
+                    FROM dbo.AuditoriaOperaciones AS o
+                    LEFT JOIN dbo.AuditoriaArchivoTrimestral AS a
+                        ON a.trimestre = o.trimestre
+                    GROUP BY o.trimestre
+                    ORDER BY o.trimestre DESC";
 
                 using (SqlCommand cmd = new SqlCommand(query, conn))
                 using (SqlDataReader reader = cmd.ExecuteReader())
@@ -228,25 +257,100 @@ namespace Gym_System.Core
             return resumen;
         }
 
-        public int MarcarTrimestreArchivado(string trimestre, long adminOperadorId, DateTime archivadoUtc)
+        /// <summary>
+        /// Inserta un registro inmutable en dbo.AuditoriaArchivoTrimestral y su evento de auditoría dentro de una misma transacción.
+        /// Nunca ejecuta UPDATE ni DELETE sobre dbo.AuditoriaOperaciones.
+        /// </summary>
+        public int MarcarTrimestreArchivado(string trimestre, long adminOperadorId, DateTime archivadoUtc, EventoAuditoria eventoArchivo)
         {
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
                 conn.Open();
-                const string query = @"
-                    UPDATE dbo.AuditoriaOperaciones
-                    SET archivadoUtc = @ArchivadoUtc,
-                        archivadoPorOperadorId = @AdminId
-                    WHERE trimestre = @Trimestre
-                      AND archivadoUtc IS NULL";
-
-                using (SqlCommand cmd = new SqlCommand(query, conn))
+                using (SqlTransaction tx = conn.BeginTransaction())
                 {
-                    cmd.Parameters.Add("@ArchivadoUtc", SqlDbType.DateTime2).Value = archivadoUtc;
-                    cmd.Parameters.Add("@AdminId", SqlDbType.BigInt).Value = adminOperadorId;
-                    cmd.Parameters.Add("@Trimestre", SqlDbType.Char, 7).Value = trimestre;
+                    try
+                    {
+                        const string queryExiste = @"
+                            SELECT COUNT(*)
+                            FROM dbo.AuditoriaArchivoTrimestral WITH (UPDLOCK, HOLDLOCK)
+                            WHERE trimestre = @Trimestre";
 
-                    return cmd.ExecuteNonQuery();
+                        int yaArchivado;
+                        using (SqlCommand cmdExiste = new SqlCommand(queryExiste, conn, tx))
+                        {
+                            cmdExiste.Parameters.Add("@Trimestre", SqlDbType.Char, 7).Value = trimestre;
+                            yaArchivado = Convert.ToInt32(cmdExiste.ExecuteScalar());
+                        }
+
+                        if (yaArchivado > 0)
+                        {
+                            tx.Rollback();
+                            return 0;
+                        }
+
+                        const string queryContar = @"
+                            SELECT COUNT_BIG(*)
+                            FROM dbo.AuditoriaOperaciones
+                            WHERE trimestre = @Trimestre";
+
+                        long totalEventos;
+                        using (SqlCommand cmdContar = new SqlCommand(queryContar, conn, tx))
+                        {
+                            cmdContar.Parameters.Add("@Trimestre", SqlDbType.Char, 7).Value = trimestre;
+                            totalEventos = Convert.ToInt64(cmdContar.ExecuteScalar());
+                        }
+
+                        if (totalEventos <= 0)
+                        {
+                            tx.Rollback();
+                            return 0;
+                        }
+
+                        const string queryInsertArchivo = @"
+                            INSERT INTO dbo.AuditoriaArchivoTrimestral
+                            (
+                                trimestre,
+                                archivadoUtc,
+                                archivadoPorOperadorId,
+                                totalEventosAlArchivar,
+                                observacion
+                            )
+                            VALUES
+                            (
+                                @Trimestre,
+                                @ArchivadoUtc,
+                                @AdminId,
+                                @TotalEventos,
+                                @Observacion
+                            )";
+
+                        using (SqlCommand cmdArchivo = new SqlCommand(queryInsertArchivo, conn, tx))
+                        {
+                            cmdArchivo.Parameters.Add("@Trimestre", SqlDbType.Char, 7).Value = trimestre;
+                            cmdArchivo.Parameters.Add("@ArchivadoUtc", SqlDbType.DateTime2).Value = archivadoUtc;
+                            cmdArchivo.Parameters.Add("@AdminId", SqlDbType.BigInt).Value = adminOperadorId;
+                            cmdArchivo.Parameters.Add("@TotalEventos", SqlDbType.BigInt).Value = totalEventos;
+                            cmdArchivo.Parameters.Add("@Observacion", SqlDbType.NVarChar, 300).Value =
+                                "Revisión y archivado trimestral sin borrado automático";
+                            cmdArchivo.ExecuteNonQuery();
+                        }
+
+                        if (eventoArchivo != null)
+                        {
+                            eventoArchivo.Detalle = AuditoriaSanitizador.Sanitizar(
+                                "Trimestre=" + trimestre + "; EventosArchivados=" + totalEventos,
+                                AuditoriaSanitizador.MaxLongitudDetalle);
+                            InsertarInterno(conn, tx, eventoArchivo);
+                        }
+
+                        tx.Commit();
+                        return totalEventos > int.MaxValue ? int.MaxValue : (int)totalEventos;
+                    }
+                    catch
+                    {
+                        try { tx.Rollback(); } catch { }
+                        throw;
+                    }
                 }
             }
         }

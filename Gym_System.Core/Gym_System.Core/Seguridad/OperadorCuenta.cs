@@ -3,6 +3,18 @@ using System;
 namespace Gym_System.Core
 {
     /// <summary>
+    /// Excepción explícita cuando la base de datos aún no tiene aplicada la migración 002
+    /// de operadores y auditoría.
+    /// </summary>
+    public sealed class EsquemaNoMigradoException : InvalidOperationException
+    {
+        public EsquemaNoMigradoException(string mensaje, Exception innerException = null)
+            : base(mensaje, innerException)
+        {
+        }
+    }
+
+    /// <summary>
     /// Vista pública y segura de una cuenta de operador (sin hash ni sal de contraseña).
     /// </summary>
     public sealed class OperadorResumen
@@ -52,6 +64,7 @@ namespace Gym_System.Core
 
     /// <summary>
     /// Identidad inmutable del operador autenticado en la sesión activa.
+    /// Su constructor es internal para impedir que código externo a Gym_System.Core fabrique roles o identidades.
     /// </summary>
     public sealed class OperadorAutenticado
     {
@@ -67,7 +80,7 @@ namespace Gym_System.Core
             get { return RolOperador.ObtenerEtiqueta(Rol); }
         }
 
-        public OperadorAutenticado(
+        internal OperadorAutenticado(
             long id,
             string usuario,
             string nombreCompleto,
@@ -134,22 +147,28 @@ namespace Gym_System.Core
         public bool Exito { get; }
         public OperadorAutenticado Operador { get; }
         public string MensajeError { get; }
+        public bool BloqueadoPorIntentos { get; }
 
-        private ResultadoAutenticacion(bool exito, OperadorAutenticado operador, string mensajeError)
+        private ResultadoAutenticacion(
+            bool exito,
+            OperadorAutenticado operador,
+            string mensajeError,
+            bool bloqueadoPorIntentos)
         {
             Exito = exito;
             Operador = operador;
             MensajeError = mensajeError;
+            BloqueadoPorIntentos = bloqueadoPorIntentos;
         }
 
         public static ResultadoAutenticacion Correcto(OperadorAutenticado operador)
         {
-            return new ResultadoAutenticacion(true, operador, null);
+            return new ResultadoAutenticacion(true, operador, null, false);
         }
 
-        public static ResultadoAutenticacion Fallido(string mensajeError)
+        public static ResultadoAutenticacion Fallido(string mensajeError, bool bloqueadoPorIntentos = false)
         {
-            return new ResultadoAutenticacion(false, null, mensajeError);
+            return new ResultadoAutenticacion(false, null, mensajeError, bloqueadoPorIntentos);
         }
     }
 }
