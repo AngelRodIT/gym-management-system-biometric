@@ -93,14 +93,9 @@ jobs:
             Write-Error "SqlLocalDB.exe no encontrado en windows-latest; no se pudo ejecutar el ensayo SQL."
             exit 1
           }
-          & $sqllocaldb start MSSQLLocalDB
-          if ($LASTEXITCODE -ne 0) {
-            & $sqllocaldb create MSSQLLocalDB -s
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
           $sqlcmd = Get-Command sqlcmd.exe -ErrorAction SilentlyContinue
           if ($null -ne $sqlcmd) { Write-Host "sqlcmd: $($sqlcmd.Source)"; & $sqlcmd.Source -? | Select-Object -First 2 }
-          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-paquete.ps1 -PackagePath $env:PACKAGE_ZIP -SqlServerInstance "(localdb)\MSSQLLocalDB" -RequireSql
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-paquete.ps1 -PackagePath $env:PACKAGE_ZIP -RequireSql
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Registrar resumen del paquete
