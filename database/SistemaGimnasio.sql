@@ -121,6 +121,31 @@ CREATE TABLE dbo.Pagos
 
     UnidadDuracionHistorico NVARCHAR(20) NULL,
 
+    MedioPago NVARCHAR(40) NULL,
+
+    OperadorId BIGINT NULL,
+
+    OperadorUsuario NVARCHAR(50) NULL,
+
+    OperadorNombreHistorico NVARCHAR(120) NULL,
+
+    VigenciaInicioHistorico DATETIME NULL,
+
+    VigenciaFinHistorico DATETIME NULL,
+
+    FolioComprobante AS (
+        ISNULL(
+            CONVERT(
+                NVARCHAR(32),
+                N'COMP-' + CASE
+                    WHEN id < 1000000 THEN RIGHT(N'000000' + CAST(id AS NVARCHAR(20)), 6)
+                    ELSE CAST(id AS NVARCHAR(20))
+                END
+            ),
+            N''
+        )
+    ) PERSISTED NOT NULL,
+
     CONSTRAINT CK_Pagos_ReferenciaOperacion_NoVacia
         CHECK (ReferenciaOperacion IS NULL OR LEN(LTRIM(RTRIM(ReferenciaOperacion))) > 0),
 
@@ -139,6 +164,27 @@ CREATE TABLE dbo.Pagos
                 AND UnidadDuracionHistorico IS NOT NULL
                 AND LEN(LTRIM(RTRIM(UnidadDuracionHistorico))) > 0
             )
+        ),
+
+    CONSTRAINT CK_Pagos_MedioPago_NoVacio
+        CHECK (MedioPago IS NULL OR LEN(LTRIM(RTRIM(MedioPago))) > 0),
+
+    CONSTRAINT CK_Pagos_Comprobante_Coherente
+        CHECK (
+            OperadorId IS NULL
+            OR (
+                MedioPago IS NOT NULL
+                AND LEN(LTRIM(RTRIM(MedioPago))) > 0
+                AND OperadorUsuario IS NOT NULL
+                AND LEN(LTRIM(RTRIM(OperadorUsuario))) > 0
+            )
+        ),
+
+    CONSTRAINT CK_Pagos_VigenciaHistorica_Coherente
+        CHECK (
+            VigenciaInicioHistorico IS NULL
+            OR VigenciaFinHistorico IS NULL
+            OR VigenciaFinHistorico >= VigenciaInicioHistorico
         )
 );
 GO
@@ -146,6 +192,10 @@ GO
 CREATE UNIQUE NONCLUSTERED INDEX UX_Pagos_ReferenciaOperacion
     ON dbo.Pagos (ReferenciaOperacion)
     WHERE ReferenciaOperacion IS NOT NULL;
+GO
+
+CREATE UNIQUE NONCLUSTERED INDEX UX_Pagos_FolioComprobante
+    ON dbo.Pagos (FolioComprobante);
 GO
 
 CREATE NONCLUSTERED INDEX IX_Pagos_IdMiembro_Fecha
@@ -251,6 +301,13 @@ CREATE TABLE dbo.Operadores
         REFERENCES dbo.Operadores(id)
         ON DELETE NO ACTION
 );
+GO
+
+ALTER TABLE dbo.Pagos
+ADD CONSTRAINT FK_Pago_Operador
+FOREIGN KEY(OperadorId)
+REFERENCES dbo.Operadores(id)
+ON DELETE NO ACTION;
 GO
 
 
