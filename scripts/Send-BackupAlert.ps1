@@ -449,7 +449,7 @@ foreach ($candidate in $candidates) {
 }
 if ($null -eq $alertFile) {
     Write-Host "BACKUP_ALERT_OUTBOX=UNTRUSTED"
-    Write-Error "No se pudo entregar la alerta en ninguna bandeja local protegida: $($outboxErrors -join '; ')"
+    Write-Error "No se pudo entregar la alerta en ninguna bandeja local protegida: $($outboxErrors -join '; ')" -ErrorAction Continue
     exit 4
 }
 Write-Host "BACKUP_ALERT_FILE=$alertFile"
