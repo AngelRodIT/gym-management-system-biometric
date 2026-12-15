@@ -242,7 +242,7 @@ namespace Gym_System.Tests
         public long Insertar(EventoAuditoria evento) { return 1L; }
         public List<EventoAuditoria> Consultar(DateTime? desdeUtc, DateTime? hastaUtc, string categoria, string trimestre, bool incluirArchivados, int limite) { return new List<EventoAuditoria>(); }
         public List<ResumenTrimestreAuditoria> ObtenerResumenTrimestral() { return new List<ResumenTrimestreAuditoria>(); }
-        public int MarcarTrimestreArchivado(string trimestre, long adminOperadorId, DateTime archivadoUtc) { return 0; }
+        public int MarcarTrimestreArchivado(string trimestre, long adminOperadorId, DateTime archivadoUtc, EventoAuditoria eventoArchivo) { return 0; }
     }
 
     public sealed class ComandoFalsoNocount : IDbCommand
@@ -483,25 +483,43 @@ namespace Gym_System.Tests
             List<string> fallos = new List<string>();
             Exception errorSta = null;
 
-            Thread hiloSta = new Thread(() =>
+            Auditoria.ConfigurarRepositorio(new RepositorioAuditoriaNoOp());
+            OperadorAutenticado recepPrueba = new OperadorAutenticado(
+                1L,
+                "recep.visitas.wpf",
+                "Recepcion Pruebas WPF",
+                RolOperador.Recepcion,
+                DateTime.UtcNow);
+
+            using (SesionOperador.UsarContextoTemporal(recepPrueba))
             {
                 try
                 {
-                    EjecutarEscenariosDatePickerWpf(fallos);
-                }
-                catch (Exception ex)
-                {
-                    errorSta = ex;
+                    Thread hiloSta = new Thread(() =>
+                    {
+                        try
+                        {
+                            EjecutarEscenariosDatePickerWpf(fallos);
+                        }
+                        catch (Exception ex)
+                        {
+                            errorSta = ex;
+                        }
+                        finally
+                        {
+                            Dispatcher.CurrentDispatcher.InvokeShutdown();
+                        }
+                    });
+
+                    hiloSta.SetApartmentState(ApartmentState.STA);
+                    hiloSta.Start();
+                    hiloSta.Join();
                 }
                 finally
                 {
-                    Dispatcher.CurrentDispatcher.InvokeShutdown();
+                    Auditoria.RestablecerRepositorioPorDefecto();
                 }
-            });
-
-            hiloSta.SetApartmentState(ApartmentState.STA);
-            hiloSta.Start();
-            hiloSta.Join();
+            }
 
             if (errorSta != null)
             {

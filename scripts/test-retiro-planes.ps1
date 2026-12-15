@@ -108,7 +108,7 @@ Assert-Check "RegistrarPago rejects retired plans" ($miembrosConexionText -match
 Assert-Check "No MessageBox or WinForms in Membresias_conexion" ((-not ($membresiasConexionText -match '\bMessageBox\b')) -and (-not ($membresiasConexionText -match 'System\.Windows\.Forms'))) `
     "Membresias_conexion permanece desacoplado de UI"
 
-$hasAltaValidationCall = $membresiasConexionText -match 'InsertarMembresia\s*\(\s*Membresias_agregar\s+membresia\s*\)\s*\{\s*ValidarMembresiaParaAlta\s*\(\s*membresia\s*\)\s*;'
+$hasAltaValidationCall = $membresiasConexionText -match 'InsertarMembresia\s*\(\s*Membresias_agregar\s+membresia\s*\)\s*\{[\s\S]*?ValidarMembresiaParaAlta\s*\(\s*membresia\s*\)\s*;[\s\S]*?new\s+SqlConnection'
 $hasAltaValidationRules = ($membresiasConexionText -match 'NombreLongitudMaxima\s*=\s*100') -and
                           ($membresiasConexionText -match 'PrecioMinimo\s*=\s*-99999999\.99m') -and
                           ($membresiasConexionText -match 'PrecioMaximo\s*=\s*99999999\.99m') -and
@@ -223,6 +223,14 @@ if ($cscExe) {
             Assert-Check "ConstruirMensajeConfirmacionRetiro seam test" $msgOk "Mensaje de confirmacion informa cobros nuevos, pagos y socios vigentes"
 
             # Validacion de alta de plan sin perdida silenciosa (Sol bloqueante en #2)
+            # Establecer sesion admin sintetica (internal) para probar validacion de InsertarMembresia antes de SQL
+            $opAuthType = $asm.GetType("Gym_System.Core.OperadorAutenticado")
+            $sesionType = $asm.GetType("Gym_System.Core.SesionOperador")
+            $nonPublicFlags = [System.Reflection.BindingFlags]::NonPublic -bor [System.Reflection.BindingFlags]::Instance
+            $nonPublicStaticFlags = [System.Reflection.BindingFlags]::NonPublic -bor [System.Reflection.BindingFlags]::Static
+            $opAdmin = $opAuthType.GetConstructors($nonPublicFlags)[0].Invoke(@([long]1, "admin.seam", "Admin Seam", "admin", [DateTime]::UtcNow, $false))
+            $scopeAdmin = $sesionType.GetMethod("UsarContextoTemporal", $nonPublicStaticFlags).Invoke($null, @($opAdmin, [Nullable[DateTime]]::new([DateTime]::UtcNow)))
+
             $invCulture = [System.Globalization.CultureInfo]::InvariantCulture
             $validarMethod = $connType.GetMethod("ValidarMembresiaParaAlta")
             $insertarMethod = $connType.GetMethod("InsertarMembresia")
@@ -308,6 +316,7 @@ if ($cscExe) {
             }
             Assert-Check "ValidarMembresiaParaAlta accepts valid boundaries (both signs) without mutating input" $validBoundaryOk `
                 $(if ($validBoundaryOk) { "Limites validos (100 chars, 499.99, 99999999.99, -99999999.99, -0.01, 0.00, 500.000, unidad 20 chars) aceptados sin alteracion" } else { "Fallo en limites validos: $validBoundaryError" })
+            if ($null -ne $scopeAdmin) { $scopeAdmin.Dispose() }
         } else {
             Assert-Check "Roslyn compilation of Membresias seam" $false "Error compilando: $($compileOut -join '; ')"
         }
