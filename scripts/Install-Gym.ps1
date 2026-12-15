@@ -180,7 +180,7 @@ END CATCH;
 '@
     [System.IO.File]::WriteAllText($restoreSql, $sql, (New-Object System.Text.UTF8Encoding($true)))
     try {
-        $lines = Invoke-GymSqlcmd -SqlcmdExe $script:SqlcmdExe -ServerInstance $ServerInstance -Database "master" -InputFile $restoreSql -Variables @("BackupFile=$file") -Description "Restauración de [$($script:DatabaseName)]"
+        $lines = Invoke-GymSqlcmd -SqlcmdExe $script:SqlcmdExe -ServerInstance $ServerInstance -Database "master" -InputFile $restoreSql -Variables @("BackupFile=`"$file`"") -Description "Restauración de [$($script:DatabaseName)]"
         if (-not ($lines | Where-Object { $_ -match '^\s*RESTORE_DONE=OK\s*$' })) { throw "La restauración no confirmó RESTORE_DONE=OK." }
         Write-Host "  [OK] Base [$($script:DatabaseName)] restaurada desde $file" -ForegroundColor Green
     } finally {
@@ -450,7 +450,7 @@ function Invoke-GymInstallMain {
                 Write-Host "  [OK] Migraciones aplicadas (idempotentes): $($appliedMigrations -join ', ')" -ForegroundColor Green
                 if (-not [string]::IsNullOrWhiteSpace($AppSqlUser)) {
                     Write-Host "  Aplicando privilegios mínimos (rl_GymAppRuntime) a [$AppSqlUser]..."
-                    [void](Invoke-GymSqlcmd -SqlcmdExe $script:SqlcmdExe -ServerInstance $ServerInstance -Database $script:DatabaseName -InputFile (Join-Path $packageRoot "scripts\Configure-SqlLeastPrivilege.sql") -Variables @("AppSqlUser=$AppSqlUser") -Description "Configure-SqlLeastPrivilege.sql")
+                    [void](Invoke-GymSqlcmd -SqlcmdExe $script:SqlcmdExe -ServerInstance $ServerInstance -Database $script:DatabaseName -InputFile (Join-Path $packageRoot "scripts\Configure-SqlLeastPrivilege.sql") -Variables @("AppSqlUser=`"$AppSqlUser`"") -Description "Configure-SqlLeastPrivilege.sql")
                     Write-Host "  [OK] rl_GymAppRuntime configurado para [$AppSqlUser]" -ForegroundColor Green
                 }
             } catch {

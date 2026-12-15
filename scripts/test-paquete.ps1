@@ -146,8 +146,17 @@ function Get-DataLines([string]$Instance, [string]$Database) {
 }
 
 function Get-DbFingerprint([string]$Instance, [string]$Database) {
-    $all = @(Get-SchemaLines $Instance $Database) + @(Get-DataLines $Instance $Database)
-    return ($all -join "`n")
+    $all = New-Object System.Collections.Generic.List[string]
+    foreach ($l in (Get-SchemaLines $Instance $Database)) { $all.Add([string]$l) }
+    foreach ($l in (Get-DataLines $Instance $Database)) { $all.Add([string]$l) }
+    $text = ($all.ToArray() -join "`n")
+    Write-Host ("      huella [{0}]: {1} líneas, {2}" -f $Database, $all.Count, (Get-TextSha256 $text)) -ForegroundColor DarkGray
+    return $text
+}
+
+function Get-TextSha256([string]$Text) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { return ([BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Text))) -replace '-', '').Substring(0, 16) } finally { $sha.Dispose() }
 }
 
 function Compare-Lines($Expected, $Actual) {
@@ -619,6 +628,7 @@ GO
             $dbAfterFail = Get-DbFingerprint $SqlServerInstance $dbName
             Assert-Check "Actualización con migración fallida termina con error" (($r.ExitCode -eq 1) -and ($r.Output -match 'Migraci.n fallida')) "código $($r.ExitCode)"
             if (($r.ExitCode -ne 1) -or ($r.Output -notmatch 'Migraci.n fallida')) { Show-ChildOutput $r "Install-Gym (actualización fallida)" }
+            Assert-Check "Tras la falla: sin restos de la migración fallida" ([int](Invoke-SqlScalar $SqlServerInstance $dbName "SELECT CASE WHEN OBJECT_ID(N'dbo.EnsayoFallaParcial') IS NULL AND OBJECT_ID(N'dbo.EnsayoActualizacion') IS NOT NULL THEN 1 ELSE 0 END;") -eq 1)
             Assert-Check "Tras la falla: base restaurada al estado previo" ($dbAfterFail -eq $dbFingerprintV2) $(if ($dbAfterFail -ne $dbFingerprintV2) { Compare-Lines ($dbFingerprintV2 -split "`n") ($dbAfterFail -split "`n") } else { "huella idéntica a la v2" })
             $appAfterFail = Get-DirFingerprint $appDir
             if ($appAfterFail -ne $appFingerprintV2) { Write-Host "      Diferencias app: $(Compare-Lines ($appFingerprintV2 -split "`n") ($appAfterFail -split "`n"))" }
@@ -639,6 +649,7 @@ GO
             Assert-Check "Reversión conserva la configuración del puesto" ($connRb["GymDbConnection"].connectionString -match 'Application Name=EnsayoGym')
             $dbAfter = Get-DbFingerprint $SqlServerInstance $dbName
             Assert-Check "Base vuelve exactamente al estado previo a la actualización (esquema y datos)" ($dbAfter -eq $dbFingerprintV1) $(if ($dbAfter -ne $dbFingerprintV1) { Compare-Lines ($dbFingerprintV1 -split "`n") ($dbAfter -split "`n") } else { "huella idéntica a la previa" })
+            Assert-Check "Tras revertir: sin objetos ni datos de la v2" ([int](Invoke-SqlScalar $SqlServerInstance $dbName "SELECT CASE WHEN OBJECT_ID(N'dbo.EnsayoActualizacion') IS NULL AND COL_LENGTH(N'dbo.Membresias', N'notaEnsayo') IS NULL AND (SELECT precio FROM dbo.Membresias WHERE nombre = N'Plan Ensayo Reversion') = 100.00 THEN 1 ELSE 0 END;") -eq 1)
             $safety = $state.ultimoRespaldoSeguridadReversion
             if ($null -eq $safety -or -not (Test-Path -LiteralPath ([string]$safety.archivo))) { Write-Host "      instalacion.json: $(Get-Content -LiteralPath $stateFile -Raw)" }
             Assert-Check "Respaldo de seguridad del estado v2 tomado antes de restaurar" (($null -ne $safety) -and (Test-Path -LiteralPath ([string]$safety.archivo)))
