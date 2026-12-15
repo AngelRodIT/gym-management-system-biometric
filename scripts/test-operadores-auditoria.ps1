@@ -627,7 +627,9 @@ namespace Gym_System.Tests
                 }
 
                 // --- Menor: PBKDF2-HMAC-SHA256 con 600,000 iteraciones (OWASP) ---
-                if (ClaveHasher.IteracionesPorDefecto < 600000 || ClaveHasher.IteracionesMinimas < 600000)
+                int iterPorDefecto = ClaveHasher.IteracionesPorDefecto;
+                int iterMinimas = ClaveHasher.IteracionesMinimas;
+                if (iterPorDefecto < 600000 || iterMinimas < 600000)
                 {
                     fallos.Add("Menor PBKDF2: las iteraciones por defecto/mínimas deben ser >= 600,000.");
                 }
@@ -837,7 +839,7 @@ namespace Gym_System.Tests
                     fallos.Add("Recepción no pudo dar de alta socio válido.");
                 }
 
-                MiembroGuardadoResultado resEditSocio = servicioMiembros.GuardarEdicion(resSocio.MiembroRegistrado.id, "Socio Recepcion Edit", "555.010.2030", "Av. Reforma 11", "30");
+                MiembroGuardadoResultado resEditSocio = servicioMiembros.GuardarEdicion(resSocio.MiembroGuardado.id, "Socio Recepcion Edit", "555.010.2030", "Av. Reforma 11", "30");
                 if (!resEditSocio.Exito || repoMiembros.Actualizados.Count != 1)
                 {
                     fallos.Add("Recepción no pudo editar socio válido.");

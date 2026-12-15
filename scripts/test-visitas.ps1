@@ -299,6 +299,14 @@ namespace Gym_System.Tests
         public static List<string> EjecutarPruebasUnitarias()
         {
             Auditoria.ConfigurarRepositorio(new RepositorioAuditoriaNoOp());
+            Autorizacion.ConfigurarValidadorOperador(id => new OperadorCuenta
+            {
+                Id = id,
+                Usuario = "recep.visitas.test",
+                NombreCompleto = "Recepcion Pruebas Visitas",
+                Rol = RolOperador.Recepcion,
+                Activo = true
+            });
             OperadorAutenticado recepPrueba = new OperadorAutenticado(
                 1L,
                 "recep.visitas.test",
@@ -313,6 +321,7 @@ namespace Gym_System.Tests
                 }
                 finally
                 {
+                    Autorizacion.RestablecerValidadorPorDefecto();
                     Auditoria.RestablecerRepositorioPorDefecto();
                 }
             }
@@ -484,6 +493,14 @@ namespace Gym_System.Tests
             Exception errorSta = null;
 
             Auditoria.ConfigurarRepositorio(new RepositorioAuditoriaNoOp());
+            Autorizacion.ConfigurarValidadorOperador(id => new OperadorCuenta
+            {
+                Id = id,
+                Usuario = "recep.visitas.wpf",
+                NombreCompleto = "Recepcion Pruebas WPF",
+                Rol = RolOperador.Recepcion,
+                Activo = true
+            });
             OperadorAutenticado recepPrueba = new OperadorAutenticado(
                 1L,
                 "recep.visitas.wpf",
@@ -517,6 +534,7 @@ namespace Gym_System.Tests
                 }
                 finally
                 {
+                    Autorizacion.RestablecerValidadorPorDefecto();
                     Auditoria.RestablecerRepositorioPorDefecto();
                 }
             }

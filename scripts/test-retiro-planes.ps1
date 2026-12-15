@@ -193,18 +193,57 @@ function Test-ThrowsArgumentException {
 }
 
 if ($cscExe) {
-    $tempDll = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), "Membresias_SeamTest_$([System.Guid]::NewGuid().ToString('N')).dll")
+    $tempDir = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), "Membresias_SeamTest_$([System.Guid]::NewGuid().ToString('N'))")
+    New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
+    $tempDll = Join-Path $tempDir "Membresias_SeamTest.dll"
+    $helperPath = Join-Path $tempDir "RetiroPlanesAuthHelper.cs"
+    $helperCode = @'
+using System;
+using Gym_System.Core;
+
+namespace Gym_System.Tests
+{
+    public static class RetiroPlanesAuthHelper
+    {
+        public static IDisposable IniciarAdminSintetico()
+        {
+            Autorizacion.ConfigurarValidadorOperador(id => new OperadorCuenta
+            {
+                Id = id,
+                Usuario = "admin.seam",
+                NombreCompleto = "Admin Seam",
+                Rol = RolOperador.Admin,
+                Activo = true
+            });
+            OperadorAutenticado op = new OperadorAutenticado(1L, "admin.seam", "Admin Seam", RolOperador.Admin, DateTime.UtcNow);
+            IDisposable scope = SesionOperador.UsarContextoTemporal(op, DateTime.UtcNow);
+            return new Restablecedor(scope);
+        }
+
+        private sealed class Restablecedor : IDisposable
+        {
+            private readonly IDisposable _scope;
+            public Restablecedor(IDisposable scope) { _scope = scope; }
+            public void Dispose()
+            {
+                try { _scope.Dispose(); }
+                finally { Autorizacion.RestablecerValidadorPorDefecto(); }
+            }
+        }
+    }
+}
+'@
     try {
+        [System.IO.File]::WriteAllText($helperPath, $helperCode, (New-Object System.Text.UTF8Encoding($false)))
         $seguridadDir = Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core\Seguridad"
         $segFiles = @()
         if (Test-Path -LiteralPath $seguridadDir) {
             $segFiles = Get-ChildItem -LiteralPath $seguridadDir -Filter "*.cs" -File | ForEach-Object { $_.FullName }
         }
-        $cscArgs = @("/nologo", "/target:library", "/r:System.Data.dll", "/r:System.Configuration.dll", "/r:System.Xml.dll", "/r:System.Core.dll", "/out:$tempDll", "$membresiasAgregarPath", "$membresiasConexionPath") + $segFiles
+        $cscArgs = @("/nologo", "/target:library", "/r:System.Data.dll", "/r:System.Configuration.dll", "/r:System.Xml.dll", "/r:System.Core.dll", "/out:$tempDll", "$membresiasAgregarPath", "$membresiasConexionPath", "$helperPath") + $segFiles
         $compileOut = & $cscExe @cscArgs 2>&1
         if (Test-Path -LiteralPath $tempDll) {
             $bytes = [System.IO.File]::ReadAllBytes($tempDll)
-            Remove-Item -LiteralPath $tempDll -Force -ErrorAction SilentlyContinue
             $asm = [System.Reflection.Assembly]::Load($bytes)
 
             $dtoType = $asm.GetType("Gym_System.Core.Membresias_agregar")
@@ -223,13 +262,9 @@ if ($cscExe) {
             Assert-Check "ConstruirMensajeConfirmacionRetiro seam test" $msgOk "Mensaje de confirmacion informa cobros nuevos, pagos y socios vigentes"
 
             # Validacion de alta de plan sin perdida silenciosa (Sol bloqueante en #2)
-            # Establecer sesion admin sintetica (internal) para probar validacion de InsertarMembresia antes de SQL
-            $opAuthType = $asm.GetType("Gym_System.Core.OperadorAutenticado")
-            $sesionType = $asm.GetType("Gym_System.Core.SesionOperador")
-            $nonPublicFlags = [System.Reflection.BindingFlags]::NonPublic -bor [System.Reflection.BindingFlags]::Instance
-            $nonPublicStaticFlags = [System.Reflection.BindingFlags]::NonPublic -bor [System.Reflection.BindingFlags]::Static
-            $opAdmin = $opAuthType.GetConstructors($nonPublicFlags)[0].Invoke(@([long]1, "admin.seam", "Admin Seam", "admin", [DateTime]::UtcNow, $false))
-            $scopeAdmin = $sesionType.GetMethod("UsarContextoTemporal", $nonPublicStaticFlags).Invoke($null, @($opAdmin, [Nullable[DateTime]]::new([DateTime]::UtcNow)))
+            # Establecer sesion admin sintetica + validador en memoria para probar validacion de InsertarMembresia antes de SQL
+            $authHelperType = $asm.GetType("Gym_System.Tests.RetiroPlanesAuthHelper")
+            $scopeAdmin = $authHelperType.GetMethod("IniciarAdminSintetico").Invoke($null, $null)
 
             $invCulture = [System.Globalization.CultureInfo]::InvariantCulture
             $validarMethod = $connType.GetMethod("ValidarMembresiaParaAlta")
@@ -322,6 +357,8 @@ if ($cscExe) {
         }
     } catch {
         Assert-Check "Roslyn seam test execution" $false $_.Exception.Message
+    } finally {
+        Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 } else {
     Write-Host "[SKIP] Roslyn csc.exe no encontrado en esta maquina; omitiendo compilacion de seam C#." -ForegroundColor Yellow
