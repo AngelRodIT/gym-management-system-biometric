@@ -15,6 +15,7 @@
  - Impide DELETE sobre dbo.Operadores y dbo.Membresias (retiro lógico y cuentas).
  - dbo.Asistencias (migración 004) es append-only: SELECT/INSERT y DENY UPDATE, DELETE.
  - dbo.Pagos (incluye medio de pago y comprobante interno de migración 005) es append-only: SELECT/INSERT y DENY UPDATE, DELETE.
+ - dbo.ReferenciasCobroAnuladas (migración 005) es append-only: SELECT/INSERT y DENY UPDATE, DELETE.
  - Retira db_owner / db_datawriter genéricos si el usuario los tenía y deniega DDL.
  - La cuenta Windows del puesto de recepción NO debe recibir login directo a SQL
    en producción; solo la aplicación usa este login SQL dedicado (ver Docs/OPERADORES_SEGURIDAD.md).
@@ -100,6 +101,13 @@ BEGIN TRY
 
     GRANT SELECT, INSERT ON dbo.Pagos TO [rl_GymAppRuntime];
     DENY UPDATE, DELETE ON dbo.Pagos TO [rl_GymAppRuntime];
+
+    -- Referencias de cobro anuladas (migración 005): append-only
+    IF OBJECT_ID(N'dbo.ReferenciasCobroAnuladas', N'U') IS NOT NULL
+    BEGIN
+        EXEC sp_executesql N'GRANT SELECT, INSERT ON dbo.ReferenciasCobroAnuladas TO [rl_GymAppRuntime];
+            DENY UPDATE, DELETE ON dbo.ReferenciasCobroAnuladas TO [rl_GymAppRuntime];';
+    END;
 
     GRANT SELECT, INSERT ON dbo.Visitas TO [rl_GymAppRuntime];
     DENY UPDATE, DELETE ON dbo.Visitas TO [rl_GymAppRuntime];

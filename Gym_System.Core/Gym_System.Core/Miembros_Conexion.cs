@@ -99,6 +99,63 @@ namespace Gym_System.Core
     }
 
     /// <summary>
+    /// La referencia de operación fue anulada definitivamente en el servidor (dbo.ReferenciasCobroAnuladas):
+    /// ningún cobro puede registrarse ya con ella. Para cobrar hay que preparar un resumen nuevo.
+    /// </summary>
+    public sealed class ReferenciaCobroAnuladaException : InvalidOperationException
+    {
+        public string ReferenciaOperacion { get; }
+
+        public ReferenciaCobroAnuladaException(string referenciaOperacion, string message)
+            : base(message)
+        {
+            ReferenciaOperacion = referenciaOperacion;
+        }
+    }
+
+    public enum EstadoAnulacionReferencia
+    {
+        /// <summary>La referencia quedó anulada en esta operación.</summary>
+        Anulada,
+        /// <summary>La referencia ya estaba anulada para este socio (operación idempotente).</summary>
+        YaAnulada,
+        /// <summary>El cobro con esa referencia ya existe: la anulación no procede y se devuelve el pago.</summary>
+        YaRegistrado
+    }
+
+    /// <summary>
+    /// Resultado de anular en el servidor la referencia de un cobro pendiente sin resolver.
+    /// </summary>
+    public sealed class ResultadoAnulacionReferencia
+    {
+        public EstadoAnulacionReferencia Estado { get; private set; }
+        public string ReferenciaOperacion { get; private set; }
+        public long? IdAnulacion { get; private set; }
+        public PagoRegistrado PagoExistente { get; private set; }
+
+        public bool LiberaReferencia
+        {
+            get { return Estado == EstadoAnulacionReferencia.Anulada || Estado == EstadoAnulacionReferencia.YaAnulada; }
+        }
+
+        public ComprobanteInterno Comprobante
+        {
+            get { return PagoExistente != null ? ComprobanteInterno.DesdePagoRegistrado(PagoExistente) : null; }
+        }
+
+        internal static ResultadoAnulacionReferencia Crear(EstadoAnulacionReferencia estado, string referencia, long? idAnulacion, PagoRegistrado pago)
+        {
+            return new ResultadoAnulacionReferencia
+            {
+                Estado = estado,
+                ReferenciaOperacion = referencia,
+                IdAnulacion = idAnulacion,
+                PagoExistente = pago
+            };
+        }
+    }
+
+    /// <summary>
     /// Formato determinista y parseo del folio legible único de comprobante interno (ej. COMP-000001),
     /// alineado con la columna calculada persistida dbo.Pagos.FolioComprobante.
     /// </summary>
@@ -740,6 +797,31 @@ namespace Gym_System.Core
         public bool PuedeReintentarMismaReferencia
         {
             get { return EstadoActual == EstadoInterfazCobro.ResultadoIncierto && VerificadoNoExisteEnServidor && !string.IsNullOrWhiteSpace(ReferenciaIncierta); }
+        }
+
+        public bool PuedeAnularPendiente
+        {
+            get { return EstadoActual == EstadoInterfazCobro.ResultadoIncierto && !string.IsNullOrWhiteSpace(ReferenciaIncierta); }
+        }
+
+        /// <summary>
+        /// Tras anular en el servidor la referencia pendiente, vuelve a Selección sin resumen previo para
+        /// permitir un cobro nuevo (otro medio de pago u otro plan) con una referencia distinta.
+        /// </summary>
+        public void RegistrarAnulacion(string mensaje)
+        {
+            if (EstadoActual == EstadoInterfazCobro.EnCurso)
+            {
+                throw new InvalidOperationException("No se puede anular mientras el cobro está en curso.");
+            }
+
+            ReferenciaIncierta = null;
+            PlanMostradoPendiente = null;
+            UltimoResumen = null;
+            VerificadoNoExisteEnServidor = false;
+            AvisoPlanModificado = null;
+            MensajeEstado = mensaje;
+            EstadoActual = EstadoInterfazCobro.Seleccion;
         }
 
         public CoordinadorEstadoCobro()
@@ -1577,6 +1659,44 @@ namespace Gym_System.Core
         {
             DescartarPendiente();
         }
+
+        /// <summary>
+        /// Anula en el servidor la referencia pendiente del socio. Solo si la anulación se confirma
+        /// (o ya estaba anulada) se libera la pendiente local; si el cobro ya existía, se marca como
+        /// completado y se devuelve el pago. Ante cualquier excepción la pendiente se conserva.
+        /// </summary>
+        public ResultadoAnulacionReferencia AnularPendienteEnServidor(Miembro_Conexion conexion, long idMiembro, string motivo)
+        {
+            if (conexion == null)
+            {
+                throw new ArgumentNullException(nameof(conexion));
+            }
+
+            ClaveOperacionCobro clave;
+            string referencia;
+            if (!_registro.TryObtenerPendientePorSocio(idMiembro, out clave, out referencia))
+            {
+                throw new InvalidOperationException("No existe un cobro pendiente sin resolver para este socio.");
+            }
+
+            ResultadoAnulacionReferencia resultado = conexion.AnularReferenciaPendiente(idMiembro, referencia, motivo);
+            if (resultado.LiberaReferencia)
+            {
+                _registro.Descartar(clave);
+            }
+            else
+            {
+                _registro.Confirmar(clave);
+            }
+
+            if (_claveActiva != null && _claveActiva.Equals(clave))
+            {
+                _claveActiva = null;
+                _referenciaActiva = null;
+            }
+
+            return resultado;
+        }
     }
 
     public class Miembro_Conexion : IRepositorioMiembros
@@ -2247,6 +2367,12 @@ namespace Gym_System.Core
                                 pagoExistente.VigenciaFinHistorico ?? fechaFinActual);
                         }
 
+                        if (ReferenciaEstaAnuladaInterno(conn, transaccion, solicitud.ReferenciaOperacion))
+                        {
+                            transaccion.Rollback();
+                            throw CrearExcepcionReferenciaAnulada(solicitud.ReferenciaOperacion);
+                        }
+
                         if (!miembroExiste)
                         {
                             transaccion.Rollback();
@@ -2663,6 +2789,200 @@ namespace Gym_System.Core
             return "El plan o la vigencia cambiaron desde que se mostró el resumen: "
                 + string.Join(", ", cambios)
                 + ". No se realizó el cobro; revisa el resumen actualizado y vuelve a confirmar.";
+        }
+
+        /// <summary>
+        /// Anula definitivamente en el servidor la referencia de un cobro pendiente sin resolver
+        /// (por ejemplo, el intento en efectivo se revirtió y el socio decide pagar con tarjeta o cancelar).
+        /// En una sola transacción: bloquea al socio (UPDLOCK, igual que RegistrarPago), busca el pago con
+        /// UPDLOCK + HOLDLOCK (lectura bloqueante también bajo READ_COMMITTED_SNAPSHOT, que espera a un cobro
+        /// en curso con esa referencia e impide que se inserte después), y solo si no existe inserta la fila
+        /// en dbo.ReferenciasCobroAnuladas y la auditoría COBRO_ANULAR_REFERENCIA. Si el pago ya existe,
+        /// no anula y devuelve el pago para mostrar su comprobante.
+        /// </summary>
+        public ResultadoAnulacionReferencia AnularReferenciaPendiente(long idMiembro, string referenciaOperacion, string motivo)
+        {
+            OperadorAutenticado operador = Autorizacion.Exigir(
+                PermisoOperacion.CobrarPlan,
+                "Anular cobro pendiente");
+
+            if (idMiembro <= 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(idMiembro), "El identificador del socio debe ser mayor a cero.");
+            }
+
+            string referencia = CobroReferencia.Normalizar(referenciaOperacion);
+            string motivoLimpio = motivo == null ? string.Empty : motivo.Trim();
+            if (motivoLimpio.Length < 3)
+            {
+                throw new ArgumentException("Indica el motivo de la anulación (mínimo 3 caracteres).", nameof(motivo));
+            }
+
+            if (motivoLimpio.Length > 250)
+            {
+                motivoLimpio = motivoLimpio.Substring(0, 250);
+            }
+
+            if (operador == null || operador.Id <= 0 || string.IsNullOrWhiteSpace(operador.Usuario))
+            {
+                throw new InvalidOperationException("La anulación requiere un operador autenticado válido.");
+            }
+
+            using (SqlConnection conn = new SqlConnection(connectionString))
+            {
+                conn.Open();
+                using (SqlTransaction transaccion = conn.BeginTransaction())
+                {
+                    try
+                    {
+                        if (!TieneEsquemaAnulaciones(conn, transaccion))
+                        {
+                            throw new InvalidOperationException(
+                                "La base de datos requiere aplicar database/migrations/005_comprobantes.sql (dbo.ReferenciasCobroAnuladas) para anular cobros pendientes.");
+                        }
+
+                        // 1. Serializar con cualquier cobro del mismo socio (RegistrarPago toma el mismo UPDLOCK)
+                        using (SqlCommand cmdLock = new SqlCommand("SELECT id FROM dbo.Miembros WITH (UPDLOCK, ROWLOCK) WHERE id = @IdMiembro;", conn, transaccion))
+                        {
+                            cmdLock.Parameters.Add("@IdMiembro", SqlDbType.BigInt).Value = idMiembro;
+                            cmdLock.ExecuteScalar();
+                        }
+
+                        // 2. Lectura bloqueante del pago por referencia (espera a un INSERT no confirmado y
+                        //    mantiene el rango bloqueado hasta el COMMIT para que no se inserte después)
+                        bool pagoExiste;
+                        using (SqlCommand cmdPago = new SqlCommand(
+                            "SELECT CASE WHEN EXISTS (SELECT 1 FROM dbo.Pagos WITH (UPDLOCK, HOLDLOCK) WHERE ReferenciaOperacion = @Ref) THEN 1 ELSE 0 END;",
+                            conn,
+                            transaccion))
+                        {
+                            cmdPago.Parameters.Add("@Ref", SqlDbType.NVarChar, 64).Value = referencia;
+                            pagoExiste = Convert.ToInt32(cmdPago.ExecuteScalar(), CultureInfo.InvariantCulture) == 1;
+                        }
+
+                        if (pagoExiste)
+                        {
+                            PagoRegistrado pago = LeerPagoPorReferenciaInterno(conn, transaccion, referencia, true);
+                            transaccion.Rollback();
+                            if (pago != null && pago.IdMiembro.HasValue && pago.IdMiembro.Value != idMiembro)
+                            {
+                                throw new ConflictoReferenciaOperacionException(
+                                    referencia,
+                                    "La referencia de operación pertenece al cobro de otro socio; no se anuló ni se muestra su comprobante.");
+                            }
+
+                            return ResultadoAnulacionReferencia.Crear(EstadoAnulacionReferencia.YaRegistrado, referencia, null, pago);
+                        }
+
+                        // 3. ¿Ya anulada? (idempotente para el mismo socio)
+                        long? idAnulacionPrevia = null;
+                        long? socioAnulacionPrevia = null;
+                        using (SqlCommand cmdAnulada = new SqlCommand(
+                            "SELECT id, IdMiembro FROM dbo.ReferenciasCobroAnuladas WITH (UPDLOCK, HOLDLOCK) WHERE ReferenciaOperacion = @Ref;",
+                            conn,
+                            transaccion))
+                        {
+                            cmdAnulada.Parameters.Add("@Ref", SqlDbType.NVarChar, 64).Value = referencia;
+                            using (SqlDataReader reader = cmdAnulada.ExecuteReader())
+                            {
+                                if (reader.Read())
+                                {
+                                    idAnulacionPrevia = reader.GetInt64(0);
+                                    socioAnulacionPrevia = reader.IsDBNull(1) ? (long?)null : reader.GetInt64(1);
+                                }
+                            }
+                        }
+
+                        if (idAnulacionPrevia.HasValue)
+                        {
+                            transaccion.Rollback();
+                            if (socioAnulacionPrevia.HasValue && socioAnulacionPrevia.Value != idMiembro)
+                            {
+                                throw new ConflictoReferenciaOperacionException(
+                                    referencia,
+                                    "La referencia de operación fue anulada para otro socio.");
+                            }
+
+                            return ResultadoAnulacionReferencia.Crear(EstadoAnulacionReferencia.YaAnulada, referencia, idAnulacionPrevia, null);
+                        }
+
+                        // 4. Registrar la anulación y su auditoría en la misma transacción
+                        long idAnulacion;
+                        using (SqlCommand cmdIns = new SqlCommand(@"
+                            INSERT INTO dbo.ReferenciasCobroAnuladas (ReferenciaOperacion, IdMiembro, Motivo, OperadorId, OperadorUsuario)
+                            OUTPUT INSERTED.id
+                            VALUES (@Ref, @IdMiembro, @Motivo, @OperadorId, @OperadorUsuario);",
+                            conn,
+                            transaccion))
+                        {
+                            cmdIns.Parameters.Add("@Ref", SqlDbType.NVarChar, 64).Value = referencia;
+                            cmdIns.Parameters.Add("@IdMiembro", SqlDbType.BigInt).Value = idMiembro;
+                            cmdIns.Parameters.Add("@Motivo", SqlDbType.NVarChar, 250).Value = motivoLimpio;
+                            cmdIns.Parameters.Add("@OperadorId", SqlDbType.BigInt).Value = operador.Id;
+                            cmdIns.Parameters.Add("@OperadorUsuario", SqlDbType.NVarChar, 50).Value = operador.Usuario;
+                            idAnulacion = Convert.ToInt64(cmdIns.ExecuteScalar(), CultureInfo.InvariantCulture);
+                        }
+
+                        EventoAuditoria evento = Auditoria.ConstruirEvento(
+                            CategoriaAuditoria.Cobro,
+                            OperacionAuditoria.CobroAnularReferencia,
+                            entidad: "ReferenciaCobro",
+                            entidadId: idAnulacion,
+                            motivo: motivoLimpio,
+                            detalle: string.Format(CultureInfo.InvariantCulture, "SocioId={0}; Ref={1}", idMiembro, referencia),
+                            resultado: ResultadoAuditoria.Exitoso,
+                            operadorExplicito: operador);
+                        Auditoria.RegistrarEnTransaccion(conn, transaccion, evento);
+
+                        transaccion.Commit();
+                        return ResultadoAnulacionReferencia.Crear(EstadoAnulacionReferencia.Anulada, referencia, idAnulacion, null);
+                    }
+                    catch (Exception)
+                    {
+                        try { if (transaccion.Connection != null) transaccion.Rollback(); } catch { }
+                        throw;
+                    }
+                }
+            }
+        }
+
+        private static bool TieneEsquemaAnulaciones(SqlConnection conn, SqlTransaction transaccion)
+        {
+            using (SqlCommand cmd = new SqlCommand("SELECT CASE WHEN OBJECT_ID(N'dbo.ReferenciasCobroAnuladas', N'U') IS NOT NULL THEN 1 ELSE 0 END;", conn, transaccion))
+            {
+                return Convert.ToInt32(cmd.ExecuteScalar(), CultureInfo.InvariantCulture) == 1;
+            }
+        }
+
+        /// <summary>
+        /// Lectura bloqueante (UPDLOCK + HOLDLOCK, válida bajo RCSI) de si la referencia fue anulada:
+        /// espera a una anulación en curso y mantiene el rango bloqueado hasta el fin del cobro.
+        /// </summary>
+        private static bool ReferenciaEstaAnuladaInterno(SqlConnection conn, SqlTransaction transaccion, string referencia)
+        {
+            if (string.IsNullOrWhiteSpace(referencia) || !TieneEsquemaAnulaciones(conn, transaccion))
+            {
+                return false;
+            }
+
+            using (SqlCommand cmd = new SqlCommand(
+                "SELECT CASE WHEN EXISTS (SELECT 1 FROM dbo.ReferenciasCobroAnuladas WITH (UPDLOCK, HOLDLOCK) WHERE ReferenciaOperacion = @Ref) THEN 1 ELSE 0 END;",
+                conn,
+                transaccion))
+            {
+                cmd.Parameters.Add("@Ref", SqlDbType.NVarChar, 64).Value = referencia;
+                return Convert.ToInt32(cmd.ExecuteScalar(), CultureInfo.InvariantCulture) == 1;
+            }
+        }
+
+        private static ReferenciaCobroAnuladaException CrearExcepcionReferenciaAnulada(string referencia)
+        {
+            return new ReferenciaCobroAnuladaException(
+                referencia,
+                string.Format(
+                    CultureInfo.InvariantCulture,
+                    "La referencia de operación {0} fue anulada y no puede cobrarse. Prepara un resumen nuevo para registrar el cobro.",
+                    referencia));
         }
 
         private static bool TieneEsquemaComprobantes(SqlConnection conn, SqlTransaction transaccion)
@@ -3493,6 +3813,12 @@ namespace Gym_System.Core
                             transaccion.Rollback();
                             UltimoResultadoPago = ResultadoRegistroPago.CrearReintento(pagoExistente, null, null);
                             return true;
+                        }
+
+                        if (ReferenciaEstaAnuladaInterno(connection, transaccion, solicitud.ReferenciaOperacion))
+                        {
+                            transaccion.Rollback();
+                            throw CrearExcepcionReferenciaAnulada(solicitud.ReferenciaOperacion);
                         }
 
                         if (!miembroExiste)

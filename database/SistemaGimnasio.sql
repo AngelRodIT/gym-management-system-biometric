@@ -312,6 +312,33 @@ GO
 
 
 /*==========================================================
+  TABLA: ReferenciasCobroAnuladas (migración 005, append-only)
+  - Anulación definitiva y auditada de la referencia de un cobro
+    pendiente sin resolver; ningún pago puede usar una referencia anulada.
+==========================================================*/
+
+CREATE TABLE dbo.ReferenciasCobroAnuladas
+(
+    id BIGINT IDENTITY(1,1) NOT NULL
+        CONSTRAINT PK_ReferenciasCobroAnuladas PRIMARY KEY,
+    ReferenciaOperacion NVARCHAR(64) NOT NULL,
+    IdMiembro BIGINT NULL,
+    Motivo NVARCHAR(250) NOT NULL,
+    OperadorId BIGINT NOT NULL,
+    OperadorUsuario NVARCHAR(50) NOT NULL,
+    FechaAnulacionUtc DATETIME2(0) NOT NULL
+        CONSTRAINT DF_ReferenciasCobroAnuladas_FechaUtc DEFAULT (SYSUTCDATETIME()),
+    CONSTRAINT UX_ReferenciasCobroAnuladas_Referencia UNIQUE (ReferenciaOperacion),
+    CONSTRAINT CK_ReferenciasCobroAnuladas_Referencia CHECK (LEN(LTRIM(RTRIM(ReferenciaOperacion))) > 0),
+    CONSTRAINT CK_ReferenciasCobroAnuladas_Motivo CHECK (LEN(LTRIM(RTRIM(Motivo))) >= 3),
+    CONSTRAINT CK_ReferenciasCobroAnuladas_Operador CHECK (LEN(LTRIM(RTRIM(OperadorUsuario))) > 0),
+    CONSTRAINT FK_ReferenciaAnulada_Operador FOREIGN KEY (OperadorId)
+        REFERENCES dbo.Operadores(id) ON DELETE NO ACTION
+);
+GO
+
+
+/*==========================================================
   TABLA: AuditoriaOperaciones (append-only, sin UPDATE/DELETE en runtime)
 ==========================================================*/
 

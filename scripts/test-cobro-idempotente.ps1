@@ -206,7 +206,7 @@ try {
 
     Assert-Check "PagoButWindow reutiliza referencia pendiente de app, consulta ObtenerPagoPorReferencia y permite descarte explícito" (
         ($pagoButText -match 'ControlReintentoCobro') -and
-        ($pagoButText -match 'ObtenerOReutilizarReferencia\s*\(\s*_idMiembro\s*,\s*idMembresia\s*,\s*fechaPago\s*,\s*monto\s*,\s*out\s+eraPendiente\s*\)') -and
+        ($pagoButText -match 'ObtenerOReutilizarReferenciaUnicaPorSocio\s*\(\s*_idMiembro\s*,\s*idMembresia\s*,\s*fechaPago\s*,\s*monto\s*,\s*out\s+eraPendiente\s*\)') -and
         ($pagoButText -match 'conexion\.ObtenerPagoPorReferencia\s*\(\s*referenciaPendiente\s*\)') -and
         ($pagoButText -match 'Cobro ya registrado') -and
         ($pagoButText -match 'DescartarPendiente') -and
@@ -221,7 +221,7 @@ try {
     # siempre en SQL antes de generar un GUID nuevo y se restauran plan/fecha pendientes al reabrir.
     $idxBuscaSocio = $pagoButText.IndexOf('TryObtenerPendientePorSocio(_idMiembro, out clavePendiente, out referenciaPendiente)')
     $idxConsulta = $pagoButText.IndexOf('conexion.ObtenerPagoPorReferencia(referenciaPendiente)')
-    $idxNuevoGuid = $pagoButText.IndexOf('_controlReintento.ObtenerOReutilizarReferencia(')
+    $idxNuevoGuid = $pagoButText.IndexOf('_controlReintento.ObtenerOReutilizarReferenciaUnicaPorSocio(')
     Assert-Check "PagoButWindow busca pendiente por socio y consulta ObtenerPagoPorReferencia antes de generar GUID (fecha/importe cambiados al reabrir)" (
         ($idxBuscaSocio -ge 0) -and ($idxConsulta -gt $idxBuscaSocio) -and ($idxNuevoGuid -gt $idxConsulta) -and
         ($pagoButText -match 'RestaurarOperacionPendiente\s*\(\s*\)\s*;') -and

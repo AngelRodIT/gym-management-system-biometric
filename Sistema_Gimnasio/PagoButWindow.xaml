@@ -153,6 +153,16 @@
                                Margin="0,0,0,10"/>
 
                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                        <Button x:Name="btnAnularPendiente"
+                                Content="Anular cobro pendiente"
+                                Click="btnAnularPendiente_Click"
+                                ToolTip="Cancela definitivamente en el servidor la referencia pendiente para cobrar con otro medio de pago u otro plan, o no cobrar."
+                                Padding="14,7"
+                                Margin="0,0,8,0"
+                                Background="#FFFFFF"
+                                Foreground="#991B1B"
+                                BorderBrush="#991B1B"
+                                BorderThickness="1"/>
                         <Button x:Name="btnReintentarMismaRef"
                                 Content="Reintentar con misma referencia"
                                 Click="regPagoButton_Click"

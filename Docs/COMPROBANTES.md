@@ -30,6 +30,7 @@ Este documento recoge las decisiones por defecto, el diseño de esquema, las reg
    - **En curso:** todos los controles y botones quedan bloqueados, se muestra progreso y se impide el cierre accidental mientras la operación se ejecuta en segundo plano.
    - **Confirmado:** muestra el comprobante interno emitido con opciones para visualizar e imprimir.
    - **Resultado incierto:** ante timeout o pérdida de conexión, **bloquea un nuevo cobro y no permite descartar la referencia pendiente para generar un GUID nuevo** (protección frente a doble cobro incluso bajo `READ_COMMITTED_SNAPSHOT`, issue #35). Ofrece **«Verificar estado del cobro»** (`VerificarPagoPendiente` + `ObtenerPagoPorReferencia` con `UPDLOCK` sobre el socio y `WITH (READCOMMITTEDLOCK)` sobre `dbo.Pagos`, esperando a cualquier transacción concurrente en curso). Si el pago ya se había guardado, muestra directamente su comprobante sin duplicar el cargo; si tras la lectura confirmada todavía no existe en SQL, habilita reintentar con la **misma referencia** y la **instantánea del resumen persistida**.
+   - **Anular cobro pendiente:** si el intento se revirtió y el socio decide pagar con otro medio, cambiar de plan o no pagar, el botón **«Anular cobro pendiente»** cancela la referencia **de forma definitiva en el servidor** (`AnularReferenciaPendiente`). En una sola transacción toma el `UPDLOCK` del socio (igual que `RegistrarPago`), busca el pago con `UPDLOCK, HOLDLOCK` (lectura bloqueante también bajo RCSI, que espera a un cobro en curso con esa referencia e impide que se inserte después) y, solo si no existe, inserta la fila en `dbo.ReferenciasCobroAnuladas` (referencia, socio, motivo, operador y hora UTC) junto con la auditoría `COBRO_ANULAR_REFERENCIA`. Si el cobro ya existía, **no se anula** y se muestra su comprobante. Solo tras una anulación confirmada se libera la pendiente y se permite una referencia nueva; cualquier cobro posterior con la referencia anulada (`RegistrarPago`, `RegistrarPagoIdempotente`, `RegistrarPagoHistorial`) se rechaza con `ReferenciaCobroAnuladaException`, comprobado con la misma lectura bloqueante.
 
 ---
 
@@ -54,13 +55,15 @@ Columnas añadidas a `dbo.Pagos`:
 | `VigenciaFinHistorico` | `DATETIME NULL` | Fin de vigencia otorgado en ese cobro. |
 | `FolioComprobante` | `AS (...) PERSISTED` | Folio legible único (`COMP-000001`) solo para pagos con `MedioPago` (`NULL` en legados), con índice filtrado `UX_Pagos_FolioComprobante`. |
 
+La migración crea además `dbo.ReferenciasCobroAnuladas` (append-only, `UX_ReferenciasCobroAnuladas_Referencia` única y `FK_ReferenciaAnulada_Operador`) para la anulación definitiva de referencias pendientes.
+
 ---
 
 ## 3. Permisos SQL y de Operadores
 
-- **Rol SQL `rl_GymAppRuntime`** ([scripts/Configure-SqlLeastPrivilege.sql](../scripts/Configure-SqlLeastPrivilege.sql)): mantiene `GRANT SELECT, INSERT ON dbo.Pagos` y `DENY UPDATE, DELETE ON dbo.Pagos`. Los comprobantes no pueden editarse ni borrarse desde la aplicación.
+- **Rol SQL `rl_GymAppRuntime`** ([scripts/Configure-SqlLeastPrivilege.sql](../scripts/Configure-SqlLeastPrivilege.sql)): mantiene `GRANT SELECT, INSERT ON dbo.Pagos` y `DENY UPDATE, DELETE ON dbo.Pagos`. Los comprobantes no pueden editarse ni borrarse desde la aplicación. `dbo.ReferenciasCobroAnuladas` es igualmente append-only (`GRANT SELECT, INSERT`, `DENY UPDATE, DELETE`).
 - **Permisos Core:**
-  - `PrepararResumenCobro`, `RegistrarPago`, `RegistrarPagoIdempotente`, `ObtenerPagoPorReferencia`, `ObtenerComprobantesPorMiembro`, `ObtenerComprobantePorPagoId`, `ObtenerComprobantePorReferencia` y `ObtenerComprobantePorFolio` exigen `PermisoOperacion.CobrarPlan` (`recepcion` y `admin`).
+  - `PrepararResumenCobro`, `RegistrarPago`, `RegistrarPagoIdempotente`, `ObtenerPagoPorReferencia`, `ObtenerComprobantesPorMiembro`, `ObtenerComprobantePorPagoId`, `ObtenerComprobantePorReferencia`, `ObtenerComprobantePorFolio` y `AnularReferenciaPendiente` exigen `PermisoOperacion.CobrarPlan` (`recepcion` y `admin`).
   - `ObtenerPagosPorMiembro` (historial financiero general) permanece reservado a `admin` (`PermisoOperacion.VerReportesIngresos`).
 
 ---

@@ -344,6 +344,112 @@ namespace Sistema_Gimnasio
             }
         }
 
+        /// <summary>
+        /// Cancela definitivamente en el servidor la referencia del cobro pendiente (p. ej. el intento en
+        /// efectivo se revirtió y el socio prefiere pagar con tarjeta, cambiar de plan o no pagar). Solo si
+        /// el servidor confirma la anulación se libera la pendiente y se permite un cobro nuevo; si el cobro
+        /// ya estaba registrado, no se anula y se muestra su comprobante.
+        /// </summary>
+        private async void btnAnularPendiente_Click(object sender, RoutedEventArgs e)
+        {
+            if (_cobroEnCurso)
+            {
+                return;
+            }
+
+            ClaveOperacionCobro clavePendiente;
+            string referenciaPendiente;
+            if (!_controlReintento.TryObtenerPendientePorSocio(_idMiembro, out clavePendiente, out referenciaPendiente))
+            {
+                _coordinador.RegistrarRechazoLimpio("No hay ningún cobro pendiente que anular para este socio.");
+                ActualizarInterfazEstado();
+                return;
+            }
+
+            MessageBoxResult confirmacion = MessageBox.Show(
+                string.Format(
+                    CultureInfo.CurrentCulture,
+                    "Se anulará definitivamente en el servidor la referencia pendiente {0}.\n\n" +
+                    "Si el cobro ya quedó registrado no se anulará y se mostrará su comprobante. " +
+                    "Si se anula, no se realizará ningún cargo con ella y podrás cobrar con otro medio de pago u otro plan.\n\n¿Continuar?",
+                    referenciaPendiente),
+                "Anular cobro pendiente",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Question);
+            if (confirmacion != MessageBoxResult.Yes)
+            {
+                return;
+            }
+
+            _cobroEnCurso = true;
+            _coordinador.IniciarGuardado(referenciaPendiente, "Anulando en el servidor la referencia pendiente...");
+            ActualizarInterfazEstado();
+
+            try
+            {
+                Autorizacion.Exigir(PermisoOperacion.CobrarPlan, "Anular cobro pendiente");
+                Miembro_Conexion conexion = new Miembro_Conexion();
+                ResultadoAnulacionReferencia resultado = await Task.Run(() =>
+                    _controlReintento.AnularPendienteEnServidor(
+                        conexion,
+                        _idMiembro,
+                        "Cobro pendiente cancelado en recepción (cambio de medio de pago, de plan o cancelación del socio)"));
+
+                if (resultado.LiberaReferencia)
+                {
+                    _coordinador.RegistrarAnulacion(string.Format(
+                        CultureInfo.CurrentCulture,
+                        "Cobro pendiente anulado (Ref: {0}). No se realizó ningún cargo. Selecciona plan y medio de pago para un cobro nuevo.",
+                        resultado.ReferenciaOperacion));
+                    CargarComboMembresias();
+                    cmbMedioPago.SelectedIndex = -1;
+                    return;
+                }
+
+                // El cobro ya existía: no se anuló.
+                BiometricApp.BiometricCache.Invalidar();
+                ComprobanteInterno comprobante = resultado.Comprobante;
+                if (comprobante != null)
+                {
+                    _coordinador.RegistrarConfirmado(comprobante, yaEstabaRegistrado: true);
+                    MessageBox.Show(
+                        "El cobro ya estaba registrado en el servidor, por lo que no se anuló. Se muestra su comprobante.",
+                        "Cobro ya registrado",
+                        MessageBoxButton.OK,
+                        MessageBoxImage.Information);
+                    return;
+                }
+
+                MessageBox.Show(
+                    string.Format(
+                        CultureInfo.CurrentCulture,
+                        "El cobro ya estaba registrado (Ref: {0}), por lo que no se anuló.",
+                        resultado.ReferenciaOperacion),
+                    "Cobro ya registrado",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Information);
+                this.Close();
+            }
+            catch (AutorizacionException ex)
+            {
+                _coordinador.RegistrarResultadoIncierto(referenciaPendiente, ex.Message, verificadoNoExiste: false);
+                MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+            catch (Exception ex)
+            {
+                // La pendiente se conserva: sin confirmación del servidor no se permite un cobro nuevo.
+                _coordinador.RegistrarResultadoIncierto(
+                    referenciaPendiente,
+                    "No se pudo anular el cobro pendiente: " + ex.Message + " La referencia sigue pendiente; verifica su estado o vuelve a intentar la anulación.",
+                    verificadoNoExiste: false);
+            }
+            finally
+            {
+                _cobroEnCurso = false;
+                ActualizarInterfazEstado();
+            }
+        }
+
         private async void regPagoButton_Click(object sender, RoutedEventArgs e)
         {
             if (_cobroEnCurso)
@@ -518,7 +624,7 @@ namespace Sistema_Gimnasio
                 // Obtiene o reutiliza la referencia GUID almacenada a nivel de aplicación (sin generar
                 // otra referencia mientras exista una pendiente sin resolver para este socio).
                 bool eraPendiente;
-                referenciaOperacion = _controlReintento.ObtenerOReutilizarReferencia(
+                referenciaOperacion = _controlReintento.ObtenerOReutilizarReferenciaUnicaPorSocio(
                     _idMiembro,
                     idMembresia,
                     fechaPago,
@@ -581,6 +687,15 @@ namespace Sistema_Gimnasio
                     "Plan modificado — Reconfirmación requerida",
                     MessageBoxButton.OK,
                     MessageBoxImage.Warning);
+            }
+            catch (ReferenciaCobroAnuladaException ex)
+            {
+                // La referencia fue anulada en el servidor: no hubo cargo y no puede reutilizarse.
+                _controlReintento.DescartarPendiente(_idMiembro, idMembresia, fechaPago, monto);
+                _coordinador.RegistrarAnulacion(ex.Message);
+                CargarComboMembresias();
+                ActualizarInterfazEstado();
+                MessageBox.Show(ex.Message, "Referencia anulada", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
             catch (ConflictoReferenciaOperacionException ex)
             {
@@ -686,6 +801,7 @@ namespace Sistema_Gimnasio
             btnConfirmarCobro.IsEnabled = _coordinador.PuedeConfirmarResumen && !_cobroEnCurso;
             btnVerificarCobro.IsEnabled = _coordinador.PuedeVerificarPendiente && !_cobroEnCurso;
             btnReintentarMismaRef.IsEnabled = _coordinador.PuedeReintentarMismaReferencia && !_cobroEnCurso;
+            btnAnularPendiente.IsEnabled = _coordinador.PuedeAnularPendiente && !_cobroEnCurso;
             btnReintentarMismaRef.Visibility = _coordinador.PuedeReintentarMismaReferencia ? Visibility.Visible : Visibility.Collapsed;
 
             // Banner de plan modificado
@@ -781,7 +897,7 @@ namespace Sistema_Gimnasio
                     txtEstadoTitulo.Foreground = new SolidColorBrush(Color.FromRgb(146, 64, 14));
                     txtEstadoDetalle.Foreground = new SolidColorBrush(Color.FromRgb(120, 53, 15));
                     txtEstadoTitulo.Text = "Resultado incierto — No cobrar de nuevo";
-                    txtEstadoDetalle.Text = "Usa «Verificar estado del cobro» para consultar con la misma referencia.";
+                    txtEstadoDetalle.Text = "Usa «Verificar estado del cobro» para consultar con la misma referencia, o «Anular cobro pendiente» si el socio paga con otro medio o cancela.";
                     break;
 
                 case EstadoInterfazCobro.Confirmado:

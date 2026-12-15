@@ -19,6 +19,8 @@
    (formato COMP-000001) ÚNICAMENTE para pagos con MedioPago no vacío (NULL en
    pagos legados sin medio de pago), con índice UNIQUE filtrado
    UX_Pagos_FolioComprobante WHERE MedioPago IS NOT NULL.
+ - Crea dbo.ReferenciasCobroAnuladas (append-only): anulación definitiva y auditada de la
+   referencia de un cobro pendiente; ningún pago puede registrarse con una referencia anulada.
  - Usa lotes compilados separados (sp_executesql) tras agregar columnas para
    evitar Msg 207 / Msg 1911 dentro de una transacción atómica e idempotente.
 ================================================================================
@@ -278,12 +280,41 @@ BEGIN TRY
         ';
     END;
 
+    -- 4b. Registro append-only de referencias de cobro anuladas: cancelación definitiva de un cobro
+    --     pendiente sin resolver. RegistrarPago rechaza cualquier referencia presente aquí.
+    IF OBJECT_ID(N'dbo.ReferenciasCobroAnuladas', N'U') IS NULL
+    BEGIN
+        EXEC sp_executesql N'
+            CREATE TABLE dbo.ReferenciasCobroAnuladas
+            (
+    id BIGINT IDENTITY(1,1) NOT NULL
+        CONSTRAINT PK_ReferenciasCobroAnuladas PRIMARY KEY,
+    ReferenciaOperacion NVARCHAR(64) NOT NULL,
+    IdMiembro BIGINT NULL,
+    Motivo NVARCHAR(250) NOT NULL,
+    OperadorId BIGINT NOT NULL,
+    OperadorUsuario NVARCHAR(50) NOT NULL,
+    FechaAnulacionUtc DATETIME2(0) NOT NULL
+        CONSTRAINT DF_ReferenciasCobroAnuladas_FechaUtc DEFAULT (SYSUTCDATETIME()),
+    CONSTRAINT UX_ReferenciasCobroAnuladas_Referencia UNIQUE (ReferenciaOperacion),
+    CONSTRAINT CK_ReferenciasCobroAnuladas_Referencia CHECK (LEN(LTRIM(RTRIM(ReferenciaOperacion))) > 0),
+    CONSTRAINT CK_ReferenciasCobroAnuladas_Motivo CHECK (LEN(LTRIM(RTRIM(Motivo))) >= 3),
+    CONSTRAINT CK_ReferenciasCobroAnuladas_Operador CHECK (LEN(LTRIM(RTRIM(OperadorUsuario))) > 0),
+    CONSTRAINT FK_ReferenciaAnulada_Operador FOREIGN KEY (OperadorId)
+        REFERENCES dbo.Operadores(id) ON DELETE NO ACTION
+            );
+        ';
+    END;
+
     -- 5. Si el rol de mínimos privilegios ya existe, reafirmar permisos append-only en dbo.Pagos
+    --    y en dbo.ReferenciasCobroAnuladas
     IF EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'rl_GymAppRuntime' AND type = 'R')
     BEGIN
         EXEC sp_executesql N'
             GRANT SELECT, INSERT ON dbo.Pagos TO [rl_GymAppRuntime];
             DENY UPDATE, DELETE ON dbo.Pagos TO [rl_GymAppRuntime];
+            GRANT SELECT, INSERT ON dbo.ReferenciasCobroAnuladas TO [rl_GymAppRuntime];
+            DENY UPDATE, DELETE ON dbo.ReferenciasCobroAnuladas TO [rl_GymAppRuntime];
         ';
     END;
 
