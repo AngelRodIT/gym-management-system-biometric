@@ -28,6 +28,7 @@ namespace Sistema_Gimnasio
 
         public InicioView()
         {
+            Autorizacion.Exigir(PermisoOperacion.VerReportesIngresos, "Abrir tablero de ingresos");
             InitializeComponent();
             CargarTablero(DateTime.Today);
             DataContext = this;

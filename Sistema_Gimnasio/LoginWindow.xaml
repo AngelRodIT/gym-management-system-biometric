@@ -1,0 +1,112 @@
+<Window x:Class="Sistema_Gimnasio.LoginWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Inicio de sesión — Gimnasio Zona Fitness"
+        Height="430"
+        Width="440"
+        ResizeMode="NoResize"
+        WindowStartupLocation="CenterScreen"
+        Background="#F3F4F6">
+    <Border Margin="18" Background="White" CornerRadius="14" BorderBrush="#D1D5DB" BorderThickness="1" Padding="24">
+        <Grid>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="*"/>
+                <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
+
+            <Border Grid.Row="0" Background="#465C2E" CornerRadius="8" Padding="14,12" Margin="0,0,0,16">
+                <StackPanel>
+                    <TextBlock x:Name="txtTitulo"
+                               Text="Gimnasio Zona Fitness"
+                               Foreground="White"
+                               FontSize="19"
+                               FontWeight="Bold"/>
+                    <TextBlock x:Name="txtSubtitulo"
+                               Text="Inicia sesión con tu cuenta de operador"
+                               Foreground="#E5E7EB"
+                               FontSize="12"
+                               Margin="0,3,0,0"/>
+                </StackPanel>
+            </Border>
+
+            <Border x:Name="borderAviso"
+                    Grid.Row="1"
+                    Background="#FEF3C7"
+                    BorderBrush="#F59E0B"
+                    BorderThickness="1"
+                    CornerRadius="6"
+                    Padding="10,8"
+                    Margin="0,0,0,12"
+                    Visibility="Collapsed">
+                <TextBlock x:Name="txtAviso"
+                           Foreground="#92400E"
+                           FontSize="12"
+                           TextWrapping="Wrap"/>
+            </Border>
+
+            <StackPanel Grid.Row="2" Margin="0,0,0,12">
+                <TextBlock Text="Usuario" FontWeight="SemiBold" Foreground="#1F2937" Margin="0,0,0,4"/>
+                <TextBox x:Name="txtUsuario"
+                         Height="34"
+                         Padding="10,6"
+                         FontSize="13"
+                         MaxLength="50"
+                         KeyDown="Campo_KeyDown"/>
+            </StackPanel>
+
+            <StackPanel Grid.Row="3" Margin="0,0,0,10">
+                <TextBlock Text="Contraseña" FontWeight="SemiBold" Foreground="#1F2937" Margin="0,0,0,4"/>
+                <PasswordBox x:Name="pwdClave"
+                             Height="34"
+                             Padding="10,6"
+                             FontSize="13"
+                             MaxLength="128"
+                             KeyDown="Campo_KeyDown"/>
+            </StackPanel>
+
+            <TextBlock x:Name="txtError"
+                       Grid.Row="4"
+                       Foreground="#B91C1C"
+                       FontSize="12"
+                       TextWrapping="Wrap"
+                       Margin="0,2,0,8"
+                       Visibility="Collapsed"/>
+
+            <TextBlock Grid.Row="5"
+                       Text="Si olvidaste tu contraseña, solicita el restablecimiento a un administrador. La sesión se bloquea tras 10 minutos de inactividad."
+                       Foreground="#6B7280"
+                       FontSize="11"
+                       TextWrapping="Wrap"
+                       VerticalAlignment="Bottom"
+                       Margin="0,6,0,12"/>
+
+            <StackPanel Grid.Row="6" Orientation="Horizontal" HorizontalAlignment="Right">
+                <Button x:Name="btnCancelar"
+                        Content="Salir"
+                        Width="92"
+                        Height="34"
+                        Margin="0,0,8,0"
+                        Background="#E5E7EB"
+                        Foreground="#1F2937"
+                        BorderThickness="0"
+                        Cursor="Hand"
+                        Click="btnCancelar_Click"/>
+                <Button x:Name="btnIngresar"
+                        Content="Iniciar sesión"
+                        Width="130"
+                        Height="34"
+                        Background="#465C2E"
+                        Foreground="White"
+                        FontWeight="SemiBold"
+                        BorderThickness="0"
+                        Cursor="Hand"
+                        Click="btnIngresar_Click"/>
+            </StackPanel>
+        </Grid>
+    </Border>
+</Window>

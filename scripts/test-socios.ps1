@@ -259,6 +259,20 @@ namespace Gym_System.Tests
 
         public static List<string> EjecutarPruebasUnitarias()
         {
+            OperadorAutenticado recepPrueba = new OperadorAutenticado(
+                1L,
+                "recep.socios.test",
+                "Recepcion Pruebas Socios",
+                RolOperador.Recepcion,
+                DateTime.UtcNow);
+            using (SesionOperador.UsarContextoTemporal(recepPrueba))
+            {
+                return EjecutarPruebasUnitariasInterno();
+            }
+        }
+
+        private static List<string> EjecutarPruebasUnitariasInterno()
+        {
             List<string> fallos = new List<string>();
             DateTime fechaFija = new DateTime(2026, 7, 23, 10, 30, 15);
 
@@ -768,7 +782,13 @@ namespace Gym_System.Tests
 
     try {
         [System.IO.File]::WriteAllText($harnessPath, $harnessCode, (New-Object System.Text.UTF8Encoding($false)))
-        $compileOut = & $cscExe /nologo /target:library "/out:$tempDll" /r:System.Data.dll /r:System.Configuration.dll /r:System.Xml.dll "$miembrosAgregarPath" "$miembrosConexionPath" "$vigenciaPath" "$notificadorPath" "$harnessPath" 2>&1
+        $seguridadDir = Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core\Seguridad"
+        $segFiles = @()
+        if (Test-Path -LiteralPath $seguridadDir) {
+            $segFiles = Get-ChildItem -LiteralPath $seguridadDir -Filter "*.cs" -File | ForEach-Object { $_.FullName }
+        }
+        $cscArgs = @("/nologo", "/target:library", "/out:$tempDll", "/r:System.Data.dll", "/r:System.Configuration.dll", "/r:System.Xml.dll", "/r:System.Core.dll", "$miembrosAgregarPath", "$miembrosConexionPath", "$vigenciaPath", "$notificadorPath", "$harnessPath") + $segFiles
+        $compileOut = & $cscExe @cscArgs 2>&1
         if (Test-Path -LiteralPath $tempDll) {
             $bytes = [System.IO.File]::ReadAllBytes($tempDll)
             $compiledAssembly = [System.Reflection.Assembly]::Load($bytes)

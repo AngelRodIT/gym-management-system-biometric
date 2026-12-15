@@ -413,6 +413,29 @@ namespace Gym_System.Core
             DateTime? fechaSeleccionada,
             bool fechaTextoInvalido = false)
         {
+            OperadorAutenticado operador;
+            try
+            {
+                operador = Autorizacion.Exigir(
+                    PermisoOperacion.CobrarVisita,
+                    "Cobrar visita");
+            }
+            catch (AutorizacionException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                VisitasValidacionResultado validacionPrevia = VisitasValidador.ValidarFormulario(
+                    nombreTexto,
+                    precioTexto,
+                    fechaSeleccionada,
+                    fechaTextoInvalido);
+                string mensajeError = "No se pudo verificar los permisos del operador en SQL Server. " +
+                    "Los datos del formulario se conservaron para revisión. Detalle: " + ex.Message;
+                return VisitasCobroResultado.FalloPersistencia(validacionPrevia, mensajeError);
+            }
+
             VisitasValidacionResultado validacion = VisitasValidador.ValidarFormulario(
                 nombreTexto,
                 precioTexto,
@@ -430,11 +453,34 @@ namespace Gym_System.Core
             {
                 _repositorio.InsertarVisita(visita);
             }
+            catch (AutorizacionException)
+            {
+                throw;
+            }
             catch (Exception ex)
             {
                 string mensajeError = "No se pudo guardar la visita en SQL Server. " +
                     "Los datos del formulario se conservaron para revisión. Detalle: " + ex.Message;
                 return VisitasCobroResultado.FalloPersistencia(validacion, mensajeError);
+            }
+
+            if (!(_repositorio is Visitas_conexion) && Auditoria.TieneRepositorioPersonalizado)
+            {
+                string detalle = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "Monto={0:0.00} MXN; Fecha={1:yyyy-MM-dd}",
+                    visita.Precio,
+                    visita.Fecha.Value);
+
+                Auditoria.RegistrarInterno(
+                    CategoriaAuditoria.Cobro,
+                    OperacionAuditoria.CobroVisita,
+                    entidad: "Visita",
+                    entidadId: visita.id > 0 ? (long?)visita.id : null,
+                    motivo: null,
+                    detalle: detalle,
+                    resultado: ResultadoAuditoria.Exitoso,
+                    operadorExplicito: operador);
             }
 
             string confirmacion = string.Format(

@@ -100,6 +100,24 @@ jobs:
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-socios.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Ejecutar pruebas automatizadas de retiro de planes (Issue #2)
+        id: test_retiro_planes
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-retiro-planes.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Ejecutar pruebas automatizadas de visitas (Issue #5)
+        id: test_visitas
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-visitas.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Ejecutar pruebas automatizadas de operadores, permisos y auditoría (#10)
+        id: test_operadores_auditoria
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-operadores-auditoria.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Registrar resumen y comprobaciones fuera del runner
         if: always()
         env:
@@ -108,6 +126,9 @@ jobs:
           OUTCOME_PHASE3: ${{ steps.test_phase3.outcome }}
           OUTCOME_PHASE4: ${{ steps.test_phase4.outcome }}
           OUTCOME_SOCIOS: ${{ steps.test_socios.outcome }}
+          OUTCOME_RETIRO_PLANES: ${{ steps.test_retiro_planes.outcome }}
+          OUTCOME_VISITAS: ${{ steps.test_visitas.outcome }}
+          OUTCOME_OPERADORES: ${{ steps.test_operadores_auditoria.outcome }}
         run: |
           $summaryLines = @(
             '## Resumen de Verificación en Windows (`windows-latest`)',
@@ -120,6 +141,9 @@ jobs:
             ('| `scripts/test-phase3.ps1` | {0} |' -f $env:OUTCOME_PHASE3),
             ('| `scripts/test-phase4.ps1` | {0} |' -f $env:OUTCOME_PHASE4),
             ('| `scripts/test-socios.ps1` | {0} |' -f $env:OUTCOME_SOCIOS),
+            ('| `scripts/test-retiro-planes.ps1` | {0} |' -f $env:OUTCOME_RETIRO_PLANES),
+            ('| `scripts/test-visitas.ps1` | {0} |' -f $env:OUTCOME_VISITAS),
+            ('| `scripts/test-operadores-auditoria.ps1` | {0} |' -f $env:OUTCOME_OPERADORES),
             '',
             '### Comprobaciones NO ejecutables en CI (requieren entorno Windows fuera del runner)',
             '| Comprobación | Motivo de exclusión en CI | Dónde validar |',

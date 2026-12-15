@@ -287,8 +287,38 @@
       <SubType>Designer</SubType>
       <Generator>MSBuild:Compile</Generator>
     </Page>
+    <Page Include="LoginWindow.xaml">
+      <SubType>Designer</SubType>
+      <Generator>MSBuild:Compile</Generator>
+    </Page>
+    <Page Include="CambiarClaveWindow.xaml">
+      <SubType>Designer</SubType>
+      <Generator>MSBuild:Compile</Generator>
+    </Page>
+    <Page Include="UsuariosWindow.xaml">
+      <SubType>Designer</SubType>
+      <Generator>MSBuild:Compile</Generator>
+    </Page>
+    <Page Include="AuditoriaWindow.xaml">
+      <SubType>Designer</SubType>
+      <Generator>MSBuild:Compile</Generator>
+    </Page>
   </ItemGroup>
   <ItemGroup>
+    <Compile Include="Seguridad\MonitorInactividad.cs" />
+    <Compile Include="Seguridad\RegistroFormulariosAbiertos.cs" />
+    <Compile Include="LoginWindow.xaml.cs">
+      <DependentUpon>LoginWindow.xaml</DependentUpon>
+    </Compile>
+    <Compile Include="CambiarClaveWindow.xaml.cs">
+      <DependentUpon>CambiarClaveWindow.xaml</DependentUpon>
+    </Compile>
+    <Compile Include="UsuariosWindow.xaml.cs">
+      <DependentUpon>UsuariosWindow.xaml</DependentUpon>
+    </Compile>
+    <Compile Include="AuditoriaWindow.xaml.cs">
+      <DependentUpon>AuditoriaWindow.xaml</DependentUpon>
+    </Compile>
     <Compile Include="MembresiasWindow.xaml.cs">
       <DependentUpon>MembresiasWindow.xaml</DependentUpon>
     </Compile>

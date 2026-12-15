@@ -1,38 +1,180 @@
 ﻿using System;
-using System.Collections.Generic;
-using System.Collections.ObjectModel;
-using System.Data;
 using System.Windows;
-using System.Windows.Forms;
 using System.Windows.Input;
-using System.Windows.Media;
 using Gym_System.Core;
+using Sistema_Gimnasio.Seguridad;
 using Sistema_Gimnasio.Views;
-
 
 namespace Sistema_Gimnasio
 {
-  
-public partial class MainWindow : Window
+    public partial class MainWindow : Window
     {
+        private readonly MonitorInactividad _monitorInactividad;
+        private SistemaAcceso _ventanaAcceso;
+
         public MainWindow()
         {
+            Autorizacion.ExigirAutenticado("Abrir ventana principal");
             InitializeComponent();
-            InicioButton.Click += (s, e) => MainContent.Content = new InicioView();
-            miembrosButton.Click += (s, e) => MainContent.Content = new MiembrosView();
-            membresiasButton.Click += (s, e) => MainContent.Content = new MembresiasView();
-            pagosButton.Click += (s, e) => MainContent.Content = new PagosView();
-            visitasButton.Click += (s, e) => MainContent.Content = new VisitasView();
-            accesoButton.Click += (s, e) =>
-            {
-                var ventanaAcceso = new SistemaAcceso();
-                ventanaAcceso.Show(); 
-            };
 
+            _monitorInactividad = new MonitorInactividad(SesionOperador.TiempoInactividadPorDefecto);
+            _monitorInactividad.InactividadDetectada += MonitorInactividad_InactividadDetectada;
+            _monitorInactividad.Iniciar();
+
+            AplicarContextoOperador();
+            CargarVistaInicial();
         }
-        private void Border_MouseDown(object sender, MouseButtonEventArgs e) 
+
+        private void AplicarContextoOperador()
         {
-            if (e.ChangedButton == MouseButton.Left) 
+            OperadorAutenticado actual = SesionOperador.Actual;
+            if (actual != null)
+            {
+                txtOperadorActual.Text = string.Format("{0} ({1})", actual.NombreCompleto, actual.RolEtiqueta);
+            }
+            else
+            {
+                txtOperadorActual.Text = "Sin sesión";
+            }
+
+            bool puedeVerReportes = Autorizacion.TienePermisoActual(PermisoOperacion.VerReportesIngresos);
+            bool puedeGestionarPlanes = Autorizacion.TienePermisoActual(PermisoOperacion.VerCatalogoPlanes);
+            bool puedeGestionarUsuarios = Autorizacion.TienePermisoActual(PermisoOperacion.GestionarOperadores);
+            bool puedeVerAuditoria = Autorizacion.TienePermisoActual(PermisoOperacion.VerAuditoria);
+
+            InicioButton.Visibility = puedeVerReportes ? Visibility.Visible : Visibility.Collapsed;
+            pagosButton.Visibility = puedeVerReportes ? Visibility.Visible : Visibility.Collapsed;
+            membresiasButton.Visibility = puedeGestionarPlanes ? Visibility.Visible : Visibility.Collapsed;
+            usuariosButton.Visibility = puedeGestionarUsuarios ? Visibility.Visible : Visibility.Collapsed;
+            auditoriaButton.Visibility = puedeVerAuditoria ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        private void CargarVistaInicial()
+        {
+            try
+            {
+                if (Autorizacion.TienePermisoActual(PermisoOperacion.VerReportesIngresos))
+                {
+                    MainContent.Content = new InicioView();
+                }
+                else
+                {
+                    MainContent.Content = new MiembrosView();
+                }
+            }
+            catch (AutorizacionException ex)
+            {
+                MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+        }
+
+        private void MonitorInactividad_InactividadDetectada(object sender, EventArgs e)
+        {
+            BloquearPorInactividadOCambio(
+                porInactividad: true,
+                mensajeBloqueo: "La sesión se bloqueó automáticamente tras 10 minutos de inactividad.");
+        }
+
+        private void BloquearPorInactividadOCambio(bool porInactividad, string mensajeBloqueo)
+        {
+            string usuarioPrevio = SesionOperador.Actual != null ? SesionOperador.Actual.Usuario : null;
+
+            _monitorInactividad.Detener();
+            CerrarVentanasSecundariasAbiertas();
+
+            try
+            {
+                new ServicioOperadores().CerrarSesion(porInactividad: porInactividad);
+            }
+            catch
+            {
+                SesionOperador.Cerrar();
+            }
+
+            MainContent.Content = null;
+            this.Hide();
+
+            LoginWindow desbloqueo = new LoginWindow(
+                modoDesbloqueo: true,
+                mensajeBloqueo: mensajeBloqueo,
+                usuarioSugerido: porInactividad ? usuarioPrevio : null);
+
+            bool? resultado = desbloqueo.ShowDialog();
+            if (resultado == true && SesionOperador.EstaAutenticado)
+            {
+                AplicarContextoOperador();
+                CargarVistaInicial();
+                this.Show();
+                this.Activate();
+                _monitorInactividad.ReanudarTrasDesbloqueo();
+            }
+            else
+            {
+                Application.Current.Shutdown(0);
+            }
+        }
+
+        private void CerrarVentanasSecundariasAbiertas()
+        {
+            CerrarVentanaAccesoSiAbierta();
+            RegistroFormulariosAbiertos.CerrarTodos();
+
+            if (Application.Current == null)
+            {
+                return;
+            }
+
+            // Cerrar cualquier ventana auxiliar WPF abierta (AuditoriaWindow, UsuariosWindow, CambiarClaveWindow, PagoButWindow, etc.)
+            // además de los diálogos WinForms cerrados arriba (FormAgregar, FormEditar), para impedir que permanezcan visibles tras el bloqueo.
+            Window[] ventanas = new Window[Application.Current.Windows.Count];
+            Application.Current.Windows.CopyTo(ventanas, 0);
+            for (int i = 0; i < ventanas.Length; i++)
+            {
+                Window w = ventanas[i];
+                if (w != null && !ReferenceEquals(w, this))
+                {
+                    try
+                    {
+                        w.Close();
+                    }
+                    catch
+                    {
+                        // Ignorar si ya fue cerrada.
+                    }
+                }
+            }
+        }
+
+        private void CerrarVentanaAccesoSiAbierta()
+        {
+            if (_ventanaAcceso != null)
+            {
+                try
+                {
+                    _ventanaAcceso.Close();
+                }
+                catch
+                {
+                    // Ignorar si ya fue cerrada.
+                }
+                finally
+                {
+                    _ventanaAcceso = null;
+                }
+            }
+        }
+
+        protected override void OnClosed(EventArgs e)
+        {
+            _monitorInactividad.InactividadDetectada -= MonitorInactividad_InactividadDetectada;
+            _monitorInactividad.Dispose();
+            CerrarVentanaAccesoSiAbierta();
+            base.OnClosed(e);
+        }
+
+        private void Border_MouseDown(object sender, MouseButtonEventArgs e)
+        {
+            if (e.ChangedButton == MouseButton.Left)
             {
                 DragMove();
             }
@@ -61,15 +203,11 @@ public partial class MainWindow : Window
             }
         }
 
-        private void miembrosButton_Click(object sender, RoutedEventArgs e)
-        {
-
-        }
-
         private void maximizingButton_Click(object sender, RoutedEventArgs e)
         {
             ToggleWindowState();
         }
+
         public void ToggleWindowState()
         {
             if (this.WindowState == WindowState.Normal)
@@ -94,27 +232,111 @@ public partial class MainWindow : Window
 
         private void InicioButton_Click(object sender, RoutedEventArgs e)
         {
+            EjecutarConPermiso(PermisoOperacion.VerReportesIngresos, "Ver tablero de ingresos", () =>
+            {
+                MainContent.Content = new InicioView();
+            });
+        }
 
+        private void miembrosButton_Click(object sender, RoutedEventArgs e)
+        {
+            EjecutarConPermiso(PermisoOperacion.VerSocios, "Ver socios", () =>
+            {
+                MainContent.Content = new MiembrosView();
+            });
         }
 
         private void pagosButton_Click(object sender, RoutedEventArgs e)
         {
-
+            EjecutarConPermiso(PermisoOperacion.VerReportesIngresos, "Ver reportes de ingresos", () =>
+            {
+                MainContent.Content = new PagosView();
+            });
         }
 
         private void membresiasButton_Click(object sender, RoutedEventArgs e)
         {
-
+            EjecutarConPermiso(PermisoOperacion.VerCatalogoPlanes, "Administrar planes de membresía", () =>
+            {
+                MainContent.Content = new MembresiasView();
+            });
         }
 
         private void visitasButton_Click(object sender, RoutedEventArgs e)
         {
-
+            EjecutarConPermiso(PermisoOperacion.VerVisitas, "Ver y cobrar visitas", () =>
+            {
+                MainContent.Content = new VisitasView();
+            });
         }
 
         private void acessoButton_Click(object sender, RoutedEventArgs e)
         {
+            EjecutarConPermiso(PermisoOperacion.OperarAcceso, "Abrir sistema de acceso", () =>
+            {
+                CerrarVentanaAccesoSiAbierta();
+                _ventanaAcceso = new SistemaAcceso();
+                _ventanaAcceso.Closed += (s, args) => _ventanaAcceso = null;
+                _ventanaAcceso.Show();
+            });
+        }
 
+        private void usuariosButton_Click(object sender, RoutedEventArgs e)
+        {
+            EjecutarConPermiso(PermisoOperacion.GestionarOperadores, "Administrar usuarios y roles", () =>
+            {
+                UsuariosWindow ventana = new UsuariosWindow { Owner = this };
+                ventana.ShowDialog();
+            });
+        }
+
+        private void auditoriaButton_Click(object sender, RoutedEventArgs e)
+        {
+            EjecutarConPermiso(PermisoOperacion.VerAuditoria, "Consultar auditoría de operaciones", () =>
+            {
+                AuditoriaWindow ventana = new AuditoriaWindow { Owner = this };
+                ventana.ShowDialog();
+            });
+        }
+
+        private void cambiarClaveButton_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                CambiarClaveWindow ventana = new CambiarClaveWindow(esObligatorio: false) { Owner = this };
+                ventana.ShowDialog();
+            }
+            catch (AutorizacionException ex)
+            {
+                MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+        }
+
+        private void bloquearButton_Click(object sender, RoutedEventArgs e)
+        {
+            BloquearPorInactividadOCambio(
+                porInactividad: false,
+                mensajeBloqueo: "Sesión bloqueada manualmente por el operador.");
+        }
+
+        private void cerrarSesionButton_Click(object sender, RoutedEventArgs e)
+        {
+            BloquearPorInactividadOCambio(
+                porInactividad: false,
+                mensajeBloqueo: "Sesión cerrada. Inicia sesión con una cuenta de operador.");
+        }
+
+        private static void EjecutarConPermiso(PermisoOperacion permiso, string contexto, Action accion)
+        {
+            try
+            {
+                Autorizacion.Exigir(permiso, contexto);
+                accion();
+            }
+            catch (AutorizacionException ex)
+            {
+                MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
         }
     }
 }

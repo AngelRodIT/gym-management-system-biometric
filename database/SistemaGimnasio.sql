@@ -140,3 +140,202 @@ FOREIGN KEY(IdMembresia)
 REFERENCES dbo.Membresias(id)
 ON DELETE NO ACTION;
 GO
+
+
+/*==========================================================
+  TABLA: Operadores (cuentas de operador con hash+sal PBKDF2)
+==========================================================*/
+
+CREATE TABLE dbo.Operadores
+(
+    id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+
+    usuario NVARCHAR(50) NOT NULL,
+
+    nombreCompleto NVARCHAR(120) NOT NULL,
+
+    rol NVARCHAR(20) NOT NULL,
+
+    claveHash NVARCHAR(256) NOT NULL,
+
+    claveSal NVARCHAR(128) NOT NULL,
+
+    claveIteraciones INT NOT NULL
+        CONSTRAINT DF_Operadores_ClaveIteraciones
+        DEFAULT (600000),
+
+    claveAlgoritmo NVARCHAR(40) NOT NULL
+        CONSTRAINT DF_Operadores_ClaveAlgoritmo
+        DEFAULT (N'PBKDF2-SHA256'),
+
+    activo BIT NOT NULL
+        CONSTRAINT DF_Operadores_Activo
+        DEFAULT (1),
+
+    requiereCambioClave BIT NOT NULL
+        CONSTRAINT DF_Operadores_RequiereCambioClave
+        DEFAULT (0),
+
+    fechaCreacionUtc DATETIME2(0) NOT NULL
+        CONSTRAINT DF_Operadores_FechaCreacionUtc
+        DEFAULT (SYSUTCDATETIME()),
+
+    fechaActualizacionUtc DATETIME2(0) NULL,
+
+    ultimoAccesoUtc DATETIME2(0) NULL,
+
+    creadoPorOperadorId BIGINT NULL,
+
+    CONSTRAINT UQ_Operadores_Usuario UNIQUE (usuario),
+    CONSTRAINT CK_Operadores_Usuario_NoVacio CHECK (LEN(LTRIM(RTRIM(usuario))) >= 3),
+    CONSTRAINT CK_Operadores_Nombre_NoVacio CHECK (LEN(LTRIM(RTRIM(nombreCompleto))) >= 2),
+    CONSTRAINT CK_Operadores_Rol CHECK (rol IN (N'admin', N'recepcion')),
+    CONSTRAINT CK_Operadores_ClaveIteraciones CHECK (claveIteraciones >= 600000),
+    CONSTRAINT FK_Operadores_CreadoPor
+        FOREIGN KEY (creadoPorOperadorId)
+        REFERENCES dbo.Operadores(id)
+        ON DELETE NO ACTION
+);
+GO
+
+
+/*==========================================================
+  TABLA: AuditoriaOperaciones (append-only, sin UPDATE/DELETE en runtime)
+==========================================================*/
+
+CREATE TABLE dbo.AuditoriaOperaciones
+(
+    id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+
+    fechaUtc DATETIME2(0) NOT NULL
+        CONSTRAINT DF_AuditoriaOperaciones_FechaUtc
+        DEFAULT (SYSUTCDATETIME()),
+
+    operadorId BIGINT NULL,
+
+    operadorUsuario NVARCHAR(50) NOT NULL,
+
+    operadorRol NVARCHAR(20) NOT NULL,
+
+    categoria NVARCHAR(30) NOT NULL,
+
+    operacion NVARCHAR(60) NOT NULL,
+
+    entidad NVARCHAR(40) NULL,
+
+    entidadId BIGINT NULL,
+
+    motivo NVARCHAR(300) NULL,
+
+    detalle NVARCHAR(500) NULL,
+
+    resultado NVARCHAR(20) NOT NULL
+        CONSTRAINT DF_AuditoriaOperaciones_Resultado
+        DEFAULT (N'EXITOSO'),
+
+    trimestre CHAR(7) NOT NULL,
+
+    CONSTRAINT CK_AuditoriaOperaciones_Rol
+        CHECK (operadorRol IN (N'admin', N'recepcion', N'sistema')),
+    CONSTRAINT CK_AuditoriaOperaciones_Resultado
+        CHECK (resultado IN (N'EXITOSO', N'DENEGADO', N'ERROR')),
+    CONSTRAINT CK_AuditoriaOperaciones_Trimestre
+        CHECK (trimestre LIKE '[0-9][0-9][0-9][0-9]-Q[1-4]'),
+    CONSTRAINT FK_AuditoriaOperaciones_Operador
+        FOREIGN KEY (operadorId)
+        REFERENCES dbo.Operadores(id)
+        ON DELETE NO ACTION
+);
+GO
+
+CREATE INDEX IX_AuditoriaOperaciones_FechaUtc
+    ON dbo.AuditoriaOperaciones (fechaUtc DESC, id DESC);
+GO
+
+CREATE INDEX IX_AuditoriaOperaciones_Trimestre_Categoria
+    ON dbo.AuditoriaOperaciones (trimestre, categoria, fechaUtc DESC);
+GO
+
+
+/*==========================================================
+  TABLA: AuditoriaArchivoTrimestral (append-only: revisión trimestral sin borrado)
+==========================================================*/
+
+CREATE TABLE dbo.AuditoriaArchivoTrimestral
+(
+    id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+
+    trimestre CHAR(7) NOT NULL,
+
+    archivadoUtc DATETIME2(0) NOT NULL
+        CONSTRAINT DF_AuditoriaArchivoTrimestral_ArchivadoUtc
+        DEFAULT (SYSUTCDATETIME()),
+
+    archivadoPorOperadorId BIGINT NOT NULL,
+
+    hastaAuditoriaId BIGINT NOT NULL,
+
+    totalEventosAlArchivar BIGINT NOT NULL,
+
+    observacion NVARCHAR(300) NULL,
+
+    CONSTRAINT CK_AuditoriaArchivoTrimestral_Trimestre
+        CHECK (trimestre LIKE '[0-9][0-9][0-9][0-9]-Q[1-4]'),
+    CONSTRAINT CK_AuditoriaArchivoTrimestral_HastaIdNoNegativo
+        CHECK (hastaAuditoriaId >= 0),
+    CONSTRAINT CK_AuditoriaArchivoTrimestral_TotalNoNegativo
+        CHECK (totalEventosAlArchivar >= 0),
+    CONSTRAINT FK_AuditoriaArchivoTrimestral_Operador
+        FOREIGN KEY (archivadoPorOperadorId)
+        REFERENCES dbo.Operadores(id)
+        ON DELETE NO ACTION
+);
+GO
+
+CREATE INDEX IX_AuditoriaArchivoTrimestral_Trimestre_HastaId
+    ON dbo.AuditoriaArchivoTrimestral (trimestre, hastaAuditoriaId ASC, id ASC);
+GO
+
+
+/*==========================================================
+  TABLA: ExcepcionesAcceso (decisiones de acceso con motivo obligatorio)
+==========================================================*/
+
+CREATE TABLE dbo.ExcepcionesAcceso
+(
+    id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+
+    fechaUtc DATETIME2(0) NOT NULL
+        CONSTRAINT DF_ExcepcionesAcceso_FechaUtc
+        DEFAULT (SYSUTCDATETIME()),
+
+    miembroId BIGINT NULL,
+
+    socioReferencia NVARCHAR(100) NULL,
+
+    decision NVARCHAR(20) NOT NULL,
+
+    motivo NVARCHAR(300) NOT NULL,
+
+    operadorId BIGINT NOT NULL,
+
+    operadorUsuario NVARCHAR(50) NOT NULL,
+
+    CONSTRAINT CK_ExcepcionesAcceso_Decision
+        CHECK (decision IN (N'PERMITIDO', N'DENEGADO')),
+    CONSTRAINT CK_ExcepcionesAcceso_Motivo_NoVacio
+        CHECK (LEN(LTRIM(RTRIM(motivo))) >= 5),
+    CONSTRAINT FK_ExcepcionesAcceso_Miembro
+        FOREIGN KEY (miembroId)
+        REFERENCES dbo.Miembros(id)
+        ON DELETE SET NULL,
+    CONSTRAINT FK_ExcepcionesAcceso_Operador
+        FOREIGN KEY (operadorId)
+        REFERENCES dbo.Operadores(id)
+        ON DELETE NO ACTION
+);
+GO
+
+CREATE INDEX IX_ExcepcionesAcceso_FechaUtc
+    ON dbo.ExcepcionesAcceso (fechaUtc DESC, id DESC);
+GO

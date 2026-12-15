@@ -55,6 +55,17 @@
     <Compile Include="Visitas_conexion.cs" />
     <Compile Include="VigenciaCalculador.cs" />
     <Compile Include="NotificadorCambioMiembro.cs" />
+    <Compile Include="Seguridad\RolOperador.cs" />
+    <Compile Include="Seguridad\PermisoOperacion.cs" />
+    <Compile Include="Seguridad\OperadorCuenta.cs" />
+    <Compile Include="Seguridad\ClaveHasher.cs" />
+    <Compile Include="Seguridad\SesionOperador.cs" />
+    <Compile Include="Seguridad\Autorizacion.cs" />
+    <Compile Include="Seguridad\Auditoria.cs" />
+    <Compile Include="Seguridad\Auditoria_conexion.cs" />
+    <Compile Include="Seguridad\Operadores_conexion.cs" />
+    <Compile Include="Seguridad\ServicioOperadores.cs" />
+    <Compile Include="Seguridad\ExcepcionesAcceso.cs" />
   </ItemGroup>
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
 </Project>

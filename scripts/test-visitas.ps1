@@ -237,6 +237,14 @@ namespace Gym_System.Tests
         }
     }
 
+    internal sealed class RepositorioAuditoriaNoOp : IRepositorioAuditoria
+    {
+        public long Insertar(EventoAuditoria evento) { return 1L; }
+        public List<EventoAuditoria> Consultar(DateTime? desdeUtc, DateTime? hastaUtc, string categoria, string trimestre, bool incluirArchivados, int limite) { return new List<EventoAuditoria>(); }
+        public List<ResumenTrimestreAuditoria> ObtenerResumenTrimestral() { return new List<ResumenTrimestreAuditoria>(); }
+        public int MarcarTrimestreArchivado(string trimestre, long adminOperadorId, DateTime archivadoUtc, EventoAuditoria eventoArchivo) { return 0; }
+    }
+
     public sealed class ComandoFalsoNocount : IDbCommand
     {
         public int RetornoExecuteNonQuery { get; set; } = -1;
@@ -288,7 +296,65 @@ namespace Gym_System.Tests
 
     public static class VisitasSuiteRunner
     {
+        public static IDisposable IniciarSesionSqlAislada(long operadorId, string usuario, string connectionString)
+        {
+            DateTime ahora = DateTime.UtcNow;
+            Operadores_conexion repoOperadores = new Operadores_conexion(connectionString);
+            Autorizacion.ConfigurarValidadorOperador(id => repoOperadores.ObtenerPorId(id));
+            OperadorAutenticado op = new OperadorAutenticado(
+                operadorId,
+                usuario,
+                "Recepcion SQL Aislada",
+                RolOperador.Recepcion,
+                ahora);
+            IDisposable scope = SesionOperador.UsarContextoTemporal(op, ahora);
+            return new RestablecedorSesionSql(scope);
+        }
+
+        private sealed class RestablecedorSesionSql : IDisposable
+        {
+            private readonly IDisposable _scope;
+            public RestablecedorSesionSql(IDisposable scope) { _scope = scope; }
+            public void Dispose()
+            {
+                try { _scope.Dispose(); }
+                finally { Autorizacion.RestablecerValidadorPorDefecto(); }
+            }
+        }
+
         public static List<string> EjecutarPruebasUnitarias()
+        {
+            DateTime ahora = DateTime.UtcNow;
+            Auditoria.ConfigurarRepositorio(new RepositorioAuditoriaNoOp());
+            Autorizacion.ConfigurarValidadorOperador(id => new OperadorResumen(
+                id,
+                "recep.visitas.test",
+                "Recepcion Pruebas Visitas",
+                RolOperador.Recepcion,
+                true,
+                false,
+                ahora));
+            OperadorAutenticado recepPrueba = new OperadorAutenticado(
+                1L,
+                "recep.visitas.test",
+                "Recepcion Pruebas Visitas",
+                RolOperador.Recepcion,
+                ahora);
+            using (SesionOperador.UsarContextoTemporal(recepPrueba))
+            {
+                try
+                {
+                    return EjecutarPruebasUnitariasInterno();
+                }
+                finally
+                {
+                    Autorizacion.RestablecerValidadorPorDefecto();
+                    Auditoria.RestablecerRepositorioPorDefecto();
+                }
+            }
+        }
+
+        private static List<string> EjecutarPruebasUnitariasInterno()
         {
             List<string> fallos = new List<string>();
             DateTime fechaValida = new DateTime(2026, 7, 23);
@@ -453,25 +519,53 @@ namespace Gym_System.Tests
             List<string> fallos = new List<string>();
             Exception errorSta = null;
 
-            Thread hiloSta = new Thread(() =>
+            DateTime ahora = DateTime.UtcNow;
+            Auditoria.ConfigurarRepositorio(new RepositorioAuditoriaNoOp());
+            Autorizacion.ConfigurarValidadorOperador(id => new OperadorResumen(
+                id,
+                "recep.visitas.wpf",
+                "Recepcion Pruebas WPF",
+                RolOperador.Recepcion,
+                true,
+                false,
+                ahora));
+            OperadorAutenticado recepPrueba = new OperadorAutenticado(
+                1L,
+                "recep.visitas.wpf",
+                "Recepcion Pruebas WPF",
+                RolOperador.Recepcion,
+                ahora);
+
+            using (SesionOperador.UsarContextoTemporal(recepPrueba))
             {
                 try
                 {
-                    EjecutarEscenariosDatePickerWpf(fallos);
-                }
-                catch (Exception ex)
-                {
-                    errorSta = ex;
+                    Thread hiloSta = new Thread(() =>
+                    {
+                        try
+                        {
+                            EjecutarEscenariosDatePickerWpf(fallos);
+                        }
+                        catch (Exception ex)
+                        {
+                            errorSta = ex;
+                        }
+                        finally
+                        {
+                            Dispatcher.CurrentDispatcher.InvokeShutdown();
+                        }
+                    });
+
+                    hiloSta.SetApartmentState(ApartmentState.STA);
+                    hiloSta.Start();
+                    hiloSta.Join();
                 }
                 finally
                 {
-                    Dispatcher.CurrentDispatcher.InvokeShutdown();
+                    Autorizacion.RestablecerValidadorPorDefecto();
+                    Auditoria.RestablecerRepositorioPorDefecto();
                 }
-            });
-
-            hiloSta.SetApartmentState(ApartmentState.STA);
-            hiloSta.Start();
-            hiloSta.Join();
+            }
 
             if (errorSta != null)
             {
@@ -668,7 +762,13 @@ namespace Gym_System.Tests
         ) | Select-Object -Unique | ForEach-Object { "/r:$_" }
 
         [System.IO.File]::WriteAllText($harnessPath, $harnessCode, (New-Object System.Text.UTF8Encoding($false)))
-        $compileOut = & $cscExe /nologo /target:library "/out:$tempDll" /r:System.Data.dll /r:System.Configuration.dll /r:System.Xml.dll @wpfRefArgs "$visitasAgregarPath" "$visitasConexionPath" "$visitasViewCsPath" "$harnessPath" 2>&1
+        $seguridadDir = Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core\Seguridad"
+        $segFiles = @()
+        if (Test-Path -LiteralPath $seguridadDir) {
+            $segFiles = Get-ChildItem -LiteralPath $seguridadDir -Filter "*.cs" -File | ForEach-Object { $_.FullName }
+        }
+        $cscArgs = @("/nologo", "/target:library", "/out:$tempDll", "/r:System.Data.dll", "/r:System.Configuration.dll", "/r:System.Xml.dll", "/r:System.Core.dll") + $wpfRefArgs + @("$visitasAgregarPath", "$visitasConexionPath", "$visitasViewCsPath", "$harnessPath") + $segFiles
+        $compileOut = & $cscExe @cscArgs 2>&1
         if (Test-Path -LiteralPath $tempDll) {
             $bytes = [System.IO.File]::ReadAllBytes($tempDll)
             $compiledAssembly = [System.Reflection.Assembly]::Load($bytes)
@@ -759,6 +859,44 @@ if ([string]::IsNullOrWhiteSpace($SqlServerInstance)) {
             try {
                 $cmdTable = $setupConn.CreateCommand()
                 $cmdTable.CommandText = @"
+CREATE TABLE dbo.Operadores
+(
+    id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+    usuario NVARCHAR(50) NOT NULL UNIQUE,
+    nombreCompleto NVARCHAR(120) NOT NULL,
+    rol NVARCHAR(20) NOT NULL,
+    claveHash NVARCHAR(256) NOT NULL,
+    claveSal NVARCHAR(128) NOT NULL,
+    claveIteraciones INT NOT NULL,
+    claveAlgoritmo NVARCHAR(40) NOT NULL,
+    activo BIT NOT NULL DEFAULT (1),
+    requiereCambioClave BIT NOT NULL DEFAULT (0),
+    fechaCreacionUtc DATETIME2(0) NOT NULL DEFAULT (SYSUTCDATETIME()),
+    fechaActualizacionUtc DATETIME2(0) NULL,
+    ultimoAccesoUtc DATETIME2(0) NULL,
+    creadoPorOperadorId BIGINT NULL
+);
+
+INSERT INTO dbo.Operadores (usuario, nombreCompleto, rol, claveHash, claveSal, claveIteraciones, claveAlgoritmo, activo, requiereCambioClave)
+VALUES (N'recep.sql.test', N'Recepcion SQL Aislada', N'recepcion', N'HASH_SINTETICO', N'SAL_SINTETICA', 600000, N'PBKDF2-HMAC-SHA256', 1, 0);
+
+CREATE TABLE dbo.AuditoriaOperaciones
+(
+    id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+    fechaUtc DATETIME2(0) NOT NULL DEFAULT (SYSUTCDATETIME()),
+    operadorId BIGINT NULL,
+    operadorUsuario NVARCHAR(50) NOT NULL,
+    operadorRol NVARCHAR(20) NOT NULL,
+    categoria NVARCHAR(30) NOT NULL,
+    operacion NVARCHAR(60) NOT NULL,
+    entidad NVARCHAR(40) NULL,
+    entidadId BIGINT NULL,
+    motivo NVARCHAR(300) NULL,
+    detalle NVARCHAR(500) NULL,
+    resultado NVARCHAR(20) NOT NULL,
+    trimestre CHAR(7) NOT NULL
+);
+
 CREATE TABLE dbo.Visitas
 (
     id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY,
@@ -773,6 +911,9 @@ CREATE TABLE dbo.Visitas
                 $setupConn.Dispose()
             }
 
+            $runnerTypeSql = $compiledAssembly.GetType("Gym_System.Tests.VisitasSuiteRunner")
+            $scopeSesionSql = $runnerTypeSql.GetMethod("IniciarSesionSqlAislada").Invoke($null, @([long]1, "recep.sql.test", $testConnBuilder.ConnectionString))
+
             $conexionType = $compiledAssembly.GetType("Gym_System.Core.Visitas_conexion")
             $servicioType = $compiledAssembly.GetType("Gym_System.Core.VisitasCobroServicio")
             $visitaType = $compiledAssembly.GetType("Gym_System.Core.Visitas_agregar")
@@ -780,6 +921,7 @@ CREATE TABLE dbo.Visitas
             $conexionSql = [Activator]::CreateInstance($conexionType, @($testConnBuilder.ConnectionString))
             $servicioSql = [Activator]::CreateInstance($servicioType, @($conexionSql))
 
+            try {
             # SQL Test A: Flujo válido persiste en SQL aislado y emite confirmación después
             $fechaPrueba = [DateTime]::new(2026, 7, 23)
             $resValido = $servicioSql.RegistrarCobro("Visitante Sintético SQL", "`$1,250.50", $fechaPrueba, $false)
@@ -790,6 +932,10 @@ CREATE TABLE dbo.Visitas
                 $cmdCount = $verifyConn.CreateCommand()
                 $cmdCount.CommandText = "SELECT COUNT(*) FROM dbo.Visitas;"
                 $countA = [int]$cmdCount.ExecuteScalar()
+
+                $cmdAuditCount = $verifyConn.CreateCommand()
+                $cmdAuditCount.CommandText = "SELECT COUNT(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'COBRO_VISITA';"
+                $auditCountA = [int]$cmdAuditCount.ExecuteScalar()
 
                 $cmdRow = $verifyConn.CreateCommand()
                 $cmdRow.CommandText = "SELECT TOP 1 nombre, fecha, precio FROM dbo.Visitas ORDER BY id DESC;"
@@ -803,9 +949,9 @@ CREATE TABLE dbo.Visitas
                 $reader.Close()
 
                 $okSqlA = $resValido.Exito -and $resValido.PersistenciaEjecutada -and (-not $resValido.ConservarFormulario) -and
-                          ($resValido.MensajeConfirmacion -like '*$1,250.50 MXN*') -and ($countA -eq 1) -and $rowOk
+                          ($resValido.MensajeConfirmacion -like '*$1,250.50 MXN*') -and ($countA -eq 1) -and ($auditCountA -eq 1) -and $rowOk
                 Assert-Check "SQL aislado - Flujo válido persiste y confirma después" $okSqlA `
-                    $(if ($okSqlA) { "Registro persistido en [$testDbName].dbo.Visitas con formato MXN y confirmación posterior" } else { "Fallo en flujo válido SQL (Exito=$($resValido.Exito), Count=$countA, RowOk=$rowOk)" })
+                    $(if ($okSqlA) { "Registro persistido en [$testDbName].dbo.Visitas con auditoría atómica (1) y formato MXN" } else { "Fallo en flujo válido SQL (Exito=$($resValido.Exito), Count=$countA, AuditCount=$auditCountA, RowOk=$rowOk, Error=$($resValido.ErrorPersistencia))" })
 
                 # SQL Test B: Entradas inválidas no escriben en SQL
                 [void]$servicioSql.RegistrarCobro("Visitante Inválido", "", $fechaPrueba, $false)
@@ -816,7 +962,7 @@ CREATE TABLE dbo.Visitas
                 Assert-Check "SQL aislado - Entradas inválidas no escriben en dbo.Visitas" ($countB -eq 1) `
                     $(if ($countB -eq 1) { "Conteo intacto (1) tras 4 intentos inválidos" } else { "Se esperaban 1 fila, se encontraron $countB" })
 
-                # SQL Test C: Fallo de escritura SQL conserva formulario, no emite confirmación y no inserta filas
+                # SQL Test C: Fallo de escritura SQL (trigger AFTER INSERT compatible con OUTPUT INTO @Insertado) conserva formulario y revierte auditoría
                 $cmdTrig = $verifyConn.CreateCommand()
                 $cmdTrig.CommandText = @"
 CREATE TRIGGER dbo.TR_Visitas_SimularFalloEscritura
@@ -832,6 +978,7 @@ END;
 
                 $resFalloSql = $servicioSql.RegistrarCobro("Visitante Fallo SQL", "95.00", $fechaPrueba, $false)
                 $countC = [int]$cmdCount.ExecuteScalar()
+                $auditCountC = [int]$cmdAuditCount.ExecuteScalar()
 
                 $cmdDropTrig = $verifyConn.CreateCommand()
                 $cmdDropTrig.CommandText = "DROP TRIGGER dbo.TR_Visitas_SimularFalloEscritura;"
@@ -839,9 +986,9 @@ END;
 
                 $okSqlC = (-not $resFalloSql.Exito) -and (-not $resFalloSql.PersistenciaEjecutada) -and
                           $resFalloSql.ConservarFormulario -and ($null -eq $resFalloSql.MensajeConfirmacion) -and
-                          (-not [string]::IsNullOrWhiteSpace($resFalloSql.ErrorPersistencia)) -and ($countC -eq 1)
+                          (-not [string]::IsNullOrWhiteSpace($resFalloSql.ErrorPersistencia)) -and ($countC -eq 1) -and ($auditCountC -eq 1)
                 Assert-Check "SQL aislado - Fallo de escritura conserva formulario sin confirmación" $okSqlC `
-                    $(if ($okSqlC) { "Error SQL capturado de forma controlada; formulario conservado y conteo intacto ($countC)" } else { "Fallo al manejar error SQL (Exito=$($resFalloSql.Exito), Conservar=$($resFalloSql.ConservarFormulario), Count=$countC)" })
+                    $(if ($okSqlC) { "Error SQL capturado de forma controlada; formulario conservado y conteo intacto (Visitas=$countC, Auditoria=$auditCountC)" } else { "Fallo al manejar error SQL (Exito=$($resFalloSql.Exito), Conservar=$($resFalloSql.ConservarFormulario), Count=$countC, AuditCount=$auditCountC)" })
 
                 # SQL Test D: ObtenerVisitasDelMesActual incluye último día del mes con hora 23:59:59
                 $ahora = Get-Date
@@ -860,9 +1007,8 @@ END;
                 Assert-Check "SQL aislado - ObtenerVisitasDelMesActual usa rango semiabierto" $encontroFinMes `
                     $(if ($encontroFinMes) { "Visita del último día del mes a las 23:59:59 recuperada correctamente" } else { "La visita del último día del mes con hora 23:59:59 quedó excluida" })
 
-                # SQL Test E: SET NOCOUNT ON (ExecuteNonQuery devuelve -1) persiste sin falso fallo ni duplicación
+                # SQL Test E: SET NOCOUNT ON persiste con OUTPUT INTO @Insertado sin falso fallo ni duplicación
                 $countAntesNocount = [int]$cmdCount.ExecuteScalar()
-                $runnerTypeSql = $compiledAssembly.GetType("Gym_System.Tests.VisitasSuiteRunner")
                 $conexionNocount = $runnerTypeSql.GetMethod("CrearConexionConNocountOn").Invoke($null, @($testConnBuilder.ConnectionString))
                 $servicioNocount = [Activator]::CreateInstance($servicioType, @($conexionNocount))
                 $resNocount = $servicioNocount.RegistrarCobro("Visitante NOCOUNT ON", "75.00", $fechaPrueba, $false)
@@ -871,10 +1017,13 @@ END;
                 $okSqlE = $resNocount.Exito -and $resNocount.PersistenciaEjecutada -and (-not $resNocount.ConservarFormulario) -and
                           ($resNocount.MensajeConfirmacion -like '*$75.00 MXN*') -and ($countDespuesNocount -eq ($countAntesNocount + 1))
                 Assert-Check "SQL aislado - SET NOCOUNT ON persiste sin falso fallo ni duplicados" $okSqlE `
-                    $(if ($okSqlE) { "INSERT bajo SET NOCOUNT ON (ExecuteNonQuery == -1) confirmó éxito, limpió formulario y registró 1 fila nueva" } else { "Fallo bajo SET NOCOUNT ON (Exito=$($resNocount.Exito), Conservar=$($resNocount.ConservarFormulario), FilasAntes=$countAntesNocount, FilasDespues=$countDespuesNocount, Error=$($resNocount.ErrorPersistencia))" })
+                    $(if ($okSqlE) { "INSERT bajo SET NOCOUNT ON confirmó éxito, limpió formulario y registró 1 fila nueva" } else { "Fallo bajo SET NOCOUNT ON (Exito=$($resNocount.Exito), Conservar=$($resNocount.ConservarFormulario), FilasAntes=$countAntesNocount, FilasDespues=$countDespuesNocount, Error=$($resNocount.ErrorPersistencia))" })
             } finally {
                 $verifyConn.Close()
                 $verifyConn.Dispose()
+            }
+            } finally {
+                if ($null -ne $scopeSesionSql) { $scopeSesionSql.Dispose() }
             }
         } catch {
             Assert-Check "SQL aislado - Ejecución contra instancia '$SqlServerInstance'" $false "Error: $($_.Exception.Message)"
