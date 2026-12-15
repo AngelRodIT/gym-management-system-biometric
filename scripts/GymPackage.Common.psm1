@@ -1225,6 +1225,7 @@ function Set-GymBackupDirectoryAcl {
     $fullPath = [System.IO.Path]::GetFullPath($BackupDirectory).TrimEnd('\')
 
     $sec = New-Object System.Security.AccessControl.DirectorySecurity
+    $sec.SetOwner((New-Object System.Security.Principal.SecurityIdentifier($sidAdmins)))
     $sec.SetAccessRuleProtection($true, $false)
     foreach ($sid in @($sidSystem, $sidAdmins)) {
         $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(

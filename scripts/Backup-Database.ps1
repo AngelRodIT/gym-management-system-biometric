@@ -30,9 +30,15 @@
     (Everyone, BUILTIN\Users o Authenticated Users).
 .PARAMETER AllowedAclPrincipals
     Lista blanca opcional de cuentas de servicio autorizadas en el directorio de destino (nombres o SIDs, separados por ';').
-    Si se especifica, además de SYSTEM (S-1-5-18) y Administradores (S-1-5-32-544) solo esas cuentas pueden tener ACE Allow;
+    Si se especifica, ademas de SYSTEM (S-1-5-18) y Administradores (S-1-5-32-544) solo esas cuentas pueden tener ACE Allow;
     cualquier otro principal (o la herencia habilitada) se trata como ACL insegura. Con -RequireRestrictedAcl falla de forma
-    cerrada antes del respaldo.
+    cerrada antes del respaldo. La ACL puede aplicarse con scripts/Set-BackupDirectoryAcl.ps1.
+.PARAMETER StatusPath
+    Ruta opcional de un archivo JSON de estado (OK/FAILED, fecha UTC, archivo, bytes, duracion, detalle) que se reescribe
+    en cada corrida real (no en -WhatIf). Permite monitorear la antiguedad del ultimo respaldo verificado (RPO).
+.PARAMETER AlertConfigPath
+    Ruta opcional a la configuracion del notificador (JSON fuera del repositorio). Si se indica, se entrega al script
+    de -AlertScriptPath como -ConfigPath.
 .PARAMETER SkipRetention
     Si se especifica, omite la fase de depuración por retención tras verificar el respaldo y conserva todas las copias
     anteriores intactas (útil para respaldos previos a migración o respaldos de seguridad en reversión).
@@ -55,6 +61,8 @@ param(
     [string]$AlertScriptPath = "",
     [switch]$RequireRestrictedAcl,
     [string[]]$AllowedAclPrincipals = @(),
+    [string]$StatusPath = "",
+    [string]$AlertConfigPath = "",
     [switch]$SkipRetention
 )
 
@@ -126,10 +134,49 @@ function Write-BackupEventLog {
     }
 }
 
+function Write-BackupStatus {
+    param(
+        [string]$Status,
+        [string]$Detail,
+        [string]$BackupFile = $null,
+        [long]$BackupBytes = 0,
+        [double]$ElapsedSeconds = 0,
+        [int]$DeletedCount = 0,
+        [string]$RetentionStatus = ""
+    )
+    if ([string]::IsNullOrWhiteSpace($StatusPath) -or $WhatIfPreference) {
+        return
+    }
+    try {
+        $statusParent = Split-Path -Parent $StatusPath
+        if (-not [string]::IsNullOrWhiteSpace($statusParent) -and -not (Test-Path -LiteralPath $statusParent)) {
+            New-Item -ItemType Directory -Path $statusParent -Force | Out-Null
+        }
+        $statusObj = [ordered]@{
+            status          = $Status
+            timestampUtc    = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
+            serverInstance  = $ServerInstance
+            databaseName    = $DatabaseName
+            backupDirectory = $BackupDirectory
+            backupFile      = $BackupFile
+            backupBytes     = $BackupBytes
+            elapsedSeconds  = $ElapsedSeconds
+            deletedCount    = $DeletedCount
+            retentionStatus = $RetentionStatus
+            detail          = $Detail
+            computer        = $env:COMPUTERNAME
+        }
+        ($statusObj | ConvertTo-Json -Depth 3) | Set-Content -LiteralPath $StatusPath -Encoding UTF8
+    } catch {
+        Write-Warning "No se pudo escribir el archivo de estado '$StatusPath': $($_.Exception.Message)"
+    }
+}
+
 function Send-BackupFailureAlert {
     param(
         [string]$FailureMessage,
-        [string]$RetentionStatusSummary = "No se aplico retencion; las copias anteriores se conservaron intactas."
+        [string]$RetentionStatusSummary = "No se aplico retencion; las copias anteriores se conservaron intactas.",
+        [string]$RetentionState = "INTACT"
     )
     if ($WhatIfPreference) {
         return
@@ -141,16 +188,31 @@ function Send-BackupFailureAlert {
 
     Write-BackupLog -Level "ERROR" -Message "$subject :: $FailureMessage :: $RetentionStatusSummary"
     Write-BackupEventLog -EntryType "Error" -EventId $script:EventIdFailure -Message $fullMessage
+    Write-BackupStatus -Status "FAILED" -Detail $FailureMessage -RetentionStatus $RetentionStatusSummary
 
     if (-not [string]::IsNullOrWhiteSpace($AlertScriptPath) -and (Test-Path -LiteralPath $AlertScriptPath -PathType Leaf)) {
         try {
             Write-Host "  Invocando script de alerta '$AlertScriptPath'..." -ForegroundColor Yellow
-            & $AlertScriptPath `
-                -Subject $subject `
-                -Message $fullMessage `
-                -ServerInstance $ServerInstance `
-                -DatabaseName $DatabaseName `
-                -TimestampUtc $utcNow
+            $alertArgs = @{
+                Subject        = $subject
+                Message        = $fullMessage
+                ServerInstance = $ServerInstance
+                DatabaseName   = $DatabaseName
+                TimestampUtc   = $utcNow
+            }
+            if (-not [string]::IsNullOrWhiteSpace($AlertConfigPath)) {
+                $alertArgs['ConfigPath'] = $AlertConfigPath
+            }
+            $alertCmdInfo = Get-Command -Name $AlertScriptPath -ErrorAction SilentlyContinue
+            if ($null -ne $alertCmdInfo -and $null -ne $alertCmdInfo.Parameters -and $alertCmdInfo.Parameters.ContainsKey('RetentionState')) {
+                $alertArgs['RetentionState'] = $RetentionState
+            }
+            $global:LASTEXITCODE = 0
+            & $AlertScriptPath @alertArgs
+            if ($LASTEXITCODE -ne 0) {
+                Write-Warning "El script de alerta '$AlertScriptPath' terminó con código $LASTEXITCODE (la alerta local puede haberse entregado parcialmente)."
+                Write-BackupLog -Level "WARN" -Message "Script de alerta '$AlertScriptPath' terminó con código $LASTEXITCODE."
+            }
         } catch {
             Write-Warning "El script de alerta '$AlertScriptPath' falló al notificar: $($_.Exception.Message)"
             Write-BackupLog -Level "WARN" -Message "Fallo al ejecutar script de alerta '$AlertScriptPath': $($_.Exception.Message)"
@@ -291,11 +353,33 @@ function Test-BackupDirectoryAcl {
         }
 
         if ($useAllowlist) {
+            $trustedDirOwners = @("S-1-5-18", "S-1-5-32-544")
+            try {
+                $dirOwnerSid = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+                if ($trustedDirOwners -notcontains $dirOwnerSid) {
+                    $notAllowed.Add("propietario no permitido en el directorio: $($acl.Owner) ($dirOwnerSid)")
+                }
+            } catch {
+                $notAllowed.Add("propietario del directorio no resoluble ($($acl.Owner))")
+            }
+
+            # Archivos y subcarpetas del destino (p. ej. un .bak con lectura explicita o propietario ajeno)
             foreach ($child in @(Get-ChildItem -LiteralPath $Path -Recurse -Force -ErrorAction Stop)) {
                 $childAcl = Get-Acl -LiteralPath $child.FullName -ErrorAction Stop
                 if ($null -eq $childAcl -or $null -eq $childAcl.Access) {
                     $notAllowed.Add("$($child.Name) [ACL ilegible]")
                     continue
+                }
+                try {
+                    $childOwnerSid = $childAcl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+                    if ($AllowlistSids -notcontains $childOwnerSid) {
+                        $ownerLabel = "$($child.Name): propietario no permitido $($childAcl.Owner) ($childOwnerSid)"
+                        if (-not $notAllowed.Contains($ownerLabel)) {
+                            $notAllowed.Add($ownerLabel)
+                        }
+                    }
+                } catch {
+                    $notAllowed.Add("$($child.Name): propietario no resoluble ($($childAcl.Owner))")
                 }
                 foreach ($childRule in $childAcl.Access) {
                     if ($childRule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { continue }
@@ -358,6 +442,16 @@ try {
         } catch {
             $LogPath = ""
             throw "La ruta especificada en -LogPath ('$rawLogPath') no tiene un formato válido: $($_.Exception.Message)"
+        }
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($StatusPath)) {
+        $rawStatusPath = $StatusPath
+        try {
+            $StatusPath = Resolve-BackupAbsolutePath -Path $rawStatusPath
+        } catch {
+            $StatusPath = ""
+            throw "La ruta especificada en -StatusPath ('$rawStatusPath') no tiene un formato válido: $($_.Exception.Message)"
         }
     }
 
@@ -536,10 +630,10 @@ try {
                 if ($WhatIfPreference) {
                     Write-Warning "[WhatIf] $aclDetail Con -RequireRestrictedAcl en ejecución real la tarea fallará antes de respaldar o aplicar retención."
                 } else {
-                    throw "ERROR DE SEGURIDAD DE DESTINO: $aclDetail Restrinja las ACL NTFS (ver Docs/OPERATIONS.md). No se ejecutó respaldo ni retención."
+                    throw "ERROR DE SEGURIDAD DE DESTINO: $aclDetail Aplique scripts/Set-BackupDirectoryAcl.ps1 (ver Docs/OPERATIONS.md). No se ejecutó respaldo ni retención."
                 }
             } else {
-                Write-Warning "$aclDetail Se recomienda restringir las ACL NTFS y activar -RequireRestrictedAcl."
+                Write-Warning "$aclDetail Se recomienda aplicar scripts/Set-BackupDirectoryAcl.ps1 y activar -RequireRestrictedAcl."
             }
         } else {
             if ($aclAllowlistSids.Count -gt 0) {
@@ -671,6 +765,7 @@ try {
         $okMsg = "Respaldo verificado de $DatabaseName ($ServerInstance) completado en ${elapsedSec}s. Archivo: $createdBackupPath ($createdBackupBytes bytes). Copias obsoletas depuradas: $deletedCount."
         Write-BackupLog -Level "INFO" -Message $okMsg
         Write-BackupEventLog -EntryType "Information" -EventId $script:EventIdSuccess -Message $okMsg
+        Write-BackupStatus -Status "OK" -Detail $okMsg -BackupFile $createdBackupPath -BackupBytes $createdBackupBytes -ElapsedSeconds $elapsedSec -DeletedCount $deletedCount
     }
 
     Write-Host "`nOperación de gestión de respaldo completada." -ForegroundColor Cyan
@@ -692,6 +787,7 @@ try {
         }
     }
 
+    $retentionState = "INTACT"
     if (-not $retentionAttempted) {
         $retentionStatusSummary = "No se aplico retencion; las copias anteriores se conservaron intactas."
     } else {
@@ -711,6 +807,7 @@ try {
         }
 
         if ($deletedBackups.Count -gt 0) {
+            $retentionState = "PARTIAL"
             $retentionStatusSummary = "Retencion aplicada parcialmente antes del fallo. Respaldo nuevo: $newBackupText. Copias eliminadas ($($deletedBackups.Count)): $deletedText. Fallo al eliminar ($($failedRetentionBackups.Count)): $failedText. $remainingClause"
         } else {
             $retentionStatusSummary = "Fallo durante la retencion sin eliminar copias obsoletas. Respaldo nuevo: $newBackupText. Copias eliminadas (0): ninguna. Fallo al eliminar ($($failedRetentionBackups.Count)): $failedText. $remainingClause"
@@ -719,6 +816,6 @@ try {
 
     Write-Host "`n[ERROR CRÍTICO] La tarea de respaldo falló: $failureDetail" -ForegroundColor Red
     Write-Host "  $retentionStatusSummary" -ForegroundColor Yellow
-    Send-BackupFailureAlert -FailureMessage $failureDetail -RetentionStatusSummary $retentionStatusSummary
+    Send-BackupFailureAlert -FailureMessage $failureDetail -RetentionStatusSummary $retentionStatusSummary -RetentionState $retentionState
     throw
 }
