@@ -151,37 +151,37 @@ function Send-BackupFailureAlert {
 function Resolve-BackupAbsolutePath {
     param(
         [Parameter(Mandatory = $true)]
-        [string]$Path,
-        [string]$BaseDirectory
+        [string]$Path
     )
 
-    if ([string]::IsNullOrWhiteSpace($BaseDirectory)) {
-        if ($PWD -and $PWD.Provider -and $PWD.Provider.Name -eq "FileSystem" -and -not [string]::IsNullOrWhiteSpace($PWD.Path)) {
-            $BaseDirectory = $PWD.Path
-        } else {
-            $BaseDirectory = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
-        }
-    }
-
     $trimmed = $Path.Trim()
-    $candidate = $trimmed
-
-    if ([System.IO.Path]::IsPathRooted($trimmed)) {
-        # Ruta relativa a la raíz de la unidad actual (\carpeta) -> anclar a la unidad de $BaseDirectory
-        if ($trimmed -match '^[\\/][^\\/]' -and $BaseDirectory -match '^[a-zA-Z]:') {
-            $driveRoot = [System.IO.Path]::GetPathRoot($BaseDirectory)
-            $candidate = [System.IO.Path]::Combine($driveRoot, $trimmed.TrimStart('\', '/'))
-        }
-    } else {
-        $candidate = [System.IO.Path]::Combine($BaseDirectory, $trimmed)
+    if ([string]::IsNullOrWhiteSpace($trimmed)) {
+        throw "La ruta proporcionada está vacía."
     }
 
-    $fullPath = [System.IO.Path]::GetFullPath($candidate)
+    $provider = $null
+    $drive = $null
+    $providerPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath(
+        $trimmed,
+        [ref]$provider,
+        [ref]$drive
+    )
+
+    if ($null -eq $provider -or $provider.Name -ne "FileSystem") {
+        $provName = if ($null -ne $provider) { $provider.Name } else { "desconocido" }
+        throw "La ruta '$Path' no pertenece al proveedor FileSystem (proveedor: $provName)."
+    }
+
+    if ([string]::IsNullOrWhiteSpace($providerPath)) {
+        throw "No se pudo resolver la ruta '$Path' a una ruta del sistema de archivos."
+    }
+
+    $fullPath = [System.IO.Path]::GetFullPath($providerPath)
 
     if (Test-Path -LiteralPath $fullPath) {
-        $providerPath = (Resolve-Path -LiteralPath $fullPath).ProviderPath
-        if (-not [string]::IsNullOrWhiteSpace($providerPath)) {
-            $fullPath = [System.IO.Path]::GetFullPath($providerPath)
+        $resolvedProviderPath = (Resolve-Path -LiteralPath $fullPath).ProviderPath
+        if (-not [string]::IsNullOrWhiteSpace($resolvedProviderPath)) {
+            $fullPath = [System.IO.Path]::GetFullPath($resolvedProviderPath)
         }
     }
 
@@ -263,7 +263,7 @@ try {
 
     if (-not [string]::IsNullOrWhiteSpace($LogPath)) {
         try {
-            $LogPath = Resolve-BackupAbsolutePath -Path $LogPath -BaseDirectory $initialLocation
+            $LogPath = Resolve-BackupAbsolutePath -Path $LogPath
         } catch {
             throw "La ruta especificada en -LogPath ('$LogPath') no tiene un formato válido: $($_.Exception.Message)"
         }
@@ -288,7 +288,7 @@ try {
 
     if (-not [string]::IsNullOrWhiteSpace($AlertScriptPath)) {
         try {
-            $AlertScriptPath = Resolve-BackupAbsolutePath -Path $AlertScriptPath -BaseDirectory $initialLocation
+            $AlertScriptPath = Resolve-BackupAbsolutePath -Path $AlertScriptPath
         } catch {
             throw "La ruta especificada en -AlertScriptPath ('$AlertScriptPath') no tiene un formato válido: $($_.Exception.Message)"
         }
@@ -300,7 +300,7 @@ try {
     # Resolver ruta de destino a ruta absoluta única con base en $PWD.Path sin alterar el sistema de archivos
     $resolvedBackupDir = ""
     try {
-        $resolvedBackupDir = Resolve-BackupAbsolutePath -Path $BackupDirectory -BaseDirectory $initialLocation
+        $resolvedBackupDir = Resolve-BackupAbsolutePath -Path $BackupDirectory
     } catch {
         throw "La ruta especificada en -BackupDirectory ('$BackupDirectory') no tiene un formato válido: $($_.Exception.Message)"
     }
@@ -324,7 +324,7 @@ try {
     $sqlcmdExe = $null
     if (-not [string]::IsNullOrWhiteSpace($SqlcmdPath)) {
         try {
-            $resolvedSqlcmdPath = Resolve-BackupAbsolutePath -Path $SqlcmdPath -BaseDirectory $initialLocation
+            $resolvedSqlcmdPath = Resolve-BackupAbsolutePath -Path $SqlcmdPath
         } catch {
             throw "La ruta especificada en -SqlcmdPath ('$SqlcmdPath') no tiene un formato válido: $($_.Exception.Message)"
         }
@@ -540,13 +540,18 @@ try {
 } catch {
     $failureDetail = $_.Exception.Message
     $remainingFiles = @()
+    $inventoryVerified = $false
+    $inventoryError = $null
     if (-not [string]::IsNullOrWhiteSpace($BackupDirectory) -and (Test-Path -LiteralPath $BackupDirectory -PathType Container)) {
         try {
             $remainingFiles = @(Get-ChildItem -LiteralPath $BackupDirectory -Filter "${DatabaseName}_Full_*.bak" -File -ErrorAction Stop |
                 Sort-Object LastWriteTime, Name |
                 ForEach-Object { $_.Name })
+            $inventoryVerified = $true
         } catch {
             $remainingFiles = @()
+            $inventoryVerified = $false
+            $inventoryError = $_.Exception.Message
         }
     }
 
@@ -555,17 +560,23 @@ try {
     } else {
         $deletedText = if ($deletedBackups.Count -gt 0) { $deletedBackups -join ", " } else { "ninguna" }
         $failedText = if ($failedRetentionBackups.Count -gt 0) { $failedRetentionBackups -join "; " } else { "ninguna" }
-        $remainingText = if ($remainingFiles.Count -gt 0) { $remainingFiles -join ", " } else { "ninguna" }
         $newBackupText = if ($backupVerified -and -not [string]::IsNullOrWhiteSpace($createdBackupPath)) {
             "verificado ($createdBackupPath)"
         } else {
             "no generado"
         }
+        $remainingClause = if ($inventoryVerified) {
+            $remainingText = if ($remainingFiles.Count -gt 0) { $remainingFiles -join ", " } else { "ninguna" }
+            "Copias conservadas en disco ($($remainingFiles.Count)): $remainingText."
+        } else {
+            $invErrSuffix = if (-not [string]::IsNullOrWhiteSpace($inventoryError)) { " ($inventoryError)" } else { "" }
+            "Copias conservadas en disco: inventario no verificado$invErrSuffix."
+        }
 
         if ($deletedBackups.Count -gt 0) {
-            $retentionStatusSummary = "Retencion aplicada parcialmente antes del fallo. Respaldo nuevo: $newBackupText. Copias eliminadas ($($deletedBackups.Count)): $deletedText. Fallo al eliminar ($($failedRetentionBackups.Count)): $failedText. Copias conservadas en disco ($($remainingFiles.Count)): $remainingText."
+            $retentionStatusSummary = "Retencion aplicada parcialmente antes del fallo. Respaldo nuevo: $newBackupText. Copias eliminadas ($($deletedBackups.Count)): $deletedText. Fallo al eliminar ($($failedRetentionBackups.Count)): $failedText. $remainingClause"
         } else {
-            $retentionStatusSummary = "Fallo durante la retencion sin eliminar copias obsoletas. Respaldo nuevo: $newBackupText. Copias eliminadas (0): ninguna. Fallo al eliminar ($($failedRetentionBackups.Count)): $failedText. Copias conservadas en disco ($($remainingFiles.Count)): $remainingText."
+            $retentionStatusSummary = "Fallo durante la retencion sin eliminar copias obsoletas. Respaldo nuevo: $newBackupText. Copias eliminadas (0): ninguna. Fallo al eliminar ($($failedRetentionBackups.Count)): $failedText. $remainingClause"
         }
     }
 
