@@ -370,7 +370,7 @@ FROM n;
         $seedSql = $seedSql.Replace("__MEMBERS__", [string]$SyntheticMembers).Replace("__PAYMENTS__", [string]$SyntheticPayments).Replace("__VISITS__", [string]$SyntheticVisits)
         $seedFile = Join-Path $tempRoot "seed.sql"
         Set-Content -LiteralPath $seedFile -Value $seedSql -Encoding UTF8
-        $seed = Invoke-Native -Exe $sqlcmdExe -Arguments @("-S", $origInst, "-E", "-b", "-d", "SistemaGimnasio", "-i", $seedFile)
+        $seed = Invoke-Native -Exe $sqlcmdExe -Arguments @("-S", $origInst, "-E", "-b", "-I", "-d", "SistemaGimnasio", "-i", $seedFile)
         Assert-Check "Synthetic data loaded on source instance" ($seed.ExitCode -eq 0) "exit=$($seed.ExitCode) $($seed.Text)"
 
         $fpSql = @'
@@ -435,7 +435,7 @@ SELECT CONCAT(t, N'|', c, N'|', k) FROM #fp ORDER BY t;
         $lostSql = "SET NOCOUNT ON; " +
             "INSERT INTO dbo.Pagos (IdMembresia, IdMiembro, Fecha, Monto) SELECT TOP ($LostPayments) 1, 1, GETDATE(), 500.00 FROM sys.all_objects; " +
             "INSERT INTO dbo.Visitas (nombre, fecha, precio) SELECT TOP ($LostVisits) N'Visitante Posterior Sintetico', GETDATE(), 80.00 FROM sys.all_objects;"
-        $lost = Invoke-Native -Exe $sqlcmdExe -Arguments @("-S", $origInst, "-E", "-b", "-d", "SistemaGimnasio", "-Q", $lostSql)
+        $lost = Invoke-Native -Exe $sqlcmdExe -Arguments @("-S", $origInst, "-E", "-b", "-I", "-d", "SistemaGimnasio", "-Q", $lostSql)
         $fpAfterWrites = Get-Fingerprint -Instance $origInst -Database "SistemaGimnasio"
         $incidentUtc = (Get-Date).ToUniversalTime()
         Assert-Check "Post-backup synthetic writes committed on source" ($lost.ExitCode -eq 0 -and $fpAfterWrites.Map['dbo.Pagos'].Count -eq ($SyntheticPayments + $LostPayments)) "exit=$($lost.ExitCode)"
@@ -443,7 +443,7 @@ SELECT CONCAT(t, N'|', c, N'|', k) FROM #fp ORDER BY t;
         # ---------------- B4: restauracion en otra instancia ----------------
         Write-Host "`n--- B4: Restauracion en instancia destino $destInst ---" -ForegroundColor Yellow
         $rtoWatch = [System.Diagnostics.Stopwatch]::StartNew()
-        $rs = Invoke-Native -Exe $sqlcmdExe -Arguments @("-S", $destInst, "-E", "-b", "-v", "BackupFile=$bakFile", "-v", "ConfirmOverwriteExistingDrillDb=NO", "-i", $drillSql)
+        $rs = Invoke-Native -Exe $sqlcmdExe -Arguments @("-S", $destInst, "-E", "-b", "-v", "BackupFile=`"$bakFile`"", "-v", "ConfirmOverwriteExistingDrillDb=`"NO`"", "-i", $drillSql)
         $fpRestored = Get-Fingerprint -Instance $destInst -Database "SistemaGimnasio_Drill"
         $rtoWatch.Stop()
         $rsOk = ($rs.ExitCode -eq 0) -and ($rs.Text -match 'DRILL_STATUS=OK')
