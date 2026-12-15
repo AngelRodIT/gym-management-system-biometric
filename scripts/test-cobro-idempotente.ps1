@@ -1386,7 +1386,7 @@ SELECT CASE WHEN @Denegados = 2 AND @CascadaOk = 1 THEN 1 ELSE 0 END;
 
                     $modoAuth = if ($isIntegratedOnly) { "EXECUTE AS USER [$runtimeLogin] (LocalDB/Windows Auth)" } else { "login SQL dedicado [$runtimeLogin]" }
                     Assert-Check "SQL: rl_GymAppRuntime bloquea UPDATE/DELETE en Pagos (Error 229) y ejecuta cascada ON DELETE SET NULL" $leastPrivCascadeOk `
-                        "Verificado con $modoAuth: DENY UPDATE/DELETE activo y DELETE Miembros actualiza Pagos.IdMiembro=NULL sin error 229"
+                        "Verificado con ${modoAuth}: DENY UPDATE/DELETE activo y DELETE Miembros actualiza Pagos.IdMiembro=NULL sin error 229"
                 } finally {
                     $adminConn.Close()
                     $adminConn.Dispose()
