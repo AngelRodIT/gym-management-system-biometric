@@ -230,40 +230,49 @@ try {
             bytes = $f.Length
         }
     }
-    $manifest = [ordered]@{
-        formatoManifiesto = 1
-        producto = "Sistema Gimnasio"
-        version = $fullVersion
-        versionBase = $Version
-        versionArchivoEjecutable = $fileVersion
-        origenVersion = $versionSource
-        commit = $Commit
-        configuracion = "Release"
-        fechaEmpaquetadoUtc = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-        arquitectura = [ordered]@{
-            ensambladoPrincipal = $architecture
-            plataformaCompilacion = "Any CPU"
-            nota = "AnyCPU se ejecuta como proceso de 64 bits en Windows x64 y requiere el RTE nativo del fabricante de la misma bitness; AnyCPU-32BitPreferred y x86 requieren el RTE de 32 bits."
-            ensamblados = $assemblies
-        }
-        dependencias = [ordered]@{
-            netFramework = ".NET Framework 4.8 (Release >= 528040)"
-            sqlServer = "SQL Server 2019+ / SQL Server Express 2019+ (sqlcmd requerido para instalar y migrar)"
-            windows = "Windows 10 1809+ / Windows 11"
-            paquetesNuGet = $nugetPackages
-            runtimeFabricante = "DigitalPersona U.are.U RTE (HID Global), instalado por el operador desde el canal oficial"
-        }
-        sdkFabricante = [ordered]@{
-            incluido = $false
-            fabricante = "HID Global / DigitalPersona (Crossmatch)"
-            producto = "DigitalPersona U.are.U SDK para Windows (envoltorios .NET) y U.are.U RTE"
-            motivo = "No consta en el repositorio una licencia o permiso de redistribución del fabricante para estas DLL; se excluyen del paquete y se obtienen por el canal oficial."
-            comoObtener = "vendor-sdk/LEEME.txt"
-            archivosRequeridos = @($vendorFiles)
-        }
-        migraciones = @($migrations | ForEach-Object { $_.Name })
-        archivos = $fileEntries
-    }
+    $migrationNames = New-Object System.Collections.Generic.List[string]
+    foreach ($mg in $migrations) { $migrationNames.Add([string]$mg.Name) }
+    $vendorArray = $vendorFiles.ToArray()
+    $nugetArray = [object[]]$nugetPackages
+    $assemblyArray = [object[]]$assemblies
+    $fileArray = [object[]]$fileEntries
+
+    $arquitectura = [ordered]@{}
+    $arquitectura["ensambladoPrincipal"] = $architecture
+    $arquitectura["plataformaCompilacion"] = "Any CPU"
+    $arquitectura["nota"] = "AnyCPU se ejecuta como proceso de 64 bits en Windows x64 y requiere el RTE nativo del fabricante de la misma bitness; AnyCPU-32BitPreferred y x86 requieren el RTE de 32 bits."
+    $arquitectura["ensamblados"] = $assemblyArray
+
+    $dependencias = [ordered]@{}
+    $dependencias["netFramework"] = ".NET Framework 4.8 (Release >= 528040)"
+    $dependencias["sqlServer"] = "SQL Server 2019+ / SQL Server Express 2019+ (sqlcmd requerido para instalar y migrar)"
+    $dependencias["windows"] = "Windows 10 1809+ / Windows 11"
+    $dependencias["paquetesNuGet"] = $nugetArray
+    $dependencias["runtimeFabricante"] = "DigitalPersona U.are.U RTE (HID Global), instalado por el operador desde el canal oficial"
+
+    $sdk = [ordered]@{}
+    $sdk["incluido"] = $false
+    $sdk["fabricante"] = "HID Global / DigitalPersona (Crossmatch)"
+    $sdk["producto"] = "DigitalPersona U.are.U SDK para Windows (envoltorios .NET) y U.are.U RTE"
+    $sdk["motivo"] = "No consta en el repositorio una licencia o permiso de redistribución del fabricante para estas DLL; se excluyen del paquete y se obtienen por el canal oficial."
+    $sdk["comoObtener"] = "vendor-sdk/LEEME.txt"
+    $sdk["archivosRequeridos"] = $vendorArray
+
+    $manifest = [ordered]@{}
+    $manifest["formatoManifiesto"] = 1
+    $manifest["producto"] = "Sistema Gimnasio"
+    $manifest["version"] = $fullVersion
+    $manifest["versionBase"] = $Version
+    $manifest["versionArchivoEjecutable"] = $fileVersion
+    $manifest["origenVersion"] = $versionSource
+    $manifest["commit"] = $Commit
+    $manifest["configuracion"] = "Release"
+    $manifest["fechaEmpaquetadoUtc"] = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+    $manifest["arquitectura"] = $arquitectura
+    $manifest["dependencias"] = $dependencias
+    $manifest["sdkFabricante"] = $sdk
+    $manifest["migraciones"] = $migrationNames.ToArray()
+    $manifest["archivos"] = $fileArray
     $manifestJson = $manifest | ConvertTo-Json -Depth 10
     [System.IO.File]::WriteAllText((Join-Path $staging "manifest.json"), $manifestJson, (New-Object System.Text.UTF8Encoding($false)))
 

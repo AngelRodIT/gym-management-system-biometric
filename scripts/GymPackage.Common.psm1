@@ -355,12 +355,13 @@ function Get-GymSystemDirectories {
 
 function Get-GymReaderInventory {
     <# Inventario del lector DigitalPersona, su driver y el RTE/SDK instalado. Nunca lanza excepción. #>
-    $inventory = [ordered]@{
-        lectoresDetectados = @()
-        drivers = @()
-        rteInstalado = @()
-        bibliotecasNativas = [ordered]@{}
-    }
+    # Construcción clave a clave: PowerShell 5.1 falla ("Argument types do not match") con literales [ordered] anidados.
+    $nativas = [ordered]@{}
+    $inventory = [ordered]@{}
+    $inventory["lectoresDetectados"] = @()
+    $inventory["drivers"] = @()
+    $inventory["rteInstalado"] = @()
+    $inventory["bibliotecasNativas"] = $nativas
     try {
         $devices = @(Get-CimInstance -ClassName Win32_PnPEntity -ErrorAction Stop | Where-Object { $_.PNPDeviceID -like ($script:GymReaderHardwareId + "*") })
         foreach ($d in $devices) {
