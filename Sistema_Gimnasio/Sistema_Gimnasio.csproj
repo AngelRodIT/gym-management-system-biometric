@@ -303,8 +303,23 @@
       <SubType>Designer</SubType>
       <Generator>MSBuild:Compile</Generator>
     </Page>
+    <Page Include="ComprobanteWindow.xaml">
+      <SubType>Designer</SubType>
+      <Generator>MSBuild:Compile</Generator>
+    </Page>
+    <Page Include="HistorialComprobantesWindow.xaml">
+      <SubType>Designer</SubType>
+      <Generator>MSBuild:Compile</Generator>
+    </Page>
   </ItemGroup>
   <ItemGroup>
+    <Compile Include="ComprobanteDocumentoBuilder.cs" />
+    <Compile Include="ComprobanteWindow.xaml.cs">
+      <DependentUpon>ComprobanteWindow.xaml</DependentUpon>
+    </Compile>
+    <Compile Include="HistorialComprobantesWindow.xaml.cs">
+      <DependentUpon>HistorialComprobantesWindow.xaml</DependentUpon>
+    </Compile>
     <Compile Include="Seguridad\MonitorInactividad.cs" />
     <Compile Include="Seguridad\RegistroFormulariosAbiertos.cs" />
     <Compile Include="LoginWindow.xaml.cs">

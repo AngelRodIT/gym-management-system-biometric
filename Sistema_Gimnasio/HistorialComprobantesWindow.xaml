@@ -1,0 +1,115 @@
+<Window x:Class="Sistema_Gimnasio.HistorialComprobantesWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Historial y Comprobantes del Socio"
+        Height="520"
+        Width="780"
+        MinHeight="420"
+        MinWidth="680"
+        WindowStartupLocation="CenterScreen"
+        Background="#F9FAFB">
+
+    <Grid Margin="16">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <StackPanel Grid.Row="0" Margin="0,0,0,10">
+            <TextBlock x:Name="txtTituloSocio"
+                       Text="Comprobantes del socio"
+                       FontSize="18"
+                       FontWeight="Bold"
+                       Foreground="#111827"/>
+            <TextBlock Text="Consulta de solo lectura: reconsultar o reimprimir un comprobante no genera cargos nuevos ni modifica la vigencia."
+                       FontSize="12"
+                       Foreground="#4B5563"
+                       Margin="0,2,0,0"/>
+        </StackPanel>
+
+        <Grid Grid.Row="1" Margin="0,0,0,10">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="220"/>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+
+            <TextBlock Grid.Column="0" Text="Buscar por folio o referencia:" VerticalAlignment="Center" Margin="0,0,8,0" FontWeight="SemiBold"/>
+            <TextBox x:Name="txtBuscarFolio" Grid.Column="1" Padding="6,4" VerticalContentAlignment="Center"/>
+            <Button x:Name="btnBuscarFolio"
+                    Grid.Column="2"
+                    Content="Buscar"
+                    Click="btnBuscarFolio_Click"
+                    Margin="8,0,0,0"
+                    Padding="12,5"
+                    Background="#1575D7"
+                    Foreground="White"
+                    BorderThickness="0"/>
+            <Button x:Name="btnActualizar"
+                    Grid.Column="4"
+                    Content="Actualizar lista"
+                    Click="btnActualizar_Click"
+                    Padding="12,5"
+                    Background="#E5E7EB"
+                    Foreground="#111827"
+                    BorderThickness="0"/>
+        </Grid>
+
+        <DataGrid x:Name="dgComprobantes"
+                  Grid.Row="2"
+                  AutoGenerateColumns="False"
+                  IsReadOnly="True"
+                  SelectionMode="Single"
+                  CanUserAddRows="False"
+                  CanUserDeleteRows="False"
+                  GridLinesVisibility="Horizontal"
+                  RowBackground="White"
+                  AlternatingRowBackground="#F3F4F6"
+                  MouseDoubleClick="dgComprobantes_MouseDoubleClick">
+            <DataGrid.Columns>
+                <DataGridTextColumn Header="Folio" Binding="{Binding Folio}" Width="110"/>
+                <DataGridTextColumn Header="Fecha" Binding="{Binding Fecha, StringFormat=dd/MM/yyyy HH:mm}" Width="125"/>
+                <DataGridTextColumn Header="Concepto" Binding="{Binding Concepto}" Width="*"/>
+                <DataGridTextColumn Header="Medio de pago" Binding="{Binding MedioPagoVisible}" Width="115"/>
+                <DataGridTextColumn Header="Monto" Binding="{Binding Monto, StringFormat=C}" Width="90"/>
+                <DataGridTextColumn Header="Operador" Binding="{Binding OperadorVisible}" Width="130"/>
+            </DataGrid.Columns>
+        </DataGrid>
+
+        <Grid Grid.Row="3" Margin="0,12,0,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+
+            <TextBlock x:Name="txtResumenLista"
+                       Grid.Column="0"
+                       VerticalAlignment="Center"
+                       Foreground="#4B5563"
+                       FontSize="12"/>
+
+            <StackPanel Grid.Column="1" Orientation="Horizontal">
+                <Button x:Name="btnVerComprobante"
+                        Content="Ver / Reimprimir comprobante"
+                        Click="btnVerComprobante_Click"
+                        Padding="14,7"
+                        Margin="0,0,8,0"
+                        Background="#465C2E"
+                        Foreground="White"
+                        FontWeight="SemiBold"
+                        BorderThickness="0"/>
+                <Button x:Name="btnCerrar"
+                        Content="Cerrar"
+                        Click="btnCerrar_Click"
+                        Padding="14,7"
+                        Background="#E5E7EB"
+                        Foreground="#111827"
+                        BorderThickness="0"/>
+            </StackPanel>
+        </Grid>
+    </Grid>
+</Window>

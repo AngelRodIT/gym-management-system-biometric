@@ -2,28 +2,264 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:sys="clr-namespace:System;assembly=mscorlib"
-        Title="Registrar Pago" Height="400" Width="350"
-        WindowStartupLocation="CenterScreen" ResizeMode="NoResize">
+        Title="Registrar Pago y Comprobante Interno"
+        Width="520"
+        MinWidth="480"
+        SizeToContent="Height"
+        MaxHeight="740"
+        WindowStartupLocation="CenterScreen"
+        ResizeMode="CanMinimize"
+        Background="#F9FAFB"
+        Closing="Window_Closing">
 
-    <Grid Margin="10">
-        <Grid.RowDefinitions>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="*"/>
-        </Grid.RowDefinitions>
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+        <StackPanel Margin="16">
+            <!-- Encabezado del socio -->
+            <Border Background="White" BorderBrush="#E5E7EB" BorderThickness="1" CornerRadius="6" Padding="12" Margin="0,0,0,12">
+                <StackPanel>
+                    <TextBlock Text="Cobro de Membresía" FontSize="17" FontWeight="Bold" Foreground="#111827"/>
+                    <TextBlock x:Name="txtSocioEncabezado" Text="Socio: cargando..." FontSize="13" FontWeight="SemiBold" Foreground="#374151" Margin="0,4,0,0"/>
+                    <TextBlock x:Name="txtVigenciaActual" Text="Vigencia actual: --" FontSize="12" Foreground="#6B7280" Margin="0,2,0,0"/>
+                </StackPanel>
+            </Border>
 
-        <TextBlock Text="Membresía:" FontWeight="Bold"/>
-        <ComboBox x:Name="cmbMembresias" Grid.Row="1" SelectionChanged="cmbMembresias_SelectionChanged" Margin="0,5"/>
+            <!-- Barra de estado visible en todo momento -->
+            <Border x:Name="bannerEstado" Background="#EFF6FF" BorderBrush="#93C5FD" BorderThickness="1" CornerRadius="6" Padding="10" Margin="0,0,0,12">
+                <StackPanel>
+                    <TextBlock x:Name="txtEstadoTitulo" Text="Paso 1: Selecciona plan, medio de pago y fecha" FontWeight="Bold" FontSize="13" Foreground="#1E40AF"/>
+                    <TextBlock x:Name="txtEstadoDetalle" Text="Antes de cobrar se mostrará el resumen completo con la nueva vigencia." TextWrapping="Wrap" FontSize="12" Foreground="#1E3A8A" Margin="0,2,0,0"/>
+                    <ProgressBar x:Name="pbGuardando" IsIndeterminate="True" Height="8" Margin="0,8,0,0" Visibility="Collapsed"/>
+                </StackPanel>
+            </Border>
 
-        <TextBlock Grid.Row="2" Text="Precio:" FontWeight="Bold" Margin="0,10,0,0"/>
-        <TextBox x:Name="txtPrecio" Grid.Row="3" IsReadOnly="True" Margin="0,5"/>
+            <!-- Aviso específico cuando el plan cambió entre resumen y confirmación -->
+            <Border x:Name="bannerPlanModificado" Background="#FEF3C7" BorderBrush="#F59E0B" BorderThickness="1" CornerRadius="6" Padding="10" Margin="0,0,0,12" Visibility="Collapsed">
+                <StackPanel>
+                    <TextBlock Text="El plan cambió antes de confirmar" FontWeight="Bold" Foreground="#92400E" FontSize="13"/>
+                    <TextBlock x:Name="txtPlanModificadoDetalle" TextWrapping="Wrap" Foreground="#78350F" FontSize="12" Margin="0,3,0,0"/>
+                </StackPanel>
+            </Border>
 
-        <StackPanel Grid.Row="4" Orientation="Vertical" Margin="0,10,0,0">
-            <Label Content="Fecha de Pago:"/>
-            <DatePicker x:Name="datePickerPago" SelectedDate="{x:Static sys:DateTime.Now}"/>
-            <Button Content="Registrar Pago" Click="regPagoButton_Click" Margin="0,10,0,0"/>
+            <!-- Panel de captura de datos (Selección) -->
+            <Border x:Name="panelSeleccion" Background="White" BorderBrush="#E5E7EB" BorderThickness="1" CornerRadius="6" Padding="12" Margin="0,0,0,12">
+                <StackPanel>
+                    <TextBlock Text="Membresía (solo planes activos):" FontWeight="SemiBold" Foreground="#111827"/>
+                    <ComboBox x:Name="cmbMembresias" SelectionChanged="cmbMembresias_SelectionChanged" Margin="0,4,0,10" Height="28"/>
+
+                    <Grid Margin="0,0,0,10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="12"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+
+                        <StackPanel Grid.Column="0">
+                            <TextBlock Text="Precio del plan:" FontWeight="SemiBold" Foreground="#111827"/>
+                            <TextBox x:Name="txtPrecio" IsReadOnly="True" Background="#F3F4F6" Margin="0,4,0,0" Height="28" VerticalContentAlignment="Center" Padding="6,0"/>
+                        </StackPanel>
+
+                        <StackPanel Grid.Column="2">
+                            <TextBlock Text="Fecha de pago:" FontWeight="SemiBold" Foreground="#111827"/>
+                            <DatePicker x:Name="datePickerPago" SelectedDate="{x:Static sys:DateTime.Now}" SelectedDateChanged="datePickerPago_SelectedDateChanged" Margin="0,4,0,0" Height="28"/>
+                        </StackPanel>
+                    </Grid>
+
+                    <TextBlock Text="Medio de pago (obligatorio):" FontWeight="SemiBold" Foreground="#111827"/>
+                    <ComboBox x:Name="cmbMedioPago" Margin="0,4,0,10" Height="28"/>
+
+                    <Button x:Name="btnRevisarResumen"
+                            Content="Revisar resumen de cobro"
+                            Click="btnRevisarResumen_Click"
+                            Height="34"
+                            Background="#1575D7"
+                            Foreground="White"
+                            FontWeight="SemiBold"
+                            BorderThickness="0"/>
+                </StackPanel>
+            </Border>
+
+            <!-- Panel de resumen previo a confirmar -->
+            <Border x:Name="panelResumen" Background="White" BorderBrush="#465C2E" BorderThickness="1.5" CornerRadius="6" Padding="12" Margin="0,0,0,12" Visibility="Collapsed">
+                <StackPanel>
+                    <TextBlock Text="Resumen previo a confirmar" FontSize="15" FontWeight="Bold" Foreground="#465C2E" Margin="0,0,0,8"/>
+
+                    <Grid Margin="0,0,0,10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="135"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                        </Grid.RowDefinitions>
+
+                        <TextBlock Grid.Row="0" Grid.Column="0" Text="Socio:" FontWeight="SemiBold" Margin="0,3"/>
+                        <TextBlock x:Name="txtResumenSocio" Grid.Row="0" Grid.Column="1" Margin="0,3" TextWrapping="Wrap"/>
+
+                        <TextBlock Grid.Row="1" Grid.Column="0" Text="Plan:" FontWeight="SemiBold" Margin="0,3"/>
+                        <TextBlock x:Name="txtResumenPlan" Grid.Row="1" Grid.Column="1" Margin="0,3" TextWrapping="Wrap"/>
+
+                        <TextBlock Grid.Row="2" Grid.Column="0" Text="Monto:" FontWeight="SemiBold" Margin="0,3"/>
+                        <TextBlock x:Name="txtResumenMonto" Grid.Row="2" Grid.Column="1" Margin="0,3" FontWeight="Bold" FontSize="14" Foreground="#111827"/>
+
+                        <TextBlock Grid.Row="3" Grid.Column="0" Text="Medio de pago:" FontWeight="SemiBold" Margin="0,3"/>
+                        <TextBlock x:Name="txtResumenMedioPago" Grid.Row="3" Grid.Column="1" Margin="0,3" FontWeight="SemiBold"/>
+
+                        <TextBlock Grid.Row="4" Grid.Column="0" Text="Fecha de pago:" FontWeight="SemiBold" Margin="0,3"/>
+                        <TextBlock x:Name="txtResumenFecha" Grid.Row="4" Grid.Column="1" Margin="0,3"/>
+
+                        <TextBlock Grid.Row="5" Grid.Column="0" Text="Nueva vigencia:" FontWeight="SemiBold" Margin="0,3"/>
+                        <TextBlock x:Name="txtResumenVigencia" Grid.Row="5" Grid.Column="1" Margin="0,3" FontWeight="SemiBold" Foreground="#166534" TextWrapping="Wrap"/>
+                    </Grid>
+
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                        <Button x:Name="btnModificarResumen"
+                                Content="Modificar"
+                                Click="btnModificarResumen_Click"
+                                Padding="14,7"
+                                Margin="0,0,8,0"
+                                Background="#E5E7EB"
+                                Foreground="#111827"
+                                BorderThickness="0"/>
+                        <Button x:Name="btnConfirmarCobro"
+                                Content="Confirmar cobro"
+                                Click="regPagoButton_Click"
+                                Padding="18,7"
+                                Background="#465C2E"
+                                Foreground="White"
+                                FontWeight="Bold"
+                                BorderThickness="0"/>
+                    </StackPanel>
+                </StackPanel>
+            </Border>
+
+            <!-- Panel de resultado incierto (no permite cobrar de nuevo; ofrece verificar) -->
+            <Border x:Name="panelIncierto" Background="#FFFBEB" BorderBrush="#D97706" BorderThickness="1.5" CornerRadius="6" Padding="12" Margin="0,0,0,12" Visibility="Collapsed">
+                <StackPanel>
+                    <TextBlock Text="Resultado incierto — Verificación requerida" FontSize="15" FontWeight="Bold" Foreground="#92400E"/>
+                    <TextBlock x:Name="txtInciertoDetalle"
+                               TextWrapping="Wrap"
+                               Foreground="#78350F"
+                               FontSize="12"
+                               Margin="0,6,0,6"/>
+                    <TextBlock x:Name="txtInciertoReferencia"
+                               FontFamily="Consolas"
+                               FontSize="11"
+                               Foreground="#92400E"
+                               Margin="0,0,0,10"/>
+
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                        <Button x:Name="btnDescartarPendiente"
+                                Content="Descartar pendiente"
+                                Click="btnDescartarPendiente_Click"
+                                Padding="12,7"
+                                Margin="0,0,8,0"
+                                Background="#FEE2E2"
+                                Foreground="#991B1B"
+                                BorderThickness="0"
+                                Visibility="Collapsed"/>
+                        <Button x:Name="btnReintentarMismaRef"
+                                Content="Reintentar con misma referencia"
+                                Click="regPagoButton_Click"
+                                Padding="14,7"
+                                Margin="0,0,8,0"
+                                Background="#B45309"
+                                Foreground="White"
+                                FontWeight="SemiBold"
+                                BorderThickness="0"
+                                Visibility="Collapsed"/>
+                        <Button x:Name="btnVerificarCobro"
+                                Content="Verificar estado del cobro"
+                                Click="btnVerificarCobro_Click"
+                                Padding="16,7"
+                                Background="#1575D7"
+                                Foreground="White"
+                                FontWeight="Bold"
+                                BorderThickness="0"/>
+                    </StackPanel>
+                </StackPanel>
+            </Border>
+
+            <!-- Panel de confirmado con comprobante interno -->
+            <Border x:Name="panelConfirmado" Background="#F0FDF4" BorderBrush="#16A34A" BorderThickness="1.5" CornerRadius="6" Padding="12" Visibility="Collapsed">
+                <StackPanel>
+                    <TextBlock x:Name="txtConfirmadoTitulo" Text="Cobro confirmado — Comprobante interno" FontSize="15" FontWeight="Bold" Foreground="#166534"/>
+                    <TextBlock Text="Comprobante interno (no fiscal) — Sin validez tributaria" FontSize="11" FontWeight="SemiBold" Foreground="#92400E" Margin="0,2,0,8"/>
+
+                    <Grid Margin="0,0,0,10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="125"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                        </Grid.RowDefinitions>
+
+                        <TextBlock Grid.Row="0" Grid.Column="0" Text="Folio:" FontWeight="SemiBold" Margin="0,2"/>
+                        <TextBlock x:Name="txtCompFolio" Grid.Row="0" Grid.Column="1" FontWeight="Bold" FontSize="14" Foreground="#111827" Margin="0,2"/>
+
+                        <TextBlock Grid.Row="1" Grid.Column="0" Text="Socio:" FontWeight="SemiBold" Margin="0,2"/>
+                        <TextBlock x:Name="txtCompSocio" Grid.Row="1" Grid.Column="1" Margin="0,2" TextWrapping="Wrap"/>
+
+                        <TextBlock Grid.Row="2" Grid.Column="0" Text="Concepto:" FontWeight="SemiBold" Margin="0,2"/>
+                        <TextBlock x:Name="txtCompConcepto" Grid.Row="2" Grid.Column="1" Margin="0,2" TextWrapping="Wrap"/>
+
+                        <TextBlock Grid.Row="3" Grid.Column="0" Text="Fecha:" FontWeight="SemiBold" Margin="0,2"/>
+                        <TextBlock x:Name="txtCompFecha" Grid.Row="3" Grid.Column="1" Margin="0,2"/>
+
+                        <TextBlock Grid.Row="4" Grid.Column="0" Text="Monto:" FontWeight="SemiBold" Margin="0,2"/>
+                        <TextBlock x:Name="txtCompMonto" Grid.Row="4" Grid.Column="1" FontWeight="Bold" Margin="0,2"/>
+
+                        <TextBlock Grid.Row="5" Grid.Column="0" Text="Medio de pago:" FontWeight="SemiBold" Margin="0,2"/>
+                        <TextBlock x:Name="txtCompMedioPago" Grid.Row="5" Grid.Column="1" FontWeight="SemiBold" Margin="0,2"/>
+
+                        <TextBlock Grid.Row="6" Grid.Column="0" Text="Nueva vigencia:" FontWeight="SemiBold" Margin="0,2"/>
+                        <TextBlock x:Name="txtCompVigencia" Grid.Row="6" Grid.Column="1" Margin="0,2"/>
+
+                        <TextBlock Grid.Row="7" Grid.Column="0" Text="Operador:" FontWeight="SemiBold" Margin="0,2"/>
+                        <TextBlock x:Name="txtCompOperador" Grid.Row="7" Grid.Column="1" Margin="0,2"/>
+                    </Grid>
+
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                        <Button x:Name="btnVerComprobante"
+                                Content="Ver comprobante"
+                                Click="btnVerComprobante_Click"
+                                Padding="12,7"
+                                Margin="0,0,8,0"
+                                Background="#1575D7"
+                                Foreground="White"
+                                FontWeight="SemiBold"
+                                BorderThickness="0"/>
+                        <Button x:Name="btnImprimirComprobante"
+                                Content="Imprimir"
+                                Click="btnImprimirComprobante_Click"
+                                Padding="14,7"
+                                Margin="0,0,8,0"
+                                Background="#465C2E"
+                                Foreground="White"
+                                FontWeight="Bold"
+                                BorderThickness="0"/>
+                        <Button x:Name="btnCerrarConfirmado"
+                                Content="Cerrar"
+                                Click="btnCerrarConfirmado_Click"
+                                Padding="14,7"
+                                Background="#E5E7EB"
+                                Foreground="#111827"
+                                BorderThickness="0"/>
+                    </StackPanel>
+                </StackPanel>
+            </Border>
         </StackPanel>
-    </Grid>
+    </ScrollViewer>
 </Window>
