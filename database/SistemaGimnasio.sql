@@ -28,6 +28,10 @@ GO
 USE SistemaGimnasio;
 GO
 
+SET ANSI_NULLS ON;
+SET QUOTED_IDENTIFIER ON;
+GO
+
 /*==========================================================
   TABLA: Membresias
 ==========================================================*/
@@ -99,10 +103,50 @@ CREATE TABLE dbo.Pagos
 
     IdMembresia BIGINT NOT NULL,
 
+    IdMiembro BIGINT NULL,
+
     Fecha DATETIME NOT NULL,
 
-    Monto DECIMAL(10,2) NOT NULL
+    Monto DECIMAL(10,2) NOT NULL,
+
+    ReferenciaOperacion NVARCHAR(64) NULL,
+
+    NombrePlanHistorico NVARCHAR(100) NULL,
+
+    PrecioPlanHistorico DECIMAL(10,2) NULL,
+
+    DuracionPlanHistorico INT NULL,
+
+    UnidadDuracionHistorico NVARCHAR(20) NULL,
+
+    CONSTRAINT CK_Pagos_ReferenciaOperacion_NoVacia
+        CHECK (ReferenciaOperacion IS NULL OR LEN(LTRIM(RTRIM(ReferenciaOperacion))) > 0),
+
+    CONSTRAINT CK_Pagos_OperacionCompleta
+        CHECK (
+            ReferenciaOperacion IS NULL
+            OR (
+                LEN(LTRIM(RTRIM(ReferenciaOperacion))) > 0
+                AND IdMiembro IS NOT NULL
+                AND NombrePlanHistorico IS NOT NULL
+                AND LEN(LTRIM(RTRIM(NombrePlanHistorico))) > 0
+                AND PrecioPlanHistorico IS NOT NULL
+                AND DuracionPlanHistorico IS NOT NULL
+                AND DuracionPlanHistorico > 0
+                AND UnidadDuracionHistorico IS NOT NULL
+                AND LEN(LTRIM(RTRIM(UnidadDuracionHistorico))) > 0
+            )
+        )
 );
+GO
+
+CREATE UNIQUE NONCLUSTERED INDEX UX_Pagos_ReferenciaOperacion
+    ON dbo.Pagos (ReferenciaOperacion)
+    WHERE ReferenciaOperacion IS NOT NULL;
+GO
+
+CREATE NONCLUSTERED INDEX IX_Pagos_IdMiembro_Fecha
+    ON dbo.Pagos (IdMiembro, Fecha DESC, id DESC);
 GO
 
 
@@ -138,6 +182,14 @@ ALTER TABLE dbo.Pagos
 ADD CONSTRAINT FK_Pago_Membresia
 FOREIGN KEY(IdMembresia)
 REFERENCES dbo.Membresias(id)
+ON DELETE NO ACTION;
+GO
+
+
+ALTER TABLE dbo.Pagos
+ADD CONSTRAINT FK_Pago_Miembro
+FOREIGN KEY(IdMiembro)
+REFERENCES dbo.Miembros(id)
 ON DELETE NO ACTION;
 GO
 
