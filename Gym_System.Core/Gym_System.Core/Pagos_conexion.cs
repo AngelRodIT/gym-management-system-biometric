@@ -250,15 +250,25 @@ namespace Gym_System.Core
             {
                 conn.Open();
                 using (SqlCommand cmd = new SqlCommand(@"
+                    WITH UltimoNombreHistorico AS (
+                        SELECT
+                            p2.IdMembresia,
+                            p2.NombrePlanHistorico,
+                            ROW_NUMBER() OVER (PARTITION BY p2.IdMembresia ORDER BY p2.Fecha DESC, p2.id DESC) AS rn
+                        FROM Pagos p2
+                        WHERE p2.Fecha >= @FechaInicio AND p2.Fecha < @FinExclusivo
+                          AND p2.NombrePlanHistorico IS NOT NULL
+                    )
                     SELECT
                         p.IdMembresia,
-                        COALESCE(p.NombrePlanHistorico, m.Nombre, N'Sin Membresía') AS NombreMembresia,
+                        COALESCE(m.Nombre, u.NombrePlanHistorico, N'Sin Membresía') AS NombreMembresia,
                         ISNULL(SUM(p.Monto), 0) AS TotalMonto
                     FROM Pagos p
                     LEFT JOIN Membresias m ON p.IdMembresia = m.Id
+                    LEFT JOIN UltimoNombreHistorico u ON u.IdMembresia = p.IdMembresia AND u.rn = 1
                     WHERE p.Fecha >= @FechaInicio AND p.Fecha < @FinExclusivo
-                    GROUP BY p.IdMembresia, COALESCE(p.NombrePlanHistorico, m.Nombre, N'Sin Membresía')
-                    ORDER BY COALESCE(p.NombrePlanHistorico, m.Nombre, N'Sin Membresía') ASC, p.IdMembresia ASC
+                    GROUP BY p.IdMembresia, m.Nombre, u.NombrePlanHistorico
+                    ORDER BY COALESCE(m.Nombre, u.NombrePlanHistorico, N'Sin Membresía') ASC, p.IdMembresia ASC
                 ", conn))
                 {
                     cmd.Parameters.Add("@FechaInicio", SqlDbType.DateTime).Value = rango.Inicio;
@@ -664,7 +674,8 @@ namespace Gym_System.Core
                         p.IdMiembro,
                         p.IdMembresia,
                         p.ReferenciaOperacion,
-                        ISNULL(mi.nombre, N'Socio desconocido') AS NombreMiembro,
+                        p.NombreSocioHistorico,
+                        COALESCE(mi.nombre, p.NombreSocioHistorico, N'Socio desconocido') AS NombreMiembro,
                         COALESCE(p.NombrePlanHistorico, me.nombre, N'Sin Membresía') AS NombreMembresia,
                         p.Monto,
                         p.Fecha
@@ -687,6 +698,7 @@ namespace Gym_System.Core
                                 IdMiembro = reader["IdMiembro"] != DBNull.Value ? (long?)Convert.ToInt64(reader["IdMiembro"]) : null,
                                 IdMembresia = Convert.ToInt64(reader["IdMembresia"]),
                                 ReferenciaOperacion = reader["ReferenciaOperacion"] != DBNull.Value ? reader["ReferenciaOperacion"].ToString() : null,
+                                NombreSocioHistorico = reader["NombreSocioHistorico"] != DBNull.Value ? reader["NombreSocioHistorico"].ToString() : null,
                                 NombreMiembro = reader["NombreMiembro"] != DBNull.Value ? reader["NombreMiembro"].ToString() : PagoReciente.NombreMiembroDesconocido,
                                 NombreMembresia = reader["NombreMembresia"].ToString(),
                                 Monto = Convert.ToDecimal(reader["Monto"]),
