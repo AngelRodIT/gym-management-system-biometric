@@ -61,9 +61,8 @@ jobs:
       - name: Generar paquete versionado (Issue #14)
         id: build_package
         run: |
-          $result = powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/Build-Package.ps1 -OutputDirectory artifacts
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/Build-Package.ps1 -OutputDirectory artifacts
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $result | ForEach-Object { Write-Host $_ }
           $zip = Get-ChildItem -Path artifacts -Filter "SistemaGimnasio-*.zip" -File | Select-Object -First 1
           if ($null -eq $zip) { Write-Error "No se generó el paquete .zip"; exit 1 }
           "PACKAGE_ZIP=$($zip.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
