@@ -8,7 +8,7 @@
         xmlns:local="clr-namespace:Sistema_Gimnasio"
         mc:Ignorable="d"
         Title="Sistema de Acceso"
-        Height="720"
+        Height="840"
         Width="580"
         WindowStartupLocation="CenterScreen">
     <ScrollViewer VerticalScrollBarVisibility="Auto">
@@ -17,10 +17,54 @@
             <Grid MinHeight="220">
                 <wfi:WindowsFormsHost Name="winFormsHost" />
             </Grid>
-            <TextBlock x:Name="txtNombre" Text="Nombre:  " FontSize="18" Margin="0,8,0,0"/>
-            <TextBlock x:Name="txtMembresia" Text="Membresia:  " FontSize="14"/>
-            <TextBlock x:Name="txtFechaFin" Text="Fecha Fin:  " FontSize="14"/>
-            <TextBlock x:Name="txtEstado" FontSize="14" Text="Estado:  "/>
+            <TextBlock x:Name="txtNombre" Text="Nombre: " FontSize="18" Margin="0,8,0,0"/>
+            <TextBlock x:Name="txtMembresia" Text="Membresía: " FontSize="14"/>
+            <TextBlock x:Name="txtFechaFin" Text="Vigencia: " FontSize="14"/>
+
+            <!-- Decisión de acceso: qué hacer, por qué y siguiente paso (datos vigentes de SQL, sin caché) -->
+            <Border x:Name="bdDecision" Background="#F3F4F6" BorderBrush="#D1D5DB" BorderThickness="1" CornerRadius="8" Padding="12" Margin="0,10,0,0">
+                <StackPanel>
+                    <TextBlock x:Name="txtDecision" Text="Esperando lectura de huella…" FontSize="20" FontWeight="Bold" Foreground="#374151" TextWrapping="Wrap"/>
+                    <TextBlock x:Name="txtMotivoDecision" FontSize="14" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                    <TextBlock x:Name="txtAccionDecision" FontSize="14" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                    <TextBlock x:Name="txtAsistencia" FontSize="12" Foreground="#4B5563" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                </StackPanel>
+            </Border>
+
+            <Separator Margin="0,16,0,14"/>
+
+            <!-- Entrada manual sin lector: misma decisión, operador autenticado, motivo obligatorio y auditoría -->
+            <Border Background="#F4F6F4" BorderBrush="#D1D5DB" BorderThickness="1" CornerRadius="8" Padding="14">
+                <StackPanel>
+                    <TextBlock Text="Entrada manual (sin lector)" FontSize="15" FontWeight="SemiBold" Foreground="#1F2937" Margin="0,0,0,6"/>
+                    <TextBlock Text="Aplica la misma regla de acceso. Si se admite, registra la asistencia a nombre del operador actual y queda auditada."
+                               FontSize="12" Foreground="#4B5563" TextWrapping="Wrap" Margin="0,0,0,10"/>
+                    <Grid Margin="0,0,0,8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="120"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0" Margin="0,0,8,0">
+                            <TextBlock Text="ID Socio" FontSize="12" Foreground="#374151"/>
+                            <TextBox x:Name="txtManualSocioId" Height="28" Padding="6,4" Margin="0,3,0,0"/>
+                        </StackPanel>
+                        <StackPanel Grid.Column="1">
+                            <TextBlock Text="Motivo (obligatorio, mín. 5 caracteres)" FontSize="12" Foreground="#374151"/>
+                            <TextBox x:Name="txtManualMotivo" Height="28" Padding="6,4" MaxLength="300" Margin="0,3,0,0"/>
+                        </StackPanel>
+                    </Grid>
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,4,0,0">
+                        <Button x:Name="btnRegistrarManual"
+                                Content="Verificar y registrar entrada"
+                                Background="#465C2E"
+                                Foreground="White"
+                                Padding="14,6"
+                                BorderThickness="0"
+                                Cursor="Hand"
+                                Click="btnRegistrarManual_Click"/>
+                    </StackPanel>
+                </StackPanel>
+            </Border>
 
             <Separator Margin="0,16,0,14"/>
 

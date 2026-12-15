@@ -55,6 +55,7 @@
     <Compile Include="Visitas_conexion.cs" />
     <Compile Include="VigenciaCalculador.cs" />
     <Compile Include="NotificadorCambioMiembro.cs" />
+    <Compile Include="Asistencia.cs" />
     <Compile Include="Seguridad\RolOperador.cs" />
     <Compile Include="Seguridad\PermisoOperacion.cs" />
     <Compile Include="Seguridad\OperadorCuenta.cs" />

@@ -13,6 +13,7 @@
  - Impide UPDATE y DELETE sobre dbo.AuditoriaOperaciones y dbo.AuditoriaArchivoTrimestral
    (auditoría estrictamente append-only en SQL Server).
  - Impide DELETE sobre dbo.Operadores y dbo.Membresias (retiro lógico y cuentas).
+ - dbo.Asistencias (migración 004) es append-only: SELECT/INSERT y DENY UPDATE, DELETE.
  - Retira db_owner / db_datawriter genéricos si el usuario los tenía y deniega DDL.
  - La cuenta Windows del puesto de recepción NO debe recibir login directo a SQL
    en producción; solo la aplicación usa este login SQL dedicado (ver Docs/OPERADORES_SEGURIDAD.md).
@@ -104,6 +105,19 @@ BEGIN TRY
 
     GRANT SELECT, INSERT ON dbo.ExcepcionesAcceso TO [rl_GymAppRuntime];
     DENY UPDATE, DELETE ON dbo.ExcepcionesAcceso TO [rl_GymAppRuntime];
+
+    -- Asistencia (migración 004): append-only, la app solo inserta y consulta entradas
+    IF OBJECT_ID(N'dbo.Asistencias', N'U') IS NOT NULL
+    BEGIN
+        EXEC sp_executesql N'
+            GRANT SELECT, INSERT ON dbo.Asistencias TO [rl_GymAppRuntime];
+            DENY UPDATE, DELETE ON dbo.Asistencias TO [rl_GymAppRuntime];
+        ';
+    END
+    ELSE
+    BEGIN
+        PRINT N'AVISO: dbo.Asistencias no existe todavía; aplica database/migrations/004_asistencia.sql (concede los permisos del rol) o re-ejecuta este script después.';
+    END;
 
     GRANT SELECT, INSERT, UPDATE ON dbo.Operadores TO [rl_GymAppRuntime];
     DENY DELETE ON dbo.Operadores TO [rl_GymAppRuntime];

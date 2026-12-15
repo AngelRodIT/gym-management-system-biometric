@@ -19,6 +19,7 @@ namespace Gym_System.Core
         // Acceso (recepción y administración)
         OperarAcceso = 20,
         RegistrarExcepcionAcceso = 21,
+        RegistrarAsistenciaManual = 22,
 
         // Planes (recepción solo lee planes activos para cobrar; administración gestiona el catálogo)
         VerPlanesActivos = 30,

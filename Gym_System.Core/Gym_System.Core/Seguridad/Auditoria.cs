@@ -27,6 +27,7 @@ namespace Gym_System.Core
         public const string PlanEditar = "PLAN_EDITAR";
         public const string PlanRetirar = "PLAN_RETIRAR";
         public const string AccesoExcepcion = "ACCESO_EXCEPCION";
+        public const string AsistenciaManual = "ASISTENCIA_MANUAL";
         public const string OperadorCrear = "OPERADOR_CREAR";
         public const string OperadorEditar = "OPERADOR_EDITAR";
         public const string OperadorRestablecerClave = "OPERADOR_RESTABLECER_CLAVE";

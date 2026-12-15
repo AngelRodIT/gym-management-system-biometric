@@ -484,7 +484,8 @@ sequenceDiagram
 ```
 
 ### 5.1. Beneficios Operativos
-- **Cero Consultas SQL repetitivas por escaneo:** Tras la precarga inicial, el lector compara en memoria contra la lista de plantillas, reduciendo el tráfico de red y la carga sobre SQL Server a cero durante el acceso continuo.
+- **Cero recargas de plantillas por escaneo:** Tras la precarga inicial, el lector compara en memoria contra la lista de plantillas, sin volver a leer ni deserializar huellas de SQL Server durante el acceso continuo.
+- **La caché solo identifica:** desde la issue #9 el nombre, plan y vigencia guardados en la caché ya no deciden el acceso. Tras identificar al socio, `ServicioAsistencia` hace una consulta breve a SQL Server para tomar la decisión con datos vigentes y registrar la asistencia (ver [ASISTENCIA.md](ASISTENCIA.md)).
 - **Inmutabilidad Thread-Safe:** El matching opera sobre una instantánea inmutable copy-on-write, previniendo condiciones de carrera con la recepción.
 
 ### 5.2. Mecanismo de Cooldown ante Caídas de SQL Server
@@ -493,3 +494,44 @@ Si la conexión de red con SQL Server se interrumpe temporalmente:
 2. Durante el periodo de enfriamiento (configurable, por defecto 5 segundos), los siguientes intentos de escaneo no saturan la base de datos con reintentos fallidos en bucle ni congelan el hilo del lector.
 3. La interfaz reporta de forma segura el fallo de comunicación sin arrojar excepciones no controladas.
 4. Una vez restablecido SQL Server y expirado el tiempo de enfriamiento, el siguiente escaneo recarga automáticamente la caché y normaliza la operación.
+
+---
+
+## 6. Contingencia de Acceso ante SQL Server Caído o Lector Sin Respuesta
+
+La decisión de acceso se toma siempre con los datos vigentes de SQL Server ([ASISTENCIA.md](ASISTENCIA.md)). Sin base de datos el sistema no puede saber si un plan sigue vigente, así que **nunca admite automáticamente**.
+
+### 6.1. Cómo se reconoce
+
+- La vista de acceso muestra en ámbar **«NO ADMITIR: datos no disponibles»** (estado `DatosNoDisponibles`) con el siguiente paso «No admitir automáticamente. Aplicar la contingencia…».
+- Ocurre igual con la huella y con la entrada manual. La entrada manual tampoco registra nada mientras SQL esté caído.
+- Causas típicas: servicio SQL detenido, red caída, base en mantenimiento u `OFFLINE`, credenciales del login de la aplicación revocadas.
+
+### 6.2. Lector sin respuesta (SQL disponible)
+
+1. Usar el bloque **«Entrada manual (sin lector)»** de la vista de acceso: ID de socio y motivo (p. ej. «lector sin respuesta»).
+2. El sistema aplica la misma regla que con la huella, registra la asistencia con origen `MANUAL` a nombre del operador y deja la auditoría `ASISTENCIA_MANUAL` en la misma transacción. Un intento no admitido también queda auditado como `DENEGADO`.
+
+### 6.3. SQL Server caído: registro en papel
+
+1. **Avisar al responsable** del gimnasio y a soporte. Anotar la hora de inicio de la caída.
+2. **Decidir la admisión manualmente** solo con evidencia verificable (comprobante de pago reciente, credencial). Si hay duda, no admitir.
+3. **Registrar cada entrada en la hoja de contingencia** (formato en papel, una línea por persona):
+
+   | Fecha y hora | ID de socio | Nombre | Evidencia revisada | Operador | Firma |
+   | :--- | :--- | :--- | :--- | :--- | :--- |
+
+   La hoja contiene datos personales: se guarda bajo llave y se destruye una vez cargada y verificada.
+4. **No** registrar pases de día ni cobros en papel como si fueran asistencia. Los cobros siguen su propio procedimiento.
+
+### 6.4. Carga posterior autorizada
+
+Cuando SQL vuelva a estar disponible y la vista de acceso muestre decisiones normales:
+
+1. Un operador con permiso `RegistrarAsistenciaManual` (recepción o administración), preferentemente el responsable de turno, carga cada línea con **«Entrada manual (sin lector)»** usando como motivo `Contingencia SQL <fecha> <hora en papel> hoja <n>`. La entrada queda con la hora del servidor de la carga; la hora real queda en el motivo y en la auditoría.
+2. Si el sistema responde `Vencido` o `SinPlan` para alguien admitido en papel (p. ej. su plan venció entre la entrada y la carga), registrar una **excepción de acceso** con motivo que cite la hoja de contingencia, en lugar de forzar la asistencia.
+3. Un administrador revisa en **Auditoría** (categoría `ACCESO`, operaciones `ASISTENCIA_MANUAL` y `ACCESO_EXCEPCION`) que el número de entradas cargadas coincide con la hoja, y la firma como conciliada.
+
+### 6.5. Verificación automatizada
+
+`scripts/test-asistencia.ps1` simula la caída de dos formas: una conexión a un servidor inaccesible (suite en memoria) y la base de pruebas puesta en `OFFLINE` durante el acceso (suite SQL en vivo, obligatoria en CI). En ambos casos exige `DatosNoDisponibles`, que no se admita y que no se cree ninguna entrada.

@@ -394,3 +394,71 @@ GO
 CREATE INDEX IX_ExcepcionesAcceso_FechaUtc
     ON dbo.ExcepcionesAcceso (fechaUtc DESC, id DESC);
 GO
+
+
+/*==========================================================
+  TABLA: Asistencias (registro de entradas admitidas, separado de Visitas)
+  - FechaHora / FechaUtc: hora del servidor SQL al registrar.
+  - Origen HUELLA (lector) o MANUAL (sin lector; exige operador y motivo).
+  - La ventana anti-duplicado (5 min por defecto) se garantiza en la transacción
+    de Asistencia_conexion con UPDLOCK/HOLDLOCK, no con una restricción.
+  - Append-only para la app: rl_GymAppRuntime solo tiene SELECT/INSERT.
+==========================================================*/
+
+CREATE TABLE dbo.Asistencias
+(
+    id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+
+    IdMiembro BIGINT NULL,
+
+    FechaHora DATETIME2(3) NOT NULL
+        CONSTRAINT DF_Asistencias_FechaHora
+        DEFAULT (SYSDATETIME()),
+
+    FechaUtc DATETIME2(3) NOT NULL
+        CONSTRAINT DF_Asistencias_FechaUtc
+        DEFAULT (SYSUTCDATETIME()),
+
+    Origen NVARCHAR(10) NOT NULL,
+
+    OperadorId BIGINT NULL,
+
+    OperadorUsuario NVARCHAR(50) NULL,
+
+    Motivo NVARCHAR(300) NULL,
+
+    NombreSocioHistorico NVARCHAR(100) NOT NULL,
+
+    CONSTRAINT CK_Asistencias_Origen
+        CHECK (Origen IN (N'HUELLA', N'MANUAL')),
+    CONSTRAINT CK_Asistencias_ManualConOperador
+        CHECK (
+            Origen <> N'MANUAL'
+            OR (
+                OperadorId IS NOT NULL
+                AND OperadorUsuario IS NOT NULL
+                AND LEN(LTRIM(RTRIM(OperadorUsuario))) > 0
+                AND Motivo IS NOT NULL
+                AND LEN(LTRIM(RTRIM(Motivo))) >= 5
+            )
+        ),
+    CONSTRAINT CK_Asistencias_Nombre_NoVacio
+        CHECK (LEN(LTRIM(RTRIM(NombreSocioHistorico))) > 0),
+    CONSTRAINT FK_Asistencias_Miembro
+        FOREIGN KEY (IdMiembro)
+        REFERENCES dbo.Miembros(id)
+        ON DELETE SET NULL,
+    CONSTRAINT FK_Asistencias_Operador
+        FOREIGN KEY (OperadorId)
+        REFERENCES dbo.Operadores(id)
+        ON DELETE NO ACTION
+);
+GO
+
+CREATE INDEX IX_Asistencias_IdMiembro_FechaUtc
+    ON dbo.Asistencias (IdMiembro, FechaUtc DESC, id DESC);
+GO
+
+CREATE INDEX IX_Asistencias_FechaHora
+    ON dbo.Asistencias (FechaHora DESC, id DESC);
+GO
