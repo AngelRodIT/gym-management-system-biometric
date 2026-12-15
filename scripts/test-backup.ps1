@@ -4,12 +4,15 @@
 .DESCRIPTION
     Valida de forma reproducible y sin depender de una instancia activa de SQL Server:
     1. Expansion de variables sqlcmd en scripts/backup-database.sql y scripts/restore-drill.sql:
-       - Con ruta valida, la validacion no se autosustituye ni aborta y alcanza BACKUP / RESTORE.
+       - Con ruta valida, la validacion no se autosustituye ni aborta y alcanza la sentencia real BACKUP / RESTORE (sin contar PRINT).
        - Con ruta vacia, espacios o sin sustitucion (modo no-sqlcmd), aborta de forma cerrada con RAISERROR y RETURN.
-    2. Resolucion unica de rutas relativas en scripts/Backup-Database.ps1:
+       - Autoprueba negativa: un script que solo contiene PRINT N'RESTORE VERIFYONLY' no pasa como sentencia real.
+    2. Resolucion unica de rutas en scripts/Backup-Database.ps1:
        - Con [Environment]::CurrentDirectory distinto de $PWD.Path, una ruta relativa se resuelve una vez
          contra $PWD.Path y se usa la misma ruta absoluta en sqlcmd, ACL y retencion (sin tocar CurrentDirectory).
        - Con -WhatIf y ruta relativa inexistente, no crea carpetas en ninguna ubicacion.
+       - Rutas con prefijo de proveedor (FileSystem:: y Microsoft.PowerShell.Core\FileSystem::) en -LogPath y -BackupDirectory
+         se resuelven limpiamente al sistema de archivos; proveedores ajenos (p. ej. Env:\) se rechazan de forma cerrada.
     3. Comportamiento fail-closed de -RequireRestrictedAcl cuando Get-Acl falla o devuelve ACL invalida/amplia:
        - Si Get-Acl lanza error o devuelve $null con -RequireRestrictedAcl, aborta antes de sqlcmd y nunca imprime [ACL OK].
        - Si Get-Acl falla sin -RequireRestrictedAcl, advierte y nunca imprime [ACL OK].
@@ -17,10 +20,11 @@
     4. Exactitud de alertas y salida ante fallo durante retencion parcial vs fallo previo a retencion:
        - Si la retencion borra una copia antigua y encuentra otra bloqueada, informa exactamente que se borro,
          cual fallo y que copias quedaron en disco (sin afirmar que todas quedaron intactas).
+       - Si el listado de inventario posterior tambien falla, informa "inventario no verificado" en vez de "(0)".
        - Si sqlcmd falla antes de retencion, conserva todas las copias antiguas e informa que no se aplico retencion.
     5. Alineacion documental:
-       - Docs/OPERATIONS.md y scripts/backup-database.sql documentan el permiso real CREATE DATABASE para RESTORE VERIFYONLY y su riesgo.
-       - Docs/CI.md incluye todos los scripts PowerShell ejecutados por .github/workflows/ci.yml (incluidos test-socios.ps1 y test-backup.ps1).
+       - Docs/OPERATIONS.md crea el usuario en master antes de GRANT CREATE DATABASE, remite a [rl_GymAppRuntime] y avisa deuda #30.
+       - Docs/CI.md incluye todos los scripts PowerShell ejecutados por .github/workflows/ci.yml.
 #>
 
 [CmdletBinding()]
@@ -38,7 +42,9 @@ if ([string]::IsNullOrWhiteSpace($RepoRoot)) {
 }
 $RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).ProviderPath
 
-$ErrorActionPreference = "Continue"
+$ErrorActionPreference = "Stop"
+$totalChecks = 0
+$passedChecks = 0
 $failedChecks = 0
 
 Write-Host "====================================================" -ForegroundColor Cyan
@@ -52,11 +58,13 @@ function Assert-Check {
         [bool]$Success,
         [string]$Message
     )
+    $script:totalChecks++
     if ($Success) {
+        $script:passedChecks++
         Write-Host "[PASS] $($Name): $Message" -ForegroundColor Green
     } else {
-        Write-Host "[FAIL] $($Name): $Message" -ForegroundColor Red
         $script:failedChecks++
+        Write-Host "[FAIL] $($Name): $Message" -ForegroundColor Red
     }
 }
 
@@ -71,6 +79,17 @@ function Expand-SqlcmdVariables {
         $expanded = $expanded.Replace($token, [string]$Variables[$key])
     }
     return $expanded
+}
+
+function Remove-TSqlCommentsAndPrints {
+    param(
+        [string]$SqlText
+    )
+    # Quita comentarios de bloque /* ... */, comentarios de linea -- ... y sentencias PRINT ...;
+    $cleaned = [regex]::Replace($SqlText, '(?s)/\*.*?\*/', '')
+    $cleaned = [regex]::Replace($cleaned, '(?m)--[^\r\n]*$', '')
+    $cleaned = [regex]::Replace($cleaned, '(?im)^\s*PRINT\b[^\r\n]*$', '')
+    return $cleaned
 }
 
 function Evaluate-TSqlStringExpr {
@@ -146,8 +165,9 @@ function Test-SqlVariableGuard {
     $raiserrorMsg = if ($raiserrorMatch.Success) { $raiserrorMatch.Groups[1].Value } else { "" }
 
     $aborts = ($null -eq $assignedTrimmed) -or ($assignedTrimmed -eq "") -or ($assignedTrimmed -eq $sentinelValue)
-    $afterGuard = $expanded.Substring($guardMatch.Index + $guardMatch.Length)
-    $hasNextStep = ($afterGuard -match $NextExpectedStatementRegex)
+    $afterGuardRaw = $expanded.Substring($guardMatch.Index + $guardMatch.Length)
+    $afterGuardExecutable = Remove-TSqlCommentsAndPrints -SqlText $afterGuardRaw
+    $hasNextStep = ($afterGuardExecutable -match $NextExpectedStatementRegex)
 
     return [PSCustomObject]@{
         Parsed           = $true
@@ -156,7 +176,7 @@ function Test-SqlVariableGuard {
         GuardAborts      = $aborts
         ReachesNextStep  = (-not $aborts) -and $hasNextStep
         RaiserrorMessage = $raiserrorMsg
-        Diagnostic       = "Asignado='$assignedTrimmed', Centinela='$sentinelValue', Aborta=$aborts"
+        Diagnostic       = "Asignado='$assignedTrimmed', Centinela='$sentinelValue', Aborta=$aborts, SiguienteSentenciaReal=$hasNextStep"
     }
 }
 
@@ -176,11 +196,13 @@ function Invoke-IsolatedPsScript {
 
         $stdOut = if (Test-Path -LiteralPath $outFile) { Get-Content -LiteralPath $outFile -Raw } else { "" }
         $stdErr = if (Test-Path -LiteralPath $errFile) { Get-Content -LiteralPath $errFile -Raw } else { "" }
+        $outText = if ($null -eq $stdOut) { "" } else { [string]$stdOut }
+        $errText = if ($null -eq $stdErr) { "" } else { [string]$stdErr }
         return [PSCustomObject]@{
             ExitCode = $proc.ExitCode
-            StdOut   = if ($null -eq $stdOut) { "" } else { $stdOut }
-            StdErr   = if ($null -eq $stdErr) { "" } else { $stdErr }
-            Combined = (if ($null -eq $stdOut) { "" } else { $stdOut }) + "`n" + (if ($null -eq $stdErr) { "" } else { $stdErr })
+            StdOut   = $outText
+            StdErr   = $errText
+            Combined = $outText + "`n" + $errText
         }
     } finally {
         if (Test-Path -LiteralPath $outFile) { Remove-Item -LiteralPath $outFile -Force -ErrorAction SilentlyContinue }
@@ -200,12 +222,15 @@ New-Item -ItemType Directory -Path $tempRoot -Force | Out-Null
 
 try {
     # =========================================================
-    # Test 1: Expansion de variables sqlcmd (Bloqueante 1)
+    # Test 1: Expansion de variables sqlcmd (Bloqueante 1 y Menor PRINT)
     # =========================================================
     Write-Host "`n--- Test 1: Expansion sqlcmd en backup-database.sql y restore-drill.sql ---" -ForegroundColor Yellow
 
     $backupSqlText = Get-Content -LiteralPath $backupSqlPath -Raw
     $drillSqlText  = Get-Content -LiteralPath $drillSqlPath -Raw
+
+    $backupStmtRegex = '(?m)^\s*BACKUP\s+DATABASE\s+\[SistemaGimnasio\]\s*\r?\n\s*TO\s+DISK\s*=\s*@BackupFile\b'
+    $drillStmtRegex  = '(?m)^\s*RESTORE\s+VERIFYONLY\s*\r?\n\s*FROM\s+DISK\s*=\s*@BackupFilePath\b'
 
     $noBackupSelfCompare = -not ($backupSqlText -match "(?:OR|AND|IF)\s+@DestDir\s*=\s*N'\$\(BackupFolder\)'")
     Assert-Check "backup-database.sql avoids self-substituting comparison" $noBackupSelfCompare `
@@ -216,42 +241,57 @@ try {
         $(if ($noDrillSelfCompare) { "No compara @BackupFilePath contra N'`$(BackupFile)' literal sustituible por sqlcmd" } else { "Se detecto comparacion autosustituida contra N'`$(BackupFile)'" })
 
     $bValid = Test-SqlVariableGuard -SqlContent $backupSqlText -SqlVariableName "@DestDir" -SqlcmdVarName "BackupFolder" `
-        -Variables @{ BackupFolder = "D:\Backups\Gym" } -NextExpectedStatementRegex "BACKUP\s+DATABASE\s+\[SistemaGimnasio\]"
-    Assert-Check "backup-database.sql valid BackupFolder reaches BACKUP DATABASE" ($bValid.Parsed -and (-not $bValid.GuardAborts) -and $bValid.ReachesNextStep) `
-        $(if ($bValid.Parsed -and (-not $bValid.GuardAborts) -and $bValid.ReachesNextStep) { "Con BackupFolder='D:\Backups\Gym' supera la validacion y llega a BACKUP DATABASE ($($bValid.Diagnostic))" } else { "Fallo con ruta valida: $($bValid.Diagnostic)" })
+        -Variables @{ BackupFolder = "D:\Backups\Gym" } -NextExpectedStatementRegex $backupStmtRegex
+    Assert-Check "backup-database.sql valid BackupFolder reaches real BACKUP DATABASE" ($bValid.Parsed -and (-not $bValid.GuardAborts) -and $bValid.ReachesNextStep) `
+        $(if ($bValid.Parsed -and (-not $bValid.GuardAborts) -and $bValid.ReachesNextStep) { "Con BackupFolder='D:\Backups\Gym' supera la validacion y llega a la sentencia real BACKUP DATABASE ($($bValid.Diagnostic))" } else { "Fallo con ruta valida: $($bValid.Diagnostic)" })
 
     $bEmpty = Test-SqlVariableGuard -SqlContent $backupSqlText -SqlVariableName "@DestDir" -SqlcmdVarName "BackupFolder" `
-        -Variables @{ BackupFolder = "" } -NextExpectedStatementRegex "BACKUP\s+DATABASE\s+\[SistemaGimnasio\]"
+        -Variables @{ BackupFolder = "" } -NextExpectedStatementRegex $backupStmtRegex
     $bEmptyMsgClean = $bEmpty.RaiserrorMessage -match "BackupFolder" -and -not ($bEmpty.RaiserrorMessage -match "obligatoria\s{2,}con")
     Assert-Check "backup-database.sql empty BackupFolder aborts closed" ($bEmpty.Parsed -and $bEmpty.GuardAborts -and $bEmptyMsgClean) `
         $(if ($bEmpty.Parsed -and $bEmpty.GuardAborts -and $bEmptyMsgClean) { "Con BackupFolder='' aborta antes de BACKUP DATABASE con mensaje claro" } else { "Fallo con ruta vacia: $($bEmpty.Diagnostic), msg='$($bEmpty.RaiserrorMessage)'" })
 
     $bSpaces = Test-SqlVariableGuard -SqlContent $backupSqlText -SqlVariableName "@DestDir" -SqlcmdVarName "BackupFolder" `
-        -Variables @{ BackupFolder = "   " } -NextExpectedStatementRegex "BACKUP\s+DATABASE\s+\[SistemaGimnasio\]"
+        -Variables @{ BackupFolder = "   " } -NextExpectedStatementRegex $backupStmtRegex
     Assert-Check "backup-database.sql whitespace BackupFolder aborts closed" ($bSpaces.Parsed -and $bSpaces.GuardAborts) `
         $(if ($bSpaces.Parsed -and $bSpaces.GuardAborts) { "Con BackupFolder='   ' aborta antes de BACKUP DATABASE" } else { "Fallo con espacios: $($bSpaces.Diagnostic)" })
 
     $bUnexpanded = Test-SqlVariableGuard -SqlContent $backupSqlText -SqlVariableName "@DestDir" -SqlcmdVarName "BackupFolder" `
-        -Variables @{} -NextExpectedStatementRegex "BACKUP\s+DATABASE\s+\[SistemaGimnasio\]"
+        -Variables @{} -NextExpectedStatementRegex $backupStmtRegex
     Assert-Check "backup-database.sql unexpanded token aborts closed" ($bUnexpanded.Parsed -and $bUnexpanded.GuardAborts) `
         $(if ($bUnexpanded.Parsed -and $bUnexpanded.GuardAborts) { "Sin sustitucion sqlcmd detecta centinela '`$(BackupFolder)' y aborta" } else { "No detecto variable sin expandir: $($bUnexpanded.Diagnostic)" })
 
     $dValid = Test-SqlVariableGuard -SqlContent $drillSqlText -SqlVariableName "@BackupFilePath" -SqlcmdVarName "BackupFile" `
         -Variables @{ BackupFile = "D:\Backups\Gym\SistemaGimnasio_Full_20261214_120000_abcd1234.bak"; ConfirmOverwriteExistingDrillDb = "NO" } `
-        -NextExpectedStatementRegex "RESTORE\s+VERIFYONLY"
-    Assert-Check "restore-drill.sql valid BackupFile reaches RESTORE VERIFYONLY" ($dValid.Parsed -and (-not $dValid.GuardAborts) -and $dValid.ReachesNextStep) `
-        $(if ($dValid.Parsed -and (-not $dValid.GuardAborts) -and $dValid.ReachesNextStep) { "Con BackupFile valido supera validacion y llega a RESTORE VERIFYONLY ($($dValid.Diagnostic))" } else { "Fallo en restore-drill con ruta valida: $($dValid.Diagnostic)" })
+        -NextExpectedStatementRegex $drillStmtRegex
+    Assert-Check "restore-drill.sql valid BackupFile reaches real RESTORE VERIFYONLY" ($dValid.Parsed -and (-not $dValid.GuardAborts) -and $dValid.ReachesNextStep) `
+        $(if ($dValid.Parsed -and (-not $dValid.GuardAborts) -and $dValid.ReachesNextStep) { "Con BackupFile valido supera validacion y llega a la sentencia real RESTORE VERIFYONLY ($($dValid.Diagnostic))" } else { "Fallo en restore-drill con ruta valida: $($dValid.Diagnostic)" })
 
     $dEmpty = Test-SqlVariableGuard -SqlContent $drillSqlText -SqlVariableName "@BackupFilePath" -SqlcmdVarName "BackupFile" `
-        -Variables @{ BackupFile = ""; ConfirmOverwriteExistingDrillDb = "NO" } -NextExpectedStatementRegex "RESTORE\s+VERIFYONLY"
+        -Variables @{ BackupFile = ""; ConfirmOverwriteExistingDrillDb = "NO" } -NextExpectedStatementRegex $drillStmtRegex
     $dEmptyMsgClean = $dEmpty.RaiserrorMessage -match "BackupFile" -and -not ($dEmpty.RaiserrorMessage -match "requerido\s+\.")
     Assert-Check "restore-drill.sql empty BackupFile aborts closed" ($dEmpty.Parsed -and $dEmpty.GuardAborts -and $dEmptyMsgClean) `
         $(if ($dEmpty.Parsed -and $dEmpty.GuardAborts -and $dEmptyMsgClean) { "Con BackupFile='' aborta antes de RESTORE VERIFYONLY con mensaje claro" } else { "Fallo en restore-drill con ruta vacia: $($dEmpty.Diagnostic), msg='$($dEmpty.RaiserrorMessage)'" })
 
     $dUnexpanded = Test-SqlVariableGuard -SqlContent $drillSqlText -SqlVariableName "@BackupFilePath" -SqlcmdVarName "BackupFile" `
-        -Variables @{} -NextExpectedStatementRegex "RESTORE\s+VERIFYONLY"
+        -Variables @{} -NextExpectedStatementRegex $drillStmtRegex
     Assert-Check "restore-drill.sql unexpanded token aborts closed" ($dUnexpanded.Parsed -and $dUnexpanded.GuardAborts) `
         $(if ($dUnexpanded.Parsed -and $dUnexpanded.GuardAborts) { "Sin sustitucion sqlcmd detecta centinela '`$(BackupFile)' y aborta" } else { "No detecto variable sin expandir en restore-drill: $($dUnexpanded.Diagnostic)" })
+
+    # Autoprueba negativa: PRINT N'RESTORE VERIFYONLY' no debe contar como sentencia real
+    $printOnlySql = @"
+DECLARE @BackupFilePath NVARCHAR(4000) = LTRIM(RTRIM(N'`$(BackupFile)'));
+IF @BackupFilePath IS NULL OR @BackupFilePath = N'' OR @BackupFilePath = (N'`$' + N'(BackupFile)')
+BEGIN
+    RAISERROR(N'Falta BackupFile.', 16, 1);
+    RETURN;
+END;
+PRINT N'Paso 1: RESTORE VERIFYONLY FROM DISK = @BackupFilePath';
+"@
+    $dPrintOnly = Test-SqlVariableGuard -SqlContent $printOnlySql -SqlVariableName "@BackupFilePath" -SqlcmdVarName "BackupFile" `
+        -Variables @{ BackupFile = "D:\Backups\Gym\solo_print.bak" } -NextExpectedStatementRegex $drillStmtRegex
+    Assert-Check "SQL guard check ignores RESTORE VERIFYONLY inside PRINT statements" ($dPrintOnly.Parsed -and (-not $dPrintOnly.GuardAborts) -and (-not $dPrintOnly.ReachesNextStep)) `
+        $(if ($dPrintOnly.Parsed -and (-not $dPrintOnly.GuardAborts) -and (-not $dPrintOnly.ReachesNextStep)) { "Confirmado: texto dentro de PRINT no satisface la comprobacion de sentencia real" } else { "FALLO: PRINT satisfizo falsamente la comprobacion ($($dPrintOnly.Diagnostic))" })
 
     # =========================================================
     # Compilar simulador ligero fake-sqlcmd.exe en proceso aislado
@@ -316,9 +356,9 @@ Add-Type -TypeDefinition $src -OutputAssembly "__OUT_EXE__" -OutputType ConsoleA
 
     if ($fakeSqlcmdReady) {
         # =========================================================
-        # Test 2: Resolucion unica de rutas relativas con $PWD.Path (Bloqueante 2)
+        # Test 2: Resolucion unica de rutas relativas y prefijos de proveedor (Bloqueantes 2 y 3/r2)
         # =========================================================
-        Write-Host "`n--- Test 2: Resolucion de rutas relativas con `$PWD.Path vs CurrentDirectory ---" -ForegroundColor Yellow
+        Write-Host "`n--- Test 2: Resolucion de rutas relativas (`$PWD.Path) y prefijo FileSystem:: ---" -ForegroundColor Yellow
 
         $procBaseDir = Join-Path $tempRoot "proc_base"
         $psBaseDir   = Join-Path $tempRoot "ps_location_base"
@@ -383,6 +423,44 @@ Set-Location -LiteralPath '$psBaseDir'
                        ($whatIfRes.Combined.IndexOf($expectedNonExistent, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
         Assert-Check "Backup-Database.ps1 -WhatIf resolves nonexistent relative path against `$PWD.Path without creating dirs" $whatIfRelOk `
             $(if ($whatIfRelOk) { "Resolvio '$expectedNonExistent' en -WhatIf sin crear directorios en disco" } else { "Fallo en -WhatIf relativo: exit=$($whatIfRes.ExitCode), out=$($whatIfRes.Combined)" })
+
+        # Prefijo de proveedor FileSystem:: y Microsoft.PowerShell.Core\FileSystem:: en -LogPath y -BackupDirectory
+        $provBackupDir = Join-Path $tempRoot "provider_prefix_backups"
+        New-Item -ItemType Directory -Path $provBackupDir -Force | Out-Null
+        $provLogFile = Join-Path $tempRoot "provider_logs\gym-provider.log"
+        $provArgsLog = Join-Path $tempRoot "provider_sqlcmd_args.log"
+        $provRunner  = Join-Path $tempRoot "run_provider_prefix.ps1"
+        $provRunnerBody = @"
+`$env:FAKE_SQLCMD_LOG = '$provArgsLog'
+`$env:FAKE_SQLCMD_MODE = 'ok'
+& '$backupPs1Path' -BackupDirectory 'Microsoft.PowerShell.Core\FileSystem::$provBackupDir' -LogPath 'FileSystem::$provLogFile' -RetentionDays 14 -SqlcmdPath '$fakeSqlcmdExe'
+"@
+        Set-Content -LiteralPath $provRunner -Value $provRunnerBody -Encoding UTF8
+        $provRes = Invoke-IsolatedPsScript -ScriptFilePath $provRunner -TempDir $tempRoot
+        $provRecordedArgs = if (Test-Path -LiteralPath $provArgsLog) { @(Get-Content -LiteralPath $provArgsLog) } else { @() }
+        $provFolderLine = $provRecordedArgs | Where-Object { $_ -like "BackupFolder=*" } | Select-Object -First 1
+        $provPassedFolder = if ($provFolderLine) { $provFolderLine.Substring("BackupFolder=".Length).Trim('"') } else { "" }
+        $expectedProvDir = (Resolve-Path -LiteralPath $provBackupDir).ProviderPath
+        $provLogExists = Test-Path -LiteralPath $provLogFile -PathType Leaf
+        $provLogContent = if ($provLogExists) { Get-Content -LiteralPath $provLogFile -Raw } else { "" }
+        $provPrefixOk = ($provRes.ExitCode -eq 0) -and
+                        $provPassedFolder.Equals($expectedProvDir, [System.StringComparison]::OrdinalIgnoreCase) -and
+                        (-not ($provPassedFolder -match 'FileSystem::')) -and
+                        $provLogExists -and
+                        ($provLogContent -match '\[INFO\]')
+        Assert-Check "Backup-Database.ps1 accepts FileSystem:: provider-prefixed -LogPath and -BackupDirectory" $provPrefixOk `
+            $(if ($provPrefixOk) { "Acepto prefijos FileSystem:: en -BackupDirectory y -LogPath, paso '$provPassedFolder' limpio a sqlcmd y escribio bitacora" } else { "Fallo con prefijo FileSystem::: exit=$($provRes.ExitCode), folder='$provPassedFolder', expected='$expectedProvDir', logExists=$provLogExists, out=$($provRes.Combined)" })
+
+        # Proveedor no-FileSystem (Env:\) rechazado de forma cerrada
+        $nonFsRunner = Join-Path $tempRoot "run_non_fs_provider.ps1"
+        $nonFsBody = @"
+& '$backupPs1Path' -BackupDirectory '$provBackupDir' -LogPath 'Env:\TEMP' -WhatIf
+"@
+        Set-Content -LiteralPath $nonFsRunner -Value $nonFsBody -Encoding UTF8
+        $nonFsRes = Invoke-IsolatedPsScript -ScriptFilePath $nonFsRunner -TempDir $tempRoot
+        $nonFsRejected = ($nonFsRes.ExitCode -ne 0) -and ($nonFsRes.Combined -match 'FileSystem')
+        Assert-Check "Backup-Database.ps1 rejects non-FileSystem provider path closed" $nonFsRejected `
+            $(if ($nonFsRejected) { "Rechazo ruta con proveedor ajeno (Env:\) de forma cerrada" } else { "No rechazo proveedor Env:\: exit=$($nonFsRes.ExitCode), out=$($nonFsRes.Combined)" })
 
         # =========================================================
         # Test 3: -RequireRestrictedAcl falla cerrado si Get-Acl falla (Bloqueante 3)
@@ -472,9 +550,9 @@ function Get-Acl {
             $(if ($aclBroadOk) { "Detecto Everyone (S-1-1-0) y aborto antes de ejecutar sqlcmd" } else { "Fallo con ACL amplia: exit=$($aclBroadRes.ExitCode), out=$($aclBroadRes.Combined)" })
 
         # =========================================================
-        # Test 4: Alerta exacta ante fallo en retencion parcial y fallo previo (Menor 1)
+        # Test 4: Alerta exacta ante fallo en retencion parcial, inventario fallido y fallo previo
         # =========================================================
-        Write-Host "`n--- Test 4: Reporte exacto de retencion parcial (copia bloqueada) y fallo previo ---" -ForegroundColor Yellow
+        Write-Host "`n--- Test 4: Reporte exacto de retencion parcial (copia bloqueada), inventario fallido y fallo previo ---" -ForegroundColor Yellow
 
         $retDir = Join-Path $tempRoot "partial_retention_dir"
         New-Item -ItemType Directory -Path $retDir -Force | Out-Null
@@ -542,7 +620,59 @@ Set-Content -LiteralPath '$alertOutFile' -Value ("SUBJECT: " + `$Subject + "`r`n
         Assert-Check "Partial retention failure reports exact deleted, failed, and remaining backups" $partialAllOk `
             $(if ($partialAllOk) { "Informo retencion parcial con archivo borrado, archivo bloqueado y copias conservadas en disco sin afirmar falsamente que todas quedaron intactas" } else { "Fallo en retencion parcial: exit=$($partialRes.ExitCode), unlockedDel=$unlockedDeleted, lockedPres=$lockedPreserved, noFalse=$noFalseIntactClaim, exact=$reportsExactDelta, alert='$alertText'" })
 
-        # 4b. Fallo previo a retencion (sqlcmd falla con codigo 1) conserva todas las copias
+        # 4b. Si el listado de inventario falla tras eliminacion parcial, informa "inventario no verificado" en vez de "(0)"
+        $invFailDir = Join-Path $tempRoot "inventory_fail_dir"
+        New-Item -ItemType Directory -Path $invFailDir -Force | Out-Null
+        $invOldUnlocked = Join-Path $invFailDir "SistemaGimnasio_Full_20250101_000000_inv00001.bak"
+        $invOldLocked   = Join-Path $invFailDir "SistemaGimnasio_Full_20250102_000000_inv00002.bak"
+        Set-Content -LiteralPath $invOldUnlocked -Value "old-inv-unlocked"
+        Set-Content -LiteralPath $invOldLocked   -Value "old-inv-locked"
+        (Get-Item -LiteralPath $invOldUnlocked).LastWriteTime = (Get-Date).AddDays(-30)
+        (Get-Item -LiteralPath $invOldLocked).LastWriteTime   = (Get-Date).AddDays(-29)
+
+        $invAlertFile = Join-Path $tempRoot "captured_alert_invfail.txt"
+        $invAlertScript = Join-Path $tempRoot "capture-alert-invfail.ps1"
+        Set-Content -LiteralPath $invAlertScript -Value $alertScriptBody.Replace($alertOutFile, $invAlertFile) -Encoding UTF8
+
+        $invFailRunner = Join-Path $tempRoot "run_inventory_fail.ps1"
+        $invFailBody = @"
+`$env:FAKE_SQLCMD_LOG = '$(Join-Path $tempRoot "invfail_sqlcmd.log")'
+`$env:FAKE_SQLCMD_MODE = 'ok'
+`$script:gciCallCount = 0
+function Get-ChildItem {
+    [CmdletBinding()]
+    param(
+        [string]`$LiteralPath,
+        [string]`$Filter,
+        [switch]`$File
+    )
+    `$script:gciCallCount++
+    if (`$script:gciCallCount -ge 2) {
+        throw 'Error simulado al listar inventario tras retencion parcial'
+    }
+    return Microsoft.PowerShell.Management\Get-ChildItem -LiteralPath `$LiteralPath -Filter `$Filter -File:`$File
+}
+& '$backupPs1Path' -BackupDirectory '$invFailDir' -RetentionDays 14 -SqlcmdPath '$fakeSqlcmdExe' -AlertScriptPath '$invAlertScript'
+"@
+        Set-Content -LiteralPath $invFailRunner -Value $invFailBody -Encoding UTF8
+
+        $invLockStream = [System.IO.File]::Open($invOldLocked, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+        try {
+            $invFailRes = Invoke-IsolatedPsScript -ScriptFilePath $invFailRunner -TempDir $tempRoot
+        } finally {
+            $invLockStream.Close()
+            $invLockStream.Dispose()
+        }
+
+        $invAlertText = if (Test-Path -LiteralPath $invAlertFile) { Get-Content -LiteralPath $invAlertFile -Raw } else { "" }
+        $invFailOk = ($invFailRes.ExitCode -ne 0) -and
+                     ($invAlertText -match 'inventario no verificado') -and
+                     (-not ($invAlertText -match 'Copias conservadas en disco \(0\)')) -and
+                     ($invFailRes.Combined -match 'inventario no verificado')
+        Assert-Check "Inventory listing error after partial deletion reports 'inventario no verificado' instead of '(0)'" $invFailOk `
+            $(if ($invFailOk) { "Informo 'inventario no verificado' al fallar el listado posterior en vez de reportar (0)" } else { "Fallo en inventario no verificado: exit=$($invFailRes.ExitCode), alert='$invAlertText'" })
+
+        # 4c. Fallo previo a retencion (sqlcmd falla con codigo 1) conserva todas las copias
         $preFailDir = Join-Path $tempRoot "pre_retention_fail_dir"
         New-Item -ItemType Directory -Path $preFailDir -Force | Out-Null
         $preFailOld = Join-Path $preFailDir "SistemaGimnasio_Full_20250101_000000_prefail1.bak"
@@ -571,9 +701,9 @@ Set-Content -LiteralPath '$alertOutFile' -Value ("SUBJECT: " + `$Subject + "`r`n
     }
 
     # =========================================================
-    # Test 5: Documentacion de permisos (Bloqueante 4) y alineacion CI.md (Menor #19)
+    # Test 5: Documentacion de permisos (Bloqueantes 2/4 r2) y alineacion CI.md
     # =========================================================
-    Write-Host "`n--- Test 5: Permisos RESTORE VERIFYONLY y alineacion Docs/CI.md vs ci.yml ---" -ForegroundColor Yellow
+    Write-Host "`n--- Test 5: Permisos RESTORE VERIFYONLY, rl_GymAppRuntime y alineacion Docs/CI.md vs ci.yml ---" -ForegroundColor Yellow
 
     $opsText = Get-Content -LiteralPath $operationsMd -Raw
     $docsVerifyOnlyPerms = ($opsText -match 'db_backupoperator') -and
@@ -583,15 +713,45 @@ Set-Content -LiteralPath '$alertOutFile' -Value ("SUBJECT: " + `$Subject + "`r`n
     Assert-Check "Docs/OPERATIONS.md documents CREATE DATABASE minimum and risk for RESTORE VERIFYONLY" $docsVerifyOnlyPerms `
         $(if ($docsVerifyOnlyPerms) { "Documenta que db_backupoperator no basta para RESTORE VERIFYONLY, precisa CREATE DATABASE y explica su riesgo y mitigaciones" } else { "Falta documentacion completa de CREATE DATABASE y su riesgo en Docs/OPERATIONS.md" })
 
+    $masterUserBeforeGrant = ($opsText -match '(?s)USE\s+master;.*?CREATE\s+LOGIN\s+\[<DOMINIO_O_EQUIPO>\\<CuentaRespaldo>\]\s+FROM\s+WINDOWS;.*?CREATE\s+USER\s+\[<DOMINIO_O_EQUIPO>\\<CuentaRespaldo>\]\s+FOR\s+LOGIN\s+\[<DOMINIO_O_EQUIPO>\\<CuentaRespaldo>\];.*?GRANT\s+CREATE\s+DATABASE\s+TO\s+\[<DOMINIO_O_EQUIPO>\\<CuentaRespaldo>\];')
+    Assert-Check "Docs/OPERATIONS.md creates user in master before GRANT CREATE DATABASE" $masterUserBeforeGrant `
+        $(if ($masterUserBeforeGrant) { "Crea el usuario en master (CREATE USER ... FOR LOGIN) antes de GRANT CREATE DATABASE" } else { "Falta CREATE USER ... FOR LOGIN en master antes de GRANT CREATE DATABASE en Docs/OPERATIONS.md" })
+
+    $referencesRuntimeRole = ($opsText -match 'rl_GymAppRuntime') -and
+                             ($opsText -match 'Configure-SqlLeastPrivilege\.sql') -and
+                             ($opsText -match '#30') -and
+                             (-not ($opsText -match 'permanece en\s+`?db_datareader`?/?`?db_datawriter`?'))
+    Assert-Check "Docs/OPERATIONS.md points reception to rl_GymAppRuntime and notes issue #30" $referencesRuntimeRole `
+        $(if ($referencesRuntimeRole) { "Remite al rol granular rl_GymAppRuntime de DEPLOYMENT.md y advierte la deuda abierta en #30 para Configure-SqlLeastPrivilege.sql" } else { "Docs/OPERATIONS.md no remite correctamente a rl_GymAppRuntime o mantiene db_datareader/db_datawriter para recepcion" })
+
     $sqlHeaderPerms = ($backupSqlText -match 'db_backupoperator') -and ($backupSqlText -match 'CREATE DATABASE')
     Assert-Check "scripts/backup-database.sql header aligns with CREATE DATABASE requirement" $sqlHeaderPerms `
         $(if ($sqlHeaderPerms) { "Cabecera de backup-database.sql indica db_backupoperator + CREATE DATABASE para RESTORE VERIFYONLY" } else { "Cabecera de backup-database.sql no refleja el requisito de CREATE DATABASE" })
 
     $ciYmlText = Get-Content -LiteralPath $ciYmlPath -Raw
     $ciMdText  = Get-Content -LiteralPath $ciMdPath -Raw
-    $workflowScripts = [regex]::Matches($ciYmlText, '-File\s+(scripts/[A-Za-z0-9_\-\.]+\.ps1)') |
+    $workflowScripts = @([regex]::Matches($ciYmlText, '-File\s+(scripts/[A-Za-z0-9_\-\.]+\.ps1)') |
         ForEach-Object { $_.Groups[1].Value } |
-        Select-Object -Unique
+        Select-Object -Unique)
+
+    $expectedSuiteScripts = @(
+        "scripts/verify-reproducibility.ps1",
+        "scripts/test-phase2.ps1",
+        "scripts/test-phase3.ps1",
+        "scripts/test-phase4.ps1",
+        "scripts/test-socios.ps1",
+        "scripts/test-retiro-planes.ps1",
+        "scripts/test-visitas.ps1",
+        "scripts/test-ingresos-reportes.ps1",
+        "scripts/test-operadores-auditoria.ps1",
+        "scripts/test-backup.ps1"
+    )
+    $missingInWorkflow = @()
+    foreach ($es in $expectedSuiteScripts) {
+        if (-not ($workflowScripts -contains $es)) {
+            $missingInWorkflow += $es
+        }
+    }
 
     $missingInCiDoc = @()
     foreach ($ws in $workflowScripts) {
@@ -599,22 +759,31 @@ Set-Content -LiteralPath '$alertOutFile' -Value ("SUBJECT: " + `$Subject + "`r`n
             $missingInCiDoc += $ws
         }
     }
-    $ciAligned = ($workflowScripts.Count -ge 5) -and ($missingInCiDoc.Count -eq 0) -and $ciMdText.Contains("scripts/test-socios.ps1")
+    $ciAligned = ($missingInWorkflow.Count -eq 0) -and ($missingInCiDoc.Count -eq 0)
     Assert-Check "Docs/CI.md lists every PowerShell test script run by .github/workflows/ci.yml" $ciAligned `
-        $(if ($ciAligned) { "Docs/CI.md esta alineado con los $($workflowScripts.Count) scripts de .github/workflows/ci.yml ($($workflowScripts -join ', '))" } else { "Scripts presentes en ci.yml pero ausentes en Docs/CI.md: $($missingInCiDoc -join ', ')" })
+        $(if ($ciAligned) { "ci.yml y Docs/CI.md incluyen y alinean los $($workflowScripts.Count) scripts esperados ($($workflowScripts -join ', '))" } else { "Desalineacion CI: faltan en ci.yml=[$($missingInWorkflow -join ', ')], faltan en CI.md=[$($missingInCiDoc -join ', ')]" })
+} catch {
+    $errPos = if ($_.InvocationInfo) { $_.InvocationInfo.PositionMessage } else { "" }
+    Assert-Check "Unhandled exception guard in test-backup.ps1" $false "Excepcion no controlada: $($_.Exception.Message) $errPos"
 } finally {
     if ($tempRoot -and (Test-Path -LiteralPath $tempRoot)) {
         Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
 
+$minimumExpectedChecks = 20
+if ($totalChecks -lt $minimumExpectedChecks) {
+    Assert-Check "Minimum executed check count ($minimumExpectedChecks)" $false "Solo se ejecutaron $totalChecks comprobaciones (posible terminacion prematura)."
+}
+
 Write-Host "`n====================================================" -ForegroundColor Cyan
+Write-Host " Backup Audit Tests Executed: $totalChecks (Passed: $passedChecks, Failed: $failedChecks)" -ForegroundColor Cyan
 if ($failedChecks -eq 0) {
-    Write-Host " Backup Audit Tests Result: ALL CHECKS PASSED ($failedChecks failures)" -ForegroundColor Green
+    Write-Host " Backup Audit Tests Result: ALL CHECKS PASSED ($passedChecks/$totalChecks passed, 0 failures)" -ForegroundColor Green
     Write-Host "====================================================" -ForegroundColor Cyan
     exit 0
 } else {
-    Write-Host " Backup Audit Tests Result: $failedChecks CHECK(S) FAILED" -ForegroundColor Red
+    Write-Host " Backup Audit Tests Result: $failedChecks CHECK(S) FAILED ($passedChecks/$totalChecks passed, $failedChecks failures)" -ForegroundColor Red
     Write-Host "====================================================" -ForegroundColor Cyan
     exit 1
 }
