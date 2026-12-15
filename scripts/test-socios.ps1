@@ -625,6 +625,86 @@ namespace Gym_System.Tests
                 {
                     fallos.Add("Miembro_Conexion no rechazó defensivamente entidades inválidas antes de abrir SQL.");
                 }
+
+                // 8. ReenvioValorOriginal* solo se acepta si coincide exactamente con DatosOriginales (los 4 campos)
+                MiembroDatosOriginales origConValores = new MiembroDatosOriginales(
+                    "Socio Con Valores",
+                    "555.010.2030",
+                    "Calle Real 100",
+                    "30",
+                    30,
+                    telefonoEraNull: false,
+                    direccionEraNull: false);
+
+                MiembroEdicionSolicitud[] reenviosInvalidos = new[]
+                {
+                    // Sin DatosOriginales
+                    new MiembroEdicionSolicitud { IdUsuario = 10, ActualizarTelefono = true, ReenvioValorOriginalTelefono = true, Telefono = null },
+                    // Nombre distinto del original (vaciado)
+                    new MiembroEdicionSolicitud { IdUsuario = 10, DatosOriginales = origConValores, ActualizarNombre = true, ReenvioValorOriginalNombre = true, Nombre = "" },
+                    // Teléfono 555.010.2030 -> null
+                    new MiembroEdicionSolicitud { IdUsuario = 10, DatosOriginales = origConValores, ActualizarTelefono = true, ReenvioValorOriginalTelefono = true, Telefono = null },
+                    // Dirección distinta del original -> null
+                    new MiembroEdicionSolicitud { IdUsuario = 10, DatosOriginales = origConValores, ActualizarDireccion = true, ReenvioValorOriginalDireccion = true, Direccion = null },
+                    // Edad 30 -> null
+                    new MiembroEdicionSolicitud { IdUsuario = 10, DatosOriginales = origConValores, ActualizarEdad = true, ReenvioValorOriginalEdad = true, Edad = null }
+                };
+
+                for (int idx = 0; idx < reenviosInvalidos.Length; idx++)
+                {
+                    MiembroEdicionSolicitud solInvalida = reenviosInvalidos[idx];
+                    MiembrosValidacionResultado valInv = MiembrosValidador.ValidarSolicitudEdicionParcial(solInvalida);
+                    bool lanzoArgEx = false;
+                    try
+                    {
+                        conexion.ActualizarMiembroCampos(solInvalida);
+                    }
+                    catch (ArgumentException)
+                    {
+                        lanzoArgEx = true;
+                    }
+
+                    if (valInv.EsValido || !lanzoArgEx)
+                    {
+                        fallos.Add("Reenvío con valor distinto del original o sin DatosOriginales (caso " + idx + ") no fue rechazado antes de SQL.");
+                    }
+                }
+
+                // Reenvío exacto de valores originales históricos (edad NULL, teléfono NULL, dirección NULL, nombre vacío) sigue siendo válido
+                MiembroDatosOriginales origHistoricosNull = new MiembroDatosOriginales(
+                    "",
+                    "",
+                    "",
+                    "",
+                    null,
+                    telefonoEraNull: true,
+                    direccionEraNull: true);
+
+                MiembroEdicionSolicitud solReenvioValido = new MiembroEdicionSolicitud
+                {
+                    IdUsuario = 10,
+                    DatosOriginales = origHistoricosNull,
+                    ActualizarNombre = true,
+                    ReenvioValorOriginalNombre = true,
+                    Nombre = "",
+                    ActualizarTelefono = true,
+                    ReenvioValorOriginalTelefono = true,
+                    Telefono = null,
+                    ActualizarDireccion = true,
+                    ReenvioValorOriginalDireccion = true,
+                    Direccion = null,
+                    ActualizarEdad = true,
+                    ReenvioValorOriginalEdad = true,
+                    Edad = null
+                };
+
+                MiembrosValidacionResultado valReenvioOk = MiembrosValidador.ValidarSolicitudEdicionParcial(solReenvioValido);
+                if (!valReenvioOk.EsValido || valReenvioOk.NombreNormalizado != "" ||
+                    valReenvioOk.TelefonoNormalizado != null || valReenvioOk.DireccionNormalizada != null ||
+                    valReenvioOk.EdadValidada.HasValue)
+                {
+                    fallos.Add("Reenvío exacto de valores originales históricos (edad/teléfono/dirección NULL y nombre vacío) fue rechazado: " + valReenvioOk.ResumenErrores);
+                }
             }
 
             return fallos;

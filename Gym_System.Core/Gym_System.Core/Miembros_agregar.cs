@@ -78,6 +78,7 @@ namespace Gym_System.Core
     public sealed class MiembroEdicionSolicitud
     {
         public long IdUsuario { get; set; }
+        public MiembroDatosOriginales DatosOriginales { get; set; }
         public bool ActualizarNombre { get; set; }
         public bool ReenvioValorOriginalNombre { get; set; }
         public string Nombre { get; set; }
@@ -422,14 +423,22 @@ namespace Gym_System.Core
             {
                 if (solicitud.ReenvioValorOriginalNombre)
                 {
-                    string valorOriginalNombre = solicitud.Nombre ?? string.Empty;
-                    if (valorOriginalNombre.Length > NombreLongitudMaxima)
+                    if (solicitud.DatosOriginales == null)
+                    {
+                        errorNombre = "El reenvío del nombre original requiere adjuntar DatosOriginales cargados del socio.";
+                    }
+                    else if (solicitud.Nombre == null ||
+                             !string.Equals(solicitud.Nombre, solicitud.DatosOriginales.Nombre, StringComparison.Ordinal))
+                    {
+                        errorNombre = "El nombre marcado como reenvío no coincide con el valor original cargado.";
+                    }
+                    else if (solicitud.Nombre.Length > NombreLongitudMaxima)
                     {
                         errorNombre = "El nombre no puede superar " + NombreLongitudMaxima + " caracteres.";
                     }
                     else
                     {
-                        nombreNormalizado = valorOriginalNombre;
+                        nombreNormalizado = solicitud.Nombre;
                     }
                 }
                 else
@@ -444,13 +453,28 @@ namespace Gym_System.Core
             {
                 if (solicitud.ReenvioValorOriginalTelefono)
                 {
-                    if (solicitud.Telefono != null && solicitud.Telefono.Length > TelefonoLongitudMaxima)
+                    if (solicitud.DatosOriginales == null)
                     {
-                        errorTelefono = "El teléfono no puede superar " + TelefonoLongitudMaxima + " caracteres.";
+                        errorTelefono = "El reenvío del teléfono original requiere adjuntar DatosOriginales cargados del socio.";
                     }
                     else
                     {
-                        telefonoNormalizado = solicitud.Telefono;
+                        string telefonoOriginalEsperado = solicitud.DatosOriginales.TelefonoEraNull
+                            ? null
+                            : solicitud.DatosOriginales.Telefono;
+
+                        if (!string.Equals(solicitud.Telefono, telefonoOriginalEsperado, StringComparison.Ordinal))
+                        {
+                            errorTelefono = "El teléfono marcado como reenvío no coincide con el valor original cargado.";
+                        }
+                        else if (solicitud.Telefono != null && solicitud.Telefono.Length > TelefonoLongitudMaxima)
+                        {
+                            errorTelefono = "El teléfono no puede superar " + TelefonoLongitudMaxima + " caracteres.";
+                        }
+                        else
+                        {
+                            telefonoNormalizado = solicitud.Telefono;
+                        }
                     }
                 }
                 else
@@ -465,13 +489,28 @@ namespace Gym_System.Core
             {
                 if (solicitud.ReenvioValorOriginalDireccion)
                 {
-                    if (solicitud.Direccion != null && solicitud.Direccion.Length > DireccionLongitudMaxima)
+                    if (solicitud.DatosOriginales == null)
                     {
-                        errorDireccion = "La dirección no puede superar " + DireccionLongitudMaxima + " caracteres.";
+                        errorDireccion = "El reenvío de la dirección original requiere adjuntar DatosOriginales cargados del socio.";
                     }
                     else
                     {
-                        direccionNormalizada = solicitud.Direccion;
+                        string direccionOriginalEsperada = solicitud.DatosOriginales.DireccionEraNull
+                            ? null
+                            : solicitud.DatosOriginales.Direccion;
+
+                        if (!string.Equals(solicitud.Direccion, direccionOriginalEsperada, StringComparison.Ordinal))
+                        {
+                            errorDireccion = "La dirección marcada como reenvío no coincide con el valor original cargado.";
+                        }
+                        else if (solicitud.Direccion != null && solicitud.Direccion.Length > DireccionLongitudMaxima)
+                        {
+                            errorDireccion = "La dirección no puede superar " + DireccionLongitudMaxima + " caracteres.";
+                        }
+                        else
+                        {
+                            direccionNormalizada = solicitud.Direccion;
+                        }
                     }
                 }
                 else
@@ -486,7 +525,18 @@ namespace Gym_System.Core
             {
                 if (solicitud.ReenvioValorOriginalEdad)
                 {
-                    edadValidada = solicitud.Edad;
+                    if (solicitud.DatosOriginales == null)
+                    {
+                        errorEdad = "El reenvío de la edad original requiere adjuntar DatosOriginales cargados del socio.";
+                    }
+                    else if (solicitud.Edad != solicitud.DatosOriginales.EdadOriginal)
+                    {
+                        errorEdad = "La edad marcada como reenvío no coincide con el valor original cargado.";
+                    }
+                    else
+                    {
+                        edadValidada = solicitud.Edad;
+                    }
                 }
                 else
                 {
@@ -902,6 +952,7 @@ namespace Gym_System.Core
                     MiembroEdicionSolicitud solicitud = new MiembroEdicionSolicitud
                     {
                         IdUsuario = idUsuario,
+                        DatosOriginales = originales,
                         ActualizarNombre = nombreModificado || reenvioOriginalNombre,
                         ReenvioValorOriginalNombre = reenvioOriginalNombre,
                         Nombre = reenvioOriginalNombre ? originales.Nombre : validacion.NombreNormalizado,
