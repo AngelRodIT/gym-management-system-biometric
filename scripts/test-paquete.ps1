@@ -577,7 +577,8 @@ GO
             Assert-Check "Estado tras actualizar: activa v2, previa v1 conservada" (
                 ([string]$state.actual.version -eq $v2Full) -and ([string]$state.anterior.version -eq [string]$manifestV1.version) -and (Test-Path -LiteralPath (Join-Path $installRoot "app.anterior\Sistema_Gimnasio.exe"))
             ) "actual=$($state.actual.version) anterior=$($state.anterior.version)"
-            Assert-Check "Versión previa conservada intacta en app.anterior" ((Get-DirFingerprint (Join-Path $installRoot "app.anterior")) -eq $appFingerprintV1)
+            $prevFp = Get-DirFingerprint (Join-Path $installRoot "app.anterior")
+            Assert-Check "Versión previa conservada intacta en app.anterior" ($prevFp -eq $appFingerprintV1) $(if ($prevFp -ne $appFingerprintV1) { Compare-Lines ($appFingerprintV1 -split "`n") ($prevFp -split "`n") } else { "huella idéntica a la v1" })
             Assert-Check "Binarios nuevos activos y SDK del fabricante reutilizado" ((Test-Path -LiteralPath (Join-Path $appDir "ENSAYO_V2.txt")) -and (Test-Path -LiteralPath (Join-Path $appDir "DPUruNet.dll")))
             $connV2 = Get-GymConnectionStrings -ConfigPath (Join-Path $appDir "Sistema_Gimnasio.exe.config")
             Assert-Check "Actualización conserva la configuración del puesto" ($connV2["GymDbConnection"].connectionString -match 'Application Name=EnsayoGym')
@@ -605,14 +606,19 @@ GO
             Write-Utf8File (Join-Path $bin3 "ENSAYO_V3.txt") "v3"
             $r = Invoke-ChildScript $buildScript @("-RepoRoot", $RepoRoot, "-BinDirectory", $bin3, "-MigrationsDirectory", $mig3, "-OutputDirectory", (Join-Path $workRoot "artefactos-v3"), "-Version", (([string]$manifestV1.versionBase) + "-ensayo3"), "-Commit", [string]$manifestV1.commit)
             $zipV3 = @(Get-ChildItem -LiteralPath (Join-Path $workRoot "artefactos-v3") -Filter "*.zip" -File -ErrorAction SilentlyContinue) | Select-Object -First 1 -ExpandProperty FullName
+            Assert-Check "Paquete v3 de ensayo generado (migración que falla)" (($r.ExitCode -eq 0) -and $zipV3) $(if ($zipV3) { [System.IO.Path]::GetFileName($zipV3) } else { "sin paquete" })
+            if ($r.ExitCode -ne 0) { Show-ChildOutput $r "Build-Package.ps1 v3" }
             $r = Invoke-ChildScript $installScript ($baseArgs + @("-PackagePath", $zipV3, "-BackupDirectory", $backupDir))
             $state = Get-Content -LiteralPath $stateFile -Raw -Encoding UTF8 | ConvertFrom-Json
             $dbAfterFail = Get-DbFingerprint $SqlServerInstance $dbName
             Assert-Check "Actualización con migración fallida termina con error" (($r.ExitCode -eq 1) -and ($r.Output -match 'Migraci.n fallida')) "código $($r.ExitCode)"
             if ($r.ExitCode -ne 1) { Show-ChildOutput $r "Install-Gym (actualización fallida)" }
             Assert-Check "Tras la falla: base restaurada al estado previo" ($dbAfterFail -eq $dbFingerprintV2) $(if ($dbAfterFail -ne $dbFingerprintV2) { Compare-Lines ($dbFingerprintV2 -split "`n") ($dbAfterFail -split "`n") } else { "huella idéntica a la v2" })
+            $appAfterFail = Get-DirFingerprint $appDir
+            if ($appAfterFail -ne $appFingerprintV2) { Write-Host "      Diferencias app: $(Compare-Lines ($appFingerprintV2 -split "`n") ($appAfterFail -split "`n"))" }
+            Write-Host "      Estado: actual=$($state.actual.version) respaldo.paraVersion=$($state.respaldoPrevioMigracion.paraVersion)"
             Assert-Check "Tras la falla: aplicación activa y respaldo de reversión intactos" (
-                ((Get-DirFingerprint $appDir) -eq $appFingerprintV2) -and ([string]$state.actual.version -eq $v2Full) -and ([string]$state.respaldoPrevioMigracion.paraVersion -eq $v2Full) -and -not (Test-Path -LiteralPath (Join-Path $installRoot "app.nueva"))
+                ($appAfterFail -eq $appFingerprintV2) -and ([string]$state.actual.version -eq $v2Full) -and ([string]$state.respaldoPrevioMigracion.paraVersion -eq $v2Full) -and -not (Test-Path -LiteralPath (Join-Path $installRoot "app.nueva"))
             )
 
             # ---------- 3e. Reversión ----------
@@ -628,6 +634,7 @@ GO
             $dbAfter = Get-DbFingerprint $SqlServerInstance $dbName
             Assert-Check "Base vuelve exactamente al estado previo a la actualización (esquema y datos)" ($dbAfter -eq $dbFingerprintV1) $(if ($dbAfter -ne $dbFingerprintV1) { Compare-Lines ($dbFingerprintV1 -split "`n") ($dbAfter -split "`n") } else { "huella idéntica a la previa" })
             $safety = $state.ultimoRespaldoSeguridadReversion
+            if ($null -eq $safety -or -not (Test-Path -LiteralPath ([string]$safety.archivo))) { Write-Host "      instalacion.json: $(Get-Content -LiteralPath $stateFile -Raw)" }
             Assert-Check "Respaldo de seguridad del estado v2 tomado antes de restaurar" (($null -ne $safety) -and (Test-Path -LiteralPath ([string]$safety.archivo)))
             Assert-Check "Rol rl_GymAppRuntime sigue asignado tras restaurar" ([int](Invoke-SqlScalar $SqlServerInstance $dbName "SELECT ISNULL(IS_ROLEMEMBER(N'rl_GymAppRuntime', N'$runtimeLogin'), 0);") -eq 1)
 
