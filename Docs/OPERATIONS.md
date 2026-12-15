@@ -98,12 +98,13 @@ powershell -ExecutionPolicy Bypass -File scripts/Backup-Database.ps1 `
   - **`db_backupoperator` por sí solo NO basta para el flujo verificado:** aunque `BACKUP DATABASE [SistemaGimnasio]` únicamente requiere pertenencia al rol de base de datos `db_backupoperator`, `scripts/backup-database.sql` ejecuta de inmediato `RESTORE VERIFYONLY ... WITH CHECKSUM`. A partir de SQL Server 2008, Microsoft exige el permiso **`CREATE DATABASE`** (a nivel de `master`, incluido en `dbcreator` y `sysadmin`) para ejecutar `RESTORE VERIFYONLY` y cualquier sentencia `RESTORE *ONLY`. Una cuenta que solo tenga `db_backupoperator` fallará en el paso de verificación.
   - **Mínimo real para la cuenta dedicada de respaldo y verificación (`scripts/backup-database.sql`):**
     1. En `[SistemaGimnasio]`: membresía en el rol de base de datos `db_backupoperator` (autoriza `BACKUP DATABASE` sin conceder `SELECT`/`INSERT`/`UPDATE`/`DELETE` sobre tablas de socios, pagos o biometría).
-    2. En `master`: permiso explícito `GRANT CREATE DATABASE TO [<DOMINIO_O_EQUIPO>\<CuentaRespaldo>]` (más acotado que `sysadmin` e incluso más específico que `dbcreator`, suficiente para `RESTORE VERIFYONLY`).
+    2. En `master`: crear el usuario asociado al login (`CREATE USER ... FOR LOGIN ...`) y otorgar el permiso explícito `GRANT CREATE DATABASE TO [<DOMINIO_O_EQUIPO>\<CuentaRespaldo>]` (más acotado que `sysadmin` e incluso más específico que `dbcreator`, suficiente para `RESTORE VERIFYONLY`).
     3. En disco: permiso NTFS `Modify` sobre la carpeta de respaldos para `'NT SERVICE\MSSQL$SQLEXPRESS01'` (motor SQL que escribe y lee el `.bak`) y para la cuenta que ejecuta `Backup-Database.ps1` (verificación del archivo y retención).
     ```sql
     -- Configuración de privilegio mínimo real para cuenta dedicada de respaldo + RESTORE VERIFYONLY
     USE master;
     CREATE LOGIN [<DOMINIO_O_EQUIPO>\<CuentaRespaldo>] FROM WINDOWS;
+    CREATE USER [<DOMINIO_O_EQUIPO>\<CuentaRespaldo>] FOR LOGIN [<DOMINIO_O_EQUIPO>\<CuentaRespaldo>];
     GRANT CREATE DATABASE TO [<DOMINIO_O_EQUIPO>\<CuentaRespaldo>];
     GO
     USE [SistemaGimnasio];
@@ -114,7 +115,7 @@ powershell -ExecutionPolicy Bypass -File scripts/Backup-Database.ps1 `
   - **Riesgo de otorgar `CREATE DATABASE` y mitigaciones:**
     - *Riesgo:* `CREATE DATABASE` permite a esa cuenta crear bases nuevas en la instancia (convirtiéndose en `db_owner` de las bases que ella cree), restaurar copias en bases nuevas y consumir espacio en disco. Aunque **no** le da derechos `sysadmin` ni lectura/escritura directa sobre `[SistemaGimnasio]`, sí amplía la superficie respecto a un `db_backupoperator` estricto.
     - *Mitigaciones:*
-      - Dedicar esta cuenta **exclusivamente** a la tarea programada de respaldo y **nunca** otorgar `CREATE DATABASE` ni `db_backupoperator` a la cuenta operativa de la aplicación de recepción (que permanece en `db_datareader`/`db_datawriter`, ver [DEPLOYMENT.md](DEPLOYMENT.md)).
+      - Dedicar esta cuenta **exclusivamente** a la tarea programada de respaldo y **nunca** otorgar `CREATE DATABASE` ni `db_backupoperator` a la cuenta operativa de la aplicación de recepción, la cual debe usar únicamente el rol granular `[rl_GymAppRuntime]` documentado en [DEPLOYMENT.md](DEPLOYMENT.md) (nunca `db_datareader`/`db_datawriter` ni `sysadmin`; tenga en cuenta que [scripts/Configure-SqlLeastPrivilege.sql](../scripts/Configure-SqlLeastPrivilege.sql) mantiene deuda abierta en el issue #30 que debe cerrarse antes del despliegue en producción).
       - Evitar `sysadmin` para la cuenta de respaldo; si la tarea se programa bajo `NT AUTHORITY\SYSTEM`, considerar que suele heredar privilegios administrativos locales y proteger el acceso administrativo al equipo.
       - Si una política institucional prohíbe `CREATE DATABASE` en la cuenta de producción, separar el flujo en dos cuentas/instancias: una cuenta estrictamente `db_backupoperator` que genere el `.bak` y un proceso posterior en la instancia de simulacro (con `CREATE DATABASE`/`dbcreator`) que ejecute `RESTORE VERIFYONLY` y `scripts/restore-drill.sql` antes de autorizar cualquier depuración por retención.
   - **Permisos para `scripts/restore-drill.sql`:** el simulacro aislado requiere `CREATE DATABASE` (o rol `dbcreator`/`sysadmin`) en la instancia de prueba para restaurar `[SistemaGimnasio_Drill]`, ejecutar `DBCC CHECKDB` y recrear/eliminar la base de simulacro.
