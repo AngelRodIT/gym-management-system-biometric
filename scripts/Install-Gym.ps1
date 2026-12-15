@@ -2,28 +2,47 @@
 .SYNOPSIS
     Instala, actualiza, revierte, recupera o diagnostica Sistema Gimnasio en un puesto Windows a partir del paquete versionado (Issue #14).
 .DESCRIPTION
-    Estructura en el puesto (InstallRoot, con ACL NTFS restringida: solo SYSTEM y Administradores escriben; usuarios lectura/ejecución):
+    Estructura en el puesto (InstallRoot, con ACL NTFS restringida: propietario Administradores en todo el árbol; solo SYSTEM y
+    Administradores escriben; usuarios lectura/ejecución):
       app\              versión activa (accesos directos apuntan a app\Sistema_Gimnasio.exe)
       app.anterior\     versión previa conservada para -Rollback (un nivel)
-      estado\instalacion.json   versión activa/previa, arquitectura, respaldo previo a migración, operación en curso e historial
+      estado\instalacion.json   versión activa/previa, respaldo previo a migración, operación en curso (journal), limpieza pendiente e historial
+      estado\operacion\         manifiestos de origen y destino de la operación en curso (para saber qué versión hay realmente en 'app')
       estado\registro-puesto-<fecha>.json  registro del puesto: versión, arquitectura, driver/lector, compatibilidad y diagnóstico
       logs\             transcripción de cada ejecución
       staging\          extracción temporal del paquete (solo SYSTEM y Administradores; se limpia)
 
-    Instalación nueva:   verifica .sha256 del ZIP y el manifiesto (-Force), asegura ACL en InstallRoot, valida prerrequisitos y
-                         SDK exacto (versión y SHA-256), prepara archivos antes de tocar SQL, crea la base solo con -InitializeDatabase,
-                         aplica migraciones idempotentes, configura privilegios mínimos (-AppSqlUser), activa app y diagnostica.
-    Actualización:       valida que la cadena de la app y las migraciones apunten a la misma instancia/base, conserva connectionStrings
-                         (incluso cifradas con configProtectionProvider) y valida el SDK antes de tocar SQL; respalda con
-                         Backup-Database.ps1 (-RequireRestrictedAcl -AllowedAclPrincipals -SkipRetention), registra operación en curso
-                         y metadatos RESTORE HEADERONLY antes de migrar; si falla la migración o la activación, compensa base y carpetas.
-    -Rollback:           exige registro de respaldo previo de la versión activa (salvo -SkipDatabase explícito), verifica existencia,
-                         SHA-256, RESTORE HEADERONLY/VERIFYONLY e identidad de instancia/base ANTES de actuar, prepara archivos,
-                         toma respaldo de seguridad sin retención (-SkipRetention), lo persiste junto a operacionEnCurso ANTES de restaurar
-                         y compensa si falla la activación.
-    -RecoverOnly:        detecta una operación interrumpida (operacionEnCurso, p. ej. SINGLE_USER o RESTORING), recupera carpetas,
-                         re-restaura el respaldo registrado y devuelve la base a MULTI_USER.
+    Orden de seguridad: en instalación y actualización el paquete (.sha256 publicado + manifiesto, leído dentro del .zip sin
+    extraer) se verifica ANTES de crear carpetas, cambiar ACL o recuperar automáticamente una operación pendiente.
+
+    Journal (estado\instalacion.json -> operacionEnCurso, formatoOperacion 2): cada operación persiste su fase ANTES y DESPUÉS
+    de cada paso: preparado -> migrando/restaurando_base -> base_migrada/base_restaurada -> activando_app (cada renombrado se
+    registra como iniciado/hecho) -> app_activada -> confirmado (operacionEnCurso se borra en la misma escritura que fija la
+    versión activa). Las carpetas sobrantes solo se borran DESPUÉS de confirmar (limpiezaPendiente).
+    Recuperación (-RecoverOnly o al arrancar cualquier operación): decide por la fase registrada y por la versión real de 'app'
+    (comparando sus binarios con el manifiesto de origen y de destino):
+      - base ya en destino + todos los renombrados hechos + 'app' = destino  -> completa la operación hacia delante;
+      - en otro caso -> deshace los renombrados en orden inverso, comprueba que 'app' es la versión de origen y restaura la base
+        desde el respaldo registrado (respaldoRecuperacion).
+    Si una compensación no se completa, operacionEnCurso se conserva con fase 'compensacion_incompleta' y el detalle, y el
+    instalador termina con error para reintentar con -RecoverOnly.
+
+    Instalación nueva:   crea la base solo con -InitializeDatabase, aplica migraciones idempotentes, configura privilegios
+                         mínimos (-AppSqlUser), activa app y diagnostica.
+    Actualización:       exige que la cadena GymDbConnection de la app activa apunte a la MISMA instancia (@@SERVERNAME) y base que
+                         -ServerInstance (también con -InitializeDatabase); conserva connectionStrings (incluso cifradas) y valida el
+                         SDK antes de tocar SQL; respalda con Backup-Database.ps1 (-RequireRestrictedAcl -AllowedAclPrincipals
+                         -SkipRetention) antes de migrar.
+    -Rollback:           exige registro de respaldo previo de la versión activa (salvo -SkipDatabase explícito) y que la cadena de
+                         la app apunte a la instancia que se va a restaurar; verifica SHA-256 completo, RESTORE HEADERONLY/VERIFYONLY
+                         e identidad ANTES de actuar; toma respaldo de seguridad (-SkipRetention) y lo persiste antes de restaurar.
+    -RecoverOnly:        recupera una operación interrumpida. Con -SkipDatabase NO limpia una operación que afecte a SQL.
     -DiagnoseOnly:       solo verificación inicial / diagnóstico del puesto instalado (informa ERROR si hay operación pendiente).
+
+    Ganchos de prueba (solo para el ensayo automatizado test-paquete.ps1; no los defina en un puesto real):
+      GYM_INSTALL_TEST_CRASH_AT=<punto>     termina el proceso (código 99) sin limpiar tras persistir la fase <punto>
+                                            (p. ej. preparado, base_migrada, app_activada) o tras el renombrado 'renombrado:<id>'.
+      GYM_INSTALL_TEST_FAIL_MOVE=<o>><d>;... hace fallar el renombrado de la carpeta <o> a <d> (nombres de carpeta, admite *).
 
     Requiere ejecutarse con una cuenta administradora del puesto y con permisos de instalación en SQL Server
     (crear base, migrar, respaldar y restaurar). La aplicación NUNCA debe operar con esa cuenta: use rl_GymAppRuntime.
@@ -34,7 +53,7 @@
 .PARAMETER ConfigFile
     Plantilla de entorno .psd1 (config\entorno-*.psd1). Los parámetros explícitos tienen prioridad.
 .PARAMETER ServerInstance
-    Instancia SQL Server (por defecto .\SQLEXPRESS01).
+    Instancia SQL Server (por defecto .\SQLEXPRESS01). Debe coincidir con la instancia de GymDbConnection de la app activa.
 .PARAMETER BackupDirectory
     Carpeta para el respaldo previo a la migración (en modo red DEBE ser una ruta UNC compartida).
 .PARAMETER BackupAllowedPrincipals
@@ -52,13 +71,13 @@
     Permite terminar la instalación sin las DLL del fabricante (el diagnóstico lo registra como ERROR).
     Si alguna DLL está presente pero no coincide con el manifiesto, falla cerrada igualmente.
 .PARAMETER SkipDatabase
-    No toca la base de datos (ni migraciones ni restauración).
+    No toca la base de datos (ni migraciones ni restauración). No permite recuperar una operación pendiente que afecte a SQL.
 .PARAMETER SqlcmdPath
     Ruta explícita a sqlcmd.exe.
 .PARAMETER Rollback
     Revierte la aplicación y la base a la versión previa conservada.
 .PARAMETER RecoverOnly
-    Ejecuta únicamente la recuperación automática de una operación interrumpida pendiente (operacionEnCurso).
+    Ejecuta únicamente la recuperación de una operación interrumpida pendiente (operacionEnCurso).
 .PARAMETER DiagnoseOnly
     Solo verificación inicial / diagnóstico del puesto instalado.
 .PARAMETER Force
@@ -91,21 +110,64 @@ Import-Module (Join-Path $PSScriptRoot "GymPackage.Common.psm1") -Force
 $script:DatabaseName = Get-GymDatabaseName
 $script:ExitCode = 0
 $script:TranscriptStarted = $false
+$script:TranscriptPath = ""
+$script:OperationFormat = 2
 
 function Write-Step([string]$Message) { Write-Host "`n==> $Message" -ForegroundColor Cyan }
 
+function Get-UtcStamp { return (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ") }
+
+function Invoke-TestCrashPoint([string]$Point) {
+    # Gancho del ensayo automatizado: simula un corte (proceso terminado sin finally) tras persistir $Point.
+    $want = [Environment]::GetEnvironmentVariable("GYM_INSTALL_TEST_CRASH_AT")
+    if (-not [string]::IsNullOrWhiteSpace($want) -and $want.Trim().Equals($Point, [System.StringComparison]::OrdinalIgnoreCase)) {
+        Write-Host "  [PRUEBA] Corte simulado en '$Point' (GYM_INSTALL_TEST_CRASH_AT); el proceso termina sin limpiar." -ForegroundColor Magenta
+        [Environment]::Exit(99)
+    }
+}
+
 function Move-GymDirectoryAtomic([string]$Source, [string]$Destination) {
-    # Usa [System.IO.Directory]::Move (Win32 MoveFileW) en lugar de Move-Item: en NTFS dentro del mismo
-    # volumen es atómico y nunca cae en copia+borrado parcial archivo a archivo si hay un archivo bloqueado.
+    $rules = [Environment]::GetEnvironmentVariable("GYM_INSTALL_TEST_FAIL_MOVE")
+    if (-not [string]::IsNullOrWhiteSpace($rules)) {
+        $srcLeaf = Split-Path -Leaf $Source
+        $dstLeaf = Split-Path -Leaf $Destination
+        foreach ($rule in ($rules -split ';')) {
+            $pair = $rule -split '>'
+            if ($pair.Count -eq 2 -and $srcLeaf -like $pair[0].Trim() -and $dstLeaf -like $pair[1].Trim()) {
+                throw (New-Object System.IO.IOException("[PRUEBA] Renombrado '$srcLeaf' -> '$dstLeaf' bloqueado por GYM_INSTALL_TEST_FAIL_MOVE."))
+            }
+        }
+    }
+    if (Test-Path -LiteralPath $Destination) {
+        throw "No se puede renombrar '$Source' a '$Destination': el destino ya existe."
+    }
+    # [System.IO.Directory]::Move (MoveFileW): en NTFS dentro del mismo volumen es atómico; nunca copia+borra archivo a archivo.
     [System.IO.Directory]::Move($Source, $Destination)
 }
 
 function Save-JsonFile([string]$Path, $Object) {
+    # Escritura duradera y atómica: archivo temporal con WriteThrough + File.Replace (ReplaceFileW). Nunca queda un
+    # instante sin instalacion.json (Move-Item -Force borra el destino antes de mover y un corte lo perdería).
     $parent = Split-Path -Parent $Path
     if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
     $tmp = "$Path.tmp"
-    [System.IO.File]::WriteAllText($tmp, ($Object | ConvertTo-Json -Depth 14), (New-Object System.Text.UTF8Encoding($false)))
-    Move-Item -LiteralPath $tmp -Destination $Path -Force
+    $bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes(($Object | ConvertTo-Json -Depth 16))
+    $fs = New-Object System.IO.FileStream($tmp, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None, 4096, [System.IO.FileOptions]::WriteThrough)
+    try {
+        $fs.Write($bytes, 0, $bytes.Length)
+        $fs.Flush($true)
+    } finally { $fs.Dispose() }
+    if (Test-Path -LiteralPath $Path -PathType Leaf) {
+        [System.IO.File]::Replace($tmp, $Path, [NullString]::Value)
+    } else {
+        [System.IO.File]::Move($tmp, $Path)
+    }
+    Set-GymOwnerAdministrators -Path $Path
+}
+
+function Copy-StateFile([string]$Source, [string]$Destination) {
+    Copy-Item -LiteralPath $Source -Destination $Destination -Force
+    Set-GymOwnerAdministrators -Path $Destination
 }
 
 function ConvertTo-OrderedMap($Object) {
@@ -127,27 +189,23 @@ function ConvertTo-OrderedMap($Object) {
 }
 
 function Get-InstallState([string]$StatePath) {
-    if (-not (Test-Path -LiteralPath $StatePath -PathType Leaf)) {
-        $empty = [ordered]@{}
-        $empty["formatoEstado"] = 1
-        $empty["actual"] = $null
-        $empty["anterior"] = $null
-        $empty["respaldoPrevioMigracion"] = $null
-        $empty["ultimoRespaldoSeguridadReversion"] = $null
-        $empty["operacionEnCurso"] = $null
-        $empty["historial"] = @()
-        return $empty
-    }
-    $raw = Get-Content -LiteralPath $StatePath -Raw -Encoding UTF8 | ConvertFrom-Json
     $st = [ordered]@{}
-    $st["formatoEstado"] = 1
-    $st["actual"] = ConvertTo-OrderedMap $raw.actual
-    $st["anterior"] = ConvertTo-OrderedMap $raw.anterior
-    $st["respaldoPrevioMigracion"] = ConvertTo-OrderedMap $raw.respaldoPrevioMigracion
-    $st["ultimoRespaldoSeguridadReversion"] = ConvertTo-OrderedMap $raw.ultimoRespaldoSeguridadReversion
-    $hasOp = ($raw.PSObject.Properties.Name -contains "operacionEnCurso")
-    $st["operacionEnCurso"] = if ($hasOp) { ConvertTo-OrderedMap $raw.operacionEnCurso } else { $null }
-    $st["historial"] = @($raw.historial | ForEach-Object { ConvertTo-OrderedMap $_ })
+    $st["formatoEstado"] = 2
+    $st["actual"] = $null
+    $st["anterior"] = $null
+    $st["respaldoPrevioMigracion"] = $null
+    $st["ultimoRespaldoSeguridadReversion"] = $null
+    $st["operacionEnCurso"] = $null
+    $st["limpiezaPendiente"] = @()
+    $st["historial"] = @()
+    if (-not (Test-Path -LiteralPath $StatePath -PathType Leaf)) { return $st }
+    $raw = Get-Content -LiteralPath $StatePath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $names = @($raw.PSObject.Properties.Name)
+    foreach ($k in @("actual", "anterior", "respaldoPrevioMigracion", "ultimoRespaldoSeguridadReversion", "operacionEnCurso")) {
+        if ($names -contains $k) { $st[$k] = ConvertTo-OrderedMap $raw.$k }
+    }
+    if ($names -contains "limpiezaPendiente") { $st["limpiezaPendiente"] = @($raw.limpiezaPendiente | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | ForEach-Object { [string]$_ }) }
+    $st["historial"] = @($raw.historial | Where-Object { $null -ne $_ } | ForEach-Object { ConvertTo-OrderedMap $_ })
     return $st
 }
 
@@ -157,7 +215,7 @@ function Add-History($State, [string]$Action, [string]$Version, [string]$Result,
     $entry["version"] = $Version
     $entry["resultado"] = $Result
     $entry["detalle"] = $Detail
-    $entry["fechaUtc"] = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+    $entry["fechaUtc"] = Get-UtcStamp
     $entry["usuario"] = "$env:USERDOMAIN\$env:USERNAME"
     $entry["equipo"] = $env:COMPUTERNAME
     $State.historial = @($State.historial) + @($entry)
@@ -223,6 +281,7 @@ function Assert-BackupDirectoryReady($SqlInfo, [string]$Reason, [switch]$CheckSh
     return ,@($allowedPrincipals)
 }
 
+
 function Invoke-PreMigrationBackup([string]$Reason, $SqlInfo) {
     $allowedPrincipals = Assert-BackupDirectoryReady -SqlInfo $SqlInfo -Reason $Reason -CheckSharedAccess
     $backupScript = Join-Path $PSScriptRoot "Backup-Database.ps1"
@@ -252,8 +311,9 @@ function Invoke-PreMigrationBackup([string]$Reason, $SqlInfo) {
     $file = ([regex]::Match($marker, '^\s*BACKUP_FILE=(.+)$')).Groups[1].Value.Trim()
     if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "El respaldo reportado no existe en disco desde este puesto: $file" }
     $fullFile = (Get-Item -LiteralPath $file).FullName
-    Confirm-GymSharedBackupFile -ServerInstance $ServerInstance -BackupFile $fullFile
-    $header = Get-GymBackupHeader -ServerInstance $ServerInstance -BackupFile $fullFile
+    # SHA-256 completo calculado por este puesto + RESTORE VERIFYONLY WITH CHECKSUM y HEADERONLY leídos por el servicio SQL Server
+    $shared = Confirm-GymSharedBackupFile -ServerInstance $ServerInstance -BackupFile $fullFile
+    $header = $shared.Header
     if (-not $header.DatabaseName.Equals($script:DatabaseName, [System.StringComparison]::OrdinalIgnoreCase)) {
         throw "La cabecera RESTORE HEADERONLY del respaldo '$fullFile' declara la base '$($header.DatabaseName)' y no '$($script:DatabaseName)'."
     }
@@ -265,8 +325,8 @@ function Invoke-PreMigrationBackup([string]$Reason, $SqlInfo) {
     }
     $rec = [ordered]@{}
     $rec["archivo"] = $fullFile
-    $rec["sha256"] = Get-GymFileSha256 -Path $fullFile
-    $rec["fechaUtc"] = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+    $rec["sha256"] = $shared.Sha256
+    $rec["fechaUtc"] = Get-UtcStamp
     $rec["motivo"] = $Reason
     $rec["servidorInstancia"] = $ServerInstance
     $rec["serverName"] = $header.ServerName
@@ -277,74 +337,9 @@ function Invoke-PreMigrationBackup([string]$Reason, $SqlInfo) {
     return $rec
 }
 
-function Assert-BackupMatchesTarget($Backup, $SqlInfo, [switch]$AllowNonOnlineTarget) {
-    if ($null -eq $Backup) { throw "No hay registro de respaldo para restaurar." }
-    $file = [string]$Backup.archivo
-    if ([string]::IsNullOrWhiteSpace($file) -or -not (Test-Path -LiteralPath $file -PathType Leaf)) {
-        throw "No existe el archivo de respaldo requerido: '$file'."
-    }
-    $recordedSha = ([string]$Backup.sha256).ToLowerInvariant()
-    if ([string]::IsNullOrWhiteSpace($recordedSha)) {
-        throw "El registro del respaldo '$file' no contiene SHA-256; restauración cancelada."
-    }
-    $actualSha = Get-GymFileSha256 -Path $file
-    if ($actualSha -ne $recordedSha) {
-        throw "El SHA-256 del respaldo '$file' no coincide con el registrado (esperado: $recordedSha; real: $actualSha); restauración cancelada."
-    }
-    $recServer = [string]$Backup.serverName
-    $recDb = [string]$Backup.databaseName
-    $recFamily = ([string]$Backup.familyGuid).ToLowerInvariant()
-    $recBinding = ([string]$Backup.bindingId).ToLowerInvariant()
-    if ([string]::IsNullOrWhiteSpace($recServer) -or [string]::IsNullOrWhiteSpace($recDb) -or ([string]::IsNullOrWhiteSpace($recFamily) -and [string]::IsNullOrWhiteSpace($recBinding))) {
-        throw "El registro del respaldo '$file' no vincula instancia/base/identidad (serverName, databaseName, familyGuid/bindingId); restauración rechazada."
-    }
-    if (-not $recDb.Equals($script:DatabaseName, [System.StringComparison]::OrdinalIgnoreCase)) {
-        throw "El respaldo registrado pertenece a la base '$recDb' y no a '$($script:DatabaseName)'; restauración rechazada."
-    }
-    if (-not $SqlInfo.ServerName.Equals($recServer, [System.StringComparison]::OrdinalIgnoreCase)) {
-        throw "La instancia destino '$($SqlInfo.ServerName)' no coincide con la instancia registrada del respaldo ('$recServer'); restauración rechazada."
-    }
-    Confirm-GymSharedBackupFile -ServerInstance $ServerInstance -BackupFile $file
-    $header = Get-GymBackupHeader -ServerInstance $ServerInstance -BackupFile $file
-    if (-not $header.DatabaseName.Equals($script:DatabaseName, [System.StringComparison]::OrdinalIgnoreCase) -or -not $header.DatabaseName.Equals($recDb, [System.StringComparison]::OrdinalIgnoreCase)) {
-        throw "RESTORE HEADERONLY indica base '$($header.DatabaseName)' (se esperaba '$recDb'); restauración rechazada."
-    }
-    if (-not $header.ServerName.Equals($recServer, [System.StringComparison]::OrdinalIgnoreCase) -or -not $header.ServerName.Equals($SqlInfo.ServerName, [System.StringComparison]::OrdinalIgnoreCase)) {
-        throw "RESTORE HEADERONLY indica instancia '$($header.ServerName)', distinta de '$($SqlInfo.ServerName)'; restauración rechazada."
-    }
-    if (-not [string]::IsNullOrWhiteSpace($recFamily) -and $header.FamilyGUID -ne $recFamily) {
-        throw "RESTORE HEADERONLY indica FamilyGUID '$($header.FamilyGUID)' distinto del registrado '$recFamily'; restauración rechazada."
-    }
-    if (-not [string]::IsNullOrWhiteSpace($recBinding) -and $header.BindingID -ne $recBinding) {
-        throw "RESTORE HEADERONLY indica BindingID '$($header.BindingID)' distinto del registrado '$recBinding'; restauración rechazada."
-    }
-    if (-not $AllowNonOnlineTarget -and $SqlInfo.DatabaseExists -and $SqlInfo.DatabaseStatus.Equals("ONLINE", [System.StringComparison]::OrdinalIgnoreCase)) {
-        if (-not [string]::IsNullOrWhiteSpace($SqlInfo.FamilyGuid) -and -not [string]::IsNullOrWhiteSpace($recFamily) -and $SqlInfo.FamilyGuid -ne $recFamily) {
-            throw "La base destino [$($script:DatabaseName)] en '$($SqlInfo.ServerName)' tiene FamilyGUID '$($SqlInfo.FamilyGuid)', distinto del respaldo '$recFamily' (es otra base); restauración rechazada."
-        }
-    }
-}
-
-function Test-BackupVerifyOnly([string]$BackupFile) {
-    $verifySql = Join-Path $script:WorkDir ("verificar-" + [Guid]::NewGuid().ToString("N").Substring(0, 8) + ".sql")
-    $sql = @'
-SET NOCOUNT ON;
-DECLARE @Archivo NVARCHAR(4000) = N'$(BackupFile)';
-RESTORE VERIFYONLY FROM DISK = @Archivo WITH CHECKSUM;
-PRINT N'VERIFY_DONE=OK';
-'@
-    [System.IO.File]::WriteAllText($verifySql, $sql, (New-Object System.Text.UTF8Encoding($true)))
-    try {
-        $lines = Invoke-GymSqlcmd -SqlcmdExe $script:SqlcmdExe -ServerInstance $ServerInstance -Database "master" -InputFile $verifySql -Variables @("BackupFile=`"$BackupFile`"") -Description "Verificación previa (RESTORE VERIFYONLY) de $BackupFile"
-        if (-not ($lines | Where-Object { $_ -match '^\s*VERIFY_DONE=OK\s*$' })) { throw "RESTORE VERIFYONLY no confirmó VERIFY_DONE=OK." }
-    } finally {
-        Remove-Item -LiteralPath $verifySql -Force -ErrorAction SilentlyContinue
-    }
-}
-
 function Restore-DatabaseFromBackup($Backup, [switch]$AllowNonOnlineTarget) {
     $sqlInfo = Get-GymSqlInstanceInfo -ServerInstance $ServerInstance -Database $script:DatabaseName
-    Assert-BackupMatchesTarget -Backup $Backup -SqlInfo $sqlInfo -AllowNonOnlineTarget:$AllowNonOnlineTarget
+    Assert-GymBackupMatchesTarget -Backup $Backup -SqlInfo $sqlInfo -ServerInstance $ServerInstance -DatabaseName $script:DatabaseName -AllowNonOnlineTarget:$AllowNonOnlineTarget
     $file = [string]$Backup.archivo
     $restoreSql = Join-Path $script:WorkDir ("restaurar-" + [Guid]::NewGuid().ToString("N").Substring(0, 8) + ".sql")
     $sql = @'
@@ -406,12 +401,13 @@ END CATCH;
     }
 }
 
-function Assert-AppConnectionMatchesTarget([string]$AppDir, $SqlInfo) {
+function Assert-AppConnectionMatchesTarget([string]$AppDir, $SqlInfo, [string]$Operation) {
+    # La aplicación y la operación SQL (migración, inicialización o restauración) deben apuntar a la MISMA instancia y base.
     foreach ($cfgName in @("Sistema_Gimnasio.exe.config", "BiometricApp.exe.config")) {
         $cfgPath = Join-Path $AppDir $cfgName
         if (-not (Test-Path -LiteralPath $cfgPath -PathType Leaf)) {
             if ($cfgName -ieq "Sistema_Gimnasio.exe.config") {
-                throw "No existe $cfgPath en la instalación activa; no se puede verificar la alineación de instancia/base."
+                throw "No existe $cfgPath en la instalación activa; no se puede verificar que la aplicación apunte a la instancia de la $Operation."
             }
             continue
         }
@@ -420,29 +416,29 @@ function Assert-AppConnectionMatchesTarget([string]$AppDir, $SqlInfo) {
             throw "La sección connectionStrings de '$cfgName' está cifrada ($($eff.ProtectionProvider)) y no se pudo descifrar en este contexto para verificar que apunta a la misma instancia/base ($($eff.ErrorMessage))."
         }
         if (-not $eff.Exists -or [string]::IsNullOrWhiteSpace($eff.ConnectionString)) {
-            throw "No existe la cadena GymDbConnection en '$cfgPath'; actualización cancelada sin cambios."
+            throw "No existe la cadena GymDbConnection en '$cfgPath'; $Operation cancelada sin cambios."
         }
         $builder = New-Object System.Data.SqlClient.SqlConnectionStringBuilder($eff.ConnectionString)
         $cfgDb = [string]$builder.InitialCatalog
         if ([string]::IsNullOrWhiteSpace($cfgDb) -or -not $cfgDb.Equals($script:DatabaseName, [System.StringComparison]::OrdinalIgnoreCase)) {
-            throw "La cadena GymDbConnection en '$cfgName' apunta a la base '$cfgDb', distinta de '$($script:DatabaseName)'. Actualización cancelada sin cambios."
+            throw "La cadena GymDbConnection en '$cfgName' apunta a la base '$cfgDb', distinta de '$($script:DatabaseName)'. $Operation cancelada sin cambios."
         }
         try {
             $appTarget = Get-GymSqlTargetFromConnectionString -ConnectionString $eff.ConnectionString
         } catch {
-            throw "No se pudo conectar con GymDbConnection de '$cfgName' para verificar que coincide con la instancia objetivo '$ServerInstance': $($_.Exception.Message)"
+            throw "No se pudo conectar con la cadena GymDbConnection de '$cfgName' (Data Source='$($builder.DataSource)') para verificar que coincide con la instancia destino '$ServerInstance' ($($SqlInfo.ServerName)): $($_.Exception.Message). $Operation cancelada sin cambios."
         }
         if (-not $appTarget.DatabaseName.Equals($script:DatabaseName, [System.StringComparison]::OrdinalIgnoreCase)) {
-            throw "La cadena GymDbConnection de '$cfgName' se conectó a la base '$($appTarget.DatabaseName)' y no a '$($script:DatabaseName)'. Actualización cancelada sin cambios."
+            throw "La cadena GymDbConnection de '$cfgName' se conectó a la base '$($appTarget.DatabaseName)' y no a '$($script:DatabaseName)'. $Operation cancelada sin cambios."
         }
-        if (-not $appTarget.ServerName.Equals($SqlInfo.ServerName, [System.StringComparison]::OrdinalIgnoreCase)) {
-            throw "La cadena GymDbConnection de '$cfgName' apunta a la instancia '$($appTarget.ServerName)', distinta de la instancia de migración '$($SqlInfo.ServerName)'. Actualización cancelada sin cambios."
+        if (-not $appTarget.ServerName.Equals([string]$SqlInfo.ServerName, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "La cadena GymDbConnection de '$cfgName' apunta a la instancia '$($appTarget.ServerName)', distinta de la instancia destino '$($SqlInfo.ServerName)' (-ServerInstance $ServerInstance); la aplicación y la base deben estar en la misma instancia. $Operation cancelada sin cambios."
         }
         if (-not [string]::IsNullOrWhiteSpace($appTarget.FamilyGuid) -and -not [string]::IsNullOrWhiteSpace($SqlInfo.FamilyGuid) -and ($appTarget.FamilyGuid -ne $SqlInfo.FamilyGuid)) {
-            throw "La base a la que apunta '$cfgName' (FamilyGUID $($appTarget.FamilyGuid)) difiere de la base objetivo ($($SqlInfo.FamilyGuid)). Actualización cancelada sin cambios."
+            throw "La base a la que apunta '$cfgName' (FamilyGUID $($appTarget.FamilyGuid)) difiere de la base destino ($($SqlInfo.FamilyGuid)). $Operation cancelada sin cambios."
         }
     }
-    Write-Host "  [OK] Cadena GymDbConnection alineada con la instancia [$($SqlInfo.ServerName)] y base [$($script:DatabaseName)]." -ForegroundColor Green
+    Write-Host "  [OK] Cadena GymDbConnection alineada con la instancia [$($SqlInfo.ServerName)] y base [$($script:DatabaseName)] de la $Operation." -ForegroundColor Green
 }
 
 function Assert-NoRunningGymProcesses([string]$AppDir) {
@@ -534,77 +530,324 @@ function Get-AppFingerprint([string]$AppDir) {
 
 function Write-PuestoRecord([string]$AppDir, $Manifest, [string]$Action, $State, [string]$InstallRootPath) {
     Write-Step "Verificación inicial y diagnóstico del puesto"
+    if (-not $DiagnoseOnly) {
+        # Revalida DACL y propietario (Administradores) de todo lo creado en esta ejecución antes de diagnosticar.
+        try {
+            [void](Set-GymInstallRootAcl -InstallRoot $InstallRootPath)
+        } catch {
+            Write-Warning "No se pudo reasegurar la ACL de '$InstallRootPath' antes del diagnóstico (el diagnóstico lo marcará como ERROR): $($_.Exception.Message)"
+        }
+    }
     $diag = Invoke-GymDiagnostics -AppDirectory $AppDir -Manifest $Manifest -SkipDatabase:$SkipDatabase -InstallState $State -InstallRootForAclCheck $InstallRootPath
     $diag["accion"] = $Action
     $diag["rutaInstalacion"] = $AppDir
     $diag["huellaAplicacion"] = Get-AppFingerprint -AppDir $AppDir
     Write-GymDiagnosticsSummary -Diagnostics $diag
-    $stamp = (Get-Date).ToUniversalTime().ToString("yyyyMMdd_HHmmss")
+    $stamp = (Get-Date).ToUniversalTime().ToString("yyyyMMdd_HHmmss_fff")
     $recordPath = Join-Path $script:StateDir "registro-puesto-$stamp.json"
     Save-JsonFile -Path $recordPath -Object $diag
     Write-Host "  Registro del puesto: $recordPath"
     return $diag
 }
 
-function Invoke-PendingOperationRecovery($State, [string]$StatePath, [string]$InstallRootPath, [string]$AppDir, [string]$PreviousDir) {
+function Read-ManifestFile([string]$Path) {
+    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+    return (Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json)
+}
+
+# ===================== Journal de operaciones (formatoOperacion 2) =====================
+
+function Save-OperationPhase($State, [string]$StatePath, [string]$Phase, [string]$Detail = "") {
+    $op = $State.operacionEnCurso
+    if ($null -eq $op) { throw "No hay operación en curso a la que asignar la fase '$Phase'." }
+    $op["fase"] = $Phase
+    $entry = [ordered]@{}
+    $entry["fase"] = $Phase
+    $entry["fechaUtc"] = Get-UtcStamp
+    if (-not [string]::IsNullOrWhiteSpace($Detail)) { $entry["detalle"] = $Detail }
+    $op["historialFases"] = @($op["historialFases"]) + @($entry)
+    Save-JsonFile -Path $StatePath -Object $State
+    Write-Host "  [journal] fase '$Phase' persistida." -ForegroundColor DarkCyan
+    Invoke-TestCrashPoint $Phase
+}
+
+function New-MoveStep([string]$Id, [string]$From, [string]$To) {
+    $s = [ordered]@{}
+    $s["id"] = $Id
+    $s["origen"] = $From
+    $s["destino"] = $To
+    $s["estado"] = "pendiente"
+    return $s
+}
+
+function Get-MoveStepStatus($Step) {
+    # 'hecho' o 'pendiente'. Para un paso iniciado (corte entre el renombrado y el registro) decide el sistema de archivos:
+    # Directory.Move es atómico, así que exactamente uno de origen/destino existe.
+    $estado = [string]$Step.estado
+    if ($estado -eq "hecho") { return "hecho" }
+    if ($estado -eq "pendiente" -or $estado -eq "deshecho") { return "pendiente" }
+    $srcExists = Test-Path -LiteralPath ([string]$Step.origen)
+    $dstExists = Test-Path -LiteralPath ([string]$Step.destino)
+    if (-not $srcExists -and $dstExists) { return "hecho" }
+    if ($srcExists -and -not $dstExists) { return "pendiente" }
+    throw "Estado de carpetas inconsistente en el paso '$($Step.id)' ($estado): origen '$($Step.origen)' existe=$srcExists, destino '$($Step.destino)' existe=$dstExists."
+}
+
+function Test-AllMovesDone($Op) {
+    foreach ($step in @($Op.pasos)) {
+        if ($null -eq $step) { continue }
+        if ((Get-MoveStepStatus $step) -ne "hecho") { return $false }
+    }
+    return $true
+}
+
+function Invoke-OperationMoves($State, [string]$StatePath) {
+    $op = $State.operacionEnCurso
+    foreach ($step in @($op.pasos)) {
+        if ($null -eq $step) { continue }
+        if ((Get-MoveStepStatus $step) -eq "hecho") {
+            if ([string]$step.estado -ne "hecho") { $step["estado"] = "hecho"; Save-JsonFile -Path $StatePath -Object $State }
+            continue
+        }
+        $step["estado"] = "iniciado"
+        Save-JsonFile -Path $StatePath -Object $State
+        Move-GymDirectoryAtomic ([string]$step.origen) ([string]$step.destino)
+        Invoke-TestCrashPoint ("renombrado:" + [string]$step.id)
+        $step["estado"] = "hecho"
+        Save-JsonFile -Path $StatePath -Object $State
+        Write-Host "  [OK] $(Split-Path -Leaf ([string]$step.origen)) -> $(Split-Path -Leaf ([string]$step.destino))" -ForegroundColor Green
+    }
+}
+
+function Undo-OperationMoves($State, [string]$StatePath) {
+    # Deshace en orden inverso los renombrados hechos. Cualquier fallo se propaga (nunca se ignora).
+    $op = $State.operacionEnCurso
+    $steps = @($op.pasos | Where-Object { $null -ne $_ })
+    for ($i = $steps.Count - 1; $i -ge 0; $i--) {
+        $step = $steps[$i]
+        if ((Get-MoveStepStatus $step) -ne "hecho") {
+            if ([string]$step.estado -ne "deshecho" -and [string]$step.estado -ne "pendiente") { $step["estado"] = "deshecho"; Save-JsonFile -Path $StatePath -Object $State }
+            continue
+        }
+        $src = [string]$step.origen
+        $dst = [string]$step.destino
+        if (-not (Test-Path -LiteralPath $dst) -or (Test-Path -LiteralPath $src)) {
+            throw "No se puede deshacer el paso '$($step.id)': se esperaba '$dst' presente y '$src' ausente."
+        }
+        $step["estado"] = "deshaciendo"
+        Save-JsonFile -Path $StatePath -Object $State
+        Move-GymDirectoryAtomic $dst $src
+        $step["estado"] = "deshecho"
+        Save-JsonFile -Path $StatePath -Object $State
+        Write-Host "  [OK] Deshecho: $(Split-Path -Leaf $dst) -> $(Split-Path -Leaf $src)" -ForegroundColor Green
+    }
+}
+
+function Get-AppRealVersion($Op, [string]$AppDir) {
+    # Versión que hay realmente en 'app', comparando sus binarios con los manifiestos de destino y de origen.
+    if (-not (Test-Path -LiteralPath $AppDir -PathType Container)) { return "ausente" }
+    $dest = Read-ManifestFile ([string]$Op.manifiestoDestino)
+    if ($null -ne $dest -and (Test-GymAppDirMatchesManifest -AppDir $AppDir -Manifest $dest)) { return "destino" }
+    $orig = Read-ManifestFile ([string]$Op.manifiestoOrigen)
+    if ($null -ne $orig -and (Test-GymAppDirMatchesManifest -AppDir $AppDir -Manifest $orig)) { return "origen" }
+    return "desconocida"
+}
+
+function Test-CleanupPathAllowed([string]$Path, [string]$InstallRootPath) {
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    $root = [System.IO.Path]::GetFullPath($InstallRootPath).TrimEnd('\')
+    $full = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
+    $parent = [System.IO.Path]::GetDirectoryName($full).TrimEnd('\')
+    $leaf = [System.IO.Path]::GetFileName($full)
+    if ($parent -ieq $root) {
+        return ($leaf -ieq "app.nueva" -or $leaf -ieq "app.restaurando" -or $leaf -ieq "app.anterior" -or $leaf -like "app.anterior.prev-*" -or $leaf -like "app.revertida-*")
+    }
+    return ($full -ieq (Join-Path $root "estado\operacion"))
+}
+
+function Invoke-PendingCleanup($State, [string]$StatePath, [string]$InstallRootPath) {
+    # Solo se ejecuta con la operación ya confirmada (operacionEnCurso vacía): nunca borra carpetas necesarias antes de confirmar.
+    if ($null -ne $State.operacionEnCurso) { return }
+    $pending = @($State.limpiezaPendiente | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+    if ($pending.Count -eq 0) { return }
+    $remaining = New-Object System.Collections.Generic.List[string]
+    foreach ($p in $pending) {
+        if (-not (Test-CleanupPathAllowed -Path $p -InstallRootPath $InstallRootPath)) {
+            Write-Warning "Se descarta de limpiezaPendiente una ruta no permitida: '$p'."
+            continue
+        }
+        if (-not (Test-Path -LiteralPath $p)) { continue }
+        try {
+            Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction Stop
+            Write-Host "  [OK] Limpieza tras confirmar: $p" -ForegroundColor DarkGray
+        } catch {
+            Write-Warning "No se pudo borrar '$p' (se reintentará en la próxima ejecución): $($_.Exception.Message)"
+            $remaining.Add([string]$p)
+        }
+    }
+    $State["limpiezaPendiente"] = @($remaining)
+    Save-JsonFile -Path $StatePath -Object $State
+}
+
+function Complete-Operation($State, [string]$StatePath, [string]$InstallRootPath, [string]$AppDir, [string]$Via) {
+    # Confirmación hacia delante: fija la versión activa y borra operacionEnCurso en UNA escritura; limpia después.
+    $op = $State.operacionEnCurso
+    $final = $op.estadoFinal
+    $realVersion = Get-AppRealVersion -Op $op -AppDir $AppDir
+    if ($realVersion -ne "destino") {
+        throw "No se puede confirmar la operación: 'app' contiene la versión '$realVersion' y no la de destino ($($op.versionDestino)) según su manifiesto."
+    }
+    $mActual = Join-Path $script:StateDir "manifest-actual.json"
+    $mAnterior = Join-Path $script:StateDir "manifest-anterior.json"
+    if (-not [string]::IsNullOrWhiteSpace([string]$final.manifiestoAnterior)) {
+        Copy-StateFile ([string]$final.manifiestoAnterior) $mAnterior
+    } elseif (Test-Path -LiteralPath $mAnterior) {
+        Remove-Item -LiteralPath $mAnterior -Force -ErrorAction Stop
+    }
+    Copy-StateFile ([string]$final.manifiestoActual) $mActual
+    # DACL y propietario (Administradores) en todo InstallRoot: incluye lo creado en esta ejecución (app, staging, estado)
+    [void](Set-GymInstallRootAcl -InstallRoot $InstallRootPath)
+
+    $actual = ConvertTo-OrderedMap $final.actual
+    $actual["huellaAplicacion"] = Get-AppFingerprint -AppDir $AppDir
+    $State.actual = $actual
+    $State.anterior = ConvertTo-OrderedMap $final.anterior
+    if ([bool]$final.cambiarRespaldoPrevio) { $State.respaldoPrevioMigracion = ConvertTo-OrderedMap $final.respaldoPrevioMigracion }
+    if ($null -ne $final.ultimoRespaldoSeguridadReversion) { $State["ultimoRespaldoSeguridadReversion"] = ConvertTo-OrderedMap $final.ultimoRespaldoSeguridadReversion }
+    $State["limpiezaPendiente"] = @(@($State.limpiezaPendiente) + @($op.limpiezaTrasConfirmar) | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | ForEach-Object { [string]$_ })
+    $tipo = [string]$op.tipo
+    $State.operacionEnCurso = $null
+    Add-History $State $tipo ([string]$op.versionDestino) "OK" ([string]$final.detalleHistorial)
+    if ($Via -eq "recuperacion") {
+        Add-History $State "recuperacion" ([string]$op.versionDestino) "OK" "Operación interrumpida ($tipo, fase '$($op.fase)') completada hacia delante: base y 'app' ya estaban en la versión de destino."
+    }
+    Save-JsonFile -Path $StatePath -Object $State
+    Write-Host "  [journal] Operación '$tipo' confirmada en la versión $($op.versionDestino)." -ForegroundColor DarkCyan
+    Invoke-PendingCleanup -State $State -StatePath $StatePath -InstallRootPath $InstallRootPath
+}
+
+function Undo-Operation($State, [string]$StatePath, [string]$InstallRootPath, [string]$AppDir, [string]$HistoryAction, [string]$HistoryResult, [string]$HistoryDetail) {
+    # Compensación hacia atrás: deshace renombrados, comprueba que 'app' es la versión de origen y restaura la base.
+    # Si algo falla, conserva operacionEnCurso ('compensacion_incompleta' + detalle) y lanza error para -RecoverOnly.
+    $op = $State.operacionEnCurso
+    if (-not $op.Contains("faseAlCompensar") -or [string]::IsNullOrWhiteSpace([string]$op.faseAlCompensar)) { $op["faseAlCompensar"] = [string]$op.fase }
+    Save-OperationPhase -State $State -StatePath $StatePath -Phase "compensando"
+    try {
+        Undo-OperationMoves -State $State -StatePath $StatePath
+        if ([bool]$op.habiaApp) {
+            if (-not (Test-Path -LiteralPath $AppDir -PathType Container)) {
+                throw "Tras deshacer los renombrados no existe la carpeta 'app' de la versión de origen ($($op.versionOrigen))."
+            }
+            $real = Get-AppRealVersion -Op $op -AppDir $AppDir
+            $origManifest = Read-ManifestFile ([string]$op.manifiestoOrigen)
+            if ($null -ne $origManifest -and $real -ne "origen" -and -not (Test-GymAppDirMatchesManifest -AppDir $AppDir -Manifest $origManifest)) {
+                throw "Tras deshacer los renombrados, 'app' no contiene la versión de origen ($($op.versionOrigen)) según su manifiesto (detectada: $real)."
+            }
+        }
+        if ([bool]$op.afectaSql) {
+            if ($null -ne $op.respaldoRecuperacion) {
+                Write-Host "  Restaurando la base [$($script:DatabaseName)] desde el respaldo registrado ($($op.respaldoRecuperacion.archivo))..." -ForegroundColor Yellow
+                Restore-DatabaseFromBackup -Backup $op.respaldoRecuperacion -AllowNonOnlineTarget
+            } elseif ([bool]$op.baseNueva) {
+                $info = Get-GymSqlInstanceInfo -ServerInstance $ServerInstance -Database $script:DatabaseName
+                if ($info.DatabaseExists -and ([string]$op.faseAlCompensar -in @("preparado", "migrando"))) {
+                    throw "La base [$($script:DatabaseName)] fue creada por esta instalación y puede haber quedado a medias (fase '$($op.faseAlCompensar)'); no se borra automáticamente. Compruébela y elimínela manualmente en '$ServerInstance' y repita con -RecoverOnly."
+                }
+            }
+        }
+    } catch {
+        $detail = $_.Exception.Message
+        $op["fase"] = "compensacion_incompleta"
+        $op["detalleError"] = $detail
+        $failEntry = [ordered]@{}
+        $failEntry["fase"] = "compensacion_incompleta"
+        $failEntry["fechaUtc"] = Get-UtcStamp
+        $failEntry["detalle"] = $detail
+        $op["historialFases"] = @($op["historialFases"]) + @($failEntry)
+        Save-JsonFile -Path $StatePath -Object $State
+        throw "Compensación incompleta: $detail. La operación pendiente se conserva en estado\instalacion.json (fase 'compensacion_incompleta'); corrija la causa y ejecute Install-Gym.ps1 -RecoverOnly."
+    }
+    $State["limpiezaPendiente"] = @(@($State.limpiezaPendiente) + @($op.limpiezaTrasDeshacer) | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | ForEach-Object { [string]$_ })
+    $State.operacionEnCurso = $null
+    Add-History $State $HistoryAction ([string]$op.versionOrigen) $HistoryResult $HistoryDetail
+    Save-JsonFile -Path $StatePath -Object $State
+    Write-Host "  [journal] Operación '$($op.tipo)' compensada; estado coherente en la versión de origen ($($op.versionOrigen))." -ForegroundColor DarkCyan
+    Invoke-PendingCleanup -State $State -StatePath $StatePath -InstallRootPath $InstallRootPath
+}
+
+function Invoke-PendingOperationRecovery($State, [string]$StatePath, [string]$InstallRootPath, [string]$AppDir) {
     $op = $State.operacionEnCurso
     if ($null -eq $op) { return $false }
 
-    Write-Step "Recuperación automática de operación interrumpida"
-    Write-Host "  Detectada operación pendiente: tipo=$($op.tipo), fase=$($op.fase), iniciada=$($op.iniciadaUtc)" -ForegroundColor Yellow
-
-    # 1. Recuperar carpetas si el intercambio quedó a medias
-    $revertedDir = if ($op.Contains("carpetaRevertida")) { [string]$op.carpetaRevertida } else { "" }
-    $prevSavedDir = if ($op.Contains("carpetaRespaldoAnterior")) { [string]$op.carpetaRespaldoAnterior } else { "" }
-    if (-not (Test-Path -LiteralPath $AppDir -PathType Container)) {
-        if (-not [string]::IsNullOrWhiteSpace($revertedDir) -and (Test-Path -LiteralPath $revertedDir -PathType Container)) {
-            Move-GymDirectoryAtomic $revertedDir $AppDir
-            Write-Host "  [OK] Carpeta app restaurada desde $revertedDir" -ForegroundColor Green
-        } elseif (($op.tipo -in @("actualizacion", "instalacion")) -and (Test-Path -LiteralPath $PreviousDir -PathType Container)) {
-            Move-GymDirectoryAtomic $PreviousDir $AppDir
-            Write-Host "  [OK] Carpeta app restaurada desde $PreviousDir" -ForegroundColor Green
-        }
+    Write-Step "Recuperación de operación interrumpida"
+    Write-Host "  Detectada operación pendiente: tipo=$($op.tipo), fase=$($op.fase), iniciada=$($op.iniciadaUtc), origen=$($op.versionOrigen), destino=$($op.versionDestino)" -ForegroundColor Yellow
+    if ([int]$op.formatoOperacion -ne $script:OperationFormat) {
+        throw "La operación pendiente tiene un formato de journal no soportado ($($op.formatoOperacion)); recupérela manualmente."
     }
-    if (-not (Test-Path -LiteralPath $PreviousDir -PathType Container) -and -not [string]::IsNullOrWhiteSpace($prevSavedDir) -and (Test-Path -LiteralPath $prevSavedDir -PathType Container)) {
-        Move-GymDirectoryAtomic $prevSavedDir $PreviousDir
-        Write-Host "  [OK] Carpeta app.anterior restaurada desde $prevSavedDir" -ForegroundColor Green
+    if ([bool]$op.afectaSql -and $SkipDatabase) {
+        throw "La operación pendiente ($($op.tipo), fase '$($op.fase)') afecta a la base [$($script:DatabaseName)]; con -SkipDatabase no se puede recuperar sin desalinear aplicación y base. Se conserva en estado\instalacion.json: ejecute -RecoverOnly sin -SkipDatabase."
     }
-    foreach ($tmpDir in @((Join-Path $InstallRootPath "app.nueva"), (Join-Path $InstallRootPath "app.restaurando"), $prevSavedDir, $revertedDir)) {
-        if (-not [string]::IsNullOrWhiteSpace($tmpDir) -and (Test-Path -LiteralPath $tmpDir -PathType Container)) {
-            Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
-        }
+    $phase = [string]$op.fase
+    $dbAtDestination = (-not [bool]$op.afectaSql) -or ($phase -in @("base_migrada", "base_restaurada", "activando_app", "app_activada"))
+    $compensating = $phase -in @("compensando", "compensacion_incompleta")
+    $movesDone = Test-AllMovesDone $op
+    $real = Get-AppRealVersion -Op $op -AppDir $AppDir
+    Write-Host "  Fase registrada: $phase; base en destino: $dbAtDestination; renombrados completos: $movesDone; versión real de 'app' (manifiesto): $real."
+    if (-not $compensating -and $dbAtDestination -and $movesDone -and $real -eq "destino") {
+        Write-Host "  Decisión: completar hacia delante (la base y 'app' ya están en $($op.versionDestino))." -ForegroundColor Yellow
+        Complete-Operation -State $State -StatePath $StatePath -InstallRootPath $InstallRootPath -AppDir $AppDir -Via "recuperacion"
+    } else {
+        Write-Host "  Decisión: volver al estado de origen ($($op.versionOrigen))." -ForegroundColor Yellow
+        Undo-Operation -State $State -StatePath $StatePath -InstallRootPath $InstallRootPath -AppDir $AppDir -HistoryAction "recuperacion" -HistoryResult "OK" `
+            -HistoryDetail "Recuperada operación interrumpida ($($op.tipo), fase '$phase') hacia la versión de origen $($op.versionOrigen); carpetas devueltas y base restaurada desde el respaldo registrado."
     }
-
-    # 2. Recuperar base de datos (re-restaurar respaldo registrado y volver a MULTI_USER)
-    $recBackup = if ($op.Contains("respaldoRecuperacion")) { $op.respaldoRecuperacion } else { $null }
-    if (-not $SkipDatabase -and $null -ne $recBackup) {
-        Write-Host "  Re-restaurando base [$($script:DatabaseName)] desde el respaldo registrado de recuperación ($($recBackup.archivo))..." -ForegroundColor Yellow
-        Restore-DatabaseFromBackup -Backup $recBackup -AllowNonOnlineTarget
-    } elseif (-not $SkipDatabase) {
-        # Aunque no hubiera respaldo registrado, asegurar que la base no quede en SINGLE_USER
-        $sqlInfo = Get-GymSqlInstanceInfo -ServerInstance $ServerInstance -Database $script:DatabaseName
-        if ($sqlInfo.DatabaseExists -and $sqlInfo.DatabaseStatus.Equals("ONLINE", [System.StringComparison]::OrdinalIgnoreCase) -and $sqlInfo.UserAccess.Equals("SINGLE_USER", [System.StringComparison]::OrdinalIgnoreCase)) {
-            [void](Invoke-GymSqlcmd -SqlcmdExe $script:SqlcmdExe -ServerInstance $ServerInstance -Database "master" -Query "ALTER DATABASE [$($script:DatabaseName)] SET MULTI_USER;" -Description "Devolver base a MULTI_USER")
-            Write-Host "  [OK] Base [$($script:DatabaseName)] devuelta a MULTI_USER." -ForegroundColor Green
-        }
-    }
-
-    # 3. Restaurar metadatos previos coherentes y limpiar operacionEnCurso
-    if ($op.tipo -in @("actualizacion", "instalacion") -and $op.Contains("respaldoPrevioOriginal")) {
-        $State.respaldoPrevioMigracion = $op.respaldoPrevioOriginal
-    }
-    $verLabel = if ($op.Contains("desdeVersion") -and -not [string]::IsNullOrWhiteSpace([string]$op.desdeVersion)) { [string]$op.desdeVersion } elseif ($null -ne $State.actual) { [string]$State.actual.version } else { "" }
-    $detail = "Recuperada operación interrumpida ($($op.tipo)/$($op.fase)); base re-restaurada y en MULTI_USER."
-    $State.operacionEnCurso = $null
-    Add-History $State "recuperacion" $verLabel "OK" $detail
-    Save-JsonFile -Path $StatePath -Object $State
-
-    if (Test-Path -LiteralPath $AppDir -PathType Container) {
-        [void](Set-GymInstallRootAcl -InstallRoot $InstallRootPath -ResetSubPathOnly $AppDir)
-    }
-    Write-Host "  [OK] Recuperación completada; estado coherente en versión '$verLabel'." -ForegroundColor Green
+    Write-Host "  [OK] Recuperación completada." -ForegroundColor Green
     return $true
 }
+
+function New-Operation([string]$Tipo, [string]$FromVersion, [string]$ToVersion, [bool]$AffectsSql, [bool]$HadApp, $SqlInfo) {
+    $op = [ordered]@{}
+    $op["formatoOperacion"] = $script:OperationFormat
+    $op["tipo"] = $Tipo
+    $op["fase"] = "nueva"
+    $op["iniciadaUtc"] = Get-UtcStamp
+    $op["versionOrigen"] = $FromVersion
+    $op["versionDestino"] = $ToVersion
+    $op["afectaSql"] = $AffectsSql
+    $op["baseNueva"] = $false
+    $op["habiaApp"] = $HadApp
+    $op["servidorSql"] = $ServerInstance
+    $op["serverName"] = $(if ($null -ne $SqlInfo) { [string]$SqlInfo.ServerName } else { "" })
+    $op["databaseName"] = $script:DatabaseName
+    $op["respaldoRecuperacion"] = $null
+    $op["manifiestoOrigen"] = ""
+    $op["manifiestoDestino"] = ""
+    $op["pasos"] = @()
+    $op["estadoFinal"] = $null
+    $op["limpiezaTrasConfirmar"] = @()
+    $op["limpiezaTrasDeshacer"] = @()
+    $op["historialFases"] = @()
+    return $op
+}
+
+function Initialize-OperationManifests($Op, [string]$OriginManifestPath, [string]$DestinationManifestPath) {
+    $opDir = Join-Path $script:StateDir "operacion"
+    if (Test-Path -LiteralPath $opDir) { Remove-Item -LiteralPath $opDir -Recurse -Force -ErrorAction Stop }
+    New-Item -ItemType Directory -Path $opDir -Force | Out-Null
+    if (-not [string]::IsNullOrWhiteSpace($OriginManifestPath) -and (Test-Path -LiteralPath $OriginManifestPath -PathType Leaf)) {
+        $o = Join-Path $opDir "manifest-origen.json"
+        Copy-StateFile $OriginManifestPath $o
+        $Op["manifiestoOrigen"] = $o
+    }
+    if (-not (Test-Path -LiteralPath $DestinationManifestPath -PathType Leaf)) {
+        throw "No existe el manifiesto de la versión de destino ('$DestinationManifestPath'); sin él no se puede comprobar qué versión hay realmente en 'app'. Operación cancelada sin cambios."
+    }
+    $d = Join-Path $opDir "manifest-destino.json"
+    Copy-StateFile $DestinationManifestPath $d
+    $Op["manifiestoDestino"] = $d
+    return $opDir
+}
+
 
 # =====================================================================
 function Invoke-GymInstallMain {
@@ -622,8 +865,10 @@ function Invoke-GymInstallMain {
         return $Default
     }
     $InstallRoot = Resolve-Setting $InstallRoot "InstallRoot" (Join-Path $env:ProgramFiles "SistemaGimnasio")
-    $ServerInstance = Resolve-Setting $ServerInstance "ServerInstance" ".\SQLEXPRESS01"
-    $BackupDirectory = Resolve-Setting $BackupDirectory "BackupDirectory" ""
+    $script:ServerInstance = Resolve-Setting $ServerInstance "ServerInstance" ".\SQLEXPRESS01"
+    $ServerInstance = $script:ServerInstance
+    $script:BackupDirectory = Resolve-Setting $BackupDirectory "BackupDirectory" ""
+    $BackupDirectory = $script:BackupDirectory
     $AppSqlUser = Resolve-Setting $AppSqlUser "AppSqlUser" ""
     $VendorSdkPath = Resolve-Setting $VendorSdkPath "VendorSdkPath" ""
     if (@($BackupAllowedPrincipals).Count -eq 0 -and $envConfig.ContainsKey("BackupAllowedPrincipals")) {
@@ -635,8 +880,41 @@ function Invoke-GymInstallMain {
         }
     }
 
+    # ================= VERIFICACIÓN DEL PAQUETE (ANTES DE CUALQUIER CAMBIO EN EL PUESTO) =================
+    # .sha256 publicado + manifiesto leídos dentro del .zip sin extraer: sin carpetas nuevas, sin ACL, sin recuperación ni RESTORE.
+    $isInstallMode = -not ($Rollback -or $RecoverOnly -or $DiagnoseOnly)
+    $pkg = $null
+    if ($isInstallMode) {
+        if ([string]::IsNullOrWhiteSpace($PackagePath)) {
+            $candidate = Split-Path -Parent $PSScriptRoot
+            if (Test-Path -LiteralPath (Join-Path $candidate "manifest.json")) { $PackagePath = $candidate } else { throw "Indique -PackagePath (paquete .zip o directorio extraído)." }
+        }
+        Write-Step "Verificación del paquete (antes de modificar el puesto)"
+        $resolvedPackagePath = (Resolve-Path -LiteralPath $PackagePath).Path
+        $pkg = [ordered]@{ Path = $resolvedPackagePath; IsZip = $false; Sha256 = ""; Manifest = $null; ManifestSha256 = "" }
+        if (Test-Path -LiteralPath $resolvedPackagePath -PathType Leaf) {
+            $zipCheck = Test-GymZipPackage -ZipPath $resolvedPackagePath
+            Write-Host "  [OK] Archivo .sha256 del paquete verificado: $($zipCheck.Sha256)" -ForegroundColor Green
+            if (@($zipCheck.Problems).Count -gt 0) {
+                throw ("Paquete alterado o incompleto; instalación cancelada sin cambios:`n  - " + (@($zipCheck.Problems) -join "`n  - "))
+            }
+            $pkg.IsZip = $true
+            $pkg.Sha256 = $zipCheck.Sha256
+            $pkg.Manifest = $zipCheck.Manifest
+            $pkg.ManifestSha256 = $zipCheck.ManifestSha256
+        } else {
+            $pkg.Manifest = Read-GymManifest -PackageRoot $resolvedPackagePath
+            $dirProblems = Test-GymPackageIntegrity -PackageRoot $resolvedPackagePath -Manifest $pkg.Manifest
+            if ($dirProblems.Count -gt 0) {
+                throw ("Paquete alterado o incompleto; instalación cancelada sin cambios:`n  - " + ($dirProblems -join "`n  - "))
+            }
+            $pkg.ManifestSha256 = Get-GymFileSha256 -Path (Join-Path $resolvedPackagePath "manifest.json")
+        }
+        Write-Host "  [OK] Integridad SHA-256 verificada (-Force): $(@($pkg.Manifest.archivos).Count) archivos; versión $($pkg.Manifest.version) ($($pkg.Manifest.arquitectura.ensambladoPrincipal))." -ForegroundColor Green
+    }
+
     if (-not (Test-Path -LiteralPath $InstallRoot)) {
-        if ($DiagnoseOnly) { throw "No existe la carpeta de instalación '$InstallRoot'." }
+        if (-not $isInstallMode) { throw "No existe la carpeta de instalación '$InstallRoot'." }
         New-Item -ItemType Directory -Path $InstallRoot -Force | Out-Null
     }
     $InstallRoot = (Resolve-Path -LiteralPath $InstallRoot).Path
@@ -648,17 +926,27 @@ function Invoke-GymInstallMain {
     $script:WorkDir = Join-Path $InstallRoot "staging"
     if (-not $DiagnoseOnly) {
         foreach ($d in @($script:StateDir, $logsDir, $script:WorkDir)) { if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null } }
-        # Asegurar ACL NTFS restringida en InstallRoot (app, estado, logs, staging) antes de operar. Falla cerrada si no se puede asegurar.
+        # ACL NTFS restringida (propietario Administradores en todo el árbol). Falla cerrada si no se puede asegurar.
         $aclCheck = Test-GymInstallRootAcl -InstallRoot $InstallRoot
         if (-not $aclCheck.Compliant) {
             [void](Set-GymInstallRootAcl -InstallRoot $InstallRoot)
-            Write-Host "  [ACL OK] ACL restringida aplicada y verificada en $InstallRoot (SYSTEM/Administradores escriben; usuarios solo lectura/ejecución)." -ForegroundColor Green
+            Write-Host "  [ACL OK] ACL restringida aplicada y verificada en $InstallRoot (propietario Administradores; SYSTEM/Administradores escriben; usuarios solo lectura/ejecución)." -ForegroundColor Green
         }
     }
 
     $stamp = (Get-Date).ToUniversalTime().ToString("yyyyMMdd_HHmmss")
     if (Test-Path -LiteralPath $logsDir -PathType Container) {
-        try { Start-Transcript -LiteralPath (Join-Path $logsDir "install-$stamp.log") -Append | Out-Null; $script:TranscriptStarted = $true } catch { $script:TranscriptStarted = $false }
+        $logFile = Join-Path $logsDir "install-$stamp-$PID.log"
+        try {
+            Start-Transcript -LiteralPath $logFile -Append | Out-Null
+            $script:TranscriptStarted = $true
+            $script:TranscriptPath = $logFile
+        } catch {
+            Write-Warning "No se pudo iniciar la transcripción en '$logFile': $($_.Exception.Message)"
+        }
+        if ($script:TranscriptStarted) {
+            Set-GymOwnerAdministrators -Path $logFile
+        }
     }
 
     $state = Get-InstallState -StatePath $statePath
@@ -671,30 +959,26 @@ function Invoke-GymInstallMain {
     # ================= DIAGNÓSTICO =================
     if ($DiagnoseOnly) {
         if (-not (Test-Path -LiteralPath $appDir)) { throw "No hay instalación activa en $appDir." }
-        $manifest = $null
-        $installedManifest = Join-Path $script:StateDir "manifest-actual.json"
-        if (Test-Path -LiteralPath $installedManifest) { $manifest = Get-Content -LiteralPath $installedManifest -Raw -Encoding UTF8 | ConvertFrom-Json }
+        $manifest = Read-ManifestFile (Join-Path $script:StateDir "manifest-actual.json")
         $diag = Write-PuestoRecord -AppDir $appDir -Manifest $manifest -Action "diagnostico" -State $state -InstallRootPath $InstallRoot
         if ($diag.errores -gt 0) { $script:ExitCode = 2 }
         return
     }
 
-    # ================= RECUPERACIÓN AUTOMÁTICA DE OPERACIÓN INTERRUMPIDA =================
+    # ================= RECUPERACIÓN DE OPERACIÓN INTERRUMPIDA Y LIMPIEZA PENDIENTE =================
+    $recovered = $false
     if ($null -ne $state.operacionEnCurso) {
-        [void](Invoke-PendingOperationRecovery -State $state -StatePath $statePath -InstallRootPath $InstallRoot -AppDir $appDir -PreviousDir $previousDir)
+        $recovered = Invoke-PendingOperationRecovery -State $state -StatePath $statePath -InstallRootPath $InstallRoot -AppDir $appDir
         $state = Get-InstallState -StatePath $statePath
-        if ($RecoverOnly) {
-            if (Test-Path -LiteralPath $appDir -PathType Container) {
-                $manifest = $null
-                $mPath = Join-Path $script:StateDir "manifest-actual.json"
-                if (Test-Path -LiteralPath $mPath) { $manifest = Get-Content -LiteralPath $mPath -Raw -Encoding UTF8 | ConvertFrom-Json }
-                $diag = Write-PuestoRecord -AppDir $appDir -Manifest $manifest -Action "recuperacion" -State $state -InstallRootPath $InstallRoot
-                if ($diag.errores -gt 0) { $script:ExitCode = 2 }
-            }
-            return
+    }
+    Invoke-PendingCleanup -State $state -StatePath $statePath -InstallRootPath $InstallRoot
+    if ($RecoverOnly) {
+        if (-not $recovered) { Write-Host "  No hay operaciones interrumpidas pendientes de recuperación." -ForegroundColor Green }
+        if ($recovered -and (Test-Path -LiteralPath $appDir -PathType Container)) {
+            $manifest = Read-ManifestFile (Join-Path $script:StateDir "manifest-actual.json")
+            $diag = Write-PuestoRecord -AppDir $appDir -Manifest $manifest -Action "recuperacion" -State $state -InstallRootPath $InstallRoot
+            if ($diag.errores -gt 0) { $script:ExitCode = 2 }
         }
-    } elseif ($RecoverOnly) {
-        Write-Host "  No hay operaciones interrumpidas pendientes de recuperación." -ForegroundColor Green
         return
     }
 
@@ -719,131 +1003,97 @@ function Invoke-GymInstallMain {
             if ((Test-GymIsRemoteSqlInstance -ServerInstance $ServerInstance) -and -not [string]::IsNullOrWhiteSpace($BackupDirectory) -and -not (Test-GymUncPath -Path $BackupDirectory)) {
                 throw "En modo red (instancia remota '$ServerInstance'), -BackupDirectory debe ser una ruta UNC compartida (\\servidor\recurso\...) accesible por el servicio SQL Server y por este puesto. Ruta local rechazada: '$BackupDirectory'."
             }
-            # Validar existencia, SHA-256, identidad (RESTORE HEADERONLY), archivo compartido y VERIFYONLY ANTES de tomar respaldo de seguridad
             $sqlInfo = Get-GymSqlInstanceInfo -ServerInstance $ServerInstance -Database $script:DatabaseName
             if (-not $sqlInfo.DatabaseExists) {
                 throw "La base [$($script:DatabaseName)] no existe en '$ServerInstance'; reversión cancelada."
             }
+            # La conexión conservada (la de la app activa) debe apuntar a la instancia y base que se van a restaurar
+            Assert-AppConnectionMatchesTarget -AppDir $appDir -SqlInfo $sqlInfo -Operation "reversión"
             [void](Assert-BackupDirectoryReady -SqlInfo $sqlInfo -Reason "revertir de $fromVersion a $toVersion" -CheckSharedAccess)
-            Assert-BackupMatchesTarget -Backup $backup -SqlInfo $sqlInfo
-            Test-BackupVerifyOnly -BackupFile ([string]$backup.archivo)
-            Write-Host "  [OK] Respaldo previo verificado (existencia, SHA-256, RESTORE HEADERONLY/VERIFYONLY e identidad de instancia/base)." -ForegroundColor Green
+            # Existencia, SHA-256 completo, identidad RESTORE HEADERONLY, VERIFYONLY WITH CHECKSUM ANTES del respaldo de seguridad
+            Assert-GymBackupMatchesTarget -Backup $backup -SqlInfo $sqlInfo -ServerInstance $ServerInstance -DatabaseName $script:DatabaseName
+            Write-Host "  [OK] Respaldo previo verificado (existencia, SHA-256 completo, RESTORE HEADERONLY/VERIFYONLY e identidad de instancia/base)." -ForegroundColor Green
         }
 
-        # 2. Preparar carpeta staging de reversión (app.restaurando) con connectionStrings vigentes ANTES de tocar la base
+        # 2. Preparar app.restaurando con connectionStrings vigentes ANTES de tocar la base
         $stagingRestoreDir = Join-Path $InstallRoot "app.restaurando"
-        if (Test-Path -LiteralPath $stagingRestoreDir) { Remove-Item -LiteralPath $stagingRestoreDir -Recurse -Force }
+        if (Test-Path -LiteralPath $stagingRestoreDir) { Remove-Item -LiteralPath $stagingRestoreDir -Recurse -Force -ErrorAction Stop }
         Copy-Item -LiteralPath $previousDir -Destination $stagingRestoreDir -Recurse
         [void](Preserve-ConnectionStringsFromActiveApp -SourceAppDir $appDir -TargetAppDir $stagingRestoreDir)
-
-        # 3. Respaldo de seguridad (sin retención) + persistencia ANTES de restaurar + restauración
-        $safety = $null
         $revertedDir = Join-Path $InstallRoot ("app.revertida-" + ($fromVersion -replace '[^0-9A-Za-z.\-]', '_') + "-" + $stamp)
+
+        # 3. Journal: preparado (respaldo de seguridad persistido ANTES de RESTORE)
+        $opPersisted = $false
+        $opDir = ""
+        try {
+            $op = New-Operation -Tipo "reversion" -FromVersion $fromVersion -ToVersion $toVersion -AffectsSql (-not $SkipDatabase) -HadApp $true -SqlInfo $sqlInfo
+            $opDir = Initialize-OperationManifests -Op $op -OriginManifestPath (Join-Path $script:StateDir "manifest-actual.json") -DestinationManifestPath (Join-Path $script:StateDir "manifest-anterior.json")
+            $op["pasos"] = @(
+                (New-MoveStep "app_a_revertida" $appDir $revertedDir),
+                (New-MoveStep "restaurando_a_app" $stagingRestoreDir $appDir)
+            )
+            $final = [ordered]@{}
+            $newActual = ConvertTo-OrderedMap $state.anterior
+            $newActual["reactivadaUtc"] = Get-UtcStamp
+            $final["actual"] = $newActual
+            $final["anterior"] = $null
+            $final["cambiarRespaldoPrevio"] = (-not $SkipDatabase)
+            $final["respaldoPrevioMigracion"] = $null
+            $final["ultimoRespaldoSeguridadReversion"] = $null
+            $final["manifiestoActual"] = [string]$op.manifiestoDestino
+            $final["manifiestoAnterior"] = ""
+            $final["detalleHistorial"] = "Desde $fromVersion; base restaurada: $(-not $SkipDatabase)"
+            $op["estadoFinal"] = $final
+            $op["limpiezaTrasConfirmar"] = @($revertedDir, $previousDir, $opDir)
+            $op["limpiezaTrasDeshacer"] = @($stagingRestoreDir, $opDir)
+            if (-not $SkipDatabase) {
+                $safety = Invoke-PreMigrationBackup -Reason "revertir de $fromVersion a $toVersion (respaldo de seguridad del estado actual)" -SqlInfo $sqlInfo
+                $op["respaldoRecuperacion"] = $safety
+                $op["respaldoObjetivo"] = $backup
+                $final["ultimoRespaldoSeguridadReversion"] = $safety
+                $state["ultimoRespaldoSeguridadReversion"] = $safety
+            }
+            $state.operacionEnCurso = $op
+            $opPersisted = $true
+            Save-OperationPhase -State $state -StatePath $statePath -Phase "preparado"
+        } catch {
+            if (-not $opPersisted) {
+                Remove-Item -LiteralPath $stagingRestoreDir -Recurse -Force -ErrorAction SilentlyContinue
+                if (-not [string]::IsNullOrWhiteSpace($opDir)) { Remove-Item -LiteralPath $opDir -Recurse -Force -ErrorAction SilentlyContinue }
+            }
+            throw
+        }
+
+        # 4. Restaurar la base
         if (-not $SkipDatabase) {
-            $safety = Invoke-PreMigrationBackup -Reason "revertir de $fromVersion a $toVersion (respaldo de seguridad del estado actual)" -SqlInfo $sqlInfo
-
-            # Persistir respaldo de seguridad y operacionEnCurso ANTES de ejecutar RESTORE
-            $op = [ordered]@{}
-            $op["tipo"] = "reversion"
-            $op["fase"] = "restaurando_base"
-            $op["iniciadaUtc"] = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-            $op["desdeVersion"] = $fromVersion
-            $op["haciaVersion"] = $toVersion
-            $op["servidorSql"] = $ServerInstance
-            $op["serverName"] = $sqlInfo.ServerName
-            $op["databaseName"] = $script:DatabaseName
-            $op["respaldoRecuperacion"] = $safety
-            $op["respaldoSeguridad"] = $safety
-            $op["respaldoObjetivo"] = $backup
-            $op["carpetaRevertida"] = $revertedDir
-            $state["ultimoRespaldoSeguridadReversion"] = $safety
-            $state["operacionEnCurso"] = $op
-            Save-JsonFile -Path $statePath -Object $state
-
             try {
+                Save-OperationPhase -State $state -StatePath $statePath -Phase "restaurando_base"
                 Restore-DatabaseFromBackup -Backup $backup
+                Save-OperationPhase -State $state -StatePath $statePath -Phase "base_restaurada"
             } catch {
                 $restoreErr = $_.Exception.Message
-                Remove-Item -LiteralPath $stagingRestoreDir -Recurse -Force -ErrorAction SilentlyContinue
                 Write-Host "  [ERROR] Falló la restauración de base durante -Rollback: $restoreErr" -ForegroundColor Red
-                Write-Host "  Intentando compensar restaurando el respaldo de seguridad ($($safety.archivo))..." -ForegroundColor Yellow
-                try {
-                    $state.operacionEnCurso["fase"] = "compensando"
-                    Save-JsonFile -Path $statePath -Object $state
-                    Restore-DatabaseFromBackup -Backup $safety -AllowNonOnlineTarget
-                    $state.operacionEnCurso = $null
-                    Add-History $state "reversion" $toVersion "FALLO" "Fallo al restaurar base; compensada desde respaldo de seguridad. Detalle: $restoreErr"
-                    Save-JsonFile -Path $statePath -Object $state
-                } catch {
-                    # Dejar operacionEnCurso persistido para que el siguiente arranque recupere
-                    throw "La restauración falló y la compensación automática también falló ($($_.Exception.Message)). Ejecute Install-Gym.ps1 -RecoverOnly para recuperar. Error original: $restoreErr"
-                }
+                Undo-Operation -State $state -StatePath $statePath -InstallRootPath $InstallRoot -AppDir $appDir -HistoryAction "reversion" -HistoryResult "FALLO" -HistoryDetail "Fallo al restaurar base; compensada desde respaldo de seguridad. Detalle: $restoreErr"
                 throw "Reversión cancelada por error al restaurar la base; el estado previo ($fromVersion) fue compensado. Detalle: $restoreErr"
             }
         }
 
-        # 4. Activación de carpetas con compensación ante fallo (p. ej. archivo bloqueado)
-        if ($null -ne $state.operacionEnCurso) {
-            $state.operacionEnCurso["fase"] = "activando_app"
-            Save-JsonFile -Path $statePath -Object $state
-        }
-        $movedActiveToReverted = $false
-        $movedStagingToActive = $false
+        # 5. Activación de carpetas (cada renombrado registrado) con compensación
         try {
-            Move-GymDirectoryAtomic $appDir $revertedDir
-            $movedActiveToReverted = $true
-            Move-GymDirectoryAtomic $stagingRestoreDir $appDir
-            $movedStagingToActive = $true
+            Save-OperationPhase -State $state -StatePath $statePath -Phase "activando_app"
+            Invoke-OperationMoves -State $state -StatePath $statePath
+            Save-OperationPhase -State $state -StatePath $statePath -Phase "app_activada"
         } catch {
             $actErr = $_.Exception.Message
             Write-Host "  [ERROR] Falló la activación de carpetas durante -Rollback: $actErr" -ForegroundColor Red
             Write-Host "  Compensando carpetas y base de datos para mantener la versión $fromVersion coherente..." -ForegroundColor Yellow
-            if ($null -ne $state.operacionEnCurso) {
-                $state.operacionEnCurso["fase"] = "compensando"
-                Save-JsonFile -Path $statePath -Object $state
-            }
-            if ($movedStagingToActive -and (Test-Path -LiteralPath $appDir)) {
-                Remove-Item -LiteralPath $appDir -Recurse -Force -ErrorAction SilentlyContinue
-            }
-            if ($movedActiveToReverted -and (Test-Path -LiteralPath $revertedDir) -and -not (Test-Path -LiteralPath $appDir)) {
-                try { Move-GymDirectoryAtomic $revertedDir $appDir } catch { }
-            }
-            if (Test-Path -LiteralPath $stagingRestoreDir) {
-                Remove-Item -LiteralPath $stagingRestoreDir -Recurse -Force -ErrorAction SilentlyContinue
-            }
-            if (-not $SkipDatabase -and $null -ne $safety) {
-                Restore-DatabaseFromBackup -Backup $safety -AllowNonOnlineTarget
-            }
-            $state.operacionEnCurso = $null
-            Add-History $state "reversion" $toVersion "FALLO" "Fallo al activar carpetas; app y base compensadas a $fromVersion. Detalle: $actErr"
-            Save-JsonFile -Path $statePath -Object $state
+            Undo-Operation -State $state -StatePath $statePath -InstallRootPath $InstallRoot -AppDir $appDir -HistoryAction "reversion" -HistoryResult "FALLO" -HistoryDetail "Fallo al activar carpetas; app y base compensadas a $fromVersion. Detalle: $actErr"
             throw "Reversión fallida al activar archivos; se compensaron carpetas y base de datos al estado previo ($fromVersion). Detalle: $actErr"
         }
 
-        # 5. Consolidar estado final tras activación exitosa
-        Remove-Item -LiteralPath $revertedDir -Recurse -Force -ErrorAction SilentlyContinue
-        Remove-Item -LiteralPath $previousDir -Recurse -Force -ErrorAction SilentlyContinue
-        $prevManifest = Join-Path $script:StateDir "manifest-anterior.json"
-        if (Test-Path -LiteralPath $prevManifest) {
-            Copy-Item -LiteralPath $prevManifest -Destination (Join-Path $script:StateDir "manifest-actual.json") -Force
-            Remove-Item -LiteralPath $prevManifest -Force
-        }
-        [void](Set-GymInstallRootAcl -InstallRoot $InstallRoot -ResetSubPathOnly $appDir)
-
-        $state.actual = $state.anterior
-        $state.actual["reactivadaUtc"] = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-        $state.anterior = $null
-        if (-not $SkipDatabase) {
-            $state.respaldoPrevioMigracion = $null
-            $state["ultimoRespaldoSeguridadReversion"] = $safety
-        }
-        $state.operacionEnCurso = $null
-        Add-History $state "reversion" $toVersion "OK" ("Desde $fromVersion; base restaurada: " + (-not $SkipDatabase))
-        Save-JsonFile -Path $statePath -Object $state
-
-        $manifest = $null
-        $mPath = Join-Path $script:StateDir "manifest-actual.json"
-        if (Test-Path -LiteralPath $mPath) { $manifest = Get-Content -LiteralPath $mPath -Raw -Encoding UTF8 | ConvertFrom-Json }
+        # 6. Confirmar (y solo después borrar app.revertida y app.anterior)
+        Complete-Operation -State $state -StatePath $statePath -InstallRootPath $InstallRoot -AppDir $appDir -Via "normal"
+        $manifest = Read-ManifestFile (Join-Path $script:StateDir "manifest-actual.json")
         $diag = Write-PuestoRecord -AppDir $appDir -Manifest $manifest -Action "reversion" -State $state -InstallRootPath $InstallRoot
         Write-Host "`n[OK] Reversión completada: versión activa $toVersion." -ForegroundColor Green
         if ($diag.errores -gt 0) { $script:ExitCode = 2 }
@@ -851,28 +1101,25 @@ function Invoke-GymInstallMain {
     }
 
     # ================= INSTALACIÓN / ACTUALIZACIÓN =================
-    if ([string]::IsNullOrWhiteSpace($PackagePath)) {
-        $candidate = Split-Path -Parent $PSScriptRoot
-        if (Test-Path -LiteralPath (Join-Path $candidate "manifest.json")) { $PackagePath = $candidate } else { throw "Indique -PackagePath (paquete .zip o directorio extraído)." }
+    $manifest = $pkg.Manifest
+    $packageHash = $pkg.Sha256
+    $packageRoot = $pkg.Path
+    $extracted = $false
+    if ($pkg.IsZip) {
+        $packageRoot = Expand-GymPackage -PackagePath $pkg.Path -StagingRoot $script:WorkDir
+        $extracted = $true
     }
-    Write-Step "Verificación del paquete"
-    $resolvedPackagePath = (Resolve-Path -LiteralPath $PackagePath).Path
-    $packageHash = ""
-    if (Test-Path -LiteralPath $resolvedPackagePath -PathType Leaf) {
-        # Verificar .sha256 publicado del ZIP antes de extraer nada
-        $packageHash = Confirm-GymZipSha256 -ZipPath $resolvedPackagePath
-        Write-Host "  [OK] Archivo .sha256 del paquete verificado: $packageHash" -ForegroundColor Green
-    }
-    $packageRoot = Expand-GymPackage -PackagePath $resolvedPackagePath -StagingRoot $script:WorkDir
-    $extracted = -not ($resolvedPackagePath -eq $packageRoot)
     try {
-        $manifest = Read-GymManifest -PackageRoot $packageRoot
+        # El contenido extraído debe ser exactamente el verificado al inicio (mismo manifest.json y mismos archivos)
+        $extractedManifestSha = Get-GymFileSha256 -Path (Join-Path $packageRoot "manifest.json")
+        if ($extractedManifestSha -ne $pkg.ManifestSha256) {
+            throw "El manifest.json extraído no coincide con el verificado al inicio; instalación cancelada sin cambios."
+        }
         $problems = Test-GymPackageIntegrity -PackageRoot $packageRoot -Manifest $manifest
         if ($problems.Count -gt 0) {
-            throw ("Paquete alterado o incompleto; instalación cancelada sin cambios:`n  - " + ($problems -join "`n  - "))
+            throw ("Paquete alterado tras la verificación inicial; instalación cancelada sin cambios:`n  - " + ($problems -join "`n  - "))
         }
         $newVersion = [string]$manifest.version
-        Write-Host "  [OK] Integridad SHA-256 verificada (-Force): $(@($manifest.archivos).Count) archivos; versión $newVersion ($($manifest.arquitectura.ensambladoPrincipal))." -ForegroundColor Green
 
         $isUpdate = ($null -ne $state.actual) -and (Test-Path -LiteralPath $appDir -PathType Container)
         if ($isUpdate -and [string]$state.actual.version -eq $newVersion -and -not $Force) {
@@ -880,23 +1127,22 @@ function Invoke-GymInstallMain {
             return
         }
         $action = if ($isUpdate) { "actualizacion" } else { "instalacion" }
-        Write-Host "  Operación: $action $(if ($isUpdate) { "desde $($state.actual.version) " })a $newVersion"
+        $fromVersion = if ($isUpdate) { [string]$state.actual.version } else { "" }
+        Write-Host "  Operación: $action $(if ($isUpdate) { "desde $fromVersion " })a $newVersion"
 
         # --- Prerrequisitos ---
         Write-Step "Prerrequisitos"
         $netRelease = Get-GymNetFrameworkRelease
         if ($netRelease -lt 528040) { throw ".NET Framework 4.8 no está instalado (Release $netRelease). Instálelo antes de continuar." }
         Write-Host "  [OK] .NET Framework 4.8 (Release $netRelease)" -ForegroundColor Green
+        if ($isUpdate) { Assert-NoRunningGymProcesses -AppDir $appDir }
 
-        if ($isUpdate) {
-            Assert-NoRunningGymProcesses -AppDir $appDir
-        }
-
-        # --- Preparar nueva carpeta de aplicación y validar SDK/config ANTES de tocar la base ---
+        # --- Preparar app.nueva y validar SDK/config/SQL ANTES de tocar la base ---
         Write-Step "Preparación de la aplicación"
         $newAppDir = Join-Path $InstallRoot "app.nueva"
-        if (Test-Path -LiteralPath $newAppDir) { Remove-Item -LiteralPath $newAppDir -Recurse -Force }
+        if (Test-Path -LiteralPath $newAppDir) { Remove-Item -LiteralPath $newAppDir -Recurse -Force -ErrorAction Stop }
         Copy-Item -LiteralPath (Join-Path $packageRoot "app") -Destination $newAppDir -Recurse
+        $sqlInfo = $null
         try {
             $sdkSources = @($VendorSdkPath)
             if ($isUpdate) { $sdkSources += $appDir }
@@ -913,7 +1159,7 @@ function Invoke-GymInstallMain {
             }
 
             # Configuración: conservar connectionStrings (cifrada verbatim o texto plano) en actualización;
-            # en instalación nueva, escribir autenticación integrada contra ServerInstance.
+            # en instalación nueva, escribir autenticación integrada contra ServerInstance (coherente por construcción).
             $preservedSec = $null
             if ($isUpdate) {
                 $preservedSec = Preserve-ConnectionStringsFromActiveApp -SourceAppDir $appDir -TargetAppDir $newAppDir
@@ -927,23 +1173,24 @@ function Invoke-GymInstallMain {
                 }
             }
 
-            # Validación temprana de SQL / modo red / alineación de instancia ANTES de modificar nada en SQL
-            $sqlInfo = $null
+            # Validación temprana de SQL / modo red / coherencia app-instancia ANTES de modificar nada en SQL
             if (-not $SkipDatabase) {
                 $isRemotePre = Test-GymIsRemoteSqlInstance -ServerInstance $ServerInstance
                 if ($isRemotePre -and -not [string]::IsNullOrWhiteSpace($BackupDirectory) -and -not (Test-GymUncPath -Path $BackupDirectory)) {
                     throw "En modo red (instancia remota '$ServerInstance'), -BackupDirectory debe ser una ruta UNC compartida (\\servidor\recurso\...) accesible por el servicio SQL Server y por este puesto. Ruta local rechazada: '$BackupDirectory'."
                 }
                 $sqlInfo = Get-GymSqlInstanceInfo -ServerInstance $ServerInstance -Database $script:DatabaseName
+                if ($isUpdate) {
+                    # Siempre (también con -InitializeDatabase y base inexistente en el destino): la app conservada y la
+                    # instancia que se va a migrar/inicializar deben ser la misma.
+                    Assert-AppConnectionMatchesTarget -AppDir $appDir -SqlInfo $sqlInfo -Operation "actualización"
+                }
                 if (-not $sqlInfo.DatabaseExists -and -not $InitializeDatabase) {
                     throw "La base [$($script:DatabaseName)] no existe en $ServerInstance. Use -InitializeDatabase para crearla desde database\SistemaGimnasio.sql (verifique la instancia)."
                 }
                 if ($sqlInfo.DatabaseExists) {
                     if (-not $sqlInfo.DatabaseStatus.Equals("ONLINE", [System.StringComparison]::OrdinalIgnoreCase)) {
                         throw "La base [$($script:DatabaseName)] en '$($sqlInfo.ServerName)' está en estado '$($sqlInfo.DatabaseStatus)' (se requiere ONLINE). Si hubo una operación interrumpida, ejecute con -RecoverOnly."
-                    }
-                    if ($isUpdate) {
-                        Assert-AppConnectionMatchesTarget -AppDir $appDir -SqlInfo $sqlInfo
                     }
                     [void](Assert-BackupDirectoryReady -SqlInfo $sqlInfo -Reason "migrar a $newVersion" -CheckSharedAccess)
                 }
@@ -953,168 +1200,135 @@ function Invoke-GymInstallMain {
             throw
         }
 
+        # --- Journal: preparado (si algo falla antes de persistirlo, se retira app.nueva: aún no hay nada que compensar) ---
+        $opPersisted = $false
+        $opDir = ""
+        try {
+            $hadOrphanApp = (-not $isUpdate) -and (Test-Path -LiteralPath $appDir)
+            $op = New-Operation -Tipo $action -FromVersion $fromVersion -ToVersion $newVersion -AffectsSql (-not $SkipDatabase) -HadApp ($isUpdate -or $hadOrphanApp) -SqlInfo $sqlInfo
+            $packageManifestPath = Join-Path $packageRoot "manifest.json"
+            $originManifestPath = if ($isUpdate) { Join-Path $script:StateDir "manifest-actual.json" } else { "" }
+            $opDir = Initialize-OperationManifests -Op $op -OriginManifestPath $originManifestPath -DestinationManifestPath $packageManifestPath
+            $prevBackupFolder = Join-Path $InstallRoot ("app.anterior.prev-" + $stamp)
+            $steps = @()
+            if ($isUpdate -or $hadOrphanApp) {
+                if (Test-Path -LiteralPath $previousDir) { $steps += ,(New-MoveStep "anterior_a_prev" $previousDir $prevBackupFolder) }
+                $steps += ,(New-MoveStep "app_a_anterior" $appDir $previousDir)
+            }
+            $steps += ,(New-MoveStep "nueva_a_app" $newAppDir $appDir)
+            $op["pasos"] = $steps
+
+            $actualInfo = [ordered]@{}
+            $actualInfo["version"] = $newVersion
+            $actualInfo["commit"] = [string]$manifest.commit
+            $actualInfo["arquitectura"] = [string]$manifest.arquitectura.ensambladoPrincipal
+            $actualInfo["instaladaUtc"] = Get-UtcStamp
+            $actualInfo["paquete"] = [System.IO.Path]::GetFileName($pkg.Path)
+            $actualInfo["paqueteSha256"] = $packageHash
+            $actualInfo["migracionesAplicadas"] = @()
+            $actualInfo["baseCreada"] = $false
+            $actualInfo["servidorSql"] = $ServerInstance
+            $actualInfo["serverNameSql"] = $(if ($null -ne $sqlInfo) { [string]$sqlInfo.ServerName } else { "" })
+            $final = [ordered]@{}
+            $final["actual"] = $actualInfo
+            if ($isUpdate) {
+                $final["anterior"] = ConvertTo-OrderedMap $state.actual
+            } elseif ($hadOrphanApp) {
+                $orphan = [ordered]@{}
+                $orphan["version"] = "desconocida"
+                $orphan["nota"] = "Carpeta app existente sin registro previo"
+                $final["anterior"] = $orphan
+            } else {
+                $final["anterior"] = $null
+            }
+            $final["cambiarRespaldoPrevio"] = $false
+            $final["respaldoPrevioMigracion"] = $null
+            $final["ultimoRespaldoSeguridadReversion"] = $null
+            $final["manifiestoActual"] = [string]$op.manifiestoDestino
+            $final["manifiestoAnterior"] = [string]$op.manifiestoOrigen
+            $final["detalleHistorial"] = ""
+            $op["estadoFinal"] = $final
+            $op["limpiezaTrasConfirmar"] = @($prevBackupFolder, $opDir)
+            $op["limpiezaTrasDeshacer"] = @($newAppDir, $opDir)
+
+            if (-not $SkipDatabase) {
+                if ($sqlInfo.DatabaseExists) {
+                    $preBackup = Invoke-PreMigrationBackup -Reason "migrar a $newVersion" -SqlInfo $sqlInfo
+                    $preBackup["paraVersion"] = $newVersion
+                    $preBackup["desdeVersion"] = $fromVersion
+                    $op["respaldoRecuperacion"] = $preBackup
+                    $final["cambiarRespaldoPrevio"] = $true
+                    $final["respaldoPrevioMigracion"] = $preBackup
+                } else {
+                    $op["baseNueva"] = $true
+                }
+            }
+            $state.operacionEnCurso = $op
+            $opPersisted = $true
+            Save-OperationPhase -State $state -StatePath $statePath -Phase "preparado"
+        } catch {
+            if (-not $opPersisted) {
+                Remove-Item -LiteralPath $newAppDir -Recurse -Force -ErrorAction SilentlyContinue
+                if (-not [string]::IsNullOrWhiteSpace($opDir)) { Remove-Item -LiteralPath $opDir -Recurse -Force -ErrorAction SilentlyContinue }
+            }
+            throw
+        }
+
         # --- Base de datos ---
-        $appliedMigrations = @()
-        $preBackup = $null
-        $previousBackupRecord = $state.respaldoPrevioMigracion
-        $dbCreated = $false
         if (-not $SkipDatabase) {
             Write-Step "Base de datos [$($script:DatabaseName)] en $ServerInstance"
-            if (-not $sqlInfo.DatabaseExists) {
-                if (-not [string]::IsNullOrWhiteSpace($DataDirectory)) {
-                    if ($DataDirectory -match "'") { throw "La ruta -DataDirectory ('$DataDirectory') no puede contener comillas simples." }
-                    if (-not (Test-Path -LiteralPath $DataDirectory)) { New-Item -ItemType Directory -Path $DataDirectory -Force | Out-Null }
-                    $resolvedDataDir = (Resolve-Path -LiteralPath $DataDirectory).Path
-                    $mdfPath = Join-Path $resolvedDataDir "$($script:DatabaseName).mdf"
-                    $ldfPath = Join-Path $resolvedDataDir "$($script:DatabaseName)_log.ldf"
-                    Write-Host "  Creando archivos físicos de [$($script:DatabaseName)] en $resolvedDataDir..."
-                    $createDbQuery = "IF DB_ID(N'$($script:DatabaseName)') IS NULL CREATE DATABASE [$($script:DatabaseName)] ON (NAME = N'$($script:DatabaseName)', FILENAME = N'$mdfPath') LOG ON (NAME = N'$($script:DatabaseName)_log', FILENAME = N'$ldfPath');"
-                    [void](Invoke-GymSqlcmd -SqlcmdExe $script:SqlcmdExe -ServerInstance $ServerInstance -Database "master" -Query $createDbQuery -Description "Creación de base en -DataDirectory")
-                }
-                Write-Host "  Creando base desde database\SistemaGimnasio.sql..."
-                [void](Invoke-GymSqlcmd -SqlcmdExe $script:SqlcmdExe -ServerInstance $ServerInstance -Database "master" -InputFile (Join-Path $packageRoot "database\SistemaGimnasio.sql") -Description "Creación de esquema inicial")
-                $dbCreated = $true
-            } else {
-                $preBackup = Invoke-PreMigrationBackup -Reason "migrar a $newVersion" -SqlInfo $sqlInfo
-                $preBackup["paraVersion"] = $newVersion
-                $preBackup["desdeVersion"] = $(if ($isUpdate) { [string]$state.actual.version } else { "" })
-
-                # Registrar respaldo y operacionEnCurso ANTES de migrar
-                $op = [ordered]@{}
-                $op["tipo"] = $action
-                $op["fase"] = "migrando"
-                $op["iniciadaUtc"] = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-                $op["desdeVersion"] = $(if ($isUpdate) { [string]$state.actual.version } else { "" })
-                $op["haciaVersion"] = $newVersion
-                $op["servidorSql"] = $ServerInstance
-                $op["serverName"] = $sqlInfo.ServerName
-                $op["databaseName"] = $script:DatabaseName
-                $op["respaldoRecuperacion"] = $preBackup
-                $op["respaldoPrevioOriginal"] = $previousBackupRecord
-                $state.respaldoPrevioMigracion = $preBackup
-                $state.operacionEnCurso = $op
-                Save-JsonFile -Path $statePath -Object $state
-            }
             try {
+                Save-OperationPhase -State $state -StatePath $statePath -Phase "migrando"
+                if ([bool]$op.baseNueva) {
+                    if (-not [string]::IsNullOrWhiteSpace($DataDirectory)) {
+                        if ($DataDirectory -match "'") { throw "La ruta -DataDirectory ('$DataDirectory') no puede contener comillas simples." }
+                        if (-not (Test-Path -LiteralPath $DataDirectory)) { New-Item -ItemType Directory -Path $DataDirectory -Force | Out-Null }
+                        $resolvedDataDir = (Resolve-Path -LiteralPath $DataDirectory).Path
+                        $mdfPath = Join-Path $resolvedDataDir "$($script:DatabaseName).mdf"
+                        $ldfPath = Join-Path $resolvedDataDir "$($script:DatabaseName)_log.ldf"
+                        Write-Host "  Creando archivos físicos de [$($script:DatabaseName)] en $resolvedDataDir..."
+                        $createDbQuery = "IF DB_ID(N'$($script:DatabaseName)') IS NULL CREATE DATABASE [$($script:DatabaseName)] ON (NAME = N'$($script:DatabaseName)', FILENAME = N'$mdfPath') LOG ON (NAME = N'$($script:DatabaseName)_log', FILENAME = N'$ldfPath');"
+                        [void](Invoke-GymSqlcmd -SqlcmdExe $script:SqlcmdExe -ServerInstance $ServerInstance -Database "master" -Query $createDbQuery -Description "Creación de base en -DataDirectory")
+                    }
+                    Write-Host "  Creando base desde database\SistemaGimnasio.sql..."
+                    [void](Invoke-GymSqlcmd -SqlcmdExe $script:SqlcmdExe -ServerInstance $ServerInstance -Database "master" -InputFile (Join-Path $packageRoot "database\SistemaGimnasio.sql") -Description "Creación de esquema inicial")
+                    $actualInfo["baseCreada"] = $true
+                }
                 $appliedMigrations = Invoke-Migrations -PackageRoot $packageRoot
-                Write-Host "  [OK] Migraciones aplicadas (idempotentes): $($appliedMigrations -join ', ')" -ForegroundColor Green
+                $actualInfo["migracionesAplicadas"] = @($appliedMigrations)
+                $final["detalleHistorial"] = "Migraciones: " + (@($appliedMigrations) -join ",")
+                Write-Host "  [OK] Migraciones aplicadas (idempotentes): $(@($appliedMigrations) -join ', ')" -ForegroundColor Green
                 if (-not [string]::IsNullOrWhiteSpace($AppSqlUser)) {
                     Write-Host "  Aplicando privilegios mínimos (rl_GymAppRuntime) a [$AppSqlUser]..."
                     [void](Invoke-GymSqlcmd -SqlcmdExe $script:SqlcmdExe -ServerInstance $ServerInstance -Database $script:DatabaseName -InputFile (Join-Path $packageRoot "scripts\Configure-SqlLeastPrivilege.sql") -Variables @("AppSqlUser=`"$AppSqlUser`"") -Description "Configure-SqlLeastPrivilege.sql")
                     Write-Host "  [OK] rl_GymAppRuntime configurado para [$AppSqlUser]" -ForegroundColor Green
                 }
+                Save-OperationPhase -State $state -StatePath $statePath -Phase "base_migrada"
             } catch {
                 $failure = $_.Exception.Message
                 Write-Host "  [ERROR] $failure" -ForegroundColor Red
-                if ($null -ne $preBackup) {
-                    Write-Host "  Restaurando la base desde el respaldo previo a la migración..." -ForegroundColor Yellow
-                    if ($null -ne $state.operacionEnCurso) {
-                        $state.operacionEnCurso["fase"] = "compensando"
-                        Save-JsonFile -Path $statePath -Object $state
-                    }
-                    Restore-DatabaseFromBackup -Backup $preBackup -AllowNonOnlineTarget
-                    $state.respaldoPrevioMigracion = $previousBackupRecord
-                }
-                $state.operacionEnCurso = $null
-                Remove-Item -LiteralPath $newAppDir -Recurse -Force -ErrorAction SilentlyContinue
-                Add-History $state $action $newVersion "FALLO" $failure
-                Save-JsonFile -Path $statePath -Object $state
+                Write-Host "  Compensando: restauración de la base desde el respaldo previo a la migración..." -ForegroundColor Yellow
+                Undo-Operation -State $state -StatePath $statePath -InstallRootPath $InstallRoot -AppDir $appDir -HistoryAction $action -HistoryResult "FALLO" -HistoryDetail $failure
                 throw "Migración fallida; la base se restauró al estado previo y la aplicación activa no se modificó. Detalle: $failure"
             }
         }
 
-        # --- Activación atómica con compensación: app -> app.anterior, app.nueva -> app ---
+        # --- Activación: cada renombrado se registra (iniciado/hecho) ---
         Write-Step "Activación de la versión $newVersion"
-        $prevBackupFolder = Join-Path $InstallRoot ("app.anterior.prev-" + $stamp)
-        if ($null -ne $state.operacionEnCurso) {
-            $state.operacionEnCurso["fase"] = "activando_app"
-            $state.operacionEnCurso["carpetaRespaldoAnterior"] = $prevBackupFolder
-            Save-JsonFile -Path $statePath -Object $state
-        }
-        $movedOldPrev = $false
-        $movedActiveToPrev = $false
-        $movedNewToActive = $false
-        $savedPrevState = $state.anterior
-        $hadOrphanApp = (-not $isUpdate) -and (Test-Path -LiteralPath $appDir)
         try {
-            if ($isUpdate -or $hadOrphanApp) {
-                if (Test-Path -LiteralPath $previousDir) {
-                    Move-GymDirectoryAtomic $previousDir $prevBackupFolder
-                    $movedOldPrev = $true
-                }
-                Move-GymDirectoryAtomic $appDir $previousDir
-                $movedActiveToPrev = $true
-            }
-            Move-GymDirectoryAtomic $newAppDir $appDir
-            $movedNewToActive = $true
+            Save-OperationPhase -State $state -StatePath $statePath -Phase "activando_app"
+            Invoke-OperationMoves -State $state -StatePath $statePath
+            Save-OperationPhase -State $state -StatePath $statePath -Phase "app_activada"
         } catch {
             $actFailure = $_.Exception.Message
             Write-Host "  [ERROR] Falló la activación de la versión ${newVersion}: $actFailure" -ForegroundColor Red
             Write-Host "  Compensando carpetas y base de datos al estado previo..." -ForegroundColor Yellow
-            if ($null -ne $state.operacionEnCurso) {
-                $state.operacionEnCurso["fase"] = "compensando"
-                Save-JsonFile -Path $statePath -Object $state
-            }
-            if ($movedNewToActive -and (Test-Path -LiteralPath $appDir)) {
-                Remove-Item -LiteralPath $appDir -Recurse -Force -ErrorAction SilentlyContinue
-            }
-            if ($movedActiveToPrev -and (Test-Path -LiteralPath $previousDir) -and -not (Test-Path -LiteralPath $appDir)) {
-                try { Move-GymDirectoryAtomic $previousDir $appDir } catch { }
-            }
-            if ($movedOldPrev -and (Test-Path -LiteralPath $prevBackupFolder) -and -not (Test-Path -LiteralPath $previousDir)) {
-                try { Move-GymDirectoryAtomic $prevBackupFolder $previousDir } catch { }
-            }
-            if (Test-Path -LiteralPath $newAppDir) {
-                Remove-Item -LiteralPath $newAppDir -Recurse -Force -ErrorAction SilentlyContinue
-            }
-            if (-not $SkipDatabase -and $null -ne $preBackup) {
-                Restore-DatabaseFromBackup -Backup $preBackup -AllowNonOnlineTarget
-                $state.respaldoPrevioMigracion = $previousBackupRecord
-            }
-            $state.anterior = $savedPrevState
-            $state.operacionEnCurso = $null
-            Add-History $state $action $newVersion "FALLO" "Fallo al activar archivos; app y base compensadas al estado previo. Detalle: $actFailure"
-            Save-JsonFile -Path $statePath -Object $state
+            Undo-Operation -State $state -StatePath $statePath -InstallRootPath $InstallRoot -AppDir $appDir -HistoryAction $action -HistoryResult "FALLO" -HistoryDetail "Fallo al activar archivos; app y base compensadas al estado previo. Detalle: $actFailure"
             throw "Activación fallida; la base y las carpetas fueron compensadas al estado previo. Detalle: $actFailure"
         }
 
-        # Activación exitosa: limpiar respaldo temporal de app.anterior y consolidar estado
-        if ($movedOldPrev -and (Test-Path -LiteralPath $prevBackupFolder)) {
-            Remove-Item -LiteralPath $prevBackupFolder -Recurse -Force -ErrorAction SilentlyContinue
-        }
-        if ($isUpdate) {
-            $state.anterior = $state.actual
-            $curManifest = Join-Path $script:StateDir "manifest-actual.json"
-            if (Test-Path -LiteralPath $curManifest) { Copy-Item -LiteralPath $curManifest -Destination (Join-Path $script:StateDir "manifest-anterior.json") -Force }
-        } elseif ($hadOrphanApp) {
-            $orphan = [ordered]@{}
-            $orphan["version"] = "desconocida"
-            $orphan["nota"] = "Carpeta app existente sin registro previo"
-            $state.anterior = $orphan
-        }
-        Copy-Item -LiteralPath (Join-Path $packageRoot "manifest.json") -Destination (Join-Path $script:StateDir "manifest-actual.json") -Force
-        [void](Set-GymInstallRootAcl -InstallRoot $InstallRoot -ResetSubPathOnly $appDir)
-
-        $actualInfo = [ordered]@{}
-        $actualInfo["version"] = $newVersion
-        $actualInfo["commit"] = [string]$manifest.commit
-        $actualInfo["arquitectura"] = [string]$manifest.arquitectura.ensambladoPrincipal
-        $actualInfo["instaladaUtc"] = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-        $actualInfo["paquete"] = [System.IO.Path]::GetFileName($PackagePath)
-        $actualInfo["paqueteSha256"] = $packageHash
-        $actualInfo["migracionesAplicadas"] = $appliedMigrations
-        $actualInfo["baseCreada"] = $dbCreated
-        $actualInfo["servidorSql"] = $ServerInstance
-        $actualInfo["serverNameSql"] = $(if ($null -ne $sqlInfo) { [string]$sqlInfo.ServerName } else { "" })
-        $actualInfo["huellaAplicacion"] = (Get-AppFingerprint -AppDir $appDir)
-        $state.actual = $actualInfo
-        if (-not $isUpdate -and $null -ne $preBackup) {
-            $state.respaldoPrevioMigracion = $preBackup
-        }
-        $state.operacionEnCurso = $null
-        Add-History $state $action $newVersion "OK" ("Migraciones: " + ($appliedMigrations -join ","))
-        Save-JsonFile -Path $statePath -Object $state
-
+        # --- Confirmación (y solo después limpieza) ---
+        Complete-Operation -State $state -StatePath $statePath -InstallRootPath $InstallRoot -AppDir $appDir -Via "normal"
         $diag = Write-PuestoRecord -AppDir $appDir -Manifest $manifest -Action $action -State $state -InstallRootPath $InstallRoot
         Write-Host "`n[OK] $action completada: versión activa $newVersion en $appDir." -ForegroundColor Green
         if ($diag.errores -gt 0) {
@@ -1132,6 +1346,19 @@ try {
     Write-Host "`n[ERROR] $($_.Exception.Message)" -ForegroundColor Red
     $script:ExitCode = 1
 } finally {
-    if ($script:TranscriptStarted) { try { Stop-Transcript | Out-Null } catch { } }
+    if ($script:TranscriptStarted) {
+        try {
+            Stop-Transcript | Out-Null
+        } catch {
+            Write-Warning "No se pudo cerrar la transcripción: $($_.Exception.Message)"
+        }
+        if (-not [string]::IsNullOrWhiteSpace($script:TranscriptPath) -and (Test-Path -LiteralPath $script:TranscriptPath)) {
+            try {
+                Set-GymOwnerAdministrators -Path $script:TranscriptPath
+            } catch {
+                Write-Warning "No se pudo fijar el propietario Administradores en '$($script:TranscriptPath)': $($_.Exception.Message)"
+            }
+        }
+    }
 }
 exit $script:ExitCode

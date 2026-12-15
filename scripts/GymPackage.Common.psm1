@@ -212,6 +212,126 @@ function Test-GymPackageIntegrity {
     return ,$problems
 }
 
+function Test-GymZipPackage {
+    <#
+    .SYNOPSIS
+        Verifica un paquete .zip SIN extraerlo ni escribir nada en disco: primero el .sha256 publicado junto al .zip y
+        después, leyendo cada entrada en memoria, que manifest.json declare exactamente las entradas del archivo con el
+        SHA-256 y tamaño registrados (sin rutas con '..', absolutas, duplicadas ni entradas no declaradas).
+        Devuelve Sha256 del .zip, Manifest, ManifestSha256 (hash de manifest.json dentro del .zip) y Problems.
+        Lanza excepción si falta el .sha256, si no coincide o si no hay manifest.json legible.
+    #>
+    param([Parameter(Mandatory = $true)][string]$ZipPath)
+    $resolved = (Resolve-Path -LiteralPath $ZipPath).Path
+    if ([System.IO.Path]::GetExtension($resolved) -ne ".zip") {
+        throw "El paquete debe ser un archivo .zip o un directorio extraído: '$resolved'."
+    }
+    $zipHash = Confirm-GymZipSha256 -ZipPath $resolved
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $problems = New-Object System.Collections.Generic.List[string]
+    $manifest = $null
+    $manifestSha = ""
+    $archive = [System.IO.Compression.ZipFile]::OpenRead($resolved)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $entries = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($e in $archive.Entries) {
+            $rel = $e.FullName.Replace('\', '/')
+            if ($rel.EndsWith('/')) { continue }
+            if ($rel -match '(^|/)\.\.(/|$)' -or $rel.StartsWith('/') -or $rel -match '^[A-Za-z]:') {
+                $problems.Add("Entrada no permitida en el .zip: '$($e.FullName)'")
+                continue
+            }
+            if ($entries.ContainsKey($rel)) {
+                $problems.Add("Entrada duplicada en el .zip: '$($e.FullName)'")
+                continue
+            }
+            $entries[$rel] = $e
+        }
+        if (-not $entries.ContainsKey("manifest.json")) {
+            throw "El paquete '$resolved' no contiene manifest.json."
+        }
+        $mEntry = $entries["manifest.json"]
+        $mBytes = New-Object System.IO.MemoryStream
+        $mStream = $mEntry.Open()
+        try { $mStream.CopyTo($mBytes) } finally { $mStream.Dispose() }
+        $manifestSha = ([BitConverter]::ToString($sha.ComputeHash($mBytes.ToArray())) -replace '-', '').ToLowerInvariant()
+        $mText = (New-Object System.Text.UTF8Encoding($false)).GetString($mBytes.ToArray()).TrimStart([char]0xFEFF)
+        $manifest = $mText | ConvertFrom-Json
+        if ($null -eq $manifest.formatoManifiesto -or [int]$manifest.formatoManifiesto -ne 1) {
+            throw "Formato de manifiesto no soportado en el paquete '$resolved'."
+        }
+        $declared = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+        $declaredEntries = @($manifest.archivos)
+        if ($declaredEntries.Count -eq 0) { $problems.Add("El manifiesto no declara archivos.") }
+        foreach ($d in $declaredEntries) {
+            $rel = ([string]$d.ruta).Replace('\', '/')
+            if ($rel -match '(^|/)\.\.(/|$)' -or [System.IO.Path]::IsPathRooted($rel)) {
+                $problems.Add("Ruta no permitida en manifiesto: $rel")
+                continue
+            }
+            [void]$declared.Add($rel)
+            if (-not $entries.ContainsKey($rel)) {
+                $problems.Add("Falta archivo declarado: $rel")
+                continue
+            }
+            $entry = $entries[$rel]
+            if ([long]$d.bytes -ne [long]$entry.Length) { $problems.Add("Tamaño no coincide: $rel") }
+            $s = $entry.Open()
+            try { $h = ([BitConverter]::ToString($sha.ComputeHash($s)) -replace '-', '').ToLowerInvariant() } finally { $s.Dispose() }
+            if ($h -ne ([string]$d.sha256).ToLowerInvariant()) { $problems.Add("SHA-256 no coincide: $rel") }
+        }
+        foreach ($k in $entries.Keys) {
+            if ($k -ieq "manifest.json") { continue }
+            if (-not $declared.Contains($k)) { $problems.Add("Archivo no declarado en manifiesto: $k") }
+        }
+    } finally {
+        $sha.Dispose()
+        $archive.Dispose()
+    }
+    return [PSCustomObject]@{
+        Sha256         = $zipHash
+        Manifest       = $manifest
+        ManifestSha256 = $manifestSha
+        Problems       = @($problems)
+    }
+}
+
+function Test-GymAppDirMatchesManifest {
+    <#
+    .SYNOPSIS
+        Indica si la carpeta de aplicación contiene exactamente los binarios de la entrada app/ del manifiesto
+        (mismo conjunto de archivos y SHA-256). Excluye los .config (el instalador conserva connectionStrings) y las DLL
+        del SDK del fabricante (se añaden desde -VendorSdkPath). Sirve para saber qué versión hay realmente en 'app'.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$AppDir,
+        $Manifest
+    )
+    if ($null -eq $Manifest -or -not (Test-Path -LiteralPath $AppDir -PathType Container)) { return $false }
+    $expected = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($d in @($Manifest.archivos)) {
+        $rel = ([string]$d.ruta).Replace('\', '/')
+        if (-not $rel.StartsWith("app/", [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+        $sub = $rel.Substring(4)
+        if ($sub -match '(?i)\.config$') { continue }
+        $expected[$sub] = ([string]$d.sha256).ToLowerInvariant()
+    }
+    if ($expected.Count -eq 0) { return $false }
+    $vendor = @($script:GymVendorSdkFiles | ForEach-Object { $_.ToLowerInvariant() })
+    $seen = 0
+    foreach ($f in @(Get-ChildItem -LiteralPath $AppDir -Recurse -File -Force)) {
+        $rel = Get-GymRelativePath -Root $AppDir -FullPath $f.FullName
+        if ($rel -match '(?i)\.config$') { continue }
+        if ($vendor -contains $f.Name.ToLowerInvariant() -and -not $expected.ContainsKey($rel)) { continue }
+        if (-not $expected.ContainsKey($rel)) { return $false }
+        if ((Get-GymFileSha256 -Path $f.FullName) -ne $expected[$rel]) { return $false }
+        $seen++
+    }
+    return ($seen -eq $expected.Count)
+}
+
 function Expand-GymPackage {
     <# Extrae un paquete .zip (verificando su .sha256 publicado antes de extraer) a un directorio nuevo y devuelve la ruta. Si recibe un directorio, lo devuelve tal cual. #>
     param(
@@ -624,26 +744,99 @@ function Get-GymEffectiveConnectionString {
     }
 }
 
+function Get-GymConnectionStringCredentialKeys {
+    <#
+    .SYNOPSIS
+        Analiza una cadena de conexión con System.Data.Common.DbConnectionStringBuilder (el mismo analizador que usa
+        SqlClient, que respeta valores entre comillas simples o dobles con ';' dentro) y devuelve qué tipos de credencial
+        contiene: "Password" (Password/Pwd) y/o "UserId" (User ID/Uid/User/UserName). Nunca usa expresiones regulares.
+        Devuelve Parsed=$false si la cadena no es analizable.
+    #>
+    param([string]$ConnectionString)
+    $found = New-Object System.Collections.Generic.List[string]
+    if ([string]::IsNullOrWhiteSpace($ConnectionString)) {
+        return [PSCustomObject]@{ Parsed = $true; Kinds = @(); Error = "" }
+    }
+    $builder = New-Object System.Data.Common.DbConnectionStringBuilder
+    try {
+        $builder.set_ConnectionString($ConnectionString)
+    } catch {
+        return [PSCustomObject]@{ Parsed = $false; Kinds = @(); Error = $_.Exception.Message }
+    }
+    foreach ($key in @($builder.Keys)) {
+        $norm = ([string]$key).Replace(" ", "").ToLowerInvariant()
+        $value = [string]$builder[$key]
+        if ([string]::IsNullOrEmpty($value)) { continue }
+        if ($norm -eq "password" -or $norm -eq "pwd") {
+            if (-not $found.Contains("Password")) { $found.Add("Password") }
+        } elseif ($norm -eq "userid" -or $norm -eq "uid" -or $norm -eq "user" -or $norm -eq "username") {
+            if (-not $found.Contains("UserId")) { $found.Add("UserId") }
+        }
+    }
+    return [PSCustomObject]@{ Parsed = $true; Kinds = @($found); Error = "" }
+}
+
 function Test-GymConfigHasCredentials {
     <#
     .SYNOPSIS
         Comprueba si un archivo .config contiene credenciales (Password/Pwd/User ID/Uid) o una sección cifrada.
         Se usa en Build-Package.ps1 para impedir que el paquete incluya secretos.
+    .DESCRIPTION
+        Lee el XML con XmlDocument (que resuelve comillas simples o dobles del atributo y las entidades &quot;/&apos;)
+        y analiza cada cadena candidata con DbConnectionStringBuilder, nunca con expresiones regulares:
+          - el atributo connectionString de cada <add> de <connectionStrings> (si no se puede analizar, falla cerrada);
+          - cualquier otro atributo o texto con '=' que el analizador reconozca como cadena de conexión con credenciales.
+        Un archivo que no sea XML válido se trata como sospechoso (falla cerrada).
     #>
     param([Parameter(Mandatory = $true)][string]$ConfigPath)
     $reasons = New-Object System.Collections.Generic.List[string]
     if (-not (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) {
         return [PSCustomObject]@{ HasCredentials = $false; Reasons = @() }
     }
-    $raw = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8
-    if ($raw -match '(?i)(?:^|[;\s"''<])(?:password|pwd)\s*=\s*[^;"''\s]+') {
-        $reasons.Add("contiene parámetro Password/Pwd en cadena de conexión")
+    $addReason = {
+        param([string]$Text)
+        if (-not $reasons.Contains($Text)) { $reasons.Add($Text) }
     }
-    if ($raw -match '(?i)(?:^|[;\s"''<])(?:user\s*id|uid)\s*=\s*[^;"''\s]+') {
-        $reasons.Add("contiene parámetro User ID/Uid en cadena de conexión")
+    $doc = New-Object System.Xml.XmlDocument
+    $doc.XmlResolver = $null
+    try {
+        $doc.Load($ConfigPath)
+    } catch {
+        & $addReason "no es XML válido y no se puede comprobar que carezca de credenciales ($($_.Exception.Message))"
+        return [PSCustomObject]@{ HasCredentials = $true; Reasons = @($reasons) }
     }
-    if ($raw -match '(?i)configProtectionProvider' -or $raw -match '(?i)<(?:\w+:)?EncryptedData\b') {
-        $reasons.Add("contiene sección cifrada (configProtectionProvider / EncryptedData)")
+    if ($doc.SelectNodes("//*[@configProtectionProvider]").Count -gt 0 -or $doc.SelectNodes("//*[local-name()='EncryptedData']").Count -gt 0) {
+        & $addReason "contiene sección cifrada (configProtectionProvider / EncryptedData)"
+    }
+    $applyKinds = {
+        param($Result)
+        if ($Result.Kinds -contains "Password") { & $addReason "contiene parámetro Password/Pwd en cadena de conexión" }
+        if ($Result.Kinds -contains "UserId") { & $addReason "contiene parámetro User ID/Uid en cadena de conexión" }
+    }
+    $connAttrs = New-Object 'System.Collections.Generic.HashSet[System.Xml.XmlNode]'
+    foreach ($add in @($doc.SelectNodes("//*[local-name()='connectionStrings']/*[local-name()='add']"))) {
+        $attr = $add.Attributes.GetNamedItem("connectionString")
+        if ($null -eq $attr) { continue }
+        [void]$connAttrs.Add($attr)
+        $res = Get-GymConnectionStringCredentialKeys -ConnectionString $attr.Value
+        if (-not $res.Parsed) {
+            & $addReason "contiene una cadena de conexión que no se puede analizar ($($res.Error)); se rechaza por seguridad"
+            continue
+        }
+        & $applyKinds $res
+    }
+    foreach ($attr in @($doc.SelectNodes("//@*"))) {
+        if ($connAttrs.Contains($attr)) { continue }
+        $value = [string]$attr.Value
+        if ($value.IndexOf('=') -lt 0) { continue }
+        $res = Get-GymConnectionStringCredentialKeys -ConnectionString $value
+        if ($res.Parsed) { & $applyKinds $res }
+    }
+    foreach ($textNode in @($doc.SelectNodes("//text()"))) {
+        $value = [string]$textNode.Value
+        if ($value.IndexOf('=') -lt 0) { continue }
+        $res = Get-GymConnectionStringCredentialKeys -ConnectionString $value.Trim()
+        if ($res.Parsed) { & $applyKinds $res }
     }
     return [PSCustomObject]@{
         HasCredentials = ($reasons.Count -gt 0)
@@ -652,9 +845,24 @@ function Test-GymConfigHasCredentials {
 }
 
 function Get-GymRedactedConnectionString {
+    <#
+    .SYNOPSIS
+        Devuelve la cadena de conexión con Password/Pwd sustituidos por *** usando DbConnectionStringBuilder
+        (respeta valores entrecomillados con ';' dentro). Si la cadena no es analizable no devuelve nada de ella.
+    #>
     param([string]$ConnectionString)
     if ([string]::IsNullOrWhiteSpace($ConnectionString)) { return "" }
-    return [regex]::Replace($ConnectionString, '(?i)((?:password|pwd)\s*=)[^;]*', '$1***')
+    $builder = New-Object System.Data.Common.DbConnectionStringBuilder
+    try {
+        $builder.set_ConnectionString($ConnectionString)
+    } catch {
+        return "[cadena de conexión no analizable; se oculta completa]"
+    }
+    foreach ($key in @($builder.Keys)) {
+        $norm = ([string]$key).Replace(" ", "").ToLowerInvariant()
+        if ($norm -eq "password" -or $norm -eq "pwd") { $builder[$key] = "***" }
+    }
+    return $builder.ConnectionString
 }
 
 function Test-GymUncPath {
@@ -689,7 +897,10 @@ function Test-GymIsRemoteSqlInstance {
         if ($hostPart.Equals($dnsHost, [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
         $fqdn = [System.Net.Dns]::GetHostEntry($dnsHost).HostName
         if (-not [string]::IsNullOrWhiteSpace($fqdn) -and $hostPart.Equals($fqdn, [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
-    } catch { }
+    } catch {
+        # Sin resolución DNS no se puede probar que el host sea este equipo: se trata como remoto (más restrictivo).
+        Write-Verbose "No se pudo resolver el nombre DNS local ($($_.Exception.Message)); '$hostPart' se considera remoto."
+    }
     return $true
 }
 
@@ -737,7 +948,7 @@ SELECT CAST(@@SERVERNAME AS NVARCHAR(256)) AS ServerName,
             }
         } finally { $r.Close() }
 
-        $familyGuid = ""; $databaseGuid = ""
+        $familyGuid = ""; $databaseGuid = ""; $identityError = ""; $serviceError = ""
         if ($dbExists) {
             try {
                 $cmd2 = $conn.CreateCommand()
@@ -752,7 +963,9 @@ SELECT CAST(@@SERVERNAME AS NVARCHAR(256)) AS ServerName,
                         if (-not $r2.IsDBNull(1)) { $databaseGuid = ([string]$r2["DatabaseGuid"]).ToLowerInvariant() }
                     }
                 } finally { $r2.Close() }
-            } catch { }
+            } catch {
+                $identityError = $_.Exception.Message
+            }
         }
 
         $serviceAccount = ""
@@ -762,7 +975,9 @@ SELECT CAST(@@SERVERNAME AS NVARCHAR(256)) AS ServerName,
             $cmd3.CommandText = "SELECT TOP 1 service_account FROM sys.dm_server_services WHERE servicename LIKE N'SQL Server (%' OR servicename = N'SQL Server';"
             $svcObj = $cmd3.ExecuteScalar()
             if ($null -ne $svcObj -and $svcObj -ne [DBNull]::Value) { $serviceAccount = ([string]$svcObj).Trim() }
-        } catch { }
+        } catch {
+            $serviceError = $_.Exception.Message
+        }
 
         return [PSCustomObject]@{
             ServerInstance = $ServerInstance
@@ -776,6 +991,8 @@ SELECT CAST(@@SERVERNAME AS NVARCHAR(256)) AS ServerName,
             FamilyGuid     = $familyGuid
             DatabaseGuid   = $databaseGuid
             ServiceAccount = $serviceAccount
+            IdentityError  = $identityError
+            ServiceError   = $serviceError
         }
     } finally { $conn.Dispose() }
 }
@@ -812,14 +1029,17 @@ SELECT CAST(@@SERVERNAME AS NVARCHAR(256)) AS ServerName,
             }
         } finally { $r.Close() }
 
-        $familyGuid = ""
+        $familyGuid = ""; $identityError = ""
         try {
             $cmd2 = $conn.CreateCommand()
             $cmd2.CommandTimeout = 15
             $cmd2.CommandText = "SELECT CAST(rs.family_guid AS NVARCHAR(64)) FROM sys.database_recovery_status rs WHERE rs.database_id = DB_ID();"
             $fgObj = $cmd2.ExecuteScalar()
             if ($null -ne $fgObj -and $fgObj -ne [DBNull]::Value) { $familyGuid = ([string]$fgObj).ToLowerInvariant() }
-        } catch { }
+        } catch {
+            # El login de la aplicación puede no tener permiso para leer sys.database_recovery_status.
+            $identityError = $_.Exception.Message
+        }
 
         return [PSCustomObject]@{
             DataSource   = [string]$b.DataSource
@@ -829,6 +1049,7 @@ SELECT CAST(@@SERVERNAME AS NVARCHAR(256)) AS ServerName,
             InstanceName = $instanceName
             DatabaseName = $dbName
             FamilyGuid   = $familyGuid
+            IdentityError = $identityError
         }
     } finally { $conn.Dispose() }
 }
@@ -886,111 +1107,10 @@ function Get-GymBackupHeader {
     } finally { $conn.Dispose() }
 }
 
-function Get-GymEdgeBlockHashes {
-    param([Parameter(Mandatory = $true)][string]$Path)
-    $info = Get-Item -LiteralPath $Path -ErrorAction Stop
-    $len = [long]$info.Length
-    $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
-    $sha = [System.Security.Cryptography.SHA256]::Create()
-    try {
-        $headLen = [int][Math]::Min($len, 4096L)
-        $headBuf = New-Object byte[] $headLen
-        if ($headLen -gt 0) {
-            $read = 0
-            while ($read -lt $headLen) {
-                $n = $fs.Read($headBuf, $read, $headLen - $read)
-                if ($n -le 0) { break }
-                $read += $n
-            }
-        }
-        $headSha = ([BitConverter]::ToString($sha.ComputeHash($headBuf)) -replace '-', '').ToLowerInvariant()
+$script:GymSharedDirConfirmed = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 
-        $tailStart = if ($len -gt 4096L) { $len - 4096L } else { 0L }
-        $tailLen = [int]($len - $tailStart)
-        $tailBuf = New-Object byte[] $tailLen
-        if ($tailLen -gt 0) {
-            [void]$fs.Seek($tailStart, [System.IO.SeekOrigin]::Begin)
-            $read = 0
-            while ($read -lt $tailLen) {
-                $n = $fs.Read($tailBuf, $read, $tailLen - $read)
-                if ($n -le 0) { break }
-                $read += $n
-            }
-        }
-        $tailSha = ([BitConverter]::ToString($sha.ComputeHash($tailBuf)) -replace '-', '').ToLowerInvariant()
-        return [PSCustomObject]@{ Length = $len; HeadSha256 = $headSha; TailSha256 = $tailSha }
-    } finally {
-        $sha.Dispose()
-        $fs.Dispose()
-    }
-}
-
-function Confirm-GymSharedBackupDirectory {
-    <#
-    .SYNOPSIS
-        Comprueba que el servicio SQL Server y este puesto ven exactamente el mismo directorio compartido
-        escribiendo un archivo sonda de 64 bytes y verificando que SQL Server calcula el mismo SHA-256.
-    #>
-    param(
-        [Parameter(Mandatory = $true)][string]$ServerInstance,
-        [Parameter(Mandatory = $true)][string]$BackupDirectory
-    )
-    if ($BackupDirectory -match "'") {
-        throw "La ruta de respaldo '$BackupDirectory' no puede contener comillas simples."
-    }
-    $probePath = Join-Path $BackupDirectory ("gym-shared-probe-" + [Guid]::NewGuid().ToString("N").Substring(0, 12) + ".tmp")
-    $bytes = New-Object byte[] 64
-    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
-    try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
-    [System.IO.File]::WriteAllBytes($probePath, $bytes)
-    try {
-        $localSha = Get-GymFileSha256 -Path $probePath
-        $escapedPath = $probePath.Replace("'", "''")
-        $b = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
-        $b["Data Source"] = $ServerInstance
-        $b["Initial Catalog"] = "master"
-        $b["Integrated Security"] = $true
-        $b["Pooling"] = $false
-        $b["Connect Timeout"] = 15
-        $conn = New-Object System.Data.SqlClient.SqlConnection($b.ConnectionString)
-        $conn.Open()
-        try {
-            $cmd = $conn.CreateCommand()
-            $cmd.CommandTimeout = 30
-            $cmd.CommandText = "SELECT CAST(DATALENGTH(BulkColumn) AS BIGINT) AS BytesLen, LOWER(CONVERT(VARCHAR(64), HASHBYTES('SHA2_256', BulkColumn), 2)) AS ShaHex FROM OPENROWSET(BULK N'$escapedPath', SINGLE_BLOB) AS f;"
-            $r = $cmd.ExecuteReader()
-            try {
-                if (-not $r.Read()) { throw "SQL Server no pudo leer el archivo sonda en '$probePath'." }
-                $sqlLen = [long]$r["BytesLen"]
-                $sqlSha = ([string]$r["ShaHex"]).ToLowerInvariant()
-            } finally { $r.Close() }
-            if ($sqlLen -ne 64 -or $sqlSha -ne $localSha) {
-                throw "El servicio SQL Server y este puesto no ven el mismo directorio de respaldos '$BackupDirectory' (sonda local: $localSha; SQL: $sqlSha)."
-            }
-        } finally { $conn.Dispose() }
-    } finally {
-        Remove-Item -LiteralPath $probePath -Force -ErrorAction SilentlyContinue
-    }
-}
-
-function Confirm-GymSharedBackupFile {
-    <#
-    .SYNOPSIS
-        Verifica que el archivo .bak visto por este puesto y el visto por SQL Server son exactamente el mismo archivo
-        (longitud en bytes y SHA-256 de bloques inicial y final de 4 KiB).
-    #>
-    param(
-        [Parameter(Mandatory = $true)][string]$ServerInstance,
-        [Parameter(Mandatory = $true)][string]$BackupFile
-    )
-    if (-not (Test-Path -LiteralPath $BackupFile -PathType Leaf)) {
-        throw "No existe el archivo de respaldo '$BackupFile' desde este puesto."
-    }
-    if ($BackupFile -match "'") {
-        throw "La ruta del archivo de respaldo '$BackupFile' no puede contener comillas simples."
-    }
-    $local = Get-GymEdgeBlockHashes -Path $BackupFile
-    $escapedPath = $BackupFile.Replace("'", "''")
+function New-GymMasterConnection {
+    param([Parameter(Mandatory = $true)][string]$ServerInstance)
     $b = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
     $b["Data Source"] = $ServerInstance
     $b["Initial Catalog"] = "master"
@@ -999,26 +1119,192 @@ function Confirm-GymSharedBackupFile {
     $b["Connect Timeout"] = 15
     $conn = New-Object System.Data.SqlClient.SqlConnection($b.ConnectionString)
     $conn.Open()
+    return $conn
+}
+
+function Confirm-GymSharedBackupDirectory {
+    <#
+    .SYNOPSIS
+        Comprueba que la CUENTA DEL SERVICIO SQL Server puede escribir en el directorio de respaldos y que el servicio y
+        este puesto ven exactamente el mismo directorio.
+    .DESCRIPTION
+        1. SQL Server escribe una sonda con un BACKUP real: BACKUP DATABASE [model] TO DISK = '<dir>\gym-shared-probe-<guid>.bak'
+           WITH COPY_ONLY, CHECKSUM (COPY_ONLY no altera la cadena de respaldos). BACKUP y RESTORE acceden al disco con la
+           cuenta del servicio SQL Server, no con el login que conecta, así que no dependen de delegación Kerberos.
+        2. SQL Server lee la sonda (RESTORE HEADERONLY, también con la cuenta del servicio) y confirma DatabaseName = model.
+        3. Este puesto debe ver ese archivo de nombre aleatorio en la misma ruta (prueba de que es el mismo directorio).
+        4. Este puesto borra la sonda y SQL Server deja de verla (RESTORE HEADERONLY debe fallar).
+        No se usa OPENROWSET(BULK), que lee con la identidad del login y puede fallar sin delegación aunque el servicio tenga permiso.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$ServerInstance,
+        [Parameter(Mandatory = $true)][string]$BackupDirectory
+    )
+    if ($BackupDirectory -match "'") {
+        throw "La ruta de respaldo '$BackupDirectory' no puede contener comillas simples."
+    }
+    $dirFull = [System.IO.Path]::GetFullPath($BackupDirectory).TrimEnd('\')
+    $probePath = Join-Path $dirFull ("gym-shared-probe-" + [Guid]::NewGuid().ToString("N") + ".bak")
+    if (Test-Path -LiteralPath $probePath) { throw "Ya existe el archivo sonda '$probePath'." }
+    $conn = New-GymMasterConnection -ServerInstance $ServerInstance
     try {
         $cmd = $conn.CreateCommand()
-        $cmd.CommandTimeout = 60
-        $cmd.CommandText = @"
-SELECT CAST(DATALENGTH(BulkColumn) AS BIGINT) AS BytesLen,
-       LOWER(CONVERT(VARCHAR(64), HASHBYTES('SHA2_256', SUBSTRING(BulkColumn, 1, 4096)), 2)) AS HeadSha,
-       LOWER(CONVERT(VARCHAR(64), HASHBYTES('SHA2_256', SUBSTRING(BulkColumn, CASE WHEN DATALENGTH(BulkColumn) > 4096 THEN DATALENGTH(BulkColumn) - 4095 ELSE 1 END, 4096)), 2)) AS TailSha
-FROM OPENROWSET(BULK N'$escapedPath', SINGLE_BLOB) AS f;
-"@
-        $r = $cmd.ExecuteReader()
+        $cmd.CommandTimeout = 300
+        $cmd.CommandText = "BACKUP DATABASE [model] TO DISK = @Archivo WITH COPY_ONLY, INIT, FORMAT, CHECKSUM, NAME = N'GymSharedProbe';"
+        [void]$cmd.Parameters.Add("@Archivo", [System.Data.SqlDbType]::NVarChar, 4000)
+        $cmd.Parameters["@Archivo"].Value = $probePath
         try {
-            if (-not $r.Read()) { throw "SQL Server no pudo leer '$BackupFile' mediante OPENROWSET(BULK)." }
-            $sqlLen = [long]$r["BytesLen"]
-            $sqlHead = ([string]$r["HeadSha"]).ToLowerInvariant()
-            $sqlTail = ([string]$r["TailSha"]).ToLowerInvariant()
-        } finally { $r.Close() }
-        if ($sqlLen -ne $local.Length -or $sqlHead -ne $local.HeadSha256 -or $sqlTail -ne $local.TailSha256) {
-            throw "El archivo '$BackupFile' visto por SQL Server difiere del visto por este puesto (local: $($local.Length) B [$($local.HeadSha256.Substring(0,12))..$($local.TailSha256.Substring(0,12))]; SQL: $sqlLen B [$($sqlHead.Substring(0,12))..$($sqlTail.Substring(0,12))])."
+            [void]$cmd.ExecuteNonQuery()
+        } catch {
+            throw "La cuenta del servicio SQL Server no pudo escribir la sonda de respaldo en '$dirFull' (BACKUP ... COPY_ONLY): $($_.Exception.Message). Conceda escritura a la cuenta del servicio en la carpeta (y en el recurso compartido en modo red)."
         }
     } finally { $conn.Dispose() }
+
+    $header = Get-GymBackupHeader -ServerInstance $ServerInstance -BackupFile $probePath
+    if (-not $header.DatabaseName.Equals("model", [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "La sonda '$probePath' leída por SQL Server declara la base '$($header.DatabaseName)' y no 'model'."
+    }
+    if (-not (Test-Path -LiteralPath $probePath -PathType Leaf)) {
+        throw "SQL Server escribió la sonda '$probePath', pero este puesto no la ve: el servicio SQL Server y el puesto no ven el mismo directorio de respaldos. Retire la sonda manualmente en el servidor."
+    }
+    if ((Get-Item -LiteralPath $probePath -Force).Length -le 0) {
+        throw "La sonda '$probePath' está vacía vista desde este puesto."
+    }
+    Remove-Item -LiteralPath $probePath -Force -ErrorAction Stop
+    $stillVisible = $true
+    try {
+        [void](Get-GymBackupHeader -ServerInstance $ServerInstance -BackupFile $probePath)
+    } catch {
+        $stillVisible = $false
+    }
+    if ($stillVisible) {
+        throw "Este puesto borró la sonda '$probePath', pero SQL Server la sigue leyendo: no ven el mismo directorio de respaldos."
+    }
+    [void]$script:GymSharedDirConfirmed.Add("$ServerInstance|$dirFull")
+}
+
+function Confirm-GymSharedBackupFile {
+    <#
+    .SYNOPSIS
+        Verifica un .bak desde ambos lados antes de usarlo:
+          - el directorio que lo contiene está confirmado como compartido (Confirm-GymSharedBackupDirectory, una vez por ejecución);
+          - este puesto calcula el SHA-256 del archivo completo y, si se indica, lo compara con -ExpectedSha256;
+          - SQL Server, con la cuenta de su servicio, lee su copia completa con RESTORE VERIFYONLY ... WITH CHECKSUM
+            (verifica las sumas de comprobación de cada página y del conjunto) y RESTORE HEADERONLY; si se indica,
+            el BackupSetGUID debe coincidir con -ExpectedBackupSetGuid.
+        Devuelve Sha256 y la cabecera.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$ServerInstance,
+        [Parameter(Mandatory = $true)][string]$BackupFile,
+        [string]$ExpectedSha256 = "",
+        [string]$ExpectedBackupSetGuid = ""
+    )
+    if (-not (Test-Path -LiteralPath $BackupFile -PathType Leaf)) {
+        throw "No existe el archivo de respaldo '$BackupFile' desde este puesto."
+    }
+    if ($BackupFile -match "'") {
+        throw "La ruta del archivo de respaldo '$BackupFile' no puede contener comillas simples."
+    }
+    $full = (Get-Item -LiteralPath $BackupFile -Force).FullName
+    $dirFull = [System.IO.Path]::GetDirectoryName($full).TrimEnd('\')
+    if (-not $script:GymSharedDirConfirmed.Contains("$ServerInstance|$dirFull")) {
+        Confirm-GymSharedBackupDirectory -ServerInstance $ServerInstance -BackupDirectory $dirFull
+    }
+    $localSha = Get-GymFileSha256 -Path $full
+    if (-not [string]::IsNullOrWhiteSpace($ExpectedSha256) -and $localSha -ne $ExpectedSha256.Trim().ToLowerInvariant()) {
+        throw "El SHA-256 completo de '$full' visto por este puesto ($localSha) no coincide con el registrado ($($ExpectedSha256.Trim().ToLowerInvariant()))."
+    }
+    $conn = New-GymMasterConnection -ServerInstance $ServerInstance
+    try {
+        $cmd = $conn.CreateCommand()
+        $cmd.CommandTimeout = 0
+        $cmd.CommandText = "RESTORE VERIFYONLY FROM DISK = @Archivo WITH CHECKSUM;"
+        [void]$cmd.Parameters.Add("@Archivo", [System.Data.SqlDbType]::NVarChar, 4000)
+        $cmd.Parameters["@Archivo"].Value = $full
+        try {
+            [void]$cmd.ExecuteNonQuery()
+        } catch {
+            throw "SQL Server no pudo verificar su copia de '$full' (RESTORE VERIFYONLY WITH CHECKSUM): $($_.Exception.Message)"
+        }
+    } finally { $conn.Dispose() }
+    $header = Get-GymBackupHeader -ServerInstance $ServerInstance -BackupFile $full
+    if (-not [string]::IsNullOrWhiteSpace($ExpectedBackupSetGuid) -and $header.BackupSetGUID -ne $ExpectedBackupSetGuid.Trim().ToLowerInvariant()) {
+        throw "RESTORE HEADERONLY de '$full' indica BackupSetGUID '$($header.BackupSetGUID)', distinto del registrado '$($ExpectedBackupSetGuid.Trim().ToLowerInvariant())'."
+    }
+    return [PSCustomObject]@{ Sha256 = $localSha; Header = $header }
+}
+
+function Assert-GymBackupMatchesTarget {
+    <#
+    .SYNOPSIS
+        Antes de restaurar, comprueba que el respaldo registrado existe, conserva su SHA-256, pertenece a la base y a la
+        instancia destino (RESTORE HEADERONLY: ServerName, DatabaseName, FamilyGUID, BindingID, BackupSetGUID) y que la base
+        destino es la misma (FamilyGUID). La comparación de identidad con la base destino SOLO se omite si la base existe y
+        NO está ONLINE (p. ej. RESTORING tras un corte) y se pasó -AllowNonOnlineTarget; si está ONLINE con otra identidad
+        se rechaza siempre. Sin -AllowNonOnlineTarget una base existente que no esté ONLINE también se rechaza.
+    #>
+    param(
+        $Backup,
+        [Parameter(Mandatory = $true)]$SqlInfo,
+        [Parameter(Mandatory = $true)][string]$ServerInstance,
+        [Parameter(Mandatory = $true)][string]$DatabaseName,
+        [switch]$AllowNonOnlineTarget
+    )
+    if ($null -eq $Backup) { throw "No hay registro de respaldo para restaurar." }
+    $file = [string]$Backup.archivo
+    if ([string]::IsNullOrWhiteSpace($file) -or -not (Test-Path -LiteralPath $file -PathType Leaf)) {
+        throw "No existe el archivo de respaldo requerido: '$file'."
+    }
+    $recordedSha = ([string]$Backup.sha256).ToLowerInvariant()
+    if ([string]::IsNullOrWhiteSpace($recordedSha)) {
+        throw "El registro del respaldo '$file' no contiene SHA-256; restauración cancelada."
+    }
+    $actualSha = Get-GymFileSha256 -Path $file
+    if ($actualSha -ne $recordedSha) {
+        throw "El SHA-256 del respaldo '$file' no coincide con el registrado (esperado: $recordedSha; real: $actualSha); restauración cancelada."
+    }
+    $recServer = [string]$Backup.serverName
+    $recDb = [string]$Backup.databaseName
+    $recFamily = ([string]$Backup.familyGuid).ToLowerInvariant()
+    $recBinding = ([string]$Backup.bindingId).ToLowerInvariant()
+    $recSet = ([string]$Backup.backupSetGuid).ToLowerInvariant()
+    if ([string]::IsNullOrWhiteSpace($recServer) -or [string]::IsNullOrWhiteSpace($recDb) -or ([string]::IsNullOrWhiteSpace($recFamily) -and [string]::IsNullOrWhiteSpace($recBinding))) {
+        throw "El registro del respaldo '$file' no vincula instancia/base/identidad (serverName, databaseName, familyGuid/bindingId); restauración rechazada."
+    }
+    if (-not $recDb.Equals($DatabaseName, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "El respaldo registrado pertenece a la base '$recDb' y no a '$DatabaseName'; restauración rechazada."
+    }
+    if (-not ([string]$SqlInfo.ServerName).Equals($recServer, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "La instancia destino '$($SqlInfo.ServerName)' no coincide con la instancia registrada del respaldo ('$recServer'); restauración rechazada."
+    }
+    if ($SqlInfo.DatabaseExists) {
+        $isOnline = ([string]$SqlInfo.DatabaseStatus).Equals("ONLINE", [System.StringComparison]::OrdinalIgnoreCase)
+        if ($isOnline) {
+            if ([string]::IsNullOrWhiteSpace([string]$SqlInfo.FamilyGuid) -or [string]::IsNullOrWhiteSpace($recFamily)) {
+                throw "No se pudo comparar la identidad (FamilyGUID) de la base destino [$DatabaseName] ONLINE con la del respaldo '$file'; restauración rechazada."
+            }
+            if (([string]$SqlInfo.FamilyGuid).ToLowerInvariant() -ne $recFamily) {
+                throw "La base destino [$DatabaseName] en '$($SqlInfo.ServerName)' está ONLINE con FamilyGUID '$($SqlInfo.FamilyGuid)', distinto del respaldo '$recFamily' (es otra base); restauración rechazada."
+            }
+        } elseif (-not $AllowNonOnlineTarget) {
+            throw "La base destino [$DatabaseName] está en estado '$($SqlInfo.DatabaseStatus)' (no ONLINE); solo la recuperación (-RecoverOnly) puede restaurar sobre ella."
+        }
+    }
+    $shared = Confirm-GymSharedBackupFile -ServerInstance $ServerInstance -BackupFile $file -ExpectedSha256 $recordedSha -ExpectedBackupSetGuid $recSet
+    $header = $shared.Header
+    if (-not $header.DatabaseName.Equals($DatabaseName, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "RESTORE HEADERONLY indica base '$($header.DatabaseName)' (se esperaba '$recDb'); restauración rechazada."
+    }
+    if (-not $header.ServerName.Equals($recServer, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "RESTORE HEADERONLY indica instancia '$($header.ServerName)', distinta de '$($SqlInfo.ServerName)'; restauración rechazada."
+    }
+    if (-not [string]::IsNullOrWhiteSpace($recFamily) -and $header.FamilyGUID -ne $recFamily) {
+        throw "RESTORE HEADERONLY indica FamilyGUID '$($header.FamilyGUID)' distinto del registrado '$recFamily'; restauración rechazada."
+    }
+    if (-not [string]::IsNullOrWhiteSpace($recBinding) -and $header.BindingID -ne $recBinding) {
+        throw "RESTORE HEADERONLY indica BindingID '$($header.BindingID)' distinto del registrado '$recBinding'; restauración rechazada."
+    }
 }
 
 function ConvertTo-GymSid {
@@ -1035,12 +1321,42 @@ function ConvertTo-GymSid {
     }
 }
 
+function Set-GymOwnerAdministrators {
+    <#
+    .SYNOPSIS
+        Fija BUILTIN\Administradores (S-1-5-32-544) como propietario de la ruta (y, con -Recurse, de todo su contenido)
+        sin modificar la DACL. Un operador propietario podría reescribir la DACL aunque no tenga permisos de escritura.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [switch]$Recurse
+    )
+    $admins = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-32-544")
+    $root = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    $items = New-Object System.Collections.Generic.List[object]
+    $items.Add($root)
+    if ($Recurse -and $root.PSIsContainer) {
+        foreach ($child in @(Get-ChildItem -LiteralPath $root.FullName -Recurse -Force -ErrorAction Stop)) { $items.Add($child) }
+    }
+    foreach ($it in $items) {
+        if ($it.PSIsContainer) {
+            $sec = New-Object System.Security.AccessControl.DirectorySecurity
+            $sec.SetOwner($admins)
+            [System.IO.Directory]::SetAccessControl($it.FullName, $sec)
+        } else {
+            $sec = New-Object System.Security.AccessControl.FileSecurity
+            $sec.SetOwner($admins)
+            [System.IO.File]::SetAccessControl($it.FullName, $sec)
+        }
+    }
+}
+
 function Test-GymInstallRootAcl {
     <#
     .SYNOPSIS
-        Verifica que InstallRoot (y sus subcarpetas app, app.anterior, estado, logs, staging) tenga ACL restringida:
-        herencia deshabilitada, solo SYSTEM y Administradores pueden escribir, y BUILTIN\Users solo lectura/ejecución
-        (en staging solo SYSTEM y Administradores).
+        Verifica que InstallRoot y TODO su contenido tengan ACL restringida: propietario SYSTEM o Administradores,
+        herencia deshabilitada en la raíz, solo SYSTEM y Administradores pueden escribir, y BUILTIN\Users solo
+        lectura/ejecución (en staging solo SYSTEM y Administradores).
     #>
     param([Parameter(Mandatory = $true)][string]$InstallRoot)
     $sidSystem = "S-1-5-18"
@@ -1058,12 +1374,13 @@ function Test-GymInstallRootAcl {
     ) -bor 0x40000000 -bor 0x10000000
 
     $violations = New-Object System.Collections.Generic.List[string]
-    $itemsChecked = 0
     $fullRoot = [System.IO.Path]::GetFullPath($InstallRoot).TrimEnd('\')
     $stagingFull = (Join-Path $fullRoot "staging").TrimEnd('\')
+    $counter = @{ n = 0 }
 
-    function Inspect-AclPath([string]$TargetPath, [bool]$RequireProtected, [bool]$AllowUsersReadOnly) {
-        $script:checkedCount++
+    $inspect = {
+        param([string]$TargetPath, [bool]$RequireProtected, [bool]$AllowUsersReadOnly)
+        $counter.n++
         try {
             $acl = Get-Acl -LiteralPath $TargetPath -ErrorAction Stop
         } catch {
@@ -1073,6 +1390,16 @@ function Test-GymInstallRootAcl {
         if ($null -eq $acl -or $null -eq $acl.Access) {
             $violations.Add("$TargetPath [ACL vacía o ilegible]")
             return
+        }
+        $ownerSid = ""
+        try {
+            $ownerRef = $acl.GetOwner([System.Security.Principal.SecurityIdentifier])
+            if ($null -ne $ownerRef) { $ownerSid = $ownerRef.Value }
+        } catch {
+            $violations.Add("$TargetPath [propietario no resoluble: $($_.Exception.Message)]")
+        }
+        if ($ownerSid -ne $sidSystem -and $ownerSid -ne $sidAdmins) {
+            $violations.Add("$TargetPath [propietario no autorizado: $(if ($ownerSid) { $ownerSid } else { 'desconocido' }) (solo SYSTEM o Administradores)]")
         }
         if ($RequireProtected -and -not [bool]$acl.AreAccessRulesProtected) {
             $violations.Add("$TargetPath [herencia de permisos habilitada]")
@@ -1104,37 +1431,30 @@ function Test-GymInstallRootAcl {
         }
     }
 
-    $script:checkedCount = 0
-    Inspect-AclPath $fullRoot $true $true
-    if (Test-Path -LiteralPath $stagingFull -PathType Container) {
-        Inspect-AclPath $stagingFull $true $false
-    }
-    foreach ($sub in @("app", "app.anterior", "estado", "logs", "staging")) {
-        $subPath = Join-Path $fullRoot $sub
-        if (-not (Test-Path -LiteralPath $subPath -PathType Container)) { continue }
-        $isStaging = ($sub -ieq "staging")
-        if (-not $isStaging) {
-            Inspect-AclPath $subPath $false $true
-        }
-        foreach ($child in @(Get-ChildItem -LiteralPath $subPath -Recurse -Force -ErrorAction SilentlyContinue)) {
-            Inspect-AclPath $child.FullName $false (-not $isStaging)
+    & $inspect $fullRoot $true $true
+    foreach ($top in @(Get-ChildItem -LiteralPath $fullRoot -Force -ErrorAction SilentlyContinue)) {
+        $isStaging = $top.PSIsContainer -and ($top.FullName.TrimEnd('\') -ieq $stagingFull)
+        & $inspect $top.FullName $isStaging (-not $isStaging)
+        if ($top.PSIsContainer) {
+            foreach ($child in @(Get-ChildItem -LiteralPath $top.FullName -Recurse -Force -ErrorAction SilentlyContinue)) {
+                & $inspect $child.FullName $false (-not $isStaging)
+            }
         }
     }
-    $itemsChecked = $script:checkedCount
     return [PSCustomObject]@{
         Path         = $fullRoot
         Compliant    = ($violations.Count -eq 0)
         Violations   = @($violations)
-        ItemsChecked = $itemsChecked
+        ItemsChecked = $counter.n
     }
 }
 
 function Set-GymInstallRootAcl {
     <#
     .SYNOPSIS
-        Aplica y verifica la ACL NTFS restringida en InstallRoot (SYSTEM y Administradores: Control total;
-        BUILTIN\Users: Lectura y ejecución; staging: solo SYSTEM y Administradores; herencia deshabilitada).
-        Falla cerrada si no se puede asegurar.
+        Aplica y verifica la ACL NTFS restringida en InstallRoot (propietario Administradores en la raíz y en todo su
+        contenido; SYSTEM y Administradores: Control total; BUILTIN\Users: Lectura y ejecución; staging: solo SYSTEM y
+        Administradores; herencia deshabilitada en la raíz). Falla cerrada si no se puede asegurar.
     #>
     param(
         [Parameter(Mandatory = $true)][string]$InstallRoot,
@@ -1151,6 +1471,7 @@ function Set-GymInstallRootAcl {
 
     if (-not [string]::IsNullOrWhiteSpace($ResetSubPathOnly)) {
         if (Test-Path -LiteralPath $ResetSubPathOnly) {
+            Set-GymOwnerAdministrators -Path $ResetSubPathOnly -Recurse
             $resetOut = & $icacls $ResetSubPathOnly /reset /T /C /Q 2>&1
             if ($LASTEXITCODE -ne 0) {
                 throw "No se pudo restablecer la ACL en '$ResetSubPathOnly' (icacls código $LASTEXITCODE): $($resetOut -join ' ')"
@@ -1158,6 +1479,7 @@ function Set-GymInstallRootAcl {
         }
     } else {
         $sec = New-Object System.Security.AccessControl.DirectorySecurity
+        $sec.SetOwner((New-Object System.Security.Principal.SecurityIdentifier($sidAdmins)))
         $sec.SetAccessRuleProtection($true, $false)
         foreach ($sid in @($sidSystem, $sidAdmins)) {
             $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
@@ -1168,6 +1490,9 @@ function Set-GymInstallRootAcl {
             (New-Object System.Security.Principal.SecurityIdentifier($sidUsers)),
             [System.Security.AccessControl.FileSystemRights]::ReadAndExecute, $inherit, $prop, $allow)))
         [System.IO.Directory]::SetAccessControl($fullRoot, $sec)
+
+        # Propietario Administradores en todo el contenido (antes de restablecer DACL: un propietario operador podría reescribirla)
+        Set-GymOwnerAdministrators -Path $fullRoot -Recurse
 
         foreach ($item in @(Get-ChildItem -LiteralPath $fullRoot -Force -ErrorAction Stop)) {
             if ($item.PSIsContainer -and $item.Name -ieq "staging") { continue }
@@ -1182,6 +1507,7 @@ function Set-GymInstallRootAcl {
         $stagingDir = Join-Path $fullRoot "staging"
         if (Test-Path -LiteralPath $stagingDir -PathType Container) {
             $stgSec = New-Object System.Security.AccessControl.DirectorySecurity
+            $stgSec.SetOwner((New-Object System.Security.Principal.SecurityIdentifier($sidAdmins)))
             $stgSec.SetAccessRuleProtection($true, $false)
             foreach ($sid in @($sidSystem, $sidAdmins)) {
                 $stgSec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(

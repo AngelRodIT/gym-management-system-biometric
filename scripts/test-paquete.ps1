@@ -9,22 +9,26 @@
     Sección 2 (paquete):  construye (o recibe) el .zip con scripts/Build-Package.ps1 y valida nombre versionado,
                          SHA-256, manifiesto, arquitectura, dependencias, exclusión del SDK y rechazo de .exe.config
                          con credenciales.
-    Sección 3 (SQL):      ensayo completamente aislado en una instancia SQL Server LocalDB efímera de nombre único
-                         creada y eliminada por esta corrida (rechaza MSSQLLocalDB y cualquier instancia preexistente;
-                         nunca borra bases ajenas):
-                           - migraciones 001..003 desde la base inicial histórica (v1, con datos) y desde
+    Sección 3 (SQL):      ensayo completamente aislado en instancias SQL Server LocalDB efímeras de nombre único creadas,
+                         marcadas como propias (token en master) y eliminadas por esta corrida; un nombre explícito se protege
+                         con un mutex con nombre, nunca se adopta una instancia preexistente y solo se borra una instancia con el
+                         marcador de esta corrida; si la base no está limpia, el ensayo aborta:
+                           - migraciones 001..004 desde la base inicial histórica (v1, con datos) y desde
                              database/SistemaGimnasio.sql, re-ejecución idempotente y convergencia de esquema;
-                           - instalación en carpeta personalizada con endurecimiento/verificación de ACL, casos de falla
-                             cerrada (falta/alteración de .sha256, ocultos en modo directorio, SDK alterado antes de tocar
-                             SQL, modo red sin UNC, BackupDirectory con ACL insegura), arranque de humo verificando ventana
-                             principal esperada y ausencia de diálogos de error;
-                           - actualización conservando connectionStrings cifrada (configProtectionProvider), validación de
-                             alineación instancia/base, fallo inyectado al renombrar (archivo bloqueado) con compensación,
-                             migración fallida con restauración automática;
-                           - reversión: falla cerrada sin registro/otra versión/bak alterado antes de respaldar, rechazo en
-                             otra instancia/base (RESTORE HEADERONLY), preservación de .bak >14 días (-SkipRetention), fallo
-                             inyectado al renombrar en -Rollback con compensación, recuperación automática (-RecoverOnly) tras
-                             interrupción en SINGLE_USER y RESTORING, y reversión completa v2 -> v1.
+                           - instalación con verificación del paquete ANTES de tocar el puesto (ZIP sin .sha256: sin carpetas,
+                             sin cambios de ACL y sin RESTORE automático), ACL con propietario Administradores, casos de falla
+                             cerrada, sonda de directorio compartido con BACKUP ... COPY_ONLY real y .bak comparado por SHA-256
+                             completo, arranque de humo (ventana esperada visible al aparecer y al final de la espera);
+                           - actualización conservando connectionStrings cifrada, coherencia app/instancia (también con
+                             -InitializeDatabase en otra instancia), identidad FamilyGUID del destino ONLINE, migración fallida y
+                             fallo al renombrar con compensación;
+                           - journal de fases: corte simulado (GYM_INSTALL_TEST_CRASH_AT) en preparado, base_migrada/base_restaurada,
+                             tras el último renombrado y en app_activada, en actualización y en reversión, con recuperación hacia
+                             delante o hacia atrás según la fase y la versión real de 'app'; compensación incompleta (renombrado y
+                             devolución bloqueados con GYM_INSTALL_TEST_FAIL_MOVE) conservada para -RecoverOnly;
+                           - reversión: falla cerrada sin registro/otra versión/bak alterado/conexión de la app en otra instancia,
+                             -RecoverOnly -SkipDatabase sin limpiar una operación SQL, recuperación tras SINGLE_USER y RESTORING, y
+                             reversión completa v2 -> v1.
     Cualquier excepción no controlada cuenta como fallo (exit 1). Con -RequireSql la fase SQL nunca se omite.
 .PARAMETER PackagePath
     Paquete .zip ya generado (p. ej. por el paso de CI). Si se omite se construye desde -BinDirectory.
@@ -88,6 +92,60 @@ function Get-LocalDbInstances([string]$SqlLocalDbExe) {
     return @($raw | ForEach-Object { [string]$_ } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { $_.Trim() })
 }
 
+$script:instanceMutex = $null
+
+function Enter-InstanceNameMutex([string]$InstName) {
+    # Un nombre explícito solo puede usarlo una corrida a la vez: mutex con nombre tomado ANTES de comprobar si la instancia existe.
+    if ($null -ne $script:instanceMutex) { return }
+    $m = New-Object System.Threading.Mutex($false, ("Local\GymPkgLocalDb_" + $InstName.ToLowerInvariant()))
+    $acquired = $false
+    try {
+        $acquired = $m.WaitOne(0)
+    } catch [System.Threading.AbandonedMutexException] {
+        $acquired = $true
+    }
+    if (-not $acquired) {
+        $m.Dispose()
+        throw "Guardrail: la instancia LocalDB '$InstName' está en uso por otra corrida del ensayo (mutex con nombre ocupado); se aborta sin tocarla."
+    }
+    $script:instanceMutex = $m
+}
+
+function New-OwnedInstanceMarker([string]$Name) {
+    # Marca la instancia recién creada como propia de esta corrida (propiedad extendida con un token único en master).
+    $token = [Guid]::NewGuid().ToString("N")
+    Invoke-SqlNonQuery "(localdb)\$Name" "master" "EXEC sys.sp_addextendedproperty @name = N'GymPkgOwnerToken', @value = N'$token';"
+    return $token
+}
+
+function Get-InstanceOwnerToken([string]$Name) {
+    $v = Invoke-SqlScalar "(localdb)\$Name" "master" "SELECT CAST(value AS NVARCHAR(200)) FROM sys.extended_properties WHERE class = 0 AND name = N'GymPkgOwnerToken';"
+    if ($null -eq $v -or $v -is [DBNull]) { return "" }
+    return [string]$v
+}
+
+function Remove-OwnedLocalDbInstance([string]$SqlLocalDbExe, [string]$Name, [string]$Token) {
+    # Solo borra la instancia si contiene el marcador con el token de esta corrida; nunca una instancia ajena con el mismo nombre.
+    $found = ""
+    try {
+        $found = Get-InstanceOwnerToken -Name $Name
+    } catch {
+        Write-Warning "No se pudo leer el marcador de la instancia '$Name' ($($_.Exception.Message)); no se borra."
+        return $false
+    }
+    if ([string]::IsNullOrWhiteSpace($Token) -or $found -ne $Token) {
+        Write-Warning "La instancia LocalDB '$Name' no tiene el marcador de esta corrida; no se borra."
+        return $false
+    }
+    & $SqlLocalDbExe stop $Name -k 2>&1 | Out-Null
+    & $SqlLocalDbExe delete $Name 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warning "sqllocaldb delete '$Name' terminó con código $LASTEXITCODE."
+        return $false
+    }
+    return $true
+}
+
 function Assert-SafeEphemeralInstanceRequest([string]$RequestedInstance, [string]$SqlLocalDbExe) {
     if ([string]::IsNullOrWhiteSpace($RequestedInstance)) { return "" }
     if ($RequestedInstance -notmatch '^(?i)\(localdb\)\\([A-Za-z0-9_\-]+)$') {
@@ -100,6 +158,7 @@ function Assert-SafeEphemeralInstanceRequest([string]$RequestedInstance, [string
             throw "Guardrail: la instancia compartida '(localdb)\$instName' está prohibida para proteger bases preexistentes del usuario. Omita -SqlServerInstance para usar una instancia LocalDB efímera única."
         }
     }
+    Enter-InstanceNameMutex -InstName $instName
     if (-not [string]::IsNullOrWhiteSpace($SqlLocalDbExe)) {
         $existing = Get-LocalDbInstances -SqlLocalDbExe $SqlLocalDbExe
         foreach ($e in $existing) {
@@ -308,6 +367,50 @@ if (-not ("GymSmokeWindowProbe" -as [type])) {
     Add-Type -TypeDefinition $smokeProbeCode -Language CSharp
 }
 
+$privilegeCode = @"
+using System;
+using System.Runtime.InteropServices;
+
+public static class GymTestPrivilege {
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct TokPriv1Luid { public int Count; public long Luid; public int Attr; }
+    [DllImport("advapi32.dll", SetLastError = true)] private static extern bool AdjustTokenPrivileges(IntPtr htok, bool disall, ref TokPriv1Luid newst, int len, IntPtr prev, IntPtr relen);
+    [DllImport("advapi32.dll", SetLastError = true)] private static extern bool OpenProcessToken(IntPtr h, int acc, out IntPtr phtok);
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] private static extern bool LookupPrivilegeValue(string host, string name, ref long pluid);
+    [DllImport("kernel32.dll")] private static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr h);
+
+    public static bool Enable(string privilege) {
+        IntPtr htok;
+        if (!OpenProcessToken(GetCurrentProcess(), 0x0020 | 0x0008, out htok)) { return false; }
+        try {
+            TokPriv1Luid tp;
+            tp.Count = 1;
+            tp.Luid = 0;
+            tp.Attr = 0x00000002;
+            if (!LookupPrivilegeValue(null, privilege, ref tp.Luid)) { return false; }
+            if (!AdjustTokenPrivileges(htok, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero)) { return false; }
+            return Marshal.GetLastWin32Error() == 0;
+        } finally {
+            CloseHandle(htok);
+        }
+    }
+}
+"@
+if (-not ("GymTestPrivilege" -as [type])) {
+    Add-Type -TypeDefinition $privilegeCode -Language CSharp
+}
+
+function Enable-TestPrivilege([string]$Name) {
+    if (-not [GymTestPrivilege]::Enable($Name)) { throw "No se pudo habilitar el privilegio $Name (¿consola sin elevar?)." }
+}
+
+function Get-LocalGuestSid {
+    $acct = @(Get-CimInstance -ClassName Win32_UserAccount -Filter "LocalAccount = TRUE" -ErrorAction Stop | Where-Object { [string]$_.SID -match '-501$' }) | Select-Object -First 1
+    if ($null -eq $acct) { throw "No se encontró la cuenta local Invitado (RID 501) para simular un propietario estándar." }
+    return [string]$acct.SID
+}
+
 $workRoot = $null
 $sqllocaldbExe = $null
 $createdLocalDbInstances = New-Object System.Collections.Generic.List[string]
@@ -418,6 +521,20 @@ try {
     Assert-Check "Bitness: AnyCPU en SO x64 = proceso de 64 bits" ((Get-GymProcessBitnessForArchitecture -Architecture "AnyCPU" -Is64BitOs $true) -eq 64)
     $redacted = Get-GymRedactedConnectionString ("Data Source=x;User ID=u;" + "Pass" + "word=abc123;Encrypt=False")
     Assert-Check "Diagnóstico oculta contraseñas de la cadena de conexión" (($redacted -notmatch 'abc123') -and ($redacted -match '\*\*\*'))
+    # Item 6: enmascarado con DbConnectionStringBuilder (valores sintéticos entrecomillados con ' y " y ';' dentro)
+    $pk = "Pass" + "word"
+    $redactCases = @(
+        @{ Cadena = "Data Source=x;User ID=u;$pk='Sint;Secreto1=a';Encrypt=False"; Fragmentos = @("Sint", "Secreto1") },
+        @{ Cadena = "Data Source=x;Pwd=`"Sint;Secreto2`";Encrypt=False"; Fragmentos = @("Sint", "Secreto2") },
+        @{ Cadena = "Data Source=x; pwd = 'Sint''Doble;Secreto3'"; Fragmentos = @("Sint", "Doble", "Secreto3") },
+        @{ Cadena = "Data Source=x;$pk='SinCerrar;Secreto4"; Fragmentos = @("SinCerrar", "Secreto4") }
+    )
+    $redactFails = @()
+    foreach ($rc in $redactCases) {
+        $out = Get-GymRedactedConnectionString $rc.Cadena
+        foreach ($frag in $rc.Fragmentos) { if ($out -match [regex]::Escape($frag)) { $redactFails += "'$frag' visible en: $out" } }
+    }
+    Assert-Check "Enmascarado (DbConnectionStringBuilder) no deja visible nada de contraseñas entrecomilladas con ';' dentro" ($redactFails.Count -eq 0) ($redactFails -join "; ")
     Assert-Check "Detección de instancia remota vs local" (
         (Test-GymIsRemoteSqlInstance -ServerInstance "SERVIDOR-GYM\SQLEXPRESS01") -and
         (Test-GymIsRemoteSqlInstance -ServerInstance "192.168.1.50,1433") -and
@@ -443,6 +560,29 @@ try {
         Write-Utf8File $credCfg ("<?xml version=`"1.0`" encoding=`"utf-8`"?><configuration><connectionStrings><add name=`"GymDbConnection`" connectionString=`"Data Source=SRV;Initial Catalog=SistemaGimnasio;User ID=u;" + "Pass" + "word=Sec123`" /></connectionStrings></configuration>")
         $credRes = Test-GymConfigHasCredentials -ConfigPath $credCfg
         Assert-Check "Detector de credenciales identifica Password/User ID en .config" ($credRes.HasCredentials) ($credRes.Reasons -join "; ")
+        # Item 6: atributos y valores entrecomillados con ' y ", ';' dentro y entidades XML (valores sintéticos)
+        $pwk = "Pass" + "word"
+        $credCases = [ordered]@{
+            "atributo-comillas-simples"   = "<?xml version='1.0'?><configuration><connectionStrings><add name='GymDbConnection' connectionString='Data Source=SRV;Initial Catalog=SistemaGimnasio;User ID=u;$pwk=Sint123' /></connectionStrings></configuration>"
+            "valor-simple-con-punto-coma" = "<configuration><connectionStrings><add name=`"G`" connectionString=`"Data Source=SRV;$pwk='Sint;Valor=1';`" /></connectionStrings></configuration>"
+            "valor-doble-entidad"         = "<configuration><connectionStrings><add name=`"G`" connectionString=`"Data Source=SRV;Pwd=&quot;Sint;Valor&quot;`" /></connectionStrings></configuration>"
+            "pwd-espacios-comilla-doble"  = "<configuration><connectionStrings><add name='G' connectionString=`"Data Source=SRV; pwd = 'Sint''x;y'`" /></connectionStrings></configuration>"
+            "solo-user-id-entrecomillado" = "<configuration><connectionStrings><add name='G' connectionString=`"Data Source=SRV;User ID='u;x'`" /></connectionStrings></configuration>"
+            "appsettings-con-cadena"      = "<configuration><appSettings><add key='Otra' value='Server=SRV;$pwk=Sint' /></appSettings></configuration>"
+            "xml-invalido"                = "<configuration><connectionStrings>"
+        }
+        $credMissed = @()
+        foreach ($ck in $credCases.Keys) {
+            $cp = Join-Path $unitDir "cred-$ck.exe.config"
+            Write-Utf8File $cp $credCases[$ck]
+            if (-not (Test-GymConfigHasCredentials -ConfigPath $cp).HasCredentials) { $credMissed += $ck }
+        }
+        $cleanCfg = Join-Path $unitDir "cred-limpio.exe.config"
+        Write-Utf8File $cleanCfg "<configuration><connectionStrings><add name='GymDbConnection' connectionString='Data Source=.\SQLEXPRESS01;Initial Catalog=SistemaGimnasio;Integrated Security=True' providerName='System.Data.SqlClient' /></connectionStrings><startup><supportedRuntime version='v4.0' sku='.NETFramework,Version=v4.8'/></startup></configuration>"
+        $cleanRes = Test-GymConfigHasCredentials -ConfigPath $cleanCfg
+        Assert-Check "Detector de credenciales (DbConnectionStringBuilder) rechaza comillas simples/dobles, ';' en el valor y XML inválido, y acepta seguridad integrada" (
+            ($credMissed.Count -eq 0) -and (-not $cleanRes.HasCredentials)
+        ) "no detectados: $($credMissed -join ', '); limpio=$($cleanRes.HasCredentials) $($cleanRes.Reasons -join '; ')"
 
         Protect-TestConfigConnectionStrings -ConfigPath $cfg
         $secEnc = Get-GymConnectionStringsSection -ConfigPath $cfg
@@ -484,6 +624,25 @@ try {
         $preCheck = Test-GymInstallRootAcl -InstallRoot $aclRoot
         $applied = Set-GymInstallRootAcl -InstallRoot $aclRoot
         Assert-Check "ACL de InstallRoot detecta Everyone, endurece y verifica (staging solo SYSTEM/Admins)" ((-not $preCheck.Compliant) -and $applied.Compliant) "elementos=$($applied.ItemsChecked)"
+
+        # Item 7: archivo de estado propiedad de un usuario estándar (Invitado, RID 501): la verificación falla y el endurecimiento lo corrige
+        Enable-TestPrivilege "SeRestorePrivilege"
+        Enable-TestPrivilege "SeTakeOwnershipPrivilege"
+        $guestSid = Get-LocalGuestSid
+        $ownedFile = Join-Path $aclRoot "estado\instalacion.json"
+        Write-Utf8File $ownedFile "{}"
+        $ownSec = New-Object System.Security.AccessControl.FileSecurity
+        $ownSec.SetOwner((New-Object System.Security.Principal.SecurityIdentifier($guestSid)))
+        [System.IO.File]::SetAccessControl($ownedFile, $ownSec)
+        $ownerSet = (Get-Acl -LiteralPath $ownedFile).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+        $ownCheck = Test-GymInstallRootAcl -InstallRoot $aclRoot
+        $ownViolation = @($ownCheck.Violations | Where-Object { $_ -match 'instalacion\.json' -and $_ -match 'propietario no autorizado' })
+        $ownFixed = Set-GymInstallRootAcl -InstallRoot $aclRoot
+        $ownerAfter = (Get-Acl -LiteralPath $ownedFile).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+        $rootOwner = (Get-Acl -LiteralPath $aclRoot).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+        Assert-Check "ACL: archivo de InstallRoot propiedad de un usuario estándar falla la verificación y se corrige a propietario Administradores" (
+            ($ownerSet -eq $guestSid) -and (-not $ownCheck.Compliant) -and ($ownViolation.Count -ge 1) -and $ownFixed.Compliant -and ($ownerAfter -eq "S-1-5-32-544") -and ($rootOwner -eq "S-1-5-32-544")
+        ) "propietario inicial=$ownerSet; violaciones=$($ownViolation.Count); propietario final=$ownerAfter; raíz=$rootOwner"
     } finally {
         Remove-Item -LiteralPath $unitDir -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -491,6 +650,18 @@ try {
     # Guardrail instancia compartida MSSQLLocalDB (Item 10)
     $rGuard = Invoke-ChildScript -ScriptPath $selfScript -Arguments @("-SqlServerInstance", "(localdb)\MSSQLLocalDB")
     Assert-Check "Guardrail test-paquete.ps1 rechaza (localdb)\MSSQLLocalDB inmediatamente" (($rGuard.ExitCode -eq 1) -and ($rGuard.Output -match 'MSSQLLocalDB')) "código $($rGuard.ExitCode)"
+
+    # Item 9: un nombre explícito en uso por otra corrida (mutex con nombre ocupado) aborta sin tocar la instancia
+    $mutexInstName = "GymPkgMutex_" + [Guid]::NewGuid().ToString("N").Substring(0, 8)
+    $heldMutex = New-Object System.Threading.Mutex($false, ("Local\GymPkgLocalDb_" + $mutexInstName.ToLowerInvariant()))
+    $heldOk = $heldMutex.WaitOne(0)
+    try {
+        $rMutex = Invoke-ChildScript -ScriptPath $selfScript -Arguments @("-SqlServerInstance", "(localdb)\$mutexInstName")
+    } finally {
+        if ($heldOk) { $heldMutex.ReleaseMutex() }
+        $heldMutex.Dispose()
+    }
+    Assert-Check "Guardrail test-paquete.ps1: nombre explícito con mutex ocupado por otra corrida aborta (código 1)" ($heldOk -and ($rMutex.ExitCode -eq 1) -and ($rMutex.Output -match 'mutex')) "código $($rMutex.ExitCode)"
 
     # =================================================================
     Write-Section "Sección 2: Paquete versionado (Build-Package.ps1)"
@@ -610,21 +781,44 @@ try {
             $existingInstances = Get-LocalDbInstances -SqlLocalDbExe $sqllocaldbExe
             Assert-Check "Instancia LocalDB efímera no existía previamente" (($existingInstances -notcontains $ephemeralName) -and ($existingInstances -notcontains $otherName)) "$ephemeralName / $otherName"
 
-            & $sqllocaldbExe create $ephemeralName -s | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw "No se pudo crear la instancia LocalDB efímera '$ephemeralName' (código $LASTEXITCODE)." }
-            $createdLocalDbInstances.Add($ephemeralName)
+            if (($existingInstances -contains $ephemeralName) -or ($existingInstances -contains $otherName)) {
+                throw "Guardrail: la instancia LocalDB '$ephemeralName' o '$otherName' ya existía; el ensayo aborta sin adoptarla ni borrarla."
+            }
+            foreach ($newInst in @($ephemeralName, $otherName)) {
+                & $sqllocaldbExe create $newInst -s | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw "No se pudo crear la instancia LocalDB efímera '$newInst' (código $LASTEXITCODE)." }
+                # Marcar como propia antes de usarla: solo se borrará en la limpieza si conserva este token
+                $ownerToken = New-OwnedInstanceMarker -Name $newInst
+                $createdLocalDbInstances.Add([PSCustomObject]@{ Name = $newInst; Token = $ownerToken })
+            }
             $testInstance = "(localdb)\$ephemeralName"
-
-            & $sqllocaldbExe create $otherName -s | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw "No se pudo crear la segunda instancia LocalDB efímera '$otherName' (código $LASTEXITCODE)." }
-            $createdLocalDbInstances.Add($otherName)
             $otherInstance = "(localdb)\$otherName"
+            Assert-Check "Instancias efímeras marcadas como propias (token único en master)" (
+                ((Get-InstanceOwnerToken -Name $ephemeralName) -eq $createdLocalDbInstances[0].Token) -and ((Get-InstanceOwnerToken -Name $otherName) -eq $createdLocalDbInstances[1].Token)
+            )
+
+            # Item 9: una instancia ajena con el mismo nombre explícito no se adopta ni se borra
+            $foreignName = "GymPkgAjena_$sfx"
+            & $sqllocaldbExe create $foreignName | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "No se pudo crear la instancia ajena simulada '$foreignName' (código $LASTEXITCODE)." }
+            $rForeign = Invoke-ChildScript -ScriptPath $selfScript -Arguments @("-SqlServerInstance", "(localdb)\$foreignName")
+            $removedForeign = Remove-OwnedLocalDbInstance -SqlLocalDbExe $sqllocaldbExe -Name $foreignName -Token ([Guid]::NewGuid().ToString("N"))
+            $foreignStill = (Get-LocalDbInstances -SqlLocalDbExe $sqllocaldbExe) -contains $foreignName
+            Assert-Check "Guardrail: instancia LocalDB ajena con el mismo nombre explícito no se adopta (código 1) ni se borra sin el marcador propio" (
+                ($rForeign.ExitCode -eq 1) -and ($rForeign.Output -match 'ya existe') -and (-not $removedForeign) -and $foreignStill
+            ) "código $($rForeign.ExitCode); borrada=$removedForeign; sigue=$foreignStill"
+            # Limpieza de la instancia simulada (creada por este ensayo): se marca y se borra por la vía segura
+            $foreignToken = New-OwnedInstanceMarker -Name $foreignName
+            if (-not (Remove-OwnedLocalDbInstance -SqlLocalDbExe $sqllocaldbExe -Name $foreignName -Token $foreignToken)) {
+                throw "No se pudo borrar la instancia simulada '$foreignName' del ensayo."
+            }
 
             Write-Host "  Instancia LocalDB efímera principal: $testInstance (secundaria: $otherInstance)" -ForegroundColor Cyan
 
             $dbName = Get-GymDatabaseName
             $preDbExists = [int](Invoke-SqlScalar $testInstance "master" "SELECT CASE WHEN DB_ID(N'$dbName') IS NULL THEN 0 ELSE 1 END;")
             Assert-Check "Instancia efímera arranca limpia (sin [$dbName] preexistente)" ($preDbExists -eq 0)
+            if ($preDbExists -ne 0) { throw "La instancia efímera '$testInstance' no está limpia (ya contiene [$dbName]); el ensayo aborta sin tocarla." }
 
             $dbFilesMain = Join-Path $workRoot "dbfiles\principal"
             $dbFilesOther = Join-Path $workRoot "dbfiles\secundaria"
@@ -706,8 +900,20 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visita Sintética', '2
             New-Item -ItemType Directory -Path $zipNoShaDir -Force | Out-Null
             $zipNoSha = Join-Path $zipNoShaDir $zipName
             Copy-Item -LiteralPath $zipV1 -Destination $zipNoSha
+            # Item 5: la verificación del paquete ocurre antes de cualquier cambio en el puesto
+            $freshRoot = Join-Path $workRoot "instalacion-no-creada"
+            $rFresh = Invoke-ChildScript $installScript @("-InstallRoot", $freshRoot, "-ServerInstance", $testInstance, "-SqlcmdPath", $sqlcmdExe, "-PackagePath", $zipNoSha, "-BackupDirectory", (Join-Path $workRoot "respaldos-no-creados"), "-VendorSdkPath", $sdkDir, "-InitializeDatabase")
+            Assert-Check "Paquete .zip sin .sha256 verificado ANTES de tocar el puesto: no crea InstallRoot ni BackupDirectory" (
+                ($rFresh.ExitCode -eq 1) -and ($rFresh.Output -match '\.sha256') -and -not (Test-Path -LiteralPath $freshRoot) -and -not (Test-Path -LiteralPath (Join-Path $workRoot "respaldos-no-creados"))
+            ) "código $($rFresh.ExitCode)"
+            $sddlBeforeNoSha = (Get-Acl -LiteralPath $installRoot).Sddl
             $r = Invoke-ChildScript $installScript ($baseArgs + @("-PackagePath", $zipNoSha, "-BackupDirectory", $backupDir, "-VendorSdkPath", $sdkDir, "-InitializeDatabase"))
-            Assert-Check "Falla cerrada: paquete .zip sin archivo .sha256 publicado" (($r.ExitCode -eq 1) -and ($r.Output -match '\.sha256') -and -not (Test-Path -LiteralPath $appDir)) "código $($r.ExitCode)"
+            $sddlAfterNoSha = (Get-Acl -LiteralPath $installRoot).Sddl
+            $childrenAfterNoSha = @(Get-ChildItem -LiteralPath $installRoot -Force)
+            Assert-Check "Falla cerrada: paquete .zip sin archivo .sha256 publicado (sin carpetas nuevas ni cambios de ACL en InstallRoot)" (
+                ($r.ExitCode -eq 1) -and ($r.Output -match '\.sha256') -and -not (Test-Path -LiteralPath $appDir) -and
+                ($sddlAfterNoSha -eq $sddlBeforeNoSha) -and ($childrenAfterNoSha.Count -eq 0)
+            ) "código $($r.ExitCode); hijos=$($childrenAfterNoSha.Count); acl igual=$($sddlAfterNoSha -eq $sddlBeforeNoSha)"
 
             Write-Utf8File "$zipNoSha.sha256" ("0" * 64 + "  $zipName`n")
             $r = Invoke-ChildScript $installScript ($baseArgs + @("-PackagePath", $zipNoSha, "-BackupDirectory", $backupDir, "-VendorSdkPath", $sdkDir, "-InitializeDatabase"))
@@ -821,7 +1027,34 @@ SELECT CASE WHEN COL_LENGTH(N'dbo.Membresias', N'activa') IS NOT NULL AND OBJECT
                 Confirm-GymSharedBackupDirectory -ServerInstance $testInstance -BackupDirectory $backupDir
                 Confirm-GymSharedBackupFile -ServerInstance $testInstance -BackupFile ([string]$reinstState.respaldoPrevioMigracion.archivo)
             } catch { $sharedOk = $false; $sharedErr = $_.Exception.Message }
-            Assert-Check "Validación de directorio y archivo compartido por hash (SQL y puesto ven el mismo .bak)" $sharedOk $sharedErr
+            Assert-Check "Validación de directorio y archivo compartido (SQL y puesto ven el mismo .bak)" $sharedOk $sharedErr
+
+            # Item 8: la sonda la escribe el servicio SQL con un BACKUP real COPY_ONLY (no OPENROWSET con la identidad del login) y se borra
+            $probeBackups = [int](Invoke-SqlScalar $testInstance "msdb" "SELECT COUNT(*) FROM dbo.backupset bs JOIN dbo.backupmediafamily mf ON mf.media_set_id = bs.media_set_id WHERE bs.database_name = N'model' AND bs.is_copy_only = 1 AND mf.physical_device_name LIKE N'%gym-shared-probe-%';")
+            $probeLeft = @(Get-ChildItem -LiteralPath $backupDir -Filter "gym-shared-probe-*" -Force -ErrorAction SilentlyContinue)
+            Assert-Check "Sonda de directorio compartido: BACKUP DATABASE [model] ... COPY_ONLY real del servicio SQL, sin restos en la carpeta" (($probeBackups -ge 1) -and ($probeLeft.Count -eq 0)) "sondas en msdb=$probeBackups; restos=$($probeLeft.Count)"
+
+            # Item 8: un .bak alterado en la mitad (mismo tamaño y mismos 4 KiB inicial y final) se detecta con el SHA-256 completo
+            $origBak = [string]$reinstState.respaldoPrevioMigracion.archivo
+            $midBak = Join-Path $backupDir "SistemaGimnasio_ensayo_alterado_medio.bak"
+            Copy-Item -LiteralPath $origBak -Destination $midBak
+            $midBytes = [System.IO.File]::ReadAllBytes($midBak)
+            $midPos = [int]($midBytes.Length / 2)
+            $midBytes[$midPos] = ($midBytes[$midPos] -bxor 0xFF)
+            [System.IO.File]::WriteAllBytes($midBak, $midBytes)
+            $origBytes = [System.IO.File]::ReadAllBytes($origBak)
+            $edgeSha = [System.Security.Cryptography.SHA256]::Create()
+            try {
+                $sameEdges = ($origBytes.Length -eq $midBytes.Length) -and ($origBytes.Length -gt 8192) -and
+                    ([BitConverter]::ToString($edgeSha.ComputeHash($origBytes, 0, 4096)) -eq [BitConverter]::ToString($edgeSha.ComputeHash($midBytes, 0, 4096))) -and
+                    ([BitConverter]::ToString($edgeSha.ComputeHash($origBytes, $origBytes.Length - 4096, 4096)) -eq [BitConverter]::ToString($edgeSha.ComputeHash($midBytes, $midBytes.Length - 4096, 4096)))
+            } finally { $edgeSha.Dispose() }
+            $midRes = "aceptado"
+            try {
+                [void](Confirm-GymSharedBackupFile -ServerInstance $testInstance -BackupFile $midBak -ExpectedSha256 ([string]$reinstState.respaldoPrevioMigracion.sha256))
+            } catch { $midRes = $_.Exception.Message }
+            Remove-Item -LiteralPath $midBak -Force
+            Assert-Check "Archivo .bak alterado en la mitad (mismo tamaño y extremos) rechazado por SHA-256 completo" ($sameEdges -and ($midRes -match 'SHA-256')) "extremos iguales=$sameEdges; resultado=$midRes"
 
             # Menor 1: Arranque de humo verificando ventana principal esperada (título y handle visible) y sin diálogo de error
             $exe = Join-Path $appDir "Sistema_Gimnasio.exe"
@@ -829,6 +1062,7 @@ SELECT CASE WHEN COL_LENGTH(N'dbo.Membresias', N'activa') IS NOT NULL AND OBJECT
             try {
                 $proc = Start-Process -FilePath $exe -WorkingDirectory $appDir -PassThru
                 $expectedWindowFound = $false
+                $expectedWindowStillVisible = $false
                 $errorDialogFound = $false
                 $seenWindows = @()
                 $deadline = (Get-Date).AddSeconds(20)
@@ -850,18 +1084,21 @@ SELECT CASE WHEN COL_LENGTH(N'dbo.Membresias', N'activa') IS NOT NULL AND OBJECT
                         if ($expectedWindowFound) {
                             Start-Sleep -Seconds 2
                             $proc.Refresh()
-                            $winsAfter = @([GymSmokeWindowProbe]::GetVisibleWindows($proc.Id))
+                            $winsAfter = @()
+                            if (-not $proc.HasExited) { $winsAfter = @([GymSmokeWindowProbe]::GetVisibleWindows($proc.Id)) }
                             foreach ($w2 in $winsAfter) {
                                 if ($w2.ClassName -eq '#32770' -or $w2.Title -match '(?i)\b(error|excepci[oó]n|crash|werfault)\b') { $errorDialogFound = $true }
+                                if ($w2.Handle -ne 0 -and $w2.Title -match 'Inicio de sesi.n.*Gimnasio Zona Fitness') { $expectedWindowStillVisible = $true }
                             }
+                            $seenWindows = @($winsAfter | ForEach-Object { "hwnd=$($_.Handle) class=$($_.ClassName) title='$($_.Title)'" })
                             break
                         }
                     }
                 }
                 $alive = (-not $proc.HasExited) -and $proc.Responding
-                Assert-Check "Arranque de humo: proceso vivo, ventana esperada visible (título/handle) y sin diálogo de error" (
-                    $alive -and $expectedWindowFound -and (-not $errorDialogFound)
-                ) ("alive=$alive expectedWin=$expectedWindowFound errDlg=$errorDialogFound ventanas=[$($seenWindows -join '; ')]")
+                Assert-Check "Arranque de humo: proceso vivo, ventana esperada visible al aparecer y AL FINAL de la espera, sin diálogo de error" (
+                    $alive -and $expectedWindowFound -and $expectedWindowStillVisible -and (-not $errorDialogFound)
+                ) ("alive=$alive expectedWin=$expectedWindowFound sigueVisible=$expectedWindowStillVisible errDlg=$errorDialogFound ventanas=[$($seenWindows -join '; ')]")
             } finally {
                 if ($null -ne $proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue; Start-Sleep -Seconds 2 }
             }
@@ -910,6 +1147,18 @@ GO
             Assert-Check "Paquete v2 de ensayo generado (binario y migración nuevos)" (($r.ExitCode -eq 0) -and $zipV2) $(if ($zipV2) { [System.IO.Path]::GetFileName($zipV2) } else { "sin paquete" })
             if ($r.ExitCode -ne 0) { Show-ChildOutput $r "Build-Package.ps1 v2" }
 
+            # Item 4: -ServerInstance B -InitializeDatabase con la app apuntando a A se rechaza ANTES de crear nada en B
+            $otherDbBefore = [int](Invoke-SqlScalar $otherInstance "master" "SELECT CASE WHEN DB_ID(N'$dbName') IS NULL THEN 0 ELSE 1 END;")
+            $rInitOther = Invoke-ChildScript $installScript @("-InstallRoot", $installRoot, "-ServerInstance", $otherInstance, "-SqlcmdPath", $sqlcmdExe, "-PackagePath", $zipV2, "-BackupDirectory", $backupDir, "-InitializeDatabase", "-DataDirectory", $dbFilesOther)
+            $otherDbAfter = [int](Invoke-SqlScalar $otherInstance "master" "SELECT CASE WHEN DB_ID(N'$dbName') IS NULL THEN 0 ELSE 1 END;")
+            $stInitOther = Get-Content -LiteralPath $stateFile -Raw -Encoding UTF8 | ConvertFrom-Json
+            Assert-Check "Coherencia: actualización con -ServerInstance B -InitializeDatabase y app apuntando a A se rechaza sin crear la base en B" (
+                ($rInitOther.ExitCode -eq 1) -and ($rInitOther.Output -match 'GymDbConnection.*instancia') -and ($otherDbBefore -eq 0) -and ($otherDbAfter -eq 0) -and
+                ((Get-DirFingerprint $appDir) -eq $appFingerprintV1) -and ((Get-DbFingerprint $testInstance $dbName) -eq $dbFingerprintV1) -and
+                ($null -eq $stInitOther.operacionEnCurso) -and -not (Test-Path -LiteralPath (Join-Path $installRoot "app.nueva"))
+            ) "código $($rInitOther.ExitCode); base en B antes=$otherDbBefore después=$otherDbAfter"
+            if ($rInitOther.ExitCode -ne 1) { Show-ChildOutput $rInitOther "Install-Gym (-ServerInstance B -InitializeDatabase)" }
+
             # Item 4: Crear una base SistemaGimnasio distinta en la segunda instancia LocalDB efímera (en su propia carpeta de archivos)
             $otherMdf = Join-Path $dbFilesOther "$dbName.mdf"
             $otherLdf = Join-Path $dbFilesOther "${dbName}_log.ldf"
@@ -950,6 +1199,92 @@ GO
             ) "código $($rLockUpd.ExitCode); version=$($stateAfterLockUpd.actual.version)"
             if ($rLockUpd.ExitCode -ne 1 -or $dbAfterLockUpd -ne $dbFingerprintV1) { Show-ChildOutput $rLockUpd "Install-Gym (bloqueo actualización)" }
 
+            # ---------- Item 1/2: journal de fases; corte simulado en cada fase y recuperación por fase + versión real de 'app' ----------
+            $updArgs = $baseArgs + @("-PackagePath", $zipV2, "-BackupDirectory", $backupDir)
+            $rbArgs = $baseArgs + @("-Rollback", "-BackupDirectory", $backupDir)
+            $recArgs = $baseArgs + @("-RecoverOnly")
+            $v2FullCrash = "$v2Version+" + ([string]$manifestV1.commit).Substring(0, 7)
+            $v1Ver = [string]$manifestV1.version
+            $previousDir = Join-Path $installRoot "app.anterior"
+
+            function Invoke-InstallCrash([string]$Point, [string[]]$Arguments) {
+                $env:GYM_INSTALL_TEST_CRASH_AT = $Point
+                try { return (Invoke-ChildScript $installScript $Arguments) } finally { Remove-Item Env:\GYM_INSTALL_TEST_CRASH_AT -ErrorAction SilentlyContinue }
+            }
+            function Read-TestState { return (Get-Content -LiteralPath $stateFile -Raw -Encoding UTF8 | ConvertFrom-Json) }
+            function Test-NoLeftoverDirs {
+                return (@(Get-ChildItem -LiteralPath $installRoot -Directory -Force | Where-Object { $_.Name -like "app.nueva" -or $_.Name -like "app.restaurando" -or $_.Name -like "app.revertida-*" -or $_.Name -like "app.anterior.prev-*" }).Count -eq 0) -and
+                    -not (Test-Path -LiteralPath (Join-Path $installRoot "estado\operacion"))
+            }
+            function Invoke-CrashCase([string]$Label, [string]$Point, [string[]]$OpArgs, [string]$ExpectPhase, [string]$ExpectVersion, [string]$ExpectAppFp, [string]$ExpectDbFp, [string]$ExpectDecision) {
+                $c = Invoke-InstallCrash $Point $OpArgs
+                $stCrash = Read-TestState
+                $crashOk = ($c.ExitCode -eq 99) -and ($null -ne $stCrash.operacionEnCurso) -and ([string]$stCrash.operacionEnCurso.fase -eq $ExpectPhase)
+                if (-not $crashOk) { Show-ChildOutput $c "Install-Gym (corte en $Point)" }
+                $rec = Invoke-ChildScript $installScript $recArgs
+                $stRec = Read-TestState
+                $appFp = Get-DirFingerprint $appDir
+                $dbFp = Get-DbFingerprint $testInstance $dbName
+                $info = Get-GymSqlInstanceInfo -ServerInstance $testInstance -Database $dbName
+                $ok = $crashOk -and ($rec.ExitCode -eq 0) -and ($rec.Output -match $ExpectDecision) -and ($null -eq $stRec.operacionEnCurso) -and
+                    ([string]$stRec.actual.version -eq $ExpectVersion) -and ($appFp -eq $ExpectAppFp) -and ($dbFp -eq $ExpectDbFp) -and
+                    ($info.DatabaseStatus -eq "ONLINE") -and ($info.UserAccess -eq "MULTI_USER") -and (Test-NoLeftoverDirs)
+                Assert-Check $Label $ok ("corte=$($c.ExitCode) fase=$($stCrash.operacionEnCurso.fase); recuperación=$($rec.ExitCode); activa=$($stRec.actual.version); app igual=$($appFp -eq $ExpectAppFp); base igual=$($dbFp -eq $ExpectDbFp); sin restos=$(Test-NoLeftoverDirs)")
+                if (-not $ok) { Show-ChildOutput $rec "Install-Gym -RecoverOnly (tras corte en $Point)" }
+            }
+
+            # U1: corte tras 'preparado' (respaldo tomado, base sin migrar) -> vuelve a v1
+            Invoke-CrashCase "Journal: corte en actualización tras 'preparado' -> -RecoverOnly vuelve a v1 (app y base exactas)" "preparado" $updArgs "preparado" $v1Ver $appFingerprintV1 $dbFingerprintV1 'volver al estado de origen'
+            # U2: corte tras 'base_migrada' (base en v2, carpetas sin tocar) -> restaura la base y vuelve a v1
+            Invoke-CrashCase "Journal: corte en actualización tras 'base_migrada' -> -RecoverOnly restaura la base y vuelve a v1" "base_migrada" $updArgs "base_migrada" $v1Ver $appFingerprintV1 $dbFingerprintV1 'volver al estado de origen'
+
+            # Item 2 (U3): falla el último renombrado Y la devolución de la carpeta original -> se conserva operacionEnCurso y se sale con error
+            $env:GYM_INSTALL_TEST_FAIL_MOVE = "app.nueva>app;app.anterior>app"
+            try { $rBlocked = Invoke-ChildScript $installScript $updArgs } finally { Remove-Item Env:\GYM_INSTALL_TEST_FAIL_MOVE -ErrorAction SilentlyContinue }
+            $stBlocked = Read-TestState
+            Assert-Check "Compensación incompleta (renombrado y devolución bloqueados): código 1, operacionEnCurso conservada con detalle y sin ocultar que falta 'app'" (
+                ($rBlocked.ExitCode -eq 1) -and ($rBlocked.Output -match 'Compensaci.n incompleta') -and ($rBlocked.Output -match 'RecoverOnly') -and
+                ($null -ne $stBlocked.operacionEnCurso) -and ([string]$stBlocked.operacionEnCurso.fase -eq "compensacion_incompleta") -and
+                (-not [string]::IsNullOrWhiteSpace([string]$stBlocked.operacionEnCurso.detalleError)) -and -not (Test-Path -LiteralPath $appDir)
+            ) "código $($rBlocked.ExitCode); fase=$($stBlocked.operacionEnCurso.fase); app existe=$(Test-Path -LiteralPath $appDir)"
+            if ($rBlocked.ExitCode -ne 1) { Show-ChildOutput $rBlocked "Install-Gym (renombrados bloqueados)" }
+            $rRecBlocked = Invoke-ChildScript $installScript $recArgs
+            $stRecBlocked = Read-TestState
+            Assert-Check "Tras compensación incompleta, -RecoverOnly devuelve carpetas y base a v1 y limpia el journal" (
+                ($rRecBlocked.ExitCode -eq 0) -and ($null -eq $stRecBlocked.operacionEnCurso) -and ([string]$stRecBlocked.actual.version -eq $v1Ver) -and
+                ((Get-DirFingerprint $appDir) -eq $appFingerprintV1) -and ((Get-DbFingerprint $testInstance $dbName) -eq $dbFingerprintV1) -and (Test-NoLeftoverDirs)
+            ) "código $($rRecBlocked.ExitCode); activa=$($stRecBlocked.actual.version)"
+            if ($rRecBlocked.ExitCode -ne 0) { Show-ChildOutput $rRecBlocked "Install-Gym -RecoverOnly (tras compensación incompleta)" }
+
+            # U4: corte justo tras el ÚLTIMO renombrado y antes de registrarlo -> 'app' ya es v2 y la base v2: completa hacia delante (no restaura v1)
+            $cU4 = Invoke-InstallCrash "renombrado:nueva_a_app" $updArgs
+            $stU4 = Read-TestState
+            $rRecU4 = Invoke-ChildScript $installScript $recArgs
+            $stRecU4 = Read-TestState
+            $v2Applied = [int](Invoke-SqlScalar $testInstance $dbName "SELECT CASE WHEN OBJECT_ID(N'dbo.EnsayoActualizacion') IS NOT NULL AND (SELECT precio FROM dbo.Membresias WHERE nombre = N'Plan Ensayo Reversion') = 101.00 THEN 1 ELSE 0 END;")
+            Assert-Check "Journal: corte tras el último renombrado (sin registrar) -> -RecoverOnly completa hacia delante: app v2 + base v2, estado v2" (
+                ($cU4.ExitCode -eq 99) -and ([string]$stU4.operacionEnCurso.fase -eq "activando_app") -and ($rRecU4.ExitCode -eq 0) -and ($rRecU4.Output -match 'completar hacia delante') -and
+                ($null -eq $stRecU4.operacionEnCurso) -and ([string]$stRecU4.actual.version -eq $v2FullCrash) -and ([string]$stRecU4.anterior.version -eq $v1Ver) -and
+                ([string]$stRecU4.respaldoPrevioMigracion.paraVersion -eq $v2FullCrash) -and (Test-Path -LiteralPath (Join-Path $appDir "ENSAYO_V2.txt")) -and
+                ((Get-DirFingerprint $previousDir) -eq $appFingerprintV1) -and ($v2Applied -eq 1) -and (Test-NoLeftoverDirs)
+            ) "corte=$($cU4.ExitCode) fase=$($stU4.operacionEnCurso.fase); recuperación=$($rRecU4.ExitCode); activa=$($stRecU4.actual.version); migración v2=$v2Applied"
+            if ($rRecU4.ExitCode -ne 0) { Show-ChildOutput $rRecU4 "Install-Gym -RecoverOnly (corte tras renombrado)" }
+            $appFpV2Crash = Get-DirFingerprint $appDir
+            $dbFpV2Crash = Get-DbFingerprint $testInstance $dbName
+
+            # R1/R2: cortes en la reversión antes de activar carpetas -> se vuelve a v2 (restaura el respaldo de seguridad)
+            Invoke-CrashCase "Journal: corte en reversión tras 'preparado' -> -RecoverOnly mantiene v2 (app y base exactas)" "preparado" $rbArgs "preparado" $v2FullCrash $appFpV2Crash $dbFpV2Crash 'volver al estado de origen'
+            Invoke-CrashCase "Journal: corte en reversión tras 'base_restaurada' (base ya en v1) -> -RecoverOnly restaura el respaldo de seguridad y mantiene v2" "base_restaurada" $rbArgs "base_restaurada" $v2FullCrash $appFpV2Crash $dbFpV2Crash 'volver al estado de origen'
+            # R3: corte tras el último renombrado de la reversión -> 'app' ya es v1 y la base v1: completa hacia delante
+            Invoke-CrashCase "Journal: corte en reversión tras el último renombrado (sin registrar) -> -RecoverOnly completa hacia delante en v1" "renombrado:restaurando_a_app" $rbArgs "activando_app" $v1Ver $appFingerprintV1 $dbFingerprintV1 'completar hacia delante'
+            $stR3 = Read-TestState
+            Assert-Check "Tras completar la reversión recuperada: sin versión previa ni app.anterior (borrada solo tras confirmar)" (
+                ($null -eq $stR3.anterior) -and -not (Test-Path -LiteralPath $previousDir) -and @($stR3.limpiezaPendiente).Count -eq 0
+            ) "anterior=$($stR3.anterior.version)"
+            # U5/R4: cortes tras 'app_activada' (antes de confirmar) -> completan hacia delante
+            Invoke-CrashCase "Journal: corte en actualización tras 'app_activada' -> -RecoverOnly completa hacia delante en v2" "app_activada" $updArgs "app_activada" $v2FullCrash $appFpV2Crash $dbFpV2Crash 'completar hacia delante'
+            Invoke-CrashCase "Journal: corte en reversión tras 'app_activada' -> -RecoverOnly completa hacia delante en v1" "app_activada" $rbArgs "app_activada" $v1Ver $appFingerprintV1 $dbFingerprintV1 'completar hacia delante'
+
             # Actualización v1 -> v2 exitosa (conservando connectionStrings cifrada!)
             $r = Invoke-ChildScript $installScript ($baseArgs + @("-PackagePath", $zipV2, "-BackupDirectory", $backupDir))
             Assert-Check "Actualización v1 -> v2 (código 0)" ($r.ExitCode -eq 0) "código $($r.ExitCode)"
@@ -987,6 +1322,29 @@ GO
                 ([string]$backupRec.familyGuid -eq $bakHeaderV2.FamilyGUID) -and ([string]$backupRec.bindingId -eq $bakHeaderV2.BindingID) -and
                 (-not [string]::IsNullOrWhiteSpace([string]$backupRec.familyGuid))
             ) "server=$($backupRec.serverName) family=$($backupRec.familyGuid)"
+
+            # Item 3: la identidad (FamilyGUID) solo se omite si la base NO está ONLINE; ONLINE con otra identidad se rechaza siempre
+            $fakeOnline = $liveInfoV2 | Select-Object *
+            $fakeOnline.FamilyGuid = [Guid]::NewGuid().ToString().ToLowerInvariant()
+            $fakeRestoring = $liveInfoV2 | Select-Object *
+            $fakeRestoring.DatabaseStatus = "RESTORING"
+            $fakeRestoring.FamilyGuid = [Guid]::NewGuid().ToString().ToLowerInvariant()
+            $idResults = @{}
+            foreach ($case in @(
+                @{ K = "onlineOtraConPermiso"; Info = $fakeOnline; Allow = $true },
+                @{ K = "restoringConPermiso"; Info = $fakeRestoring; Allow = $true },
+                @{ K = "restoringSinPermiso"; Info = $fakeRestoring; Allow = $false },
+                @{ K = "onlineMisma"; Info = $liveInfoV2; Allow = $false }
+            )) {
+                try {
+                    Assert-GymBackupMatchesTarget -Backup $backupRec -SqlInfo $case.Info -ServerInstance $testInstance -DatabaseName $dbName -AllowNonOnlineTarget:([bool]$case.Allow)
+                    $idResults[$case.K] = "aceptado"
+                } catch { $idResults[$case.K] = $_.Exception.Message }
+            }
+            Assert-Check "Identidad del destino: ONLINE con otro FamilyGUID se rechaza aun con -AllowNonOnlineTarget; solo se omite si no está ONLINE" (
+                ($idResults["onlineOtraConPermiso"] -match 'ONLINE.*FamilyGUID') -and ($idResults["restoringConPermiso"] -eq "aceptado") -and
+                ($idResults["restoringSinPermiso"] -match 'no ONLINE') -and ($idResults["onlineMisma"] -eq "aceptado")
+            ) (($idResults.Keys | Sort-Object | ForEach-Object { "$_=$($idResults[$_])" }) -join " | ")
 
             $v2Db = [int](Invoke-SqlScalar $testInstance $dbName "SELECT CASE WHEN OBJECT_ID(N'dbo.EnsayoActualizacion') IS NOT NULL AND COL_LENGTH(N'dbo.Membresias', N'notaEnsayo') IS NOT NULL AND (SELECT precio FROM dbo.Membresias WHERE nombre = N'Plan Ensayo Reversion') = 101.00 THEN 1 ELSE 0 END;")
             Assert-Check "Migración de la v2 aplicada (esquema y datos cambiados)" ($v2Db -eq 1)
@@ -1065,9 +1423,25 @@ GO
             $otherDbFpBefore = Get-DbFingerprint $otherInstance $dbName
             $rRbOtherInst = Invoke-ChildScript $installScript @("-InstallRoot", $installRoot, "-ServerInstance", $otherInstance, "-SqlcmdPath", $sqlcmdExe, "-Rollback", "-BackupDirectory", $backupDir)
             Assert-Check "Falla cerrada: -Rollback rechaza restaurar respaldo en otra instancia SQL" (
-                ($rRbOtherInst.ExitCode -eq 1) -and ($rRbOtherInst.Output -match 'instancia destino.*no coincide|rechazada') -and
+                ($rRbOtherInst.ExitCode -eq 1) -and ($rRbOtherInst.Output -match 'GymDbConnection.*instancia|instancia destino.*no coincide|rechazada') -and
                 ((Get-DbFingerprint $otherInstance $dbName) -eq $otherDbFpBefore) -and ((Get-DirFingerprint $appDir) -eq $appFingerprintV2)
             ) "código $($rRbOtherInst.ExitCode)"
+
+            # Item 4: -Rollback con la conexión conservada de la app apuntando a otra instancia que la que se va a restaurar se rechaza
+            $mainCfgPath = Join-Path $appDir "Sistema_Gimnasio.exe.config"
+            $savedMainCfgRb = Get-Content -LiteralPath $mainCfgPath -Raw -Encoding UTF8
+            try {
+                Set-GymConnectionStringsSection -ConfigPath $mainCfgPath -SectionInfo ([PSCustomObject]@{ IsEncrypted = $false; ConnectionStrings = @{ GymDbConnection = @{ connectionString = "Data Source=$otherInstance;Initial Catalog=$dbName;Integrated Security=True"; providerName = "System.Data.SqlClient" } } })
+                $bakCountRbConn = @(Get-ChildItem -LiteralPath $backupDir -Filter "*.bak" -File).Count
+                $rRbConn = Invoke-ChildScript $installScript $rbArgs
+                $bakCountRbConnAfter = @(Get-ChildItem -LiteralPath $backupDir -Filter "*.bak" -File).Count
+            } finally {
+                Write-Utf8File $mainCfgPath $savedMainCfgRb $false
+            }
+            Assert-Check "Coherencia: -Rollback rechaza restaurar si la conexión conservada de la app apunta a otra instancia (sin respaldo ni RESTORE)" (
+                ($rRbConn.ExitCode -eq 1) -and ($rRbConn.Output -match 'GymDbConnection.*instancia') -and ($bakCountRbConnAfter -eq $bakCountRbConn) -and
+                ((Get-DbFingerprint $testInstance $dbName) -eq $dbFingerprintV2) -and ((Get-DirFingerprint $appDir) -eq $appFingerprintV2)
+            ) "código $($rRbConn.ExitCode)"
 
             # Item 1 (reversión): inyectar fallo al renombrar app mediante archivo bloqueado -> compensación restaura v2
             $lockHandleRb = $null
@@ -1095,20 +1469,48 @@ GO
             Invoke-SqlNonQuery $testInstance "master" "ALTER DATABASE [$dbName] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;"
             $stPending1 = Get-Content -LiteralPath $stateFile -Raw -Encoding UTF8 | ConvertFrom-Json
             $opSim1 = [ordered]@{}
+            $opSim1["formatoOperacion"] = 2
             $opSim1["tipo"] = "reversion"
             $opSim1["fase"] = "restaurando_base"
             $opSim1["iniciadaUtc"] = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-            $opSim1["desdeVersion"] = $v2Full
-            $opSim1["haciaVersion"] = [string]$manifestV1.version
+            $opSim1["versionOrigen"] = $v2Full
+            $opSim1["versionDestino"] = [string]$manifestV1.version
+            $opSim1["afectaSql"] = $true
+            $opSim1["baseNueva"] = $false
+            $opSim1["habiaApp"] = $true
             $opSim1["servidorSql"] = $testInstance
             $opSim1["serverName"] = [string]$safetyForRecovery.serverName
             $opSim1["databaseName"] = $dbName
             $opSim1["respaldoRecuperacion"] = $safetyForRecovery
+            $opSim1["manifiestoOrigen"] = ""
+            $opSim1["manifiestoDestino"] = ""
+            $opSim1["pasos"] = @()
+            $opSim1["estadoFinal"] = $null
+            $opSim1["limpiezaTrasConfirmar"] = @()
+            $opSim1["limpiezaTrasDeshacer"] = @()
+            $opSim1["historialFases"] = @()
             $stPending1 | Add-Member -MemberType NoteProperty -Name "operacionEnCurso" -Value $opSim1 -Force
             Write-Utf8File $stateFile ($stPending1 | ConvertTo-Json -Depth 14) $false
 
             $rDiagPending = Invoke-ChildScript $installScript @("-InstallRoot", $installRoot, "-DiagnoseOnly")
             Assert-Check "Diagnóstico detecta operación interrumpida pendiente (código 2)" (($rDiagPending.ExitCode -eq 2) -and ($rDiagPending.Output -match 'Operaci.n pendiente de recuperaci.n')) "código $($rDiagPending.ExitCode)"
+
+            # Item 5: con una operación pendiente, un ZIP sin .sha256 falla ANTES de cualquier cambio: sin ACL, sin carpetas y sin RESTORE automático
+            $zipNoShaDir2 = Join-Path $workRoot "zip-sin-sha-2"
+            New-Item -ItemType Directory -Path $zipNoShaDir2 -Force | Out-Null
+            $zipNoSha2 = Join-Path $zipNoShaDir2 $zipName
+            Copy-Item -LiteralPath $zipV2 -Destination $zipNoSha2
+            $sddlPending = (Get-Acl -LiteralPath $installRoot).Sddl
+            $childrenPending = (@(Get-ChildItem -LiteralPath $installRoot -Force | ForEach-Object { $_.Name }) | Sort-Object) -join ","
+            $rNoShaPending = Invoke-ChildScript $installScript ($baseArgs + @("-PackagePath", $zipNoSha2, "-BackupDirectory", $backupDir))
+            $infoNoShaPending = Get-GymSqlInstanceInfo -ServerInstance $testInstance -Database $dbName
+            $stNoShaPending = Get-Content -LiteralPath $stateFile -Raw -Encoding UTF8 | ConvertFrom-Json
+            $dirtyPrice = [string](Invoke-SqlScalar $testInstance $dbName "SELECT CAST(precio AS VARCHAR(20)) FROM dbo.Membresias WHERE nombre = N'Plan Ensayo Reversion';")
+            Assert-Check "ZIP sin .sha256 con operación pendiente: falla antes de tocar el puesto (sin cambios de ACL ni carpetas, sin RESTORE automático)" (
+                ($rNoShaPending.ExitCode -eq 1) -and ($rNoShaPending.Output -match '\.sha256') -and -not ($rNoShaPending.Output -match 'Recuperaci.n de operaci.n interrumpida') -and
+                ($null -ne $stNoShaPending.operacionEnCurso) -and ($infoNoShaPending.UserAccess -eq "SINGLE_USER") -and ($dirtyPrice -eq "999.00") -and
+                ((Get-Acl -LiteralPath $installRoot).Sddl -eq $sddlPending) -and (((@(Get-ChildItem -LiteralPath $installRoot -Force | ForEach-Object { $_.Name }) | Sort-Object) -join ",") -eq $childrenPending)
+            ) "código $($rNoShaPending.ExitCode); acceso=$($infoNoShaPending.UserAccess); precio=$dirtyPrice"
 
             $rRec1 = Invoke-ChildScript $installScript ($baseArgs + @("-RecoverOnly"))
             $infoAfterRec1 = Get-GymSqlInstanceInfo -ServerInstance $testInstance -Database $dbName
@@ -1128,6 +1530,14 @@ GO
             $stPending2 = Get-Content -LiteralPath $stateFile -Raw -Encoding UTF8 | ConvertFrom-Json
             $stPending2 | Add-Member -MemberType NoteProperty -Name "operacionEnCurso" -Value $opSim1 -Force
             Write-Utf8File $stateFile ($stPending2 | ConvertTo-Json -Depth 14) $false
+
+            # Item 3: -RecoverOnly -SkipDatabase NO limpia una operación pendiente que afecta a SQL (la base sigue en RESTORING)
+            $rRecSkip = Invoke-ChildScript $installScript ($baseArgs + @("-RecoverOnly", "-SkipDatabase"))
+            $stRecSkip = Get-Content -LiteralPath $stateFile -Raw -Encoding UTF8 | ConvertFrom-Json
+            $infoRecSkip = Get-GymSqlInstanceInfo -ServerInstance $testInstance -Database $dbName
+            Assert-Check "-RecoverOnly -SkipDatabase con operación SQL pendiente y base RESTORING: código 1 y operacionEnCurso conservada" (
+                ($rRecSkip.ExitCode -eq 1) -and ($rRecSkip.Output -match 'SkipDatabase') -and ($null -ne $stRecSkip.operacionEnCurso) -and ($infoRecSkip.DatabaseStatus -eq "RESTORING")
+            ) "código $($rRecSkip.ExitCode); estado base=$($infoRecSkip.DatabaseStatus)"
 
             $rRec2 = Invoke-ChildScript $installScript ($baseArgs + @("-RecoverOnly"))
             $infoAfterRec2 = Get-GymSqlInstanceInfo -ServerInstance $testInstance -Database $dbName
@@ -1189,13 +1599,23 @@ GO
     if ($sqllocaldbExe -and $createdLocalDbInstances.Count -gt 0) {
         foreach ($inst in $createdLocalDbInstances) {
             try {
-                & $sqllocaldbExe stop $inst -k 2>&1 | Out-Null
-                & $sqllocaldbExe delete $inst 2>&1 | Out-Null
-                Write-Host "  [CLEANUP] Instancia LocalDB efímera eliminada: $inst" -ForegroundColor DarkGray
+                if (Remove-OwnedLocalDbInstance -SqlLocalDbExe $sqllocaldbExe -Name $inst.Name -Token $inst.Token) {
+                    Write-Host "  [CLEANUP] Instancia LocalDB efímera propia eliminada: $($inst.Name)" -ForegroundColor DarkGray
+                } else {
+                    Write-Warning "No se eliminó la instancia LocalDB '$($inst.Name)': no conserva el marcador de esta corrida."
+                }
             } catch {
-                Write-Warning "No se pudo eliminar la instancia LocalDB efímera '$inst': $($_.Exception.Message)"
+                Write-Warning "No se pudo eliminar la instancia LocalDB efímera '$($inst.Name)': $($_.Exception.Message)"
             }
         }
+    }
+    if ($null -ne $script:instanceMutex) {
+        try {
+            $script:instanceMutex.ReleaseMutex()
+        } catch {
+            Write-Warning "No se pudo liberar el mutex de la instancia: $($_.Exception.Message)"
+        }
+        $script:instanceMutex.Dispose()
     }
     if ($workRoot -and (Test-Path -LiteralPath $workRoot) -and -not $KeepWorkDirectory) {
         Remove-Item -LiteralPath $workRoot -Recurse -Force -ErrorAction SilentlyContinue
