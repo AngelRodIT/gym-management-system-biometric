@@ -103,15 +103,34 @@ namespace Sistema_Gimnasio
                 SeleccionarMedioPagoEnCombo(medioGuardado);
             }
 
+            InstantaneaPlanMostrado planMostradoPendiente;
+            _controlReintento.TryObtenerPlanMostradoPendiente(clavePendiente, out planMostradoPendiente);
+
+            string descripcionPlan = planMostradoPendiente != null
+                ? string.Format(
+                    CultureInfo.CurrentCulture,
+                    "{0} ({1} {2}), monto {3:C}",
+                    planMostradoPendiente.NombrePlan,
+                    planMostradoPendiente.DuracionPlan,
+                    planMostradoPendiente.UnidadDuracion,
+                    planMostradoPendiente.PrecioPlan)
+                : string.Format(
+                    CultureInfo.CurrentCulture,
+                    "Plan #{0}, monto {1:C}",
+                    clavePendiente.IdMembresia,
+                    clavePendiente.Monto);
+
             _coordinador.RegistrarResultadoIncierto(
                 referenciaPendiente,
                 string.Format(
                     CultureInfo.CurrentCulture,
-                    "Existe un cobro pendiente sin confirmar para este socio (Plan #{0}, monto {1:C}, fecha {2:dd/MM/yyyy}). Verifica su estado antes de reintentar.",
-                    clavePendiente.IdMembresia,
-                    clavePendiente.Monto,
-                    clavePendiente.FechaPago),
-                verificadoNoExiste: false);
+                    "Existe un cobro pendiente sin resolver para este socio ({0}, fecha {1:dd/MM/yyyy}{2}). No se puede iniciar un nuevo cobro; verifica su estado en el servidor antes de reintentar con la misma referencia.",
+                    descripcionPlan,
+                    clavePendiente.FechaPago,
+                    !string.IsNullOrWhiteSpace(medioGuardado) ? ", medio " + medioGuardado : string.Empty),
+                verificadoNoExiste: false,
+                planMostrado: planMostradoPendiente,
+                medioPago: medioGuardado);
         }
 
         private void SeleccionarMedioPagoEnCombo(string medioPago)
@@ -178,6 +197,17 @@ namespace Sistema_Gimnasio
         {
             if (_cobroEnCurso)
             {
+                return;
+            }
+
+            // Mientras exista una referencia pendiente sin resolver para este socio, no permitir
+            // preparar ni generar un cobro nuevo.
+            ClaveOperacionCobro clavePendiente;
+            string referenciaPendiente;
+            if (_controlReintento.TryObtenerPendientePorSocio(_idMiembro, out clavePendiente, out referenciaPendiente))
+            {
+                RestaurarOperacionPendiente();
+                ActualizarInterfazEstado();
                 return;
             }
 
@@ -255,7 +285,11 @@ namespace Sistema_Gimnasio
                 Autorizacion.Exigir(PermisoOperacion.CobrarPlan, "Verificar estado de cobro pendiente");
                 Miembro_Conexion conexion = new Miembro_Conexion();
 
-                PagoRegistrado pagoPrevio = await Task.Run(() => conexion.ObtenerPagoPorReferencia(referenciaPendiente));
+                // Verificación bloqueante (UPDLOCK en Miembros + READCOMMITTEDLOCK en Pagos) para
+                // esperar a cualquier transacción de cobro en curso incluso bajo READ_COMMITTED_SNAPSHOT.
+                PagoRegistrado pagoPrevio = await Task.Run(() =>
+                    conexion.VerificarPagoPendiente(_idMiembro, referenciaPendiente)
+                    ?? conexion.ObtenerPagoPorReferencia(referenciaPendiente));
                 if (pagoPrevio != null)
                 {
                     _controlReintento.ConfirmarCompletado(
@@ -266,8 +300,23 @@ namespace Sistema_Gimnasio
                     BiometricApp.BiometricCache.Invalidar();
 
                     ComprobanteInterno comprobante = ComprobanteInterno.DesdePagoRegistrado(pagoPrevio);
-                    _coordinador.RegistrarConfirmado(comprobante, yaEstabaRegistrado: true);
-                    ActualizarInterfazEstado();
+                    if (comprobante != null)
+                    {
+                        _coordinador.RegistrarConfirmado(comprobante, yaEstabaRegistrado: true);
+                        ActualizarInterfazEstado();
+                        return;
+                    }
+
+                    MessageBox.Show(
+                        string.Format(
+                            CultureInfo.CurrentCulture,
+                            "Cobro ya registrado (Pago #{0}, Ref: {1}). No se realizó un nuevo cargo ni se volvió a extender la vigencia.",
+                            pagoPrevio.Id,
+                            pagoPrevio.ReferenciaOperacion),
+                        "Cobro ya registrado",
+                        MessageBoxButton.OK,
+                        MessageBoxImage.Information);
+                    this.Close();
                     return;
                 }
 
@@ -291,43 +340,6 @@ namespace Sistema_Gimnasio
             finally
             {
                 _cobroEnCurso = false;
-                ActualizarInterfazEstado();
-            }
-        }
-
-        private void btnDescartarPendiente_Click(object sender, RoutedEventArgs e)
-        {
-            if (_cobroEnCurso || !_coordinador.VerificadoNoExisteEnServidor)
-            {
-                return;
-            }
-
-            ClaveOperacionCobro clavePendiente;
-            string referenciaPendiente;
-            if (!_controlReintento.TryObtenerPendientePorSocio(_idMiembro, out clavePendiente, out referenciaPendiente))
-            {
-                _coordinador.RegistrarDescarteExplicito();
-                ActualizarInterfazEstado();
-                return;
-            }
-
-            MessageBoxResult confirm = MessageBox.Show(
-                string.Format(
-                    CultureInfo.CurrentCulture,
-                    "La referencia {0} no apareció registrada en la última verificación.\n¿Deseas descartarla para cancelar este intento y volver a la selección?",
-                    referenciaPendiente),
-                "Descartar operación pendiente",
-                MessageBoxButton.YesNo,
-                MessageBoxImage.Question);
-
-            if (confirm == MessageBoxResult.Yes)
-            {
-                _controlReintento.DescartarPendiente(
-                    clavePendiente.IdMiembro,
-                    clavePendiente.IdMembresia,
-                    clavePendiente.FechaPago,
-                    clavePendiente.Monto);
-                _coordinador.RegistrarDescarteExplicito();
                 ActualizarInterfazEstado();
             }
         }
@@ -370,6 +382,18 @@ namespace Sistema_Gimnasio
             string referenciaPendiente;
             bool tienePendienteSocio = _controlReintento.TryObtenerPendientePorSocio(_idMiembro, out clavePendiente, out referenciaPendiente);
 
+            if (tienePendienteSocio && !esReintentoDesdeIncierto)
+            {
+                RestaurarOperacionPendiente();
+                ActualizarInterfazEstado();
+                MessageBox.Show(
+                    "Existe una operación pendiente sin resolver para este socio. Verifica su estado antes de continuar.",
+                    "Operación pendiente",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Warning);
+                return;
+            }
+
             if (esReintentoDesdeIncierto && tienePendienteSocio)
             {
                 idMembresia = clavePendiente.IdMembresia;
@@ -382,10 +406,19 @@ namespace Sistema_Gimnasio
                 }
                 else
                 {
-                    medioPago = cmbMedioPago.SelectedItem as string;
+                    medioPago = _coordinador.MedioPagoSeleccionado ?? (cmbMedioPago.SelectedItem as string);
                 }
 
-                if (_coordinador.UltimoResumen != null && _coordinador.UltimoResumen.IdMembresia == idMembresia)
+                InstantaneaPlanMostrado planGuardado;
+                if (_controlReintento.TryObtenerPlanMostradoPendiente(clavePendiente, out planGuardado))
+                {
+                    planMostrado = planGuardado;
+                }
+                else if (_coordinador.PlanMostradoPendiente != null)
+                {
+                    planMostrado = _coordinador.PlanMostradoPendiente;
+                }
+                else if (_coordinador.UltimoResumen != null && _coordinador.UltimoResumen.IdMembresia == idMembresia)
                 {
                     planMostrado = _coordinador.UltimoResumen.CrearInstantaneaPlan();
                 }
@@ -415,6 +448,16 @@ namespace Sistema_Gimnasio
                 return;
             }
 
+            if (planMostrado == null)
+            {
+                MessageBox.Show(
+                    "No se cuenta con la instantánea del resumen previo para validar el plan en el servidor. Verifica el estado del cobro o prepara nuevamente el resumen.",
+                    "Resumen requerido",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Warning);
+                return;
+            }
+
             _cobroEnCurso = true;
             _coordinador.IniciarGuardado(
                 tienePendienteSocio ? referenciaPendiente : null,
@@ -431,10 +474,12 @@ namespace Sistema_Gimnasio
                 Miembro_Conexion conexion = new Miembro_Conexion();
 
                 // Antes de generar un GUID nuevo, buscar cualquier referencia pendiente del socio
-                // y consultar siempre en SQL si ya se confirmó.
+                // y consultar siempre en SQL con lectura confirmada bloqueante si ya se confirmó.
                 if (tienePendienteSocio)
                 {
-                    PagoRegistrado pagoPrevio = await Task.Run(() => conexion.ObtenerPagoPorReferencia(referenciaPendiente));
+                    PagoRegistrado pagoPrevio = await Task.Run(() =>
+                        conexion.VerificarPagoPendiente(_idMiembro, referenciaPendiente)
+                        ?? conexion.ObtenerPagoPorReferencia(referenciaPendiente));
                     if (pagoPrevio != null)
                     {
                         _controlReintento.ConfirmarCompletado(
@@ -445,8 +490,23 @@ namespace Sistema_Gimnasio
                         BiometricApp.BiometricCache.Invalidar();
 
                         ComprobanteInterno comprobantePrevio = ComprobanteInterno.DesdePagoRegistrado(pagoPrevio);
-                        _coordinador.RegistrarConfirmado(comprobantePrevio, yaEstabaRegistrado: true);
-                        ActualizarInterfazEstado();
+                        if (comprobantePrevio != null)
+                        {
+                            _coordinador.RegistrarConfirmado(comprobantePrevio, yaEstabaRegistrado: true);
+                            ActualizarInterfazEstado();
+                            return;
+                        }
+
+                        MessageBox.Show(
+                            string.Format(
+                                CultureInfo.CurrentCulture,
+                                "Cobro ya registrado (Pago #{0}, Ref: {1}). No se realizó un nuevo cargo.",
+                                pagoPrevio.Id,
+                                pagoPrevio.ReferenciaOperacion),
+                            "Cobro ya registrado",
+                            MessageBoxButton.OK,
+                            MessageBoxImage.Information);
+                        this.Close();
                         return;
                     }
 
@@ -455,7 +515,8 @@ namespace Sistema_Gimnasio
                     monto = clavePendiente.Monto;
                 }
 
-                // Obtiene o reutiliza la referencia GUID almacenada a nivel de aplicación.
+                // Obtiene o reutiliza la referencia GUID almacenada a nivel de aplicación (sin generar
+                // otra referencia mientras exista una pendiente sin resolver para este socio).
                 bool eraPendiente;
                 referenciaOperacion = _controlReintento.ObtenerOReutilizarReferencia(
                     _idMiembro,
@@ -463,7 +524,7 @@ namespace Sistema_Gimnasio
                     fechaPago,
                     monto,
                     out eraPendiente);
-                _controlReintento.GuardarMedioPagoPendiente(_idMiembro, idMembresia, fechaPago, monto, medioPago);
+                _controlReintento.GuardarContextoPendiente(_idMiembro, idMembresia, fechaPago, monto, medioPago, planMostrado);
 
                 // Registro atómico transaccional e idempotente con validación de plan mostrado, medio de pago y comprobante interno.
                 bool exito = await Task.Run(() =>
@@ -554,8 +615,10 @@ namespace Sistema_Gimnasio
                     _coordinador.RegistrarResultadoIncierto(
                         refIncierta,
                         "Resultado incierto al guardar el cobro (conexión perdida o tiempo de espera agotado): " + ex.Message
-                        + "\n\nNo vuelvas a cobrar todavía. Pulsa «Verificar estado del cobro» para consultar si ya quedó registrado con la misma referencia.",
-                        verificadoNoExiste: false);
+                        + "\n\nNo vuelvas a cobrar todavía. Pulsa «Verificar estado del cobro» para consultar con lectura confirmada si ya quedó registrado con la misma referencia.",
+                        verificadoNoExiste: false,
+                        planMostrado: planMostrado,
+                        medioPago: medioPago);
                 }
                 else
                 {
@@ -624,8 +687,6 @@ namespace Sistema_Gimnasio
             btnVerificarCobro.IsEnabled = _coordinador.PuedeVerificarPendiente && !_cobroEnCurso;
             btnReintentarMismaRef.IsEnabled = _coordinador.PuedeReintentarMismaReferencia && !_cobroEnCurso;
             btnReintentarMismaRef.Visibility = _coordinador.PuedeReintentarMismaReferencia ? Visibility.Visible : Visibility.Collapsed;
-            btnDescartarPendiente.IsEnabled = _coordinador.VerificadoNoExisteEnServidor && !_cobroEnCurso;
-            btnDescartarPendiente.Visibility = _coordinador.VerificadoNoExisteEnServidor ? Visibility.Visible : Visibility.Collapsed;
 
             // Banner de plan modificado
             if (!string.IsNullOrWhiteSpace(_coordinador.AvisoPlanModificado))

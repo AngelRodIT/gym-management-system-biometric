@@ -134,17 +134,18 @@ CREATE TABLE dbo.Pagos
     VigenciaFinHistorico DATETIME NULL,
 
     FolioComprobante AS (
-        ISNULL(
-            CONVERT(
+        CASE
+            WHEN MedioPago IS NOT NULL AND LEN(LTRIM(RTRIM(MedioPago))) > 0
+            THEN CONVERT(
                 NVARCHAR(32),
                 N'COMP-' + CASE
                     WHEN id < 1000000 THEN RIGHT(N'000000' + CAST(id AS NVARCHAR(20)), 6)
                     ELSE CAST(id AS NVARCHAR(20))
                 END
-            ),
-            N''
-        )
-    ) PERSISTED NOT NULL,
+            )
+            ELSE NULL
+        END
+    ) PERSISTED,
 
     CONSTRAINT CK_Pagos_ReferenciaOperacion_NoVacia
         CHECK (ReferenciaOperacion IS NULL OR LEN(LTRIM(RTRIM(ReferenciaOperacion))) > 0),
@@ -169,15 +170,13 @@ CREATE TABLE dbo.Pagos
     CONSTRAINT CK_Pagos_MedioPago_NoVacio
         CHECK (MedioPago IS NULL OR LEN(LTRIM(RTRIM(MedioPago))) > 0),
 
-    CONSTRAINT CK_Pagos_Comprobante_Coherente
+    CONSTRAINT CK_Pagos_Comprobante_Obligatorio
         CHECK (
-            OperadorId IS NULL
-            OR (
-                MedioPago IS NOT NULL
-                AND LEN(LTRIM(RTRIM(MedioPago))) > 0
-                AND OperadorUsuario IS NOT NULL
-                AND LEN(LTRIM(RTRIM(OperadorUsuario))) > 0
-            )
+            MedioPago IS NOT NULL
+            AND LEN(LTRIM(RTRIM(MedioPago))) > 0
+            AND OperadorId IS NOT NULL
+            AND OperadorUsuario IS NOT NULL
+            AND LEN(LTRIM(RTRIM(OperadorUsuario))) > 0
         ),
 
     CONSTRAINT CK_Pagos_VigenciaHistorica_Coherente
@@ -195,7 +194,8 @@ CREATE UNIQUE NONCLUSTERED INDEX UX_Pagos_ReferenciaOperacion
 GO
 
 CREATE UNIQUE NONCLUSTERED INDEX UX_Pagos_FolioComprobante
-    ON dbo.Pagos (FolioComprobante);
+    ON dbo.Pagos (FolioComprobante)
+    WHERE MedioPago IS NOT NULL;
 GO
 
 CREATE NONCLUSTERED INDEX IX_Pagos_IdMiembro_Fecha

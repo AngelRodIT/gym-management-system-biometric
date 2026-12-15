@@ -153,15 +153,6 @@
                                Margin="0,0,0,10"/>
 
                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
-                        <Button x:Name="btnDescartarPendiente"
-                                Content="Descartar pendiente"
-                                Click="btnDescartarPendiente_Click"
-                                Padding="12,7"
-                                Margin="0,0,8,0"
-                                Background="#FEE2E2"
-                                Foreground="#991B1B"
-                                BorderThickness="0"
-                                Visibility="Collapsed"/>
                         <Button x:Name="btnReintentarMismaRef"
                                 Content="Reintentar con misma referencia"
                                 Click="regPagoButton_Click"

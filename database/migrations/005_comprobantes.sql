@@ -8,16 +8,17 @@
    sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i database/migrations/005_comprobantes.sql
 
  PROPÓSITO:
- - Agrega MedioPago (selección obligatoria en cobros nuevos; NULL permitido solo
-   para pagos históricos anteriores a esta migración).
- - Agrega trazabilidad del operador que emitió el cobro (OperadorId con FK
-   ON DELETE NO ACTION, OperadorUsuario, OperadorNombreHistorico) y la vigencia
-   histórica otorgada (VigenciaInicioHistorico, VigenciaFinHistorico) para que
-   reconsultar o reimprimir un comprobante conserve siempre los datos originales.
- - Agrega FolioComprobante como columna calculada persistida NOT NULL derivada
-   del id del pago (formato COMP-000001) con índice UNIQUE UX_Pagos_FolioComprobante,
-   sin requerir UPDATE sobre dbo.Pagos (conserva el modelo append-only del rol
-   rl_GymAppRuntime).
+ - Agrega MedioPago, OperadorId (FK ON DELETE NO ACTION), OperadorUsuario,
+   OperadorNombreHistorico, VigenciaInicioHistorico y VigenciaFinHistorico.
+ - Exige en servidor mediante CK_Pagos_Comprobante_Obligatorio que TODO pago nuevo
+   (id > @MaxIdLegado005 en bases migradas; todos en instalación nueva) tenga
+   MedioPago, OperadorId y OperadorUsuario no vacíos; únicamente quedan exentas
+   las filas anteriores a la migración (id <= corte histórico, imposible de
+   falsificar por rl_GymAppRuntime al ser id IDENTITY y existir DENY UPDATE).
+ - Agrega FolioComprobante como columna calculada persistida derivada del id
+   (formato COMP-000001) ÚNICAMENTE para pagos con MedioPago no vacío (NULL en
+   pagos legados sin medio de pago), con índice UNIQUE filtrado
+   UX_Pagos_FolioComprobante WHERE MedioPago IS NOT NULL.
  - Usa lotes compilados separados (sp_executesql) tras agregar columnas para
    evitar Msg 207 / Msg 1911 dentro de una transacción atómica e idempotente.
 ================================================================================
@@ -56,7 +57,7 @@ SELECT @PagosAntes = COUNT_BIG(*), @TotalPagosAntes = ISNULL(SUM(Monto), 0.00) F
 BEGIN TRY
     BEGIN TRANSACTION;
 
-    -- 1. Columnas nuevas para medio de pago, operador, vigencia histórica y folio único derivado del id
+    -- 1. Columnas nuevas para medio de pago, operador, vigencia histórica y folio único solo con medio de pago
     IF COL_LENGTH(N'dbo.Pagos', N'MedioPago') IS NULL
     BEGIN
         ALTER TABLE dbo.Pagos
@@ -93,21 +94,47 @@ BEGIN TRY
         ADD VigenciaFinHistorico DATETIME NULL;
     END;
 
-    IF COL_LENGTH(N'dbo.Pagos', N'FolioComprobante') IS NULL
+    -- Si existía una versión preliminar de FolioComprobante que asignaba folio sin MedioPago, recrearla
+    DECLARE @FolioDef NVARCHAR(MAX) = NULL;
+    SELECT @FolioDef = cc.definition
+    FROM sys.computed_columns AS cc
+    WHERE cc.object_id = OBJECT_ID(N'dbo.Pagos')
+      AND cc.name = N'FolioComprobante';
+
+    IF @FolioDef IS NOT NULL AND @FolioDef NOT LIKE N'%MedioPago%'
     BEGIN
-        ALTER TABLE dbo.Pagos
-        ADD FolioComprobante AS (
-            ISNULL(
-                CONVERT(
-                    NVARCHAR(32),
-                    N'COMP-' + CASE
-                        WHEN id < 1000000 THEN RIGHT(N'000000' + CAST(id AS NVARCHAR(20)), 6)
-                        ELSE CAST(id AS NVARCHAR(20))
-                    END
-                ),
-                N''
-            )
-        ) PERSISTED NOT NULL;
+        IF EXISTS (
+            SELECT 1
+            FROM sys.indexes
+            WHERE name = N'UX_Pagos_FolioComprobante'
+              AND object_id = OBJECT_ID(N'dbo.Pagos')
+        )
+        BEGIN
+            EXEC sp_executesql N'DROP INDEX UX_Pagos_FolioComprobante ON dbo.Pagos;';
+        END;
+
+        EXEC sp_executesql N'ALTER TABLE dbo.Pagos DROP COLUMN FolioComprobante;';
+        SET @FolioDef = NULL;
+    END;
+
+    IF @FolioDef IS NULL
+    BEGIN
+        EXEC sp_executesql N'
+            ALTER TABLE dbo.Pagos
+            ADD FolioComprobante AS (
+                CASE
+                    WHEN MedioPago IS NOT NULL AND LEN(LTRIM(RTRIM(MedioPago))) > 0
+                    THEN CONVERT(
+                        NVARCHAR(32),
+                        N''COMP-'' + CASE
+                            WHEN id < 1000000 THEN RIGHT(N''000000'' + CAST(id AS NVARCHAR(20)), 6)
+                            ELSE CAST(id AS NVARCHAR(20))
+                        END
+                    )
+                    ELSE NULL
+                END
+            ) PERSISTED;
+        ';
     END;
 
     -- 2. Clave foránea FK_Pago_Operador (ON DELETE NO ACTION) en lote compilado separado
@@ -142,26 +169,64 @@ BEGIN TRY
         ';
     END;
 
-    IF NOT EXISTS (
+    -- Retirar restricción preliminar CK_Pagos_Comprobante_Coherente si existiera
+    IF EXISTS (
         SELECT 1
         FROM sys.check_constraints
         WHERE name = N'CK_Pagos_Comprobante_Coherente'
           AND parent_object_id = OBJECT_ID(N'dbo.Pagos')
     )
     BEGIN
-        EXEC sp_executesql N'
-            ALTER TABLE dbo.Pagos
-            WITH CHECK ADD CONSTRAINT CK_Pagos_Comprobante_Coherente
-            CHECK (
-                OperadorId IS NULL
-                OR (
+        EXEC sp_executesql N'ALTER TABLE dbo.Pagos DROP CONSTRAINT CK_Pagos_Comprobante_Coherente;';
+    END;
+
+    -- Exigir MedioPago, OperadorId y OperadorUsuario en TODO pago nuevo posterior a la migración 005.
+    -- Solo las filas históricas previas sin medio/operador (id <= @MaxIdLegado005) quedan exentas.
+    IF NOT EXISTS (
+        SELECT 1
+        FROM sys.check_constraints
+        WHERE name = N'CK_Pagos_Comprobante_Obligatorio'
+          AND parent_object_id = OBJECT_ID(N'dbo.Pagos')
+    )
+    BEGIN
+        DECLARE @MaxIdLegado005 BIGINT = 0;
+        EXEC sp_executesql
+            N'SELECT @MaxOut = ISNULL(MAX(id), 0) FROM dbo.Pagos WHERE MedioPago IS NULL OR OperadorId IS NULL OR OperadorUsuario IS NULL;',
+            N'@MaxOut BIGINT OUTPUT',
+            @MaxOut = @MaxIdLegado005 OUTPUT;
+
+        DECLARE @SqlCheckObligatorio NVARCHAR(MAX);
+        IF @MaxIdLegado005 > 0
+        BEGIN
+            SET @SqlCheckObligatorio = N'
+                ALTER TABLE dbo.Pagos
+                WITH CHECK ADD CONSTRAINT CK_Pagos_Comprobante_Obligatorio
+                CHECK (
+                    id <= ' + CAST(@MaxIdLegado005 AS NVARCHAR(20)) + N'
+                    OR (
+                        MedioPago IS NOT NULL
+                        AND LEN(LTRIM(RTRIM(MedioPago))) > 0
+                        AND OperadorId IS NOT NULL
+                        AND OperadorUsuario IS NOT NULL
+                        AND LEN(LTRIM(RTRIM(OperadorUsuario))) > 0
+                    )
+                );';
+        END
+        ELSE
+        BEGIN
+            SET @SqlCheckObligatorio = N'
+                ALTER TABLE dbo.Pagos
+                WITH CHECK ADD CONSTRAINT CK_Pagos_Comprobante_Obligatorio
+                CHECK (
                     MedioPago IS NOT NULL
                     AND LEN(LTRIM(RTRIM(MedioPago))) > 0
+                    AND OperadorId IS NOT NULL
                     AND OperadorUsuario IS NOT NULL
                     AND LEN(LTRIM(RTRIM(OperadorUsuario))) > 0
-                )
-            );
-        ';
+                );';
+        END;
+
+        EXEC sp_executesql @SqlCheckObligatorio;
     END;
 
     IF NOT EXISTS (
@@ -182,7 +247,23 @@ BEGIN TRY
         ';
     END;
 
-    -- 4. Índice UNIQUE sobre FolioComprobante para unicidad y búsqueda rápida por folio
+    -- 4. Índice UNIQUE filtrado sobre FolioComprobante (solo pagos con folio / medio de pago)
+    DECLARE @HasFilteredFolioIdx BIT = 0;
+    SELECT @HasFilteredFolioIdx = CASE WHEN is_unique = 1 AND has_filter = 1 THEN 1 ELSE 0 END
+    FROM sys.indexes
+    WHERE name = N'UX_Pagos_FolioComprobante'
+      AND object_id = OBJECT_ID(N'dbo.Pagos');
+
+    IF EXISTS (
+        SELECT 1
+        FROM sys.indexes
+        WHERE name = N'UX_Pagos_FolioComprobante'
+          AND object_id = OBJECT_ID(N'dbo.Pagos')
+    ) AND @HasFilteredFolioIdx = 0
+    BEGIN
+        EXEC sp_executesql N'DROP INDEX UX_Pagos_FolioComprobante ON dbo.Pagos;';
+    END;
+
     IF NOT EXISTS (
         SELECT 1
         FROM sys.indexes
@@ -192,7 +273,8 @@ BEGIN TRY
     BEGIN
         EXEC sp_executesql N'
             CREATE UNIQUE NONCLUSTERED INDEX UX_Pagos_FolioComprobante
-                ON dbo.Pagos (FolioComprobante);
+                ON dbo.Pagos (FolioComprobante)
+                WHERE MedioPago IS NOT NULL;
         ';
     END;
 
