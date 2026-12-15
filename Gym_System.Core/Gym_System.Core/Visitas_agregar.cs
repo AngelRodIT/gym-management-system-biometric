@@ -111,10 +111,11 @@ namespace Gym_System.Core
         // Acepta formato MXN estricto:
         // - Signo negativo opcional (antes o después de '$') para reportar importe negativo con claridad.
         // - Símbolo '$' opcional.
-        // - Parte entera sin separadores o con comas de miles válidas (ej. 1,250).
-        // - Parte decimal opcional con punto (ej. .5 o .50). Rechaza coma decimal (ej. 50,50).
+        // - Parte entera sin separadores o con comas de miles válidas (ej. 1,250) con parte decimal opcional,
+        //   o bien importe decimal sin cero inicial (ej. .50, .5, $.50).
+        // - Rechaza coma decimal (ej. 50,50), punto final sin dígitos (ej. 50.), punto solo (.) y más de 2 decimales.
         private static readonly Regex PatronPrecioMxn = new Regex(
-            @"^(?:(?:(?<neg1>-)\s*(?<cur1>\$)?|(?<cur2>\$)\s*(?<neg2>-)?)\s*)?(?<entero>[1-9][0-9]{0,2}(?:,[0-9]{3})+|[0-9]+)(?:\.(?<dec>[0-9]+))?$",
+            @"^(?:(?:(?<neg1>-)\s*(?<cur1>\$)?|(?<cur2>\$)\s*(?<neg2>-)?)\s*)?(?:(?<entero>[1-9][0-9]{0,2}(?:,[0-9]{3})+|[0-9]+)(?:\.(?<dec>[0-9]+))?|\.(?<dec>[0-9]+))$",
             RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
         public static CultureInfo CulturaGimnasio
@@ -170,6 +171,11 @@ namespace Gym_System.Core
             }
 
             string enteroSinComas = match.Groups["entero"].Value.Replace(",", string.Empty);
+            if (string.IsNullOrEmpty(enteroSinComas))
+            {
+                enteroSinComas = "0";
+            }
+
             string normalizado = decimales.Length > 0
                 ? enteroSinComas + "." + decimales
                 : enteroSinComas;
