@@ -137,49 +137,48 @@ Compruebe la existencia de las 4 tablas principales y sus restricciones:
    - Permisos requeridos: Exclusivamente lectura y escritura de datos sobre las 4 tablas de la base de datos `SistemaGimnasio`.
 
 ### 4.2. Escenario 1: Autenticación Integrada de Windows (Configuración Predeterminada)
-La configuración estándar del repositorio utiliza `Integrated Security=True`. En este esquema, SQL Server autentica el proceso utilizando el token de seguridad del usuario de Windows que ejecuta la aplicación.
+La configuración estándar de desarrollo del repositorio utiliza `Integrated Security=True`. Sin embargo, en **producción con cuentas de operador y auditoría**, la cuenta de Windows del puesto de recepción **NUNCA** debe recibir `sysadmin`, `db_owner`, `db_datareader` ni `db_datawriter` (conceder `db_datawriter` permitiría alterar o borrar `dbo.AuditoriaOperaciones`, `dbo.Operadores` o `dbo.Pagos` directamente desde SSMS o `sqlcmd`).
 
-Para autorizar a un usuario de Windows (por ejemplo, el usuario local de recepción `RECEPCION-PC\OperadorGym`) con mínimos privilegios:
+Si una estación existente tenía asignados roles amplios (`db_owner`, `db_datareader` o `db_datawriter`) a una cuenta de Windows de recepción, **revoque primero esos permisos amplios**:
 
 ```sql
-USE master;
-GO
-
--- 1. Crear el Login a partir de la cuenta de Windows
-IF NOT EXISTS (SELECT * FROM sys.server_principals WHERE name = N'RECEPCION-PC\OperadorGym')
-BEGIN
-    CREATE LOGIN [RECEPCION-PC\OperadorGym] FROM WINDOWS;
-END;
-GO
-
 USE SistemaGimnasio;
 GO
 
--- 2. Crear el Usuario de base de datos asociado al Login
-IF NOT EXISTS (SELECT * FROM sys.database_principals WHERE name = N'OperadorGymUser')
-BEGIN
-    CREATE USER [OperadorGymUser] FOR LOGIN [RECEPCION-PC\OperadorGym];
-END;
+-- 1. REVOCAR membresías amplias previas si existían
+IF IS_ROLEMEMBER(N'db_owner', N'OperadorGymUser') = 1
+    ALTER ROLE [db_owner] DROP MEMBER [OperadorGymUser];
+IF IS_ROLEMEMBER(N'db_ddladmin', N'OperadorGymUser') = 1
+    ALTER ROLE [db_ddladmin] DROP MEMBER [OperadorGymUser];
+IF IS_ROLEMEMBER(N'db_datareader', N'OperadorGymUser') = 1
+    ALTER ROLE [db_datareader] DROP MEMBER [OperadorGymUser];
+IF IS_ROLEMEMBER(N'db_datawriter', N'OperadorGymUser') = 1
+    ALTER ROLE [db_datawriter] DROP MEMBER [OperadorGymUser];
 GO
 
--- 3. Asignar ÚNICAMENTE roles de lectura y escritura de datos
-ALTER ROLE db_datareader ADD MEMBER [OperadorGymUser];
-ALTER ROLE db_datawriter ADD MEMBER [OperadorGymUser];
+-- 2. En producción con login SQL dedicado (Escenario 2), retirar el acceso SQL directo de la cuenta Windows de recepción:
+IF EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'OperadorGymUser')
+    DROP USER [OperadorGymUser];
 GO
 
--- 4. DENEGAR explícitamente permisos DDL y de control
-DENY ALTER, DROP, CONTROL TO [OperadorGymUser];
+USE master;
+GO
+IF EXISTS (SELECT 1 FROM sys.server_principals WHERE name = N'RECEPCION-PC\OperadorGym')
+    DROP LOGIN [RECEPCION-PC\OperadorGym];
 GO
 ```
 
-### 4.3. Escenario 2: Autenticación SQL Server (Entornos Distribuidos)
-Si la estación cliente se conecta mediante Autenticación SQL, cree un Login con privilegios estrictamente limitados:
+> [!NOTE]
+> Si en un entorno de laboratorio o servicio dedicado requiere usar una cuenta Windows concreta sin login SQL, aplique `scripts/Configure-SqlLeastPrivilege.sql` pasando ese principal en `-v AppSqlUser=...` para asignarle **únicamente** el rol granular `[rl_GymAppRuntime]` (nunca `db_datawriter`).
+
+### 4.3. Escenario 2: Autenticación SQL Server con Rol `[rl_GymAppRuntime]` (Recomendado para Producción)
+Cree un login SQL dedicado exclusivamente a la aplicación y aplique el script idempotente [scripts/Configure-SqlLeastPrivilege.sql](../scripts/Configure-SqlLeastPrivilege.sql), que crea el rol `[rl_GymAppRuntime]`, revoca cualquier membresía previa en `db_owner`/`db_ddladmin`/`db_datareader`/`db_datawriter`, concede solo permisos granulares por tabla y deniega `UPDATE`/`DELETE` sobre las tablas de auditoría y permisos DDL (`ALTER`, `ALTER ANY SCHEMA`, `CONTROL`, etc.):
 
 ```sql
 USE master;
 GO
 
--- 1. Crear Login seguro (reemplace <PasswordSeguro> por una contraseña robusta generada en el entorno)
+-- 1. Crear Login seguro (reemplace <PasswordSeguro> por una contraseña robusta generada fuera de Git)
 IF NOT EXISTS (SELECT * FROM sys.server_principals WHERE name = N'GymAppRuntimeUser')
 BEGIN
     CREATE LOGIN [GymAppRuntimeUser]
@@ -188,26 +187,17 @@ BEGIN
          CHECK_POLICY = ON;
 END;
 GO
-
-USE SistemaGimnasio;
-GO
-
--- 2. Mapear Usuario a la base de datos
-IF NOT EXISTS (SELECT * FROM sys.database_principals WHERE name = N'GymAppRuntimeUser')
-BEGIN
-    CREATE USER [GymAppRuntimeUser] FOR LOGIN [GymAppRuntimeUser];
-END;
-GO
-
--- 3. Conceder permisos estrictos de DML (SELECT, INSERT, UPDATE, DELETE)
-ALTER ROLE db_datareader ADD MEMBER [GymAppRuntimeUser];
-ALTER ROLE db_datawriter ADD MEMBER [GymAppRuntimeUser];
-GO
-
--- 4. Restricción preventiva
-DENY ALTER, DROP, CONTROL TO [GymAppRuntimeUser];
-GO
 ```
+
+A continuación ejecute desde PowerShell (como DBA, tras aplicar `database/migrations/002_operadores_auditoria.sql`):
+
+```powershell
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b `
+    -v AppSqlUser="GymAppRuntimeUser" `
+    -i "scripts/Configure-SqlLeastPrivilege.sql"
+```
+
+El script falla de forma cerrada si falta `-v AppSqlUser`, si el login no existe en `master` o si la migración `002` no fue aplicada. Consulte [Docs/OPERADORES_SEGURIDAD.md](OPERADORES_SEGURIDAD.md) para el detalle completo del rol `[rl_GymAppRuntime]` y el riesgo residual documentado.
 
 > [!WARNING]
 > Si adopta Autenticación SQL, debe proteger el archivo `App.config` en el disco de la estación de trabajo mediante permisos NTFS restrictivos (solo lectura para el usuario operador) o aplicar cifrado de sección mediante la herramienta oficial de .NET `aspnet_regiis -pef "connectionStrings"`.

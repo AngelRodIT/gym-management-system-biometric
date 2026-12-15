@@ -70,6 +70,16 @@ BEGIN TRY
         SET @Sql = N'ALTER ROLE [db_owner] DROP MEMBER ' + @QuotedUser + N';';
         EXEC sp_executesql @Sql;
     END;
+    IF IS_ROLEMEMBER(N'db_ddladmin', @AppSqlUser) = 1
+    BEGIN
+        SET @Sql = N'ALTER ROLE [db_ddladmin] DROP MEMBER ' + @QuotedUser + N';';
+        EXEC sp_executesql @Sql;
+    END;
+    IF IS_ROLEMEMBER(N'db_securityadmin', @AppSqlUser) = 1
+    BEGIN
+        SET @Sql = N'ALTER ROLE [db_securityadmin] DROP MEMBER ' + @QuotedUser + N';';
+        EXEC sp_executesql @Sql;
+    END;
     IF IS_ROLEMEMBER(N'db_datawriter', @AppSqlUser) = 1
     BEGIN
         SET @Sql = N'ALTER ROLE [db_datawriter] DROP MEMBER ' + @QuotedUser + N';';
@@ -105,8 +115,19 @@ BEGIN TRY
     GRANT SELECT, INSERT ON dbo.AuditoriaArchivoTrimestral TO [rl_GymAppRuntime];
     DENY UPDATE, DELETE ON dbo.AuditoriaArchivoTrimestral TO [rl_GymAppRuntime];
 
-    -- Denegar DDL / control sobre la base
-    DENY ALTER, DROP, CONTROL TO [rl_GymAppRuntime];
+    -- Denegar permisos DDL y de control válidos a nivel de base de datos
+    -- (Nota: DROP no es un permiso de BD válido en SQL Server; ALTER/CONTROL/CREATE cubren DDL y borrado de objetos)
+    DENY ALTER,
+         ALTER ANY SCHEMA,
+         ALTER ANY USER,
+         ALTER ANY ROLE,
+         CREATE TABLE,
+         CREATE VIEW,
+         CREATE PROCEDURE,
+         CREATE FUNCTION,
+         CONTROL,
+         TAKE OWNERSHIP
+    TO [rl_GymAppRuntime];
 
     SET @Sql = N'ALTER ROLE [rl_GymAppRuntime] ADD MEMBER ' + @QuotedUser + N';';
     EXEC sp_executesql @Sql;

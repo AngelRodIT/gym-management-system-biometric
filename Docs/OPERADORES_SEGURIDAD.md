@@ -86,7 +86,7 @@ Privilegios efectivos del rol `[rl_GymAppRuntime]`:
 - `dbo.Pagos`, `dbo.Visitas`, `dbo.ExcepcionesAcceso`: **solo `SELECT, INSERT`** (`DENY UPDATE, DELETE`).
 - `dbo.Membresias`, `dbo.Operadores`: **solo `SELECT, INSERT, UPDATE`** (`DENY DELETE`).
 - `dbo.Miembros`: `SELECT, INSERT, UPDATE, DELETE` (borrado controlado en Core solo para `admin`).
-- Base de datos: `DENY ALTER, DROP, CONTROL`.
+- Base de datos: `DENY ALTER, ALTER ANY SCHEMA, ALTER ANY USER, ALTER ANY ROLE, CREATE TABLE, CREATE VIEW, CREATE PROCEDURE, CREATE FUNCTION, CONTROL, TAKE OWNERSHIP` (y revocación automática de `db_owner`, `db_ddladmin`, `db_securityadmin`, `db_datareader` y `db_datawriter`).
 
 3. Proteger la cadena de conexión en `Sistema_Gimnasio.exe.config` y `BiometricApp.exe.config` mediante cifrado DPAPI/RSA (`aspnet_regiis -pef "connectionStrings"`) y permisos NTFS restrictivos (cuenta estándar de recepción sin privilegios de Administrador de Windows).
 
@@ -95,6 +95,7 @@ Privilegios efectivos del rol `[rl_GymAppRuntime]`:
 Dado que el sistema opera como aplicación de escritorio WPF (.NET Framework 4.8) conectada directamente por ADO.NET a SQL Server (sin servidor API intermedio):
 
 - **Aislamiento de proceso local:** La aplicación comparte el equipo con el operador en turno y posee el login SQL dedicado `rl_GymAppRuntime`. Un usuario con privilegios de **Administrador local de Windows** (o acceso físico irrestricto al equipo/SQL local) podría depurar el proceso en memoria o descifrar la cadena local y ejecutar consultas SQL permitidas al login de la app.
+- **Límite anti fuerza bruta en memoria por proceso:** `ControlIntentosLogin` aplica bloqueo progresivo (3 fallos → 5 s, 5 fallos → 30 s, 8+ fallos → 5 min) en la memoria del proceso local. Reiniciar la aplicación en la estación o abrir otra instancia reinicia dicho contador temporal; el costo de PBKDF2-HMAC-SHA256 con 600,000 iteraciones actúa como freno criptográfico base en cada intento. Si en el futuro se requiere bloqueo distribuido persistente entre reinicios o puestos, deberá registrarse el estado de intentos en SQL Server o en un servicio de autenticación centralizado.
 - **Mitigaciones aplicadas en esta fase:**
   - En Core: identidades de sesión (`OperadorAutenticado`, `SesionOperador.Iniciar`) son `internal` para impedir suplantación desde código externo; `Autorizacion.Exigir` valida sesión vigente (expiración 10 min) y estado/rol vivo en `dbo.Operadores` en cada operación.
   - En SQL: `DENY UPDATE, DELETE` sobre `dbo.AuditoriaOperaciones` y `dbo.AuditoriaArchivoTrimestral` impide borrar o alterar el rastro de auditoría incluso usando el login de la app.
