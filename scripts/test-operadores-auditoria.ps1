@@ -99,19 +99,33 @@ Assert-Check "Auditoría append-only: sin UPDATE ni DELETE sobre dbo.AuditoriaOp
     (-not ($schemaText -match '(UPDATE|DELETE\s+FROM)\s+(dbo\.)?AuditoriaOperaciones'))
 ) "Retención trimestral append-only en dbo.AuditoriaArchivoTrimestral"
 
-Assert-Check "Script Configure-SqlLeastPrivilege.sql deniega UPDATE/DELETE en auditoría y falla cerrado" (
+Assert-Check "Script Configure-SqlLeastPrivilege.sql deniega UPDATE/DELETE en auditoría, usa DDL válidos y falla cerrado" (
     ($leastPrivText -match '\$\(AppSqlUser\)') -and
     ($leastPrivText -match 'RAISERROR') -and
     ($leastPrivText -match 'DENY\s+UPDATE,\s*DELETE\s+ON\s+dbo\.AuditoriaOperaciones') -and
     ($leastPrivText -match 'DENY\s+UPDATE,\s*DELETE\s+ON\s+dbo\.AuditoriaArchivoTrimestral') -and
-    ($leastPrivText -match 'DENY\s+DELETE\s+ON\s+dbo\.Operadores')
-) "Login SQL dedicado sin UPDATE/DELETE en auditoría ni DELETE en operadores"
+    ($leastPrivText -match 'DENY\s+DELETE\s+ON\s+dbo\.Operadores') -and
+    (-not ($leastPrivText -match 'DENY[\s\S]{0,80}\bDROP\b')) -and
+    ($leastPrivText -match 'DENY\s+ALTER') -and
+    ($leastPrivText -match '\bCONTROL\b')
+) "Login SQL dedicado sin UPDATE/DELETE en auditoría, sin DENY DROP inválido y con revocación de roles amplios"
 
-Assert-Check "Docs/OPERADORES_SEGURIDAD.md documenta mínimos privilegios y riesgo residual" (
+$deployDocText = Get-Content -LiteralPath (Join-Path $RepoRoot "Docs\DEPLOYMENT.md") -Raw
+Assert-Check "Sol r2 #2: Docs/DEPLOYMENT.md no concede db_datawriter y documenta rl_GymAppRuntime + revocación" (
+    (-not ($deployDocText -match 'ALTER\s+ROLE\s+\[?db_datawriter\]?\s+ADD\s+MEMBER')) -and
+    (-not ($deployDocText -match 'DENY[\s\S]{0,60}\bDROP\b')) -and
+    ($deployDocText -match 'rl_GymAppRuntime') -and
+    ($deployDocText -match 'ALTER\s+ROLE\s+\[?db_datawriter\]?\s+DROP\s+MEMBER') -and
+    ($deployDocText -match 'Configure-SqlLeastPrivilege\.sql')
+) "DEPLOYMENT.md elimina concesión de db_datawriter y documenta revocación de roles previos + rl_GymAppRuntime"
+
+Assert-Check "Docs/OPERADORES_SEGURIDAD.md documenta mínimos privilegios y riesgo residual (incl. anti fuerza bruta por proceso)" (
     ($docSecText -match 'Configure-SqlLeastPrivilege\.sql') -and
     ($docSecText -match 'DENY UPDATE, DELETE') -and
-    ($docSecText -match 'Riesgo Residual')
-) "Documentación incluye endurecimiento SQL y riesgo residual de cliente de escritorio"
+    ($docSecText -match 'Riesgo Residual') -and
+    ($docSecText -match 'ControlIntentosLogin') -and
+    (-not ($docSecText -match 'DENY[\s\S]{0,60}\bDROP\b'))
+) "Documentación incluye endurecimiento SQL, riesgo residual de cliente de escritorio y límite anti fuerza bruta por proceso"
 
 # Guardrails de UI (Login, MonitorInactividad, MainWindow, LoginWindow, MiembrosView)
 $appXaml = Get-Content -LiteralPath (Join-Path $RepoRoot "Sistema_Gimnasio\App.xaml") -Raw
@@ -128,11 +142,25 @@ Assert-Check "Login antes de MainWindow y mensaje claro ante BD no migrada" (
     ($loginCs -match 'catch\s*\(\s*EsquemaNoMigradoException')
 ) "App exige LoginWindow antes de MainWindow y LoginWindow informa claramente si falta migración 002"
 
-Assert-Check "Bloqueante #3 (UI): MonitorInactividad no renueva sesión vencida y MainWindow cierra todas las ventanas auxiliares" (
+$registroFormsCsPath = Join-Path $RepoRoot "Sistema_Gimnasio\Seguridad\RegistroFormulariosAbiertos.cs"
+$formAgregarCs = Get-Content -LiteralPath (Join-Path $RepoRoot "Sistema_Gimnasio\FormAgregar.cs") -Raw
+$formEditarCs = Get-Content -LiteralPath (Join-Path $RepoRoot "Sistema_Gimnasio\FormEditar.cs") -Raw
+$visitasViewCs = Get-Content -LiteralPath (Join-Path $RepoRoot "Sistema_Gimnasio\VisitasView.xaml.cs") -Raw
+
+Assert-Check "Bloqueante #3 y Sol r2 #3 (UI): MonitorInactividad no renueva sesión vencida y MainWindow cierra ventanas WPF y diálogos WinForms" (
     ($monitorCs -match 'if\s*\(\s*!SesionOperador\.RegistrarActividad') -and
     ($mainCs -match 'CerrarVentanasSecundariasAbiertas') -and
-    ($mainCs -match 'Application\.Current\.Windows')
-) "MonitorInactividad dispara bloqueo si ya venció y MainWindow cierra AuditoriaWindow/UsuariosWindow/SistemaAcceso al bloquear"
+    ($mainCs -match 'Application\.Current\.Windows') -and
+    (Test-Path -LiteralPath $registroFormsCsPath) -and
+    ($mainCs -match 'RegistroFormulariosAbiertos\.CerrarTodos\s*\(') -and
+    ($formAgregarCs -match 'RegistroFormulariosAbiertos\.Registrar\s*\(') -and
+    ($formEditarCs -match 'RegistroFormulariosAbiertos\.Registrar\s*\(')
+) "MonitorInactividad dispara bloqueo si ya venció y MainWindow cierra ventanas WPF y FormAgregar/FormEditar al bloquear"
+
+Assert-Check "Sol r2 #4 y #5 (UI): VisitasView conserva formulario ante fallo SQL en autorización y MiembrosView protege ActualizarEstados" (
+    ($visitasViewCs -match 'catch\s*\(\s*Exception\s+ex\s*\)') -and
+    ($miembrosViewCs -match 'ActualizarEstados_Click[\s\S]{0,300}Autorizacion\.Exigir\s*\(\s*PermisoOperacion\.EditarSocio')
+) "VisitasView maneja errores recuperables conservando el formulario y MiembrosView exige permiso en ActualizarEstados_Click"
 
 Assert-Check "Bloqueante #1 y #4 (UI): MiembrosView protege baja y PagoButWindow no duplica auditoría fuera de transacción" (
     ($miembrosViewCs -match 'PermisoOperacion\.EliminarSocio') -and
@@ -149,11 +177,20 @@ $visConnText = Get-Content -LiteralPath (Join-Path $RepoRoot "Gym_System.Core\Gy
 $miemConnText = Get-Content -LiteralPath (Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core\Miembros_Conexion.cs") -Raw
 $excConnText = Get-Content -LiteralPath (Join-Path $seguridadDir "ExcepcionesAcceso.cs") -Raw
 
-Assert-Check "Auditoria_conexion estrictamente append-only (cero UPDATE/DELETE)" (
+Assert-Check "Auditoria_conexion estrictamente append-only con corte por hastaAuditoriaId y fecha (Sol r2 #6)" (
     (-not ($auditoriaConnText -match 'UPDATE\s+dbo\.Auditoria')) -and
     (-not ($auditoriaConnText -match 'DELETE\s+FROM\s+dbo\.Auditoria')) -and
-    ($auditoriaConnText -match 'INSERT\s+INTO\s+dbo\.AuditoriaArchivoTrimestral')
-) "Auditoria_conexion solo inserta/consulta en dbo.AuditoriaOperaciones y dbo.AuditoriaArchivoTrimestral"
+    ($auditoriaConnText -match 'INSERT\s+INTO\s+dbo\.AuditoriaArchivoTrimestral') -and
+    ($auditoriaConnText -match 'o\.id\s*<=\s*a\.hastaAuditoriaId') -and
+    ($auditoriaConnText -match 'o\.fechaUtc\s*<=\s*a\.archivadoUtc') -and
+    ($migrationText -match 'hastaAuditoriaId\s+BIGINT\s+NOT\s+NULL') -and
+    ($schemaText -match 'hastaAuditoriaId\s+BIGINT\s+NOT\s+NULL') -and
+    (-not ($schemaText -match 'UQ_AuditoriaArchivoTrimestral_Trimestre'))
+) "Auditoria_conexion y esquema SQL usan corte por hastaAuditoriaId + archivadoUtc sin UPDATE/DELETE ni bloqueo de revisiones posteriores"
+
+Assert-Check "Sol r2 #5 (SQL): ActualizarEstadosMasivo audita atómicamente operador y filas afectadas" (
+    ($miemConnText -match 'ActualizarEstadosMasivo[\s\S]*?BeginTransaction\s*\([\s\S]*?SocioActualizarEstadosMasivo[\s\S]*?FilasActualizadas[\s\S]*?Auditoria\.RegistrarEnTransaccion')
+) "Miembro_Conexion.ActualizarEstadosMasivo exige permiso y persiste auditoría con operador y filas en la misma SqlTransaction"
 
 Assert-Check "Bloqueante #4: auditoría atómica en la misma transacción en todos los repositorios SQL" (
     ($membConnText -match 'Auditoria\.RegistrarEnTransaccion') -and
@@ -241,6 +278,7 @@ if (-not $cscExe) {
     $harnessCode = @'
 using System;
 using System.Collections.Generic;
+using System.Data.SqlClient;
 using System.Linq;
 using System.Reflection;
 using System.Threading;
@@ -250,12 +288,20 @@ using Gym_System.Data;
 
 namespace Gym_System.Tests
 {
-    public sealed class RepositorioAuditoriaMemoria : IRepositorioAuditoria
+    internal sealed class RepositorioAuditoriaMemoria : IRepositorioAuditoria
     {
+        private sealed class CorteArchivo
+        {
+            public string Trimestre;
+            public long HastaAuditoriaId;
+            public DateTime ArchivadoUtc;
+            public long AdminOperadorId;
+        }
+
         private readonly object _sync = new object();
         private long _seq = 1;
         public List<EventoAuditoria> Eventos { get; } = new List<EventoAuditoria>();
-        public Dictionary<string, Tuple<DateTime, long>> TrimestresArchivados { get; } = new Dictionary<string, Tuple<DateTime, long>>(StringComparer.Ordinal);
+        private readonly List<CorteArchivo> _cortes = new List<CorteArchivo>();
 
         public long Insertar(EventoAuditoria evento)
         {
@@ -266,6 +312,14 @@ namespace Gym_System.Tests
                 Eventos.Add(evento);
                 return id;
             }
+        }
+
+        private CorteArchivo ResolverCorte(EventoAuditoria e)
+        {
+            return _cortes
+                .Where(c => c.Trimestre == e.Trimestre && e.Id <= c.HastaAuditoriaId && e.FechaUtc <= c.ArchivadoUtc)
+                .OrderBy(c => c.HastaAuditoriaId)
+                .FirstOrDefault();
         }
 
         public List<EventoAuditoria> Consultar(
@@ -280,8 +334,7 @@ namespace Gym_System.Tests
             {
                 IEnumerable<EventoAuditoria> q = Eventos.Select(e =>
                 {
-                    Tuple<DateTime, long> arch;
-                    bool archivado = TrimestresArchivados.TryGetValue(e.Trimestre, out arch);
+                    CorteArchivo corte = ResolverCorte(e);
                     return new EventoAuditoria
                     {
                         Id = e.Id,
@@ -297,8 +350,8 @@ namespace Gym_System.Tests
                         Detalle = e.Detalle,
                         Resultado = e.Resultado,
                         Trimestre = e.Trimestre,
-                        ArchivadoUtc = archivado ? (DateTime?)arch.Item1 : null,
-                        ArchivadoPorOperadorId = archivado ? (long?)arch.Item2 : null
+                        ArchivadoUtc = corte != null ? (DateTime?)corte.ArchivadoUtc : null,
+                        ArchivadoPorOperadorId = corte != null ? (long?)corte.AdminOperadorId : null
                     };
                 });
 
@@ -320,16 +373,16 @@ namespace Gym_System.Tests
                     .OrderByDescending(g => g.Key)
                     .Select(g =>
                     {
-                        Tuple<DateTime, long> arch;
-                        bool archivado = TrimestresArchivados.TryGetValue(g.Key, out arch);
                         long total = g.LongCount();
+                        long archivados = g.LongCount(e => ResolverCorte(e) != null);
+                        DateTime? ultima = _cortes.Where(c => c.Trimestre == g.Key).Select(c => (DateTime?)c.ArchivadoUtc).Max();
                         return new ResumenTrimestreAuditoria
                         {
                             Trimestre = g.Key,
                             TotalEventos = total,
-                            EventosPendientesArchivo = archivado ? 0L : total,
-                            EventosArchivados = archivado ? total : 0L,
-                            UltimaFechaArchivadoUtc = archivado ? (DateTime?)arch.Item1 : null
+                            EventosPendientesArchivo = total - archivados,
+                            EventosArchivados = archivados,
+                            UltimaFechaArchivadoUtc = ultima
                         };
                     })
                     .ToList();
@@ -340,31 +393,47 @@ namespace Gym_System.Tests
         {
             lock (_sync)
             {
-                if (TrimestresArchivados.ContainsKey(trimestre))
+                long ultimoId = _cortes
+                    .Where(c => c.Trimestre == trimestre)
+                    .Select(c => c.HastaAuditoriaId)
+                    .DefaultIfEmpty(0L)
+                    .Max();
+
+                List<EventoAuditoria> pendientes = Eventos
+                    .Where(e =>
+                        e.Trimestre == trimestre &&
+                        e.Id > ultimoId &&
+                        e.FechaUtc <= archivadoUtc &&
+                        e.Operacion != OperacionAuditoria.AuditoriaArchivarTrimestre)
+                    .ToList();
+
+                if (pendientes.Count <= 0)
                 {
                     return 0;
                 }
 
-                int total = Eventos.Count(e => e.Trimestre == trimestre);
-                if (total <= 0)
+                long maxId = pendientes.Max(e => e.Id);
+                _cortes.Add(new CorteArchivo
                 {
-                    return 0;
-                }
+                    Trimestre = trimestre,
+                    HastaAuditoriaId = maxId,
+                    ArchivadoUtc = archivadoUtc,
+                    AdminOperadorId = adminOperadorId
+                });
 
-                TrimestresArchivados[trimestre] = Tuple.Create(archivadoUtc, adminOperadorId);
                 if (eventoArchivo != null)
                 {
                     eventoArchivo.Id = _seq++;
-                    eventoArchivo.Detalle = "Trimestre=" + trimestre + "; EventosArchivados=" + total;
+                    eventoArchivo.Detalle = "Trimestre=" + trimestre + "; EventosArchivados=" + pendientes.Count + "; HastaAuditoriaId=" + maxId;
                     Eventos.Add(eventoArchivo);
                 }
 
-                return total;
+                return pendientes.Count;
             }
         }
     }
 
-    public sealed class RepositorioOperadoresMemoria : IRepositorioOperadores
+    internal sealed class RepositorioOperadoresMemoria : IRepositorioOperadores
     {
         private sealed class FilaOperador
         {
@@ -539,7 +608,7 @@ namespace Gym_System.Tests
         }
     }
 
-    public sealed class RepositorioExcepcionesMemoria : IRepositorioExcepcionesAcceso
+    internal sealed class RepositorioExcepcionesMemoria : IRepositorioExcepcionesAcceso
     {
         private long _seq = 1;
         public List<ExcepcionAccesoRegistro> Registros { get; } = new List<ExcepcionAccesoRegistro>();
@@ -615,7 +684,7 @@ namespace Gym_System.Tests
 
             try
             {
-                // --- Bloqueante #2: Identidades/sesiones no falsificables desde ensamblados externos ---
+                // --- Bloqueante #2 y Sol r2 #1: Identidades, sesiones y repositorios Core no falsificables ni eludibles externamente ---
                 if (typeof(OperadorAutenticado).GetConstructors(BindingFlags.Public | BindingFlags.Instance).Length != 0)
                 {
                     fallos.Add("Bloqueante #2: OperadorAutenticado todavía expone un constructor público.");
@@ -624,6 +693,26 @@ namespace Gym_System.Tests
                     typeof(SesionOperador).GetMethod("UsarContextoTemporal", BindingFlags.Public | BindingFlags.Static) != null)
                 {
                     fallos.Add("Bloqueante #2: SesionOperador todavía expone Iniciar o UsarContextoTemporal como públicos.");
+                }
+                if (typeof(Operadores_conexion).IsPublic || typeof(IRepositorioOperadores).IsPublic ||
+                    typeof(Auditoria_conexion).IsPublic || typeof(IRepositorioAuditoria).IsPublic ||
+                    typeof(ExcepcionesAcceso_conexion).IsPublic || typeof(IRepositorioExcepcionesAcceso).IsPublic)
+                {
+                    fallos.Add("Sol r2 #1: algún repositorio SQL de seguridad sigue siendo public en lugar de internal.");
+                }
+                ConstructorInfo[] ctorsOps = typeof(ServicioOperadores).GetConstructors(BindingFlags.Public | BindingFlags.Instance);
+                if (ctorsOps.Length != 1 || ctorsOps[0].GetParameters().Length != 0)
+                {
+                    fallos.Add("Sol r2 #1: ServicioOperadores todavía expone constructor público con repositorio inyectado.");
+                }
+                ConstructorInfo[] ctorsExc = typeof(ServicioExcepcionesAcceso).GetConstructors(BindingFlags.Public | BindingFlags.Instance);
+                if (ctorsExc.Length != 1 || ctorsExc[0].GetParameters().Length != 0)
+                {
+                    fallos.Add("Sol r2 #1: ServicioExcepcionesAcceso todavía expone constructor público con repositorio inyectado.");
+                }
+                if (typeof(Auditoria).GetMethod("ConfigurarRepositorio", BindingFlags.Public | BindingFlags.Static) != null)
+                {
+                    fallos.Add("Sol r2 #1: Auditoria.ConfigurarRepositorio todavía es público.");
                 }
 
                 // --- Menor: PBKDF2-HMAC-SHA256 con 600,000 iteraciones (OWASP) ---
@@ -661,15 +750,23 @@ namespace Gym_System.Tests
                 Miembro_Conexion connMiembros = new Miembro_Conexion(connNoSql);
                 Pagos_conexion connPagos = new Pagos_conexion(connNoSql);
 
-                // --- Bloqueante #1 (Sin sesión): TODAS las operaciones reales en Core fallan cerradas antes de SQL ---
+                // --- Bloqueante #1 y Sol r2 #1/#5 (Sin sesión): TODAS las operaciones reales en Core fallan cerradas antes de SQL ---
+                Operadores_conexion connOpsSql = new Operadores_conexion(connNoSql);
+                Auditoria_conexion connAuditSql = new Auditoria_conexion(connNoSql);
+                ExcepcionesAcceso_conexion connExcSql = new ExcepcionesAcceso_conexion(connNoSql);
+
                 AssertLanza<AutorizacionException>(fallos, "Sin sesión bloquea Miembro_Conexion.ObtenerMiembros", () => connMiembros.ObtenerMiembros());
                 AssertLanza<AutorizacionException>(fallos, "Sin sesión bloquea Miembro_Conexion.EliminarUsuario", () => connMiembros.EliminarUsuario(1));
+                AssertLanza<AutorizacionException>(fallos, "Sin sesión bloquea Miembro_Conexion.ActualizarEstadosMasivo (Sol r2 #5)", () => connMiembros.ActualizarEstadosMasivo(relojActual));
                 AssertLanza<AutorizacionException>(fallos, "Sin sesión bloquea Miembro_Conexion.RegistrarPago", () => connMiembros.RegistrarPago(1, 1));
                 AssertLanza<AutorizacionException>(fallos, "Sin sesión bloquea Miembro_Conexion.RegistrarPagoHistorial", () => connMiembros.RegistrarPagoHistorial(1, relojActual, 500m));
                 AssertLanza<AutorizacionException>(fallos, "Sin sesión bloquea Pagos_conexion.ObtenerTotal", () => connPagos.ObtenerTotal());
                 AssertLanza<AutorizacionException>(fallos, "Sin sesión bloquea Membresias_conexion.InsertarMembresia", () => connPlanes.InsertarMembresia(new Membresias_agregar(0, "Plan", 1, 500m, "Meses")));
                 AssertLanza<AutorizacionException>(fallos, "Sin sesión bloquea Visitas_conexion.InsertarVisita", () => connVisitas.InsertarVisita(new Visitas_agregar(0, "Visitante", relojActual, 50m)));
                 AssertLanza<AutorizacionException>(fallos, "Sin sesión bloquea ServicioMiembros.RegistrarAlta", () => servicioMiembros.RegistrarAlta("Socio X", "5551234567", "Calle 1", "25"));
+                AssertLanza<AutorizacionException>(fallos, "Sol r2 #1: Sin sesión bloquea Operadores_conexion.ActualizarClave", () => connOpsSql.ActualizarClave(adminId, hAdmin, true, relojActual, null));
+                AssertLanza<AutorizacionException>(fallos, "Sol r2 #1: Sin sesión bloquea Auditoria_conexion.Consultar", () => connAuditSql.Consultar(null, null, null, null, true, 10));
+                AssertLanza<AutorizacionException>(fallos, "Sol r2 #1: Sin sesión bloquea ExcepcionesAcceso_conexion.Insertar", () => connExcSql.Insertar(new ExcepcionAccesoRegistro(), null));
 
                 // --- Bloqueante #6: Login fallido de cuenta inexistente NO guarda el usuario tecleado (ni contraseña pegada por error) ---
                 string textoPegadoEnUsuario = "MiClavePegadaPorError#2026!";
@@ -818,13 +915,55 @@ namespace Gym_System.Tests
                 AssertLanza<AutorizacionException>(fallos, "Recepción bloqueada en Auditoria.Consultar", () => Auditoria.Consultar());
                 AssertLanza<AutorizacionException>(fallos, "Recepción bloqueada en ServicioOperadores.ListarOperadores", () => servicioOps.ListarOperadores());
 
-                // Escrituras DENEGADAS en métodos reales de Miembro_Conexion, Membresias_conexion, ServicioOperadores y Auditoria
+                // Escrituras DENEGADAS en métodos reales de Miembro_Conexion, Membresias_conexion, ServicioOperadores, Auditoria y repos SQL (Sol r2 #1)
                 AssertLanza<AutorizacionException>(fallos, "Bloqueante #1: Recepción bloqueada en Miembro_Conexion.EliminarUsuario", () => connMiembros.EliminarUsuario(1));
                 AssertLanza<AutorizacionException>(fallos, "Recepción bloqueada en Membresias_conexion.InsertarMembresia", () => connPlanes.InsertarMembresia(new Membresias_agregar(0, "Plan", 1, 500m, "Meses")));
                 AssertLanza<AutorizacionException>(fallos, "Recepción bloqueada en Membresias_conexion.EditarMembresia", () => connPlanes.EditarMembresia(new Membresias_agregar(1, "Plan", 1, 500m, "Meses")));
                 AssertLanza<AutorizacionException>(fallos, "Recepción bloqueada en Membresias_conexion.RetirarMembresia", () => connPlanes.RetirarMembresia(1));
                 AssertLanza<AutorizacionException>(fallos, "Recepción bloqueada en ServicioOperadores.CrearOperador", () => servicioOps.CrearOperador("hack.op", "Hack", RolOperador.Admin, claveAdmin));
                 AssertLanza<AutorizacionException>(fallos, "Recepción bloqueada en Auditoria.ArchivarTrimestre", () => Auditoria.ArchivarTrimestre("2026-Q3"));
+                AssertLanza<AutorizacionException>(fallos, "Sol r2 #1: Recepción bloqueada en Operadores_conexion.ActualizarClave (reset de admin)", () => connOpsSql.ActualizarClave(adminId, hAdmin, true, relojActual, null));
+                AssertLanza<AutorizacionException>(fallos, "Sol r2 #1: Recepción bloqueada en Operadores_conexion.ListarTodos", () => connOpsSql.ListarTodos());
+                AssertLanza<AutorizacionException>(fallos, "Sol r2 #1: Recepción bloqueada en Auditoria_conexion.Consultar", () => connAuditSql.Consultar(null, null, null, null, true, 10));
+                AssertLanza<ArgumentNullException>(fallos, "Sol r2 #1: ExcepcionesAcceso_conexion.Insertar exige evento de auditoría atómico", () => connExcSql.Insertar(new ExcepcionAccesoRegistro(), null));
+
+                // --- Sol r2 #4: SqlException durante verificación de autorización en Visitas conserva formulario sin perder datos ---
+                SqlException sqlExReal = null;
+                try
+                {
+                    using (SqlConnection connError = new SqlConnection(connNoSql))
+                    {
+                        connError.Open();
+                    }
+                }
+                catch (SqlException exSql)
+                {
+                    sqlExReal = exSql;
+                }
+
+                Autorizacion.ConfigurarValidadorOperador(id =>
+                {
+                    if (sqlExReal != null)
+                    {
+                        throw sqlExReal;
+                    }
+
+                    throw new InvalidOperationException("Fallo SQL simulado en consulta de autorización.");
+                });
+                try
+                {
+                    VisitasCobroResultado resSqlCaido = servicioVisitas.RegistrarCobro("Visitante SqlCaido", "75.00", new DateTime(2026, 8, 15));
+                    if (resSqlCaido.Exito || resSqlCaido.PersistenciaEjecutada || !resSqlCaido.ConservarFormulario ||
+                        resSqlCaido.MensajeConfirmacion != null || string.IsNullOrWhiteSpace(resSqlCaido.ErrorPersistencia) ||
+                        repoVisitas.Registradas.Count != 0)
+                    {
+                        fallos.Add("Sol r2 #4: SqlException en autorización de Visitas no conservó el formulario con mensaje recuperable.");
+                    }
+                }
+                finally
+                {
+                    Autorizacion.ConfigurarValidadorOperador(id => repoOps.ObtenerPorId(id));
+                }
 
                 // Escrituras PERMITIDAS para recepción: cobro de visita, alta/edición de socio y excepción de acceso
                 VisitasCobroResultado resVisita = servicioVisitas.RegistrarCobro("Visitante Recepcion", "60.00", new DateTime(2026, 8, 15));
@@ -859,7 +998,7 @@ namespace Gym_System.Tests
                     fallos.Add("Menor excepciones: se filtró plantilla biométrica o referencia libre de socio a dbo.AuditoriaOperaciones.");
                 }
 
-                // --- Bloqueante #3: Expiración de sesión en Core + RegistrarActividad NO renueva sesión vencida ---
+                // --- Bloqueante #3 y Sol r2 #5: Expiración de sesión en Core + RegistrarActividad NO renueva sesión vencida ---
                 DateTime marcaAntesExpiracion = SesionOperador.UltimaActividadUtc;
                 relojActual = relojActual.AddMinutes(10).AddSeconds(1);
                 bool renovoVencida = SesionOperador.RegistrarActividad();
@@ -869,14 +1008,85 @@ namespace Gym_System.Tests
                 }
                 AssertLanza<AutorizacionException>(fallos, "Bloqueante #3: sesión vencida bloquea operación real en Core", () =>
                     servicioVisitas.RegistrarCobro("Visitante Vencido", "50.00", new DateTime(2026, 8, 15)));
+                AssertLanza<AutorizacionException>(fallos, "Sol r2 #5: sesión cerrada/vencida bloquea Miembro_Conexion.ActualizarEstadosMasivo", () =>
+                    connMiembros.ActualizarEstadosMasivo(relojActual));
                 if (SesionOperador.EstaAutenticado)
                 {
                     fallos.Add("Bloqueante #3: la sesión vencida permaneció abierta tras fallar Autorizacion.Exigir.");
                 }
 
-                // --- Retención trimestral append-only (sin UPDATE ni DELETE sobre eventos) ---
+                // --- Sol r2 #1 (admin sin evento de auditoría) y Sol r2 #6 (archivo trimestral por corte id/fecha sin cubrir cobros posteriores) ---
+                DateTime fechaCorteQ3 = new DateTime(2026, 8, 15, 16, 0, 0, DateTimeKind.Utc);
+                relojActual = fechaCorteQ3;
+                servicioOps.Autenticar("admin.demo", claveAdmin, relojActual);
+
+                AssertLanza<ArgumentNullException>(fallos, "Sol r2 #1: Operadores_conexion.ActualizarClave exige evento atómico incluso para admin", () =>
+                    connOpsSql.ActualizarClave(cuentaRecep.Id, hAdmin, true, relojActual, null));
+
+                EventoAuditoria cobroAntesCorte = Auditoria.Registrar(
+                    CategoriaAuditoria.Cobro,
+                    OperacionAuditoria.CobroPlan,
+                    "Pago",
+                    101,
+                    null,
+                    "Cobro previo a revisión Q3",
+                    ResultadoAuditoria.Exitoso,
+                    fechaCorteQ3);
+
+                int archivadosCorte1 = Auditoria.ArchivarTrimestre("2026-Q3", fechaCorteQ3.AddMinutes(1));
+                if (archivadosCorte1 <= 0)
+                {
+                    fallos.Add("Sol r2 #6: primer corte de archivo 2026-Q3 no archivó eventos previos.");
+                }
+
+                int reArchivadoInmediatoQ3 = Auditoria.ArchivarTrimestre("2026-Q3", fechaCorteQ3.AddMinutes(2));
+                if (reArchivadoInmediatoQ3 != 0)
+                {
+                    fallos.Add("Sol r2 #6: re-archivar 2026-Q3 sin nuevos eventos no fue idempotente (devolvió " + reArchivadoInmediatoQ3 + ").");
+                }
+
+                // Cobro posterior dentro del MISMO trimestre 2026-Q3 (5 min después, misma sesión vigente): NO debe quedar marcado como revisado/archivado
+                DateTime fechaDespuesCorteQ3 = fechaCorteQ3.AddMinutes(5);
+                relojActual = fechaDespuesCorteQ3;
+                SesionOperador.RegistrarActividad();
+                EventoAuditoria cobroDespuesCorte = Auditoria.Registrar(
+                    CategoriaAuditoria.Cobro,
+                    OperacionAuditoria.CobroPlan,
+                    "Pago",
+                    102,
+                    null,
+                    "Cobro posterior a revisión Q3",
+                    ResultadoAuditoria.Exitoso,
+                    fechaDespuesCorteQ3);
+
+                List<EventoAuditoria> activosQ3 = Auditoria.Consultar(trimestre: "2026-Q3", incluirArchivados: false);
+                if (!activosQ3.Any(e => e.Id == cobroDespuesCorte.Id && !e.ArchivadoUtc.HasValue))
+                {
+                    fallos.Add("Sol r2 #6: el cobro posterior al archivo trimestral en 2026-Q3 quedó marcado indebidamente como archivado.");
+                }
+                if (activosQ3.Any(e => e.Id == cobroAntesCorte.Id))
+                {
+                    fallos.Add("Sol r2 #6: el cobro anterior al corte de 2026-Q3 siguió apareciendo como no archivado.");
+                }
+
+                ResumenTrimestreAuditoria resumenQ3 = Auditoria.ObtenerResumenTrimestral().FirstOrDefault(r => r.Trimestre == "2026-Q3");
+                if (resumenQ3 == null || resumenQ3.EventosArchivados <= 0 || resumenQ3.EventosPendientesArchivo <= 0)
+                {
+                    fallos.Add("Sol r2 #6: el resumen trimestral de 2026-Q3 no refleja simultáneamente eventos archivados y pendientes posteriores al corte.");
+                }
+
+                // Segundo corte posterior en 2026-Q3 debe archivar únicamente el nuevo cobro (1 evento)
                 relojActual = new DateTime(2026, 10, 5, 12, 0, 0, DateTimeKind.Utc);
                 servicioOps.Autenticar("admin.demo", claveAdmin, relojActual);
+                int archivadosCorte2 = Auditoria.ArchivarTrimestre("2026-Q3", relojActual);
+                if (archivadosCorte2 != 1)
+                {
+                    fallos.Add("Sol r2 #6: el segundo corte de 2026-Q3 debió archivar exactamente 1 cobro posterior y archivó " + archivadosCorte2 + ".");
+                }
+                if (Auditoria.ArchivarTrimestre("2026-Q3", relojActual.AddMinutes(1)) != 0)
+                {
+                    fallos.Add("Sol r2 #6: el tercer corte de 2026-Q3 sin nuevos eventos debió devolver 0.");
+                }
 
                 string blobBase64 = new string('B', 150);
                 string etiquetaSensible = "tok" + "en";
@@ -895,17 +1105,6 @@ namespace Gym_System.Tests
                     fallos.Add("AuditoriaSanitizador no sanitizó blob base64 o secreto en Q4.");
                 }
 
-                int totalAntesArchivo = repoAudit.Eventos.Count;
-                int archivadosQ3 = Auditoria.ArchivarTrimestre("2026-Q3", relojActual.AddMinutes(1));
-                if (archivadosQ3 <= 0 || repoAudit.Eventos.Count != totalAntesArchivo + 1)
-                {
-                    fallos.Add("ArchivarTrimestre append-only no registró archivado de 2026-Q3 o alteró el conteo.");
-                }
-                int reArchivadoQ3 = Auditoria.ArchivarTrimestre("2026-Q3", relojActual.AddMinutes(2));
-                if (reArchivadoQ3 != 0)
-                {
-                    fallos.Add("ArchivarTrimestre no fue idempotente al reintentar 2026-Q3.");
-                }
                 List<EventoAuditoria> activosQ4 = Auditoria.Consultar(trimestre: "2026-Q4", incluirArchivados: false);
                 if (activosQ4.Count == 0)
                 {
@@ -980,10 +1179,104 @@ if ($null -ne $compiledAssembly) {
     try {
         $runnerType = $compiledAssembly.GetType("Gym_System.Tests.SeguridadSuiteRunner")
         $fallos = $runnerType.GetMethod("EjecutarTodas").Invoke($null, $null)
-        Assert-Check "Suite Core completa (8 bloqueantes Sol r1 + menores)" ($fallos.Count -eq 0) `
-            $(if ($fallos.Count -eq 0) { "Todos los escenarios pasaron: PBKDF2 600k, anti fuerza bruta, blindaje de identidad, revocación en vivo, concurrencia último admin, expiración 10 min en Core, métodos reales de recepción/admin, #23 y retención append-only" } else { "Fallos: $($fallos -join ' | ')" })
+        Assert-Check "Suite Core completa (8 bloqueantes Sol r1 + 6 hallazgos Sol r2 + menores)" ($fallos.Count -eq 0) `
+            $(if ($fallos.Count -eq 0) { "Todos los escenarios pasaron: PBKDF2 600k, anti fuerza bruta, repos internal, SqlException en autorización de Visitas, ActualizarEstadosMasivo, corte trimestral por id/fecha, revocación en vivo, concurrencia último admin y expiración 10 min en Core" } else { "Fallos: $($fallos -join ' | ')" })
     } catch {
-        Assert-Check "Suite Core completa (8 bloqueantes Sol r1 + menores)" $false "Excepción en ejecución: $($_.Exception.Message)"
+        Assert-Check "Suite Core completa (8 bloqueantes Sol r1 + 6 hallazgos Sol r2 + menores)" $false "Excepción en ejecución: $($_.Exception.Message)"
+    }
+}
+
+# ---------------------------------------------------------
+# 3. Prueba en tiempo de ejecución de cierre de formularios WinForms (Sol r2 #3)
+# ---------------------------------------------------------
+Write-Host "`n--- Sección 3: Cierre de Formularios WinForms al Bloquear (Sol r2 #3) ---" -ForegroundColor Yellow
+
+if ($cscExe -and (Test-Path -LiteralPath $registroFormsCsPath)) {
+    $wfTempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("WinFormsLockTests_" + [System.Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $wfTempDir -Force | Out-Null
+    $wfHarnessPath = Join-Path $wfTempDir "WinFormsLockHarness.cs"
+    $wfDll = Join-Path $wfTempDir "WinFormsLockTests.dll"
+    $wfCode = @'
+using System;
+using System.Collections.Generic;
+using System.Threading;
+using System.Windows.Forms;
+using Sistema_Gimnasio.Seguridad;
+
+namespace Gym_System.Tests
+{
+    public static class WinFormsLockRunner
+    {
+        public static List<string> Ejecutar()
+        {
+            List<string> fallos = new List<string>();
+            Exception errorSta = null;
+
+            Thread sta = new Thread(() =>
+            {
+                try
+                {
+                    Form formAgregarSim = new Form { Text = "FormAgregarSim", ShowInTaskbar = false, Opacity = 0 };
+                    Form formEditarSim = new Form { Text = "FormEditarSim", ShowInTaskbar = false, Opacity = 0 };
+
+                    bool cerradoAgregar = false;
+                    bool cerradoEditar = false;
+                    formAgregarSim.FormClosed += (s, e) => cerradoAgregar = true;
+                    formEditarSim.FormClosed += (s, e) => cerradoEditar = true;
+
+                    RegistroFormulariosAbiertos.Registrar(formAgregarSim);
+                    RegistroFormulariosAbiertos.Registrar(formEditarSim);
+                    formAgregarSim.Show();
+                    formEditarSim.Show();
+
+                    if (RegistroFormulariosAbiertos.CantidadRegistrados != 2)
+                    {
+                        fallos.Add("Se esperaban 2 formularios WinForms registrados y hubo " + RegistroFormulariosAbiertos.CantidadRegistrados + ".");
+                    }
+
+                    int cerrados = RegistroFormulariosAbiertos.CerrarTodos();
+                    Application.DoEvents();
+
+                    if (cerrados < 2 || !cerradoAgregar || !cerradoEditar || RegistroFormulariosAbiertos.CantidadRegistrados != 0)
+                    {
+                        fallos.Add("CerrarTodos no cerró todos los formularios WinForms registrados (cerrados=" + cerrados + ", agregar=" + cerradoAgregar + ", editar=" + cerradoEditar + ", restantes=" + RegistroFormulariosAbiertos.CantidadRegistrados + ").");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    errorSta = ex;
+                }
+            });
+
+            sta.SetApartmentState(ApartmentState.STA);
+            sta.Start();
+            sta.Join();
+
+            if (errorSta != null)
+            {
+                fallos.Add("Excepción en prueba STA WinForms: " + errorSta.Message);
+            }
+
+            return fallos;
+        }
+    }
+}
+'@
+    try {
+        [System.IO.File]::WriteAllText($wfHarnessPath, $wfCode, (New-Object System.Text.UTF8Encoding($false)))
+        $wfOut = & $cscExe /nologo /target:library "/out:$wfDll" /r:System.dll /r:System.Windows.Forms.dll "$registroFormsCsPath" "$wfHarnessPath" 2>&1
+        if (Test-Path -LiteralPath $wfDll) {
+            $wfAsm = [System.Reflection.Assembly]::Load([System.IO.File]::ReadAllBytes($wfDll))
+            $wfFallos = $wfAsm.GetType("Gym_System.Tests.WinFormsLockRunner").GetMethod("Ejecutar").Invoke($null, $null)
+            Assert-Check "Sol r2 #3: RegistroFormulariosAbiertos cierra diálogos WinForms al bloquear" ($wfFallos.Count -eq 0) `
+                $(if ($wfFallos.Count -eq 0) { "FormAgregar/FormEditar simulados se registraron y cerraron automáticamente con CerrarTodos()" } else { "Fallos: $($wfFallos -join ' | ')" })
+        } else {
+            Assert-Check "Sol r2 #3: Compilación de RegistroFormulariosAbiertos" $false "Error: $($wfOut -join '; ')"
+        }
+    } catch {
+        Assert-Check "Sol r2 #3: Prueba WinForms RegistroFormulariosAbiertos" $false "Excepción: $($_.Exception.Message)"
+    } finally {
+        Remove-Item -LiteralPath $wfTempDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
 
