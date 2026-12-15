@@ -139,7 +139,8 @@ VALUES
     (N'Socio Sintetico A', N'555-0001', N'Calle Prueba 1', 28, N'Activo', '2026-01-01T09:00:00', '2026-06-01T09:00:00', '2027-06-01T09:00:00', @IdMensual, NULL),
     (N'Socio Sintetico B', N'555-0002', N'Calle Prueba 2', 34, N'Activo', '2026-01-05T10:00:00', '2026-06-01T10:00:00', '2027-09-01T10:00:00', @IdTrimestral, NULL),
     (N'Socio Sintetico C', N'555-0003', N'Calle Prueba 3', 22, N'Inactivo', '2025-11-01T11:00:00', '2025-11-01T11:00:00', '2025-12-01T11:00:00', @IdMensual, NULL),
-    (N'Socio Sintetico D', N'555-0004', N'Calle Prueba 4', 40, N'Sin Membresía', '2026-02-01T12:00:00', NULL, NULL, NULL, NULL);
+    (N'Socio Sintetico D', N'555-0004', N'Calle Prueba 4', 40, N'Sin Membresía', '2026-02-01T12:00:00', NULL, NULL, NULL, NULL),
+    (N'Socio Sintetico E Futuro', N'555-0005', N'Calle Prueba 5', 26, N'Activo', '2026-06-14T12:00:00', '2026-06-16T09:00:00', '2026-07-16T09:00:00', @IdMensual, NULL);
 
 INSERT INTO dbo.Pagos (IdMembresia, Fecha, Monto)
 VALUES
@@ -220,6 +221,21 @@ PRINT N'--- Escenario 3: Retiro lógico de Plan Mensual Sintetico ---';
 
 DECLARE @IdMensual BIGINT = (SELECT id FROM dbo.Membresias WHERE nombre = N'Plan Mensual Sintetico');
 
+-- 3a. Conteo de socios vigentes antes del retiro (consulta equivalente a ContarSociosVigentesPorMembresia)
+--     Debe excluir tanto vencidos (Socio C) como planes futuros que empiezan mañana (Socio E Futuro).
+DECLARE @SociosVigentesAntes INT = (
+    SELECT COUNT(*)
+    FROM dbo.Miembros
+    WHERE idMembresia = @IdMensual
+      AND (fechaInicio IS NULL OR fechaInicio <= '2026-06-15T00:00:00')
+      AND (
+          (fechaFin IS NOT NULL AND fechaFin >= '2026-06-15T00:00:00')
+          OR (fechaFin IS NULL AND estado = N'Activo')
+      )
+);
+IF @SociosVigentesAntes <> 1
+    THROW 51009, N'FAIL: Se esperaba exactamente 1 socio vigente en Plan Mensual Sintetico (excluyendo vencidos y planes que inician mañana).', 1;
+
 BEGIN TRY
     BEGIN TRANSACTION;
         DECLARE @ActivaActual BIT = (
@@ -227,7 +243,7 @@ BEGIN TRY
             FROM dbo.Membresias WITH (UPDLOCK, ROWLOCK)
             WHERE id = @IdMensual
         );
-        IF @ActivaActual <> 1
+        IF @ActivaActual IS NULL OR @ActivaActual <> 1
             THROW 51010, N'FAIL: El plan objetivo debía estar activo antes del retiro.', 1;
 
         UPDATE dbo.Membresias
@@ -244,19 +260,6 @@ BEGIN CATCH
     THROW;
 END CATCH;
 
--- 3a. Conteo de socios vigentes antes del retiro (consulta equivalente a ContarSociosVigentesPorMembresia)
-DECLARE @SociosVigentesAntes INT = (
-    SELECT COUNT(*)
-    FROM dbo.Miembros
-    WHERE idMembresia = @IdMensual
-      AND (
-          (fechaFin IS NOT NULL AND fechaFin >= '2026-06-15T00:00:00')
-          OR (fechaFin IS NULL AND estado = N'Activo')
-      )
-);
-IF @SociosVigentesAntes <> 1
-    THROW 51009, N'FAIL: Se esperaba exactamente 1 socio vigente en Plan Mensual Sintetico.', 1;
-
 -- 3b. Oculto de cobros nuevos (WHERE activa = 1) y rechazado en RegistrarPago (UPDLOCK + activa = 1)
 IF EXISTS (SELECT 1 FROM dbo.Membresias WITH (UPDLOCK, ROWLOCK) WHERE id = @IdMensual AND activa = 1)
     THROW 51012, N'FAIL: El plan retirado sigue apareciendo en consultas de cobros nuevos.', 1;
@@ -264,7 +267,10 @@ IF EXISTS (SELECT 1 FROM dbo.Membresias WITH (UPDLOCK, ROWLOCK) WHERE id = @IdMe
 IF (SELECT COUNT(*) FROM dbo.Membresias WHERE activa = 1) <> 2
     THROW 51013, N'FAIL: Debían quedar exactamente 2 planes activos para cobros nuevos.', 1;
 
--- 3c. Conserva pagos, montos, reportes históricos y vigencias de socios vigentes
+-- 3c. Conserva pagos, montos, reportes históricos y vigencias de socios vigentes (comparaciones seguras ante NULL)
+IF NOT EXISTS (SELECT 1 FROM dbo.Miembros WHERE nombre = N'Socio Sintetico A')
+    THROW 51014, N'FAIL: El retiro del plan eliminó el registro de Socio Sintetico A.', 1;
+
 IF EXISTS (
     SELECT 1
     FROM dbo._BaselineVerificacion b
@@ -276,10 +282,10 @@ IF EXISTS (
           OR b.MiembrosActivosCount <> (SELECT COUNT_BIG(*) FROM dbo.Miembros WHERE estado = N'Activo')
           OR b.PagosCount <> (SELECT COUNT_BIG(*) FROM dbo.Pagos)
           OR b.PagosTotal <> (SELECT ISNULL(SUM(Monto), 0.00) FROM dbo.Pagos)
-          OR b.VigenciaSocioAInicio <> m.fechaInicio
-          OR b.VigenciaSocioAFin <> m.fechaFin
-          OR b.EstadoSocioA <> m.estado
-          OR b.PlanSocioA <> m.idMembresia
+          OR (b.VigenciaSocioAInicio <> m.fechaInicio OR (b.VigenciaSocioAInicio IS NULL AND m.fechaInicio IS NOT NULL) OR (b.VigenciaSocioAInicio IS NOT NULL AND m.fechaInicio IS NULL))
+          OR (b.VigenciaSocioAFin <> m.fechaFin OR (b.VigenciaSocioAFin IS NULL AND m.fechaFin IS NOT NULL) OR (b.VigenciaSocioAFin IS NOT NULL AND m.fechaFin IS NULL))
+          OR (b.EstadoSocioA <> m.estado OR (b.EstadoSocioA IS NULL AND m.estado IS NOT NULL) OR (b.EstadoSocioA IS NOT NULL AND m.estado IS NULL))
+          OR (b.PlanSocioA <> m.idMembresia OR (b.PlanSocioA IS NULL AND m.idMembresia IS NOT NULL) OR (b.PlanSocioA IS NOT NULL AND m.idMembresia IS NULL))
       )
 )
     THROW 51014, N'FAIL: El retiro del plan alteró conteos, totales de pagos o vigencias de socios.', 1;
@@ -309,7 +315,7 @@ END CATCH;
 IF @BorradoBloqueado <> 1
     THROW 51015, N'FAIL: El borrado físico de un plan con pagos/socios no fue bloqueado por la clave foránea.', 1;
 
-IF (SELECT COUNT_BIG(*) FROM dbo.Pagos) <> 4 OR (SELECT SUM(Monto) FROM dbo.Pagos) <> 2480.00
+IF (SELECT COUNT_BIG(*) FROM dbo.Pagos) <> 4 OR ISNULL((SELECT SUM(Monto) FROM dbo.Pagos), 0.00) <> 2480.00
     THROW 51016, N'FAIL: El intento de borrado físico alteró la tabla Pagos.', 1;
 
 PRINT N'PASS: Retiro ocultó el plan de cobros nuevos, conservó 4 pagos (2480.00; 950.00 del plan retirado) y vigencias intactas, y bloqueó DELETE físico (error 547).';
@@ -360,7 +366,7 @@ IF @FalloCapturado <> 1
 IF NOT EXISTS (SELECT 1 FROM dbo.Membresias WHERE id = @IdTrimestral AND activa = 1 AND fechaRetiro IS NULL)
     THROW 51021, N'FAIL: La falla intermedia dejó cambios parciales en dbo.Membresias.', 1;
 
-IF (SELECT COUNT_BIG(*) FROM dbo.Pagos) <> 4 OR (SELECT SUM(Monto) FROM dbo.Pagos) <> 2480.00
+IF (SELECT COUNT_BIG(*) FROM dbo.Pagos) <> 4 OR ISNULL((SELECT SUM(Monto) FROM dbo.Pagos), 0.00) <> 2480.00
     THROW 51022, N'FAIL: La falla intermedia durante el retiro alteró dbo.Pagos.', 1;
 
 PRINT N'PASS: Falla intermedia durante retiro revertida por completo (plan sigue activa=1, fechaRetiro=NULL).';
@@ -463,7 +469,7 @@ IF NOT EXISTS (
 )
     THROW 51033, N'FAIL: FK_Pago_Membresia original no fue restaurada tras rollback de la migración.', 1;
 
-IF (SELECT COUNT_BIG(*) FROM dbo.Pagos) <> 2 OR (SELECT SUM(Monto) FROM dbo.Pagos) <> 600.00
+IF (SELECT COUNT_BIG(*) FROM dbo.Pagos) <> 2 OR ISNULL((SELECT SUM(Monto) FROM dbo.Pagos), 0.00) <> 600.00
     THROW 51034, N'FAIL: Los datos de Pagos cambiaron tras rollback de migración.', 1;
 
 PRINT N'PASS: Falla intermedia en migración 001 revirtió columnas, CHECK y FK sin aplicar cambios parciales.';

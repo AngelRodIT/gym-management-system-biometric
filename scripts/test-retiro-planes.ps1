@@ -16,11 +16,14 @@ if ([string]::IsNullOrWhiteSpace($RepoRoot)) {
 }
 $RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path
 
-$ErrorActionPreference = "Continue"
+$ErrorActionPreference = "Stop"
+$totalChecks = 0
+$passedChecks = 0
 $failedChecks = 0
+$cscExe = $null
 
 Write-Host "====================================================" -ForegroundColor Cyan
-Write-Host " Running Issue #2 Checks: Retiro de Planes sin Perdida" -ForegroundColor Cyan
+Write-Host " Running Issue #2 / #28 Checks: Retiro de Planes sin Perdida" -ForegroundColor Cyan
 Write-Host " Repository Root: $RepoRoot" -ForegroundColor Cyan
 Write-Host "====================================================" -ForegroundColor Cyan
 
@@ -30,25 +33,31 @@ function Assert-Check {
         [bool]$Success,
         [string]$Message
     )
+    $script:totalChecks++
     if ($Success) {
+        $script:passedChecks++
         Write-Host "[PASS] $($Name): $Message" -ForegroundColor Green
     } else {
-        Write-Host "[FAIL] $($Name): $Message" -ForegroundColor Red
         $script:failedChecks++
+        Write-Host "[FAIL] $($Name): $Message" -ForegroundColor Red
     }
 }
 
+try {
 # ---------------------------------------------------------
-# Test 1: SQL Schema & Migration Integrity (UTF-8, NO ACTION, soft-retire)
+# Test 1: SQL Schema, Migration 001 & Verify SQL Integrity (UTF-8, NO ACTION, soft-retire, Issue #28)
 # ---------------------------------------------------------
-Write-Host "`n--- Test 1: Esquema SQL y Migracion 001 ---" -ForegroundColor Yellow
+Write-Host "`n--- Test 1: Esquema SQL, Migracion 001 y verify-retiro-planes.sql ---" -ForegroundColor Yellow
 
 $schemaPath = Join-Path $RepoRoot "database\SistemaGimnasio.sql"
 $migrationPath = Join-Path $RepoRoot "database\migrations\001_retiro_planes.sql"
+$verifySqlPath = Join-Path $RepoRoot "scripts\verify-retiro-planes.sql"
+$ciYmlPath = Join-Path $RepoRoot ".github\workflows\ci.yml"
 
 foreach ($fileInfo in @(
     @{ Label = "database/SistemaGimnasio.sql"; Path = $schemaPath },
-    @{ Label = "database/migrations/001_retiro_planes.sql"; Path = $migrationPath }
+    @{ Label = "database/migrations/001_retiro_planes.sql"; Path = $migrationPath },
+    @{ Label = "scripts/verify-retiro-planes.sql"; Path = $verifySqlPath }
 )) {
     $exists = Test-Path -LiteralPath $fileInfo.Path
     Assert-Check "Exists ($($fileInfo.Label))" $exists $(if ($exists) { "Archivo encontrado" } else { "Archivo faltante" })
@@ -65,6 +74,8 @@ foreach ($fileInfo in @(
 
 $schemaText = Get-Content -LiteralPath $schemaPath -Raw
 $migrationText = Get-Content -LiteralPath $migrationPath -Raw
+$verifySqlText = Get-Content -LiteralPath $verifySqlPath -Raw
+$ciYmlText = Get-Content -LiteralPath $ciYmlPath -Raw
 
 Assert-Check "No ON DELETE CASCADE in SistemaGimnasio.sql" (-not ($schemaText -match 'ON\s+DELETE\s+CASCADE')) `
     "FK_Pago_Membresia no usa ON DELETE CASCADE"
@@ -77,6 +88,35 @@ Assert-Check "Membresias defines activa & fechaRetiro" (($schemaText -match '\ba
 
 Assert-Check "Migration 001 is transactional with XACT_ABORT and ROLLBACK" (($migrationText -match 'SET\s+XACT_ABORT\s+ON') -and ($migrationText -match 'BEGIN\s+TRANSACTION') -and ($migrationText -match 'ROLLBACK\s+TRANSACTION')) `
     "Migracion 001 envuelta en transaccion atomica con XACT_ABORT y ROLLBACK"
+
+$beginTranMatch = [regex]::Match($migrationText, 'BEGIN\s+TRANSACTION\s*;')
+$commitTranMatch = [regex]::Match($migrationText, 'COMMIT\s+TRANSACTION\s*;')
+$beforeCountsInsideTran = $false
+if ($beginTranMatch.Success -and $commitTranMatch.Success -and $commitTranMatch.Index -gt $beginTranMatch.Index) {
+    $preTranBlock = $migrationText.Substring(0, $beginTranMatch.Index)
+    $insideTranBlock = $migrationText.Substring($beginTranMatch.Index, $commitTranMatch.Index - $beginTranMatch.Index)
+    $noCountsBeforeTran = -not ($preTranBlock -match '@MembresiasAntes|@MiembrosAntes|@PagosAntes|@TotalPagosAntes')
+    $countsInsideWithHoldlock = ($insideTranBlock -match 'SELECT\s+@MembresiasAntes\s*=\s*COUNT_BIG\(\*\)\s+FROM\s+dbo\.Membresias\s+WITH\s*\(\s*HOLDLOCK\s*\)') -and
+                                ($insideTranBlock -match 'SELECT\s+@MiembrosAntes\s*=\s*COUNT_BIG\(\*\)\s+FROM\s+dbo\.Miembros\s+WITH\s*\(\s*HOLDLOCK\s*\)') -and
+                                ($insideTranBlock -match 'SELECT\s+@PagosAntes\s*=\s*COUNT_BIG\(\*\)\s*,\s*@TotalPagosAntes\s*=\s*ISNULL\(SUM\(Monto\),\s*0\.00\)\s+FROM\s+dbo\.Pagos\s+WITH\s*\(\s*HOLDLOCK\s*\)')
+    $beforeCountsInsideTran = $noCountsBeforeTran -and $countsInsideWithHoldlock
+}
+Assert-Check "Migration 001 captures baseline counts inside transaction with HOLDLOCK (Issue #28)" $beforeCountsInsideTran `
+    $(if ($beforeCountsInsideTran) { "Conteos base de migracion 001 ejecutados dentro de BEGIN TRANSACTION con HOLDLOCK e idempotentes" } else { "Los conteos base de migracion 001 quedan fuera de la transaccion o sin HOLDLOCK" })
+
+$verifyNullSafeOk = ($verifySqlText -match 'IF\s+@ActivaActual\s+IS\s+NULL\s+OR\s+@ActivaActual\s*<>\s*1') -and
+                    ($verifySqlText -match 'b\.VigenciaSocioAInicio\s*<>\s*m\.fechaInicio\s+OR\s+\(b\.VigenciaSocioAInicio\s+IS\s+NULL\s+AND\s+m\.fechaInicio\s+IS\s+NOT\s+NULL\)\s+OR\s+\(b\.VigenciaSocioAInicio\s+IS\s+NOT\s+NULL\s+AND\s+m\.fechaInicio\s+IS\s+NULL\)') -and
+                    ($verifySqlText -match 'b\.VigenciaSocioAFin\s*<>\s*m\.fechaFin\s+OR\s+\(b\.VigenciaSocioAFin\s+IS\s+NULL\s+AND\s+m\.fechaFin\s+IS\s+NOT\s+NULL\)\s+OR\s+\(b\.VigenciaSocioAFin\s+IS\s+NOT\s+NULL\s+AND\s+m\.fechaFin\s+IS\s+NULL\)') -and
+                    ($verifySqlText -match 'b\.EstadoSocioA\s*<>\s*m\.estado\s+OR\s+\(b\.EstadoSocioA\s+IS\s+NULL\s+AND\s+m\.estado\s+IS\s+NOT\s+NULL\)\s+OR\s+\(b\.EstadoSocioA\s+IS\s+NOT\s+NULL\s+AND\s+m\.estado\s+IS\s+NULL\)') -and
+                    ($verifySqlText -match 'b\.PlanSocioA\s*<>\s*m\.idMembresia\s+OR\s+\(b\.PlanSocioA\s+IS\s+NULL\s+AND\s+m\.idMembresia\s+IS\s+NOT\s+NULL\)\s+OR\s+\(b\.PlanSocioA\s+IS\s+NOT\s+NULL\s+AND\s+m\.idMembresia\s+IS\s+NULL\)') -and
+                    (-not ($verifySqlText -match '\(SELECT\s+SUM\(Monto\)\s+FROM\s+dbo\.Pagos\)\s*<>')) -and
+                    ($verifySqlText -match 'fechaInicio\s+IS\s+NULL\s+OR\s+fechaInicio\s*<=')
+Assert-Check "verify-retiro-planes.sql uses NULL-safe comparisons and excludes future-start plans (Issue #28)" $verifyNullSafeOk `
+    $(if ($verifyNullSafeOk) { "verify-retiro-planes.sql evita comparaciones <> inseguras contra NULL y excluye planes que empiezan manana" } else { "verify-retiro-planes.sql conserva comparaciones <> contra NULL o no valida exclusion de planes futuros" })
+
+$ciRunsRetiroPlanes = $ciYmlText -match '-File\s+scripts/test-retiro-planes\.ps1'
+Assert-Check "CI workflow executes scripts/test-retiro-planes.ps1 (Issue #28)" $ciRunsRetiroPlanes `
+    $(if ($ciRunsRetiroPlanes) { ".github/workflows/ci.yml ejecuta scripts/test-retiro-planes.ps1" } else { "scripts/test-retiro-planes.ps1 no figura en .github/workflows/ci.yml" })
 
 # ---------------------------------------------------------
 # Test 2: Core Data Layer (No physical delete, active filtering)
@@ -101,6 +141,11 @@ Assert-Check "RetirarMembresia is transactional with UPDLOCK" (($membresiasConex
 
 Assert-Check "ObtenerMembresiasActivas filters activa = 1" ($membresiasConexionText -match 'ObtenerMembresiasActivas[\s\S]*?WHERE\s+activa\s*=\s*1') `
     "ObtenerMembresiasActivas filtra exclusivamente planes activos"
+
+$vigentesExcludesFuture = ($membresiasConexionText -match 'ConsultaContarSociosVigentesPorMembresia\s*=\s*@"[\s\S]*?WHERE\s+idMembresia\s*=\s*@id[\s\S]*?AND\s*\(\s*fechaInicio\s+IS\s+NULL\s+OR\s+fechaInicio\s*<=\s*@fecha\s*\)[\s\S]*?AND\s*\(\s*\(\s*fechaFin\s+IS\s+NOT\s+NULL\s+AND\s+fechaFin\s*>=\s*@fecha\s*\)\s*OR\s*\(\s*fechaFin\s+IS\s+NULL\s+AND\s+estado\s*=\s*N''Activo''\s*\)\s*\)') -and
+                          ($membresiasConexionText -match 'ContarSociosVigentesPorMembresia\s*\([\s\S]*?new\s+SqlCommand\s*\(\s*ConsultaContarSociosVigentesPorMembresia\s*,\s*connection\s*\)')
+Assert-Check "ContarSociosVigentesPorMembresia uses single SQL predicate excluding future-start plans (Issue #28)" $vigentesExcludesFuture `
+    $(if ($vigentesExcludesFuture) { "ContarSociosVigentesPorMembresia usa ConsultaContarSociosVigentesPorMembresia con (fechaInicio IS NULL OR fechaInicio <= @fecha) y excluye planes que empiezan manana" } else { "ContarSociosVigentesPorMembresia no usa ConsultaContarSociosVigentesPorMembresia o no filtra fechaInicio <= @fecha" })
 
 Assert-Check "RegistrarPago rejects retired plans" ($miembrosConexionText -match 'FROM\s+Membresias[\s\S]*?WHERE\s+Id\s*=\s*@IdMembresia\s+AND\s+activa\s*=\s*1') `
     "RegistrarPago valida activa = 1 en la membresia dentro de la transaccion"
@@ -151,7 +196,13 @@ if (-not [string]::IsNullOrWhiteSpace($env:ROSLYN_CSC_PATH) -and (Test-Path -Lit
 if (-not $cscExe) {
     $vswhereExe = Join-Path "${env:ProgramFiles(x86)}" "Microsoft Visual Studio\Installer\vswhere.exe"
     if (Test-Path -LiteralPath $vswhereExe) {
-        $vswhereMatches = & $vswhereExe -latest -products * -requires Microsoft.Component.MSBuild -find "MSBuild\Current\Bin\Roslyn\csc.exe" 2>$null
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            $vswhereMatches = & $vswhereExe -latest -products * -requires Microsoft.Component.MSBuild -find "MSBuild\Current\Bin\Roslyn\csc.exe" 2>$null
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
         $cscExe = $vswhereMatches | Where-Object { -not [string]::IsNullOrWhiteSpace($_) -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
     }
 }
@@ -242,7 +293,13 @@ namespace Gym_System.Tests
             $segFiles = Get-ChildItem -LiteralPath $seguridadDir -Filter "*.cs" -File | ForEach-Object { $_.FullName }
         }
         $cscArgs = @("/nologo", "/target:library", "/r:System.Data.dll", "/r:System.Configuration.dll", "/r:System.Xml.dll", "/r:System.Core.dll", "/out:$tempDll", "$membresiasAgregarPath", "$membresiasConexionPath", "$helperPath") + $segFiles
-        $compileOut = & $cscExe @cscArgs 2>&1
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            $compileOut = & $cscExe @cscArgs 2>&1
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
         if (Test-Path -LiteralPath $tempDll) {
             $bytes = [System.IO.File]::ReadAllBytes($tempDll)
             $asm = [System.Reflection.Assembly]::Load($bytes)
@@ -261,6 +318,30 @@ namespace Gym_System.Tests
             $msgOk = ($msgConSocios -match 'Plan Mensual') -and ($msgConSocios -match '5') -and ($msgConSocios -match 'cobros nuevos') -and ($msgConSocios -match 'pagos') -and
                      ($msgSinSocios -match 'Plan Basico') -and ($msgSinSocios -match 'No hay socios vigentes')
             Assert-Check "ConstruirMensajeConfirmacionRetiro seam test" $msgOk "Mensaje de confirmacion informa cobros nuevos, pagos y socios vigentes"
+
+            # Issue #28: Verificar el texto SQL compilado exacto (ConsultaContarSociosVigentesPorMembresia)
+            # y ejercitar la equivalencia de su predicado WHERE junto con EsSocioVigenteEnFecha.
+            $sqlQueryConst = [string]$connType.GetField("ConsultaContarSociosVigentesPorMembresia").GetRawConstantValue()
+            $sqlNorm = ($sqlQueryConst -replace '\s+', ' ').Trim()
+            $sqlPredicateExact = ($sqlNorm -eq "SELECT COUNT(*) FROM dbo.Miembros WHERE idMembresia = @id AND (fechaInicio IS NULL OR fechaInicio <= @fecha) AND ( (fechaFin IS NOT NULL AND fechaFin >= @fecha) OR (fechaFin IS NULL AND estado = N'Activo') )")
+            Assert-Check "Compiled SQL ConsultaContarSociosVigentesPorMembresia matches exact predicate (Issue #28)" $sqlPredicateExact `
+                $(if ($sqlPredicateExact) { "ConsultaContarSociosVigentesPorMembresia compilada coincide exactamente con el predicado esperado (incluye fechaInicio <= @fecha)" } else { "Predicado SQL compilado inesperado: $sqlNorm" })
+
+            $vigenteMethod = $connType.GetMethod("EsSocioVigenteEnFecha")
+            $refDate = [DateTime]::new(2026, 6, 15, 12, 0, 0)
+            $vigActivoHoy = [bool]$vigenteMethod.Invoke($null, [object[]]@([Nullable[DateTime]]::new($refDate.AddDays(-10)), [Nullable[DateTime]]::new($refDate.AddDays(20)), "Activo", $refDate))
+            $vigEmpiezaManana = [bool]$vigenteMethod.Invoke($null, [object[]]@([Nullable[DateTime]]::new($refDate.AddDays(1)), [Nullable[DateTime]]::new($refDate.AddDays(31)), "Activo", $refDate))
+            $vigEmpiezaMananaSinFin = [bool]$vigenteMethod.Invoke($null, [object[]]@([Nullable[DateTime]]::new($refDate.AddDays(1)), $null, "Activo", $refDate))
+            $vigLimiteHoy = [bool]$vigenteMethod.Invoke($null, [object[]]@([Nullable[DateTime]]::new($refDate), [Nullable[DateTime]]::new($refDate), "Activo", $refDate))
+            $vigVencido = [bool]$vigenteMethod.Invoke($null, [object[]]@([Nullable[DateTime]]::new($refDate.AddDays(-30)), [Nullable[DateTime]]::new($refDate.AddDays(-1)), "Inactivo", $refDate))
+            $vigSinInicioConFinFuturo = [bool]$vigenteMethod.Invoke($null, [object[]]@($null, [Nullable[DateTime]]::new($refDate.AddDays(5)), "Inactivo", $refDate))
+            $vigLegadoActivo = [bool]$vigenteMethod.Invoke($null, [object[]]@($null, $null, "Activo", $refDate))
+            $vigLegadoInactivo = [bool]$vigenteMethod.Invoke($null, [object[]]@($null, $null, "Inactivo", $refDate))
+            $vigSeamOk = $vigActivoHoy -and (-not $vigEmpiezaManana) -and (-not $vigEmpiezaMananaSinFin) -and
+                         $vigLimiteHoy -and (-not $vigVencido) -and $vigSinInicioConFinFuturo -and
+                         $vigLegadoActivo -and (-not $vigLegadoInactivo)
+            Assert-Check "EsSocioVigenteEnFecha seam excludes plans starting tomorrow (Issue #28)" $vigSeamOk `
+                $(if ($vigSeamOk) { "Excluyo planes con fechaInicio futura (con o sin fechaFin) y conservo vigentes actuales, limite exacto y legado activo" } else { "Fallo seam de vigencia: hoy=$vigActivoHoy, manana=$vigEmpiezaManana, mananaSinFin=$vigEmpiezaMananaSinFin, limite=$vigLimiteHoy, vencido=$vigVencido, sinInicio=$vigSinInicioConFinFuturo, legAct=$vigLegadoActivo, legInact=$vigLegadoInactivo" })
 
             # Validacion de alta de plan sin perdida silenciosa (Sol bloqueante en #2)
             # Establecer sesion admin sintetica + validador en memoria para probar validacion de InsertarMembresia antes de SQL
@@ -352,13 +433,14 @@ namespace Gym_System.Tests
             }
             Assert-Check "ValidarMembresiaParaAlta accepts valid boundaries (both signs) without mutating input" $validBoundaryOk `
                 $(if ($validBoundaryOk) { "Limites validos (100 chars, 499.99, 99999999.99, -99999999.99, -0.01, 0.00, 500.000, unidad 20 chars) aceptados sin alteracion" } else { "Fallo en limites validos: $validBoundaryError" })
-            if ($null -ne $scopeAdmin) { $scopeAdmin.Dispose() }
+            if ($null -ne $scopeAdmin) { $scopeAdmin.Dispose(); $scopeAdmin = $null }
         } else {
             Assert-Check "Roslyn compilation of Membresias seam" $false "Error compilando: $($compileOut -join '; ')"
         }
     } catch {
         Assert-Check "Roslyn seam test execution" $false $_.Exception.Message
     } finally {
+        if ($null -ne $scopeAdmin) { $scopeAdmin.Dispose(); $scopeAdmin = $null }
         Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 } else {
@@ -368,8 +450,8 @@ namespace Gym_System.Tests
 # ---------------------------------------------------------
 # Test 5: Optional live SQL Server verification via sqlcmd
 # ---------------------------------------------------------
+Write-Host "`n--- Test 5: Ejecucion SQL Server aislada via sqlcmd ---" -ForegroundColor Yellow
 if (-not [string]::IsNullOrWhiteSpace($SqlServerInstance)) {
-    Write-Host "`n--- Test 5: Ejecucion SQL Server aislada via sqlcmd ---" -ForegroundColor Yellow
     $sqlcmd = Get-Command sqlcmd -ErrorAction SilentlyContinue
     if ($null -eq $sqlcmd) {
         Assert-Check "sqlcmd available for SQL Server verification" $false "sqlcmd no encontrado en PATH"
@@ -383,23 +465,43 @@ if (-not [string]::IsNullOrWhiteSpace($SqlServerInstance)) {
             } else {
                 $argsList += @("-E")
             }
-            $sqlOutput = & $sqlcmd.Source @argsList 2>&1
-            $sqlExit = $LASTEXITCODE
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+                $sqlOutput = & $sqlcmd.Source @argsList 2>&1
+                $sqlExit = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $prevEap
+            }
             $sqlOutput | ForEach-Object { Write-Host $_ }
             Assert-Check "SQL Server live verification (verify-retiro-planes.sql)" ($sqlExit -eq 0) $(if ($sqlExit -eq 0) { "Todos los escenarios SQL Server pasaron" } else { "sqlcmd salio con codigo $sqlExit" })
         } finally {
             Pop-Location
         }
     }
+} else {
+    Write-Host "[SKIP] Fase SQL en vivo (scripts/verify-retiro-planes.sql) omitida por falta de -SqlServerInstance. Para ejecutarla en Windows con SQL Server:" -ForegroundColor DarkYellow
+    Write-Host "       powershell -ExecutionPolicy Bypass -File scripts/test-retiro-planes.ps1 -SqlServerInstance '.\SQLEXPRESS01'" -ForegroundColor DarkYellow
+}
+
+} catch {
+    $errPos = if ($_.InvocationInfo) { $_.InvocationInfo.PositionMessage } else { "" }
+    Assert-Check "Unhandled exception guard in test-retiro-planes.ps1" $false "Excepcion no controlada: $($_.Exception.Message) $errPos"
+}
+
+$minimumExpectedChecks = if ($cscExe) { 36 } else { 27 }
+if ($totalChecks -lt $minimumExpectedChecks) {
+    Assert-Check "Minimum executed check count ($minimumExpectedChecks)" $false "Solo se ejecutaron $totalChecks comprobaciones (posible terminacion prematura)."
 }
 
 Write-Host "`n====================================================" -ForegroundColor Cyan
+Write-Host " Issue #2 / #28 Validation Executed: $totalChecks (Passed: $passedChecks, Failed: $failedChecks)" -ForegroundColor Cyan
 if ($failedChecks -eq 0) {
-    Write-Host " Issue #2 Validation: ALL CHECKS PASSED (0 failures)" -ForegroundColor Green
+    Write-Host " Issue #2 / #28 Validation: ALL CHECKS PASSED ($passedChecks/$totalChecks passed, 0 failures)" -ForegroundColor Green
     Write-Host "====================================================" -ForegroundColor Cyan
     exit 0
 } else {
-    Write-Host " Issue #2 Validation: $failedChecks CHECK(S) FAILED" -ForegroundColor Red
+    Write-Host " Issue #2 / #28 Validation: $failedChecks CHECK(S) FAILED ($passedChecks/$totalChecks passed, $failedChecks failures)" -ForegroundColor Red
     Write-Host "====================================================" -ForegroundColor Cyan
     exit 1
 }

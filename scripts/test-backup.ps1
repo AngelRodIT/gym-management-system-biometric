@@ -462,6 +462,176 @@ Set-Location -LiteralPath '$psBaseDir'
         Assert-Check "Backup-Database.ps1 rejects non-FileSystem provider path closed" $nonFsRejected `
             $(if ($nonFsRejected) { "Rechazo ruta con proveedor ajeno (Env:\) de forma cerrada" } else { "No rechazo proveedor Env:\: exit=$($nonFsRes.ExitCode), out=$($nonFsRes.Combined)" })
 
+        # Issue #32: Rutas relativas sin proveedor desde proveedor no-FileSystem (HKLM:\SOFTWARE) se resuelven contra CurrentFileSystemLocation
+        $hklmPsTarget   = Join-Path $psBaseDir "rel-backups-hklm"
+        $hklmProcTarget = Join-Path $procBaseDir "rel-backups-hklm"
+        New-Item -ItemType Directory -Path $hklmPsTarget -Force | Out-Null
+        New-Item -ItemType Directory -Path $hklmProcTarget -Force | Out-Null
+        $hklmPsOld   = Join-Path $hklmPsTarget "SistemaGimnasio_Full_20250101_000000_hklm0001.bak"
+        $hklmProcOld = Join-Path $hklmProcTarget "SistemaGimnasio_Full_20250101_000000_hklm0002.bak"
+        Set-Content -LiteralPath $hklmPsOld -Value "old-hklm-ps-backup"
+        Set-Content -LiteralPath $hklmProcOld -Value "old-hklm-proc-decoy"
+        (Get-Item -LiteralPath $hklmPsOld).LastWriteTime   = (Get-Date).AddDays(-30)
+        (Get-Item -LiteralPath $hklmProcOld).LastWriteTime = (Get-Date).AddDays(-30)
+
+        $hklmArgsLog = Join-Path $tempRoot "hklm_rel_sqlcmd_args.log"
+        $hklmRunner  = Join-Path $tempRoot "run_hklm_relative_paths.ps1"
+        $hklmRunnerBody = @"
+`$env:FAKE_SQLCMD_LOG = '$hklmArgsLog'
+`$env:FAKE_SQLCMD_MODE = 'ok'
+[System.Environment]::CurrentDirectory = '$procBaseDir'
+Set-Location -LiteralPath '$psBaseDir'
+Set-Location -LiteralPath 'HKLM:\SOFTWARE'
+& '$backupPs1Path' -BackupDirectory '.\rel-backups-hklm' -LogPath '.\hklm-backup.log' -RetentionDays 14 -SqlcmdPath '$fakeSqlcmdExe'
+"@
+        Set-Content -LiteralPath $hklmRunner -Value $hklmRunnerBody -Encoding UTF8
+        $hklmRes = Invoke-IsolatedPsScript -ScriptFilePath $hklmRunner -TempDir $tempRoot
+
+        $hklmRecordedArgs = if (Test-Path -LiteralPath $hklmArgsLog) { @(Get-Content -LiteralPath $hklmArgsLog) } else { @() }
+        $hklmFolderLine = $hklmRecordedArgs | Where-Object { $_ -like "BackupFolder=*" } | Select-Object -First 1
+        $hklmPassedFolder = if ($hklmFolderLine) { $hklmFolderLine.Substring("BackupFolder=".Length).Trim('"') } else { "" }
+        $expectedHklmTarget = (Resolve-Path -LiteralPath $hklmPsTarget).ProviderPath
+        $hklmPsLogPath = Join-Path $psBaseDir "hklm-backup.log"
+        $hklmProcLogPath = Join-Path $procBaseDir "hklm-backup.log"
+        $hklmPsLogContent = if (Test-Path -LiteralPath $hklmPsLogPath -PathType Leaf) { Get-Content -LiteralPath $hklmPsLogPath -Raw } else { "" }
+
+        $hklmRelOk = ($hklmRes.ExitCode -eq 0) -and
+                     $hklmPassedFolder.Equals($expectedHklmTarget, [System.StringComparison]::OrdinalIgnoreCase) -and
+                     (Test-Path -LiteralPath (Join-Path $hklmPsTarget "SistemaGimnasio_Full_20991231_235959_test0001.bak")) -and
+                     (-not (Test-Path -LiteralPath (Join-Path $hklmProcTarget "SistemaGimnasio_Full_20991231_235959_test0001.bak"))) -and
+                     (-not (Test-Path -LiteralPath $hklmPsOld)) -and
+                     (Test-Path -LiteralPath $hklmProcOld) -and
+                     (Test-Path -LiteralPath $hklmPsLogPath -PathType Leaf) -and
+                     (-not (Test-Path -LiteralPath $hklmProcLogPath)) -and
+                     ($hklmPsLogContent -match '\[INFO\]')
+        Assert-Check "Backup-Database.ps1 resolves relative paths against CurrentFileSystemLocation when session is in HKLM:" $hklmRelOk `
+            $(if ($hklmRelOk) { "Desde HKLM:\SOFTWARE resolvio -BackupDirectory y -LogPath relativos contra CurrentFileSystemLocation ('$expectedHklmTarget') sin tocar CurrentDirectory" } else { "Fallo desde HKLM:\SOFTWARE: exit=$($hklmRes.ExitCode), folder='$hklmPassedFolder', esperado='$expectedHklmTarget', logExists=$(Test-Path -LiteralPath $hklmPsLogPath), out=$($hklmRes.Combined)" })
+
+        # Issue #32: Prefijo FileSystem:: (relativo y absoluto) desde HKLM:\SOFTWARE se conserva funcionando
+        $hklmFsPrefixTarget = Join-Path $psBaseDir "rel-fs-prefix-hklm"
+        $hklmFsPrefixLog    = Join-Path $tempRoot "hklm_fs_prefix_logs\fs-prefix.log"
+        $hklmFsPrefixArgs   = Join-Path $tempRoot "hklm_fs_prefix_sqlcmd_args.log"
+        $hklmFsPrefixRunner = Join-Path $tempRoot "run_hklm_fs_prefix.ps1"
+        $hklmFsPrefixBody = @"
+`$env:FAKE_SQLCMD_LOG = '$hklmFsPrefixArgs'
+`$env:FAKE_SQLCMD_MODE = 'ok'
+[System.Environment]::CurrentDirectory = '$procBaseDir'
+Set-Location -LiteralPath '$psBaseDir'
+Set-Location -LiteralPath 'HKLM:\SOFTWARE'
+& '$backupPs1Path' -BackupDirectory 'FileSystem::.\rel-fs-prefix-hklm' -LogPath 'Microsoft.PowerShell.Core\FileSystem::$hklmFsPrefixLog' -RetentionDays 14 -SqlcmdPath '$fakeSqlcmdExe'
+"@
+        Set-Content -LiteralPath $hklmFsPrefixRunner -Value $hklmFsPrefixBody -Encoding UTF8
+        $hklmFsPrefixRes = Invoke-IsolatedPsScript -ScriptFilePath $hklmFsPrefixRunner -TempDir $tempRoot
+
+        $hklmFsRecordedArgs = if (Test-Path -LiteralPath $hklmFsPrefixArgs) { @(Get-Content -LiteralPath $hklmFsPrefixArgs) } else { @() }
+        $hklmFsFolderLine = $hklmFsRecordedArgs | Where-Object { $_ -like "BackupFolder=*" } | Select-Object -First 1
+        $hklmFsPassedFolder = if ($hklmFsFolderLine) { $hklmFsFolderLine.Substring("BackupFolder=".Length).Trim('"') } else { "" }
+        $expectedHklmFsTarget = Join-Path (Resolve-Path -LiteralPath $psBaseDir).ProviderPath "rel-fs-prefix-hklm"
+        $hklmFsLogContent = if (Test-Path -LiteralPath $hklmFsPrefixLog -PathType Leaf) { Get-Content -LiteralPath $hklmFsPrefixLog -Raw } else { "" }
+
+        $hklmFsPrefixOk = ($hklmFsPrefixRes.ExitCode -eq 0) -and
+                          $hklmFsPassedFolder.Equals($expectedHklmFsTarget, [System.StringComparison]::OrdinalIgnoreCase) -and
+                          (-not ($hklmFsPassedFolder -match 'FileSystem::')) -and
+                          (Test-Path -LiteralPath (Join-Path $hklmFsPrefixTarget "SistemaGimnasio_Full_20991231_235959_test0001.bak")) -and
+                          (-not (Test-Path -LiteralPath (Join-Path $procBaseDir "rel-fs-prefix-hklm"))) -and
+                          ($hklmFsLogContent -match '\[INFO\]')
+        Assert-Check "Backup-Database.ps1 keeps FileSystem:: support (relative and absolute) when session is in HKLM:" $hklmFsPrefixOk `
+            $(if ($hklmFsPrefixOk) { "Desde HKLM:\SOFTWARE acepto FileSystem::.\rel-fs-prefix-hklm y Microsoft.PowerShell.Core\FileSystem:: en -LogPath" } else { "Fallo FileSystem:: desde HKLM:: exit=$($hklmFsPrefixRes.ExitCode), folder='$hklmFsPassedFolder', esperado='$expectedHklmFsTarget', out=$($hklmFsPrefixRes.Combined)" })
+
+        # Issue #32: Proveedores ajenos explicitos (HKLM:\ y Registry::) siguen rechazados incluso estando en HKLM:\SOFTWARE
+        $hklmExplicitRunner = Join-Path $tempRoot "run_hklm_explicit_reject.ps1"
+        $hklmExplicitBody = @"
+Set-Location -LiteralPath 'HKLM:\SOFTWARE'
+& '$backupPs1Path' -BackupDirectory 'HKLM:\SOFTWARE' -WhatIf
+"@
+        Set-Content -LiteralPath $hklmExplicitRunner -Value $hklmExplicitBody -Encoding UTF8
+        $hklmExplicitRes = Invoke-IsolatedPsScript -ScriptFilePath $hklmExplicitRunner -TempDir $tempRoot
+
+        $regProvRunner = Join-Path $tempRoot "run_registry_provider_reject.ps1"
+        $regProvBody = @"
+Set-Location -LiteralPath 'HKLM:\SOFTWARE'
+& '$backupPs1Path' -BackupDirectory '$provBackupDir' -LogPath 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE' -WhatIf
+"@
+        Set-Content -LiteralPath $regProvRunner -Value $regProvBody -Encoding UTF8
+        $regProvRes = Invoke-IsolatedPsScript -ScriptFilePath $regProvRunner -TempDir $tempRoot
+
+        $explicitNonFsRejected = ($hklmExplicitRes.ExitCode -ne 0) -and ($hklmExplicitRes.Combined -match 'FileSystem') -and
+                                 ($regProvRes.ExitCode -ne 0) -and ($regProvRes.Combined -match 'FileSystem')
+        Assert-Check "Backup-Database.ps1 still rejects explicit non-FileSystem providers (HKLM:\, Registry::) from HKLM:" $explicitNonFsRejected `
+            $(if ($explicitNonFsRejected) { "Rechazo de forma cerrada HKLM:\SOFTWARE y Registry::HKEY_LOCAL_MACHINE\SOFTWARE desde sesion en HKLM:" } else { "No rechazo proveedor explicito: hklmExit=$($hklmExplicitRes.ExitCode), regExit=$($regProvRes.ExitCode), hklmOut=$($hklmExplicitRes.Combined), regOut=$($regProvRes.Combined)" })
+
+        # Issue #32 (Sol r1): PSDrive con raiz personalizada (Gym: -> GymDriveRoot) + '\Backups' resuelve contra la raiz del PSDrive
+        $gymDriveRoot = Join-Path $tempRoot "GymDriveRoot"
+        $gymOpsDir    = Join-Path $gymDriveRoot "Ops"
+        $gymBackups   = Join-Path $gymDriveRoot "Backups"
+        New-Item -ItemType Directory -Path $gymOpsDir -Force | Out-Null
+        New-Item -ItemType Directory -Path $gymBackups -Force | Out-Null
+        $gymOldBak = Join-Path $gymBackups "SistemaGimnasio_Full_20250101_000000_gym00001.bak"
+        Set-Content -LiteralPath $gymOldBak -Value "old-gym-psdrive-backup"
+        (Get-Item -LiteralPath $gymOldBak).LastWriteTime = (Get-Date).AddDays(-30)
+
+        $gymArgsLog = Join-Path $tempRoot "gym_psdrive_sqlcmd_args.log"
+        $gymRunner  = Join-Path $tempRoot "run_gym_psdrive_root_rel.ps1"
+        $gymRunnerBody = @"
+`$env:FAKE_SQLCMD_LOG = '$gymArgsLog'
+`$env:FAKE_SQLCMD_MODE = 'ok'
+New-PSDrive -Name 'Gym' -PSProvider FileSystem -Root '$gymDriveRoot' | Out-Null
+Set-Location -LiteralPath 'Gym:\Ops'
+& '$backupPs1Path' -BackupDirectory '\Backups' -RetentionDays 14 -SqlcmdPath '$fakeSqlcmdExe'
+"@
+        Set-Content -LiteralPath $gymRunner -Value $gymRunnerBody -Encoding UTF8
+        $gymRes = Invoke-IsolatedPsScript -ScriptFilePath $gymRunner -TempDir $tempRoot
+
+        $gymRecordedArgs = if (Test-Path -LiteralPath $gymArgsLog) { @(Get-Content -LiteralPath $gymArgsLog) } else { @() }
+        $gymFolderLine = $gymRecordedArgs | Where-Object { $_ -like "BackupFolder=*" } | Select-Object -First 1
+        $gymPassedFolder = if ($gymFolderLine) { $gymFolderLine.Substring("BackupFolder=".Length).Trim('"') } else { "" }
+        $expectedGymBackups = (Resolve-Path -LiteralPath $gymBackups).ProviderPath
+
+        $gymPsDriveOk = ($gymRes.ExitCode -eq 0) -and
+                        $gymPassedFolder.Equals($expectedGymBackups, [System.StringComparison]::OrdinalIgnoreCase) -and
+                        (Test-Path -LiteralPath (Join-Path $gymBackups "SistemaGimnasio_Full_20991231_235959_test0001.bak")) -and
+                        (-not (Test-Path -LiteralPath $gymOldBak))
+        Assert-Check "Backup-Database.ps1 resolves '\Backups' against custom PSDrive root (Gym:)" $gymPsDriveOk `
+            $(if ($gymPsDriveOk) { "Desde Gym:\Ops resolvio '\Backups' a '$expectedGymBackups' y aplico retencion en la raiz del PSDrive" } else { "Fallo con PSDrive personalizado Gym:: exit=$($gymRes.ExitCode), folder='$gymPassedFolder', esperado='$expectedGymBackups', out=$($gymRes.Combined)" })
+
+        # Issue #32 (Sol r1): Expansion de '~' en -BackupDirectory ('~\Backups') y -SqlcmdPath ('~\bin\sqlcmd.exe')
+        $tildeFakeHome = Join-Path $tempRoot "TildeHome"
+        $tildeBackups  = Join-Path $tildeFakeHome "Backups"
+        $tildeBinDir   = Join-Path $tildeFakeHome "bin"
+        $tildeOpsDir   = Join-Path $tempRoot "OpsWorkdir"
+        New-Item -ItemType Directory -Path $tildeBackups -Force | Out-Null
+        New-Item -ItemType Directory -Path $tildeBinDir -Force | Out-Null
+        New-Item -ItemType Directory -Path $tildeOpsDir -Force | Out-Null
+        Copy-Item -LiteralPath $fakeSqlcmdExe -Destination (Join-Path $tildeBinDir "sqlcmd.exe") -Force
+        $tildeOldBak = Join-Path $tildeBackups "SistemaGimnasio_Full_20250101_000000_tild0001.bak"
+        Set-Content -LiteralPath $tildeOldBak -Value "old-tilde-backup"
+        (Get-Item -LiteralPath $tildeOldBak).LastWriteTime = (Get-Date).AddDays(-30)
+
+        $tildeArgsLog = Join-Path $tempRoot "tilde_sqlcmd_args.log"
+        $tildeRunner  = Join-Path $tempRoot "run_tilde_paths.ps1"
+        $tildeRunnerBody = @"
+`$env:FAKE_SQLCMD_LOG = '$tildeArgsLog'
+`$env:FAKE_SQLCMD_MODE = 'ok'
+(Get-PSProvider -PSProvider FileSystem).Home = '$tildeFakeHome'
+Set-Location -LiteralPath '$tildeOpsDir'
+& '$backupPs1Path' -BackupDirectory '~\Backups' -RetentionDays 14 -SqlcmdPath '~\bin\sqlcmd.exe'
+"@
+        Set-Content -LiteralPath $tildeRunner -Value $tildeRunnerBody -Encoding UTF8
+        $tildeRes = Invoke-IsolatedPsScript -ScriptFilePath $tildeRunner -TempDir $tempRoot
+
+        $tildeRecordedArgs = if (Test-Path -LiteralPath $tildeArgsLog) { @(Get-Content -LiteralPath $tildeArgsLog) } else { @() }
+        $tildeFolderLine = $tildeRecordedArgs | Where-Object { $_ -like "BackupFolder=*" } | Select-Object -First 1
+        $tildePassedFolder = if ($tildeFolderLine) { $tildeFolderLine.Substring("BackupFolder=".Length).Trim('"') } else { "" }
+        $expectedTildeBackups = (Resolve-Path -LiteralPath $tildeBackups).ProviderPath
+
+        $tildeOk = ($tildeRes.ExitCode -eq 0) -and
+                   $tildePassedFolder.Equals($expectedTildeBackups, [System.StringComparison]::OrdinalIgnoreCase) -and
+                   (Test-Path -LiteralPath (Join-Path $tildeBackups "SistemaGimnasio_Full_20991231_235959_test0001.bak")) -and
+                   (-not (Test-Path -LiteralPath $tildeOldBak)) -and
+                   (-not (Test-Path -LiteralPath (Join-Path $tildeOpsDir "~")))
+        Assert-Check "Backup-Database.ps1 expands '~' in -BackupDirectory ('~\Backups') and -SqlcmdPath ('~\bin\sqlcmd.exe')" $tildeOk `
+            $(if ($tildeOk) { "Resolvio '~\Backups' a '$expectedTildeBackups' y ejecuto '~\bin\sqlcmd.exe' bajo el perfil sin crear directorio '~' literal" } else { "Fallo con rutas '~': exit=$($tildeRes.ExitCode), folder='$tildePassedFolder', esperado='$expectedTildeBackups', literalTildeExists=$(Test-Path -LiteralPath (Join-Path $tildeOpsDir '~')), out=$($tildeRes.Combined)" })
+
         # =========================================================
         # Test 3: -RequireRestrictedAcl falla cerrado si Get-Acl falla (Bloqueante 3)
         # =========================================================
@@ -771,7 +941,7 @@ function Get-ChildItem {
     }
 }
 
-$minimumExpectedChecks = 20
+$minimumExpectedChecks = 32
 if ($totalChecks -lt $minimumExpectedChecks) {
     Assert-Check "Minimum executed check count ($minimumExpectedChecks)" $false "Solo se ejecutaron $totalChecks comprobaciones (posible terminacion prematura)."
 }

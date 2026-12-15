@@ -16,7 +16,9 @@ if ([string]::IsNullOrWhiteSpace($RepoRoot)) {
 }
 $RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path
 
-$ErrorActionPreference = "Continue"
+$ErrorActionPreference = "Stop"
+$totalChecks = 0
+$passedChecks = 0
 $failedChecks = 0
 
 Write-Host "==========================================================" -ForegroundColor Cyan
@@ -30,14 +32,17 @@ function Assert-Check {
         [bool]$Success,
         [string]$Message
     )
+    $script:totalChecks++
     if ($Success) {
+        $script:passedChecks++
         Write-Host "[PASS] $($Name): $Message" -ForegroundColor Green
     } else {
-        Write-Host "[FAIL] $($Name): $Message" -ForegroundColor Red
         $script:failedChecks++
+        Write-Host "[FAIL] $($Name): $Message" -ForegroundColor Red
     }
 }
 
+try {
 # ---------------------------------------------------------
 # 1. Validación estática de VisitasView y capa Core
 # ---------------------------------------------------------
@@ -95,6 +100,17 @@ if ($allFilesExist) {
                         ($conexionText -match '<\s*@FinMesExclusivo')
     Assert-Check "Visitas_conexion valida, tipa parámetros, usa OUTPUT INTO, tolera NOCOUNT ON y usa rango semiabierto" $conexionHardened `
         $(if ($conexionHardened) { "Visitas_conexion valida antes de SQL, usa parámetros tipados y OUTPUT INSERTED.id INTO @Insertado, no rechaza ExecuteNonQuery() == -1 (SET NOCOUNT ON) y aplica < @FinMesExclusivo" } else { "Falta alguna salvaguarda (OUTPUT INTO @Insertado, validación o rango semiabierto) en Visitas_conexion.cs" })
+
+    $selfScriptPath = Join-Path $RepoRoot "scripts\test-visitas.ps1"
+    $selfScriptText = Get-Content -LiteralPath $selfScriptPath -Raw
+    $usesQuotenameForDb = ($selfScriptText -match "N'CREATE DATABASE '\s*\+\s*@quotedDb") -and
+                          ($selfScriptText -match "N'ALTER DATABASE '\s*\+\s*@quotedDb") -and
+                          ($selfScriptText -match "N'DROP DATABASE '\s*\+\s*@quotedDb") -and
+                          ($selfScriptText -match 'QUOTENAME\(@dbName\)') -and
+                          (-not ($selfScriptText -match 'CREATE\s+DATABASE\s+\[\$testDbName\]')) -and
+                          (-not ($selfScriptText -match 'DROP\s+DATABASE\s+\[\$testDbName\]'))
+    Assert-Check "test-visitas.ps1 usa QUOTENAME(@dbName) al crear/eliminar BD aislada" $usesQuotenameForDb `
+        $(if ($usesQuotenameForDb) { "CREATE/ALTER/DROP DATABASE usan QUOTENAME(@dbName) parametrizado sin interpolación directa de -DatabaseName" } else { "Se detectó interpolación directa de -DatabaseName sin QUOTENAME en scripts/test-visitas.ps1" })
 }
 
 # ---------------------------------------------------------
@@ -105,7 +121,13 @@ Write-Host "`n--- Sección 2: Pruebas unitarias y seams de validación/cobro ---
 function Find-RoslynCsc {
     $vsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
     if (Test-Path -LiteralPath $vsWhere) {
-        $installPaths = & $vsWhere -all -products * -requires Microsoft.Component.MSBuild -property installationPath 2>$null
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            $installPaths = & $vsWhere -all -products * -requires Microsoft.Component.MSBuild -property installationPath 2>$null
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
         foreach ($path in $installPaths) {
             if ([string]::IsNullOrWhiteSpace($path)) { continue }
             $candidate = Join-Path $path "MSBuild\Current\Bin\Roslyn\csc.exe"
@@ -365,14 +387,14 @@ namespace Gym_System.Tests
             VerificarRechazo(fallos, "Precio solo espacios", "Visitante Prueba", "   ", fechaValida, false, exigirPrecio: true);
 
             // 2. Formato inválido -> error junto al campo, sin escribir en repositorio
-            string[] formatosInvalidos = new[] { "abc", "50,50", "1,23,456", "50..00", "50.", ".50", "50.123", "$", "50 pesos", "+50", "100000000.00" };
+            string[] formatosInvalidos = new[] { "abc", "50,50", "1,23,456", "50..00", "50.", ".", "$.", "-.", "..50", ".505", "50.123", "$", "50 pesos", "+50", "100000000.00" };
             foreach (string invalido in formatosInvalidos)
             {
                 VerificarRechazo(fallos, "Formato inválido (" + invalido + ")", "Visitante Prueba", invalido, fechaValida, false, exigirPrecio: true);
             }
 
             // 3. Importe negativo -> error de importe negativo junto al campo, sin escribir en repositorio
-            string[] negativos = new[] { "-1", "-50.00", "-$25.50", "$-10", "-0.01", "-0" };
+            string[] negativos = new[] { "-1", "-50.00", "-$25.50", "$-10", "-0.01", "-0", "-.50", "-$.50", "$-.50" };
             foreach (string neg in negativos)
             {
                 RepositorioVisitasFalso repoNeg = new RepositorioVisitasFalso();
@@ -428,7 +450,7 @@ namespace Gym_System.Tests
                 }
             }
 
-            // 8. Importe 0.00 (cortesía) aceptado y formateado
+            // 8. Importe 0.00 (cortesía) e importes decimales sin cero inicial (.50, .5, $.50, .00) aceptados y formateados
             {
                 RepositorioVisitasFalso repo = new RepositorioVisitasFalso();
                 VisitasCobroServicio svc = new VisitasCobroServicio(repo);
@@ -436,6 +458,30 @@ namespace Gym_System.Tests
                 if (!res.Exito || repo.Invocaciones != 1 || repo.Registradas[0].Precio != 0.00m)
                 {
                     fallos.Add("Importe 0.00 no fue aceptado como pase no negativo.");
+                }
+
+                string[] decimalesSinCero = new[] { ".50", ".5", "$.50", " .50 " };
+                foreach (string entrada in decimalesSinCero)
+                {
+                    RepositorioVisitasFalso repoDec = new RepositorioVisitasFalso();
+                    VisitasCobroServicio svcDec = new VisitasCobroServicio(repoDec);
+                    VisitasCobroResultado resDec = svcDec.RegistrarCobro("Visitante Decimal", entrada, fechaValida, false);
+                    if (!resDec.Exito || !resDec.PersistenciaEjecutada || resDec.ConservarFormulario ||
+                        repoDec.Invocaciones != 1 || repoDec.Registradas.Count != 1 ||
+                        repoDec.Registradas[0].Precio != 0.50m ||
+                        string.IsNullOrWhiteSpace(resDec.MensajeConfirmacion) ||
+                        resDec.MensajeConfirmacion.IndexOf("$0.50 MXN", StringComparison.Ordinal) < 0)
+                    {
+                        fallos.Add("Importe decimal sin cero inicial (" + entrada + ") no fue aceptado como 0.50 MXN.");
+                    }
+                }
+
+                RepositorioVisitasFalso repoCeroDec = new RepositorioVisitasFalso();
+                VisitasCobroServicio svcCeroDec = new VisitasCobroServicio(repoCeroDec);
+                VisitasCobroResultado resCeroDec = svcCeroDec.RegistrarCobro("Visitante Cero Decimal", ".00", fechaValida, false);
+                if (!resCeroDec.Exito || repoCeroDec.Invocaciones != 1 || repoCeroDec.Registradas[0].Precio != 0.00m)
+                {
+                    fallos.Add("Importe .00 no fue aceptado como 0.00 MXN.");
                 }
             }
 
@@ -574,6 +620,275 @@ namespace Gym_System.Tests
             }
 
             return fallos;
+        }
+
+        public static List<string> EjecutarPruebasFormularioRetencionWpf()
+        {
+            List<string> fallos = new List<string>();
+            Exception errorSta = null;
+
+            DateTime ahora = DateTime.UtcNow;
+            Auditoria.ConfigurarRepositorio(new RepositorioAuditoriaNoOp());
+            Autorizacion.ConfigurarValidadorOperador(id => new OperadorResumen(
+                id,
+                "recep.visitas.wpf.form",
+                "Recepcion Pruebas WPF Formulario",
+                RolOperador.Recepcion,
+                true,
+                false,
+                ahora));
+            OperadorAutenticado recepPrueba = new OperadorAutenticado(
+                1L,
+                "recep.visitas.wpf.form",
+                "Recepcion Pruebas WPF Formulario",
+                RolOperador.Recepcion,
+                ahora);
+
+            using (SesionOperador.UsarContextoTemporal(recepPrueba))
+            {
+                try
+                {
+                    Thread hiloSta = new Thread(() =>
+                    {
+                        try
+                        {
+                            EjecutarEscenariosRetencionYMensajesWpf(fallos);
+                        }
+                        catch (Exception ex)
+                        {
+                            errorSta = ex;
+                        }
+                        finally
+                        {
+                            Dispatcher.CurrentDispatcher.InvokeShutdown();
+                        }
+                    });
+
+                    hiloSta.SetApartmentState(ApartmentState.STA);
+                    hiloSta.Start();
+                    hiloSta.Join();
+                }
+                finally
+                {
+                    Autorizacion.RestablecerValidadorPorDefecto();
+                    Auditoria.RestablecerRepositorioPorDefecto();
+                }
+            }
+
+            if (errorSta != null)
+            {
+                fallos.Add("Excepción al ejecutar pruebas WPF de retención/mensajes de VisitasView: " + errorSta.Message);
+            }
+
+            return fallos;
+        }
+
+        private static void EjecutarEscenariosRetencionYMensajesWpf(List<string> fallos)
+        {
+            DateTime fechaPrevia = new DateTime(2026, 7, 23);
+
+            // Escenario WPF 3a: Precio vacío -> mensaje inline solo en txtErrorPrecio y retención de los 3 controles
+            {
+                RepositorioVisitasFalso repo = new RepositorioVisitasFalso();
+                VisitasView view = new VisitasView(repo);
+                view.datePickerPago.ApplyTemplate();
+                view.txtNombre.Text = "Visitante Sin Precio";
+                view.txtPrecio.Text = "";
+                view.datePickerPago.SelectedDate = fechaPrevia;
+
+                view.regPagoButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+
+                if (repo.Invocaciones != 0)
+                {
+                    fallos.Add("WPF 3a (precio vacío): intentó escribir en repositorio.");
+                }
+                if (view.txtErrorPrecio.Visibility != Visibility.Visible || string.IsNullOrWhiteSpace(view.txtErrorPrecio.Text) ||
+                    view.txtErrorNombre.Visibility != Visibility.Collapsed || view.txtErrorFecha.Visibility != Visibility.Collapsed ||
+                    view.borderEstadoFormulario.Visibility != Visibility.Collapsed)
+                {
+                    fallos.Add("WPF 3a (precio vacío): mensajes por campo o estado incorrectos.");
+                }
+                if (view.txtNombre.Text != "Visitante Sin Precio" || view.txtPrecio.Text != "" ||
+                    view.datePickerPago.SelectedDate != fechaPrevia)
+                {
+                    fallos.Add("WPF 3a (precio vacío): no conservó los 3 controles del formulario.");
+                }
+            }
+
+            // Escenario WPF 3b: Formato inválido (50,50) -> mensaje inline en txtErrorPrecio y retención de los 3 controles
+            {
+                RepositorioVisitasFalso repo = new RepositorioVisitasFalso();
+                VisitasView view = new VisitasView(repo);
+                view.datePickerPago.ApplyTemplate();
+                view.txtNombre.Text = "Visitante Formato";
+                view.txtPrecio.Text = "50,50";
+                view.datePickerPago.SelectedDate = fechaPrevia;
+
+                view.regPagoButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+
+                if (repo.Invocaciones != 0 ||
+                    view.txtErrorPrecio.Visibility != Visibility.Visible || string.IsNullOrWhiteSpace(view.txtErrorPrecio.Text) ||
+                    view.txtErrorNombre.Visibility != Visibility.Collapsed || view.txtErrorFecha.Visibility != Visibility.Collapsed ||
+                    view.txtNombre.Text != "Visitante Formato" || view.txtPrecio.Text != "50,50" ||
+                    view.datePickerPago.SelectedDate != fechaPrevia)
+                {
+                    fallos.Add("WPF 3b (formato inválido): no mostró error en Precio o no conservó los 3 controles.");
+                }
+            }
+
+            // Escenario WPF 3c: Importe negativo (-25.00) -> mensaje inline de negativo en txtErrorPrecio y retención de los 3 controles
+            {
+                RepositorioVisitasFalso repo = new RepositorioVisitasFalso();
+                VisitasView view = new VisitasView(repo);
+                view.datePickerPago.ApplyTemplate();
+                view.txtNombre.Text = "Visitante Negativo";
+                view.txtPrecio.Text = "-25.00";
+                view.datePickerPago.SelectedDate = fechaPrevia;
+
+                view.regPagoButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+
+                if (repo.Invocaciones != 0 ||
+                    view.txtErrorPrecio.Visibility != Visibility.Visible ||
+                    view.txtErrorPrecio.Text.IndexOf("negativo", StringComparison.OrdinalIgnoreCase) < 0 ||
+                    view.txtErrorNombre.Visibility != Visibility.Collapsed || view.txtErrorFecha.Visibility != Visibility.Collapsed ||
+                    view.txtNombre.Text != "Visitante Negativo" || view.txtPrecio.Text != "-25.00" ||
+                    view.datePickerPago.SelectedDate != fechaPrevia)
+                {
+                    fallos.Add("WPF 3c (importe negativo): no mostró error de importe negativo o no conservó los 3 controles.");
+                }
+            }
+
+            // Escenario WPF 3d: Fecha faltante (null) -> mensaje inline en txtErrorFecha y retención de los 3 controles
+            {
+                RepositorioVisitasFalso repo = new RepositorioVisitasFalso();
+                VisitasView view = new VisitasView(repo);
+                view.datePickerPago.ApplyTemplate();
+                view.txtNombre.Text = "Visitante Sin Fecha";
+                view.txtPrecio.Text = "50.00";
+                view.datePickerPago.SelectedDate = null;
+
+                view.regPagoButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+
+                if (repo.Invocaciones != 0 ||
+                    view.txtErrorFecha.Visibility != Visibility.Visible || string.IsNullOrWhiteSpace(view.txtErrorFecha.Text) ||
+                    view.txtErrorNombre.Visibility != Visibility.Collapsed || view.txtErrorPrecio.Visibility != Visibility.Collapsed ||
+                    view.txtNombre.Text != "Visitante Sin Fecha" || view.txtPrecio.Text != "50.00" ||
+                    view.datePickerPago.SelectedDate.HasValue)
+                {
+                    fallos.Add(
+                        "WPF 3d (fecha faltante): inv=" + repo.Invocaciones +
+                        ", errFecha=" + view.txtErrorFecha.Visibility +
+                        " ('" + view.txtErrorFecha.Text + "'), dpText='" + view.datePickerPago.Text +
+                        "', sel=" + view.datePickerPago.SelectedDate);
+                }
+            }
+
+            // Escenario WPF 3e: Los 3 campos inválidos simultáneamente -> los 3 mensajes inline visibles, limpieza al editar cada campo,
+            //                   y registro exitoso aceptando '.50' con confirmación posterior y limpieza del formulario.
+            {
+                RepositorioVisitasFalso repo = new RepositorioVisitasFalso();
+                VisitasView view = new VisitasView(repo);
+                view.datePickerPago.ApplyTemplate();
+                view.txtNombre.Text = "";
+                view.txtPrecio.Text = "abc";
+                view.datePickerPago.SelectedDate = null;
+
+                view.regPagoButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+
+                if (repo.Invocaciones != 0 ||
+                    view.txtErrorNombre.Visibility != Visibility.Visible || string.IsNullOrWhiteSpace(view.txtErrorNombre.Text) ||
+                    view.txtErrorPrecio.Visibility != Visibility.Visible || string.IsNullOrWhiteSpace(view.txtErrorPrecio.Text) ||
+                    view.txtErrorFecha.Visibility != Visibility.Visible || string.IsNullOrWhiteSpace(view.txtErrorFecha.Text) ||
+                    view.borderEstadoFormulario.Visibility != Visibility.Collapsed ||
+                    view.txtNombre.Text != "" || view.txtPrecio.Text != "abc" || view.datePickerPago.SelectedDate.HasValue)
+                {
+                    fallos.Add(
+                        "WPF 3e (3 errores simultáneos): inv=" + repo.Invocaciones +
+                        ", errNom=" + view.txtErrorNombre.Visibility +
+                        ", errPre=" + view.txtErrorPrecio.Visibility +
+                        ", errFec=" + view.txtErrorFecha.Visibility +
+                        ", dpText='" + view.datePickerPago.Text + "'");
+                }
+
+                // Corregir campo por campo debe limpiar el mensaje inline correspondiente
+                view.txtNombre.Text = "Visitante Corregido";
+                if (view.txtErrorNombre.Visibility != Visibility.Collapsed)
+                {
+                    fallos.Add("WPF 3e: editar txtNombre no limpió txtErrorNombre.");
+                }
+
+                view.txtPrecio.Text = ".50";
+                if (view.txtErrorPrecio.Visibility != Visibility.Collapsed)
+                {
+                    fallos.Add("WPF 3e: editar txtPrecio no limpió txtErrorPrecio.");
+                }
+
+                view.datePickerPago.SelectedDate = fechaPrevia;
+                if (view.txtErrorFecha.Visibility != Visibility.Collapsed)
+                {
+                    fallos.Add("WPF 3e: seleccionar fecha válida no limpió txtErrorFecha.");
+                }
+
+                view.regPagoButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                if (repo.Invocaciones != 1 || repo.Registradas.Count != 1 ||
+                    repo.Registradas[0].Nombre != "Visitante Corregido" ||
+                    repo.Registradas[0].Precio != 0.50m ||
+                    repo.Registradas[0].Fecha != fechaPrevia ||
+                    view.borderEstadoFormulario.Visibility != Visibility.Visible ||
+                    view.txtEstadoFormulario.Text.IndexOf("$0.50 MXN", StringComparison.Ordinal) < 0 ||
+                    view.txtNombre.Text.Length != 0 || view.txtPrecio.Text.Length != 0 ||
+                    view.datePickerPago.SelectedDate != DateTime.Today)
+                {
+                    fallos.Add("WPF 3e (corrección con .50): no persistió 0.50 MXN, no confirmó o no limpió el formulario.");
+                }
+            }
+
+            // Escenario WPF 4: Fallo de persistencia SQL conserva exactamente los 3 controles sin confirmación y permite reintento exitoso
+            {
+                RepositorioVisitasFalso repo = new RepositorioVisitasFalso
+                {
+                    ErrorSimulado = new InvalidOperationException("Fallo SQL simulado en formulario WPF")
+                };
+                VisitasView view = new VisitasView(repo);
+                view.datePickerPago.ApplyTemplate();
+                view.txtNombre.Text = "Visitante Fallo WPF";
+                view.txtPrecio.Text = "$120.50";
+                view.datePickerPago.SelectedDate = fechaPrevia;
+
+                view.regPagoButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+
+                if (repo.Invocaciones != 1 ||
+                    view.borderEstadoFormulario.Visibility != Visibility.Visible ||
+                    view.txtEstadoFormulario.Text.IndexOf("conservaron", StringComparison.OrdinalIgnoreCase) < 0 ||
+                    view.txtEstadoFormulario.Text.IndexOf("Fallo SQL simulado en formulario WPF", StringComparison.Ordinal) < 0 ||
+                    view.txtEstadoFormulario.Text.IndexOf("Visita registrada correctamente", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    view.txtErrorNombre.Visibility != Visibility.Collapsed ||
+                    view.txtErrorPrecio.Visibility != Visibility.Collapsed ||
+                    view.txtErrorFecha.Visibility != Visibility.Collapsed ||
+                    view.txtNombre.Text != "Visitante Fallo WPF" ||
+                    view.txtPrecio.Text != "$120.50" ||
+                    view.datePickerPago.SelectedDate != fechaPrevia)
+                {
+                    fallos.Add("WPF 4 (fallo persistencia): no conservó los 3 controles o emitió confirmación indebida.");
+                }
+
+                // Reintento tras resolverse el fallo SQL sin reingresar datos
+                repo.ErrorSimulado = null;
+                view.regPagoButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+
+                if (repo.Invocaciones != 2 || repo.Registradas.Count != 1 ||
+                    repo.Registradas[0].Nombre != "Visitante Fallo WPF" ||
+                    repo.Registradas[0].Precio != 120.50m ||
+                    repo.Registradas[0].Fecha != fechaPrevia ||
+                    view.borderEstadoFormulario.Visibility != Visibility.Visible ||
+                    view.txtEstadoFormulario.Text.IndexOf("Visita registrada correctamente", StringComparison.OrdinalIgnoreCase) < 0 ||
+                    view.txtEstadoFormulario.Text.IndexOf("$120.50 MXN", StringComparison.Ordinal) < 0 ||
+                    view.txtNombre.Text.Length != 0 || view.txtPrecio.Text.Length != 0 ||
+                    view.datePickerPago.SelectedDate != DateTime.Today)
+                {
+                    fallos.Add("WPF 4 (reintento tras fallo): no guardó los datos conservados ni limpió tras confirmar.");
+                }
+            }
         }
 
         private static void EjecutarEscenariosDatePickerWpf(List<string> fallos)
@@ -769,7 +1084,13 @@ namespace Gym_System.Tests
             $segFiles = Get-ChildItem -LiteralPath $seguridadDir -Filter "*.cs" -File | ForEach-Object { $_.FullName }
         }
         $cscArgs = @("/nologo", "/target:library", "/out:$tempDll", "/r:System.Data.dll", "/r:System.Configuration.dll", "/r:System.Xml.dll", "/r:System.Core.dll") + $wpfRefArgs + @("$visitasAgregarPath", "$visitasConexionPath", "$visitasViewCsPath", "$harnessPath") + $segFiles
-        $compileOut = & $cscExe @cscArgs 2>&1
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            $compileOut = & $cscExe @cscArgs 2>&1
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
         if (Test-Path -LiteralPath $tempDll) {
             $bytes = [System.IO.File]::ReadAllBytes($tempDll)
             $compiledAssembly = [System.Reflection.Assembly]::Load($bytes)
@@ -789,7 +1110,7 @@ if ($null -ne $compiledAssembly) {
         $runnerType = $compiledAssembly.GetType("Gym_System.Tests.VisitasSuiteRunner")
         $fallos = $runnerType.GetMethod("EjecutarPruebasUnitarias").Invoke($null, $null)
         Assert-Check "Suite unitaria y seams de VisitasValidador/VisitasCobroServicio/NOCOUNT" ($fallos.Count -eq 0) `
-            $(if ($fallos.Count -eq 0) { "Todos los casos de validación, formato MXN, conservación de formulario, NOCOUNT ON y orden de confirmación pasaron" } else { "Fallos: $($fallos -join ' | ')" })
+            $(if ($fallos.Count -eq 0) { "Todos los casos de validación (incluido .50), formato MXN, conservación de formulario, NOCOUNT ON y orden de confirmación pasaron" } else { "Fallos: $($fallos -join ' | ')" })
     } catch {
         Assert-Check "Suite unitaria y seams de VisitasValidador/VisitasCobroServicio/NOCOUNT" $false "Excepción al ejecutar suite: $($_.Exception.Message)"
     }
@@ -801,6 +1122,15 @@ if ($null -ne $compiledAssembly) {
             $(if ($fallosWpf.Count -eq 0) { "VisitasView rechaza 31/02/2026 tras DateValidationError, conserva el texto digitado y permite guardar al corregir" } else { "Fallos WPF: $($fallosWpf -join ' | ')" })
     } catch {
         Assert-Check "Suite WPF de VisitasView (DatePicker fecha inválida 31/02/2026)" $false "Excepción al ejecutar pruebas WPF: $($_.Exception.Message)"
+    }
+
+    try {
+        $runnerType = $compiledAssembly.GetType("Gym_System.Tests.VisitasSuiteRunner")
+        $fallosWpfForm = $runnerType.GetMethod("EjecutarPruebasFormularioRetencionWpf").Invoke($null, $null)
+        Assert-Check "Suite WPF de VisitasView en STA (retención de los 3 controles y mensajes inline por campo)" ($fallosWpfForm.Count -eq 0) `
+            $(if ($fallosWpfForm.Count -eq 0) { "VisitasView en STA muestra mensajes inline por campo (Nombre, Precio, Fecha), conserva los 3 controles ante validación o fallo SQL y acepta '.50'" } else { "Fallos WPF retención/mensajes: $($fallosWpfForm -join ' | ')" })
+    } catch {
+        Assert-Check "Suite WPF de VisitasView en STA (retención de los 3 controles y mensajes inline por campo)" $false "Excepción al ejecutar pruebas WPF de retención/mensajes: $($_.Exception.Message)"
     }
 }
 
@@ -825,9 +1155,9 @@ if ([string]::IsNullOrWhiteSpace($SqlServerInstance)) {
         $DatabaseName.Trim()
     }
 
-    # Guardrail absoluto: nunca tocar la base de datos de producción
-    if ($testDbName -ieq "SistemaGimnasio" -or $testDbName -ieq "[SistemaGimnasio]") {
-        Assert-Check "Guardrail de base aislada" $false "Prohibido ejecutar pruebas de integración sobre la base de producción 'SistemaGimnasio'."
+    # Guardrail absoluto: nunca tocar la base de datos de producción ni exceder SYSNAME (128 caracteres)
+    if ($testDbName -ieq "SistemaGimnasio" -or $testDbName -ieq "[SistemaGimnasio]" -or $testDbName.Length -gt 128) {
+        Assert-Check "Guardrail de base aislada" $false "Nombre de base de datos inválido o prohibido ('$testDbName'). Debe ser una base aislada distinta de 'SistemaGimnasio' y de máximo 128 caracteres."
     } else {
         $masterConnBuilder = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
         $masterConnBuilder["Data Source"] = $SqlServerInstance
@@ -847,7 +1177,15 @@ if ([string]::IsNullOrWhiteSpace($SqlServerInstance)) {
             $masterConn.Open()
             try {
                 $cmdCreate = $masterConn.CreateCommand()
-                $cmdCreate.CommandText = "CREATE DATABASE [$testDbName];"
+                $cmdCreate.CommandText = @"
+DECLARE @quotedDb NVARCHAR(260) = QUOTENAME(@dbName);
+IF @quotedDb IS NULL
+    THROW 50001, N'Nombre de base de datos inválido para QUOTENAME.', 1;
+DECLARE @sql NVARCHAR(MAX) = N'CREATE DATABASE ' + @quotedDb + N';';
+EXEC sp_executesql @sql;
+"@
+                $pDbCreate = $cmdCreate.Parameters.Add("@dbName", [System.Data.SqlDbType]::NVarChar, 128)
+                $pDbCreate.Value = $testDbName
                 [void]$cmdCreate.ExecuteNonQuery()
                 $dbCreated = $true
             } finally {
@@ -1090,7 +1428,17 @@ WHERE v.nombre = N'Visitante Trigger OutputInto';
                     $dropConn.Open()
                     try {
                         $cmdDrop = $dropConn.CreateCommand()
-                        $cmdDrop.CommandText = "ALTER DATABASE [$testDbName] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$testDbName];"
+                        $cmdDrop.CommandText = @"
+DECLARE @quotedDb NVARCHAR(260) = QUOTENAME(@dbName);
+IF @quotedDb IS NULL
+    THROW 50002, N'Nombre de base de datos inválido para QUOTENAME.', 1;
+DECLARE @sql NVARCHAR(MAX) =
+    N'ALTER DATABASE ' + @quotedDb + N' SET SINGLE_USER WITH ROLLBACK IMMEDIATE; ' +
+    N'DROP DATABASE ' + @quotedDb + N';';
+EXEC sp_executesql @sql;
+"@
+                        $pDbDrop = $cmdDrop.Parameters.Add("@dbName", [System.Data.SqlDbType]::NVarChar, 128)
+                        $pDbDrop.Value = $testDbName
                         [void]$cmdDrop.ExecuteNonQuery()
                     } finally {
                         $dropConn.Close()
@@ -1103,17 +1451,27 @@ WHERE v.nombre = N'Visitante Trigger OutputInto';
         }
     }
 }
+} catch {
+    $errPos = if ($_.InvocationInfo) { $_.InvocationInfo.PositionMessage } else { "" }
+    Assert-Check "Unhandled exception guard in test-visitas.ps1" $false "Excepción no controlada: $($_.Exception.Message) $errPos"
+}
+
+$minimumExpectedChecks = 12
+if ($totalChecks -lt $minimumExpectedChecks) {
+    Assert-Check "Minimum executed check count ($minimumExpectedChecks)" $false "Solo se ejecutaron $totalChecks comprobaciones (posible terminación prematura)."
+}
 
 # ---------------------------------------------------------
 # Resumen
 # ---------------------------------------------------------
 Write-Host "`n==========================================================" -ForegroundColor Cyan
+Write-Host " Pruebas Visitas (Issue #5) ejecutadas: $totalChecks (Pasadas: $passedChecks, Fallidas: $failedChecks)" -ForegroundColor Cyan
 if ($failedChecks -eq 0) {
-    Write-Host " Resultado Visitas (Issue #5): TODOS LOS CHECKS PASARON (0 fallos)" -ForegroundColor Green
+    Write-Host " Resultado Visitas (Issue #5): TODOS LOS CHECKS PASARON ($passedChecks/$totalChecks pasadas, 0 fallos)" -ForegroundColor Green
     Write-Host "==========================================================" -ForegroundColor Cyan
     exit 0
 } else {
-    Write-Host " Resultado Visitas (Issue #5): $failedChecks CHECK(S) FALLARON" -ForegroundColor Red
+    Write-Host " Resultado Visitas (Issue #5): $failedChecks CHECK(S) FALLARON ($passedChecks/$totalChecks pasadas, $failedChecks fallos)" -ForegroundColor Red
     Write-Host "==========================================================" -ForegroundColor Cyan
     exit 1
 }
