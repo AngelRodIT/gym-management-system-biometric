@@ -298,21 +298,22 @@ namespace Gym_System.Tests
     {
         public static List<string> EjecutarPruebasUnitarias()
         {
+            DateTime ahora = DateTime.UtcNow;
             Auditoria.ConfigurarRepositorio(new RepositorioAuditoriaNoOp());
-            Autorizacion.ConfigurarValidadorOperador(id => new OperadorCuenta
-            {
-                Id = id,
-                Usuario = "recep.visitas.test",
-                NombreCompleto = "Recepcion Pruebas Visitas",
-                Rol = RolOperador.Recepcion,
-                Activo = true
-            });
+            Autorizacion.ConfigurarValidadorOperador(id => new OperadorResumen(
+                id,
+                "recep.visitas.test",
+                "Recepcion Pruebas Visitas",
+                RolOperador.Recepcion,
+                true,
+                false,
+                ahora));
             OperadorAutenticado recepPrueba = new OperadorAutenticado(
                 1L,
                 "recep.visitas.test",
                 "Recepcion Pruebas Visitas",
                 RolOperador.Recepcion,
-                DateTime.UtcNow);
+                ahora);
             using (SesionOperador.UsarContextoTemporal(recepPrueba))
             {
                 try
@@ -492,21 +493,22 @@ namespace Gym_System.Tests
             List<string> fallos = new List<string>();
             Exception errorSta = null;
 
+            DateTime ahora = DateTime.UtcNow;
             Auditoria.ConfigurarRepositorio(new RepositorioAuditoriaNoOp());
-            Autorizacion.ConfigurarValidadorOperador(id => new OperadorCuenta
-            {
-                Id = id,
-                Usuario = "recep.visitas.wpf",
-                NombreCompleto = "Recepcion Pruebas WPF",
-                Rol = RolOperador.Recepcion,
-                Activo = true
-            });
+            Autorizacion.ConfigurarValidadorOperador(id => new OperadorResumen(
+                id,
+                "recep.visitas.wpf",
+                "Recepcion Pruebas WPF",
+                RolOperador.Recepcion,
+                true,
+                false,
+                ahora));
             OperadorAutenticado recepPrueba = new OperadorAutenticado(
                 1L,
                 "recep.visitas.wpf",
                 "Recepcion Pruebas WPF",
                 RolOperador.Recepcion,
-                DateTime.UtcNow);
+                ahora);
 
             using (SesionOperador.UsarContextoTemporal(recepPrueba))
             {

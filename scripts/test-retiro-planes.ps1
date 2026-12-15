@@ -207,16 +207,17 @@ namespace Gym_System.Tests
     {
         public static IDisposable IniciarAdminSintetico()
         {
-            Autorizacion.ConfigurarValidadorOperador(id => new OperadorCuenta
-            {
-                Id = id,
-                Usuario = "admin.seam",
-                NombreCompleto = "Admin Seam",
-                Rol = RolOperador.Admin,
-                Activo = true
-            });
-            OperadorAutenticado op = new OperadorAutenticado(1L, "admin.seam", "Admin Seam", RolOperador.Admin, DateTime.UtcNow);
-            IDisposable scope = SesionOperador.UsarContextoTemporal(op, DateTime.UtcNow);
+            DateTime ahora = DateTime.UtcNow;
+            Autorizacion.ConfigurarValidadorOperador(id => new OperadorResumen(
+                id,
+                "admin.seam",
+                "Admin Seam",
+                RolOperador.Admin,
+                true,
+                false,
+                ahora));
+            OperadorAutenticado op = new OperadorAutenticado(1L, "admin.seam", "Admin Seam", RolOperador.Admin, ahora);
+            IDisposable scope = SesionOperador.UsarContextoTemporal(op, ahora);
             return new Restablecedor(scope);
         }
 
