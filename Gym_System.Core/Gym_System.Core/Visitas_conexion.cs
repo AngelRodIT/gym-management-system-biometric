@@ -70,9 +70,14 @@ namespace Gym_System.Core
                 {
                     try
                     {
-                        // OUTPUT INSERTED.id devuelve el identificador incluso con SET NOCOUNT ON,
-                        // evitando falsos fallos por conteo de filas (-1) y duplicados al reintentar.
-                        const string query = "INSERT INTO dbo.Visitas (nombre, fecha, precio) OUTPUT INSERTED.id VALUES (@Nombre, @Fecha, @Precio)";
+                        // OUTPUT INSERTED.id INTO @Insertado devuelve el identificador tanto con SET NOCOUNT ON
+                        // como con triggers AFTER INSERT habilitados (evitando SQL Error 334 y duplicados al reintentar).
+                        const string query =
+                            "DECLARE @Insertado TABLE (id BIGINT NOT NULL); " +
+                            "INSERT INTO dbo.Visitas (nombre, fecha, precio) " +
+                            "OUTPUT INSERTED.id INTO @Insertado (id) " +
+                            "VALUES (@Nombre, @Fecha, @Precio); " +
+                            "SELECT id FROM @Insertado;";
 
                         long idInsertado;
                         using (SqlCommand cmd = new SqlCommand(query, conn, transaccion))

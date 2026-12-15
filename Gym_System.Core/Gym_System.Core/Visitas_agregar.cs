@@ -413,9 +413,28 @@ namespace Gym_System.Core
             DateTime? fechaSeleccionada,
             bool fechaTextoInvalido = false)
         {
-            OperadorAutenticado operador = Autorizacion.Exigir(
-                PermisoOperacion.CobrarVisita,
-                "Cobrar visita");
+            OperadorAutenticado operador;
+            try
+            {
+                operador = Autorizacion.Exigir(
+                    PermisoOperacion.CobrarVisita,
+                    "Cobrar visita");
+            }
+            catch (AutorizacionException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                VisitasValidacionResultado validacionPrevia = VisitasValidador.ValidarFormulario(
+                    nombreTexto,
+                    precioTexto,
+                    fechaSeleccionada,
+                    fechaTextoInvalido);
+                string mensajeError = "No se pudo verificar los permisos del operador en SQL Server. " +
+                    "Los datos del formulario se conservaron para revisión. Detalle: " + ex.Message;
+                return VisitasCobroResultado.FalloPersistencia(validacionPrevia, mensajeError);
+            }
 
             VisitasValidacionResultado validacion = VisitasValidador.ValidarFormulario(
                 nombreTexto,

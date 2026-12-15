@@ -146,12 +146,27 @@ namespace Sistema_Gimnasio
                 MostrarEstadoError(ex.Message);
                 return;
             }
+            catch (Exception ex)
+            {
+                // Conservar los datos ingresados en el formulario ante errores recuperables (p. ej. SqlException).
+                MostrarEstadoError(
+                    "No se pudo completar el cobro de la visita en SQL Server. " +
+                    "Los datos del formulario se conservaron para revisión. Detalle: " + ex.Message);
+                return;
+            }
             finally
             {
                 regPagoButton.IsEnabled = true;
             }
 
-            if (!resultado.Validacion.EsValido)
+            if (!string.IsNullOrWhiteSpace(resultado.ErrorPersistencia))
+            {
+                // Conservar los datos ingresados en el formulario para revisión y reintento.
+                MostrarEstadoError(resultado.ErrorPersistencia);
+                return;
+            }
+
+            if (resultado.Validacion != null && !resultado.Validacion.EsValido)
             {
                 MostrarErroresValidacion(resultado.Validacion);
                 return;
@@ -160,7 +175,7 @@ namespace Sistema_Gimnasio
             if (!resultado.Exito)
             {
                 // Conservar los datos ingresados en el formulario para revisión y reintento.
-                MostrarEstadoError(resultado.ErrorPersistencia);
+                MostrarEstadoError(resultado.ErrorPersistencia ?? "No se pudo guardar la visita. Revisa los datos e intenta nuevamente.");
                 return;
             }
 
