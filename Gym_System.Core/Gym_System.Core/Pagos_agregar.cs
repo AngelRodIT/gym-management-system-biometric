@@ -22,10 +22,21 @@ namespace Gym_System.Core
     }
     public class PagoReciente
     {
+        public const string NombreMiembroDesconocido = "Socio desconocido";
+
+        public long IdPago { get; set; }
+        public long? IdMiembro { get; set; }
+        public long IdMembresia { get; set; }
+        public string ReferenciaOperacion { get; set; }
         public string NombreMiembro { get; set; }
         public string NombreMembresia { get; set; }
         public decimal Monto { get; set; }
         public DateTime Fecha { get; set; }
+
+        public bool VinculacionDesconocida
+        {
+            get { return !IdMiembro.HasValue; }
+        }
 
         public string TiempoRelativo
         {

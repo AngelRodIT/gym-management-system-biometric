@@ -252,13 +252,13 @@ namespace Gym_System.Core
                 using (SqlCommand cmd = new SqlCommand(@"
                     SELECT
                         p.IdMembresia,
-                        ISNULL(m.Nombre, 'Sin Membresía') AS NombreMembresia,
+                        COALESCE(p.NombrePlanHistorico, m.Nombre, N'Sin Membresía') AS NombreMembresia,
                         ISNULL(SUM(p.Monto), 0) AS TotalMonto
                     FROM Pagos p
                     LEFT JOIN Membresias m ON p.IdMembresia = m.Id
                     WHERE p.Fecha >= @FechaInicio AND p.Fecha < @FinExclusivo
-                    GROUP BY p.IdMembresia, m.Nombre
-                    ORDER BY ISNULL(m.Nombre, 'Sin Membresía') ASC, p.IdMembresia ASC
+                    GROUP BY p.IdMembresia, COALESCE(p.NombrePlanHistorico, m.Nombre, N'Sin Membresía')
+                    ORDER BY COALESCE(p.NombrePlanHistorico, m.Nombre, N'Sin Membresía') ASC, p.IdMembresia ASC
                 ", conn))
                 {
                     cmd.Parameters.Add("@FechaInicio", SqlDbType.DateTime).Value = rango.Inicio;
@@ -649,7 +649,7 @@ namespace Gym_System.Core
             return total;
         }
 
-        // 12. Pagos Recientes (Top 10, conserva pagos de planes retirados)
+        // 12. Pagos Recientes (Top 10, conserva pagos de planes retirados e identifica vinculación conocida o desconocida)
         public List<PagoReciente> ObtenerPagosRecientes()
         {
             Autorizacion.Exigir(PermisoOperacion.VerReportesIngresos, "Consultar pagos recientes");
@@ -660,10 +660,16 @@ namespace Gym_System.Core
             {
                 string query = @"
                     SELECT TOP 10
-                        ISNULL(me.nombre, 'Sin Membresía') AS NombreMembresia,
+                        p.id AS IdPago,
+                        p.IdMiembro,
+                        p.IdMembresia,
+                        p.ReferenciaOperacion,
+                        ISNULL(mi.nombre, N'Socio desconocido') AS NombreMiembro,
+                        COALESCE(p.NombrePlanHistorico, me.nombre, N'Sin Membresía') AS NombreMembresia,
                         p.Monto,
                         p.Fecha
                     FROM Pagos p
+                    LEFT JOIN Miembros mi ON p.IdMiembro = mi.id
                     LEFT JOIN Membresias me ON p.IdMembresia = me.id
                     ORDER BY p.Fecha DESC, p.id DESC";
 
@@ -677,6 +683,11 @@ namespace Gym_System.Core
                         {
                             lista.Add(new PagoReciente
                             {
+                                IdPago = Convert.ToInt64(reader["IdPago"]),
+                                IdMiembro = reader["IdMiembro"] != DBNull.Value ? (long?)Convert.ToInt64(reader["IdMiembro"]) : null,
+                                IdMembresia = Convert.ToInt64(reader["IdMembresia"]),
+                                ReferenciaOperacion = reader["ReferenciaOperacion"] != DBNull.Value ? reader["ReferenciaOperacion"].ToString() : null,
+                                NombreMiembro = reader["NombreMiembro"] != DBNull.Value ? reader["NombreMiembro"].ToString() : PagoReciente.NombreMiembroDesconocido,
                                 NombreMembresia = reader["NombreMembresia"].ToString(),
                                 Monto = Convert.ToDecimal(reader["Monto"]),
                                 Fecha = Convert.ToDateTime(reader["Fecha"])

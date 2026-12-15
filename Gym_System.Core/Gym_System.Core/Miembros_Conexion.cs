@@ -8,9 +8,305 @@ using System.Text;
 
 namespace Gym_System.Core
 {
+    /// <summary>
+    /// Reglas deterministas para generar, normalizar y validar referencias únicas de cobro
+    /// e importes compatibles con DECIMAL(10,2).
+    /// </summary>
+    public static class CobroReferencia
+    {
+        public const int LongitudMaxima = 64;
+        public const decimal MontoMinimo = -99999999.99m;
+        public const decimal MontoMaximo = 99999999.99m;
+
+        public static string GenerarNueva()
+        {
+            return Guid.NewGuid().ToString("D").ToLowerInvariant();
+        }
+
+        public static string Normalizar(string referenciaOperacion)
+        {
+            if (string.IsNullOrWhiteSpace(referenciaOperacion))
+            {
+                throw new ArgumentException(
+                    "La referencia única de operación es obligatoria y no puede estar vacía.",
+                    nameof(referenciaOperacion));
+            }
+
+            string limpia = referenciaOperacion.Trim();
+
+            for (int i = 0; i < limpia.Length; i++)
+            {
+                if (char.IsControl(limpia[i]))
+                {
+                    throw new ArgumentException(
+                        "La referencia única de operación no puede contener caracteres de control.",
+                        nameof(referenciaOperacion));
+                }
+            }
+
+            Guid guid;
+            if (Guid.TryParse(limpia, out guid))
+            {
+                return guid.ToString("D").ToLowerInvariant();
+            }
+
+            if (limpia.Length > LongitudMaxima)
+            {
+                throw new ArgumentException(
+                    string.Format(
+                        CultureInfo.InvariantCulture,
+                        "La referencia única de operación no puede superar {0} caracteres (recibidos: {1}).",
+                        LongitudMaxima,
+                        limpia.Length),
+                    nameof(referenciaOperacion));
+            }
+
+            return limpia;
+        }
+
+        public static void ValidarMonto(decimal monto)
+        {
+            if (monto < MontoMinimo || monto > MontoMaximo)
+            {
+                throw new ArgumentException(
+                    "El importe del cobro está fuera del rango permitido para DECIMAL(10,2) (-99999999.99 a 99999999.99).",
+                    nameof(monto));
+            }
+
+            if (decimal.Round(monto, 2) != monto)
+            {
+                throw new ArgumentException(
+                    "El importe del cobro debe tener como máximo 2 decimales (DECIMAL(10,2)).",
+                    nameof(monto));
+            }
+        }
+    }
+
+    /// <summary>
+    /// Excepción lanzada cuando se intenta reutilizar una ReferenciaOperacion existente
+    /// con un socio, plan o importe distinto al pago ya persistido.
+    /// </summary>
+    public sealed class ConflictoReferenciaOperacionException : InvalidOperationException
+    {
+        public string ReferenciaOperacion { get; }
+
+        public ConflictoReferenciaOperacionException(string referenciaOperacion, string message)
+            : base(message)
+        {
+            ReferenciaOperacion = referenciaOperacion;
+        }
+    }
+
+    /// <summary>
+    /// Solicitud inmutable y validada de cobro de membresía con socio y referencia única de operación.
+    /// </summary>
+    public sealed class SolicitudCobro
+    {
+        public long IdMiembro { get; }
+        public long IdMembresia { get; }
+        public DateTime FechaPago { get; }
+        public decimal? Monto { get; }
+        public string ReferenciaOperacion { get; }
+
+        public SolicitudCobro(
+            long idMiembro,
+            long idMembresia,
+            string referenciaOperacion,
+            DateTime? fechaPago = null,
+            decimal? monto = null)
+        {
+            if (idMiembro <= 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(idMiembro), "El socio del cobro debe ser un identificador válido mayor a cero.");
+            }
+
+            if (idMembresia <= 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(idMembresia), "El plan de membresía debe ser un identificador válido mayor a cero.");
+            }
+
+            string referenciaNormalizada = CobroReferencia.Normalizar(referenciaOperacion);
+
+            if (monto.HasValue)
+            {
+                CobroReferencia.ValidarMonto(monto.Value);
+            }
+
+            IdMiembro = idMiembro;
+            IdMembresia = idMembresia;
+            FechaPago = fechaPago ?? DateTime.Now;
+            Monto = monto;
+            ReferenciaOperacion = referenciaNormalizada;
+        }
+    }
+
+    /// <summary>
+    /// Registro persistido en dbo.Pagos, incluyendo vinculación a socio, referencia única
+    /// e instantánea histórica del plan e importe cobrado.
+    /// </summary>
+    public sealed class PagoRegistrado
+    {
+        public long Id { get; set; }
+        public long? IdMiembro { get; set; }
+        public long IdMembresia { get; set; }
+        public DateTime Fecha { get; set; }
+        public decimal Monto { get; set; }
+        public string ReferenciaOperacion { get; set; }
+        public string NombrePlanHistorico { get; set; }
+        public decimal? PrecioPlanHistorico { get; set; }
+        public int? DuracionPlanHistorico { get; set; }
+        public string UnidadDuracionHistorico { get; set; }
+
+        public bool VinculacionDesconocida
+        {
+            get { return !IdMiembro.HasValue; }
+        }
+    }
+
+    /// <summary>
+    /// Resultado de RegistrarPagoIdempotente distinguiendo un cobro nuevo de la recuperación
+    /// idempotente de un pago ya confirmado.
+    /// </summary>
+    public sealed class ResultadoRegistroPago
+    {
+        public bool Exitoso { get; private set; }
+        public bool FueReintentoIdempotente { get; private set; }
+        public PagoRegistrado Pago { get; private set; }
+        public DateTime? VigenciaInicio { get; private set; }
+        public DateTime? VigenciaFin { get; private set; }
+        public string MotivoFallo { get; private set; }
+
+        public long IdPago
+        {
+            get { return Pago != null ? Pago.Id : 0L; }
+        }
+
+        public string ReferenciaOperacion
+        {
+            get { return Pago != null ? Pago.ReferenciaOperacion : null; }
+        }
+
+        private ResultadoRegistroPago()
+        {
+        }
+
+        public static ResultadoRegistroPago CrearNuevo(PagoRegistrado pago, DateTime? vigenciaInicio, DateTime? vigenciaFin)
+        {
+            return new ResultadoRegistroPago
+            {
+                Exitoso = true,
+                FueReintentoIdempotente = false,
+                Pago = pago,
+                VigenciaInicio = vigenciaInicio,
+                VigenciaFin = vigenciaFin,
+                MotivoFallo = null
+            };
+        }
+
+        public static ResultadoRegistroPago CrearReintento(PagoRegistrado pago, DateTime? vigenciaInicio, DateTime? vigenciaFin)
+        {
+            return new ResultadoRegistroPago
+            {
+                Exitoso = true,
+                FueReintentoIdempotente = true,
+                Pago = pago,
+                VigenciaInicio = vigenciaInicio,
+                VigenciaFin = vigenciaFin,
+                MotivoFallo = null
+            };
+        }
+
+        public static ResultadoRegistroPago CrearRechazado(string motivo)
+        {
+            return new ResultadoRegistroPago
+            {
+                Exitoso = false,
+                FueReintentoIdempotente = false,
+                Pago = null,
+                VigenciaInicio = null,
+                VigenciaFin = null,
+                MotivoFallo = motivo
+            };
+        }
+    }
+
+    /// <summary>
+    /// Controla el ciclo de vida de la referencia única generada en la UI por intento de cobro:
+    /// se reutiliza en reintentos tras respuesta incierta y se renueva tras confirmar éxito o cambiar operación.
+    /// </summary>
+    public sealed class ControlReintentoCobro
+    {
+        private readonly Func<string> _generadorReferencia;
+        private string _referenciaActiva;
+        private bool _tieneHuella;
+        private long _idMiembroActivo;
+        private long _idMembresiaActiva;
+        private DateTime _fechaPagoActiva;
+        private decimal _montoActivo;
+
+        public ControlReintentoCobro()
+            : this(CobroReferencia.GenerarNueva)
+        {
+        }
+
+        public ControlReintentoCobro(Func<string> generadorReferencia)
+        {
+            if (generadorReferencia == null)
+            {
+                throw new ArgumentNullException(nameof(generadorReferencia));
+            }
+
+            _generadorReferencia = generadorReferencia;
+        }
+
+        public string ReferenciaActiva
+        {
+            get { return _referenciaActiva; }
+        }
+
+        public string ObtenerOReutilizarReferencia(long idMiembro, long idMembresia, DateTime fechaPago, decimal monto)
+        {
+            if (_tieneHuella &&
+                !string.IsNullOrWhiteSpace(_referenciaActiva) &&
+                _idMiembroActivo == idMiembro &&
+                _idMembresiaActiva == idMembresia &&
+                _fechaPagoActiva == fechaPago &&
+                _montoActivo == monto)
+            {
+                return _referenciaActiva;
+            }
+
+            string nuevaReferencia = CobroReferencia.Normalizar(_generadorReferencia());
+            _referenciaActiva = nuevaReferencia;
+            _idMiembroActivo = idMiembro;
+            _idMembresiaActiva = idMembresia;
+            _fechaPagoActiva = fechaPago;
+            _montoActivo = monto;
+            _tieneHuella = true;
+            return _referenciaActiva;
+        }
+
+        public void ConfirmarCompletado()
+        {
+            Reiniciar();
+        }
+
+        public void Reiniciar()
+        {
+            _referenciaActiva = null;
+            _tieneHuella = false;
+            _idMiembroActivo = 0;
+            _idMembresiaActiva = 0;
+            _fechaPagoActiva = default(DateTime);
+            _montoActivo = 0m;
+        }
+    }
+
     public class Miembro_Conexion : IRepositorioMiembros
     {
         private readonly string connectionString;
+
+        public ResultadoRegistroPago UltimoResultadoPago { get; private set; }
 
         public Miembro_Conexion()
         {
@@ -449,17 +745,63 @@ namespace Gym_System.Core
         }
 
         /// <summary>
-        /// Registra un pago y actualiza la membresía del miembro de forma atómica y thread-safe,
+        /// Registra un pago y actualiza la membresía del miembro de forma atómica, thread-safe e idempotente,
+        /// vinculando el pago al socio con referencia única de operación e instantánea histórica del plan,
         /// incluyendo el registro de auditoría COBRO_PLAN dentro de la misma transacción SQL.
         /// Consulta la vigencia actual del miembro bajo la misma transacción (con bloqueo UPDLOCK/ROWLOCK)
         /// y calcula la nueva vigencia preservando días activos restantes mediante VigenciaCalculador.
-        /// Valida filas afectadas para garantizar que el miembro exista antes de registrar el pago.
+        /// Ante reintento con la misma referencia de operación (o violación del índice UNIQUE SQL),
+        /// devuelve el pago existente sin duplicar el cobro ni volver a extender la vigencia.
         /// </summary>
-        public bool RegistrarPago(long idMiembro, long idMembresia, DateTime? fechaPago = null, decimal? monto = null)
+        public bool RegistrarPago(
+            long idMiembro,
+            long idMembresia,
+            DateTime? fechaPago = null,
+            decimal? monto = null,
+            string referenciaOperacion = null)
         {
             OperadorAutenticado operador = Autorizacion.Exigir(
                 PermisoOperacion.CobrarPlan,
                 "Cobrar plan de membresía");
+
+            string referenciaEfectiva = referenciaOperacion == null
+                ? CobroReferencia.GenerarNueva()
+                : referenciaOperacion;
+
+            SolicitudCobro solicitud = new SolicitudCobro(
+                idMiembro,
+                idMembresia,
+                referenciaEfectiva,
+                fechaPago,
+                monto);
+
+            ResultadoRegistroPago resultado = RegistrarPagoIdempotenteInterno(solicitud, operador);
+            UltimoResultadoPago = resultado;
+            return resultado.Exitoso;
+        }
+
+        /// <summary>
+        /// Ejecuta el cobro idempotente completo devolviendo el detalle del pago nuevo o recuperado.
+        /// </summary>
+        public ResultadoRegistroPago RegistrarPagoIdempotente(SolicitudCobro solicitud)
+        {
+            OperadorAutenticado operador = Autorizacion.Exigir(
+                PermisoOperacion.CobrarPlan,
+                "Cobrar plan de membresía");
+
+            if (solicitud == null)
+            {
+                throw new ArgumentNullException(nameof(solicitud));
+            }
+
+            return RegistrarPagoIdempotenteInterno(solicitud, operador);
+        }
+
+        private ResultadoRegistroPago RegistrarPagoIdempotenteInterno(SolicitudCobro solicitud, OperadorAutenticado operador)
+        {
+
+            bool violacionUnicidad = false;
+            SqlException excepcionUnicidad = null;
 
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
@@ -468,17 +810,17 @@ namespace Gym_System.Core
                 {
                     try
                     {
-                        DateTime fechaOperacion = fechaPago ?? DateTime.Now;
+                        DateTime fechaOperacion = solicitud.FechaPago;
 
-                        // 1. Consultar miembro bajo bloqueo transaccional (UPDLOCK) para evitar condiciones de carrera
+                        // 1. Consultar miembro bajo bloqueo transaccional (UPDLOCK) para serializar cobros sobre el mismo socio
                         DateTime? fechaInicioActual = null;
                         DateTime? fechaFinActual = null;
                         bool miembroExiste = false;
 
-                        string queryMiembro = "SELECT FechaInicio, FechaFin FROM Miembros WITH (UPDLOCK, ROWLOCK) WHERE Id = @IdMiembro";
+                        const string queryMiembro = "SELECT FechaInicio, FechaFin FROM Miembros WITH (UPDLOCK, ROWLOCK) WHERE Id = @IdMiembro";
                         using (SqlCommand cmdMiembro = new SqlCommand(queryMiembro, conn, transaccion))
                         {
-                            cmdMiembro.Parameters.AddWithValue("@IdMiembro", idMiembro);
+                            cmdMiembro.Parameters.Add("@IdMiembro", SqlDbType.BigInt).Value = solicitud.IdMiembro;
                             using (SqlDataReader reader = cmdMiembro.ExecuteReader())
                             {
                                 if (reader.Read())
@@ -492,23 +834,32 @@ namespace Gym_System.Core
                             }
                         }
 
+                        // 2. Comprobar si esta ReferenciaOperacion ya fue confirmada previamente (reintento idempotente)
+                        PagoRegistrado pagoExistente = LeerPagoPorReferenciaInterno(conn, transaccion, solicitud.ReferenciaOperacion);
+                        if (pagoExistente != null)
+                        {
+                            ValidarConsistenciaReintento(solicitud, pagoExistente);
+                            transaccion.Rollback();
+                            return ResultadoRegistroPago.CrearReintento(pagoExistente, fechaInicioActual, fechaFinActual);
+                        }
+
                         if (!miembroExiste)
                         {
                             transaccion.Rollback();
-                            return false;
+                            return ResultadoRegistroPago.CrearRechazado("No se encontró el socio indicado.");
                         }
 
-                        // 2. Consultar duración, unidad, precio y nombre de la membresía activa bajo la transacción
+                        // 3. Consultar duración, unidad, precio y nombre de la membresía activa bajo la transacción
                         int duracion = 0;
                         string unidadDuracion = "Meses";
-                        decimal precioMembresia = 0;
+                        decimal precioMembresia = 0m;
                         string nombreMembresia = string.Empty;
                         bool membresiaExiste = false;
 
-                        string queryMembresia = "SELECT Duracion, UnidadDuracion, Precio, Nombre FROM Membresias WITH (UPDLOCK, ROWLOCK) WHERE Id = @IdMembresia AND activa = 1";
+                        const string queryMembresia = "SELECT Duracion, UnidadDuracion, Precio, Nombre FROM Membresias WITH (UPDLOCK, ROWLOCK) WHERE Id = @IdMembresia AND activa = 1";
                         using (SqlCommand cmdMembresia = new SqlCommand(queryMembresia, conn, transaccion))
                         {
-                            cmdMembresia.Parameters.AddWithValue("@IdMembresia", idMembresia);
+                            cmdMembresia.Parameters.Add("@IdMembresia", SqlDbType.BigInt).Value = solicitud.IdMembresia;
                             using (SqlDataReader reader = cmdMembresia.ExecuteReader())
                             {
                                 if (reader.Read())
@@ -527,22 +878,75 @@ namespace Gym_System.Core
                         if (!membresiaExiste)
                         {
                             transaccion.Rollback();
-                            return false;
+                            return ResultadoRegistroPago.CrearRechazado("El plan de membresía no existe o fue retirado.");
                         }
 
-                        // 3. Calcular vigencia atómicamente dentro de la transacción
+                        if (duracion <= 0)
+                        {
+                            transaccion.Rollback();
+                            throw new InvalidOperationException("La duración del plan de membresía debe ser mayor a cero.");
+                        }
+
+                        string nombrePlanHistorico = string.IsNullOrWhiteSpace(nombreMembresia) ? "Plan #" + solicitud.IdMembresia : nombreMembresia.Trim();
+                        string unidadDuracionHistorico = string.IsNullOrWhiteSpace(unidadDuracion) ? "Meses" : unidadDuracion.Trim();
+                        decimal montoFinal = solicitud.Monto ?? precioMembresia;
+                        CobroReferencia.ValidarMonto(montoFinal);
+                        CobroReferencia.ValidarMonto(precioMembresia);
+
+                        // 4. Calcular vigencia atómicamente dentro de la transacción
                         var (nuevaFechaInicio, nuevaFechaFin) = VigenciaCalculador.CalcularVigencia(
                             fechaInicioActual,
                             fechaFinActual,
                             fechaOperacion,
                             duracion,
-                            unidadDuracion
+                            unidadDuracionHistorico
                         );
 
-                        decimal montoFinal = monto ?? precioMembresia;
+                        // 5. Insertar registro en dbo.Pagos con socio, referencia única y snapshot histórico del plan
+                        //    El índice UNIQUE UX_Pagos_ReferenciaOperacion en SQL Server es la garantía final contra duplicados.
+                        long idPagoInsertado;
+                        const string insertPago = @"
+                            INSERT INTO dbo.Pagos
+                                (IdMembresia, IdMiembro, Fecha, Monto, ReferenciaOperacion,
+                                 NombrePlanHistorico, PrecioPlanHistorico, DuracionPlanHistorico, UnidadDuracionHistorico)
+                            OUTPUT INSERTED.id
+                            VALUES
+                                (@IdMembresia, @IdMiembro, @Fecha, @Monto, @ReferenciaOperacion,
+                                 @NombrePlanHistorico, @PrecioPlanHistorico, @DuracionPlanHistorico, @UnidadDuracionHistorico)";
 
-                        // 4. Actualizar fechas, membresía y estado 'Activo' del miembro
-                        string updateMiembro = @"
+                        using (SqlCommand cmdPago = new SqlCommand(insertPago, conn, transaccion))
+                        {
+                            cmdPago.Parameters.Add("@IdMembresia", SqlDbType.BigInt).Value = solicitud.IdMembresia;
+                            cmdPago.Parameters.Add("@IdMiembro", SqlDbType.BigInt).Value = solicitud.IdMiembro;
+                            cmdPago.Parameters.Add("@Fecha", SqlDbType.DateTime).Value = fechaOperacion;
+
+                            SqlParameter pMonto = cmdPago.Parameters.Add("@Monto", SqlDbType.Decimal);
+                            pMonto.Precision = 10;
+                            pMonto.Scale = 2;
+                            pMonto.Value = montoFinal;
+
+                            cmdPago.Parameters.Add("@ReferenciaOperacion", SqlDbType.NVarChar, CobroReferencia.LongitudMaxima).Value = solicitud.ReferenciaOperacion;
+                            cmdPago.Parameters.Add("@NombrePlanHistorico", SqlDbType.NVarChar, 100).Value = nombrePlanHistorico;
+
+                            SqlParameter pPrecioHist = cmdPago.Parameters.Add("@PrecioPlanHistorico", SqlDbType.Decimal);
+                            pPrecioHist.Precision = 10;
+                            pPrecioHist.Scale = 2;
+                            pPrecioHist.Value = precioMembresia;
+
+                            cmdPago.Parameters.Add("@DuracionPlanHistorico", SqlDbType.Int).Value = duracion;
+                            cmdPago.Parameters.Add("@UnidadDuracionHistorico", SqlDbType.NVarChar, 20).Value = unidadDuracionHistorico;
+
+                            object insertedPago = cmdPago.ExecuteScalar();
+                            idPagoInsertado = insertedPago != null && insertedPago != DBNull.Value ? Convert.ToInt64(insertedPago) : 0L;
+                            if (idPagoInsertado <= 0)
+                            {
+                                transaccion.Rollback();
+                                return ResultadoRegistroPago.CrearRechazado("No se obtuvo un identificador válido para el pago insertado.");
+                            }
+                        }
+
+                        // 6. Actualizar fechas, membresía y estado 'Activo' del miembro
+                        const string updateMiembro = @"
                             UPDATE Miembros
                             SET FechaInicio = @Inicio,
                                 FechaFin = @Fin,
@@ -552,46 +956,29 @@ namespace Gym_System.Core
 
                         using (SqlCommand cmdUpdate = new SqlCommand(updateMiembro, conn, transaccion))
                         {
-                            cmdUpdate.Parameters.AddWithValue("@Inicio", nuevaFechaInicio);
-                            cmdUpdate.Parameters.AddWithValue("@Fin", nuevaFechaFin);
-                            cmdUpdate.Parameters.AddWithValue("@IdMembresia", idMembresia);
-                            cmdUpdate.Parameters.AddWithValue("@IdMiembro", idMiembro);
+                            cmdUpdate.Parameters.Add("@Inicio", SqlDbType.DateTime).Value = nuevaFechaInicio;
+                            cmdUpdate.Parameters.Add("@Fin", SqlDbType.DateTime).Value = nuevaFechaFin;
+                            cmdUpdate.Parameters.Add("@IdMembresia", SqlDbType.BigInt).Value = solicitud.IdMembresia;
+                            cmdUpdate.Parameters.Add("@IdMiembro", SqlDbType.BigInt).Value = solicitud.IdMiembro;
 
                             int rowsUpdated = cmdUpdate.ExecuteNonQuery();
                             if (rowsUpdated <= 0)
                             {
                                 transaccion.Rollback();
-                                return false;
+                                return ResultadoRegistroPago.CrearRechazado("No se actualizó la vigencia del socio.");
                             }
                         }
 
-                        // 5. Insertar registro en la tabla Pagos y obtener su ID
-                        long idPagoInsertado;
-                        string insertPago = "INSERT INTO Pagos (IdMembresia, Fecha, Monto) OUTPUT INSERTED.id VALUES (@IdMembresia, @Fecha, @Monto)";
-                        using (SqlCommand cmdPago = new SqlCommand(insertPago, conn, transaccion))
-                        {
-                            cmdPago.Parameters.AddWithValue("@IdMembresia", idMembresia);
-                            cmdPago.Parameters.AddWithValue("@Fecha", fechaOperacion);
-                            cmdPago.Parameters.AddWithValue("@Monto", montoFinal);
-
-                            object insertedPago = cmdPago.ExecuteScalar();
-                            idPagoInsertado = insertedPago != null && insertedPago != DBNull.Value ? Convert.ToInt64(insertedPago) : 0L;
-                            if (idPagoInsertado <= 0)
-                            {
-                                transaccion.Rollback();
-                                return false;
-                            }
-                        }
-
-                        // 6. Registrar auditoría COBRO_PLAN dentro de la misma transacción atómica
+                        // 7. Registrar auditoría COBRO_PLAN dentro de la misma transacción atómica
                         string detalleCobro = string.Format(
                             CultureInfo.InvariantCulture,
-                            "SocioId={0}; PlanId={1}; Plan={2}; Monto={3:0.00} MXN; Fecha={4:yyyy-MM-dd}",
-                            idMiembro,
-                            idMembresia,
-                            nombreMembresia,
+                            "SocioId={0}; PlanId={1}; Plan={2}; Monto={3:0.00} MXN; Fecha={4:yyyy-MM-dd}; Ref={5}",
+                            solicitud.IdMiembro,
+                            solicitud.IdMembresia,
+                            nombrePlanHistorico,
                             montoFinal,
-                            fechaOperacion);
+                            fechaOperacion,
+                            solicitud.ReferenciaOperacion);
 
                         EventoAuditoria evento = Auditoria.ConstruirEvento(
                             CategoriaAuditoria.Cobro,
@@ -606,8 +993,29 @@ namespace Gym_System.Core
                         Auditoria.RegistrarEnTransaccion(conn, transaccion, evento);
 
                         transaccion.Commit();
+
+                        PagoRegistrado pagoRegistrado = new PagoRegistrado
+                        {
+                            Id = idPagoInsertado,
+                            IdMiembro = solicitud.IdMiembro,
+                            IdMembresia = solicitud.IdMembresia,
+                            Fecha = fechaOperacion,
+                            Monto = montoFinal,
+                            ReferenciaOperacion = solicitud.ReferenciaOperacion,
+                            NombrePlanHistorico = nombrePlanHistorico,
+                            PrecioPlanHistorico = precioMembresia,
+                            DuracionPlanHistorico = duracion,
+                            UnidadDuracionHistorico = unidadDuracionHistorico
+                        };
+
                         NotificadorCambioMiembro.Notificar();
-                        return true;
+                        return ResultadoRegistroPago.CrearNuevo(pagoRegistrado, nuevaFechaInicio, nuevaFechaFin);
+                    }
+                    catch (SqlException ex) when (EsErrorClaveDuplicada(ex))
+                    {
+                        try { transaccion.Rollback(); } catch { }
+                        violacionUnicidad = true;
+                        excepcionUnicidad = ex;
                     }
                     catch (Exception)
                     {
@@ -616,6 +1024,214 @@ namespace Gym_System.Core
                     }
                 }
             }
+
+            if (violacionUnicidad)
+            {
+                return RecuperarPagoTrasViolacionUnicidad(solicitud, excepcionUnicidad);
+            }
+
+            return ResultadoRegistroPago.CrearRechazado("No se pudo completar el registro del cobro.");
+        }
+
+        /// <summary>
+        /// Consulta un pago persistido por su ReferenciaOperacion única.
+        /// </summary>
+        public PagoRegistrado ObtenerPagoPorReferencia(string referenciaOperacion)
+        {
+            Autorizacion.Exigir(
+                PermisoOperacion.CobrarPlan,
+                "Consultar cobro por referencia de operación");
+
+            string referenciaNormalizada = CobroReferencia.Normalizar(referenciaOperacion);
+
+            using (SqlConnection conn = new SqlConnection(connectionString))
+            {
+                conn.Open();
+                return LeerPagoPorReferenciaInterno(conn, null, referenciaNormalizada);
+            }
+        }
+
+        /// <summary>
+        /// Consulta el historial de pagos vinculados a un socio ordenados del más reciente al más antiguo.
+        /// </summary>
+        public List<PagoRegistrado> ObtenerPagosPorMiembro(long idMiembro)
+        {
+            Autorizacion.Exigir(
+                PermisoOperacion.VerSocios,
+                "Consultar historial de pagos del socio");
+
+            if (idMiembro <= 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(idMiembro), "El identificador del socio debe ser mayor a cero.");
+            }
+
+            List<PagoRegistrado> lista = new List<PagoRegistrado>();
+
+            using (SqlConnection conn = new SqlConnection(connectionString))
+            {
+                conn.Open();
+                const string query = @"
+                    SELECT
+                        p.id,
+                        p.IdMiembro,
+                        p.IdMembresia,
+                        p.Fecha,
+                        p.Monto,
+                        p.ReferenciaOperacion,
+                        COALESCE(p.NombrePlanHistorico, m.nombre) AS NombrePlanHistorico,
+                        p.PrecioPlanHistorico,
+                        p.DuracionPlanHistorico,
+                        p.UnidadDuracionHistorico
+                    FROM dbo.Pagos AS p
+                    LEFT JOIN dbo.Membresias AS m ON p.IdMembresia = m.id
+                    WHERE p.IdMiembro = @IdMiembro
+                    ORDER BY p.Fecha DESC, p.id DESC";
+
+                using (SqlCommand cmd = new SqlCommand(query, conn))
+                {
+                    cmd.Parameters.Add("@IdMiembro", SqlDbType.BigInt).Value = idMiembro;
+                    using (SqlDataReader reader = cmd.ExecuteReader())
+                    {
+                        while (reader.Read())
+                        {
+                            lista.Add(MapearPagoRegistrado(reader));
+                        }
+                    }
+                }
+            }
+
+            return lista;
+        }
+
+        private ResultadoRegistroPago RecuperarPagoTrasViolacionUnicidad(SolicitudCobro solicitud, SqlException excepcionOriginal)
+        {
+            using (SqlConnection conn = new SqlConnection(connectionString))
+            {
+                conn.Open();
+                PagoRegistrado pagoExistente = LeerPagoPorReferenciaInterno(conn, null, solicitud.ReferenciaOperacion);
+                if (pagoExistente == null)
+                {
+                    throw excepcionOriginal;
+                }
+
+                ValidarConsistenciaReintento(solicitud, pagoExistente);
+
+                DateTime? fechaInicioActual = null;
+                DateTime? fechaFinActual = null;
+                const string queryVigencia = "SELECT FechaInicio, FechaFin FROM dbo.Miembros WHERE Id = @IdMiembro";
+                using (SqlCommand cmdVig = new SqlCommand(queryVigencia, conn))
+                {
+                    cmdVig.Parameters.Add("@IdMiembro", SqlDbType.BigInt).Value = solicitud.IdMiembro;
+                    using (SqlDataReader reader = cmdVig.ExecuteReader())
+                    {
+                        if (reader.Read())
+                        {
+                            if (!reader.IsDBNull(0))
+                                fechaInicioActual = reader.GetDateTime(0);
+                            if (!reader.IsDBNull(1))
+                                fechaFinActual = reader.GetDateTime(1);
+                        }
+                    }
+                }
+
+                return ResultadoRegistroPago.CrearReintento(pagoExistente, fechaInicioActual, fechaFinActual);
+            }
+        }
+
+        private static PagoRegistrado LeerPagoPorReferenciaInterno(
+            SqlConnection conn,
+            SqlTransaction transaccion,
+            string referenciaNormalizada)
+        {
+            const string query = @"
+                SELECT
+                    p.id,
+                    p.IdMiembro,
+                    p.IdMembresia,
+                    p.Fecha,
+                    p.Monto,
+                    p.ReferenciaOperacion,
+                    p.NombrePlanHistorico,
+                    p.PrecioPlanHistorico,
+                    p.DuracionPlanHistorico,
+                    p.UnidadDuracionHistorico
+                FROM dbo.Pagos AS p
+                WHERE p.ReferenciaOperacion = @ReferenciaOperacion";
+
+            using (SqlCommand cmd = new SqlCommand(query, conn, transaccion))
+            {
+                cmd.Parameters.Add("@ReferenciaOperacion", SqlDbType.NVarChar, CobroReferencia.LongitudMaxima).Value = referenciaNormalizada;
+                using (SqlDataReader reader = cmd.ExecuteReader())
+                {
+                    if (reader.Read())
+                    {
+                        return MapearPagoRegistrado(reader);
+                    }
+                }
+            }
+
+            return null;
+        }
+
+        private static PagoRegistrado MapearPagoRegistrado(SqlDataReader reader)
+        {
+            return new PagoRegistrado
+            {
+                Id = reader.GetInt64(0),
+                IdMiembro = reader.IsDBNull(1) ? (long?)null : reader.GetInt64(1),
+                IdMembresia = reader.GetInt64(2),
+                Fecha = reader.GetDateTime(3),
+                Monto = reader.GetDecimal(4),
+                ReferenciaOperacion = reader.IsDBNull(5) ? null : reader.GetString(5),
+                NombrePlanHistorico = reader.IsDBNull(6) ? null : reader.GetString(6),
+                PrecioPlanHistorico = reader.IsDBNull(7) ? (decimal?)null : reader.GetDecimal(7),
+                DuracionPlanHistorico = reader.IsDBNull(8) ? (int?)null : reader.GetInt32(8),
+                UnidadDuracionHistorico = reader.IsDBNull(9) ? null : reader.GetString(9)
+            };
+        }
+
+        private static void ValidarConsistenciaReintento(SolicitudCobro solicitud, PagoRegistrado pagoExistente)
+        {
+            bool socioCoincide = pagoExistente.IdMiembro.HasValue && pagoExistente.IdMiembro.Value == solicitud.IdMiembro;
+            bool planCoincide = pagoExistente.IdMembresia == solicitud.IdMembresia;
+            bool montoCoincide = !solicitud.Monto.HasValue || pagoExistente.Monto == solicitud.Monto.Value;
+
+            if (!socioCoincide || !planCoincide || !montoCoincide)
+            {
+                throw new ConflictoReferenciaOperacionException(
+                    solicitud.ReferenciaOperacion,
+                    string.Format(
+                        CultureInfo.InvariantCulture,
+                        "La referencia de operación '{0}' ya pertenece a otro cobro registrado (PagoId={1}, SocioId={2}, PlanId={3}, Monto={4:0.00}).",
+                        solicitud.ReferenciaOperacion,
+                        pagoExistente.Id,
+                        pagoExistente.IdMiembro.HasValue ? pagoExistente.IdMiembro.Value.ToString(CultureInfo.InvariantCulture) : "Desconocido",
+                        pagoExistente.IdMembresia,
+                        pagoExistente.Monto));
+            }
+        }
+
+        private static bool EsErrorClaveDuplicada(SqlException ex)
+        {
+            if (ex == null)
+            {
+                return false;
+            }
+
+            if (ex.Number == 2601 || ex.Number == 2627)
+            {
+                return true;
+            }
+
+            foreach (SqlError error in ex.Errors)
+            {
+                if (error.Number == 2601 || error.Number == 2627)
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         public int ActualizarEstadosMasivo(DateTime? fechaReferencia = null)
@@ -721,77 +1337,223 @@ namespace Gym_System.Core
             }
         }
 
-        public bool RegistrarPagoHistorial(long idMembresia, DateTime fechaPago, decimal monto)
+        /// <summary>
+        /// Registra únicamente el asiento histórico de pago en dbo.Pagos (sin extender vigencia),
+        /// exigiendo socio válido, referencia única de operación e instantánea histórica del plan,
+        /// con idempotencia por ReferenciaOperacion y auditoría atómica COBRO_PLAN.
+        /// </summary>
+        public bool RegistrarPagoHistorial(
+            long idMembresia,
+            DateTime fechaPago,
+            decimal monto,
+            long? idMiembro = null,
+            string referenciaOperacion = null)
         {
             OperadorAutenticado operador = Autorizacion.Exigir(
                 PermisoOperacion.CobrarPlan,
                 "Registrar historial de cobro de plan");
 
-            try
+            if (!idMiembro.HasValue || idMiembro.Value <= 0)
             {
-                using (SqlConnection connection = new SqlConnection(connectionString))
+                throw new ArgumentException(
+                    "Cada cobro nuevo requiere un socio válido (idMiembro > 0).",
+                    nameof(idMiembro));
+            }
+
+            string referenciaEfectiva = referenciaOperacion == null
+                ? CobroReferencia.GenerarNueva()
+                : referenciaOperacion;
+
+            SolicitudCobro solicitud = new SolicitudCobro(
+                idMiembro.Value,
+                idMembresia,
+                referenciaEfectiva,
+                fechaPago,
+                monto);
+
+            bool violacionUnicidad = false;
+            SqlException excepcionUnicidad = null;
+
+            using (SqlConnection connection = new SqlConnection(connectionString))
+            {
+                connection.Open();
+                using (SqlTransaction transaccion = connection.BeginTransaction())
                 {
-                    connection.Open();
-                    using (SqlTransaction transaccion = connection.BeginTransaction())
+                    try
                     {
-                        try
+                        bool miembroExiste;
+                        const string queryMiembro = "SELECT 1 FROM dbo.Miembros WITH (UPDLOCK, ROWLOCK) WHERE id = @IdMiembro";
+                        using (SqlCommand cmdMiembro = new SqlCommand(queryMiembro, connection, transaccion))
                         {
-                            string query = "INSERT INTO Pagos (IdMembresia, Fecha, Monto) OUTPUT INSERTED.id VALUES (@IdMembresia, @Fecha, @Monto)";
+                            cmdMiembro.Parameters.Add("@IdMiembro", SqlDbType.BigInt).Value = solicitud.IdMiembro;
+                            object existeObj = cmdMiembro.ExecuteScalar();
+                            miembroExiste = existeObj != null && existeObj != DBNull.Value;
+                        }
 
-                            long idPago;
-                            using (SqlCommand cmd = new SqlCommand(query, connection, transaccion))
-                            {
-                                cmd.Parameters.AddWithValue("@IdMembresia", idMembresia);
-                                cmd.Parameters.AddWithValue("@Fecha", fechaPago);
-                                cmd.Parameters.AddWithValue("@Monto", monto);
-
-                                object inserted = cmd.ExecuteScalar();
-                                idPago = inserted != null && inserted != DBNull.Value ? Convert.ToInt64(inserted) : 0L;
-                            }
-
-                            if (idPago <= 0)
-                            {
-                                transaccion.Rollback();
-                                return false;
-                            }
-
-                            string detalle = string.Format(
-                                CultureInfo.InvariantCulture,
-                                "PlanId={0}; Monto={1:0.00} MXN; Fecha={2:yyyy-MM-dd}",
-                                idMembresia,
-                                monto,
-                                fechaPago);
-
-                            EventoAuditoria evento = Auditoria.ConstruirEvento(
-                                CategoriaAuditoria.Cobro,
-                                OperacionAuditoria.CobroPlan,
-                                entidad: "Pago",
-                                entidadId: idPago,
-                                motivo: null,
-                                detalle: detalle,
-                                resultado: ResultadoAuditoria.Exitoso,
-                                operadorExplicito: operador);
-
-                            Auditoria.RegistrarEnTransaccion(connection, transaccion, evento);
-                            transaccion.Commit();
+                        PagoRegistrado pagoExistente = LeerPagoPorReferenciaInterno(connection, transaccion, solicitud.ReferenciaOperacion);
+                        if (pagoExistente != null)
+                        {
+                            ValidarConsistenciaReintento(solicitud, pagoExistente);
+                            transaccion.Rollback();
+                            UltimoResultadoPago = ResultadoRegistroPago.CrearReintento(pagoExistente, null, null);
                             return true;
                         }
-                        catch
+
+                        if (!miembroExiste)
                         {
-                            try { transaccion.Rollback(); } catch { }
-                            throw;
+                            transaccion.Rollback();
+                            UltimoResultadoPago = ResultadoRegistroPago.CrearRechazado("No se encontró el socio indicado.");
+                            return false;
                         }
+
+                        int duracion = 0;
+                        string unidadDuracion = "Meses";
+                        decimal precioMembresia = 0m;
+                        string nombreMembresia = string.Empty;
+                        bool membresiaExiste = false;
+
+                        const string queryMembresia = "SELECT Duracion, UnidadDuracion, Precio, Nombre FROM dbo.Membresias WITH (UPDLOCK, ROWLOCK) WHERE id = @IdMembresia AND activa = 1";
+                        using (SqlCommand cmdMembresia = new SqlCommand(queryMembresia, connection, transaccion))
+                        {
+                            cmdMembresia.Parameters.Add("@IdMembresia", SqlDbType.BigInt).Value = solicitud.IdMembresia;
+                            using (SqlDataReader reader = cmdMembresia.ExecuteReader())
+                            {
+                                if (reader.Read())
+                                {
+                                    membresiaExiste = true;
+                                    duracion = reader.GetInt32(0);
+                                    unidadDuracion = reader.IsDBNull(1) ? "Meses" : reader.GetString(1);
+                                    if (!reader.IsDBNull(2))
+                                        precioMembresia = reader.GetDecimal(2);
+                                    if (!reader.IsDBNull(3))
+                                        nombreMembresia = reader.GetString(3);
+                                }
+                            }
+                        }
+
+                        if (!membresiaExiste)
+                        {
+                            transaccion.Rollback();
+                            UltimoResultadoPago = ResultadoRegistroPago.CrearRechazado("El plan de membresía no existe o fue retirado.");
+                            return false;
+                        }
+
+                        if (duracion <= 0)
+                        {
+                            transaccion.Rollback();
+                            throw new InvalidOperationException("La duración del plan de membresía debe ser mayor a cero.");
+                        }
+
+                        string nombrePlanHistorico = string.IsNullOrWhiteSpace(nombreMembresia) ? "Plan #" + solicitud.IdMembresia : nombreMembresia.Trim();
+                        string unidadDuracionHistorico = string.IsNullOrWhiteSpace(unidadDuracion) ? "Meses" : unidadDuracion.Trim();
+                        decimal montoFinal = solicitud.Monto.Value;
+
+                        const string query = @"
+                            INSERT INTO dbo.Pagos
+                                (IdMembresia, IdMiembro, Fecha, Monto, ReferenciaOperacion,
+                                 NombrePlanHistorico, PrecioPlanHistorico, DuracionPlanHistorico, UnidadDuracionHistorico)
+                            OUTPUT INSERTED.id
+                            VALUES
+                                (@IdMembresia, @IdMiembro, @Fecha, @Monto, @ReferenciaOperacion,
+                                 @NombrePlanHistorico, @PrecioPlanHistorico, @DuracionPlanHistorico, @UnidadDuracionHistorico)";
+
+                        long idPago;
+                        using (SqlCommand cmd = new SqlCommand(query, connection, transaccion))
+                        {
+                            cmd.Parameters.Add("@IdMembresia", SqlDbType.BigInt).Value = solicitud.IdMembresia;
+                            cmd.Parameters.Add("@IdMiembro", SqlDbType.BigInt).Value = solicitud.IdMiembro;
+                            cmd.Parameters.Add("@Fecha", SqlDbType.DateTime).Value = solicitud.FechaPago;
+
+                            SqlParameter pMonto = cmd.Parameters.Add("@Monto", SqlDbType.Decimal);
+                            pMonto.Precision = 10;
+                            pMonto.Scale = 2;
+                            pMonto.Value = montoFinal;
+
+                            cmd.Parameters.Add("@ReferenciaOperacion", SqlDbType.NVarChar, CobroReferencia.LongitudMaxima).Value = solicitud.ReferenciaOperacion;
+                            cmd.Parameters.Add("@NombrePlanHistorico", SqlDbType.NVarChar, 100).Value = nombrePlanHistorico;
+
+                            SqlParameter pPrecioHist = cmd.Parameters.Add("@PrecioPlanHistorico", SqlDbType.Decimal);
+                            pPrecioHist.Precision = 10;
+                            pPrecioHist.Scale = 2;
+                            pPrecioHist.Value = precioMembresia;
+
+                            cmd.Parameters.Add("@DuracionPlanHistorico", SqlDbType.Int).Value = duracion;
+                            cmd.Parameters.Add("@UnidadDuracionHistorico", SqlDbType.NVarChar, 20).Value = unidadDuracionHistorico;
+
+                            object inserted = cmd.ExecuteScalar();
+                            idPago = inserted != null && inserted != DBNull.Value ? Convert.ToInt64(inserted) : 0L;
+                        }
+
+                        if (idPago <= 0)
+                        {
+                            transaccion.Rollback();
+                            UltimoResultadoPago = ResultadoRegistroPago.CrearRechazado("No se obtuvo un identificador válido para el pago insertado.");
+                            return false;
+                        }
+
+                        string detalle = string.Format(
+                            CultureInfo.InvariantCulture,
+                            "SocioId={0}; PlanId={1}; Plan={2}; Monto={3:0.00} MXN; Fecha={4:yyyy-MM-dd}; Ref={5}",
+                            solicitud.IdMiembro,
+                            solicitud.IdMembresia,
+                            nombrePlanHistorico,
+                            montoFinal,
+                            solicitud.FechaPago,
+                            solicitud.ReferenciaOperacion);
+
+                        EventoAuditoria evento = Auditoria.ConstruirEvento(
+                            CategoriaAuditoria.Cobro,
+                            OperacionAuditoria.CobroPlan,
+                            entidad: "Pago",
+                            entidadId: idPago,
+                            motivo: null,
+                            detalle: detalle,
+                            resultado: ResultadoAuditoria.Exitoso,
+                            operadorExplicito: operador);
+
+                        Auditoria.RegistrarEnTransaccion(connection, transaccion, evento);
+                        transaccion.Commit();
+
+                        UltimoResultadoPago = ResultadoRegistroPago.CrearNuevo(
+                            new PagoRegistrado
+                            {
+                                Id = idPago,
+                                IdMiembro = solicitud.IdMiembro,
+                                IdMembresia = solicitud.IdMembresia,
+                                Fecha = solicitud.FechaPago,
+                                Monto = montoFinal,
+                                ReferenciaOperacion = solicitud.ReferenciaOperacion,
+                                NombrePlanHistorico = nombrePlanHistorico,
+                                PrecioPlanHistorico = precioMembresia,
+                                DuracionPlanHistorico = duracion,
+                                UnidadDuracionHistorico = unidadDuracionHistorico
+                            },
+                            null,
+                            null);
+
+                        return true;
+                    }
+                    catch (SqlException ex) when (EsErrorClaveDuplicada(ex))
+                    {
+                        try { transaccion.Rollback(); } catch { }
+                        violacionUnicidad = true;
+                        excepcionUnicidad = ex;
+                    }
+                    catch
+                    {
+                        try { transaccion.Rollback(); } catch { }
+                        throw;
                     }
                 }
             }
-            catch (AutorizacionException)
+
+            if (violacionUnicidad)
             {
-                throw;
+                UltimoResultadoPago = RecuperarPagoTrasViolacionUnicidad(solicitud, excepcionUnicidad);
+                return UltimoResultadoPago.Exitoso;
             }
-            catch (Exception)
-            {
-                return false;
-            }
+
+            return false;
         }
 
         /// <summary>
