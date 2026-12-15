@@ -80,12 +80,12 @@ powershell -ExecutionPolicy Bypass -File scripts/Backup-Database.ps1 `
 **Parámetros y Guardrails:**
 - `-ServerInstance`: Instancia de SQL Server (por defecto `.\SQLEXPRESS01`).
 - `-DatabaseName`: Base de datos objetivo (`SistemaGimnasio`; falla cerrado si se indica otro nombre).
-- `-BackupDirectory`: Carpeta obligatoria donde se depositan los `.bak`. Valida la sintaxis de la ruta (y rechaza comillas) sin crear directorios prematuramente.
+- `-BackupDirectory`: Carpeta obligatoria donde se depositan los `.bak`. Valida la sintaxis de la ruta (y rechaza comillas) y resuelve una única ruta absoluta con base en la ubicación actual de PowerShell (`$PWD.Path`) al inicio, reutilizándola para `sqlcmd`, ACL y retención sin crear directorios prematuramente.
 - `-RetentionDays`: Días que se conservan los archivos antes de ser depurados automáticamente (por defecto `14`, mínimo `1`).
 - `-SqlcmdPath`: Ruta explícita opcional a `sqlcmd.exe` (útil en instalaciones personalizadas o pruebas negativas controladas).
 - `-LogPath`: Archivo opcional para bitácora UTC de resultados (no se modifica bajo `-WhatIf`).
-- `-AlertScriptPath`: Script PowerShell opcional que se invoca únicamente ante fallo real para notificar al responsable (recibe `-Subject`, `-Message`, `-ServerInstance`, `-DatabaseName`, `-TimestampUtc`; no se invoca bajo `-WhatIf`).
-- `-RequireRestrictedAcl`: Falla de forma cerrada antes de respaldar o depurar si la carpeta de destino concede permisos `Allow` a `Everyone`, `BUILTIN\Users` o `Authenticated Users`.
+- `-AlertScriptPath`: Script PowerShell opcional que se invoca únicamente ante fallo real para notificar al responsable (recibe `-Subject`, `-Message`, `-ServerInstance`, `-DatabaseName`, `-TimestampUtc`; no se invoca bajo `-WhatIf`). Si un fallo ocurre durante la retención tras haber borrado alguna copia previa, la alerta detalla con exactitud qué archivos se eliminaron, cuál falló y cuáles permanecen en disco.
+- `-RequireRestrictedAcl`: Falla de forma cerrada antes de respaldar o depurar si no puede inspeccionarse la ACL NTFS (error de `Get-Acl`) o si la carpeta de destino concede permisos `Allow` a `Everyone`, `BUILTIN\Users` o `Authenticated Users`.
 - `-WhatIf`: Simula todas las acciones (`New-Item`, `sqlcmd`, `Remove-Item`) bajo `ShouldProcess`, garantizando cero modificaciones al sistema de archivos, a la base de datos y al Visor de Eventos.
 
 ### 1.5. Política de Retención, Regla 3-2-1, Acceso Restringido y Custodia de Claves
@@ -94,7 +94,30 @@ powershell -ExecutionPolicy Bypass -File scripts/Backup-Database.ps1 `
   - **3 copias** de los datos (la base de datos activa y 2 respaldos).
   - **2 soportes distintos** (el disco local del servidor/PC y un medio extraíble o almacenamiento en red).
   - **1 copia fuera de la estación principal** (disco externo USB rotativo o sincronización segura en almacenamiento cifrado).
-- **Permisos SQL Requeridos:** Para ejecutar respaldos de SQL Server, la cuenta ejecutora debe pertenecer al rol de base de datos `db_backupoperator` o al rol de servidor `sysadmin`.
+- **Permisos SQL Requeridos (mínimo real y riesgo de `CREATE DATABASE`):**
+  - **`db_backupoperator` por sí solo NO basta para el flujo verificado:** aunque `BACKUP DATABASE [SistemaGimnasio]` únicamente requiere pertenencia al rol de base de datos `db_backupoperator`, `scripts/backup-database.sql` ejecuta de inmediato `RESTORE VERIFYONLY ... WITH CHECKSUM`. A partir de SQL Server 2008, Microsoft exige el permiso **`CREATE DATABASE`** (a nivel de `master`, incluido en `dbcreator` y `sysadmin`) para ejecutar `RESTORE VERIFYONLY` y cualquier sentencia `RESTORE *ONLY`. Una cuenta que solo tenga `db_backupoperator` fallará en el paso de verificación.
+  - **Mínimo real para la cuenta dedicada de respaldo y verificación (`scripts/backup-database.sql`):**
+    1. En `[SistemaGimnasio]`: membresía en el rol de base de datos `db_backupoperator` (autoriza `BACKUP DATABASE` sin conceder `SELECT`/`INSERT`/`UPDATE`/`DELETE` sobre tablas de socios, pagos o biometría).
+    2. En `master`: permiso explícito `GRANT CREATE DATABASE TO [<DOMINIO_O_EQUIPO>\<CuentaRespaldo>]` (más acotado que `sysadmin` e incluso más específico que `dbcreator`, suficiente para `RESTORE VERIFYONLY`).
+    3. En disco: permiso NTFS `Modify` sobre la carpeta de respaldos para `'NT SERVICE\MSSQL$SQLEXPRESS01'` (motor SQL que escribe y lee el `.bak`) y para la cuenta que ejecuta `Backup-Database.ps1` (verificación del archivo y retención).
+    ```sql
+    -- Configuración de privilegio mínimo real para cuenta dedicada de respaldo + RESTORE VERIFYONLY
+    USE master;
+    CREATE LOGIN [<DOMINIO_O_EQUIPO>\<CuentaRespaldo>] FROM WINDOWS;
+    GRANT CREATE DATABASE TO [<DOMINIO_O_EQUIPO>\<CuentaRespaldo>];
+    GO
+    USE [SistemaGimnasio];
+    CREATE USER [<DOMINIO_O_EQUIPO>\<CuentaRespaldo>] FOR LOGIN [<DOMINIO_O_EQUIPO>\<CuentaRespaldo>];
+    ALTER ROLE [db_backupoperator] ADD MEMBER [<DOMINIO_O_EQUIPO>\<CuentaRespaldo>];
+    GO
+    ```
+  - **Riesgo de otorgar `CREATE DATABASE` y mitigaciones:**
+    - *Riesgo:* `CREATE DATABASE` permite a esa cuenta crear bases nuevas en la instancia (convirtiéndose en `db_owner` de las bases que ella cree), restaurar copias en bases nuevas y consumir espacio en disco. Aunque **no** le da derechos `sysadmin` ni lectura/escritura directa sobre `[SistemaGimnasio]`, sí amplía la superficie respecto a un `db_backupoperator` estricto.
+    - *Mitigaciones:*
+      - Dedicar esta cuenta **exclusivamente** a la tarea programada de respaldo y **nunca** otorgar `CREATE DATABASE` ni `db_backupoperator` a la cuenta operativa de la aplicación de recepción (que permanece en `db_datareader`/`db_datawriter`, ver [DEPLOYMENT.md](DEPLOYMENT.md)).
+      - Evitar `sysadmin` para la cuenta de respaldo; si la tarea se programa bajo `NT AUTHORITY\SYSTEM`, considerar que suele heredar privilegios administrativos locales y proteger el acceso administrativo al equipo.
+      - Si una política institucional prohíbe `CREATE DATABASE` en la cuenta de producción, separar el flujo en dos cuentas/instancias: una cuenta estrictamente `db_backupoperator` que genere el `.bak` y un proceso posterior en la instancia de simulacro (con `CREATE DATABASE`/`dbcreator`) que ejecute `RESTORE VERIFYONLY` y `scripts/restore-drill.sql` antes de autorizar cualquier depuración por retención.
+  - **Permisos para `scripts/restore-drill.sql`:** el simulacro aislado requiere `CREATE DATABASE` (o rol `dbcreator`/`sysadmin`) en la instancia de prueba para restaurar `[SistemaGimnasio_Drill]`, ejecutar `DBCC CHECKDB` y recrear/eliminar la base de simulacro.
 
 #### Acceso Restringido al Destino (ACLs NTFS)
 Los archivos `.bak` contienen registros de socios, pagos y plantillas biométricas (`dbo.Miembros.huella`). La carpeta de respaldo no debe ser legible por usuarios estándar del equipo de recepción.
