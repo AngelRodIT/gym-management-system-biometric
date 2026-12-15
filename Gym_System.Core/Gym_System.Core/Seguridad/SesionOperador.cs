@@ -110,7 +110,8 @@ namespace Gym_System.Core
                     _actual.NombreCompleto,
                     nuevoRol,
                     _actual.InicioSesionUtc,
-                    _actual.RequiereCambioClave);
+                    _actual.RequiereCambioClave,
+                    _actual.TokenSesionServidor);
                 _actual = actualizado;
             }
 
@@ -118,12 +119,30 @@ namespace Gym_System.Core
             return actualizado;
         }
 
+        /// <summary>
+        /// Cierra en el servidor la sesión asociada al token (best effort, fuera del hilo que llama). Lo configura
+        /// <see cref="ServicioOperadores"/> al abrir una sesión de servidor; si no hay, Cerrar solo limpia la memoria.
+        /// </summary>
+        internal static Action<byte[]> CerradorSesionServidor { get; set; }
+
         public static void Cerrar()
         {
+            byte[] tokenServidor = null;
             lock (_sync)
             {
+                tokenServidor = _actual != null ? _actual.TokenSesionServidor : null;
                 _actual = null;
                 _ultimaActividadUtc = DateTime.MinValue;
+            }
+
+            Action<byte[]> cerrador = CerradorSesionServidor;
+            if (tokenServidor != null && cerrador != null)
+            {
+                System.Threading.Tasks.Task.Run(() =>
+                {
+                    try { cerrador(tokenServidor); }
+                    catch { /* La sesión del servidor caduca sola (12 h); el cierre local nunca falla por esto. */ }
+                });
             }
 
             NotificarCambio(null);

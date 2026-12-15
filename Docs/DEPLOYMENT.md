@@ -358,3 +358,12 @@ sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/004_as
 ```
 
 Crea `dbo.Asistencias`, separada de `dbo.Visitas`. Si `[rl_GymAppRuntime]` ya existe, concede `SELECT, INSERT` y deniega `UPDATE, DELETE`; re-ejecutar [scripts/Configure-SqlLeastPrivilege.sql](../scripts/Configure-SqlLeastPrivilege.sql) es idempotente. La ventana anti-duplicado se ajusta con `AsistenciaVentanaMinutos` en `Sistema_Gimnasio/App.config` (5 minutos por defecto). El día del gimnasio lo define `ZonaHorariaGimnasio`, con un identificador de zona de Windows; si se deja vacío, se usa la hora local del servidor SQL. Configure la misma zona horaria y NTP en el servidor SQL y en todos los puestos, o fije el mismo `ZonaHorariaGimnasio` en cada puesto ([Docs/OPERATIONS.md §6.6](OPERATIONS.md)). Regla de acceso, ventana y flujo manual: [Docs/ASISTENCIA.md](ASISTENCIA.md). Contingencia ante SQL caído: [Docs/OPERATIONS.md §6](OPERATIONS.md).
+
+Después aplique [database/migrations/006_asistencia_endurecida.sql](../database/migrations/006_asistencia_endurecida.sql) (sesiones de operador en el servidor y carga de contingencia con transacción propia) y, una vez, fije como DBA la zona del gimnasio en el servidor con el mismo valor que `ZonaHorariaGimnasio`:
+
+```powershell
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/006_asistencia_endurecida.sql"
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -Q "EXEC dbo.usp_Configuracion_FijarZonaHoraria @Zona = N'Central Standard Time (Mexico)';"
+```
+
+Detalle en [Docs/ASISTENCIA.md §7](ASISTENCIA.md).

@@ -138,6 +138,8 @@ try {
     $mig002Path = Join-Path $RepoRoot "database\migrations\002_operadores_auditoria.sql"
     $mig003Path = Join-Path $RepoRoot "database\migrations\003_cobro_idempotente.sql"
     $mig004Path = Join-Path $RepoRoot "database\migrations\004_asistencia.sql"
+    $mig006Path = Join-Path $RepoRoot "database\migrations\006_asistencia_endurecida.sql"
+    $fingerprintMgrPath = Join-Path $RepoRoot "BiometricApp\BiometricApp\BiometricApp\FingerprintManager.cs"
     $leastPrivPath = Join-Path $RepoRoot "scripts\Configure-SqlLeastPrivilege.sql"
     $asistenciaPath = Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core\Asistencia.cs"
     $coreCsprojPath = Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core\Gym_System.Core.csproj"
@@ -156,6 +158,7 @@ try {
 
     foreach ($fileInfo in @(
         @{ Label = "database/migrations/004_asistencia.sql"; Path = $mig004Path },
+        @{ Label = "database/migrations/006_asistencia_endurecida.sql"; Path = $mig006Path },
         @{ Label = "database/SistemaGimnasio.sql"; Path = $schemaPath },
         @{ Label = "scripts/Configure-SqlLeastPrivilege.sql"; Path = $leastPrivPath },
         @{ Label = "Gym_System.Core/Asistencia.cs"; Path = $asistenciaPath },
@@ -181,6 +184,8 @@ try {
     $mig002Text = Get-Content -LiteralPath $mig002Path -Raw -Encoding UTF8
     $mig003Text = Get-Content -LiteralPath $mig003Path -Raw -Encoding UTF8
     $mig004Text = Get-Content -LiteralPath $mig004Path -Raw -Encoding UTF8
+    $mig006Text = Get-Content -LiteralPath $mig006Path -Raw -Encoding UTF8
+    $fingerprintMgrText = Get-Content -LiteralPath $fingerprintMgrPath -Raw -Encoding UTF8
     $leastPrivText = Get-Content -LiteralPath $leastPrivPath -Raw -Encoding UTF8
     $asistenciaText = Get-Content -LiteralPath $asistenciaPath -Raw -Encoding UTF8
     $coreCsprojText = Get-Content -LiteralPath $coreCsprojPath -Raw -Encoding UTF8
@@ -287,7 +292,7 @@ try {
         ($asistenciaText -match 'FechaUtcDeclarada\.Value\s*>\s*ahoraUtc') -and
         (-not ($asistenciaText -match 'AddMinutes\(1\)')) -and
         (-not ($asistenciaText -match 'ahoraServidorLocal\s*-\s*ahoraUtc')) -and
-        ($asistenciaText -match 'VigenciaHistorica\.CubreFecha\s*\(\s*LeerHistorialPagos') -and
+        ($asistenciaText -match 'VigenciaHistorica\.Evaluar\s*\(\s*LeerHistorialPagos') -and
         ($asistenciaText -match 'requiereRevision\s*=\s*true') -and
         ($schemaText -match 'RequiereRevision\s+BIT\s+NOT\s+NULL') -and
         ($mig004Text -match "UPDATE\s+dbo\.Asistencias\s+SET\s+FechaRegistroUtc\s*=\s*FechaUtc")
@@ -357,6 +362,38 @@ try {
         ($accesoXamlText -match 'x:Name="btnRegistrarManual"') -and
         ($accesoCsText -match 'verificador\.HuellaVerificada\s*-=\s*Verificador_HuellaVerificada')
     ) "La vigencia ya no se toma de la caché biométrica; la UI consulta Core fuera del hilo de UI"
+
+    Assert-Check "Migración 006 (#39): procedimiento de contingencia con transacción propia o punto de guardado y XACT_ABORT" (
+        ($mig006Text -match "CREATE\s+OR\s+ALTER\s+PROCEDURE\s+dbo\.usp_Asistencia_RegistrarContingencia[\s\S]*?SET\s+XACT_ABORT\s+ON[\s\S]*?@@TRANCOUNT\s*=\s*0[\s\S]*?BEGIN\s+TRANSACTION[\s\S]*?SAVE\s+TRANSACTION\s+sp_AsistenciaContingencia[\s\S]*?INSERT\s+INTO\s+dbo\.Asistencias[\s\S]*?INSERT\s+INTO\s+dbo\.AuditoriaOperaciones[\s\S]*?COMMIT\s+TRANSACTION[\s\S]*?ROLLBACK\s+TRANSACTION\s+sp_AsistenciaContingencia") -and
+        ($schemaText -match "SAVE\s+TRANSACTION\s+sp_AsistenciaContingencia") -and
+        ($mig004Text -match "IF\s+OBJECT_ID\s*\(\s*N'dbo\.SesionesOperador'\s*,\s*N'U'\s*\)\s+IS\s+NULL\s+EXEC\s+sp_executesql\s+N'CREATE\s+OR\s+ALTER\s+PROCEDURE\s+dbo\.usp_Asistencia_RegistrarContingencia")
+    ) "La entrada y su auditoría se confirman juntas también en autocommit; reejecutar la 004 no degrada el procedimiento de la 006"
+
+    Assert-Check "Migración 006 (#39): operador por sesión del servidor y hora local derivada de la UTC en el servidor" (
+        ($mig006Text -match "CREATE\s+TABLE\s+dbo\.SesionesOperador") -and
+        ($mig006Text -match "CRYPT_GEN_RANDOM\s*\(\s*32\s*\)") -and
+        ($mig006Text -match "HASHBYTES\(''SHA2_256'',\s*@Token\)") -and
+        ($mig006Text -match "usp_Asistencia_RegistrarContingencia\s+@TokenSesion\s+VARBINARY\(32\)") -and
+        (-not ([regex]::Match($mig006Text, "PROCEDURE\s+dbo\.usp_Asistencia_RegistrarContingencia[\s\S]*?\bAS\s+BEGIN").Value -match "@OperadorId|@FechaHora\s+DATETIME2|@InicioLocal|@FinLocal")) -and
+        ($mig006Text -match "AT\s+TIME\s+ZONE\s+@Zona") -and
+        ($mig006Text -match "DENY\s+SELECT,\s*INSERT,\s*UPDATE,\s*DELETE\s+ON\s+dbo\.SesionesOperador\s+TO\s+\[rl_GymAppRuntime\]") -and
+        ($leastPrivText -match "DENY\s+SELECT,\s*INSERT,\s*UPDATE,\s*DELETE\s+ON\s+dbo\.SesionesOperador\s+TO\s+\[rl_GymAppRuntime\]") -and
+        ($leastPrivText -match "GRANT\s+EXECUTE\s+ON\s+dbo\.usp_SesionOperador_Abrir") -and
+        ($schemaText -match "CREATE\s+TABLE\s+dbo\.SesionesOperador") -and
+        ($schemaText -match "CREATE\s+TABLE\s+dbo\.ConfiguracionGimnasio") -and
+        ($asistenciaText -match '"@TokenSesion",\s*SqlDbType\.VarBinary,\s*32') -and
+        (-not ([regex]::Match($asistenciaText, 'private static void RegistrarContingenciaEnServidor[\s\S]*?cmd\.ExecuteNonQuery').Value -match '"@OperadorId"|"@FechaHora"|"@InicioLocal"|"@FinLocal"'))
+    ) "El procedimiento no recibe Id de operador ni hora local; SesionesOperador inaccesible para la app salvo por procedimiento"
+
+    Assert-Check "UI (#39): toda captura descartada (incompleta o sin características) invalida la decisión pendiente" (
+        ($fingerprintMgrText -match 'event\s+EventHandler<string>\s+CapturaDescartada') -and
+        ($fingerprintMgrText -match 'captureResult\s*==\s*null\)\s*\{\s*NotificarCapturaDescartada') -and
+        ($fingerprintMgrText -match 'ResultCode\s*!=\s*Constants\.ResultCode\.DP_SUCCESS\)\s*\{[\s\S]{0,300}NotificarCapturaDescartada') -and
+        ($fingerprintMgrText -match 'conversionResult\.Data\s*==\s*null\)\s*\{\s*NotificarCapturaDescartada') -and
+        ($ucVerifyText -match 'CapturaDescartada\s*\+=\s*OnCapturaDescartada') -and
+        ($ucVerifyText -match 'CapturaDescartada\s*-=\s*OnCapturaDescartada') -and
+        ($ucVerifyText -match 'OnCapturaDescartada[\s\S]{0,500}NotificarLecturaNoIdentificada')
+    ) "FingerprintManager notifica las capturas descartadas y UCVerifyFingerprint las reenvía como lectura no identificada"
 
     Assert-Check "Docs: contingencia SQL caído y decisiones documentadas" (
         ($operationsText -match 'Contingencia') -and
@@ -753,6 +790,66 @@ namespace Gym_System.Tests
                         throw new Exception("Sin pagos no puede haber vigencia histórica.");
                 });
 
+                Ejecutar(resultados, "Vigencia histórica (#39): se reconstruye en el orden real de aplicación (id); un pago fechado antes pero registrado después deja la fecha «a revisar»", () =>
+                {
+                    DateTime i, f;
+                    // Orden real: id 1 cobrado el 10/09 (10/09 - 10/10); id 2, registrado después pero fechado el 01/06.
+                    // Por fecha parecería que el 15/06 estaba cubierto (01/06 - 01/07), pero esa vigencia nunca se aplicó:
+                    // al registrarse, el pago del 01/06 extendió el periodo vigente (10/09 - 10/11).
+                    List<PagoVigenciaHistorico> desordenados = new List<PagoVigenciaHistorico>
+                    {
+                        new PagoVigenciaHistorico { Id = 2, Fecha = new DateTime(2026, 6, 1), Duracion = 1, UnidadDuracion = "Meses" },
+                        new PagoVigenciaHistorico { Id = 1, Fecha = new DateTime(2026, 9, 10), Duracion = 1, UnidadDuracion = "Meses" }
+                    };
+                    ResultadoVigenciaHistorica r = VigenciaHistorica.Evaluar(desordenados, new DateTime(2026, 6, 15, 10, 0, 0), out i, out f);
+                    if (r != ResultadoVigenciaHistorica.Inconsistente)
+                        throw new Exception("Un pago fechado antes pero registrado después no se marcó inconsistente: " + r + " (" + i + " - " + f + ").");
+                    if (VigenciaHistorica.CubreFecha(desordenados, new DateTime(2026, 6, 15, 10, 0, 0), out i, out f))
+                        throw new Exception("CubreFecha confirmó una vigencia que nunca se aplicó.");
+
+                    // Mismo historial en orden de aplicación coherente: sí cubre.
+                    List<PagoVigenciaHistorico> ordenados = new List<PagoVigenciaHistorico>
+                    {
+                        new PagoVigenciaHistorico { Id = 2, Fecha = new DateTime(2026, 9, 10), Duracion = 1, UnidadDuracion = "Meses" },
+                        new PagoVigenciaHistorico { Id = 1, Fecha = new DateTime(2026, 6, 1), Duracion = 1, UnidadDuracion = "Meses" }
+                    };
+                    if (VigenciaHistorica.Evaluar(ordenados, new DateTime(2026, 6, 15), out i, out f) != ResultadoVigenciaHistorica.Cubre || i != new DateTime(2026, 6, 1))
+                        throw new Exception("El historial coherente no cubrió el 15/06.");
+                });
+
+                Ejecutar(resultados, "Cambio de horario (#39): caída de la 1.ª 01:50 a la 2.ª 01:10 se valida en UTC tras convertir con la ocurrencia indicada", () =>
+                {
+                    TimeZoneInfo pst = TimeZoneInfo.FindSystemTimeZoneById("Pacific Standard Time");
+                    RepositorioFalso repo = new RepositorioFalso { Comportamiento = s => new ResultadoAcceso { Decision = DecisionAcceso.Evaluar(Socio(null, new DateTime(2026, 12, 1)), s.FechaHoraDeclarada.Value), Origen = s.Origen, AsistenciaRegistrada = true } };
+                    ServicioAsistencia svc = new ServicioAsistencia(repo, TimeSpan.FromMinutes(5), pst);
+                    OperadorAutenticado opAdminMem = new OperadorAutenticado(1L, "admin.mem", "Admin Memoria", RolOperador.Admin, reloj);
+                    Autorizacion.ConfigurarValidadorOperador(id => new OperadorResumen(id, "admin.mem", "Admin Memoria", RolOperador.Admin, true, false, reloj));
+                    try
+                    {
+                        using (SesionOperador.UsarContextoTemporal(opAdminMem, reloj))
+                        {
+                            // 2026-11-01: 01:50 PDT (1.ª) = 08:50Z; 01:10 PST (2.ª) = 09:10Z. En hora local 01:10 < 01:50, en UTC es posterior.
+                            DateTime ini = new DateTime(2026, 11, 1, 1, 50, 0), fin = new DateTime(2026, 11, 1, 1, 10, 0);
+                            svc.RegistrarCargaContingencia(10, new DateTime(2026, 11, 1, 1, 5, 0), ini, fin, "Hoja de contingencia 8, línea 1",
+                                DesambiguacionHora.SegundaOcurrencia, DesambiguacionHora.PrimeraOcurrencia, DesambiguacionHora.SegundaOcurrencia);
+                            SolicitudAsistencia u = repo.Ultima;
+                            if (u == null || u.InicioCaidaUtc != new DateTime(2026, 11, 1, 8, 50, 0) || u.FinCaidaUtc != new DateTime(2026, 11, 1, 9, 10, 0) || u.FechaUtcDeclarada != new DateTime(2026, 11, 1, 9, 5, 0))
+                                throw new Exception("La caída válida durante el atraso del reloj no llegó con los UTC correctos.");
+                            // Por defecto (interpretación más amplia de los extremos) también es válida.
+                            svc.RegistrarCargaContingencia(10, new DateTime(2026, 11, 1, 1, 55, 0), ini, fin, "Hoja de contingencia 8, línea 2", DesambiguacionHora.PrimeraOcurrencia);
+                            if (repo.Llamadas != 2) throw new Exception("La carga con los extremos por defecto no llegó al repositorio.");
+                            // Al revés (de la 2.ª 01:10 a la 1.ª 01:50) el fin es anterior en UTC: se rechaza.
+                            AssertLanza<ArgumentException>(() => svc.RegistrarCargaContingencia(10, new DateTime(2026, 11, 1, 1, 30, 0), fin, ini, "Hoja de contingencia 8, línea 3",
+                                DesambiguacionHora.PrimeraOcurrencia, DesambiguacionHora.SegundaOcurrencia, DesambiguacionHora.PrimeraOcurrencia));
+                            if (repo.Llamadas != 2) throw new Exception("Una caída con fin anterior al inicio en UTC llegó al repositorio.");
+                        }
+                    }
+                    finally
+                    {
+                        Autorizacion.ConfigurarValidadorOperador(id => new OperadorResumen(id, "recep.mem", "Recepcion Memoria", RolOperador.Recepcion, true, false, reloj));
+                    }
+                });
+
                 Ejecutar(resultados, "Decisión: DatosNoDisponibles nunca admite y remite a la contingencia", () =>
                 {
                     DecisionAcceso d = DecisionAcceso.CrearDatosNoDisponibles(5, new TimeoutException("sin respuesta"));
@@ -949,8 +1046,16 @@ namespace Gym_System.Tests
                 ? new OperadorResumen(id, "recep.sql.asis", "Recepcion SQL Asistencia", RolOperador.Recepcion, true, false, relojUtc)
                 : new OperadorResumen(id, "admin.sql.asis", "Admin SQL Asistencia", RolOperador.Admin, true, false, relojUtc));
 
-            OperadorAutenticado opAdmin = new OperadorAutenticado(adminOperadorId, "admin.sql.asis", "Admin SQL Asistencia", RolOperador.Admin, relojUtc);
-            OperadorAutenticado opRecep = new OperadorAutenticado(recepcionOperadorId, "recep.sql.asis", "Recepcion SQL Asistencia", RolOperador.Recepcion, relojUtc);
+            // Zona del gimnasio fijada por el DBA (dbo.ConfiguracionGimnasio): la misma que usa el puesto de contingencia.
+            Ejecutar(adminCs, "EXEC dbo.usp_Configuracion_FijarZonaHoraria @Zona = N'" + ZonaDelServidor(adminCs).Id.Replace("'", "''") + "';");
+            // Sesiones emitidas por el servidor (migración 006): la identidad de la contingencia sale del token, no del Id.
+            Operadores_conexion operadoresSql = new Operadores_conexion(adminCs);
+            byte[] tokenAdmin = operadoresSql.AbrirSesionServidor("admin.sql.asis", "HASH_ASIS_TEST");
+            byte[] tokenRecep = operadoresSql.AbrirSesionServidor("recep.sql.asis", "HASH_RECEP_ASIS");
+            if (tokenAdmin == null || tokenAdmin.Length != 32 || tokenRecep == null || tokenRecep.Length != 32)
+                throw new Exception("usp_SesionOperador_Abrir no devolvió tokens de 32 bytes.");
+            OperadorAutenticado opAdmin = new OperadorAutenticado(adminOperadorId, "admin.sql.asis", "Admin SQL Asistencia", RolOperador.Admin, relojUtc, false, tokenAdmin);
+            OperadorAutenticado opRecep = new OperadorAutenticado(recepcionOperadorId, "recep.sql.asis", "Recepcion SQL Asistencia", RolOperador.Recepcion, relojUtc, false, tokenRecep);
 
             // Puesto A: recepción con el login restringido (o EXECUTE AS USER sobre rl_GymAppRuntime en LocalDB).
             ServicioAsistencia puestoA = CrearServicioRuntime(runtimeCs, impersonarUsuario, TimeSpan.FromMinutes(5));
@@ -1405,6 +1510,105 @@ namespace Gym_System.Tests
                     if (fila != 1 || audit != 1) throw new Exception("Fila a revisar=" + fila + ", auditoría=" + audit);
                 });
 
+                Ejecutar(resultados, "SQL (#39): Id de un admin con la sesión de servidor de recepción se rechaza (50097) y no deja filas ni auditoría", () =>
+                {
+                    long id = IdSocio(adminCs, "Socio Identidad");
+                    DateTime ahora = DateTime.MinValue;
+                    using (SqlConnection conn = new SqlConnection(adminCs))
+                    {
+                        conn.Open();
+                        using (SqlCommand cmd = new SqlCommand("SELECT SYSDATETIME();", conn)) ahora = (DateTime)cmd.ExecuteScalar();
+                    }
+                    DateTime h = new DateTime(ahora.Year, ahora.Month, ahora.Day, ahora.Hour, ahora.Minute, 0).AddHours(-2);
+                    long auditAntes = Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'ASISTENCIA_CONTINGENCIA';");
+
+                    // El puesto declara ser el admin (Id y rol), pero la sesión del servidor es la de recepción.
+                    OperadorAutenticado suplantado = new OperadorAutenticado(adminOperadorId, "admin.sql.asis", "Admin SQL Asistencia", RolOperador.Admin, relojUtc, false, tokenRecep);
+                    OperadorAutenticado sinSesion = new OperadorAutenticado(adminOperadorId, "admin.sql.asis", "Admin SQL Asistencia", RolOperador.Admin, relojUtc);
+                    foreach (OperadorAutenticado op in new[] { suplantado, sinSesion })
+                    {
+                        using (SesionOperador.UsarContextoTemporal(op, relojUtc))
+                        {
+                            AssertLanza<AutorizacionException>(() => puestoCont.RegistrarCargaContingencia(id, h, h.AddHours(-1), h.AddHours(1), "Hoja de contingencia 9, línea 1"));
+                        }
+                    }
+                    if (ContarAsistencias(adminCs, id) != 0) throw new Exception("La sesión de recepción registró una entrada atribuida al admin.");
+                    if (Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'ASISTENCIA_CONTINGENCIA';") != auditAntes)
+                        throw new Exception("El intento rechazado dejó auditoría de contingencia.");
+
+                    // Con la sesión del admin sí se registra, atribuida al operador del token.
+                    using (SesionOperador.UsarContextoTemporal(opAdmin, relojUtc))
+                    {
+                        ResultadoAcceso r = puestoCont.RegistrarCargaContingencia(id, h, h.AddHours(-1), h.AddHours(1), "Hoja de contingencia 9, línea 2");
+                        if (!r.AsistenciaRegistrada || r.FechaHoraServidor != h)
+                            throw new Exception("Con la sesión del admin no se registró la entrada (o la hora devuelta no es la declarada): " + r.Decision.Estado + " " + r.FechaHoraServidor);
+                    }
+                    if (Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.Asistencias WHERE IdMiembro = " + id + " AND OperadorId = " + adminOperadorId + " AND OperadorUsuario = N'admin.sql.asis';") != 1)
+                        throw new Exception("La entrada no quedó atribuida al operador del token.");
+
+                    // Tras cerrar la sesión en el servidor, el mismo token deja de valer.
+                    byte[] tokenEfimero = operadoresSql.AbrirSesionServidor("admin.sql.asis", "HASH_ASIS_TEST");
+                    operadoresSql.CerrarSesionServidor(tokenEfimero);
+                    using (SesionOperador.UsarContextoTemporal(new OperadorAutenticado(adminOperadorId, "admin.sql.asis", "Admin SQL Asistencia", RolOperador.Admin, relojUtc, false, tokenEfimero), relojUtc))
+                    {
+                        AssertLanza<AutorizacionException>(() => puestoCont.RegistrarCargaContingencia(id, h.AddMinutes(-30), h.AddHours(-1), h.AddHours(1), "Hoja de contingencia 9, línea 3"));
+                    }
+                    if (ContarAsistencias(adminCs, id) != 1) throw new Exception("Una sesión cerrada registró una entrada.");
+                });
+
+                Ejecutar(resultados, "SQL (#39): entrada en el pasado con fin de caída futuro se rechaza (no se mezcla con la hora futura)", () =>
+                {
+                    long id = IdSocio(adminCs, "Socio Identidad");
+                    long antes = ContarAsistencias(adminCs, id);
+                    DateTime ahora = DateTime.MinValue;
+                    using (SqlConnection conn = new SqlConnection(adminCs))
+                    {
+                        conn.Open();
+                        using (SqlCommand cmd = new SqlCommand("SELECT SYSDATETIME();", conn)) ahora = (DateTime)cmd.ExecuteScalar();
+                    }
+                    DateTime baseMin = new DateTime(ahora.Year, ahora.Month, ahora.Day, ahora.Hour, ahora.Minute, 0);
+                    using (SesionOperador.UsarContextoTemporal(opAdmin, relojUtc))
+                    {
+                        try
+                        {
+                            puestoCont.RegistrarCargaContingencia(id, baseMin.AddHours(-3), baseMin.AddHours(-4), baseMin.AddMinutes(30), "Hoja con fin de caída futuro");
+                            throw new Exception("Una caída con fin futuro se aceptó.");
+                        }
+                        catch (ArgumentException ex)
+                        {
+                            if (ex.ParamName != "finCaida") throw new Exception("Se rechazó por otra causa (" + ex.ParamName + "): " + ex.Message);
+                        }
+                    }
+                    if (ContarAsistencias(adminCs, id) != antes) throw new Exception("La caída con fin futuro dejó una entrada.");
+                });
+
+                Ejecutar(resultados, "SQL (#39): un pago fechado antes pero registrado después no confirma la vigencia: la entrada queda «a revisar»", () =>
+                {
+                    long id = IdSocio(adminCs, "Socio Orden Pagos");
+                    long idPlan = Escalar(adminCs, "SELECT TOP 1 id FROM dbo.Membresias WHERE nombre = N'Plan Mensual Base';");
+                    DateTime hoy = DateTime.MinValue;
+                    using (SqlConnection conn = new SqlConnection(adminCs))
+                    {
+                        conn.Open();
+                        using (SqlCommand cmd = new SqlCommand("SELECT CAST(CAST(SYSDATETIME() AS DATE) AS DATETIME);", conn)) hoy = (DateTime)cmd.ExecuteScalar();
+                    }
+                    using (SesionOperador.UsarContextoTemporal(opAdmin, relojUtc))
+                    {
+                        Miembro_Conexion caja = new Miembro_Conexion(adminCs);
+                        // Primero se cobra hoy; DESPUÉS se registra un pago fechado hace 40 días. Ordenado por fecha, el pago
+                        // antiguo «cubriría» hace 15 días, pero al aplicarse solo extendió el periodo que empieza hoy.
+                        if (!caja.RegistrarPagoIdempotente(new SolicitudCobro(id, idPlan, CobroReferencia.GenerarNueva(), hoy.AddHours(9), null)).Exitoso ||
+                            !caja.RegistrarPagoIdempotente(new SolicitudCobro(id, idPlan, CobroReferencia.GenerarNueva(), hoy.AddDays(-40).AddHours(10), null)).Exitoso)
+                            throw new Exception("No se pudieron registrar los pagos del escenario.");
+                        DateTime declarada = hoy.AddDays(-15).AddHours(10);
+                        ResultadoAcceso r = puestoCont.RegistrarCargaContingencia(id, declarada, declarada.AddHours(-2), declarada.AddHours(2), "Hoja de contingencia 3, línea 3");
+                        if (!r.AsistenciaRegistrada || !r.RequiereRevision || r.Decision.PuedeAdmitir)
+                            throw new Exception("Se esperaba entrada «a revisar» (orden de pagos inconsistente): registrada=" + r.AsistenciaRegistrada + ", revisar=" + r.RequiereRevision + ", " + r.Decision.Estado + " " + r.Decision.Motivo);
+                    }
+                    if (Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.Asistencias WHERE IdMiembro = " + id + " AND Origen = N'CONTINGENCIA' AND RequiereRevision = 1;") != 1)
+                        throw new Exception("No quedó la entrada marcada a revisar.");
+                });
+
                 Ejecutar(resultados, "SQL: entrada manual sin sesión no toca SQL (AutorizacionException) y no deja filas", () =>
                 {
                     SesionOperador.Cerrar();
@@ -1648,6 +1852,57 @@ namespace Gym_System.Tests
         Assert-Check "Compilación en fresco de BiometricApp/BiometricCache.cs (caché real para la prueba OFFLINE)" $false "Falta csc.exe o libs/DPUruNet.dll"
     }
 
+    # Captura descartada (#39): FingerprintManager -> UCVerifyFingerprint -> LecturaNoIdentificada -> coordinador de la vista.
+    if ($cscExe -and (Test-Path -LiteralPath $dpurunetDllPath) -and ($null -ne $compiledAssembly)) {
+        $bioUiTemp = Join-Path ([System.IO.Path]::GetTempPath()) ("AsistenciaBioUi_" + [System.Guid]::NewGuid().ToString("N"))
+        New-Item -ItemType Directory -Path $bioUiTemp -Force | Out-Null
+        $bioUiDll = Join-Path $bioUiTemp "AsistenciaBioUi.dll"
+        $bioDir = Join-Path $RepoRoot "BiometricApp\BiometricApp\BiometricApp"
+        try {
+            $bioUiArgs = @("/nologo", "/target:library", "/langversion:7.3", "/out:$bioUiDll", "/reference:$dpurunetDllPath", "/r:System.dll", "/r:System.Core.dll", "/r:System.Data.dll", "/r:System.Configuration.dll", "/r:System.Drawing.dll", "/r:System.Windows.Forms.dll",
+                (Join-Path $bioDir "BiometricCache.cs"), (Join-Path $bioDir "FingerprintManager.cs"), (Join-Path $bioDir "UCVerifyFingerprint.cs"), (Join-Path $bioDir "UCVerifyFingerprint.Designer.cs"),
+                (Join-Path $bioDir "frmDBEnrollment.cs"), (Join-Path $bioDir "frmDBEnrollment.Designer.cs"))
+            $bioUiOut = & $cscExe @bioUiArgs 2>&1
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $bioUiDll)) {
+                Assert-Check "UI (#39): captura descartada llega al coordinador" $false "Error compilando BiometricApp: $($bioUiOut -join '; ')"
+            } else {
+                [void][System.Reflection.Assembly]::LoadFrom($dpurunetDllPath)
+                $bioUiAsm = [System.Reflection.Assembly]::Load([System.IO.File]::ReadAllBytes($bioUiDll))
+                $mgrType = $bioUiAsm.GetType("BiometricApp.FingerprintManager")
+                $ucType = $bioUiAsm.GetType("BiometricApp.UCVerifyFingerprint")
+                $coordType = $compiledAssembly.GetType("Gym_System.Core.CoordinadorSolicitudesAcceso")
+                $mgr = $mgrType.GetProperty("Instance", [System.Reflection.BindingFlags]'Public,Static').GetValue($null)
+                $uc = [Activator]::CreateInstance($ucType)
+                $script:coordAcceso = [Activator]::CreateInstance($coordType)
+                $script:panelAcceso = New-Object System.Collections.Generic.List[string]
+                try {
+                    # Suscripciones reales: el manejador privado de UCVerifyFingerprint al evento del manager, y la vista
+                    # de acceso (como Verificador_LecturaNoIdentificada) a LecturaNoIdentificada.
+                    $handlerUc = [Delegate]::CreateDelegate([EventHandler[string]], $uc, $ucType.GetMethod("OnCapturaDescartada", [System.Reflection.BindingFlags]'NonPublic,Instance'))
+                    $mgrType.GetEvent("CapturaDescartada").AddEventHandler($mgr, $handlerUc)
+                    $ucType.GetEvent("LecturaNoIdentificada").AddEventHandler($uc, [EventHandler[string]]{
+                        param($s, $motivo)
+                        [void]$script:coordAcceso.Iniciar()
+                        $script:panelAcceso.Add("NO ADMITIR: no identificado (" + $motivo + ")")
+                    })
+
+                    $sAna = $script:coordAcceso.Iniciar()   # huella de Ana: consulta SQL en curso (ADMITIR pendiente)
+                    $mgr.SimularCapturaDescartada("Captura incompleta (DP_QUALITY_SCANNER_FAILURE). Vuelva a colocar el dedo.")
+                    $anaPublicada = $script:coordAcceso.PublicarSiVigente($sAna, [Action]{ $script:panelAcceso.Add("ADMITIR") })
+                    $okDescartada = (-not $anaPublicada) -and ($script:panelAcceso.Count -eq 1) -and ($script:panelAcceso[0] -like "NO ADMITIR: no identificado*")
+                    Assert-Check "UI (#39): una captura descartada llega al coordinador, invalida el ADMITIR pendiente de la persona anterior y deja el panel en «no identificado»" $okDescartada "Publicada tardía=$anaPublicada; panel=$($script:panelAcceso -join ' | ')"
+                } finally {
+                    try { $uc.Dispose() } catch { }
+                    try { $mgrType.GetMethod("ResetearParaPruebas", [System.Reflection.BindingFlags]'Public,Static').Invoke($null, @()) } catch { }
+                }
+            }
+        } finally {
+            Remove-Item -LiteralPath $bioUiTemp -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    } else {
+        Assert-Check "UI (#39): captura descartada llega al coordinador" $false "Falta csc.exe, libs/DPUruNet.dll o el ensamblado de Core"
+    }
+
     # ---------------------------------------------------------
     # Sección 3: SQL Server en vivo
     # ---------------------------------------------------------
@@ -1797,6 +2052,32 @@ SELECT CASE WHEN OBJECT_ID(N'dbo.Asistencias', N'U') IS NOT NULL AND (
 ) = 4 THEN 1 ELSE 0 END;
 "@) -eq 1)
                 Assert-Check "SQL: migración 004 (2 ejecuciones) sobre esquema completo concede SELECT/INSERT y DENY UPDATE/DELETE al rol existente" $permOk "Idempotente y con permisos append-only"
+
+                # Una versión previa de la 004 asignó la hora de la migración (2026-12-01 12:00) a FechaRegistroUtc de filas antiguas.
+                [void](Invoke-SqlScalar -Connection $cleanConn -Sql @"
+SET NOCOUNT ON;
+DECLARE @op BIGINT = (SELECT TOP 1 id FROM dbo.Operadores);
+UPDATE dbo.Asistencias SET FechaRegistroUtc = '2026-12-01T12:00:00' WHERE NombreSocioHistorico = N'Entrada previa';
+INSERT INTO dbo.Asistencias (FechaHora, FechaUtc, Origen, OperadorId, OperadorUsuario, Motivo, NombreSocioHistorico, FechaRegistroUtc)
+VALUES ('2026-11-01T03:00:00', '2026-11-01T09:00:00', N'CONTINGENCIA', @op, N'admin.upg', N'Hoja de contingencia 7', N'Contingencia Auditada', '2026-12-01T12:00:00');
+DECLARE @idAud BIGINT = SCOPE_IDENTITY();
+INSERT INTO dbo.AuditoriaOperaciones (fechaUtc, operadorId, operadorUsuario, operadorRol, categoria, operacion, entidad, entidadId, motivo, detalle, resultado, trimestre)
+VALUES ('2026-11-02T08:00:05', @op, N'admin.upg', N'admin', N'ACCESO', N'ASISTENCIA_CONTINGENCIA', N'Asistencia', @idAud, N'Hoja de contingencia 7', N'SocioId=1; Decision=Admitir; Resultado=REGISTRADA; Revision=NO', N'EXITOSO', '2026-Q4');
+INSERT INTO dbo.Asistencias (FechaHora, FechaUtc, Origen, OperadorId, OperadorUsuario, Motivo, NombreSocioHistorico, FechaRegistroUtc)
+VALUES ('2026-11-01T04:00:00', '2026-11-01T10:00:00', N'CONTINGENCIA', @op, N'admin.upg', N'Hoja de contingencia 8', N'Contingencia Sin Auditoria', '2026-12-01T12:00:00');
+SELECT 1;
+"@)
+                Invoke-SqlBatches -Connection $cleanConn -SqlScript $mig006Text
+                Invoke-SqlBatches -Connection $cleanConn -SqlScript $mig006Text
+                $repOk = ([int](Invoke-SqlScalar -Connection $cleanConn -Sql @"
+SELECT CASE WHEN
+    EXISTS (SELECT 1 FROM dbo.Asistencias WHERE NombreSocioHistorico = N'Entrada previa' AND FechaRegistroUtc = '2026-11-01T10:00:00')
+    AND EXISTS (SELECT 1 FROM dbo.Asistencias WHERE NombreSocioHistorico = N'Contingencia Auditada' AND FechaRegistroUtc = '2026-11-02T08:00:05')
+    AND EXISTS (SELECT 1 FROM dbo.Asistencias WHERE NombreSocioHistorico = N'Contingencia Sin Auditoria' AND FechaRegistroUtc = '2026-12-01T12:00:00')
+    AND (SELECT COUNT(*) FROM dbo.Asistencias) = 4
+THEN 1 ELSE 0 END;
+"@) -eq 1)
+                Assert-Check "SQL (#39): la 006 recupera FechaRegistroUtc puesta a la hora de migración (HUELLA desde FechaUtc, CONTINGENCIA desde su auditoría) y deja intacta la CONTINGENCIA sin auditoría" $repOk "Dos ejecuciones; filas intactas"
             } finally {
                 $cleanConn.Close()
                 $cleanConn.Dispose()
@@ -1854,6 +2135,18 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Sintetico', 
                 Invoke-SqlBatches -Connection $adminConn -SqlScript $mig003Text
                 Invoke-SqlBatches -Connection $adminConn -SqlScript $mig004Text
                 Invoke-SqlBatches -Connection $adminConn -SqlScript $mig004Text
+                Invoke-SqlBatches -Connection $adminConn -SqlScript $mig006Text
+                Invoke-SqlBatches -Connection $adminConn -SqlScript $mig006Text
+                # Reejecutar la 004 después de la 006 no debe devolver el procedimiento a la versión vulnerable.
+                Invoke-SqlBatches -Connection $adminConn -SqlScript $mig004Text
+                $mig006Ok = ([int](Invoke-SqlScalar -Connection $adminConn -Sql @"
+SELECT CASE WHEN OBJECT_ID(N'dbo.SesionesOperador', N'U') IS NOT NULL AND OBJECT_ID(N'dbo.ConfiguracionGimnasio', N'U') IS NOT NULL
+    AND EXISTS (SELECT 1 FROM sys.parameters WHERE object_id = OBJECT_ID(N'dbo.usp_Asistencia_RegistrarContingencia') AND name = N'@TokenSesion')
+    AND NOT EXISTS (SELECT 1 FROM sys.parameters WHERE object_id = OBJECT_ID(N'dbo.usp_Asistencia_RegistrarContingencia') AND name IN (N'@OperadorId', N'@FechaHora', N'@InicioLocal', N'@FinLocal'))
+    AND OBJECT_ID(N'dbo.usp_SesionOperador_Abrir', N'P') IS NOT NULL AND OBJECT_ID(N'dbo.usp_SesionOperador_Cerrar', N'P') IS NOT NULL
+THEN 1 ELSE 0 END;
+"@) -eq 1)
+                Assert-Check "SQL (#39): 006 dos veces y la 004 reejecutada después dejan el procedimiento sin parámetros de operador ni de hora local" $mig006Ok "@TokenSesion presente; @OperadorId/@FechaHora/@InicioLocal/@FinLocal ausentes"
 
                 $migOk = ([int](Invoke-SqlScalar -Connection $adminConn -Sql "SELECT CASE WHEN OBJECT_ID(N'dbo.Asistencias', N'U') IS NOT NULL AND (SELECT COUNT(*) FROM dbo.Visitas) = 1 AND (SELECT COUNT(*) FROM sys.foreign_keys WHERE name = N'FK_Asistencias_Miembro' AND delete_referential_action = 2) = 1 THEN 1 ELSE 0 END;") -eq 1)
                 Assert-Check "SQL: base legada con 001..004 (004 dos veces) crea dbo.Asistencias sin tocar dbo.Visitas" $migOk "Migración idempotente; pases de día intactos"
@@ -1882,12 +2175,24 @@ INSERT INTO dbo.Miembros (nombre, estado, fechaRegistro, fechaInicio, fechaFin, 
     (N'Socio Contingencia', N'Activo', '2026-01-01', DATEADD(DAY, -10, @Hoy), DATEADD(DAY, 20, @Hoy), @Plan),
     (N'Socio Vencio Ayer', N'Activo', '2026-01-01', DATEADD(DAY, -31, @Hoy), DATEADD(DAY, -1, @Hoy), @Plan),
     (N'Socio Historial', N'Sin Membresía', '2026-01-01', NULL, NULL, NULL),
-    (N'Socio Sin Historial', N'Activo', '2026-01-01', DATEADD(DAY, -40, @Hoy), DATEADD(DAY, -10, @Hoy), @Plan);
+    (N'Socio Sin Historial', N'Activo', '2026-01-01', DATEADD(DAY, -40, @Hoy), DATEADD(DAY, -10, @Hoy), @Plan),
+    (N'Socio Identidad', N'Activo', '2026-01-01', DATEADD(DAY, -10, @Hoy), DATEADD(DAY, 20, @Hoy), @Plan),
+    (N'Socio Orden Pagos', N'Sin Membresía', '2026-01-01', NULL, NULL, NULL),
+    (N'Socio Autocommit', N'Activo', '2026-01-01', DATEADD(DAY, -10, @Hoy), DATEADD(DAY, 20, @Hoy), @Plan);
 SELECT 1;
 "@)
 
                 $lpRendered = $leastPrivText.Replace('$(AppSqlUser)', $runtimeLogin)
                 Invoke-SqlBatches -Connection $adminConn -SqlScript $lpRendered
+
+                # Zona del gimnasio fijada por el DBA: la que coincide con la hora local del servidor (misma regla que el arnés C#).
+                $offsetSrv = [int](Invoke-SqlScalar -Connection $adminConn -Sql "SELECT DATEDIFF(SECOND, SYSUTCDATETIME(), SYSDATETIME());")
+                $zonaSrv = $null
+                foreach ($z in @([TimeZoneInfo]::Local, [TimeZoneInfo]::Utc)) {
+                    if ([Math]::Abs($z.GetUtcOffset([DateTime]::UtcNow).TotalSeconds - $offsetSrv) -lt 90) { $zonaSrv = $z.Id; break }
+                }
+                if (-not $zonaSrv) { throw "No se encontró una zona que coincida con la hora local del servidor SQL (desfase $offsetSrv s)." }
+                [void](Invoke-SqlScalar -Connection $adminConn -Sql ("EXEC dbo.usp_Configuracion_FijarZonaHoraria @Zona = N'" + $zonaSrv.Replace("'", "''") + "'; SELECT 1;"))
 
                 $lpPermOk = ([int](Invoke-SqlScalar -Connection $adminConn -Sql @"
 SELECT CASE WHEN (
@@ -1921,43 +2226,152 @@ SELECT CASE WHEN @Denegados = 2 AND @CascadaOk = 1 THEN 1 ELSE 0 END;
                 $modoAuth = if ($isIntegratedOnly) { "EXECUTE AS USER [$runtimeLogin] (LocalDB, solo Windows)" } else { "login SQL dedicado [$runtimeLogin]" }
                 Assert-Check "SQL: el login restringido inserta asistencia, recibe 229 en UPDATE/DELETE y la baja del socio aplica SET NULL" $rawOk "Verificado con $modoAuth"
 
-                # Hueco cerrado en servidor: el rol de la app no puede crear filas CONTINGENCIA sin el procedimiento que valida y audita.
+                # Función auxiliar: ejecuta un lote con el login restringido (o EXECUTE AS USER en LocalDB) y devuelve el escalar.
+                $invokeRuntime = {
+                    param([string]$sqlRt)
+                    if (-not $isIntegratedOnly) {
+                        $c = New-Object System.Data.SqlClient.SqlConnection($runtimeDbBuilder.ConnectionString)
+                        $c.Open()
+                        try { return (Invoke-SqlScalar -Connection $c -Sql $sqlRt) } finally { $c.Close(); $c.Dispose() }
+                    } else {
+                        return (Invoke-SqlScalar -Connection $adminConn -Sql "EXECUTE AS USER = N'$runtimeLogin';`n$sqlRt`nREVERT;")
+                    }
+                }
+
+                # Hueco cerrado en servidor: el rol de la app no puede crear filas CONTINGENCIA sin el procedimiento que valida y audita,
+                # el operador sale de la sesión del servidor (no de un Id) y la hora local la deriva el servidor de la UTC.
                 $contRawSql = @"
 SET NOCOUNT ON;
 DECLARE @ok INT = 0;
-DECLARE @m BIGINT = (SELECT TOP 1 id FROM dbo.Miembros WHERE nombre = N'Socio Vigente');
-DECLARE @AuditAntes BIGINT = (SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones);
+DECLARE @m BIGINT = (SELECT TOP 1 id FROM dbo.Miembros WHERE nombre = N'Socio Autocommit');
+DECLARE @AuditAntes BIGINT = (SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'ASISTENCIA_CONTINGENCIA');
 BEGIN TRY
     INSERT INTO dbo.Asistencias (IdMiembro, FechaHora, FechaUtc, Origen, OperadorId, OperadorUsuario, Motivo, NombreSocioHistorico)
-    VALUES (@m, DATEADD(HOUR, -2, SYSDATETIME()), DATEADD(HOUR, -2, SYSUTCDATETIME()), N'CONTINGENCIA', $adminOpId, N'admin.sql.asis', N'Insert directo sin auditoria', N'Socio Vigente');
+    VALUES (@m, DATEADD(HOUR, -2, SYSDATETIME()), DATEADD(HOUR, -2, SYSUTCDATETIME()), N'CONTINGENCIA', $adminOpId, N'admin.sql.asis', N'Insert directo sin auditoria', N'Socio Autocommit');
 END TRY BEGIN CATCH IF ERROR_NUMBER() = 50099 SET @ok += 1; END CATCH;
-DECLARE @id BIGINT, @ya BIT, @fe DATETIME2(3);
+DECLARE @tA VARBINARY(32), @tR VARBINARY(32), @tX VARBINARY(32), @oid BIGINT, @rol NVARCHAR(20);
+EXEC dbo.usp_SesionOperador_Abrir @Usuario = N'admin.sql.asis', @ClaveHash = N'HASH_ASIS_TEST', @TokenSesion = @tA OUTPUT, @OperadorId = @oid OUTPUT, @Rol = @rol OUTPUT;
+IF DATALENGTH(@tA) = 32 AND @oid = $adminOpId AND @rol = N'admin' SET @ok += 1;
+EXEC dbo.usp_SesionOperador_Abrir @Usuario = N'recep.sql.asis', @ClaveHash = N'HASH_RECEP_ASIS', @TokenSesion = @tR OUTPUT, @OperadorId = @oid OUTPUT, @Rol = @rol OUTPUT;
+BEGIN TRY
+    EXEC dbo.usp_SesionOperador_Abrir @Usuario = N'admin.sql.asis', @ClaveHash = N'hash_asis_test', @TokenSesion = @tX OUTPUT, @OperadorId = @oid OUTPUT, @Rol = @rol OUTPUT;
+END TRY BEGIN CATCH IF ERROR_NUMBER() = 50080 AND @tX IS NULL SET @ok += 1; END CATCH;
+DECLARE @Zona NVARCHAR(128) = (SELECT Valor FROM dbo.ConfiguracionGimnasio WHERE Clave = N'ZonaHorariaGimnasio');
+DECLARE @OtraZona NVARCHAR(128) = CASE WHEN @Zona = N'Pacific Standard Time' THEN N'UTC' ELSE N'Pacific Standard Time' END;
+DECLARE @id BIGINT, @ya BIT, @fe DATETIME2(3), @fr DATETIME2(3);
 DECLARE @f DATETIME2(3) = DATEADD(HOUR, -2, SYSUTCDATETIME());
 DECLARE @i DATETIME2(3) = DATEADD(HOUR, -3, SYSUTCDATETIME());
 DECLARE @x DATETIME2(3) = DATEADD(HOUR, -1, SYSUTCDATETIME());
 DECLARE @fut DATETIME2(3) = DATEADD(MINUTE, 1, SYSUTCDATETIME());
+-- Sesión de recepción: rechazo aunque el puesto diga ser el admin (no hay parámetro de operador que falsear).
 BEGIN TRY
-    EXEC dbo.usp_Asistencia_RegistrarContingencia @IdMiembro = @m, @FechaHora = @f, @FechaUtc = @f, @InicioLocal = @i, @FinLocal = @x, @InicioUtc = @i, @FinUtc = @x,
-        @VentanaSegundos = 300, @OperadorId = $recepOpId, @Motivo = N'Hoja de contingencia R', @NombreSocio = N'Socio Vigente', @Decision = N'Admitir', @RequiereRevision = 0,
-        @AsistenciaId = @id OUTPUT, @YaRegistrada = @ya OUTPUT, @FechaHoraExistente = @fe OUTPUT;
+    EXEC dbo.usp_Asistencia_RegistrarContingencia @TokenSesion = @tR, @IdMiembro = @m, @FechaUtc = @f, @InicioUtc = @i, @FinUtc = @x, @ZonaHorariaPuesto = @Zona,
+        @VentanaSegundos = 300, @Motivo = N'Hoja de contingencia R', @NombreSocio = N'Socio Autocommit', @Decision = N'Admitir', @RequiereRevision = 0,
+        @AsistenciaId = @id OUTPUT, @YaRegistrada = @ya OUTPUT, @FechaHoraExistente = @fe OUTPUT, @FechaHoraRegistrada = @fr OUTPUT;
 END TRY BEGIN CATCH IF ERROR_NUMBER() = 50097 SET @ok += 1; END CATCH;
+-- Sin token: rechazo.
 BEGIN TRY
-    EXEC dbo.usp_Asistencia_RegistrarContingencia @IdMiembro = @m, @FechaHora = @fut, @FechaUtc = @fut, @InicioLocal = @i, @FinLocal = @fut, @InicioUtc = @i, @FinUtc = @fut,
-        @VentanaSegundos = 300, @OperadorId = $adminOpId, @Motivo = N'Hoja de contingencia F', @NombreSocio = N'Socio Vigente', @Decision = N'Admitir', @RequiereRevision = 0,
-        @AsistenciaId = @id OUTPUT, @YaRegistrada = @ya OUTPUT, @FechaHoraExistente = @fe OUTPUT;
+    EXEC dbo.usp_Asistencia_RegistrarContingencia @TokenSesion = NULL, @IdMiembro = @m, @FechaUtc = @f, @InicioUtc = @i, @FinUtc = @x, @ZonaHorariaPuesto = @Zona,
+        @VentanaSegundos = 300, @Motivo = N'Hoja de contingencia N', @NombreSocio = N'Socio Autocommit', @Decision = N'Admitir', @RequiereRevision = 0,
+        @AsistenciaId = @id OUTPUT, @YaRegistrada = @ya OUTPUT, @FechaHoraExistente = @fe OUTPUT, @FechaHoraRegistrada = @fr OUTPUT;
+END TRY BEGIN CATCH IF ERROR_NUMBER() = 50097 SET @ok += 1; END CATCH;
+-- Hora futura.
+BEGIN TRY
+    EXEC dbo.usp_Asistencia_RegistrarContingencia @TokenSesion = @tA, @IdMiembro = @m, @FechaUtc = @fut, @InicioUtc = @i, @FinUtc = @fut, @ZonaHorariaPuesto = @Zona,
+        @VentanaSegundos = 300, @Motivo = N'Hoja de contingencia F', @NombreSocio = N'Socio Autocommit', @Decision = N'Admitir', @RequiereRevision = 0,
+        @AsistenciaId = @id OUTPUT, @YaRegistrada = @ya OUTPUT, @FechaHoraExistente = @fe OUTPUT, @FechaHoraRegistrada = @fr OUTPUT;
 END TRY BEGIN CATCH IF ERROR_NUMBER() = 50094 SET @ok += 1; END CATCH;
-IF NOT EXISTS (SELECT 1 FROM dbo.Asistencias WHERE Origen = N'CONTINGENCIA') AND (SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones) = @AuditAntes SET @ok += 1;
+-- Entrada en el pasado con fin de caída futuro (caso separado de la hora futura).
+BEGIN TRY
+    EXEC dbo.usp_Asistencia_RegistrarContingencia @TokenSesion = @tA, @IdMiembro = @m, @FechaUtc = @f, @InicioUtc = @i, @FinUtc = @fut, @ZonaHorariaPuesto = @Zona,
+        @VentanaSegundos = 300, @Motivo = N'Hoja de contingencia P', @NombreSocio = N'Socio Autocommit', @Decision = N'Admitir', @RequiereRevision = 0,
+        @AsistenciaId = @id OUTPUT, @YaRegistrada = @ya OUTPUT, @FechaHoraExistente = @fe OUTPUT, @FechaHoraRegistrada = @fr OUTPUT;
+END TRY BEGIN CATCH IF ERROR_NUMBER() = 50094 SET @ok += 1; END CATCH;
+-- Zona del puesto distinta de la del servidor.
+BEGIN TRY
+    EXEC dbo.usp_Asistencia_RegistrarContingencia @TokenSesion = @tA, @IdMiembro = @m, @FechaUtc = @f, @InicioUtc = @i, @FinUtc = @x, @ZonaHorariaPuesto = @OtraZona,
+        @VentanaSegundos = 300, @Motivo = N'Hoja de contingencia Z', @NombreSocio = N'Socio Autocommit', @Decision = N'Admitir', @RequiereRevision = 0,
+        @AsistenciaId = @id OUTPUT, @YaRegistrada = @ya OUTPUT, @FechaHoraExistente = @fe OUTPUT, @FechaHoraRegistrada = @fr OUTPUT;
+END TRY BEGIN CATCH IF ERROR_NUMBER() = 50089 SET @ok += 1; END CATCH;
+IF NOT EXISTS (SELECT 1 FROM dbo.Asistencias WHERE Origen = N'CONTINGENCIA')
+    AND (SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'ASISTENCIA_CONTINGENCIA') = @AuditAntes SET @ok += 1;
+-- Admin con sesión del servidor y UTC pasada: la hora local registrada la deriva el servidor (nunca futura).
+EXEC dbo.usp_Asistencia_RegistrarContingencia @TokenSesion = @tA, @IdMiembro = @m, @FechaUtc = @f, @InicioUtc = @i, @FinUtc = @x, @ZonaHorariaPuesto = @Zona,
+    @VentanaSegundos = 300, @Motivo = N'Hoja de contingencia A', @NombreSocio = N'Socio Autocommit', @Decision = N'Admitir', @RequiereRevision = 0,
+    @AsistenciaId = @id OUTPUT, @YaRegistrada = @ya OUTPUT, @FechaHoraExistente = @fe OUTPUT, @FechaHoraRegistrada = @fr OUTPUT;
+DECLARE @LocalEsperada DATETIME2(3) = CONVERT(DATETIME2(3), (CAST(@f AS DATETIMEOFFSET(3)) AT TIME ZONE @Zona));
+DECLARE @LocalAhora DATETIME2(3) = CONVERT(DATETIME2(3), (SYSDATETIMEOFFSET() AT TIME ZONE @Zona));
+IF @ya = 0 AND @fr = @LocalEsperada
+    AND EXISTS (SELECT 1 FROM dbo.Asistencias WHERE id = @id AND Origen = N'CONTINGENCIA' AND FechaUtc = @f AND FechaHora = @LocalEsperada AND FechaHora < @LocalAhora
+                AND OperadorId = $adminOpId AND OperadorUsuario = N'admin.sql.asis')
+    AND (SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'ASISTENCIA_CONTINGENCIA' AND entidadId = @id AND operadorId = $adminOpId) = 1
+    SET @ok += 1;
+EXEC dbo.usp_SesionOperador_Cerrar @TokenSesion = @tA;
+EXEC dbo.usp_SesionOperador_Cerrar @TokenSesion = @tR;
+BEGIN TRY
+    EXEC dbo.usp_Asistencia_RegistrarContingencia @TokenSesion = @tA, @IdMiembro = @m, @FechaUtc = @x, @InicioUtc = @i, @FinUtc = @x, @ZonaHorariaPuesto = @Zona,
+        @VentanaSegundos = 300, @Motivo = N'Hoja de contingencia C', @NombreSocio = N'Socio Autocommit', @Decision = N'Admitir', @RequiereRevision = 0,
+        @AsistenciaId = @id OUTPUT, @YaRegistrada = @ya OUTPUT, @FechaHoraExistente = @fe OUTPUT, @FechaHoraRegistrada = @fr OUTPUT;
+END TRY BEGIN CATCH IF ERROR_NUMBER() = 50097 SET @ok += 1; END CATCH;
 SELECT @ok;
 "@
-                $contOk = $false
-                if (-not $isIntegratedOnly) {
-                    $rtConn2 = New-Object System.Data.SqlClient.SqlConnection($runtimeDbBuilder.ConnectionString)
-                    $rtConn2.Open()
-                    try { $contOk = ([int](Invoke-SqlScalar -Connection $rtConn2 -Sql $contRawSql) -eq 4) } finally { $rtConn2.Close(); $rtConn2.Dispose() }
-                } else {
-                    $contOk = ([int](Invoke-SqlScalar -Connection $adminConn -Sql "EXECUTE AS USER = N'$runtimeLogin';`n$contRawSql`nREVERT;") -eq 4)
+                $contEsperado = 11
+                $contRes = [int](& $invokeRuntime $contRawSql)
+                Assert-Check "SQL (#39): con el login restringido, INSERT directo CONTINGENCIA falla (50099); la sesión del servidor decide el operador (recepción, sin token y sesión cerrada -> 50097; clave errónea -> 50080); hora futura, fin de caída futuro (50094) y zona distinta (50089) se rechazan; la hora local la deriva el servidor" ($contRes -eq $contEsperado) "Verificado con $modoAuth; $contRes/$contEsperado condiciones"
+
+                # Bloqueante 1: llamada directa en AUTOCOMMIT con la auditoría fallando -> no queda la asistencia.
+                [void](Invoke-SqlScalar -Connection $adminConn -Sql "ALTER TABLE dbo.AuditoriaOperaciones WITH NOCHECK ADD CONSTRAINT CK_Test39_FalloAuditoria CHECK (operacion <> N'ASISTENCIA_CONTINGENCIA'); SELECT 1;")
+                try {
+                    $autoRawSql = @"
+SET NOCOUNT ON;
+DECLARE @ok INT = 0;
+DECLARE @m BIGINT = (SELECT TOP 1 id FROM dbo.Miembros WHERE nombre = N'Socio Autocommit');
+DECLARE @antes BIGINT = (SELECT COUNT_BIG(*) FROM dbo.Asistencias WHERE IdMiembro = @m);
+DECLARE @tA VARBINARY(32), @oid BIGINT, @rol NVARCHAR(20);
+EXEC dbo.usp_SesionOperador_Abrir @Usuario = N'admin.sql.asis', @ClaveHash = N'HASH_ASIS_TEST', @TokenSesion = @tA OUTPUT, @OperadorId = @oid OUTPUT, @Rol = @rol OUTPUT;
+DECLARE @Zona NVARCHAR(128) = (SELECT Valor FROM dbo.ConfiguracionGimnasio WHERE Clave = N'ZonaHorariaGimnasio');
+DECLARE @id BIGINT, @ya BIT, @fe DATETIME2(3), @fr DATETIME2(3);
+DECLARE @f DATETIME2(3) = DATEADD(HOUR, -6, SYSUTCDATETIME());
+DECLARE @i DATETIME2(3) = DATEADD(HOUR, -8, SYSUTCDATETIME());
+DECLARE @x DATETIME2(3) = DATEADD(HOUR, -4, SYSUTCDATETIME());
+IF @@TRANCOUNT = 0 SET @ok += 1;
+BEGIN TRY
+    EXEC dbo.usp_Asistencia_RegistrarContingencia @TokenSesion = @tA, @IdMiembro = @m, @FechaUtc = @f, @InicioUtc = @i, @FinUtc = @x, @ZonaHorariaPuesto = @Zona,
+        @VentanaSegundos = 300, @Motivo = N'Hoja de contingencia autocommit', @NombreSocio = N'Socio Autocommit', @Decision = N'Admitir', @RequiereRevision = 0,
+        @AsistenciaId = @id OUTPUT, @YaRegistrada = @ya OUTPUT, @FechaHoraExistente = @fe OUTPUT, @FechaHoraRegistrada = @fr OUTPUT;
+END TRY BEGIN CATCH IF ERROR_NUMBER() = 547 SET @ok += 1; END CATCH;
+IF @@TRANCOUNT = 0 SET @ok += 1;
+IF (SELECT COUNT_BIG(*) FROM dbo.Asistencias WHERE IdMiembro = @m) = @antes SET @ok += 1;
+-- Dentro de una transacción del llamador (punto de guardado) tampoco queda nada tras revertir.
+BEGIN TRANSACTION;
+BEGIN TRY
+    EXEC dbo.usp_Asistencia_RegistrarContingencia @TokenSesion = @tA, @IdMiembro = @m, @FechaUtc = @x, @InicioUtc = @i, @FinUtc = @x, @ZonaHorariaPuesto = @Zona,
+        @VentanaSegundos = 300, @Motivo = N'Hoja de contingencia externa', @NombreSocio = N'Socio Autocommit', @Decision = N'Admitir', @RequiereRevision = 0,
+        @AsistenciaId = @id OUTPUT, @YaRegistrada = @ya OUTPUT, @FechaHoraExistente = @fe OUTPUT, @FechaHoraRegistrada = @fr OUTPUT;
+END TRY BEGIN CATCH IF ERROR_NUMBER() = 547 SET @ok += 1; END CATCH;
+IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
+IF (SELECT COUNT_BIG(*) FROM dbo.Asistencias WHERE IdMiembro = @m) = @antes SET @ok += 1;
+EXEC dbo.usp_SesionOperador_Cerrar @TokenSesion = @tA;
+SELECT @ok;
+"@
+                    $autoRes = [int](& $invokeRuntime $autoRawSql)
+                } finally {
+                    [void](Invoke-SqlScalar -Connection $adminConn -Sql "ALTER TABLE dbo.AuditoriaOperaciones DROP CONSTRAINT CK_Test39_FalloAuditoria; SELECT 1;")
                 }
-                Assert-Check "SQL: con el login restringido, el INSERT directo de una fila CONTINGENCIA falla (50099) y el procedimiento rechaza operador no admin (50097) y hora futura (50094)" $contOk "Verificado con $modoAuth; sin filas CONTINGENCIA ni auditoría parcial"
+                Assert-Check "SQL (#39): llamada directa en autocommit con el login restringido y la auditoría fallando (547) no deja la asistencia; con transacción del llamador tampoco" ($autoRes -eq 6) "Verificado con $modoAuth; $autoRes/6 condiciones"
+
+                $permRawSql = @"
+SET NOCOUNT ON;
+DECLARE @ok INT = 0;
+BEGIN TRY DECLARE @n INT = (SELECT COUNT(*) FROM dbo.SesionesOperador); END TRY BEGIN CATCH IF ERROR_NUMBER() = 229 SET @ok += 1; END CATCH;
+BEGIN TRY INSERT INTO dbo.SesionesOperador (OperadorId, TokenHash, ExpiraUtc) VALUES ($adminOpId, HASHBYTES('SHA2_256', N'falso'), DATEADD(HOUR, 1, SYSUTCDATETIME())); END TRY BEGIN CATCH IF ERROR_NUMBER() = 229 SET @ok += 1; END CATCH;
+BEGIN TRY UPDATE dbo.ConfiguracionGimnasio SET Valor = N'UTC'; END TRY BEGIN CATCH IF ERROR_NUMBER() = 229 SET @ok += 1; END CATCH;
+BEGIN TRY EXEC dbo.usp_Configuracion_FijarZonaHoraria @Zona = N'UTC'; END TRY BEGIN CATCH IF ERROR_NUMBER() = 229 SET @ok += 1; END CATCH;
+IF EXISTS (SELECT 1 FROM dbo.ConfiguracionGimnasio WHERE Clave = N'ZonaHorariaGimnasio') SET @ok += 1;
+SELECT @ok;
+"@
+                $permRes = [int](& $invokeRuntime $permRawSql)
+                Assert-Check "SQL (#39): el login restringido no lee ni escribe dbo.SesionesOperador, no cambia la zona del gimnasio (229) y solo la lee" ($permRes -eq 5) "Verificado con $modoAuth; $permRes/5 condiciones"
 
                 $execOk = ([int](Invoke-SqlScalar -Connection $adminConn -Sql "SELECT CASE WHEN EXISTS (SELECT 1 FROM sys.database_permissions WHERE major_id = OBJECT_ID(N'dbo.usp_Asistencia_RegistrarContingencia') AND grantee_principal_id = DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime') AND permission_name = N'EXECUTE' AND state = 'G') THEN 1 ELSE 0 END;") -eq 1)
                 Assert-Check "SQL: Configure-SqlLeastPrivilege.sql concede EXECUTE del procedimiento de contingencia a rl_GymAppRuntime" $execOk "GRANT EXECUTE presente"

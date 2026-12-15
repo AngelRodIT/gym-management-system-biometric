@@ -80,13 +80,31 @@ namespace Gym_System.Core
             get { return RolOperador.ObtenerEtiqueta(Rol); }
         }
 
+        /// <summary>
+        /// Token de la sesión emitida por el servidor (dbo.usp_SesionOperador_Abrir, migración 006). Los procedimientos
+        /// que atribuyen una operación al operador (p. ej. la carga de contingencia) obtienen la identidad de este token,
+        /// no de un Id declarado. Null si la base no tiene la 006 o si no se pudo abrir la sesión en el servidor.
+        /// </summary>
+        internal byte[] TokenSesionServidor
+        {
+            get { return _tokenSesionServidor == null ? null : (byte[])_tokenSesionServidor.Clone(); }
+        }
+
+        internal bool TieneSesionServidor
+        {
+            get { return _tokenSesionServidor != null; }
+        }
+
+        private readonly byte[] _tokenSesionServidor;
+
         internal OperadorAutenticado(
             long id,
             string usuario,
             string nombreCompleto,
             string rol,
             DateTime inicioSesionUtc,
-            bool requiereCambioClave = false)
+            bool requiereCambioClave = false,
+            byte[] tokenSesionServidor = null)
         {
             if (string.IsNullOrWhiteSpace(usuario))
             {
@@ -105,6 +123,13 @@ namespace Gym_System.Core
             Rol = rolNormalizado;
             InicioSesionUtc = inicioSesionUtc;
             RequiereCambioClave = requiereCambioClave;
+            _tokenSesionServidor = tokenSesionServidor == null ? null : (byte[])tokenSesionServidor.Clone();
+        }
+
+        /// <summary>Misma identidad con el token de la sesión del servidor.</summary>
+        internal OperadorAutenticado ConSesionServidor(byte[] tokenSesionServidor)
+        {
+            return new OperadorAutenticado(Id, Usuario, NombreCompleto, Rol, InicioSesionUtc, RequiereCambioClave, tokenSesionServidor);
         }
     }
 

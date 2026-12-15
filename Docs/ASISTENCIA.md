@@ -74,13 +74,16 @@ Topología supuesta: uno o varios puestos de recepción contra la misma instanci
 
 ## 6. Carga posterior de la hoja de contingencia
 
-`ServicioAsistencia.RegistrarCargaContingencia(idMiembro, horaReal, inicioCaida, finCaida, motivo, desambiguacion)` solo lo puede usar administración (`CargarAsistenciaContingencia`) y exige `ZonaHorariaGimnasio`.
+`ServicioAsistencia.RegistrarCargaContingencia(idMiembro, horaReal, inicioCaida, finCaida, motivo, desambiguacion, desambiguacionInicio, desambiguacionFin)` solo lo puede usar administración (`CargarAsistenciaContingencia`) y exige `ZonaHorariaGimnasio` en el puesto y la misma zona fijada en el servidor (migración 006).
 
-- **Hora real, sin ambigüedad.** La hora de papel se convierte a UTC con la regla de la zona en esa fecha. Una hora inexistente, cuando el reloj se adelanta, se rechaza. Una hora repetida, cuando el reloj se atrasa, exige `DesambiguacionHora.PrimeraOcurrencia` o `SegundaOcurrencia`. Para los límites de la caída se toma la interpretación más amplia.
-- **Validación.** La hora debe estar dentro de la caída y la caída debe durar 7 días como máximo. Con el instante exacto del servidor, sin tolerancia: ni la hora ni el fin pueden ser futuros, y la caída no puede tener más de 30 días.
-- **Vigencia en la fecha de la hoja.** Primero se aplica el plan actual. Si no la cubre, se reconstruyen los periodos desde `dbo.Pagos` con la misma regla del cobro (`VigenciaHistorica`). Si nada la confirma, la entrada se registra con `RequiereRevision = 1` y queda «a revisar» en la auditoría. Un socio inexistente no se registra; solo se audita el intento.
+- **Hora real, sin ambigüedad.** La hora de papel se convierte a UTC con la regla de la zona en esa fecha. Una hora inexistente, cuando el reloj se adelanta, se rechaza. Una hora repetida, cuando el reloj se atrasa, exige `DesambiguacionHora.PrimeraOcurrencia` o `SegundaOcurrencia`. Los extremos de la caída se convierten con la ocurrencia indicada (por defecto, la interpretación más amplia: primera vez para el inicio, segunda para el fin).
+- **Validación en UTC.** Todas las comparaciones se hacen después de convertir: la hora debe estar dentro de la caída y la caída debe durar 7 días como máximo. Una caída de la primera 01:50 a la segunda 01:10 del atraso del reloj es válida (08:50Z a 09:10Z en el Pacífico), aunque 01:10 parezca anterior en hora local. Con el instante exacto del servidor, sin tolerancia: ni la hora ni el fin pueden ser futuros, y la caída no puede tener más de 30 días.
+- **Vigencia en la fecha de la hoja.** Primero se aplica el plan actual. Si no la cubre, se reconstruyen los periodos desde `dbo.Pagos` con la misma regla del cobro (`VigenciaHistorica`), **en el orden real de aplicación** (`dbo.Pagos.id`; la tabla no tiene `FechaRegistroUtc`). Ordenar por fecha podría confirmar una vigencia que nunca se aplicó: si un pago fechado antes se registró después de otro, el historial es inconsistente y la entrada queda «a revisar». Si nada la confirma, la entrada se registra con `RequiereRevision = 1` y queda «a revisar» en la auditoría. Un socio inexistente no se registra; solo se audita el intento.
 - **Ventana anti-duplicado.** Se aplica alrededor de la hora declarada, así que las entradas reales de las 09:00 y las 10:00 del mismo socio se conservan las dos.
-- **Solo en servidor.** La inserción y su auditoría las hace `dbo.usp_Asistencia_RegistrarContingencia` (`WITH EXECUTE AS OWNER`), que repite las validaciones y exige un administrador activo en `dbo.Operadores`. `TR_Asistencias_ContingenciaSoloPorProcedimiento` rechaza (error 50099) cualquier `INSERT` directo de una fila `CONTINGENCIA` hecho por el rol de la aplicación.
+- **Solo en servidor.** La inserción y su auditoría las hace `dbo.usp_Asistencia_RegistrarContingencia` (`WITH EXECUTE AS OWNER`, versión de la migración 006). `TR_Asistencias_ContingenciaSoloPorProcedimiento` rechaza (error 50099) cualquier `INSERT` directo de una fila `CONTINGENCIA` hecho por el rol de la aplicación. El procedimiento:
+  - abre **su propia transacción** con `SET XACT_ABORT ON`, o un punto de guardado si el llamador ya tiene una. La entrada y su auditoría se confirman juntas: si la auditoría falla, tampoco queda la entrada, aunque se llame directamente en autocommit con el login de la aplicación;
+  - **no recibe el operador**: lo obtiene del token de la sesión que el servidor emitió al iniciar sesión (`dbo.SesionesOperador`, ver §7.1). Debe ser un administrador activo con la sesión abierta y no caducada (12 h). Una sesión de recepción no puede atribuir la carga a un administrador (error 50097);
+  - **no recibe la hora local**: recibe instantes UTC y deriva `FechaHora` y los extremos de la caída con `AT TIME ZONE` y la zona de `dbo.ConfiguracionGimnasio`. Una UTC pasada no puede quedar con una hora local futura. Si la zona del puesto no coincide con la del servidor, rechaza la carga (error 50089).
 - **Interfaz.** El resultado se presenta aparte, en tono neutro (`PresentacionCargaHistorica`): «Entrada histórica registrada», «a revisar», «ya registrada» o «no registrada». Nunca aparece como «ADMITIR».
 
 El procedimiento operativo y la conciliación están en [OPERATIONS.md §6.4](OPERATIONS.md).
@@ -93,9 +96,30 @@ Orden de despliegue en una base existente:
 
 ```powershell
 sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/004_asistencia.sql"
-# Si el rol se configuró antes, 004 ya concede los permisos; re-ejecutar el script de privilegios es idempotente:
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/006_asistencia_endurecida.sql"
+# Una vez, como DBA: la misma zona que ZonaHorariaGimnasio en App.config.
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -Q "EXEC dbo.usp_Configuracion_FijarZonaHoraria @Zona = N'Central Standard Time (Mexico)';"
+# Si el rol se configuró antes, 004 y 006 ya conceden los permisos; re-ejecutar el script de privilegios es idempotente:
 sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -v AppSqlUser="GymAppRuntimeUser" -i "scripts/Configure-SqlLeastPrivilege.sql"
 ```
+
+Reejecutar la 004 después de la 006 no devuelve el procedimiento a la versión anterior.
+
+### 7.1. Sesiones de operador en el servidor (migración 006)
+
+- Al iniciar sesión, después de verificar la contraseña, la aplicación llama a `dbo.usp_SesionOperador_Abrir` con el usuario y la prueba de la contraseña (el hash PBKDF2). El procedimiento la compara con `dbo.Operadores` y devuelve un token aleatorio de 32 bytes. En la tabla solo se guarda su SHA-256.
+- Al cerrar sesión, al bloquearse por inactividad o al desactivar la cuenta, la aplicación cierra la sesión con `dbo.usp_SesionOperador_Cerrar`. Si no puede, la sesión caduca a las 12 h.
+- `rl_GymAppRuntime` tiene `DENY` de lectura y escritura en `dbo.SesionesOperador` y solo `EXECUTE` de esos dos procedimientos. `dbo.ConfiguracionGimnasio` es de solo lectura para la aplicación; la zona la fija el DBA con `dbo.usp_Configuracion_FijarZonaHoraria`.
+- Si la base aún no tiene la 006, el inicio de sesión funciona igual y la carga de contingencia no está disponible.
+- **Límite conocido.** El rol de la aplicación sigue pudiendo leer `claveHash` y escribir en `dbo.Operadores` (gestión de cuentas desde la app). Quien use directamente el login SQL compartido fuera de la aplicación podría abrir una sesión con el hash leído. Cerrar ese hueco exige mover la verificación de credenciales y la gestión de cuentas a procedimientos firmados; queda como deuda aparte.
+
+### 7.2. `FechaRegistroUtc` de filas antiguas
+
+Una versión previa de la 004 podía asignar la hora de la migración a `FechaRegistroUtc` de las filas existentes. La 006 lo corrige de forma idempotente:
+
+- `HUELLA` y `MANUAL` se graban en el mismo instante que su `FechaUtc`. Si difieren más de 60 s, se recupera `FechaUtc`.
+- `CONTINGENCIA` se recupera de su auditoría `ASISTENCIA_CONTINGENCIA` con `Resultado=REGISTRADA` (hora de carga, al segundo).
+- Una fila `CONTINGENCIA` sin esa auditoría **no es recuperable**: conserva el valor y debe revisarse a mano contra la hoja conciliada.
 
 ## 8. Calendario común
 
@@ -111,6 +135,6 @@ La zona horaria del gimnasio define el «día» de la regla y la `FechaHora` reg
 `SistemaAcceso` muestra un recuadro de color: verde para admitir, rojo para no admitir y ámbar para datos no disponibles. Contiene el estado, el motivo, el siguiente paso y si la entrada se registró o ya existía.
 
 - La consulta corre fuera del hilo de interfaz.
-- Cada lectura recibe un número de solicitud (`CoordinadorSolicitudesAcceso`) y solo la última se muestra. Esto incluye la huella sin coincidencia y el error del lector, que muestran «NO ADMITIR: no identificado». Si el resultado de una persona anterior llega tarde, se descarta y no se pinta sobre el de quien está ahora en recepción.
+- Cada lectura recibe un número de solicitud (`CoordinadorSolicitudesAcceso`) y solo la última se muestra. Esto incluye la huella sin coincidencia, el error del lector y la **captura descartada** (incompleta o sin características extraíbles, `FingerprintManager.CapturaDescartada`), que muestran «NO ADMITIR: no identificado». Si el resultado de una persona anterior llega tarde, se descarta y no se pinta sobre el de quien está ahora en recepción.
 - Si la caché biométrica no puede cargarse porque SQL no responde, o si SQL cae antes de abrir la vista, el recuadro muestra `DatosNoDisponibles` con la contingencia, no un error genérico.
 - Si la sesión del operador expiró, la vista lo indica y no registra nada.

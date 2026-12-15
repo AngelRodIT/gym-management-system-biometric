@@ -14,6 +14,8 @@
    (auditoría estrictamente append-only en SQL Server).
  - Impide DELETE sobre dbo.Operadores y dbo.Membresias (retiro lógico y cuentas).
  - dbo.Asistencias (migración 004) es append-only: SELECT/INSERT y DENY UPDATE, DELETE.
+ - dbo.SesionesOperador (migración 006): sin acceso directo; solo EXECUTE de usp_SesionOperador_Abrir/Cerrar.
+   dbo.ConfiguracionGimnasio: solo SELECT (la zona horaria la fija el DBA).
  - Retira db_owner / db_datawriter genéricos si el usuario los tenía y deniega DDL.
  - La cuenta Windows del puesto de recepción NO debe recibir login directo a SQL
    en producción; solo la aplicación usa este login SQL dedicado (ver Docs/OPERADORES_SEGURIDAD.md).
@@ -122,6 +124,19 @@ BEGIN TRY
     ELSE
     BEGIN
         PRINT N'AVISO: dbo.Asistencias no existe todavía; aplica database/migrations/004_asistencia.sql (concede los permisos del rol) o re-ejecuta este script después.';
+    END;
+
+    -- Migración 006: sesiones de operador solo por procedimiento y configuración del gimnasio de solo lectura.
+    IF OBJECT_ID(N'dbo.SesionesOperador', N'U') IS NOT NULL
+    BEGIN
+        EXEC sp_executesql N'
+            DENY SELECT, INSERT, UPDATE, DELETE ON dbo.SesionesOperador TO [rl_GymAppRuntime];
+            GRANT SELECT ON dbo.ConfiguracionGimnasio TO [rl_GymAppRuntime];
+            DENY INSERT, UPDATE, DELETE ON dbo.ConfiguracionGimnasio TO [rl_GymAppRuntime];
+            GRANT EXECUTE ON dbo.usp_SesionOperador_Abrir TO [rl_GymAppRuntime];
+            GRANT EXECUTE ON dbo.usp_SesionOperador_Cerrar TO [rl_GymAppRuntime];
+            DENY EXECUTE ON dbo.usp_Configuracion_FijarZonaHoraria TO [rl_GymAppRuntime];
+        ';
     END;
 
     GRANT SELECT, INSERT, UPDATE ON dbo.Operadores TO [rl_GymAppRuntime];

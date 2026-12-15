@@ -396,25 +396,50 @@ namespace Gym_System.Core
     /// <summary>Pago con instantánea histórica del plan (dbo.Pagos desde la migración 003).</summary>
     public sealed class PagoVigenciaHistorico
     {
+        /// <summary>dbo.Pagos.id (IDENTITY): orden real en que el cobro se aplicó al socio.</summary>
+        public long Id { get; set; }
         public DateTime Fecha { get; set; }
         public int Duracion { get; set; }
         public string UnidadDuracion { get; set; }
     }
 
+    /// <summary>Resultado de reconstruir la vigencia histórica para una fecha.</summary>
+    public enum ResultadoVigenciaHistorica
+    {
+        /// <summary>Ningún periodo reconstruido cubre la fecha.</summary>
+        NoCubre = 0,
+
+        /// <summary>Un periodo reconstruido en el orden real de aplicación cubre la fecha.</summary>
+        Cubre = 1,
+
+        /// <summary>
+        /// El orden de aplicación (id) no coincide con el de las fechas de pago: un cobro fechado antes se registró después.
+        /// La vigencia que se aplicó no se puede reconstruir con certeza; la entrada queda «a revisar».
+        /// </summary>
+        Inconsistente = 2
+    }
+
     /// <summary>
-    /// Reconstruye los periodos de vigencia de un socio a partir de su historial de pagos (en orden de fecha),
-    /// con la misma regla de <see cref="VigenciaCalculador"/> que aplica el cobro. Si el socio tuvo vigencias
-    /// asignadas sin pago (alta manual o edición), la reconstrucción las desconoce y la carga queda «a revisar».
+    /// Reconstruye los periodos de vigencia de un socio a partir de su historial de pagos EN EL ORDEN REAL DE APLICACIÓN
+    /// (id de dbo.Pagos), con la misma regla de <see cref="VigenciaCalculador"/> que aplicó el cobro. Reordenar por fecha
+    /// podría confirmar una vigencia que nunca se aplicó: si el orden de aplicación y el de las fechas no coinciden, el
+    /// resultado es <see cref="ResultadoVigenciaHistorica.Inconsistente"/>. Si el socio tuvo vigencias asignadas sin pago
+    /// (alta manual o edición), la reconstrucción las desconoce y la carga también queda «a revisar».
     /// </summary>
     public static class VigenciaHistorica
     {
         public static bool CubreFecha(IEnumerable<PagoVigenciaHistorico> pagos, DateTime fecha, out DateTime inicioPeriodo, out DateTime finPeriodo)
         {
+            return Evaluar(pagos, fecha, out inicioPeriodo, out finPeriodo) == ResultadoVigenciaHistorica.Cubre;
+        }
+
+        public static ResultadoVigenciaHistorica Evaluar(IEnumerable<PagoVigenciaHistorico> pagos, DateTime fecha, out DateTime inicioPeriodo, out DateTime finPeriodo)
+        {
             inicioPeriodo = DateTime.MinValue;
             finPeriodo = DateTime.MinValue;
             if (pagos == null)
             {
-                return false;
+                return ResultadoVigenciaHistorica.NoCubre;
             }
 
             List<PagoVigenciaHistorico> ordenados = new List<PagoVigenciaHistorico>();
@@ -426,7 +451,20 @@ namespace Gym_System.Core
                 }
             }
 
-            ordenados.Sort((a, b) => a.Fecha.CompareTo(b.Fecha));
+            // Orden de aplicación: id (IDENTITY). Pagos sin id (0) conservan el orden por fecha entre sí.
+            ordenados.Sort((a, b) =>
+            {
+                int c = a.Id.CompareTo(b.Id);
+                return c != 0 ? c : a.Fecha.CompareTo(b.Fecha);
+            });
+
+            for (int i = 1; i < ordenados.Count; i++)
+            {
+                if (ordenados[i].Fecha < ordenados[i - 1].Fecha)
+                {
+                    return ResultadoVigenciaHistorica.Inconsistente;
+                }
+            }
 
             DateTime? inicio = null;
             DateTime? fin = null;
@@ -439,11 +477,11 @@ namespace Gym_System.Core
                 {
                     inicioPeriodo = periodo.FechaInicio;
                     finPeriodo = periodo.FechaFin;
-                    return true;
+                    return ResultadoVigenciaHistorica.Cubre;
                 }
             }
 
-            return false;
+            return ResultadoVigenciaHistorica.NoCubre;
         }
     }
 
@@ -567,7 +605,17 @@ namespace Gym_System.Core
                         tx.Commit();
                         return resultado;
                     }
-                    catch (SqlException ex) when (ex.Number >= 50090 && ex.Number <= 50099)
+                    catch (SqlException ex) when (ex.Number == 50097)
+                    {
+                        // El servidor no reconoce una sesión de administrador vigente para este puesto.
+                        try { tx.Rollback(); } catch { }
+                        throw new AutorizacionException(
+                            ex.Message + " Cierra sesión y vuelve a entrar con una cuenta de administración.",
+                            PermisoOperacion.CargarAsistenciaContingencia,
+                            solicitud.Operador != null ? solicitud.Operador.Rol : string.Empty,
+                            solicitud.Operador != null ? solicitud.Operador.Usuario : string.Empty);
+                    }
+                    catch (SqlException ex) when (ex.Number >= 50089 && ex.Number <= 50099)
                     {
                         // Validación del procedimiento almacenado de contingencia: error del dato, no caída de SQL.
                         try { tx.Rollback(); } catch { }
@@ -665,7 +713,7 @@ namespace Gym_System.Core
             {
                 DateTime inicioPeriodo;
                 DateTime finPeriodo;
-                if (VigenciaHistorica.CubreFecha(LeerHistorialPagos(conn, tx, solicitud.IdMiembro), declarada, out inicioPeriodo, out finPeriodo))
+                if (VigenciaHistorica.Evaluar(LeerHistorialPagos(conn, tx, solicitud.IdMiembro), declarada, out inicioPeriodo, out finPeriodo) == ResultadoVigenciaHistorica.Cubre)
                 {
                     decision = DecisionAcceso.CrearVigenteSegunHistorial(datos, declarada, inicioPeriodo, finPeriodo);
                 }
@@ -721,15 +769,17 @@ namespace Gym_System.Core
             using (SqlCommand cmd = new SqlCommand("dbo.usp_Asistencia_RegistrarContingencia", conn, tx))
             {
                 cmd.CommandType = CommandType.StoredProcedure;
+                // Sin Id de operador ni hora local: el servidor obtiene la identidad del token de sesión y deriva
+                // la hora local de la UTC con la zona que fijó el DBA (migración 006).
+                byte[] token = solicitud.Operador != null ? solicitud.Operador.TokenSesionServidor : null;
+                cmd.Parameters.Add("@TokenSesion", SqlDbType.VarBinary, 32).Value = (object)token ?? DBNull.Value;
                 cmd.Parameters.Add("@IdMiembro", SqlDbType.BigInt).Value = solicitud.IdMiembro;
-                cmd.Parameters.Add("@FechaHora", SqlDbType.DateTime2).Value = solicitud.FechaHoraDeclarada.Value;
                 cmd.Parameters.Add("@FechaUtc", SqlDbType.DateTime2).Value = solicitud.FechaUtcDeclarada.Value;
-                cmd.Parameters.Add("@InicioLocal", SqlDbType.DateTime2).Value = solicitud.InicioCaida.Value;
-                cmd.Parameters.Add("@FinLocal", SqlDbType.DateTime2).Value = solicitud.FinCaida.Value;
                 cmd.Parameters.Add("@InicioUtc", SqlDbType.DateTime2).Value = solicitud.InicioCaidaUtc.Value;
                 cmd.Parameters.Add("@FinUtc", SqlDbType.DateTime2).Value = solicitud.FinCaidaUtc.Value;
+                cmd.Parameters.Add("@ZonaHorariaPuesto", SqlDbType.NVarChar, 128).Value =
+                    solicitud.ZonaHoraria != null ? (object)solicitud.ZonaHoraria.Id : DBNull.Value;
                 cmd.Parameters.Add("@VentanaSegundos", SqlDbType.Int).Value = solicitud.VentanaSegundos;
-                cmd.Parameters.Add("@OperadorId", SqlDbType.BigInt).Value = solicitud.Operador.Id;
                 cmd.Parameters.Add("@Motivo", SqlDbType.NVarChar, AuditoriaSanitizador.MaxLongitudMotivo).Value = solicitud.Motivo;
                 cmd.Parameters.Add("@NombreSocio", SqlDbType.NVarChar, 100).Value = nombre;
                 cmd.Parameters.Add("@Decision", SqlDbType.NVarChar, 30).Value = decision.Estado.ToString();
@@ -740,6 +790,8 @@ namespace Gym_System.Core
                 pYa.Direction = ParameterDirection.Output;
                 SqlParameter pFecha = cmd.Parameters.Add("@FechaHoraExistente", SqlDbType.DateTime2);
                 pFecha.Direction = ParameterDirection.Output;
+                SqlParameter pRegistrada = cmd.Parameters.Add("@FechaHoraRegistrada", SqlDbType.DateTime2);
+                pRegistrada.Direction = ParameterDirection.Output;
 
                 cmd.ExecuteNonQuery();
 
@@ -753,21 +805,21 @@ namespace Gym_System.Core
                 resultado.YaRegistradaEnVentana = ya;
                 resultado.AsistenciaRegistrada = !ya;
                 resultado.RequiereRevision = !ya && requiereRevision;
-                resultado.FechaHoraServidor = ya && pFecha.Value != null && pFecha.Value != DBNull.Value
-                    ? (DateTime)pFecha.Value
-                    : solicitud.FechaHoraDeclarada.Value;
+                resultado.FechaHoraServidor = pRegistrada.Value != null && pRegistrada.Value != DBNull.Value
+                    ? (DateTime)pRegistrada.Value
+                    : (ya && pFecha.Value != null && pFecha.Value != DBNull.Value ? (DateTime)pFecha.Value : solicitud.FechaHoraDeclarada.Value);
             }
         }
 
         private static List<PagoVigenciaHistorico> LeerHistorialPagos(SqlConnection conn, SqlTransaction tx, long idMiembro)
         {
             const string query = @"
-                SELECT Fecha, DuracionPlanHistorico, UnidadDuracionHistorico
+                SELECT id, Fecha, DuracionPlanHistorico, UnidadDuracionHistorico
                 FROM dbo.Pagos
                 WHERE IdMiembro = @IdMiembro
                   AND DuracionPlanHistorico IS NOT NULL
                   AND UnidadDuracionHistorico IS NOT NULL
-                ORDER BY Fecha ASC, id ASC;";
+                ORDER BY id ASC;";
 
             List<PagoVigenciaHistorico> pagos = new List<PagoVigenciaHistorico>();
             using (SqlCommand cmd = new SqlCommand(query, conn, tx))
@@ -779,9 +831,10 @@ namespace Gym_System.Core
                     {
                         pagos.Add(new PagoVigenciaHistorico
                         {
-                            Fecha = reader.GetDateTime(0),
-                            Duracion = reader.GetInt32(1),
-                            UnidadDuracion = reader.GetString(2)
+                            Id = reader.GetInt64(0),
+                            Fecha = reader.GetDateTime(1),
+                            Duracion = reader.GetInt32(2),
+                            UnidadDuracion = reader.GetString(3)
                         });
                     }
                 }
@@ -1168,6 +1221,9 @@ namespace Gym_System.Core
         /// (instante exacto del servidor), caída ≤ 7 días y ≤ 30 días de antigüedad. La regla se evalúa en la fecha de la
         /// hoja (con historial de pagos si el plan actual no la cubre; si nada lo confirma, se registra «a revisar»).
         /// La inserción y su auditoría (ASISTENCIA_CONTINGENCIA) las hace un procedimiento almacenado validado en servidor.
+        /// Los extremos de la caída se convierten a UTC con la ocurrencia indicada (por defecto la interpretación más amplia:
+        /// primera vez para el inicio, segunda para el fin) y TODAS las comparaciones se hacen en UTC: una caída de la primera
+        /// 01:50 a la segunda 01:10 del atraso del reloj es válida aunque 01:10 sea «anterior» en hora local.
         /// </summary>
         public ResultadoAcceso RegistrarCargaContingencia(
             long idMiembro,
@@ -1175,7 +1231,9 @@ namespace Gym_System.Core
             DateTime inicioCaida,
             DateTime finCaida,
             string motivo,
-            DesambiguacionHora desambiguacion = DesambiguacionHora.NoIndicada)
+            DesambiguacionHora desambiguacion = DesambiguacionHora.NoIndicada,
+            DesambiguacionHora desambiguacionInicio = DesambiguacionHora.PrimeraOcurrencia,
+            DesambiguacionHora desambiguacionFin = DesambiguacionHora.SegundaOcurrencia)
         {
             ValidarIdMiembro(idMiembro);
 
@@ -1196,17 +1254,13 @@ namespace Gym_System.Core
             DateTime declarada = QuitarSegundos(fechaHoraReal);
             DateTime inicio = QuitarSegundos(inicioCaida);
             DateTime fin = QuitarSegundos(finCaida);
-            ValidarPeriodoContingencia(declarada, inicio, fin);
             string motivoLimpio = ValidarMotivo(motivo);
 
+            // Primero se convierte cada hora con su ocurrencia; después se compara en UTC (no en hora local).
             DateTime declaradaUtc = ConvertirHoraGimnasioAUtc(declarada, _zonaHoraria, desambiguacion, "fechaHoraReal");
-            // Límites: si una hora del periodo se repite, se toma la interpretación más amplia.
-            DateTime inicioUtc = ConvertirHoraGimnasioAUtc(inicio, _zonaHoraria, DesambiguacionHora.PrimeraOcurrencia, "inicioCaida");
-            DateTime finUtc = ConvertirHoraGimnasioAUtc(fin, _zonaHoraria, DesambiguacionHora.SegundaOcurrencia, "finCaida");
-            if (declaradaUtc < inicioUtc || declaradaUtc > finUtc)
-            {
-                throw new ArgumentException("La hora anotada en la hoja queda fuera del periodo de caída con la interpretación indicada.", nameof(fechaHoraReal));
-            }
+            DateTime inicioUtc = ConvertirHoraGimnasioAUtc(inicio, _zonaHoraria, desambiguacionInicio, "inicioCaida");
+            DateTime finUtc = ConvertirHoraGimnasioAUtc(fin, _zonaHoraria, desambiguacionFin, "finCaida");
+            ValidarPeriodoContingencia(declaradaUtc, inicioUtc, finUtc);
 
             return Ejecutar(new SolicitudAsistencia
             {
@@ -1273,7 +1327,8 @@ namespace Gym_System.Core
 
         /// <summary>
         /// Validaciones de la carga de contingencia que no dependen del servidor (las de «no futura» se hacen
-        /// con la hora del servidor dentro de la transacción).
+        /// con la hora del servidor dentro de la transacción). Se llaman con instantes UTC ya convertidos con la
+        /// ocurrencia indicada: comparar horas locales rechazaría caídas válidas durante el atraso del reloj.
         /// </summary>
         public static void ValidarPeriodoContingencia(DateTime fechaHoraReal, DateTime inicioCaida, DateTime finCaida)
         {

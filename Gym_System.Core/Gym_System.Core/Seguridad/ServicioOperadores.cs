@@ -301,6 +301,10 @@ namespace Gym_System.Core
                 marcaUtc,
                 registro.Cuenta.RequiereCambioClave);
 
+            // Sesión emitida por el servidor (migración 006): el procedimiento comprueba la prueba de la contraseña
+            // y devuelve el token con el que los procedimientos sensibles identifican al operador.
+            autenticado = AbrirSesionServidor(autenticado, registro);
+
             EventoAuditoria eventoLogin = Auditoria.ConstruirEvento(
                 CategoriaAuditoria.Sesion,
                 OperacionAuditoria.SesionLogin,
@@ -330,6 +334,33 @@ namespace Gym_System.Core
 
             SesionOperador.Iniciar(autenticado, marcaUtc);
             return ResultadoAutenticacion.Correcto(autenticado);
+        }
+
+        private OperadorAutenticado AbrirSesionServidor(OperadorAutenticado autenticado, OperadorCredencialRegistro registro)
+        {
+            Operadores_conexion sql = _repositorio as Operadores_conexion;
+            if (sql == null)
+            {
+                return autenticado;
+            }
+
+            try
+            {
+                byte[] token = sql.AbrirSesionServidor(registro.Cuenta.Usuario, registro.ClaveHash);
+                if (token == null)
+                {
+                    return autenticado;
+                }
+
+                SesionOperador.CerradorSesionServidor = t => sql.CerrarSesionServidor(t);
+                return autenticado.ConSesionServidor(token);
+            }
+            catch
+            {
+                // Sin sesión de servidor la app sigue operando (huella, manual, caja); las operaciones que la exigen
+                // (carga de contingencia) se rechazan en el servidor y piden volver a iniciar sesión.
+                return autenticado;
+            }
         }
 
         public void CerrarSesion(bool porInactividad = false, DateTime? ahoraUtc = null)
@@ -636,7 +667,8 @@ namespace Gym_System.Core
                 actual.NombreCompleto,
                 actual.Rol,
                 actual.InicioSesionUtc,
-                requiereCambioClave: false);
+                requiereCambioClave: false,
+                tokenSesionServidor: actual.TokenSesionServidor);
 
             EventoAuditoria evento = Auditoria.ConstruirEvento(
                 CategoriaAuditoria.Operador,

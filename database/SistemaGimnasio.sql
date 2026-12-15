@@ -493,42 +493,159 @@ BEGIN
 END
 GO
 
+/*==========================================================
+  TABLA: SesionesOperador (sesiones emitidas por el servidor)
+  - usp_SesionOperador_Abrir compara la prueba de la contraseña con
+    dbo.Operadores y devuelve un token de 32 bytes (se guarda su SHA-256).
+  - El rol de la app no lee ni escribe la tabla: solo los procedimientos.
+==========================================================*/
+
+CREATE TABLE dbo.SesionesOperador
+(
+    id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+    OperadorId BIGINT NOT NULL,
+    TokenHash VARBINARY(32) NOT NULL,
+    EmitidaUtc DATETIME2(3) NOT NULL
+        CONSTRAINT DF_SesionesOperador_EmitidaUtc DEFAULT (SYSUTCDATETIME()),
+    ExpiraUtc DATETIME2(3) NOT NULL,
+    CerradaUtc DATETIME2(3) NULL,
+    CONSTRAINT UQ_SesionesOperador_TokenHash UNIQUE (TokenHash),
+    CONSTRAINT CK_SesionesOperador_Expira CHECK (ExpiraUtc > EmitidaUtc),
+    CONSTRAINT FK_SesionesOperador_Operador
+        FOREIGN KEY (OperadorId) REFERENCES dbo.Operadores(id) ON DELETE NO ACTION
+);
+GO
+
+/*==========================================================
+  TABLA: ConfiguracionGimnasio (la fija el DBA; la app solo lee)
+  - ZonaHorariaGimnasio: con ella el servidor deriva la hora local
+    de las entradas de contingencia a partir de su UTC.
+==========================================================*/
+
+CREATE TABLE dbo.ConfiguracionGimnasio
+(
+    Clave NVARCHAR(64) NOT NULL PRIMARY KEY,
+    Valor NVARCHAR(256) NOT NULL,
+    ActualizadoUtc DATETIME2(3) NOT NULL
+        CONSTRAINT DF_ConfiguracionGimnasio_ActualizadoUtc DEFAULT (SYSUTCDATETIME())
+);
+GO
+
+CREATE OR ALTER PROCEDURE dbo.usp_Configuracion_FijarZonaHoraria
+    @Zona NVARCHAR(128)
+AS
+BEGIN
+    -- Solo DBA: no se concede EXECUTE al rol de la aplicación.
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+    DECLARE @ZonaLimpia NVARCHAR(128) = LTRIM(RTRIM(@Zona));
+    IF @ZonaLimpia IS NULL OR NOT EXISTS (SELECT 1 FROM sys.time_zone_info WHERE name = @ZonaLimpia)
+    BEGIN
+        THROW 50088, N'La zona horaria no existe en sys.time_zone_info (usa el identificador de Windows, p. ej. «Central Standard Time (Mexico)»).', 1;
+    END;
+    MERGE dbo.ConfiguracionGimnasio WITH (HOLDLOCK) AS t
+    USING (SELECT N'ZonaHorariaGimnasio' AS Clave, @ZonaLimpia AS Valor) AS s
+    ON t.Clave = s.Clave
+    WHEN MATCHED THEN UPDATE SET Valor = s.Valor, ActualizadoUtc = SYSUTCDATETIME()
+    WHEN NOT MATCHED THEN INSERT (Clave, Valor) VALUES (s.Clave, s.Valor);
+END
+GO
+
+CREATE OR ALTER PROCEDURE dbo.usp_SesionOperador_Abrir
+    @Usuario NVARCHAR(50),
+    @ClaveHash NVARCHAR(256),
+    @TokenSesion VARBINARY(32) OUTPUT,
+    @OperadorId BIGINT OUTPUT,
+    @Rol NVARCHAR(20) OUTPUT
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    -- La sesión se emite solo con la prueba de la contraseña (hash PBKDF2 derivado por la app) que coincide
+    -- con dbo.Operadores. La identidad que usan los procedimientos sale de esta sesión, no de un parámetro.
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    SET @TokenSesion = NULL;
+    SET @OperadorId = NULL;
+    SET @Rol = NULL;
+
+    DECLARE @Id BIGINT, @RolActual NVARCHAR(20), @Hash NVARCHAR(256);
+    SELECT @Id = id, @RolActual = rol, @Hash = claveHash
+    FROM dbo.Operadores
+    WHERE usuario = LOWER(LTRIM(RTRIM(@Usuario))) AND activo = 1;
+
+    IF @Id IS NULL OR @ClaveHash IS NULL OR LEN(@ClaveHash) = 0
+        OR CONVERT(VARBINARY(512), @Hash) <> CONVERT(VARBINARY(512), @ClaveHash)
+    BEGIN
+        THROW 50080, N'Credenciales no válidas para abrir la sesión de operador en el servidor.', 1;
+    END;
+
+    DECLARE @Ahora DATETIME2(3) = SYSUTCDATETIME();
+    DECLARE @Token VARBINARY(32) = CRYPT_GEN_RANDOM(32);
+
+    INSERT INTO dbo.SesionesOperador (OperadorId, TokenHash, EmitidaUtc, ExpiraUtc)
+    VALUES (@Id, HASHBYTES('SHA2_256', @Token), @Ahora, DATEADD(HOUR, 12, @Ahora));
+
+    SET @TokenSesion = @Token;
+    SET @OperadorId = @Id;
+    SET @Rol = @RolActual;
+END
+GO
+
+CREATE OR ALTER PROCEDURE dbo.usp_SesionOperador_Cerrar
+    @TokenSesion VARBINARY(32)
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+    IF @TokenSesion IS NULL OR DATALENGTH(@TokenSesion) <> 32 RETURN;
+    UPDATE dbo.SesionesOperador
+    SET CerradaUtc = SYSUTCDATETIME()
+    WHERE TokenHash = HASHBYTES('SHA2_256', @TokenSesion) AND CerradaUtc IS NULL;
+END
+GO
+
 CREATE OR ALTER PROCEDURE dbo.usp_Asistencia_RegistrarContingencia
+    @TokenSesion VARBINARY(32),
     @IdMiembro BIGINT,
-    @FechaHora DATETIME2(3),
     @FechaUtc DATETIME2(3),
-    @InicioLocal DATETIME2(3),
-    @FinLocal DATETIME2(3),
     @InicioUtc DATETIME2(3),
     @FinUtc DATETIME2(3),
+    @ZonaHorariaPuesto NVARCHAR(128),
     @VentanaSegundos INT,
-    @OperadorId BIGINT,
     @Motivo NVARCHAR(300),
     @NombreSocio NVARCHAR(100),
     @Decision NVARCHAR(30),
     @RequiereRevision BIT,
     @AsistenciaId BIGINT OUTPUT,
     @YaRegistrada BIT OUTPUT,
-    @FechaHoraExistente DATETIME2(3) OUTPUT
+    @FechaHoraExistente DATETIME2(3) OUTPUT,
+    @FechaHoraRegistrada DATETIME2(3) OUTPUT
 WITH EXECUTE AS OWNER
 AS
 BEGIN
-    -- Única vía para registrar entradas CONTINGENCIA: valida en servidor e inserta la entrada y su auditoría
-    -- en la transacción del llamador. El trigger TR_Asistencias_ContingenciaSoloPorProcedimiento rechaza
-    -- cualquier INSERT directo de origen CONTINGENCIA hecho por el rol de la aplicación.
+    -- Única vía para registrar entradas CONTINGENCIA (el trigger TR_Asistencias_ContingenciaSoloPorProcedimiento
+    -- rechaza el INSERT directo). La entrada y su auditoría se confirman juntas o no se confirma ninguna.
     SET NOCOUNT ON;
     SET XACT_ABORT ON;
 
     DECLARE @Ahora DATETIME2(3) = SYSUTCDATETIME();
-    DECLARE @Usuario NVARCHAR(50);
-    DECLARE @Rol NVARCHAR(20);
     DECLARE @MotivoLimpio NVARCHAR(300) = LTRIM(RTRIM(@Motivo));
+    DECLARE @OperadorId BIGINT, @Usuario NVARCHAR(50), @Rol NVARCHAR(20);
+    DECLARE @Zona NVARCHAR(128);
+    DECLARE @FechaHora DATETIME2(3), @InicioLocal DATETIME2(3), @FinLocal DATETIME2(3);
+
+    SET @AsistenciaId = NULL;
+    SET @YaRegistrada = 0;
+    SET @FechaHoraExistente = NULL;
+    SET @FechaHoraRegistrada = NULL;
 
     IF @MotivoLimpio IS NULL OR LEN(@MotivoLimpio) < 5
     BEGIN
         THROW 50090, N'La carga de contingencia exige un motivo de al menos 5 caracteres.', 1;
     END;
-    IF @FechaHora IS NULL OR @FechaUtc IS NULL OR @InicioUtc IS NULL OR @FinUtc IS NULL OR @InicioLocal IS NULL OR @FinLocal IS NULL
+    IF @FechaUtc IS NULL OR @InicioUtc IS NULL OR @FinUtc IS NULL
     BEGIN
         THROW 50091, N'Faltan la hora declarada o el periodo de caída.', 1;
     END;
@@ -553,55 +670,102 @@ BEGIN
         THROW 50096, N'Ventana anti-duplicado fuera de rango (1 a 120 minutos).', 1;
     END;
 
-    SELECT @Usuario = usuario, @Rol = rol
-    FROM dbo.Operadores
-    WHERE id = @OperadorId AND activo = 1;
-
-    IF @Usuario IS NULL OR @Rol <> N'admin'
+    -- Identidad: la de la sesión emitida por el servidor, nunca un Id declarado por el llamador.
+    IF @TokenSesion IS NOT NULL AND DATALENGTH(@TokenSesion) = 32
     BEGIN
-        THROW 50097, N'Solo un administrador activo puede cargar la hoja de contingencia.', 1;
+        SELECT @OperadorId = o.id, @Usuario = o.usuario, @Rol = o.rol
+        FROM dbo.SesionesOperador AS s
+        INNER JOIN dbo.Operadores AS o ON o.id = s.OperadorId
+        WHERE s.TokenHash = HASHBYTES('SHA2_256', @TokenSesion)
+          AND s.CerradaUtc IS NULL
+          AND s.ExpiraUtc > @Ahora
+          AND o.activo = 1;
     END;
-    IF NOT EXISTS (SELECT 1 FROM dbo.Miembros WITH (UPDLOCK, HOLDLOCK) WHERE id = @IdMiembro)
+    IF @OperadorId IS NULL OR @Rol <> N'admin'
     BEGIN
-        THROW 50098, N'El socio indicado no existe.', 1;
+        THROW 50097, N'Solo un administrador activo con una sesión abierta en el servidor puede cargar la hoja de contingencia.', 1;
     END;
 
-    SET @AsistenciaId = NULL;
-    SET @YaRegistrada = 0;
-    SET @FechaHoraExistente = NULL;
-
-    -- Ventana anti-duplicado alrededor de la hora declarada (antes y después).
-    SELECT TOP (1) @AsistenciaId = id, @FechaHoraExistente = FechaHora
-    FROM dbo.Asistencias WITH (UPDLOCK, HOLDLOCK)
-    WHERE IdMiembro = @IdMiembro
-      AND FechaUtc > DATEADD(SECOND, -@VentanaSegundos, @FechaUtc)
-      AND FechaUtc < DATEADD(SECOND, @VentanaSegundos, @FechaUtc)
-    ORDER BY FechaUtc DESC, id DESC;
-
-    IF @AsistenciaId IS NOT NULL
+    -- Hora local derivada de la UTC con la zona que fijó el DBA (no se acepta una hora local del llamador).
+    SELECT @Zona = Valor FROM dbo.ConfiguracionGimnasio WHERE Clave = N'ZonaHorariaGimnasio';
+    IF @Zona IS NULL
     BEGIN
-        SET @YaRegistrada = 1;
-    END
+        THROW 50089, N'Falta la zona horaria del gimnasio en el servidor: el DBA debe ejecutar dbo.usp_Configuracion_FijarZonaHoraria (Docs/OPERATIONS.md §6.6).', 1;
+    END;
+    IF @ZonaHorariaPuesto IS NULL OR @ZonaHorariaPuesto <> @Zona
+    BEGIN
+        THROW 50089, N'La zona horaria del puesto (ZonaHorariaGimnasio) no coincide con la del servidor; corrige App.config o la configuración del servidor.', 1;
+    END;
+    SET @FechaHora = CONVERT(DATETIME2(3), (CAST(@FechaUtc AS DATETIMEOFFSET(3)) AT TIME ZONE @Zona));
+    SET @InicioLocal = CONVERT(DATETIME2(3), (CAST(@InicioUtc AS DATETIMEOFFSET(3)) AT TIME ZONE @Zona));
+    SET @FinLocal = CONVERT(DATETIME2(3), (CAST(@FinUtc AS DATETIMEOFFSET(3)) AT TIME ZONE @Zona));
+
+    -- Transacción propia (autocommit) o punto de guardado (transacción del llamador).
+    DECLARE @TranPropia BIT = CASE WHEN @@TRANCOUNT = 0 THEN 1 ELSE 0 END;
+    IF @TranPropia = 1
+        BEGIN TRANSACTION;
     ELSE
-    BEGIN
-        INSERT INTO dbo.Asistencias
-            (IdMiembro, FechaHora, FechaUtc, Origen, OperadorId, OperadorUsuario, Motivo, NombreSocioHistorico, RequiereRevision)
-        VALUES
-            (@IdMiembro, @FechaHora, @FechaUtc, N'CONTINGENCIA', @OperadorId, @Usuario, @MotivoLimpio, @NombreSocio, ISNULL(@RequiereRevision, 0));
-        SET @AsistenciaId = CAST(SCOPE_IDENTITY() AS BIGINT);
-    END;
+        SAVE TRANSACTION sp_AsistenciaContingencia;
 
-    INSERT INTO dbo.AuditoriaOperaciones
-        (fechaUtc, operadorId, operadorUsuario, operadorRol, categoria, operacion, entidad, entidadId, motivo, detalle, resultado, trimestre)
-    VALUES
-        (@Ahora, @OperadorId, @Usuario, @Rol, N'ACCESO', N'ASISTENCIA_CONTINGENCIA', N'Asistencia', @AsistenciaId, @MotivoLimpio,
-         LEFT(N'SocioId=' + CAST(@IdMiembro AS NVARCHAR(20))
-              + N'; Decision=' + ISNULL(@Decision, N'?')
-              + N'; Resultado=' + CASE WHEN @YaRegistrada = 1 THEN N'DUPLICADA_EN_VENTANA' ELSE N'REGISTRADA' END
-              + N'; Revision=' + CASE WHEN @YaRegistrada = 0 AND @RequiereRevision = 1 THEN N'A_REVISAR' ELSE N'NO' END
-              + N'; HoraDeclarada=' + CONVERT(NVARCHAR(16), @FechaHora, 120)
-              + N'; Caida=' + CONVERT(NVARCHAR(16), @InicioLocal, 120) + N'..' + CONVERT(NVARCHAR(16), @FinLocal, 120), 500),
-         N'EXITOSO',
-         CAST(YEAR(@Ahora) AS NCHAR(4)) + N'-Q' + CAST(DATEPART(QUARTER, @Ahora) AS NCHAR(1)));
+    BEGIN TRY
+        IF NOT EXISTS (SELECT 1 FROM dbo.Miembros WITH (UPDLOCK, HOLDLOCK) WHERE id = @IdMiembro)
+        BEGIN
+            THROW 50098, N'El socio indicado no existe.', 1;
+        END;
+
+        -- Ventana anti-duplicado alrededor de la hora declarada (antes y después).
+        SELECT TOP (1) @AsistenciaId = id, @FechaHoraExistente = FechaHora
+        FROM dbo.Asistencias WITH (UPDLOCK, HOLDLOCK)
+        WHERE IdMiembro = @IdMiembro
+          AND FechaUtc > DATEADD(SECOND, -@VentanaSegundos, @FechaUtc)
+          AND FechaUtc < DATEADD(SECOND, @VentanaSegundos, @FechaUtc)
+        ORDER BY FechaUtc DESC, id DESC;
+
+        IF @AsistenciaId IS NOT NULL
+        BEGIN
+            SET @YaRegistrada = 1;
+            SET @FechaHoraRegistrada = @FechaHoraExistente;
+        END
+        ELSE
+        BEGIN
+            INSERT INTO dbo.Asistencias
+                (IdMiembro, FechaHora, FechaUtc, Origen, OperadorId, OperadorUsuario, Motivo, NombreSocioHistorico, RequiereRevision)
+            VALUES
+                (@IdMiembro, @FechaHora, @FechaUtc, N'CONTINGENCIA', @OperadorId, @Usuario, @MotivoLimpio, @NombreSocio, ISNULL(@RequiereRevision, 0));
+            SET @AsistenciaId = CAST(SCOPE_IDENTITY() AS BIGINT);
+            SET @FechaHoraRegistrada = @FechaHora;
+        END;
+
+        INSERT INTO dbo.AuditoriaOperaciones
+            (fechaUtc, operadorId, operadorUsuario, operadorRol, categoria, operacion, entidad, entidadId, motivo, detalle, resultado, trimestre)
+        VALUES
+            (@Ahora, @OperadorId, @Usuario, @Rol, N'ACCESO', N'ASISTENCIA_CONTINGENCIA', N'Asistencia', @AsistenciaId, @MotivoLimpio,
+             LEFT(N'SocioId=' + CAST(@IdMiembro AS NVARCHAR(20))
+                  + N'; Decision=' + ISNULL(@Decision, N'?')
+                  + N'; Resultado=' + CASE WHEN @YaRegistrada = 1 THEN N'DUPLICADA_EN_VENTANA' ELSE N'REGISTRADA' END
+                  + N'; Revision=' + CASE WHEN @YaRegistrada = 0 AND @RequiereRevision = 1 THEN N'A_REVISAR' ELSE N'NO' END
+                  + N'; HoraDeclarada=' + CONVERT(NVARCHAR(16), @FechaHora, 120)
+                  + N'; Caida=' + CONVERT(NVARCHAR(16), @InicioLocal, 120) + N'..' + CONVERT(NVARCHAR(16), @FinLocal, 120)
+                  + N'; Zona=' + @Zona, 500),
+             N'EXITOSO',
+             CAST(YEAR(@Ahora) AS NCHAR(4)) + N'-Q' + CAST(DATEPART(QUARTER, @Ahora) AS NCHAR(1)));
+
+        IF @TranPropia = 1
+            COMMIT TRANSACTION;
+    END TRY
+    BEGIN CATCH
+        IF @TranPropia = 1
+        BEGIN
+            IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
+        END
+        ELSE IF XACT_STATE() = 1
+        BEGIN
+            ROLLBACK TRANSACTION sp_AsistenciaContingencia;
+        END;
+        SET @AsistenciaId = NULL;
+        SET @YaRegistrada = 0;
+        SET @FechaHoraRegistrada = NULL;
+        THROW;
+    END CATCH;
 END
 GO

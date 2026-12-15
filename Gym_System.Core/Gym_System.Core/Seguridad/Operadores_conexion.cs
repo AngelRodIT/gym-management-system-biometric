@@ -590,6 +590,62 @@ namespace Gym_System.Core
             }
         }
 
+        /// <summary>
+        /// Abre la sesión de operador en el servidor (dbo.usp_SesionOperador_Abrir, migración 006) con la prueba de la
+        /// contraseña (hash PBKDF2 ya verificado). Devuelve el token de 32 bytes, o null si la base aún no tiene la 006.
+        /// </summary>
+        internal byte[] AbrirSesionServidor(string usuarioNormalizado, string claveHash)
+        {
+            using (SqlConnection conn = new SqlConnection(connectionString))
+            {
+                conn.Open();
+                using (SqlCommand cmd = new SqlCommand("dbo.usp_SesionOperador_Abrir", conn))
+                {
+                    cmd.CommandType = CommandType.StoredProcedure;
+                    cmd.Parameters.Add("@Usuario", SqlDbType.NVarChar, 50).Value = usuarioNormalizado ?? string.Empty;
+                    cmd.Parameters.Add("@ClaveHash", SqlDbType.NVarChar, 256).Value = (object)claveHash ?? DBNull.Value;
+                    SqlParameter pToken = cmd.Parameters.Add("@TokenSesion", SqlDbType.VarBinary, 32);
+                    pToken.Direction = ParameterDirection.Output;
+                    SqlParameter pId = cmd.Parameters.Add("@OperadorId", SqlDbType.BigInt);
+                    pId.Direction = ParameterDirection.Output;
+                    SqlParameter pRol = cmd.Parameters.Add("@Rol", SqlDbType.NVarChar, 20);
+                    pRol.Direction = ParameterDirection.Output;
+
+                    try
+                    {
+                        cmd.ExecuteNonQuery();
+                    }
+                    catch (SqlException ex) when (ex.Number == 2812)
+                    {
+                        // Procedimiento inexistente: la base no tiene la migración 006.
+                        return null;
+                    }
+
+                    return pToken.Value as byte[];
+                }
+            }
+        }
+
+        /// <summary>Cierra en el servidor la sesión del token (dbo.usp_SesionOperador_Cerrar).</summary>
+        internal void CerrarSesionServidor(byte[] token)
+        {
+            if (token == null)
+            {
+                return;
+            }
+
+            using (SqlConnection conn = new SqlConnection(connectionString))
+            {
+                conn.Open();
+                using (SqlCommand cmd = new SqlCommand("dbo.usp_SesionOperador_Cerrar", conn))
+                {
+                    cmd.CommandType = CommandType.StoredProcedure;
+                    cmd.Parameters.Add("@TokenSesion", SqlDbType.VarBinary, 32).Value = token;
+                    cmd.ExecuteNonQuery();
+                }
+            }
+        }
+
         public void RegistrarUltimoAcceso(
             long id,
             DateTime ahoraUtc,
