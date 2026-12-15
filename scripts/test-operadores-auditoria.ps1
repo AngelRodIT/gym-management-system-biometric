@@ -86,6 +86,15 @@ Assert-Check "Migración 002 transaccional, idempotente y con PBKDF2 >= 600k" (
     ($migrationText -match 'claveIteraciones\s*>=\s*600000')
 ) "Migración 002 atómica, idempotente, con auditoría append-only y >= 600,000 iteraciones"
 
+Assert-Check "Issue #30 #3: Migración 002 evita Msg 207 con SQL dinámico y rellena hastaAuditoriaId sin desmarcar revisiones previas" (
+    (-not ($migrationText -match 'DF_AuditoriaArchivoTrimestral_HastaId\s+DEFAULT\s*\(\s*0\s*\)')) -and
+    ($migrationText -match 'ADD\s+hastaAuditoriaId\s+BIGINT\s+NULL') -and
+    ($migrationText -match 'EXEC\s+sp_executesql[\s\S]*?MAX\s*\(\s*o\.id\s*\)[\s\S]*?o\.fechaUtc\s*<=\s*a\.archivadoUtc') -and
+    ($migrationText -match 'EXEC\s+sp_executesql[\s\S]*?ALTER\s+COLUMN\s+hastaAuditoriaId\s+BIGINT\s+NOT\s+NULL') -and
+    ($migrationText -match 'EXEC\s+sp_executesql[\s\S]*?CK_AuditoriaArchivoTrimestral_HastaIdNoNegativo[\s\S]*?CHECK\s*\(\s*hastaAuditoriaId\s*>=\s*0\s*\)') -and
+    ($migrationText -match 'EXEC\s+sp_executesql[\s\S]*?CREATE\s+INDEX\s+IX_AuditoriaArchivoTrimestral_Trimestre_HastaId')
+) "Migración 002 agrega hastaAuditoriaId en SQL dinámico (sin Msg 207/1911) y rellena filas existentes con MAX(o.id) donde fechaUtc <= archivadoUtc"
+
 Assert-Check "Bloqueante #8: FK_ExcepcionesAcceso_Miembro usa ON DELETE SET NULL" (
     ($migrationText -match 'FK_ExcepcionesAcceso_Miembro[\s\S]*?ON\s+DELETE\s+SET\s+NULL') -and
     ($schemaText -match 'FK_ExcepcionesAcceso_Miembro[\s\S]*?ON\s+DELETE\s+SET\s+NULL') -and
@@ -1492,14 +1501,82 @@ CREATE TABLE dbo.Visitas (id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY, nombre N
 "@
                 [void]$cmdBase.ExecuteNonQuery()
 
+                # Simular esquema previo intermedio (AuditoriaArchivoTrimestral sin hastaAuditoriaId y con revisión existente)
+                # para verificar que la migración 002 evita Msg 207, rellena hastaAuditoriaId y es idempotente.
+                $cmdLegacy = $setupConn.CreateCommand()
+                $cmdLegacy.CommandText = @"
+CREATE TABLE dbo.Operadores (
+    id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+    usuario NVARCHAR(50) NOT NULL UNIQUE,
+    nombreCompleto NVARCHAR(120) NOT NULL,
+    rol NVARCHAR(20) NOT NULL,
+    claveHash NVARCHAR(256) NOT NULL,
+    claveSal NVARCHAR(128) NOT NULL,
+    claveIteraciones INT NOT NULL DEFAULT (600000),
+    claveAlgoritmo NVARCHAR(40) NOT NULL DEFAULT (N'PBKDF2-SHA256'),
+    activo BIT NOT NULL DEFAULT (1),
+    requiereCambioClave BIT NOT NULL DEFAULT (0),
+    fechaCreacionUtc DATETIME2(0) NOT NULL DEFAULT (SYSUTCDATETIME()),
+    fechaActualizacionUtc DATETIME2(0) NULL,
+    ultimoAccesoUtc DATETIME2(0) NULL,
+    creadoPorOperadorId BIGINT NULL
+);
+INSERT INTO dbo.Operadores (usuario, nombreCompleto, rol, claveHash, claveSal)
+VALUES (N'admin.mig.test', N'Admin Migracion', N'admin', N'HASH_MIG', N'SAL_MIG');
+
+CREATE TABLE dbo.AuditoriaOperaciones (
+    id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+    fechaUtc DATETIME2(0) NOT NULL,
+    operadorId BIGINT NULL,
+    operadorUsuario NVARCHAR(50) NOT NULL,
+    operadorRol NVARCHAR(20) NOT NULL,
+    categoria NVARCHAR(30) NOT NULL,
+    operacion NVARCHAR(60) NOT NULL,
+    entidad NVARCHAR(40) NULL,
+    entidadId BIGINT NULL,
+    motivo NVARCHAR(300) NULL,
+    detalle NVARCHAR(500) NULL,
+    resultado NVARCHAR(20) NOT NULL DEFAULT (N'EXITOSO'),
+    trimestre CHAR(7) NOT NULL
+);
+INSERT INTO dbo.AuditoriaOperaciones (fechaUtc, operadorId, operadorUsuario, operadorRol, categoria, operacion, trimestre)
+VALUES
+    ('2026-06-10 10:00:00', 1, N'admin.mig.test', N'admin', N'COBRO', N'COBRO_PLAN', '2026-Q2'),
+    ('2026-06-20 12:00:00', 1, N'admin.mig.test', N'admin', N'COBRO', N'COBRO_VISITA', '2026-Q2'),
+    ('2026-06-30 23:30:00', 1, N'admin.mig.test', N'admin', N'COBRO', N'COBRO_PLAN', '2026-Q2');
+
+CREATE TABLE dbo.AuditoriaArchivoTrimestral (
+    id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+    trimestre CHAR(7) NOT NULL,
+    archivadoUtc DATETIME2(0) NOT NULL,
+    archivadoPorOperadorId BIGINT NOT NULL,
+    totalEventosAlArchivar BIGINT NOT NULL,
+    observacion NVARCHAR(300) NULL,
+    CONSTRAINT UQ_AuditoriaArchivoTrimestral_Trimestre UNIQUE (trimestre),
+    CONSTRAINT FK_AuditoriaArchivoTrimestral_Operador FOREIGN KEY (archivadoPorOperadorId) REFERENCES dbo.Operadores(id)
+);
+INSERT INTO dbo.AuditoriaArchivoTrimestral (trimestre, archivadoUtc, archivadoPorOperadorId, totalEventosAlArchivar, observacion)
+VALUES ('2026-Q2', '2026-06-30 23:00:00', 1, 2, N'Revision previa');
+"@
+                [void]$cmdLegacy.ExecuteNonQuery()
+
                 $migBatches = [System.Text.RegularExpressions.Regex]::Split($migrationText, '(?im)^\s*GO\s*$')
-                foreach ($batch in $migBatches) {
-                    if (-not [string]::IsNullOrWhiteSpace($batch)) {
-                        $cmdMig = $setupConn.CreateCommand()
-                        $cmdMig.CommandText = $batch
-                        [void]$cmdMig.ExecuteNonQuery()
+                # Ejecutar migración 002 dos veces (upgrade desde esquema previo + re-ejecución idempotente)
+                for ($run = 1; $run -le 2; $run++) {
+                    foreach ($batch in $migBatches) {
+                        if (-not [string]::IsNullOrWhiteSpace($batch)) {
+                            $cmdMig = $setupConn.CreateCommand()
+                            $cmdMig.CommandText = $batch
+                            [void]$cmdMig.ExecuteNonQuery()
+                        }
                     }
                 }
+
+                $cmdVerifyBackfill = $setupConn.CreateCommand()
+                $cmdVerifyBackfill.CommandText = "SELECT hastaAuditoriaId FROM dbo.AuditoriaArchivoTrimestral WHERE trimestre = '2026-Q2';"
+                $backfilledHastaId = [long]$cmdVerifyBackfill.ExecuteScalar()
+                Assert-Check "SQL aislado (Issue #30 #3): Migración 002 sin Msg 207 e idempotente rellena hastaAuditoriaId previo" ($backfilledHastaId -eq 2) `
+                    $(if ($backfilledHastaId -eq 2) { "hastaAuditoriaId rellenado correctamente a 2 (MAX id con fechaUtc <= archivadoUtc) sin desmarcar revisiones previas" } else { "Se esperaba hastaAuditoriaId=2 y se obtuvo $backfilledHastaId" })
 
                 $leastPrivRendered = $leastPrivText.Replace('$(AppSqlUser)', $runtimeLogin)
                 $lpBatches = [System.Text.RegularExpressions.Regex]::Split($leastPrivRendered, '(?im)^\s*GO\s*$')
@@ -1554,7 +1631,7 @@ INSERT INTO dbo.AuditoriaArchivoTrimestral (trimestre, archivadoPorOperadorId, h
 VALUES ('2026-Q3', @OpId, @AudId, 1);
 
 DELETE FROM dbo.Miembros WHERE id = @MiemId;
-SELECT COUNT(*) FROM dbo.Operadores;
+SELECT COUNT(*) FROM dbo.Operadores WHERE usuario = N'admin.sql.test';
 "@
                 $opsCount = [int]$cmdCheck.ExecuteScalar()
                 Assert-Check "SQL aislado (Issue #30 #1): login rl_GymAppRuntime conecta y ejecuta SELECT/INSERT/UPDATE permitidos" ($opsCount -eq 1) `
