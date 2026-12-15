@@ -198,7 +198,12 @@ function Send-BackupFailureAlert {
             if (-not [string]::IsNullOrWhiteSpace($AlertConfigPath)) {
                 $alertArgs['ConfigPath'] = $AlertConfigPath
             }
+            $global:LASTEXITCODE = 0
             & $AlertScriptPath @alertArgs
+            if ($LASTEXITCODE -ne 0) {
+                Write-Warning "El script de alerta '$AlertScriptPath' terminó con código $LASTEXITCODE (la alerta local puede haberse entregado parcialmente)."
+                Write-BackupLog -Level "WARN" -Message "Script de alerta '$AlertScriptPath' terminó con código $LASTEXITCODE."
+            }
         } catch {
             Write-Warning "El script de alerta '$AlertScriptPath' falló al notificar: $($_.Exception.Message)"
             Write-BackupLog -Level "WARN" -Message "Fallo al ejecutar script de alerta '$AlertScriptPath': $($_.Exception.Message)"
@@ -336,6 +341,32 @@ function Test-BackupDirectoryAcl {
 
         if ($useAllowlist -and -not [bool]$acl.AreAccessRulesProtected) {
             $notAllowed.Add("herencia de permisos habilitada en el directorio")
+        }
+
+        if ($useAllowlist) {
+            # Archivos y subcarpetas del destino (p. ej. un .bak con lectura explicita para recepcion)
+            foreach ($child in @(Get-ChildItem -LiteralPath $Path -Recurse -Force -ErrorAction Stop)) {
+                $childAcl = Get-Acl -LiteralPath $child.FullName -ErrorAction Stop
+                if ($null -eq $childAcl -or $null -eq $childAcl.Access) {
+                    $notAllowed.Add("$($child.Name) [ACL ilegible]")
+                    continue
+                }
+                foreach ($childRule in $childAcl.Access) {
+                    if ($childRule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { continue }
+                    try {
+                        $childSid = $childRule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
+                    } catch {
+                        $notAllowed.Add("$($child.Name): $($childRule.IdentityReference.Value) [SID no resoluble]")
+                        continue
+                    }
+                    if ($AllowlistSids -notcontains $childSid) {
+                        $childLabel = "$($child.Name): $($childRule.IdentityReference.Value) ($childSid) [$($childRule.FileSystemRights)]"
+                        if (-not $notAllowed.Contains($childLabel)) {
+                            $notAllowed.Add($childLabel)
+                        }
+                    }
+                }
+            }
         }
 
         return [PSCustomObject]@{

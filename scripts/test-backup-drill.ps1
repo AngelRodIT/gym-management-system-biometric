@@ -139,6 +139,28 @@ function New-OldBak {
     return $p
 }
 
+function Grant-TestAce {
+    param([string]$Path, [string]$Sid, [System.Security.AccessControl.FileSystemRights]$Rights, [switch]$Inherit)
+    $acl = Get-Acl -LiteralPath $Path
+    if ($Inherit) {
+        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier($Sid)), $Rights,
+            [System.Security.AccessControl.InheritanceFlags]"ContainerInherit, ObjectInherit", [System.Security.AccessControl.PropagationFlags]::None,
+            [System.Security.AccessControl.AccessControlType]::Allow)
+    } else {
+        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier($Sid)), $Rights,
+            [System.Security.AccessControl.AccessControlType]::Allow)
+    }
+    $acl.AddAccessRule($rule)
+    Set-Acl -LiteralPath $Path -AclObject $acl
+}
+
+function Test-HasExplicitAce {
+    param([string]$Path, [string]$Sid)
+    return (@((Get-Acl -LiteralPath $Path).Access | Where-Object {
+        -not $_.IsInherited -and $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value -eq $Sid
+    }).Count -gt 0)
+}
+
 function Read-StatusJson {
     param([string]$Path)
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
@@ -189,6 +211,7 @@ $metrics = [ordered]@{
 $sqllocaldb = $null
 $instancesCreated = New-Object System.Collections.Generic.List[string]
 $taskToRemove = $null
+$script:installDirToRemove = $null
 
 Write-Host "====================================================" -ForegroundColor Cyan
 Write-Host " Simulacro medido de respaldo/restauracion (Issue #7)" -ForegroundColor Cyan
@@ -208,6 +231,8 @@ try {
               ($planArgs -match 'Backup-Database\.ps1') -and ($planArgs -match '-RequireRestrictedAcl') -and
               ($planArgs -match '-AllowedAclPrincipals') -and ($planArgs -match '-StatusPath') -and
               ($planArgs -match '-AlertScriptPath\s+"[^"]*Send-BackupAlert\.ps1"') -and ($planArgs -match '-LogPath') -and
+              ($planArgs -match '-File\s+"[^"]*GymSystem\\Backup\\Backup-Database\.ps1"') -and (-not $planArgs.Contains($RepoRoot)) -and
+              ($wi.Text -match 'PATH_PROTECTED=OK \(powershell\.exe\)') -and
               ($wi.Text -match 'TASK_PLAN_TRIGGER=Daily 23:15') -and ($wi.Text -match 'TASK_WHATIF=NO_CHANGES')
     Assert-Check "Register-BackupTask -WhatIf prints full task plan" $planOk `
         $(if ($planOk) { "Plan con Backup-Database.ps1, -RequireRestrictedAcl, -AllowedAclPrincipals, -StatusPath, -LogPath y Send-BackupAlert.ps1; disparador diario 23:15" } else { "exit=$($wi.ExitCode) out=$($wi.Text)" })
@@ -215,6 +240,29 @@ try {
     $dirAbsent = -not (Test-Path -LiteralPath $whatIfDir)
     Assert-Check "Register-BackupTask -WhatIf changes nothing" ($taskAbsent -and $dirAbsent) `
         "tareaRegistrada=$(-not $taskAbsent), directorioCreado=$(-not $dirAbsent)"
+
+    # A1b. sqlcmd en carpeta escribible por BUILTIN\Users -> registro rechazado
+    $unsafeBin = Join-Path $tempRoot "unsafe_bin"
+    New-Item -ItemType Directory -Path $unsafeBin -Force | Out-Null
+    $unsafeSqlcmd = Join-Path $unsafeBin "sqlcmd.exe"
+    Copy-Item -LiteralPath (Join-Path $env:SystemRoot "System32\whoami.exe") -Destination $unsafeSqlcmd
+    Grant-TestAce -Path $unsafeBin -Sid "S-1-5-32-545" -Rights Modify -Inherit
+    $unsafeInstall = Join-Path $tempRoot "unsafe_install_target"
+    $us = Invoke-PsFile -ScriptPath $registerPs1 -Arguments @("-BackupDirectory", $whatIfDir, "-TaskName", $whatIfTaskName, "-TaskPath", "\GymSystemCI\",
+        "-SqlcmdPath", $unsafeSqlcmd, "-InstallDirectory", $unsafeInstall, "-WhatIf")
+    $usOk = ($us.ExitCode -ne 0) -and ($us.Text -match 'RUTA_NO_PROTEGIDA \(sqlcmd\.exe\)') -and ($us.Text -match 'S-1-5-32-545|Users|Usuarios') -and
+            (-not (Test-Path -LiteralPath $unsafeInstall)) -and ($null -eq (Get-ScheduledTask -TaskName $whatIfTaskName -ErrorAction SilentlyContinue))
+    Assert-Check "Register-BackupTask refuses sqlcmd.exe writable by non-admin users" $usOk "exit=$($us.ExitCode) out=$($us.Text)"
+
+    # A1c. Directorio de instalacion bajo una carpeta que BUILTIN\Users controla -> registro rechazado
+    $unsafeParent = Join-Path $tempRoot "unsafe_parent"
+    New-Item -ItemType Directory -Path $unsafeParent -Force | Out-Null
+    Grant-TestAce -Path $unsafeParent -Sid "S-1-5-32-545" -Rights FullControl -Inherit
+    $unsafeInstall2 = Join-Path $unsafeParent "GymSystem\Backup"
+    $ui = Invoke-PsFile -ScriptPath $registerPs1 -Arguments @("-BackupDirectory", $whatIfDir, "-TaskName", $whatIfTaskName, "-TaskPath", "\GymSystemCI\",
+        "-InstallDirectory", $unsafeInstall2, "-WhatIf")
+    $uiOk = ($ui.ExitCode -ne 0) -and ($ui.Text -match 'RUTA_NO_PROTEGIDA \(directorio de instalacion\)') -and (-not (Test-Path -LiteralPath $unsafeInstall2))
+    Assert-Check "Register-BackupTask refuses an install directory whose parent is writable by non-admin users" $uiOk "exit=$($ui.ExitCode) out=$($ui.Text)"
 
     # =========================================================
     # A2. Register-BackupTask parametros invalidos
@@ -258,6 +306,35 @@ try {
     $v2 = Invoke-PsFile -ScriptPath $aclPs1 -Arguments @("-Path", $aclDir, "-ServiceAccount", $currentSid, "-VerifyOnly")
     Assert-Check "Set-BackupDirectoryAcl -VerifyOnly passes after apply" ($v2.ExitCode -eq 0) "exit=$($v2.ExitCode)"
 
+    # A3b. Un .bak con ACE explicita de lectura para BUILTIN\Users (recepcion) dentro del destino restringido
+    $leakDir = Join-Path $tempRoot "acl_leaky_bak"
+    New-Item -ItemType Directory -Path $leakDir -Force | Out-Null
+    $null = Invoke-PsFile -ScriptPath $aclPs1 -Arguments @("-Path", $leakDir, "-ServiceAccount", $currentSid)
+    $leakOld = New-OldBak -Dir $leakDir -Name "SistemaGimnasio_Full_20250101_000000_leak0001.bak" -AgeDays 30
+    $leakBak = New-OldBak -Dir $leakDir -Name "SistemaGimnasio_Full_20250102_000000_leak0002.bak" -AgeDays 2
+    Grant-TestAce -Path $leakBak -Sid "S-1-5-32-545" -Rights Read
+    $lv = Invoke-PsFile -ScriptPath $aclPs1 -Arguments @("-Path", $leakDir, "-ServiceAccount", $currentSid, "-VerifyOnly")
+    Assert-Check "Set-BackupDirectoryAcl -VerifyOnly detects a .bak with explicit ACE for BUILTIN\Users" `
+        ($lv.ExitCode -ne 0 -and $lv.Text -match 'ACL_RESTRICTED=FAIL' -and $lv.Text -match 'leak0002\.bak' -and $lv.Text -match 'explicita') "exit=$($lv.ExitCode)"
+
+    $leakOutbox = Join-Path $tempRoot "leak_outbox"
+    $leakCfg = Join-Path $tempRoot "alert-config-leak.json"
+    Write-AlertConfig -Path $leakCfg -Outbox $leakOutbox
+    $lb = Invoke-PsFile -ScriptPath $backupPs1 -Arguments @("-BackupDirectory", $leakDir, "-RequireRestrictedAcl", "-AllowedAclPrincipals", $currentSid,
+        "-AlertScriptPath", $alertPs1, "-AlertConfigPath", $leakCfg)
+    $leakAlerts = @(Get-ChildItem -LiteralPath $leakOutbox -Filter "backup-alert_*.txt" -ErrorAction SilentlyContinue)
+    $leakAlertText = if ($leakAlerts.Count -gt 0) { Get-Content -LiteralPath $leakAlerts[0].FullName -Raw } else { "" }
+    $lbOk = ($lb.ExitCode -ne 0) -and ($lb.Text -match 'ERROR DE SEGURIDAD DE DESTINO') -and ($lb.Text -match 'leak0002\.bak') -and
+            (Test-Path -LiteralPath $leakOld) -and ($leakAlerts.Count -eq 1) -and ($leakAlertText -match 'leak0002\.bak')
+    Assert-Check "Backup-Database fails closed and alerts when a .bak inside the destination has a foreign explicit ACE" $lbOk `
+        "exit=$($lb.ExitCode), copiaConservada=$(Test-Path -LiteralPath $leakOld), alertas=$($leakAlerts.Count)"
+
+    $lr = Invoke-PsFile -ScriptPath $aclPs1 -Arguments @("-Path", $leakDir, "-ServiceAccount", $currentSid)
+    $lr2 = Invoke-PsFile -ScriptPath $aclPs1 -Arguments @("-Path", $leakDir, "-ServiceAccount", $currentSid, "-VerifyOnly")
+    $repairOk = ($lr.ExitCode -eq 0) -and ($lr2.ExitCode -eq 0) -and (Test-Path -LiteralPath $leakBak) -and (-not (Test-HasExplicitAce -Path $leakBak -Sid "S-1-5-32-545"))
+    Assert-Check "Set-BackupDirectoryAcl repairs files inside the destination (explicit foreign ACE removed, file kept)" $repairOk `
+        "apply=$($lr.ExitCode), verify=$($lr2.ExitCode), aceUsers=$(Test-HasExplicitAce -Path $leakBak -Sid 'S-1-5-32-545')"
+
     # =========================================================
     # A4. Backup-Database.ps1 con lista blanca
     # =========================================================
@@ -272,11 +349,18 @@ try {
         [System.Security.AccessControl.AccessControlType]::Allow)))
     Set-Acl -LiteralPath $aclDir -AclObject $extraAcl
     $aclOld = New-OldBak -Dir $aclDir -Name "SistemaGimnasio_Full_20250101_000000_acl00001.bak" -AgeDays 30
-    $deny = Invoke-PsFile -ScriptPath $backupPs1 -Arguments @("-BackupDirectory", $aclDir, "-RequireRestrictedAcl", "-AllowedAclPrincipals", $currentSid)
+    $denyOutbox = Join-Path $tempRoot "deny_outbox"
+    $denyCfg = Join-Path $tempRoot "alert-config-deny.json"
+    Write-AlertConfig -Path $denyCfg -Outbox $denyOutbox
+    $deny = Invoke-PsFile -ScriptPath $backupPs1 -Arguments @("-BackupDirectory", $aclDir, "-RequireRestrictedAcl", "-AllowedAclPrincipals", $currentSid,
+        "-AlertScriptPath", $alertPs1, "-AlertConfigPath", $denyCfg)
     $newBaks = @(Get-ChildItem -LiteralPath $aclDir -Filter "SistemaGimnasio_Full_*.bak" | Where-Object { $_.FullName -ne $aclOld })
-    $denyOk = ($deny.ExitCode -ne 0) -and ($deny.Text -match 'ERROR DE SEGURIDAD DE DESTINO') -and ($deny.Text -match 'S-1-5-4') -and (Test-Path -LiteralPath $aclOld) -and ($newBaks.Count -eq 0)
-    Assert-Check "Backup-Database fails closed when a non-allowlisted principal (INTERACTIVE) has access" $denyOk `
-        "exit=$($deny.ExitCode), copiaPreviaConservada=$(Test-Path -LiteralPath $aclOld), nuevos=$($newBaks.Count)"
+    $denyAlerts = @(Get-ChildItem -LiteralPath $denyOutbox -Filter "backup-alert_*.txt" -ErrorAction SilentlyContinue)
+    $denyAlertText = if ($denyAlerts.Count -gt 0) { Get-Content -LiteralPath $denyAlerts[0].FullName -Raw } else { "" }
+    $denyOk = ($deny.ExitCode -ne 0) -and ($deny.Text -match 'ERROR DE SEGURIDAD DE DESTINO') -and ($deny.Text -match 'S-1-5-4') -and (Test-Path -LiteralPath $aclOld) -and ($newBaks.Count -eq 0) -and
+              ($denyAlerts.Count -eq 1) -and ($denyAlertText -match 'ERROR DE SEGURIDAD DE DESTINO')
+    Assert-Check "Backup-Database fails closed and delivers the alert when a non-allowlisted principal (INTERACTIVE) has access" $denyOk `
+        "exit=$($deny.ExitCode), copiaPreviaConservada=$(Test-Path -LiteralPath $aclOld), nuevos=$($newBaks.Count), alertas=$($denyAlerts.Count)"
 
     # =========================================================
     # A5. Fallo -> alerta (estado, bandeja, bitacora, evento 1001) y copias conservadas
@@ -317,6 +401,52 @@ try {
     $mailFiles = @(Get-ChildItem -LiteralPath $mailOutbox -Filter "backup-alert_*.txt" -ErrorAction SilentlyContinue)
     $mailText = if ($mailFiles.Count -gt 0) { Get-Content -LiteralPath $mailFiles[0].FullName -Raw } else { "" }
     Assert-Check "Optional SMTP alert keeps outbox copy and reports send failure (exit 2)" ($mr.ExitCode -eq 2 -and $mailText -match 'ENVIO_CORREO=FALLO') "exit=$($mr.ExitCode), archivos=$($mailFiles.Count)"
+
+    # A6b. Configuracion danada (JSON truncado): la alerta se entrega igual en la bandeja por defecto
+    $brokenCfg = Join-Path $tempRoot "alert-config-broken.json"
+    Set-Content -LiteralPath $brokenCfg -Value '{ "OutboxDirectory": "C:\\NoUsar", "Smtp": { "Server": "smtp' -Encoding UTF8
+    $marker = "MARCA_" + [Guid]::NewGuid().ToString("N")
+    $programDataDir = if ([string]::IsNullOrWhiteSpace($env:ProgramData)) { "C:\ProgramData" } else { $env:ProgramData }
+    $defaultOutbox = Join-Path $programDataDir "GymSystem\BackupAlerts"
+    $br = Invoke-PsFile -ScriptPath $alertPs1 -Arguments @("-Subject", "[ALERTA RESPALDO] $marker", "-Message", "fallo sintetico", "-ConfigPath", $brokenCfg)
+    $brFiles = @(Get-ChildItem -LiteralPath $defaultOutbox -Filter "backup-alert_*.txt" -ErrorAction SilentlyContinue | Where-Object { (Get-Content -LiteralPath $_.FullName -Raw) -match $marker })
+    $brText = if ($brFiles.Count -gt 0) { Get-Content -LiteralPath $brFiles[0].FullName -Raw } else { "" }
+    Assert-Check "Corrupt alert config still delivers the local alert and records the config error (exit 3)" `
+        ($br.ExitCode -eq 3 -and $brFiles.Count -eq 1 -and $brText -match 'CONFIG_ALERTA=ERROR') "exit=$($br.ExitCode), alertas=$($brFiles.Count)"
+    foreach ($f in $brFiles) { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue }
+
+    # A6c. Autenticacion SMTP sin TLS: configuracion rechazada, nada enviado
+    $noTlsOutbox = Join-Path $tempRoot "notls_outbox"
+    $noTlsPickup = Join-Path $tempRoot "notls_pickup"
+    $noTlsCfg = Join-Path $tempRoot "alert-config-notls.json"
+    ([ordered]@{ OutboxDirectory = $noTlsOutbox; Smtp = [ordered]@{ Server = "127.0.0.1"; Port = 2599; UseSsl = $false; PickupDirectory = $noTlsPickup;
+        From = "respaldos@gimnasio.invalid"; To = @("responsable@gimnasio.invalid"); SmtpAuthFile = (Join-Path $tempRoot "smtp-auth.clixml") } } | ConvertTo-Json -Depth 3) |
+        Set-Content -LiteralPath $noTlsCfg -Encoding UTF8
+    $nt = Invoke-PsFile -ScriptPath $alertPs1 -Arguments @("-Subject", "[ALERTA RESPALDO] prueba", "-Message", "fallo sintetico", "-ConfigPath", $noTlsCfg)
+    $ntFiles = @(Get-ChildItem -LiteralPath $noTlsOutbox -Filter "backup-alert_*.txt" -ErrorAction SilentlyContinue)
+    $ntText = if ($ntFiles.Count -gt 0) { Get-Content -LiteralPath $ntFiles[0].FullName -Raw } else { "" }
+    $ntEml = @(Get-ChildItem -LiteralPath $noTlsPickup -Filter "*.eml" -ErrorAction SilentlyContinue)
+    Assert-Check "SMTP credentials without TLS are rejected (no mail sent, local alert kept)" `
+        ($nt.ExitCode -eq 2 -and $ntText -match 'ENVIO_CORREO=RECHAZADO' -and $ntText -notmatch 'ENVIO_CORREO=FALLO' -and $ntEml.Count -eq 0) "exit=$($nt.ExitCode), eml=$($ntEml.Count)"
+
+    # A6d. El correo va resumido: sin cuentas, identidades ni rutas; el detalle queda en la bandeja local
+    $sumOutbox = Join-Path $tempRoot "summary_outbox"
+    $sumPickup = Join-Path $tempRoot "summary_pickup"
+    $sumCfg = Join-Path $tempRoot "alert-config-summary.json"
+    ([ordered]@{ OutboxDirectory = $sumOutbox; Smtp = [ordered]@{ PickupDirectory = $sumPickup; From = "respaldos@gimnasio.invalid"; To = @("responsable@gimnasio.invalid") } } | ConvertTo-Json -Depth 3) |
+        Set-Content -LiteralPath $sumCfg -Encoding UTF8
+    $sensitive = 'Destino: D:\Backups\GymPrivado; acceso de NT SERVICE\MSSQL$SQLEXPRESS01 (S-1-5-21-1111-2222-3333-1001) y RECEPCION\operador1'
+    $sm = Invoke-PsFile -ScriptPath $alertPs1 -Arguments @("-Subject", "[ALERTA RESPALDO] Fallo en respaldo de SistemaGimnasio (.\SQLEXPRESS01)", "-Message", $sensitive,
+        "-ServerInstance", ".\SQLEXPRESS01", "-DatabaseName", "SistemaGimnasio", "-ConfigPath", $sumCfg)
+    $eml = @(Get-ChildItem -LiteralPath $sumPickup -Filter "*.eml" -ErrorAction SilentlyContinue)
+    $emlText = if ($eml.Count -gt 0) { Get-Content -LiteralPath $eml[0].FullName -Raw } else { "" }
+    $sumLocal = @(Get-ChildItem -LiteralPath $sumOutbox -Filter "backup-alert_*.txt" -ErrorAction SilentlyContinue)
+    $sumLocalText = if ($sumLocal.Count -gt 0) { Get-Content -LiteralPath $sumLocal[0].FullName -Raw } else { "" }
+    $leaks = @('GymPrivado', 'MSSQL', 'S-1-5-21', 'operador1', 'SQLEXPRESS01', 'Backups') | Where-Object { $emlText -match [regex]::Escape($_) }
+    $sumOk = ($sm.ExitCode -eq 0) -and ($eml.Count -eq 1) -and ($emlText -match 'Fallo en el respaldo programado') -and ($emlText -match 'backup-alert_') -and
+             (@($leaks).Count -eq 0) -and ($sumLocalText -match 'MSSQL\$SQLEXPRESS01') -and ($sumLocalText -match 'GymPrivado')
+    Assert-Check "Alert e-mail is a summary without accounts, identities or paths (full detail only in local outbox)" $sumOk `
+        "exit=$($sm.ExitCode), eml=$($eml.Count), fugas=[$(@($leaks) -join ', ')]"
 
     # =========================================================
     # Fase B: en vivo con LocalDB
@@ -445,7 +575,6 @@ SELECT CONCAT(t, N'|', c, N'|', k) FROM #fp ORDER BY t;
         $rtoWatch = [System.Diagnostics.Stopwatch]::StartNew()
         $rs = Invoke-Native -Exe $sqlcmdExe -Arguments @("-S", $destInst, "-E", "-b", "-v", "BackupFile=`"$bakFile`"", "-v", "ConfirmOverwriteExistingDrillDb=`"NO`"", "-i", $drillSql)
         $fpRestored = Get-Fingerprint -Instance $destInst -Database "SistemaGimnasio_Drill"
-        $rtoWatch.Stop()
         $rsOk = ($rs.ExitCode -eq 0) -and ($rs.Text -match 'DRILL_STATUS=OK')
         Assert-Check "restore-drill.sql restored the backup on a different instance (VERIFYONLY + CHECKDB)" $rsOk `
             $(if ($rsOk) { "DRILL_STATUS=OK en $destInst" } else { "exit=$($rs.ExitCode) out=$($rs.Text)" })
@@ -456,6 +585,7 @@ SELECT CONCAT(t, N'|', c, N'|', k) FROM #fp ORDER BY t;
             $r = if ($fpRestored.Map.Contains($k)) { $fpRestored.Map[$k] } else { $null }
             if ($null -eq $r -or $r.Count -ne $b.Count -or $r.Checksum -ne $b.Checksum) { $mismatch += $k }
         }
+        $rtoWatch.Stop()  # el RTO incluye restauracion, CHECKDB, huella y comparacion
         $metrics.tablesCompared = $fpBefore.Map.Count
         Assert-Check "Restored rows and checksums match the source at backup time (all tables)" ($fpRestored.ExitCode -eq 0 -and $mismatch.Count -eq 0 -and $fpRestored.Map.Count -eq $fpBefore.Map.Count) `
             "tablas=$($fpBefore.Map.Count), diferencias=[$($mismatch -join ', ')]"
@@ -469,7 +599,8 @@ SELECT CONCAT(t, N'|', c, N'|', k) FROM #fp ORDER BY t;
         $metrics.rpoSeconds = [math]::Round(($incidentUtc - $recoveryPointUtc).TotalSeconds, 2)
         Assert-Check "Measured RTO within target ($RtoTargetMinutes min)" ($metrics.rtoSeconds -le ($RtoTargetMinutes * 60)) "RTO medido=$($metrics.rtoSeconds) s"
         Assert-Check "Measured RPO within target ($RpoTargetHours h)" ($metrics.rpoSeconds -le ($RpoTargetHours * 3600)) "RPO medido=$($metrics.rpoSeconds) s ($($metrics.lostRowsMeasured) filas posteriores al respaldo)"
-        Assert-Check "Worst-case RPO with daily schedule within target" ($metrics.rpoScheduleHours -le $RpoTargetHours) "frecuencia diaria=24 h vs objetivo $RpoTargetHours h"
+        Assert-Check "Theoretical worst-case RPO of the daily schedule within target (not measured)" ($metrics.rpoScheduleHours -le $RpoTargetHours) `
+            "teorico: 24 h con respaldo diario; ~48 h si una corrida falla y nadie actua (la alerta 1001/bandeja permite intervenir antes)"
 
         # ---------------- B5: fallo SQL real con -b ----------------
         Write-Host "`n--- B5: Fallo SQL real (base inexistente en destino) ---" -ForegroundColor Yellow
@@ -490,6 +621,75 @@ SELECT CONCAT(t, N'|', c, N'|', k) FROM #fp ORDER BY t;
             "exit=$($sf.ExitCode), copiaConservada=$(Test-Path -LiteralPath $sqlFailOld), estado=$(if ($sfs) { $sfs.status } else { 'n/a' }), alertas=$($sfAlerts.Count)"
         Assert-Check "Real SQL error recorded as Event ID 1001" ((Get-FailureEvents -Since $sqlFailSince).Count -ge 1) "evento 1001"
 
+        # ---------------- B5b: .bak creado pero RESTORE VERIFYONLY falla (archivo corrompido antes de verificar) ----------------
+        Write-Host "`n--- B5b: RESTORE VERIFYONLY falla sobre un .bak corrompido ---" -ForegroundColor Yellow
+        $injectDir = Join-Path $tempRoot "inject"
+        New-Item -ItemType Directory -Path $injectDir -Force | Out-Null
+        $injectPs1 = Join-Path $injectDir "inject-verify.ps1"
+        $injectCmd = Join-Path $injectDir "sqlcmd-inject.cmd"
+        $injectBody = @'
+$ErrorActionPreference = 'Continue'
+$real = $env:GYM_REAL_SQLCMD
+$a = @($args)
+$inst = $null; $inputFile = $null; $vars = @()
+for ($i = 0; $i -lt $a.Count; $i++) {
+    if ($a[$i] -ceq '-S') { $inst = $a[$i + 1]; $i++ }
+    elseif ($a[$i] -ceq '-i') { $inputFile = $a[$i + 1]; $i++ }
+    elseif ($a[$i] -ceq '-v') { $vars += $a[$i + 1]; $i++ }
+}
+$sql = Get-Content -LiteralPath $inputFile -Raw
+$pattern = 'RESTORE\s+VERIFYONLY\s+FROM\s+DISK\s*=\s*@BackupFile\s+WITH\s+CHECKSUM\s*;'
+if ($sql -notmatch $pattern) { Write-Output 'INJECT_ERROR=patron VERIFYONLY no encontrado'; exit 99 }
+$mod = [regex]::Replace($sql, $pattern, "PRINT N'INJECT_BACKUP_FILE=' + @BackupFile; RETURN;")
+$modFile = Join-Path $env:TEMP ("inject_" + [Guid]::NewGuid().ToString('N') + ".sql")
+Set-Content -LiteralPath $modFile -Value $mod -Encoding UTF8
+$vArgs = @()
+foreach ($v in $vars) { $k, $val = $v -split '=', 2; $vArgs += @('-v', ($k + '="' + $val.Trim('"') + '"')) }
+$o1 = @(& $real -S $inst -E -b -i $modFile @vArgs 2>&1 | ForEach-Object { [string]$_ })
+Remove-Item -LiteralPath $modFile -Force -ErrorAction SilentlyContinue
+$o1 | ForEach-Object { Write-Output $_ }
+$line = $o1 | Where-Object { $_ -match '^\s*INJECT_BACKUP_FILE=(.+)$' } | Select-Object -First 1
+if (-not $line) { Write-Output 'INJECT_ERROR=no se creo el respaldo'; exit 98 }
+$bak = ([regex]::Match($line, '^\s*INJECT_BACKUP_FILE=(.+)$')).Groups[1].Value.Trim()
+$fs = [System.IO.File]::Open($bak, 'Open', 'ReadWrite')
+try {
+    $buf = [byte[]](,0x5A * 65536)
+    foreach ($frac in @(0.3, 0.5, 0.7)) { $fs.Position = [long]($fs.Length * $frac); $fs.Write($buf, 0, $buf.Length) }
+} finally { $fs.Close() }
+Write-Output "INJECT_CORRUPTED=$bak"
+$o2 = @(& $real -S $inst -E -b -Q "RESTORE VERIFYONLY FROM DISK = N'$bak' WITH CHECKSUM;" 2>&1 | ForEach-Object { [string]$_ })
+$code = $LASTEXITCODE
+$o2 | ForEach-Object { Write-Output $_ }
+Write-Output "INJECT_VERIFY_EXIT=$code"
+exit $code
+'@
+        Set-Content -LiteralPath $injectPs1 -Value $injectBody -Encoding ASCII
+        Set-Content -LiteralPath $injectCmd -Value ("@echo off`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0inject-verify.ps1`" %*`r`nexit /b %ERRORLEVEL%`r`n") -Encoding ASCII
+        $vfDir = Join-Path $tempRoot "verify_fail"
+        New-Item -ItemType Directory -Path $vfDir -Force | Out-Null
+        $vfOld = New-OldBak -Dir $vfDir -Name "SistemaGimnasio_Full_20250101_000000_vfai0001.bak" -AgeDays 30
+        $vfOutbox = Join-Path $tempRoot "verify_fail_outbox"
+        $vfCfg = Join-Path $tempRoot "alert-config-verifyfail.json"
+        Write-AlertConfig -Path $vfCfg -Outbox $vfOutbox
+        $vfStatus = Join-Path $tempRoot "verify_fail_status.json"
+        $vfSince = (Get-Date).AddSeconds(-2)
+        $env:GYM_REAL_SQLCMD = $sqlcmdExe
+        $vf = Invoke-PsFile -ScriptPath $backupPs1 -Arguments @("-ServerInstance", $origInst, "-BackupDirectory", $vfDir, "-SqlcmdPath", $injectCmd,
+            "-StatusPath", $vfStatus, "-AlertScriptPath", $alertPs1, "-AlertConfigPath", $vfCfg)
+        Remove-Item Env:\GYM_REAL_SQLCMD -ErrorAction SilentlyContinue
+        $vfExit = ([regex]::Match($vf.Text, 'INJECT_VERIFY_EXIT=(-?\d+)')).Groups[1].Value
+        $vfNew = @(Get-ChildItem -LiteralPath $vfDir -Filter "SistemaGimnasio_Full_*.bak" | Where-Object { $_.FullName -ne $vfOld })
+        Assert-Check "Backup created but RESTORE VERIFYONLY fails on the corrupted .bak -> task fails" `
+            ($vf.ExitCode -ne 0 -and $vf.Text -match 'INJECT_CORRUPTED=' -and $vfExit -ne '' -and $vfExit -ne '0' -and $vf.Text -notmatch 'BACKUP_VERIFIED=OK' -and $vf.Text -match 'sqlcmd finaliz') `
+            "exit=$($vf.ExitCode), verifyExit=$vfExit, out=$(if ($vf.ExitCode -eq 0 -or $vfExit -eq '' -or $vfExit -eq '0') { $vf.Text } else { 'ok' })"
+        Assert-Check "VERIFYONLY failure applies no retention (previous backups kept, unverified .bak left for analysis)" `
+            ((Test-Path -LiteralPath $vfOld) -and $vfNew.Count -eq 1) "copiaPrevia=$(Test-Path -LiteralPath $vfOld), nuevosSinVerificar=$($vfNew.Count)"
+        $vfs = Read-StatusJson -Path $vfStatus
+        $vfAlerts = @(Get-ChildItem -LiteralPath $vfOutbox -Filter "backup-alert_*.txt" -ErrorAction SilentlyContinue)
+        Assert-Check "VERIFYONLY failure alerts the responsible (status FAILED, outbox, Event ID 1001)" `
+            ($null -ne $vfs -and $vfs.status -eq 'FAILED' -and $vfAlerts.Count -eq 1 -and (Get-FailureEvents -Since $vfSince).Count -ge 1) `
+            "estado=$(if ($vfs) { $vfs.status } else { 'n/a' }), alertas=$($vfAlerts.Count)"
+
         # ---------------- B6: tarea programada real ----------------
         Write-Host "`n--- B6: Tarea programada real con fallo forzado ---" -ForegroundColor Yellow
         if ($isAdmin) {
@@ -500,16 +700,42 @@ SELECT CONCAT(t, N'|', c, N'|', k) FROM #fp ORDER BY t;
             $taskOutbox = Join-Path $tempRoot "task_outbox"
             $taskCfg = Join-Path $tempRoot "alert-config-task.json"
             Write-AlertConfig -Path $taskCfg -Outbox $taskOutbox
-            $reg = Invoke-PsFile -ScriptPath $registerPs1 -Arguments @("-BackupDirectory", $taskBkDir, "-LogDirectory", $taskLogDir,
-                "-TaskName", $taskName, "-TaskPath", $taskPath, "-NoSqlServiceAccount", "-SqlcmdPath", "C:\inexistente\sqlcmd.exe",
+            $script:installDirToRemove = Join-Path $env:ProgramFiles "GymSystemCI_$runId"
+            $taskInstall = Join-Path $script:installDirToRemove "Backup"
+
+            # Registro real rechazado si sqlcmd.exe es escribible por usuarios no administradores
+            $regBad = Invoke-PsFile -ScriptPath $registerPs1 -Arguments @("-BackupDirectory", $taskBkDir, "-LogDirectory", $taskLogDir, "-InstallDirectory", $taskInstall,
+                "-TaskName", $taskName, "-TaskPath", $taskPath, "-NoSqlServiceAccount", "-SqlcmdPath", $unsafeSqlcmd, "-AlertConfigPath", $taskCfg)
+            $badTask = Get-ScheduledTask -TaskName $taskName -TaskPath $taskPath -ErrorAction SilentlyContinue
+            if ($badTask) { $taskToRemove = @{ Name = $taskName; Path = $taskPath } }
+            Assert-Check "Real registration aborts (no task, nothing installed) when sqlcmd.exe is user-writable" `
+                ($regBad.ExitCode -ne 0 -and $regBad.Text -match 'RUTA_NO_PROTEGIDA' -and $null -eq $badTask -and -not (Test-Path -LiteralPath $taskInstall)) "exit=$($regBad.ExitCode)"
+
+            $reg = Invoke-PsFile -ScriptPath $registerPs1 -Arguments @("-BackupDirectory", $taskBkDir, "-LogDirectory", $taskLogDir, "-InstallDirectory", $taskInstall,
+                "-TaskName", $taskName, "-TaskPath", $taskPath, "-NoSqlServiceAccount", "-SqlcmdPath", $sqlcmdExe,
                 "-AlertConfigPath", $taskCfg, "-ServerInstance", $origInst)
             $task = Get-ScheduledTask -TaskName $taskName -TaskPath $taskPath -ErrorAction SilentlyContinue
             if ($task) { $taskToRemove = @{ Name = $taskName; Path = $taskPath } }
             $taskArgs = if ($task) { [string]$task.Actions[0].Arguments } else { "" }
-            $regOk = ($reg.ExitCode -eq 0) -and ($null -ne $task) -and ($taskArgs -match '-RequireRestrictedAcl') -and ($taskArgs -match 'Send-BackupAlert\.ps1') -and ($task.Principal.UserId -match 'SYSTEM')
-            Assert-Check "Register-BackupTask registers the daily task (SYSTEM, restricted ACL, alert script)" $regOk "exit=$($reg.ExitCode) out=$($reg.Text)"
+            $taskExe = if ($task) { [string]$task.Actions[0].Execute } else { "" }
+            $regOk = ($reg.ExitCode -eq 0) -and ($null -ne $task) -and ($taskArgs -match '-RequireRestrictedAcl') -and ($taskArgs -match '-AllowedAclPrincipals "S-1-5-18"') -and
+                     ($taskArgs -match [regex]::Escape("-File `"$taskInstall\Backup-Database.ps1`"")) -and ($taskArgs -match [regex]::Escape("$taskInstall\Send-BackupAlert.ps1")) -and
+                     (-not $taskArgs.Contains($RepoRoot)) -and ($taskExe -match 'System32\\WindowsPowerShell\\v1\.0\\powershell\.exe$') -and ($task.Principal.UserId -match 'SYSTEM')
+            Assert-Check "Register-BackupTask registers the task running protected installed code (not the checkout), strict allowlist" $regOk "exit=$($reg.ExitCode) args=$taskArgs out=$($reg.Text)"
+
+            $instFiles = @("Backup-Database.ps1", "backup-database.sql", "Send-BackupAlert.ps1", "backup-alert.json") | ForEach-Object { Join-Path $taskInstall $_ }
+            $instAcl = if (Test-Path -LiteralPath $taskInstall) { Get-Acl -LiteralPath $taskInstall } else { $null }
+            $instSids = if ($instAcl) { @($instAcl.Access | Where-Object { $_.AccessControlType -eq 'Allow' } | ForEach-Object { $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } | Select-Object -Unique) } else { @() }
+            $instOk = ($null -ne $instAcl) -and $instAcl.AreAccessRulesProtected -and (@($instSids | Where-Object { @('S-1-5-18', 'S-1-5-32-544') -notcontains $_ }).Count -eq 0) -and
+                      (@($instFiles | Where-Object { -not (Test-Path -LiteralPath $_) }).Count -eq 0) -and ($reg.Text -match 'PATH_PROTECTED=OK \(sqlcmd\.exe\)')
+            Assert-Check "Installed code directory is writable only by SYSTEM/Administrators" $instOk "SIDs=$($instSids -join ','), protegida=$(if ($instAcl) { $instAcl.AreAccessRulesProtected } else { 'n/a' })"
+
             $taskAcl = Invoke-PsFile -ScriptPath $aclPs1 -Arguments @("-Path", $taskBkDir, "-VerifyOnly")
             Assert-Check "Registered task destination is restricted (SYSTEM/Administrators only)" ($taskAcl.ExitCode -eq 0) "exit=$($taskAcl.ExitCode)"
+
+            # Fallo forzado: un .bak dentro del destino con lectura explicita para BUILTIN\Users
+            $taskLeak = New-OldBak -Dir $taskBkDir -Name "SistemaGimnasio_Full_20250103_000000_task0001.bak" -AgeDays 1
+            Grant-TestAce -Path $taskLeak -Sid "S-1-5-32-545" -Rights Read
 
             if ($task) {
                 $taskSince = (Get-Date).AddSeconds(-2)
@@ -526,7 +752,7 @@ SELECT CONCAT(t, N'|', c, N'|', k) FROM #fp ORDER BY t;
                 $tAlerts = @(Get-ChildItem -LiteralPath $taskOutbox -Filter "backup-alert_*.txt" -ErrorAction SilentlyContinue)
                 Assert-Check "Scheduled task failure alerts the responsible (outbox)" ($tAlerts.Count -ge 1) "alertas=$($tAlerts.Count)"
                 $tStatus = Read-StatusJson -Path (Join-Path $taskLogDir "gym-backup-status.json")
-                Assert-Check "Scheduled task failure writes status FAILED" ($null -ne $tStatus -and $tStatus.status -eq 'FAILED') "estado=$(if ($tStatus) { $tStatus.status } else { 'n/a' })"
+                Assert-Check "Scheduled task failure writes status FAILED (foreign ACE on a .bak detected)" ($null -ne $tStatus -and $tStatus.status -eq 'FAILED' -and $tStatus.detail -match 'task0001\.bak') "estado=$(if ($tStatus) { $tStatus.status + ': ' + $tStatus.detail } else { 'n/a' })"
                 Assert-Check "Scheduled task failure recorded as Event ID 1001" ((Get-FailureEvents -Since $taskSince).Count -ge 1) "evento 1001"
             }
         } elseif (-not $RequireLive) {
@@ -540,20 +766,30 @@ SELECT CONCAT(t, N'|', c, N'|', k) FROM #fp ORDER BY t;
     Assert-Check "Unhandled exception guard in test-backup-drill.ps1" $false "Excepcion no controlada: $($_.Exception.Message) $pos"
 } finally {
     if ($taskToRemove) {
-        try { Unregister-ScheduledTask -TaskName $taskToRemove.Name -TaskPath $taskToRemove.Path -Confirm:$false -ErrorAction Stop } catch { Write-Warning "No se pudo eliminar la tarea de prueba: $($_.Exception.Message)" }
+        $unregOk = $true; $unregMsg = "tarea eliminada"
+        try { Unregister-ScheduledTask -TaskName $taskToRemove.Name -TaskPath $taskToRemove.Path -Confirm:$false -ErrorAction Stop } catch { $unregOk = $false; $unregMsg = $_.Exception.Message }
+        Assert-Check "Cleanup: scheduled test task removed" ($unregOk -and $null -eq (Get-ScheduledTask -TaskName $taskToRemove.Name -TaskPath $taskToRemove.Path -ErrorAction SilentlyContinue)) $unregMsg
+    }
+    if ($script:installDirToRemove -and (Test-Path -LiteralPath $script:installDirToRemove)) {
+        $rmMsg = "eliminado"
+        try { Remove-Item -LiteralPath $script:installDirToRemove -Recurse -Force -ErrorAction Stop } catch { $rmMsg = $_.Exception.Message }
+        Assert-Check "Cleanup: protected install directory removed" (-not (Test-Path -LiteralPath $script:installDirToRemove)) $rmMsg
     }
     if ($sqllocaldb) {
         foreach ($inst in $instancesCreated) {
             $null = Invoke-Native -Exe $sqllocaldb -Arguments @("stop", $inst, "-k")
-            $null = Invoke-Native -Exe $sqllocaldb -Arguments @("delete", $inst)
+            $del = Invoke-Native -Exe $sqllocaldb -Arguments @("delete", $inst)
+            Assert-Check "Cleanup: LocalDB instance $inst deleted" ($del.ExitCode -eq 0) "exit=$($del.ExitCode) $($del.Text)"
         }
     }
     if ($tempRoot -and (Test-Path -LiteralPath $tempRoot)) {
-        Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
+        $tmpMsg = "eliminado"
+        try { Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction Stop } catch { $tmpMsg = $_.Exception.Message }
+        Assert-Check "Cleanup: temporary drill directory removed" (-not (Test-Path -LiteralPath $tempRoot)) $tmpMsg
     }
 }
 
-$minimumChecks = if ($RequireLive) { 43 } else { 17 }
+$minimumChecks = if ($RequireLive) { 61 } else { 26 }
 if ($script:totalChecks -lt $minimumChecks) {
     Assert-Check "Minimum executed check count ($minimumChecks)" $false "Solo se ejecutaron $($script:totalChecks) comprobaciones (posible terminacion prematura)."
 }
@@ -572,7 +808,7 @@ $md = @(
     "| Respaldo + VERIFYONLY | Informativo | $($metrics.backupSeconds) s ($($metrics.backupBytes) bytes) | - |",
     "| RTO (restauracion en otra instancia + CHECKDB + comparacion de checksums) | <= $RtoTargetMinutes min | $($metrics.rtoSeconds) s | $(Format-Verdict $metrics.rtoSeconds $rtoLimitSec) |",
     "| RPO medido (incidente - punto de recuperacion) | <= $RpoTargetHours h | $($metrics.rpoSeconds) s; $($metrics.lostRowsMeasured) filas posteriores al respaldo perdidas | $(Format-Verdict $metrics.rpoSeconds $rpoLimitSec) |",
-    "| RPO peor caso con respaldo diario | <= $RpoTargetHours h | $($metrics.rpoScheduleHours) h | $(Format-Verdict ($metrics.rpoScheduleHours * 3600) $rpoLimitSec) |",
+    "| RPO teorico de peor caso con respaldo diario (NO medido) | <= $RpoTargetHours h | 24 h si todas las corridas tienen exito; ~48 h si falla una corrida y nadie actua antes de la siguiente (la alerta 1001/bandeja permite intervenir) | Teorico |",
     "| Tablas comparadas (filas + CHECKSUM_AGG) | Todas iguales | $($metrics.tablesCompared) | $(if ($metrics.tablesCompared) { 'Ver checks' } else { 'No medido' }) |",
     "| Tarea programada con fallo forzado | Alerta + LastTaskResult != 0 | LastTaskResult=$($metrics.scheduledTaskResult) | $(if ($null -ne $metrics.scheduledTaskResult -and $metrics.scheduledTaskResult -ne 0) { 'Alerta emitida' } else { 'No medido' }) |",
     "",
@@ -587,7 +823,7 @@ try {
         $mdText | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
     }
 } catch {
-    Write-Warning "No se pudo escribir el resumen del simulacro: $($_.Exception.Message)"
+    Assert-Check "Drill summary written (JSON, Markdown, GITHUB_STEP_SUMMARY)" $false "No se pudo escribir el resumen del simulacro: $($_.Exception.Message)"
 }
 Write-Host "`n$mdText"
 
