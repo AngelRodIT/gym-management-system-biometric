@@ -4,7 +4,7 @@
 .DESCRIPTION
     No existe ningún administrador ni contraseña por defecto en el repositorio.
     Este script solicita la credencial de forma interactiva (Read-Host -AsSecureString),
-    deriva el hash PBKDF2-HMAC-SHA256 con sal aleatoria (100,000 iteraciones) y registra
+    deriva el hash PBKDF2-HMAC-SHA256 con sal aleatoria (600,000 iteraciones, OWASP) y registra
     la cuenta en SQL Server dentro de una transacción junto con su evento de auditoría.
     Nunca imprime ni guarda contraseñas en archivos ni en Git.
 .EXAMPLE
@@ -50,7 +50,7 @@ function Convert-SecureStringToPlain {
 function New-Pbkdf2Sha256Hash {
     param(
         [string]$ValorPlano,
-        [int]$Iteraciones = 100000
+        [int]$Iteraciones = 600000
     )
 
     $salBytes = New-Object byte[] 32
@@ -130,7 +130,7 @@ try {
         exit 1
     }
 
-    $hashInfo = New-Pbkdf2Sha256Hash -ValorPlano $clave1 -Iteraciones 100000
+    $hashInfo = New-Pbkdf2Sha256Hash -ValorPlano $clave1 -Iteraciones 600000
 } finally {
     $clave1 = ""
     $clave2 = ""
@@ -148,12 +148,12 @@ $conn = New-Object System.Data.SqlClient.SqlConnection($builder.ConnectionString
 try {
     $conn.Open()
 
-    # Verificar que exista dbo.Operadores (migración 002 aplicada)
+    # Verificar que exista el esquema de migración 002
     $cmdTabla = $conn.CreateCommand()
-    $cmdTabla.CommandText = "SELECT CASE WHEN OBJECT_ID(N'dbo.Operadores', N'U') IS NOT NULL AND OBJECT_ID(N'dbo.AuditoriaOperaciones', N'U') IS NOT NULL THEN 1 ELSE 0 END"
+    $cmdTabla.CommandText = "SELECT CASE WHEN OBJECT_ID(N'dbo.Operadores', N'U') IS NOT NULL AND OBJECT_ID(N'dbo.AuditoriaOperaciones', N'U') IS NOT NULL AND OBJECT_ID(N'dbo.AuditoriaArchivoTrimestral', N'U') IS NOT NULL THEN 1 ELSE 0 END"
     $tablasExisten = [int]$cmdTabla.ExecuteScalar()
     if ($tablasExisten -ne 1) {
-        Write-Error "Las tablas dbo.Operadores o dbo.AuditoriaOperaciones no existen en [$DatabaseName]. Aplica primero database/migrations/002_operadores_auditoria.sql."
+        Write-Error "Las tablas dbo.Operadores, dbo.AuditoriaOperaciones o dbo.AuditoriaArchivoTrimestral no existen en [$DatabaseName]. Aplica primero database/migrations/002_operadores_auditoria.sql."
         exit 1
     }
 

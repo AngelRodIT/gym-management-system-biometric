@@ -351,4 +351,8 @@ Finalizada la instalación y configuración, ejecute la siguiente batería de va
 
 ## 9. Cuentas de Operador, Permisos y Auditoría
 
-Tras crear o migrar la base de datos (`database/migrations/002_operadores_auditoria.sql`), dé de alta el primer administrador de forma interactiva con [scripts/Initialize-FirstAdmin.ps1](../scripts/Initialize-FirstAdmin.ps1). Consulte el detalle completo de roles, matriz de permisos, bloqueo por inactividad y retención trimestral en [Docs/OPERADORES_SEGURIDAD.md](./OPERADORES_SEGURIDAD.md).
+Tras crear o migrar la base de datos (`database/migrations/002_operadores_auditoria.sql`):
+
+1. Configure el login SQL dedicado de la aplicación con privilegios mínimos por tabla (sin `UPDATE`/`DELETE` sobre `dbo.AuditoriaOperaciones` ni `dbo.AuditoriaArchivoTrimestral`, y sin acceso SQL directo para la cuenta Windows de recepción en producción) mediante [scripts/Configure-SqlLeastPrivilege.sql](../scripts/Configure-SqlLeastPrivilege.sql).
+2. Dé de alta el primer administrador de forma interactiva con [scripts/Initialize-FirstAdmin.ps1](../scripts/Initialize-FirstAdmin.ps1).
+3. Consulte el detalle completo de roles, matriz de permisos, endurecimiento SQL, riesgo residual documentado, bloqueo por inactividad y retención trimestral en [Docs/OPERADORES_SEGURIDAD.md](./OPERADORES_SEGURIDAD.md).

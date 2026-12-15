@@ -1,22 +1,22 @@
 # Cuentas de Operador, Permisos y Auditoría
 
-Este documento detalla el modelo de identidad, control de acceso en capa Core, alta inicial del primer administrador, bloqueo por inactividad y política de retención trimestral de auditoría del Sistema de Gimnasio.
+Este documento detalla el modelo de identidad, control de acceso en capa Core, alta inicial del primer administrador, endurecimiento SQL de mínimos privilegios, riesgo residual documentado, bloqueo por inactividad y política de retención trimestral de auditoría del Sistema de Gimnasio.
 
 ---
 
 ## 1. Roles y Matriz de Permisos
 
-Las restricciones se aplican directamente en `Gym_System.Core` mediante `Autorizacion.Exigir(PermisoOperacion, ...)` —no solo ocultando botones en la interfaz— y fallan de forma cerrada cuando no existe sesión autenticada.
+Las restricciones se aplican directamente en `Gym_System.Core` mediante `Autorizacion.Exigir(PermisoOperacion, ...)` —no solo ocultando botones en la interfaz— y fallan de forma cerrada cuando no existe sesión autenticada, cuando la sesión venció por inactividad o cuando el rol/estado del operador fue revocado en la base de datos.
 
 | Operación | Permiso Core | `recepcion` | `admin` |
 | :--- | :--- | :---: | :---: |
 | Consultar planes activos para cobro | `VerPlanesActivos` | Sí | Sí |
-| Cobrar plan de membresía | `CobrarPlan` | Sí | Sí |
+| Cobrar plan de membresía (`RegistrarPago` y `RegistrarPagoHistorial`) | `CobrarPlan` | Sí | Sí |
 | Cobrar visita / ver visitas | `CobrarVisita`, `VerVisitas` | Sí | Sí |
 | Consultar, dar de alta y editar socios | `VerSocios`, `AltaSocio`, `EditarSocio` | Sí | Sí |
 | Operar acceso y registrar excepciones con motivo | `OperarAcceso`, `RegistrarExcepcionAcceso` | Sí | Sí |
-| Eliminar socios | `EliminarSocio` | No | Sí |
-| Ver reportes de ingresos y tablero | `VerReportesIngresos` | No | Sí |
+| Eliminar socios (`EliminarUsuario`) | `EliminarSocio` | No | Sí |
+| Ver reportes de ingresos y tablero (`Pagos_conexion`) | `VerReportesIngresos` | No | Sí |
 | Ver catálogo completo y crear/editar/retirar planes | `VerCatalogoPlanes`, `CrearPlan`, `EditarPlan`, `RetirarPlan` | No | Sí |
 | Administrar usuarios, roles y restablecer contraseñas | `GestionarOperadores` | No | Sí |
 | Consultar auditoría y archivar trimestres | `VerAuditoria`, `ArchivarAuditoria` | No | Sí |
@@ -25,12 +25,14 @@ Las restricciones se aplican directamente en `Gym_System.Core` mediante `Autoriz
 
 ## 2. Esquema y Migración de Base de Datos
 
-- **Instalación nueva:** Ejecutar [database/SistemaGimnasio.sql](../database/SistemaGimnasio.sql), que ya incluye las tablas `dbo.Operadores`, `dbo.AuditoriaOperaciones` y `dbo.ExcepcionesAcceso`.
+- **Instalación nueva:** Ejecutar [database/SistemaGimnasio.sql](../database/SistemaGimnasio.sql), que incluye `dbo.Operadores`, `dbo.AuditoriaOperaciones`, `dbo.AuditoriaArchivoTrimestral` y `dbo.ExcepcionesAcceso` (`FK_ExcepcionesAcceso_Miembro` con `ON DELETE SET NULL`).
 - **Actualización de base existente:** Aplicar la migración idempotente y atómica [database/migrations/002_operadores_auditoria.sql](../database/migrations/002_operadores_auditoria.sql) después de [database/migrations/001_retiro_planes.sql](../database/migrations/001_retiro_planes.sql):
 
 ```powershell
 sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/002_operadores_auditoria.sql"
 ```
+
+Si la aplicación intenta iniciar sesión contra una base sin la migración 002, muestra un aviso explícito indicando la aplicación de `database/migrations/002_operadores_auditoria.sql` y `scripts/Initialize-FirstAdmin.ps1`.
 
 ---
 
@@ -55,37 +57,73 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/Initialize-FirstAdmi
     -NombreCompleto "Responsable del Gimnasio"
 ```
 
-Reglas de seguridad del arranque inicial:
+Reglas criptográficas y de arranque inicial:
 - La credencial se captura únicamente de forma interactiva y oculta (`Read-Host -AsSecureString`).
-- Se deriva en memoria con **PBKDF2-HMAC-SHA256** (`100,000` iteraciones, sal criptográfica aleatoria de 32 bytes) y solo se persisten el hash y la sal en `dbo.Operadores`.
+- Se deriva en memoria con **PBKDF2-HMAC-SHA256** (`600,000` iteraciones conforme a OWASP, sal criptográfica aleatoria de 32 bytes) y solo se persisten el hash y la sal en `dbo.Operadores`.
+- El inicio de sesión ejecuta derivación constante incluso ante usuarios inexistentes/inactivos, aplica límite progresivo anti fuerza bruta tras intentos fallidos consecutivos y **nunca** persiste el texto libre tecleado en el campo de usuario cuando la cuenta no existe (evitando registrar una contraseña pegada por error).
 - El script falla de forma cerrada si ya existe un administrador activo (salvo uso explícito de `-AllowAdditionalAdmin` en recuperación autorizada).
-- Una vez creado el primer `admin`, todas las altas, ediciones y restablecimientos de cuentas de recepción y administración se realizan desde la ventana **Usuarios** dentro de la aplicación.
 
 ---
 
-## 4. Inicio de Sesión, Bloqueo por Inactividad y Restablecimiento
+## 4. Login SQL Dedicado con Mínimos Privilegios y Riesgo Residual
 
-- **Pantalla de acceso obligatoria:** `App.xaml.cs` abre `LoginWindow` antes de construir `MainWindow`. Si el operador cancela o no autentica, la aplicación se cierra.
-- **Bloqueo automático por inactividad (10 minutos):** `MonitorInactividad` supervisa actividad de teclado y ratón; al cumplirse 10 minutos sin interacción, cierra la sesión en memoria, registra `SESION_BLOQUEO_INACTIVIDAD` en auditoría, oculta la ventana principal y exige reautenticación.
-- **Restablecimiento de contraseña:** Un operador con rol `admin` puede asignar una credencial temporal desde **Usuarios** marcando *Exigir cambio al iniciar sesión*. Al ingresar, el operador deberá definir una contraseña personal nueva.
-- **Protección de continuidad administrativa:** El sistema impide desactivar o cambiar de rol al último administrador activo.
+### 4.1. Endurecimiento de SQL Server (Recomendado para Producción)
+
+Para impedir que la cuenta Windows del operador de recepción acceda directamente a tablas sensibles (`dbo.Operadores`, `dbo.AuditoriaOperaciones`) mediante SSMS u otras herramientas SQL:
+
+1. **No otorgar** a la cuenta Windows del personal de recepción login directo a SQL Server ni membresía en `db_datareader`/`db_datawriter` en producción.
+2. Crear un **login SQL dedicado exclusivamente a la aplicación** (p. ej. `GymAppRuntimeUser`, con contraseña robusta generada fuera de Git) y aplicar [scripts/Configure-SqlLeastPrivilege.sql](../scripts/Configure-SqlLeastPrivilege.sql):
+
+```powershell
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b `
+    -v AppSqlUser="GymAppRuntimeUser" `
+    -i "scripts/Configure-SqlLeastPrivilege.sql"
+```
+
+Privilegios efectivos del rol `[rl_GymAppRuntime]`:
+- `dbo.AuditoriaOperaciones`: **solo `SELECT, INSERT`** (`DENY UPDATE, DELETE`).
+- `dbo.AuditoriaArchivoTrimestral`: **solo `SELECT, INSERT`** (`DENY UPDATE, DELETE`).
+- `dbo.Pagos`, `dbo.Visitas`, `dbo.ExcepcionesAcceso`: **solo `SELECT, INSERT`** (`DENY UPDATE, DELETE`).
+- `dbo.Membresias`, `dbo.Operadores`: **solo `SELECT, INSERT, UPDATE`** (`DENY DELETE`).
+- `dbo.Miembros`: `SELECT, INSERT, UPDATE, DELETE` (borrado controlado en Core solo para `admin`).
+- Base de datos: `DENY ALTER, DROP, CONTROL`.
+
+3. Proteger la cadena de conexión en `Sistema_Gimnasio.exe.config` y `BiometricApp.exe.config` mediante cifrado DPAPI/RSA (`aspnet_regiis -pef "connectionStrings"`) y permisos NTFS restrictivos (cuenta estándar de recepción sin privilegios de Administrador de Windows).
+
+### 4.2. Riesgo Residual Documentado (Arquitectura Cliente de Escritorio)
+
+Dado que el sistema opera como aplicación de escritorio WPF (.NET Framework 4.8) conectada directamente por ADO.NET a SQL Server (sin servidor API intermedio):
+
+- **Aislamiento de proceso local:** La aplicación comparte el equipo con el operador en turno y posee el login SQL dedicado `rl_GymAppRuntime`. Un usuario con privilegios de **Administrador local de Windows** (o acceso físico irrestricto al equipo/SQL local) podría depurar el proceso en memoria o descifrar la cadena local y ejecutar consultas SQL permitidas al login de la app.
+- **Mitigaciones aplicadas en esta fase:**
+  - En Core: identidades de sesión (`OperadorAutenticado`, `SesionOperador.Iniciar`) son `internal` para impedir suplantación desde código externo; `Autorizacion.Exigir` valida sesión vigente (expiración 10 min) y estado/rol vivo en `dbo.Operadores` en cada operación.
+  - En SQL: `DENY UPDATE, DELETE` sobre `dbo.AuditoriaOperaciones` y `dbo.AuditoriaArchivoTrimestral` impide borrar o alterar el rastro de auditoría incluso usando el login de la app.
+  - En Windows: operar el puesto de recepción con cuenta estándar (no Administrador) y SQL Server en servicio dedicado o servidor separado en red local.
+- **Evolución futura (fuera de alcance del piloto):** Si el gimnasio requiere aislamiento criptográfico total entre el puesto de recepción y SQL Server ante amenazas con privilegios de administrador local, deberá introducirse un servicio backend intermedio que custodie las credenciales SQL y emita tokens de sesión firmados.
 
 ---
 
-## 5. Auditoría y Política de Retención Trimestral
+## 5. Inicio de Sesión, Bloqueo por Inactividad, Revocación y Concurrencia
 
-`Auditoria.Registrar(...)` guarda en `dbo.AuditoriaOperaciones`:
-- **Quién:** `operadorId`, `operadorUsuario`, `operadorRol`.
-- **Cuándo:** `fechaUtc` (`DATETIME2(0)` en UTC) y `trimestre` (`YYYY-Q1` a `YYYY-Q4`).
-- **Qué:** `categoria`, `operacion`, `entidad`, `entidadId`, `motivo`, `detalle` sanitizado y `resultado` (`EXITOSO`, `DENEGADO`, `ERROR`).
-
-Garantías de privacidad y retención:
-- **Sin huellas ni secretos:** `AuditoriaSanitizador` depura fragmentos XML biométricos (`<Fmd>`, `<Fid>`, `<Huella>`), bloques base64 extensos y patrones de credenciales antes de persistir.
-- **Retención trimestral sin borrado automático:** Ningún componente de Core ni de SQL elimina registros de `dbo.AuditoriaOperaciones`. Al cierre de cada trimestre, un administrador revisa los eventos en la ventana **Auditoría** y marca el trimestre como archivado/revisado (`archivadoUtc` y `archivadoPorOperadorId`), dejando constancia del evento `AUDITORIA_ARCHIVAR_TRIMESTRE`.
+- **Pantalla de acceso obligatoria:** `App.xaml.cs` abre `LoginWindow` antes de construir `MainWindow`.
+- **Bloqueo automático por inactividad (10 minutos) en UI y Core:**
+  - `MonitorInactividad` supervisa actividad de teclado y ratón; si la sesión ya venció antes del siguiente tick, **no** renueva el reloj y dispara el bloqueo inmediato.
+  - Al bloquear, `MainWindow` cierra **todas** las ventanas auxiliares abiertas (`SistemaAcceso`, `AuditoriaWindow`, `UsuariosWindow`, `CambiarClaveWindow`, `PagoButWindow`), cierra la sesión, audita `SESION_BLOQUEO_INACTIVIDAD` y exige reautenticación.
+  - Además, `Autorizacion.Exigir` verifica la caducidad de 10 minutos directamente en Core: una sesión vencida nunca puede ejecutar operaciones aunque un evento de UI falle.
+- **Revocación inmediata de rol o cuenta:** `Autorizacion.Exigir` consulta el estado/rol vigente del operador en `dbo.Operadores`; una cuenta desactivada o degradada de `admin` a `recepcion` pierde privilegios en la operación inmediata siguiente sin esperar cierre de sesión.
+- **Protección concurrente del último administrador:** `Operadores_conexion.ActualizarPerfilConProteccionUltimoAdmin` bloquea las filas de administradores activos dentro de una transacción (`UPDLOCK, HOLDLOCK`) para impedir que dos administradores se degraden o desactiven simultáneamente dejando la base sin `admin`.
 
 ---
 
-## 6. Verificación Automatizada
+## 6. Auditoría Atómica y Retención Trimestral (Append-Only)
+
+- **Atomicidad:** Todas las escrituras auditadas (cobros de plan y visita, alta/edición/retiro de planes, alta/edición/eliminación de socios, excepciones de acceso y alta/edición/restablecimiento de operadores) insertan el registro de auditoría dentro de la **misma conexión y transacción SQL** que la operación de negocio. Si falla la auditoría, se revierte toda la operación (cero operaciones confirmadas sin auditoría y cero cobros duplicados por fallo post-commit).
+- **Sin huellas ni PII innecesaria:** `AuditoriaSanitizador` depura fragmentos XML biométricos (`<Fmd>`, `<Fid>`, `<Huella>`), bloques base64 extensos y patrones de credenciales. Las excepciones de acceso no copian texto libre de referencia de socio a `dbo.AuditoriaOperaciones` (solo `Decision` y `SocioId` si existe).
+- **Retención trimestral sin borrado ni mutación:** `dbo.AuditoriaOperaciones` no se actualiza ni se elimina nunca. Al revisar un trimestre calendario (`YYYY-Q1` a `YYYY-Q4`), un administrador registra una entrada inmutable en `dbo.AuditoriaArchivoTrimestral` y un evento `AUDITORIA_ARCHIVAR_TRIMESTRE`.
+
+---
+
+## 7. Verificación Automatizada
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-operadores-auditoria.ps1

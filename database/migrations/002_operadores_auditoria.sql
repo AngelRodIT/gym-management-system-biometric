@@ -9,13 +9,14 @@
 
  PROPÓSITO:
  - Crea dbo.Operadores para autenticación propia con hash PBKDF2-HMAC-SHA256 y sal
-   (nunca contraseñas en texto plano ni cuentas admin por defecto en el repositorio).
- - Crea dbo.AuditoriaOperaciones para registrar quién, cuándo y qué operación se
-   ejecutó en cobros, cambios de plan, excepciones de acceso y administración de
-   cuentas, sin huellas biométricas ni secretos, con retención trimestral mediante
-   archivado/revisión explícito (SIN borrado automático).
- - Crea dbo.ExcepcionesAcceso para registrar decisiones manuales de acceso con
-   motivo obligatorio atribuido al operador autenticado.
+   (600,000 iteraciones según OWASP; nunca contraseñas en texto plano ni cuentas
+   admin por defecto en el repositorio).
+ - Crea dbo.AuditoriaOperaciones (estrictamente append-only: solo INSERT/SELECT,
+   sin UPDATE ni DELETE en runtime) y dbo.AuditoriaArchivoTrimestral (append-only)
+   para retención trimestral mediante revisión/archivado sin borrado automático.
+ - Crea dbo.ExcepcionesAcceso con FK_ExcepcionesAcceso_Miembro ON DELETE SET NULL
+   para permitir eliminar socios sin romper la integridad referencial ni perder
+   el historial de excepciones registradas.
  - Operación idempotente y completamente transaccional: ante cualquier fallo
    intermedio se revierte toda la migración sin cambios parciales.
 ================================================================================
@@ -48,7 +49,7 @@ SELECT @VisitasAntes = COUNT_BIG(*) FROM dbo.Visitas;
 BEGIN TRY
     BEGIN TRANSACTION;
 
-    -- 1. Tabla dbo.Operadores (cuentas con rol admin o recepcion; hash+sal PBKDF2)
+    -- 1. Tabla dbo.Operadores (cuentas con rol admin o recepcion; hash+sal PBKDF2 600,000 iteraciones)
     IF OBJECT_ID(N'dbo.Operadores', N'U') IS NULL
     BEGIN
         CREATE TABLE dbo.Operadores
@@ -60,7 +61,7 @@ BEGIN TRY
             claveHash NVARCHAR(256) NOT NULL,
             claveSal NVARCHAR(128) NOT NULL,
             claveIteraciones INT NOT NULL
-                CONSTRAINT DF_Operadores_ClaveIteraciones DEFAULT (100000),
+                CONSTRAINT DF_Operadores_ClaveIteraciones DEFAULT (600000),
             claveAlgoritmo NVARCHAR(40) NOT NULL
                 CONSTRAINT DF_Operadores_ClaveAlgoritmo DEFAULT (N'PBKDF2-SHA256'),
             activo BIT NOT NULL
@@ -77,7 +78,7 @@ BEGIN TRY
             CONSTRAINT CK_Operadores_Usuario_NoVacio CHECK (LEN(LTRIM(RTRIM(usuario))) >= 3),
             CONSTRAINT CK_Operadores_Nombre_NoVacio CHECK (LEN(LTRIM(RTRIM(nombreCompleto))) >= 2),
             CONSTRAINT CK_Operadores_Rol CHECK (rol IN (N'admin', N'recepcion')),
-            CONSTRAINT CK_Operadores_ClaveIteraciones CHECK (claveIteraciones >= 100000),
+            CONSTRAINT CK_Operadores_ClaveIteraciones CHECK (claveIteraciones >= 600000),
             CONSTRAINT FK_Operadores_CreadoPor
                 FOREIGN KEY (creadoPorOperadorId)
                 REFERENCES dbo.Operadores(id)
@@ -85,7 +86,7 @@ BEGIN TRY
         );
     END;
 
-    -- 2. Tabla dbo.AuditoriaOperaciones (retención trimestral sin borrado automático)
+    -- 2. Tabla dbo.AuditoriaOperaciones (append-only: sin UPDATE ni DELETE en runtime)
     IF OBJECT_ID(N'dbo.AuditoriaOperaciones', N'U') IS NULL
     BEGIN
         CREATE TABLE dbo.AuditoriaOperaciones
@@ -105,8 +106,6 @@ BEGIN TRY
             resultado NVARCHAR(20) NOT NULL
                 CONSTRAINT DF_AuditoriaOperaciones_Resultado DEFAULT (N'EXITOSO'),
             trimestre CHAR(7) NOT NULL,
-            archivadoUtc DATETIME2(0) NULL,
-            archivadoPorOperadorId BIGINT NULL,
 
             CONSTRAINT CK_AuditoriaOperaciones_Rol
                 CHECK (operadorRol IN (N'admin', N'recepcion', N'sistema')),
@@ -114,14 +113,8 @@ BEGIN TRY
                 CHECK (resultado IN (N'EXITOSO', N'DENEGADO', N'ERROR')),
             CONSTRAINT CK_AuditoriaOperaciones_Trimestre
                 CHECK (trimestre LIKE '[0-9][0-9][0-9][0-9]-Q[1-4]'),
-            CONSTRAINT CK_AuditoriaOperaciones_ArchivadoCoherente
-                CHECK (archivadoUtc IS NULL OR archivadoPorOperadorId IS NOT NULL),
             CONSTRAINT FK_AuditoriaOperaciones_Operador
                 FOREIGN KEY (operadorId)
-                REFERENCES dbo.Operadores(id)
-                ON DELETE NO ACTION,
-            CONSTRAINT FK_AuditoriaOperaciones_ArchivadoPor
-                FOREIGN KEY (archivadoPorOperadorId)
                 REFERENCES dbo.Operadores(id)
                 ON DELETE NO ACTION
         );
@@ -141,15 +134,40 @@ BEGIN TRY
     IF NOT EXISTS (
         SELECT 1
         FROM sys.indexes
-        WHERE name = N'IX_AuditoriaOperaciones_Trimestre_Archivado'
+        WHERE name = N'IX_AuditoriaOperaciones_Trimestre_Categoria'
           AND object_id = OBJECT_ID(N'dbo.AuditoriaOperaciones')
     )
     BEGIN
-        CREATE INDEX IX_AuditoriaOperaciones_Trimestre_Archivado
-            ON dbo.AuditoriaOperaciones (trimestre, archivadoUtc, categoria);
+        CREATE INDEX IX_AuditoriaOperaciones_Trimestre_Categoria
+            ON dbo.AuditoriaOperaciones (trimestre, categoria, fechaUtc DESC);
     END;
 
-    -- 3. Tabla dbo.ExcepcionesAcceso (excepciones de acceso con motivo obligatorio)
+    -- 3. Tabla dbo.AuditoriaArchivoTrimestral (append-only: registra revisiones/archivados trimestrales sin UPDATE/DELETE)
+    IF OBJECT_ID(N'dbo.AuditoriaArchivoTrimestral', N'U') IS NULL
+    BEGIN
+        CREATE TABLE dbo.AuditoriaArchivoTrimestral
+        (
+            id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+            trimestre CHAR(7) NOT NULL,
+            archivadoUtc DATETIME2(0) NOT NULL
+                CONSTRAINT DF_AuditoriaArchivoTrimestral_ArchivadoUtc DEFAULT (SYSUTCDATETIME()),
+            archivadoPorOperadorId BIGINT NOT NULL,
+            totalEventosAlArchivar BIGINT NOT NULL,
+            observacion NVARCHAR(300) NULL,
+
+            CONSTRAINT UQ_AuditoriaArchivoTrimestral_Trimestre UNIQUE (trimestre),
+            CONSTRAINT CK_AuditoriaArchivoTrimestral_Trimestre
+                CHECK (trimestre LIKE '[0-9][0-9][0-9][0-9]-Q[1-4]'),
+            CONSTRAINT CK_AuditoriaArchivoTrimestral_TotalNoNegativo
+                CHECK (totalEventosAlArchivar >= 0),
+            CONSTRAINT FK_AuditoriaArchivoTrimestral_Operador
+                FOREIGN KEY (archivadoPorOperadorId)
+                REFERENCES dbo.Operadores(id)
+                ON DELETE NO ACTION
+        );
+    END;
+
+    -- 4. Tabla dbo.ExcepcionesAcceso (excepciones de acceso con motivo obligatorio y ON DELETE SET NULL en miembroId)
     IF OBJECT_ID(N'dbo.ExcepcionesAcceso', N'U') IS NULL
     BEGIN
         CREATE TABLE dbo.ExcepcionesAcceso
@@ -171,12 +189,41 @@ BEGIN TRY
             CONSTRAINT FK_ExcepcionesAcceso_Miembro
                 FOREIGN KEY (miembroId)
                 REFERENCES dbo.Miembros(id)
-                ON DELETE NO ACTION,
+                ON DELETE SET NULL,
             CONSTRAINT FK_ExcepcionesAcceso_Operador
                 FOREIGN KEY (operadorId)
                 REFERENCES dbo.Operadores(id)
                 ON DELETE NO ACTION
         );
+    END
+    ELSE
+    BEGIN
+        -- Idempotencia: asegurar que FK_ExcepcionesAcceso_Miembro use ON DELETE SET NULL (delete_referential_action = 2)
+        DECLARE @DeleteActionExcepcion TINYINT = NULL;
+        SELECT @DeleteActionExcepcion = fk.delete_referential_action
+        FROM sys.foreign_keys AS fk
+        WHERE fk.name = N'FK_ExcepcionesAcceso_Miembro'
+          AND fk.parent_object_id = OBJECT_ID(N'dbo.ExcepcionesAcceso');
+
+        IF @DeleteActionExcepcion IS NOT NULL AND @DeleteActionExcepcion <> 2
+        BEGIN
+            ALTER TABLE dbo.ExcepcionesAcceso
+            DROP CONSTRAINT FK_ExcepcionesAcceso_Miembro;
+
+            ALTER TABLE dbo.ExcepcionesAcceso
+            WITH CHECK ADD CONSTRAINT FK_ExcepcionesAcceso_Miembro
+            FOREIGN KEY (miembroId)
+            REFERENCES dbo.Miembros(id)
+            ON DELETE SET NULL;
+        END
+        ELSE IF @DeleteActionExcepcion IS NULL
+        BEGIN
+            ALTER TABLE dbo.ExcepcionesAcceso
+            WITH CHECK ADD CONSTRAINT FK_ExcepcionesAcceso_Miembro
+            FOREIGN KEY (miembroId)
+            REFERENCES dbo.Miembros(id)
+            ON DELETE SET NULL;
+        END;
     END;
 
     IF NOT EXISTS (
@@ -190,7 +237,7 @@ BEGIN TRY
             ON dbo.ExcepcionesAcceso (fechaUtc DESC, id DESC);
     END;
 
-    -- 4. Verificar conservación intacta de tablas existentes antes de confirmar
+    -- 5. Verificar conservación intacta de tablas existentes antes de confirmar
     DECLARE @MembresiasDespues BIGINT;
     DECLARE @MiembrosDespues BIGINT;
     DECLARE @PagosDespues BIGINT;
