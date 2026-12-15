@@ -130,11 +130,31 @@ jobs:
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-backup.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Ejecutar pruebas automatizadas de cobro vinculado e idempotente (Issue #8)
+      - name: Ejecutar pruebas automatizadas de cobro vinculado e idempotente (Issue #8 + SQL LocalDB)
         id: test_cobro_idempotente
         run: |
-          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-cobro-idempotente.ps1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $sqllocaldb = $null
+          $cmdLocalDb = Get-Command sqllocaldb.exe -ErrorAction SilentlyContinue
+          if ($null -ne $cmdLocalDb) {
+            $sqllocaldb = $cmdLocalDb.Source
+          } else {
+            $foundLocalDb = Get-ChildItem -Path "C:\Program Files\Microsoft SQL Server\*\Tools\Binn\SqlLocalDB.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+            if ($null -ne $foundLocalDb) { $sqllocaldb = $foundLocalDb.FullName }
+          }
+
+          if ($null -ne $sqllocaldb) {
+            Write-Host "Iniciando instancia SQL Server LocalDB (MSSQLLocalDB) con $sqllocaldb..."
+            & $sqllocaldb start MSSQLLocalDB
+            if ($LASTEXITCODE -ne 0) {
+              & $sqllocaldb create MSSQLLocalDB -s
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-cobro-idempotente.ps1 -SqlServerInstance "(localdb)\MSSQLLocalDB" -RequireSql
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Error "SqlLocalDB.exe no encontrado en windows-latest; no se pudo ejecutar la fase SQL en vivo."
+            exit 1
+          }
 
       - name: Registrar resumen y comprobaciones fuera del runner
         if: always()
