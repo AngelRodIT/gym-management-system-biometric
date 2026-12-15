@@ -61,7 +61,7 @@ jobs:
   verify-scripts:
     name: Verificación y Pruebas (Windows)
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     defaults:
       run:
         shell: powershell
@@ -181,6 +181,20 @@ jobs:
             exit 1
           }
 
+      - name: Simulacro medido de respaldo/restauración en otra instancia LocalDB, tarea programada y ACL (Issue #7)
+        id: test_backup_drill
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-backup-drill.ps1 -RequireLive -ResultDirectory "$env:RUNNER_TEMP\backup-drill-results"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Publicar evidencia del simulacro de respaldo (RTO/RPO)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backup-drill-results
+          path: ${{ runner.temp }}/backup-drill-results
+          if-no-files-found: warn
+
       - name: Registrar resumen y comprobaciones fuera del runner
         if: always()
         env:
@@ -196,6 +210,7 @@ jobs:
           OUTCOME_BACKUP: ${{ steps.test_backup.outcome }}
           OUTCOME_COBRO_IDEMPOTENTE: ${{ steps.test_cobro_idempotente.outcome }}
           OUTCOME_ASISTENCIA: ${{ steps.test_asistencia.outcome }}
+          OUTCOME_BACKUP_DRILL: ${{ steps.test_backup_drill.outcome }}
         run: |
           $summaryLines = @(
             '## Resumen de Verificación en Windows (`windows-latest`)',
@@ -215,12 +230,13 @@ jobs:
             ('| `scripts/test-backup.ps1` | {0} |' -f $env:OUTCOME_BACKUP),
             ('| `scripts/test-cobro-idempotente.ps1` | {0} |' -f $env:OUTCOME_COBRO_IDEMPOTENTE),
             ('| `scripts/test-asistencia.ps1` | {0} |' -f $env:OUTCOME_ASISTENCIA),
+            ('| `scripts/test-backup-drill.ps1` (respaldo real, restauración en otra instancia LocalDB, RTO/RPO, tarea programada y ACL) | {0} |' -f $env:OUTCOME_BACKUP_DRILL),
             '',
             '### Comprobaciones NO ejecutables en CI (requieren entorno Windows fuera del runner)',
             '| Comprobación | Motivo de exclusión en CI | Dónde validar |',
             '| :--- | :--- | :--- |',
             '| Ejecución de `database/SistemaGimnasio.sql` y pruebas SQL en vivo (`scripts/verify-retiro-planes.sql`, `RegistrarPago`, `ActualizarEstadosMasivo`, reportes) | El runner no cuenta con la instancia SQL Server objetivo (`.\SQLEXPRESS01`) ni ejecuta integración en vivo contra BD (`test-retiro-planes.ps1` y `test-visitas.ps1` omiten su fase SQL sin `-SqlServerInstance`). | Instancia SQL Server local o aislada de pruebas (`Docs/DEPLOYMENT.md`). |',
-            '| Respaldo real (`scripts/backup-database.sql`, `scripts/Backup-Database.ps1` sin `-WhatIf`) y simulacro de restauración (`scripts/restore-drill.sql`) | Requieren motor SQL Server activo y almacenamiento para archivos `.bak`. En CI se validan guardrails estáticos, `-WhatIf`, expansión `sqlcmd`, rutas relativas, ACL fail-closed y retención parcial con `sqlcmd` simulado. | Estación o servidor SQL de pruebas (`Docs/OPERATIONS.md`). |',
+            '| Respaldo y restauración sobre la instancia del gimnasio (`.\SQLEXPRESS01`), cuenta `NT SERVICE\MSSQL$SQLEXPRESS01`, correo SMTP real y aprobación de objetivos RTO/RPO | En CI el respaldo real, la restauración en otra instancia y la medición RTO/RPO se ejecutan con datos sintéticos sobre dos instancias LocalDB privadas (`scripts/test-backup-drill.ps1`); el equipo del gimnasio, su volumen de datos, su disco y su buzón no existen en el runner. | Ensayo del piloto en el puesto Windows (`Docs/OPERATIONS.md`, sección 2.1.1). |',
             '| Captura óptica, enrolamiento de 4 tomas, desconexión USB (`DP_DEVICE_FAILURE`) y runtime DigitalPersona RTE | Requieren hardware físico DigitalPersona U.are.U 4500 (`VID_05BA&PID_000A`) y drivers propietarios del fabricante. En CI Fase 3 valida únicamente seams y mocks en memoria. | Puesto de recepción con lector físico (`Docs/DEPLOYMENT.md`, `Docs/TROUBLESHOOTING.md`). |',
             '',
             '> **Privacidad:** En CI y en pruebas públicas solo se usan datos sintéticos y mocks; nunca datos reales de socios, secretos ni plantillas biométricas.'
