@@ -28,6 +28,14 @@
     Si se especifica, falla de forma cerrada antes del respaldo cuando no se puede inspeccionar la ACL NTFS
     (error de Get-Acl) o cuando el directorio de destino concede permisos Allow a grupos amplios
     (Everyone, BUILTIN\Users o Authenticated Users).
+.PARAMETER AllowedAclPrincipals
+    Lista blanca opcional de cuentas de servicio autorizadas en el directorio de destino (nombres o SIDs, separados por ';').
+    Si se especifica, además de SYSTEM (S-1-5-18) y Administradores (S-1-5-32-544) solo esas cuentas pueden tener ACE Allow;
+    cualquier otro principal (o la herencia habilitada) se trata como ACL insegura. Con -RequireRestrictedAcl falla de forma
+    cerrada antes del respaldo.
+.PARAMETER SkipRetention
+    Si se especifica, omite la fase de depuración por retención tras verificar el respaldo y conserva todas las copias
+    anteriores intactas (útil para respaldos previos a migración o respaldos de seguridad en reversión).
 .PARAMETER WhatIf
     Modo simulado; describe las acciones sin modificar el sistema de archivos, la base de datos ni el visor de eventos.
 .EXAMPLE
@@ -45,7 +53,9 @@ param(
     [string]$SqlcmdPath = "",
     [string]$LogPath = "",
     [string]$AlertScriptPath = "",
-    [switch]$RequireRestrictedAcl
+    [switch]$RequireRestrictedAcl,
+    [string[]]$AllowedAclPrincipals = @(),
+    [switch]$SkipRetention
 )
 
 $ErrorActionPreference = "Stop"
@@ -232,7 +242,8 @@ function Resolve-BackupAbsolutePath {
 function Test-BackupDirectoryAcl {
     param(
         [Parameter(Mandatory = $true)]
-        [string]$Path
+        [string]$Path,
+        [string[]]$AllowlistSids = @()
     )
     $broadSids = @{
         "S-1-1-0"      = "Everyone (S-1-1-0)"
@@ -241,6 +252,8 @@ function Test-BackupDirectoryAcl {
     }
 
     $detected = New-Object System.Collections.Generic.List[string]
+    $notAllowed = New-Object System.Collections.Generic.List[string]
+    $useAllowlist = (@($AllowlistSids).Count -gt 0)
     try {
         $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
         if ($null -eq $acl -or $null -eq $acl.Access) {
@@ -259,20 +272,60 @@ function Test-BackupDirectoryAcl {
                         $detected.Add($label)
                     }
                 }
+                if ($useAllowlist -and ($AllowlistSids -notcontains $sidValue)) {
+                    $naLabel = "$($rule.IdentityReference.Value) ($sidValue) [$($rule.FileSystemRights)]"
+                    if (-not $notAllowed.Contains($naLabel)) {
+                        $notAllowed.Add($naLabel)
+                    }
+                }
             } catch {
+                if ($useAllowlist) {
+                    $notAllowed.Add("$($rule.IdentityReference.Value) [SID no resoluble]")
+                }
                 continue
+            }
+        }
+
+        if ($useAllowlist -and -not [bool]$acl.AreAccessRulesProtected) {
+            $notAllowed.Add("herencia de permisos habilitada en el directorio")
+        }
+
+        if ($useAllowlist) {
+            foreach ($child in @(Get-ChildItem -LiteralPath $Path -Recurse -Force -ErrorAction Stop)) {
+                $childAcl = Get-Acl -LiteralPath $child.FullName -ErrorAction Stop
+                if ($null -eq $childAcl -or $null -eq $childAcl.Access) {
+                    $notAllowed.Add("$($child.Name) [ACL ilegible]")
+                    continue
+                }
+                foreach ($childRule in $childAcl.Access) {
+                    if ($childRule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { continue }
+                    try {
+                        $childSid = $childRule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
+                    } catch {
+                        $notAllowed.Add("$($child.Name): $($childRule.IdentityReference.Value) [SID no resoluble]")
+                        continue
+                    }
+                    if ($AllowlistSids -notcontains $childSid) {
+                        $childLabel = "$($child.Name): $($childRule.IdentityReference.Value) ($childSid) [$($childRule.FileSystemRights)]"
+                        if (-not $notAllowed.Contains($childLabel)) {
+                            $notAllowed.Add($childLabel)
+                        }
+                    }
+                }
             }
         }
 
         return [PSCustomObject]@{
             InspectionSucceeded = $true
             BroadPrincipals     = @($detected)
+            NotAllowed          = @($notAllowed)
             ErrorMessage        = $null
         }
     } catch {
         return [PSCustomObject]@{
             InspectionSucceeded = $false
             BroadPrincipals     = @()
+            NotAllowed          = @()
             ErrorMessage        = $_.Exception.Message
         }
     }
@@ -305,6 +358,30 @@ try {
         } catch {
             $LogPath = ""
             throw "La ruta especificada en -LogPath ('$rawLogPath') no tiene un formato válido: $($_.Exception.Message)"
+        }
+    }
+
+    $aclAllowlistSids = @()
+    $aclAllowlistAccounts = @()
+    foreach ($entry in $AllowedAclPrincipals) {
+        if ([string]::IsNullOrWhiteSpace($entry)) { continue }
+        foreach ($part in ($entry -split ';')) {
+            if (-not [string]::IsNullOrWhiteSpace($part)) { $aclAllowlistAccounts += $part.Trim() }
+        }
+    }
+    if ($aclAllowlistAccounts.Count -gt 0) {
+        $aclAllowlistSids = @("S-1-5-18", "S-1-5-32-544")
+        foreach ($acct in $aclAllowlistAccounts) {
+            $acctRaw = if ($acct.StartsWith("*")) { $acct.Substring(1) } else { $acct }
+            try {
+                if ($acctRaw -match '^S-1-[0-9\-]+$') {
+                    $aclAllowlistSids += (New-Object System.Security.Principal.SecurityIdentifier($acctRaw)).Value
+                } else {
+                    $aclAllowlistSids += (New-Object System.Security.Principal.NTAccount($acctRaw)).Translate([System.Security.Principal.SecurityIdentifier]).Value
+                }
+            } catch {
+                throw "No se pudo resolver la cuenta '$acct' de -AllowedAclPrincipals a un SID: $($_.Exception.Message)"
+            }
         }
     }
 
@@ -430,7 +507,7 @@ try {
 
     # 5b. Verificar restricciones de acceso NTFS en el directorio de destino si ya existe
     if (Test-Path -LiteralPath $BackupDirectory) {
-        $aclCheck = Test-BackupDirectoryAcl -Path $BackupDirectory
+        $aclCheck = Test-BackupDirectoryAcl -Path $BackupDirectory -AllowlistSids $aclAllowlistSids
         if (-not $aclCheck.InspectionSucceeded) {
             $aclErrDetail = "No se pudo inspeccionar la ACL NTFS de '$BackupDirectory': $($aclCheck.ErrorMessage)"
             if ($RequireRestrictedAcl) {
@@ -453,8 +530,23 @@ try {
             } else {
                 Write-Warning "$aclDetail Se recomienda restringir las ACL NTFS y activar -RequireRestrictedAcl (ver Docs/OPERATIONS.md)."
             }
+        } elseif (@($aclCheck.NotAllowed).Count -gt 0) {
+            $aclDetail = "El directorio de respaldo '$BackupDirectory' concede acceso fuera de la lista blanca (SYSTEM, Administradores y cuentas de servicio autorizadas): $($aclCheck.NotAllowed -join ', ')."
+            if ($RequireRestrictedAcl) {
+                if ($WhatIfPreference) {
+                    Write-Warning "[WhatIf] $aclDetail Con -RequireRestrictedAcl en ejecución real la tarea fallará antes de respaldar o aplicar retención."
+                } else {
+                    throw "ERROR DE SEGURIDAD DE DESTINO: $aclDetail Restrinja las ACL NTFS (ver Docs/OPERATIONS.md). No se ejecutó respaldo ni retención."
+                }
+            } else {
+                Write-Warning "$aclDetail Se recomienda restringir las ACL NTFS y activar -RequireRestrictedAcl."
+            }
         } else {
-            Write-Host "  [ACL OK] No se detectaron permisos Allow amplios (Everyone/Users/Authenticated Users) en '$BackupDirectory'." -ForegroundColor Green
+            if ($aclAllowlistSids.Count -gt 0) {
+                Write-Host "  [ACL OK] Solo SYSTEM, Administradores y cuentas de servicio autorizadas tienen acceso a '$BackupDirectory' (herencia deshabilitada)." -ForegroundColor Green
+            } else {
+                Write-Host "  [ACL OK] No se detectaron permisos Allow amplios (Everyone/Users/Authenticated Users) en '$BackupDirectory'." -ForegroundColor Green
+            }
         }
     } else {
         Write-Host "  [ACL] El directorio '$BackupDirectory' aún no existe en disco; valide las ACL NTFS al crearlo (ver Docs/OPERATIONS.md)." -ForegroundColor Gray
@@ -535,7 +627,9 @@ try {
     }
 
     $deletedCount = 0
-    if (Test-Path -LiteralPath $BackupDirectory) {
+    if ($SkipRetention) {
+        Write-Host "`n[Paso 2] Retención omitida explícitamente (-SkipRetention); todas las copias anteriores se conservan intactas." -ForegroundColor Gray
+    } elseif (Test-Path -LiteralPath $BackupDirectory) {
         Write-Host "`n[Paso 2] Evaluando política de retención en '$BackupDirectory'..." -ForegroundColor Yellow
         if ($WhatIfPreference -and -not $backupVerified) {
             Write-Host "  [WhatIf] En ejecución real esta fase solo se ejecuta después de confirmar BACKUP DATABASE + RESTORE VERIFYONLY." -ForegroundColor Gray
