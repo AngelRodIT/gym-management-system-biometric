@@ -7,11 +7,13 @@
       - BUILTIN\Administrators (S-1-5-32-544)     -> Control total
       - Las cuentas de servicio indicadas en -ServiceAccount (p. ej. 'NT SERVICE\MSSQL$SQLEXPRESS01'
         y la cuenta que ejecuta la tarea programada) -> Modificar
-    Con -VerifyOnly no modifica nada: inspecciona la ACL de la carpeta Y de todos sus archivos y subcarpetas, y falla
-    (throw / exit 1) si existe cualquier ACE Allow (heredada o explicita) para un principal fuera de la lista blanca,
-    si la herencia de la carpeta sigue habilitada o si algun elemento interior tiene ACE explicitas ajenas
-    (p. ej. un .bak con lectura concedida a recepcion).
-    Sin -VerifyOnly reemplaza la DACL de la carpeta (deshabilita herencia, elimina ACE previas), restablece los elementos
+    Con -VerifyOnly no modifica nada: inspecciona la ACL y el propietario de la carpeta Y de todos sus archivos y subcarpetas,
+    y falla (throw / exit 1) si existe cualquier ACE Allow (heredada o explicita) para un principal fuera de la lista blanca,
+    si la herencia de la carpeta sigue habilitada, si algun elemento interior tiene ACE explicitas ajenas
+    (p. ej. un .bak con lectura concedida a recepcion) o si el propietario de la carpeta o de cualquier elemento interior
+    no es SYSTEM ni Administradores.
+    Sin -VerifyOnly fija el propietario a Administradores en la carpeta, archivos y subcarpetas (icacls /setowner /T),
+    reemplaza la DACL de la carpeta (deshabilita herencia, elimina ACE previas), restablece los elementos
     interiores para que solo hereden de ella (icacls /reset /T) y vuelve a verificar.
     Soporta -WhatIf: describe la ACL que aplicaria sin tocar el sistema de archivos.
     Las cuentas se aceptan como nombre (DOMINIO\usuario, 'NT SERVICE\...') o como SID ('S-1-5-...' o '*S-1-5-...').
@@ -41,6 +43,7 @@ $ErrorActionPreference = "Stop"
 
 $SidSystem = "S-1-5-18"
 $SidAdmins = "S-1-5-32-544"
+$TrustedOwnerSids = @($SidSystem, $SidAdmins)
 
 function ConvertTo-BackupSid {
     param([Parameter(Mandatory = $true)][string]$Account)
@@ -91,6 +94,14 @@ function Test-RestrictedAcl {
     if ($null -eq $acl -or $null -eq $acl.Access) {
         throw "Get-Acl no devolvio reglas NTFS validas para '$Dir'."
     }
+    try {
+        $dirOwnerSid = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+        if ($TrustedOwnerSids -notcontains $dirOwnerSid) {
+            $violations.Add("Propietario no permitido en '$Dir': $(Get-SidLabel -Sid $dirOwnerSid) (solo SYSTEM o Administradores)")
+        }
+    } catch {
+        $violations.Add("Propietario no traducible a SID en '$Dir' ($($acl.Owner))")
+    }
     $principals = New-Object System.Collections.Generic.List[string]
     foreach ($rule in $acl.Access) {
         if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { continue }
@@ -120,6 +131,16 @@ function Test-RestrictedAcl {
         if ($null -eq $childAcl -or $null -eq $childAcl.Access) {
             $violations.Add("$($child.FullName) [ACL ilegible]")
             continue
+        }
+        try {
+            $childOwnerSid = $childAcl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+            if ($TrustedOwnerSids -notcontains $childOwnerSid) {
+                $vOwner = "$($child.FullName): propietario no permitido $(Get-SidLabel -Sid $childOwnerSid) (solo SYSTEM o Administradores)"
+                if (-not $violations.Contains($vOwner)) { $violations.Add($vOwner) }
+            }
+        } catch {
+            $vOwner = "$($child.FullName): propietario no traducible a SID ($($childAcl.Owner))"
+            if (-not $violations.Contains($vOwner)) { $violations.Add($vOwner) }
         }
         foreach ($rule in $childAcl.Access) {
             if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { continue }
@@ -167,11 +188,20 @@ if (-not (Test-Path -LiteralPath $fullPath -PathType Container)) {
 }
 
 if (-not $VerifyOnly) {
-    if ($PSCmdlet.ShouldProcess($fullPath, "Reemplazar DACL: sin herencia; SYSTEM y Administradores (Control total); $($serviceSids.Count) cuenta(s) de servicio (Modificar)")) {
+    if ($PSCmdlet.ShouldProcess($fullPath, "Fijar propietario Administradores y reemplazar DACL: sin herencia; SYSTEM y Administradores (Control total); $($serviceSids.Count) cuenta(s) de servicio (Modificar)")) {
+        $icacls = Join-Path $env:SystemRoot "System32\icacls.exe"
+        # Fijar propietario a Administradores en carpeta, archivos y subcarpetas antes de reemplazar la DACL
+        $ownerOut = & $icacls $fullPath "/setowner" "*$SidAdmins" "/T" "/C" "/Q" 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            throw "icacls /setowner fallo en '$fullPath' (codigo $LASTEXITCODE): $($ownerOut -join ' ')"
+        }
+
         $inherit = [System.Security.AccessControl.InheritanceFlags]"ContainerInherit, ObjectInherit"
         $prop = [System.Security.AccessControl.PropagationFlags]::None
         $allow = [System.Security.AccessControl.AccessControlType]::Allow
+        $adminsSidObj = New-Object System.Security.Principal.SecurityIdentifier($SidAdmins)
         $security = New-Object System.Security.AccessControl.DirectorySecurity
+        $security.SetOwner($adminsSidObj)
         $security.SetAccessRuleProtection($true, $false)
         foreach ($sid in @($SidSystem, $SidAdmins)) {
             $security.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
@@ -184,10 +214,9 @@ if (-not $VerifyOnly) {
                 [System.Security.AccessControl.FileSystemRights]::Modify, $inherit, $prop, $allow)))
         }
         [System.IO.Directory]::SetAccessControl($fullPath, $security)
-        Write-Host "[ACL] DACL restringida aplicada en '$fullPath'." -ForegroundColor Green
+        Write-Host "[ACL] Propietario Administradores y DACL restringida aplicados en '$fullPath'." -ForegroundColor Green
 
         # Restablecer archivos y subcarpetas: eliminar ACE explicitas y heredar solo de la carpeta restringida
-        $icacls = Join-Path $env:SystemRoot "System32\icacls.exe"
         foreach ($item in @(Get-ChildItem -LiteralPath $fullPath -Force -ErrorAction Stop)) {
             $resetArgs = @($item.FullName, "/reset", "/C", "/Q")
             if ($item.PSIsContainer) { $resetArgs += "/T" }

@@ -171,7 +171,8 @@ function Write-BackupStatus {
 function Send-BackupFailureAlert {
     param(
         [string]$FailureMessage,
-        [string]$RetentionStatusSummary = "No se aplico retencion; las copias anteriores se conservaron intactas."
+        [string]$RetentionStatusSummary = "No se aplico retencion; las copias anteriores se conservaron intactas.",
+        [string]$RetentionState = "INTACT"
     )
     if ($WhatIfPreference) {
         return
@@ -197,6 +198,10 @@ function Send-BackupFailureAlert {
             }
             if (-not [string]::IsNullOrWhiteSpace($AlertConfigPath)) {
                 $alertArgs['ConfigPath'] = $AlertConfigPath
+            }
+            $alertCmdInfo = Get-Command -Name $AlertScriptPath -ErrorAction SilentlyContinue
+            if ($null -ne $alertCmdInfo -and $null -ne $alertCmdInfo.Parameters -and $alertCmdInfo.Parameters.ContainsKey('RetentionState')) {
+                $alertArgs['RetentionState'] = $RetentionState
             }
             $global:LASTEXITCODE = 0
             & $AlertScriptPath @alertArgs
@@ -344,12 +349,33 @@ function Test-BackupDirectoryAcl {
         }
 
         if ($useAllowlist) {
-            # Archivos y subcarpetas del destino (p. ej. un .bak con lectura explicita para recepcion)
+            $trustedDirOwners = @("S-1-5-18", "S-1-5-32-544")
+            try {
+                $dirOwnerSid = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+                if ($trustedDirOwners -notcontains $dirOwnerSid) {
+                    $notAllowed.Add("propietario no permitido en el directorio: $($acl.Owner) ($dirOwnerSid)")
+                }
+            } catch {
+                $notAllowed.Add("propietario del directorio no resoluble ($($acl.Owner))")
+            }
+
+            # Archivos y subcarpetas del destino (p. ej. un .bak con lectura explicita o propietario ajeno)
             foreach ($child in @(Get-ChildItem -LiteralPath $Path -Recurse -Force -ErrorAction Stop)) {
                 $childAcl = Get-Acl -LiteralPath $child.FullName -ErrorAction Stop
                 if ($null -eq $childAcl -or $null -eq $childAcl.Access) {
                     $notAllowed.Add("$($child.Name) [ACL ilegible]")
                     continue
+                }
+                try {
+                    $childOwnerSid = $childAcl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+                    if ($AllowlistSids -notcontains $childOwnerSid) {
+                        $ownerLabel = "$($child.Name): propietario no permitido $($childAcl.Owner) ($childOwnerSid)"
+                        if (-not $notAllowed.Contains($ownerLabel)) {
+                            $notAllowed.Add($ownerLabel)
+                        }
+                    }
+                } catch {
+                    $notAllowed.Add("$($child.Name): propietario no resoluble ($($childAcl.Owner))")
                 }
                 foreach ($childRule in $childAcl.Access) {
                     if ($childRule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { continue }
@@ -755,6 +781,7 @@ try {
         }
     }
 
+    $retentionState = "INTACT"
     if (-not $retentionAttempted) {
         $retentionStatusSummary = "No se aplico retencion; las copias anteriores se conservaron intactas."
     } else {
@@ -774,6 +801,7 @@ try {
         }
 
         if ($deletedBackups.Count -gt 0) {
+            $retentionState = "PARTIAL"
             $retentionStatusSummary = "Retencion aplicada parcialmente antes del fallo. Respaldo nuevo: $newBackupText. Copias eliminadas ($($deletedBackups.Count)): $deletedText. Fallo al eliminar ($($failedRetentionBackups.Count)): $failedText. $remainingClause"
         } else {
             $retentionStatusSummary = "Fallo durante la retencion sin eliminar copias obsoletas. Respaldo nuevo: $newBackupText. Copias eliminadas (0): ninguna. Fallo al eliminar ($($failedRetentionBackups.Count)): $failedText. $remainingClause"
@@ -782,6 +810,6 @@ try {
 
     Write-Host "`n[ERROR CRÍTICO] La tarea de respaldo falló: $failureDetail" -ForegroundColor Red
     Write-Host "  $retentionStatusSummary" -ForegroundColor Yellow
-    Send-BackupFailureAlert -FailureMessage $failureDetail -RetentionStatusSummary $retentionStatusSummary
+    Send-BackupFailureAlert -FailureMessage $failureDetail -RetentionStatusSummary $retentionStatusSummary -RetentionState $retentionState
     throw
 }
