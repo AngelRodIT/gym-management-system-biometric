@@ -560,6 +560,78 @@ Set-Location -LiteralPath 'HKLM:\SOFTWARE'
         Assert-Check "Backup-Database.ps1 still rejects explicit non-FileSystem providers (HKLM:\, Registry::) from HKLM:" $explicitNonFsRejected `
             $(if ($explicitNonFsRejected) { "Rechazo de forma cerrada HKLM:\SOFTWARE y Registry::HKEY_LOCAL_MACHINE\SOFTWARE desde sesion en HKLM:" } else { "No rechazo proveedor explicito: hklmExit=$($hklmExplicitRes.ExitCode), regExit=$($regProvRes.ExitCode), hklmOut=$($hklmExplicitRes.Combined), regOut=$($regProvRes.Combined)" })
 
+        # Issue #32 (Sol r1): PSDrive con raiz personalizada (Gym: -> GymDriveRoot) + '\Backups' resuelve contra la raiz del PSDrive
+        $gymDriveRoot = Join-Path $tempRoot "GymDriveRoot"
+        $gymOpsDir    = Join-Path $gymDriveRoot "Ops"
+        $gymBackups   = Join-Path $gymDriveRoot "Backups"
+        New-Item -ItemType Directory -Path $gymOpsDir -Force | Out-Null
+        New-Item -ItemType Directory -Path $gymBackups -Force | Out-Null
+        $gymOldBak = Join-Path $gymBackups "SistemaGimnasio_Full_20250101_000000_gym00001.bak"
+        Set-Content -LiteralPath $gymOldBak -Value "old-gym-psdrive-backup"
+        (Get-Item -LiteralPath $gymOldBak).LastWriteTime = (Get-Date).AddDays(-30)
+
+        $gymArgsLog = Join-Path $tempRoot "gym_psdrive_sqlcmd_args.log"
+        $gymRunner  = Join-Path $tempRoot "run_gym_psdrive_root_rel.ps1"
+        $gymRunnerBody = @"
+`$env:FAKE_SQLCMD_LOG = '$gymArgsLog'
+`$env:FAKE_SQLCMD_MODE = 'ok'
+New-PSDrive -Name 'Gym' -PSProvider FileSystem -Root '$gymDriveRoot' | Out-Null
+Set-Location -LiteralPath 'Gym:\Ops'
+& '$backupPs1Path' -BackupDirectory '\Backups' -RetentionDays 14 -SqlcmdPath '$fakeSqlcmdExe'
+"@
+        Set-Content -LiteralPath $gymRunner -Value $gymRunnerBody -Encoding UTF8
+        $gymRes = Invoke-IsolatedPsScript -ScriptFilePath $gymRunner -TempDir $tempRoot
+
+        $gymRecordedArgs = if (Test-Path -LiteralPath $gymArgsLog) { @(Get-Content -LiteralPath $gymArgsLog) } else { @() }
+        $gymFolderLine = $gymRecordedArgs | Where-Object { $_ -like "BackupFolder=*" } | Select-Object -First 1
+        $gymPassedFolder = if ($gymFolderLine) { $gymFolderLine.Substring("BackupFolder=".Length).Trim('"') } else { "" }
+        $expectedGymBackups = (Resolve-Path -LiteralPath $gymBackups).ProviderPath
+
+        $gymPsDriveOk = ($gymRes.ExitCode -eq 0) -and
+                        $gymPassedFolder.Equals($expectedGymBackups, [System.StringComparison]::OrdinalIgnoreCase) -and
+                        (Test-Path -LiteralPath (Join-Path $gymBackups "SistemaGimnasio_Full_20991231_235959_test0001.bak")) -and
+                        (-not (Test-Path -LiteralPath $gymOldBak))
+        Assert-Check "Backup-Database.ps1 resolves '\Backups' against custom PSDrive root (Gym:)" $gymPsDriveOk `
+            $(if ($gymPsDriveOk) { "Desde Gym:\Ops resolvio '\Backups' a '$expectedGymBackups' y aplico retencion en la raiz del PSDrive" } else { "Fallo con PSDrive personalizado Gym:: exit=$($gymRes.ExitCode), folder='$gymPassedFolder', esperado='$expectedGymBackups', out=$($gymRes.Combined)" })
+
+        # Issue #32 (Sol r1): Expansion de '~' en -BackupDirectory ('~\Backups') y -SqlcmdPath ('~\bin\sqlcmd.exe')
+        $tildeFakeHome = Join-Path $tempRoot "TildeHome"
+        $tildeBackups  = Join-Path $tildeFakeHome "Backups"
+        $tildeBinDir   = Join-Path $tildeFakeHome "bin"
+        $tildeOpsDir   = Join-Path $tempRoot "OpsWorkdir"
+        New-Item -ItemType Directory -Path $tildeBackups -Force | Out-Null
+        New-Item -ItemType Directory -Path $tildeBinDir -Force | Out-Null
+        New-Item -ItemType Directory -Path $tildeOpsDir -Force | Out-Null
+        Copy-Item -LiteralPath $fakeSqlcmdExe -Destination (Join-Path $tildeBinDir "sqlcmd.exe") -Force
+        $tildeOldBak = Join-Path $tildeBackups "SistemaGimnasio_Full_20250101_000000_tild0001.bak"
+        Set-Content -LiteralPath $tildeOldBak -Value "old-tilde-backup"
+        (Get-Item -LiteralPath $tildeOldBak).LastWriteTime = (Get-Date).AddDays(-30)
+
+        $tildeArgsLog = Join-Path $tempRoot "tilde_sqlcmd_args.log"
+        $tildeRunner  = Join-Path $tempRoot "run_tilde_paths.ps1"
+        $tildeRunnerBody = @"
+`$env:FAKE_SQLCMD_LOG = '$tildeArgsLog'
+`$env:FAKE_SQLCMD_MODE = 'ok'
+(Get-PSProvider -PSProvider FileSystem).Home = '$tildeFakeHome'
+Set-Location -LiteralPath '$tildeOpsDir'
+& '$backupPs1Path' -BackupDirectory '~\Backups' -RetentionDays 14 -SqlcmdPath '~\bin\sqlcmd.exe'
+"@
+        Set-Content -LiteralPath $tildeRunner -Value $tildeRunnerBody -Encoding UTF8
+        $tildeRes = Invoke-IsolatedPsScript -ScriptFilePath $tildeRunner -TempDir $tempRoot
+
+        $tildeRecordedArgs = if (Test-Path -LiteralPath $tildeArgsLog) { @(Get-Content -LiteralPath $tildeArgsLog) } else { @() }
+        $tildeFolderLine = $tildeRecordedArgs | Where-Object { $_ -like "BackupFolder=*" } | Select-Object -First 1
+        $tildePassedFolder = if ($tildeFolderLine) { $tildeFolderLine.Substring("BackupFolder=".Length).Trim('"') } else { "" }
+        $expectedTildeBackups = (Resolve-Path -LiteralPath $tildeBackups).ProviderPath
+
+        $tildeOk = ($tildeRes.ExitCode -eq 0) -and
+                   $tildePassedFolder.Equals($expectedTildeBackups, [System.StringComparison]::OrdinalIgnoreCase) -and
+                   (Test-Path -LiteralPath (Join-Path $tildeBackups "SistemaGimnasio_Full_20991231_235959_test0001.bak")) -and
+                   (-not (Test-Path -LiteralPath $tildeOldBak)) -and
+                   (-not (Test-Path -LiteralPath (Join-Path $tildeOpsDir "~")))
+        Assert-Check "Backup-Database.ps1 expands '~' in -BackupDirectory ('~\Backups') and -SqlcmdPath ('~\bin\sqlcmd.exe')" $tildeOk `
+            $(if ($tildeOk) { "Resolvio '~\Backups' a '$expectedTildeBackups' y ejecuto '~\bin\sqlcmd.exe' bajo el perfil sin crear directorio '~' literal" } else { "Fallo con rutas '~': exit=$($tildeRes.ExitCode), folder='$tildePassedFolder', esperado='$expectedTildeBackups', literalTildeExists=$(Test-Path -LiteralPath (Join-Path $tildeOpsDir '~')), out=$($tildeRes.Combined)" })
+
         # =========================================================
         # Test 3: -RequireRestrictedAcl falla cerrado si Get-Acl falla (Bloqueante 3)
         # =========================================================
@@ -869,7 +941,7 @@ function Get-ChildItem {
     }
 }
 
-$minimumExpectedChecks = 30
+$minimumExpectedChecks = 32
 if ($totalChecks -lt $minimumExpectedChecks) {
     Assert-Check "Minimum executed check count ($minimumExpectedChecks)" $false "Solo se ejecutaron $totalChecks comprobaciones (posible terminacion prematura)."
 }

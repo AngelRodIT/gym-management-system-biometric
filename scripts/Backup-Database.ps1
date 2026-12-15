@@ -159,6 +159,9 @@ function Resolve-BackupAbsolutePath {
         throw "La ruta proporcionada está vacía."
     }
 
+    $currentLocation = $ExecutionContext.SessionState.Path.CurrentLocation
+    $inFileSystem = ($null -ne $currentLocation -and $null -ne $currentLocation.Provider -and $currentLocation.Provider.Name -eq "FileSystem")
+
     $fsLocation = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation
     $fsBase = if ($null -ne $fsLocation -and -not [string]::IsNullOrWhiteSpace($fsLocation.ProviderPath)) {
         $fsLocation.ProviderPath
@@ -168,8 +171,21 @@ function Resolve-BackupAbsolutePath {
 
     $isProviderQualified = $ExecutionContext.SessionState.Path.IsProviderQualified($trimmed)
     $hasExplicitDrive = (-not $isProviderQualified) -and ($trimmed -match '^[^\\/:]+:')
+    $isRelativeWithoutProviderOrDrive = (-not $isProviderQualified) -and
+                                        (-not $hasExplicitDrive) -and
+                                        ($trimmed -notmatch '^[\\/]') -and
+                                        ($trimmed -notmatch '^~(?:$|[\\/])')
 
-    if ($isProviderQualified -or $hasExplicitDrive) {
+    if ((-not $inFileSystem) -and $isRelativeWithoutProviderOrDrive) {
+        # Solo cuando la sesión está fuera de FileSystem (p. ej. HKLM:\SOFTWARE) y la ruta es relativa
+        # sin proveedor ni unidad (.\x, x, ..\x), resolver contra CurrentFileSystemLocation.
+        if ([string]::IsNullOrWhiteSpace($fsBase)) {
+            throw "No se pudo determinar la ubicación actual del proveedor FileSystem para resolver la ruta relativa '$Path'."
+        }
+        $providerPath = [System.IO.Path]::Combine($fsBase, $trimmed)
+    } else {
+        # En sesión FileSystem o ante rutas con '\' inicial, '~', PSDrives (p. ej. Gym: con raíz personalizada),
+        # unidades, UNC o prefijo explícito (FileSystem:: / proveedores ajenos), delegar en PowerShell.
         $provider = $null
         $drive = $null
         $providerPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath(
@@ -187,37 +203,13 @@ function Resolve-BackupAbsolutePath {
             throw "No se pudo resolver la ruta '$Path' a una ruta del sistema de archivos."
         }
 
-        # Si un prefijo explícito FileSystem:: acompaña una ruta relativa (p. ej. FileSystem::.\backup.log),
-        # raíz relativa (\backup.log) o relativa de unidad (FileSystem::C:rel), resolver contra FileSystem actual.
+        # Si el prefijo explícito FileSystem:: acompañaba una ruta relativa (p. ej. FileSystem::.\rel),
+        # resolverla contra CurrentFileSystemLocation y no contra [Environment]::CurrentDirectory.
         if (-not [System.IO.Path]::IsPathRooted($providerPath)) {
             if ([string]::IsNullOrWhiteSpace($fsBase)) {
                 throw "No se pudo determinar la ubicación actual del proveedor FileSystem para resolver la ruta '$Path'."
             }
             $providerPath = [System.IO.Path]::Combine($fsBase, $providerPath)
-        } elseif ($providerPath -match '^[\\/](?![\\/])') {
-            if ([string]::IsNullOrWhiteSpace($fsBase)) {
-                throw "No se pudo determinar la ubicación actual del proveedor FileSystem para resolver la ruta '$Path'."
-            }
-            $fsRoot = [System.IO.Path]::GetPathRoot($fsBase)
-            $providerPath = [System.IO.Path]::Combine($fsRoot, $providerPath.TrimStart('\', '/'))
-        } elseif ($providerPath -match '^[A-Za-z]:(?![\\/])') {
-            $providerPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($providerPath)
-        }
-    } else {
-        # Ruta sin proveedor ni unidad PSDrive explícitos: resolver siempre contra FileSystem actual
-        # (incluso si la sesión está ubicada en otro proveedor, p. ej. HKLM:\SOFTWARE).
-        if ($trimmed -match '^[\\/]{2}') {
-            $providerPath = $trimmed
-        } else {
-            if ([string]::IsNullOrWhiteSpace($fsBase)) {
-                throw "No se pudo determinar la ubicación actual del proveedor FileSystem para resolver la ruta relativa '$Path'."
-            }
-            if ($trimmed -match '^[\\/]') {
-                $fsRoot = [System.IO.Path]::GetPathRoot($fsBase)
-                $providerPath = [System.IO.Path]::Combine($fsRoot, $trimmed.TrimStart('\', '/'))
-            } else {
-                $providerPath = [System.IO.Path]::Combine($fsBase, $trimmed)
-            }
         }
     }
 
