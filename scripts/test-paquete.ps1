@@ -413,7 +413,7 @@ function Get-LocalGuestSid {
 
 $workRoot = $null
 $sqllocaldbExe = $null
-$createdLocalDbInstances = New-Object System.Collections.Generic.List[string]
+$createdLocalDbInstances = New-Object System.Collections.Generic.List[object]
 
 try {
     if ([string]::IsNullOrWhiteSpace($RepoRoot)) { $RepoRoot = Split-Path -Parent $PSScriptRoot }
