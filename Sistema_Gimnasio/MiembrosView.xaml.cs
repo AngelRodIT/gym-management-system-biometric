@@ -253,12 +253,18 @@ namespace Sistema_Gimnasio.Views
         {
             try
             {
+                Autorizacion.Exigir(PermisoOperacion.EditarSocio, "Actualizar estados de vigencia de socios");
+
                 Miembro_Conexion conexion = new Miembro_Conexion();
-                conexion.ActualizarEstadosMasivo();
+                int actualizados = conexion.ActualizarEstadosMasivo();
                 BiometricApp.BiometricCache.Invalidar();
 
-                System.Windows.MessageBox.Show("Estados actualizados correctamente.");
+                System.Windows.MessageBox.Show("Estados actualizados correctamente (" + actualizados + " registros).");
                 CargarMiembros(); // Método que refresca el DataGrid
+            }
+            catch (AutorizacionException ex)
+            {
+                System.Windows.MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
             catch (Exception ex)
             {
@@ -270,6 +276,11 @@ namespace Sistema_Gimnasio.Views
         {
             try
             {
+                if (!Autorizacion.TienePermisoActual(PermisoOperacion.EditarSocio))
+                {
+                    return;
+                }
+
                 Miembro_Conexion conexion = new Miembro_Conexion();
                 conexion.ActualizarEstadosMasivo();
                 BiometricApp.BiometricCache.Invalidar();

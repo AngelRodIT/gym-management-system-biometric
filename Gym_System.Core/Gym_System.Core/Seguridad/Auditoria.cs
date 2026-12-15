@@ -39,6 +39,7 @@ namespace Gym_System.Core
         public const string SocioCrear = "SOCIO_CREAR";
         public const string SocioEditar = "SOCIO_EDITAR";
         public const string SocioEliminar = "SOCIO_ELIMINAR";
+        public const string SocioActualizarEstadosMasivo = "SOCIO_ACTUALIZAR_ESTADOS_MASIVO";
     }
 
     public static class ResultadoAuditoria

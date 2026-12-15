@@ -620,27 +620,60 @@ namespace Gym_System.Core
 
         public int ActualizarEstadosMasivo(DateTime? fechaReferencia = null)
         {
-            Autorizacion.Exigir(PermisoOperacion.EditarSocio, "Actualizar estados de vigencia masivo");
+            OperadorAutenticado operador = Autorizacion.Exigir(
+                PermisoOperacion.EditarSocio,
+                "Actualizar estados de vigencia masivo");
 
             DateTime fecha = fechaReferencia ?? DateTime.Now;
 
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
                 conn.Open();
-                string query = @"
-                    UPDATE Miembros
-                    SET estado = CASE
-                        WHEN fechaInicio <= @fecha AND fechaFin >= @fecha THEN 'Activo'
-                        ELSE 'Inactivo'
-                    END
-                    WHERE fechaInicio IS NOT NULL AND fechaFin IS NOT NULL";
-
-                using (SqlCommand command = new SqlCommand(query, conn))
+                using (SqlTransaction transaccion = conn.BeginTransaction())
                 {
-                    command.Parameters.AddWithValue("@fecha", fecha);
-                    int affected = command.ExecuteNonQuery();
-                    NotificadorCambioMiembro.Notificar();
-                    return affected;
+                    try
+                    {
+                        const string query = @"
+                            UPDATE Miembros
+                            SET estado = CASE
+                                WHEN fechaInicio <= @fecha AND fechaFin >= @fecha THEN 'Activo'
+                                ELSE 'Inactivo'
+                            END
+                            WHERE fechaInicio IS NOT NULL AND fechaFin IS NOT NULL";
+
+                        int affected;
+                        using (SqlCommand command = new SqlCommand(query, conn, transaccion))
+                        {
+                            command.Parameters.Add("@fecha", SqlDbType.DateTime).Value = fecha;
+                            affected = command.ExecuteNonQuery();
+                        }
+
+                        EventoAuditoria evento = Auditoria.ConstruirEvento(
+                            CategoriaAuditoria.Socio,
+                            OperacionAuditoria.SocioActualizarEstadosMasivo,
+                            entidad: "Miembro",
+                            entidadId: null,
+                            motivo: null,
+                            detalle: string.Format(
+                                CultureInfo.InvariantCulture,
+                                "FilasActualizadas={0}; FechaReferencia={1:yyyy-MM-dd}; Operador={2}",
+                                affected,
+                                fecha,
+                                operador.Usuario),
+                            resultado: ResultadoAuditoria.Exitoso,
+                            operadorExplicito: operador);
+
+                        Auditoria.RegistrarEnTransaccion(conn, transaccion, evento);
+                        transaccion.Commit();
+
+                        NotificadorCambioMiembro.Notificar();
+                        return affected;
+                    }
+                    catch
+                    {
+                        try { transaccion.Rollback(); } catch { }
+                        throw;
+                    }
                 }
             }
         }
