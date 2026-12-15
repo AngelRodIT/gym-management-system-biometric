@@ -6,8 +6,9 @@
     scripts/backup-database.sql (que ejecuta BACKUP DATABASE WITH CHECKSUM y RESTORE VERIFYONLY).
     La política de retención únicamente se aplica si sqlcmd existe, finaliza con código 0,
     confirma los marcadores BACKUP_VERIFIED=OK y BACKUP_FILE, y el archivo .bak existe en disco
-    con tamaño mayor a cero. Cualquier fallo detiene la tarea con código de salida != 0,
-    conserva todas las copias anteriores y dispara alertas operativas (Event Log y script opcional).
+    con tamaño mayor a cero. Cualquier fallo previo a la retención detiene la tarea con código de salida != 0,
+    conserva todas las copias anteriores y dispara alertas operativas (Event Log y script opcional); si un fallo
+    ocurre durante la depuración por retención, la alerta informa con exactitud qué copias se eliminaron y cuáles permanecieron en disco.
 .PARAMETER ServerInstance
     Instancia de SQL Server (por defecto '.\SQLEXPRESS01').
 .PARAMETER DatabaseName
@@ -24,8 +25,9 @@
     Ruta opcional a un script PowerShell de notificación invocado únicamente si la tarea falla
     (no se ejecuta en -WhatIf). Recibe -Subject, -Message, -ServerInstance, -DatabaseName y -TimestampUtc.
 .PARAMETER RequireRestrictedAcl
-    Si se especifica, falla de forma cerrada cuando el directorio de destino concede permisos
-    Allow a grupos amplios (Everyone, BUILTIN\Users o Authenticated Users).
+    Si se especifica, falla de forma cerrada antes del respaldo cuando no se puede inspeccionar la ACL NTFS
+    (error de Get-Acl) o cuando el directorio de destino concede permisos Allow a grupos amplios
+    (Everyone, BUILTIN\Users o Authenticated Users).
 .PARAMETER WhatIf
     Modo simulado; describe las acciones sin modificar el sistema de archivos, la base de datos ni el visor de eventos.
 .EXAMPLE
@@ -116,7 +118,8 @@ function Write-BackupEventLog {
 
 function Send-BackupFailureAlert {
     param(
-        [string]$FailureMessage
+        [string]$FailureMessage,
+        [string]$RetentionStatusSummary = "No se aplico retencion; las copias anteriores se conservaron intactas."
     )
     if ($WhatIfPreference) {
         return
@@ -124,9 +127,9 @@ function Send-BackupFailureAlert {
 
     $utcNow = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
     $subject = "[ALERTA RESPALDO] Fallo en respaldo de $DatabaseName ($ServerInstance)"
-    $fullMessage = "Fecha UTC: $utcNow`r`nInstancia: $ServerInstance`r`nBase de datos: $DatabaseName`r`nDestino: $BackupDirectory`r`nDetalle: $FailureMessage`r`nAccion de proteccion: No se aplico retencion; las copias anteriores se conservaron intactas."
+    $fullMessage = "Fecha UTC: $utcNow`r`nInstancia: $ServerInstance`r`nBase de datos: $DatabaseName`r`nDestino: $BackupDirectory`r`nDetalle: $FailureMessage`r`nEstado de copias y retencion: $RetentionStatusSummary"
 
-    Write-BackupLog -Level "ERROR" -Message "$subject :: $FailureMessage"
+    Write-BackupLog -Level "ERROR" -Message "$subject :: $FailureMessage :: $RetentionStatusSummary"
     Write-BackupEventLog -EntryType "Error" -EventId $script:EventIdFailure -Message $fullMessage
 
     if (-not [string]::IsNullOrWhiteSpace($AlertScriptPath) -and (Test-Path -LiteralPath $AlertScriptPath -PathType Leaf)) {
@@ -145,8 +148,53 @@ function Send-BackupFailureAlert {
     }
 }
 
-function Get-BroadBackupDirectoryPrincipals {
+function Resolve-BackupAbsolutePath {
     param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path,
+        [string]$BaseDirectory
+    )
+
+    if ([string]::IsNullOrWhiteSpace($BaseDirectory)) {
+        if ($PWD -and $PWD.Provider -and $PWD.Provider.Name -eq "FileSystem" -and -not [string]::IsNullOrWhiteSpace($PWD.Path)) {
+            $BaseDirectory = $PWD.Path
+        } else {
+            $BaseDirectory = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
+        }
+    }
+
+    $trimmed = $Path.Trim()
+    $candidate = $trimmed
+
+    if ([System.IO.Path]::IsPathRooted($trimmed)) {
+        # Ruta relativa a la raíz de la unidad actual (\carpeta) -> anclar a la unidad de $BaseDirectory
+        if ($trimmed -match '^[\\/][^\\/]' -and $BaseDirectory -match '^[a-zA-Z]:') {
+            $driveRoot = [System.IO.Path]::GetPathRoot($BaseDirectory)
+            $candidate = [System.IO.Path]::Combine($driveRoot, $trimmed.TrimStart('\', '/'))
+        }
+    } else {
+        $candidate = [System.IO.Path]::Combine($BaseDirectory, $trimmed)
+    }
+
+    $fullPath = [System.IO.Path]::GetFullPath($candidate)
+
+    if (Test-Path -LiteralPath $fullPath) {
+        $providerPath = (Resolve-Path -LiteralPath $fullPath).ProviderPath
+        if (-not [string]::IsNullOrWhiteSpace($providerPath)) {
+            $fullPath = [System.IO.Path]::GetFullPath($providerPath)
+        }
+    }
+
+    if ($fullPath.Length -gt 3) {
+        $fullPath = $fullPath.TrimEnd('\', '/')
+    }
+
+    return $fullPath
+}
+
+function Test-BackupDirectoryAcl {
+    param(
+        [Parameter(Mandatory = $true)]
         [string]$Path
     )
     $broadSids = @{
@@ -157,7 +205,11 @@ function Get-BroadBackupDirectoryPrincipals {
 
     $detected = New-Object System.Collections.Generic.List[string]
     try {
-        $acl = Get-Acl -LiteralPath $Path
+        $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+        if ($null -eq $acl -or $null -eq $acl.Access) {
+            throw "Get-Acl no devolvió reglas de acceso NTFS válidas para '$Path'."
+        }
+
         foreach ($rule in $acl.Access) {
             if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) {
                 continue
@@ -174,11 +226,19 @@ function Get-BroadBackupDirectoryPrincipals {
                 continue
             }
         }
-    } catch {
-        Write-Warning "No se pudo inspeccionar la ACL NTFS de '$Path': $($_.Exception.Message)"
-    }
 
-    return @($detected)
+        return [PSCustomObject]@{
+            InspectionSucceeded = $true
+            BroadPrincipals     = @($detected)
+            ErrorMessage        = $null
+        }
+    } catch {
+        return [PSCustomObject]@{
+            InspectionSucceeded = $false
+            BroadPrincipals     = @()
+            ErrorMessage        = $_.Exception.Message
+        }
+    }
 }
 
 Write-Host "====================================================" -ForegroundColor Cyan
@@ -188,7 +248,27 @@ Write-Host " Base Datos: $DatabaseName" -ForegroundColor Cyan
 Write-Host " Retención:  $RetentionDays días" -ForegroundColor Cyan
 Write-Host "====================================================" -ForegroundColor Cyan
 
+$backupVerified = $false
+$createdBackupPath = $null
+$retentionAttempted = $false
+$deletedBackups = New-Object System.Collections.Generic.List[string]
+$failedRetentionBackups = New-Object System.Collections.Generic.List[string]
+
 try {
+    $initialLocation = if ($PWD -and $PWD.Provider -and $PWD.Provider.Name -eq "FileSystem" -and -not [string]::IsNullOrWhiteSpace($PWD.Path)) {
+        $PWD.Path
+    } else {
+        $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($LogPath)) {
+        try {
+            $LogPath = Resolve-BackupAbsolutePath -Path $LogPath -BaseDirectory $initialLocation
+        } catch {
+            throw "La ruta especificada en -LogPath ('$LogPath') no tiene un formato válido: $($_.Exception.Message)"
+        }
+    }
+
     # 1. Validar parámetros obligatorios y guardrails (falla cerrado)
     if ([string]::IsNullOrWhiteSpace($BackupDirectory)) {
         throw "Debe especificar un directorio de destino para el respaldo mediante el parámetro -BackupDirectory."
@@ -206,25 +286,34 @@ try {
         throw "El parámetro -RetentionDays debe ser un entero mayor o igual a 1 (valor recibido: $RetentionDays)."
     }
 
-    if (-not [string]::IsNullOrWhiteSpace($AlertScriptPath) -and -not (Test-Path -LiteralPath $AlertScriptPath -PathType Leaf)) {
-        throw "No se encontró el script de alerta especificado en -AlertScriptPath ('$AlertScriptPath')."
+    if (-not [string]::IsNullOrWhiteSpace($AlertScriptPath)) {
+        try {
+            $AlertScriptPath = Resolve-BackupAbsolutePath -Path $AlertScriptPath -BaseDirectory $initialLocation
+        } catch {
+            throw "La ruta especificada en -AlertScriptPath ('$AlertScriptPath') no tiene un formato válido: $($_.Exception.Message)"
+        }
+        if (-not (Test-Path -LiteralPath $AlertScriptPath -PathType Leaf)) {
+            throw "No se encontró el script de alerta especificado en -AlertScriptPath ('$AlertScriptPath')."
+        }
     }
 
-    # Validar sintaxis y formato de la ruta de destino sin alterar el sistema de archivos
+    # Resolver ruta de destino a ruta absoluta única con base en $PWD.Path sin alterar el sistema de archivos
     $resolvedBackupDir = ""
     try {
-        $resolvedBackupDir = [System.IO.Path]::GetFullPath($BackupDirectory)
+        $resolvedBackupDir = Resolve-BackupAbsolutePath -Path $BackupDirectory -BaseDirectory $initialLocation
     } catch {
         throw "La ruta especificada en -BackupDirectory ('$BackupDirectory') no tiene un formato válido: $($_.Exception.Message)"
     }
 
-    if ($resolvedBackupDir.Length -gt 3) {
-        $resolvedBackupDir = $resolvedBackupDir.TrimEnd('\')
+    if (Test-Path -LiteralPath $resolvedBackupDir -PathType Leaf) {
+        throw "La ruta especificada en -BackupDirectory ('$resolvedBackupDir') corresponde a un archivo existente y no a un directorio."
     }
+
+    $BackupDirectory = $resolvedBackupDir
 
     # 2. Resolver ruta del script SQL de respaldo
     $scriptDir = $PSScriptRoot
-    if (-not $scriptDir) { $scriptDir = (Get-Location).Path }
+    if (-not $scriptDir) { $scriptDir = $initialLocation }
     $sqlScriptPath = Join-Path $scriptDir "backup-database.sql"
 
     if (-not (Test-Path -LiteralPath $sqlScriptPath -PathType Leaf)) {
@@ -234,10 +323,15 @@ try {
     # 3. Localizar sqlcmd en el sistema
     $sqlcmdExe = $null
     if (-not [string]::IsNullOrWhiteSpace($SqlcmdPath)) {
-        if (-not (Test-Path -LiteralPath $SqlcmdPath -PathType Leaf)) {
-            throw "No se encontró el ejecutable indicado en -SqlcmdPath ('$SqlcmdPath'). Se aborta antes de aplicar retención."
+        try {
+            $resolvedSqlcmdPath = Resolve-BackupAbsolutePath -Path $SqlcmdPath -BaseDirectory $initialLocation
+        } catch {
+            throw "La ruta especificada en -SqlcmdPath ('$SqlcmdPath') no tiene un formato válido: $($_.Exception.Message)"
         }
-        $sqlcmdExe = (Resolve-Path -LiteralPath $SqlcmdPath).Path
+        if (-not (Test-Path -LiteralPath $resolvedSqlcmdPath -PathType Leaf)) {
+            throw "No se encontró el ejecutable indicado en -SqlcmdPath ('$resolvedSqlcmdPath'). Se aborta antes de aplicar retención."
+        }
+        $sqlcmdExe = $resolvedSqlcmdPath
     } else {
         $sqlcmdCmd = Get-Command "sqlcmd.exe" -ErrorAction SilentlyContinue
         if ($sqlcmdCmd) {
@@ -268,8 +362,8 @@ try {
         }
     }
 
-    # 4. Preparar argumentos para sqlcmd (siempre con -b para abortar en errores SQL y BackupFolder explícito)
-    $sqlcmdBackupFolderArg = $resolvedBackupDir -replace '\\$', '\\'
+    # 4. Preparar argumentos para sqlcmd (siempre con -b para abortar en errores SQL y BackupFolder absoluto)
+    $sqlcmdBackupFolderArg = $BackupDirectory -replace '\\$', '\\'
     $sqlcmdArgs = @(
         "-S", $ServerInstance,
         "-E",
@@ -293,9 +387,20 @@ try {
 
     # 5b. Verificar restricciones de acceso NTFS en el directorio de destino si ya existe
     if (Test-Path -LiteralPath $BackupDirectory) {
-        $broadPrincipals = @(Get-BroadBackupDirectoryPrincipals -Path $BackupDirectory)
-        if ($broadPrincipals.Count -gt 0) {
-            $aclDetail = "El directorio de respaldo '$BackupDirectory' otorga permisos Allow amplios a: $($broadPrincipals -join ', ')."
+        $aclCheck = Test-BackupDirectoryAcl -Path $BackupDirectory
+        if (-not $aclCheck.InspectionSucceeded) {
+            $aclErrDetail = "No se pudo inspeccionar la ACL NTFS de '$BackupDirectory': $($aclCheck.ErrorMessage)"
+            if ($RequireRestrictedAcl) {
+                if ($WhatIfPreference) {
+                    Write-Warning "[WhatIf] $aclErrDetail Con -RequireRestrictedAcl en ejecución real la tarea fallará de forma cerrada antes de respaldar o aplicar retención."
+                } else {
+                    throw "ERROR DE SEGURIDAD DE DESTINO: $aclErrDetail Con -RequireRestrictedAcl no se puede verificar el acceso restringido; se aborta antes de ejecutar respaldo o retención."
+                }
+            } else {
+                Write-Warning "$aclErrDetail No se pudo confirmar el estado de las ACL NTFS."
+            }
+        } elseif ($aclCheck.BroadPrincipals.Count -gt 0) {
+            $aclDetail = "El directorio de respaldo '$BackupDirectory' otorga permisos Allow amplios a: $($aclCheck.BroadPrincipals -join ', ')."
             if ($RequireRestrictedAcl) {
                 if ($WhatIfPreference) {
                     Write-Warning "[WhatIf] $aclDetail Con -RequireRestrictedAcl en ejecución real la tarea fallará antes de respaldar o aplicar retención."
@@ -313,8 +418,6 @@ try {
     }
 
     # 6. Invocación de sqlcmd estrictamente condicionada a ShouldProcess y falla cerrada si falta sqlcmd o falla verificación
-    $backupVerified = $false
-    $createdBackupPath = $null
     $createdBackupBytes = 0
     $backupStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
 
@@ -360,14 +463,15 @@ try {
             }
 
             $createdBackupInfo = Get-Item -LiteralPath $createdBackupPath
+            $createdBackupPath = $createdBackupInfo.FullName
             if ($createdBackupInfo.Length -le 0) {
                 throw "El archivo de respaldo generado ('$createdBackupPath') tiene tamaño 0 bytes. Se aborta antes de aplicar retención."
             }
 
-            $expectedDirNorm = $resolvedBackupDir.TrimEnd('\')
+            $expectedDirNorm = $BackupDirectory.TrimEnd('\')
             $actualDirNorm = [System.IO.Path]::GetFullPath($createdBackupInfo.DirectoryName).TrimEnd('\')
             if (-not $actualDirNorm.Equals($expectedDirNorm, [System.StringComparison]::OrdinalIgnoreCase)) {
-                throw "El archivo de respaldo generado ('$createdBackupPath') no reside en el directorio esperado ('$resolvedBackupDir'). Se aborta antes de aplicar retención."
+                throw "El archivo de respaldo generado ('$createdBackupPath') no reside en el directorio esperado ('$BackupDirectory'). Se aborta antes de aplicar retención."
             }
 
             $backupVerified = $true
@@ -399,14 +503,23 @@ try {
             Where-Object {
                 $_.LastWriteTime -lt $cutoffDate -and
                 (-not $createdBackupPath -or -not $_.FullName.Equals($createdBackupPath, [System.StringComparison]::OrdinalIgnoreCase))
-            })
+            } |
+            Sort-Object LastWriteTime, Name)
 
         if ($oldBackups.Count -gt 0) {
             foreach ($oldFile in $oldBackups) {
                 if ($PSCmdlet.ShouldProcess($oldFile.FullName, "Eliminar respaldo obsoleto (antigüedad > $RetentionDays días)")) {
-                    Remove-Item -LiteralPath $oldFile.FullName -Force
-                    $deletedCount++
-                    Write-Host "  [ELIMINADO] $($oldFile.Name) (Fecha: $($oldFile.LastWriteTime))" -ForegroundColor DarkGray
+                    $retentionAttempted = $true
+                    try {
+                        Remove-Item -LiteralPath $oldFile.FullName -Force -ErrorAction Stop
+                        $deletedBackups.Add($oldFile.Name)
+                        $deletedCount++
+                        Write-Host "  [ELIMINADO] $($oldFile.Name) (Fecha: $($oldFile.LastWriteTime))" -ForegroundColor DarkGray
+                    } catch {
+                        $removeErr = $_.Exception.Message
+                        $failedRetentionBackups.Add("$($oldFile.Name) ($removeErr)")
+                        throw "Error al eliminar el respaldo obsoleto '$($oldFile.Name)' durante la retención: $removeErr"
+                    }
                 }
             }
         } else {
@@ -426,8 +539,38 @@ try {
     Write-Host "`nOperación de gestión de respaldo completada." -ForegroundColor Cyan
 } catch {
     $failureDetail = $_.Exception.Message
+    $remainingFiles = @()
+    if (-not [string]::IsNullOrWhiteSpace($BackupDirectory) -and (Test-Path -LiteralPath $BackupDirectory -PathType Container)) {
+        try {
+            $remainingFiles = @(Get-ChildItem -LiteralPath $BackupDirectory -Filter "${DatabaseName}_Full_*.bak" -File -ErrorAction Stop |
+                Sort-Object LastWriteTime, Name |
+                ForEach-Object { $_.Name })
+        } catch {
+            $remainingFiles = @()
+        }
+    }
+
+    if (-not $retentionAttempted) {
+        $retentionStatusSummary = "No se aplico retencion; las copias anteriores se conservaron intactas."
+    } else {
+        $deletedText = if ($deletedBackups.Count -gt 0) { $deletedBackups -join ", " } else { "ninguna" }
+        $failedText = if ($failedRetentionBackups.Count -gt 0) { $failedRetentionBackups -join "; " } else { "ninguna" }
+        $remainingText = if ($remainingFiles.Count -gt 0) { $remainingFiles -join ", " } else { "ninguna" }
+        $newBackupText = if ($backupVerified -and -not [string]::IsNullOrWhiteSpace($createdBackupPath)) {
+            "verificado ($createdBackupPath)"
+        } else {
+            "no generado"
+        }
+
+        if ($deletedBackups.Count -gt 0) {
+            $retentionStatusSummary = "Retencion aplicada parcialmente antes del fallo. Respaldo nuevo: $newBackupText. Copias eliminadas ($($deletedBackups.Count)): $deletedText. Fallo al eliminar ($($failedRetentionBackups.Count)): $failedText. Copias conservadas en disco ($($remainingFiles.Count)): $remainingText."
+        } else {
+            $retentionStatusSummary = "Fallo durante la retencion sin eliminar copias obsoletas. Respaldo nuevo: $newBackupText. Copias eliminadas (0): ninguna. Fallo al eliminar ($($failedRetentionBackups.Count)): $failedText. Copias conservadas en disco ($($remainingFiles.Count)): $remainingText."
+        }
+    }
+
     Write-Host "`n[ERROR CRÍTICO] La tarea de respaldo falló: $failureDetail" -ForegroundColor Red
-    Write-Host "  Las copias de respaldo anteriores se conservaron sin cambios." -ForegroundColor Yellow
-    Send-BackupFailureAlert -FailureMessage $failureDetail
+    Write-Host "  $retentionStatusSummary" -ForegroundColor Yellow
+    Send-BackupFailureAlert -FailureMessage $failureDetail -RetentionStatusSummary $retentionStatusSummary
     throw
 }
