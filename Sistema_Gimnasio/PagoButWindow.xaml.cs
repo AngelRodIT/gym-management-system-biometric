@@ -23,6 +23,33 @@ namespace Sistema_Gimnasio
 
             CargarComboMembresias();
             datePickerPago.SelectedDate = DateTime.Today;
+            RestaurarOperacionPendiente();
+        }
+
+        /// <summary>
+        /// Si existe un intento de cobro pendiente para este socio (respuesta incierta y ventana cerrada,
+        /// por ejemplo, por bloqueo de inactividad), restaura su plan y fecha para que el reintento use
+        /// exactamente la misma operación en vez de volver a DateTime.Today.
+        /// </summary>
+        private void RestaurarOperacionPendiente()
+        {
+            ClaveOperacionCobro clavePendiente;
+            string referenciaPendiente;
+            if (!_controlReintento.TryObtenerPendientePorSocio(_idMiembro, out clavePendiente, out referenciaPendiente))
+            {
+                return;
+            }
+
+            datePickerPago.SelectedDate = clavePendiente.FechaPago;
+            List<Membresias_agregar> membresias = cmbMembresias.ItemsSource as List<Membresias_agregar>;
+            if (membresias != null)
+            {
+                Membresias_agregar planPendiente = membresias.Find(m => m.id == clavePendiente.IdMembresia);
+                if (planPendiente != null)
+                {
+                    cmbMembresias.SelectedItem = planPendiente;
+                }
+            }
         }
 
         private void CargarComboMembresias()
@@ -81,23 +108,21 @@ namespace Sistema_Gimnasio
                     long idMembresia = seleccionada.id;
                     decimal monto = seleccionada.Precio;
 
-                    // Obtiene o reutiliza la referencia GUID almacenada a nivel de aplicación
-                    // (clave socio + plan + importe + fecha), sobreviviendo a cierres o bloqueos por inactividad.
-                    bool eraPendiente;
-                    string referenciaOperacion = _controlReintento.ObtenerOReutilizarReferencia(
-                        _idMiembro,
-                        idMembresia,
-                        fechaPago,
-                        monto,
-                        out eraPendiente);
-
-                    if (eraPendiente)
+                    // Antes de generar un GUID nuevo, buscar CUALQUIER referencia pendiente del socio
+                    // (sin depender de plan, importe ni fecha, que pueden haber cambiado al reabrir la
+                    // ventana) y consultar siempre en SQL si ya se confirmó.
+                    ClaveOperacionCobro clavePendiente;
+                    string referenciaPendiente;
+                    if (_controlReintento.TryObtenerPendientePorSocio(_idMiembro, out clavePendiente, out referenciaPendiente))
                     {
-                        // Antes de cobrar con una referencia pendiente, verificar en SQL si ya se confirmó.
-                        PagoRegistrado pagoPrevio = conexion.ObtenerPagoPorReferencia(referenciaOperacion);
+                        PagoRegistrado pagoPrevio = conexion.ObtenerPagoPorReferencia(referenciaPendiente);
                         if (pagoPrevio != null)
                         {
-                            _controlReintento.ConfirmarCompletado(_idMiembro, idMembresia, fechaPago, monto);
+                            _controlReintento.ConfirmarCompletado(
+                                clavePendiente.IdMiembro,
+                                clavePendiente.IdMembresia,
+                                clavePendiente.FechaPago,
+                                clavePendiente.Monto);
                             BiometricApp.BiometricCache.Invalidar();
                             MessageBox.Show(
                                 string.Format(
@@ -115,11 +140,14 @@ namespace Sistema_Gimnasio
                         MessageBoxResult decision = MessageBox.Show(
                             string.Format(
                                 CultureInfo.CurrentCulture,
-                                "Existe un intento de cobro pendiente para este socio, plan, importe y fecha (Ref: {0}) que aún no figura registrado.\n\n"
-                                + "• Sí: reintentar con la misma referencia pendiente.\n"
-                                + "• No: descartar la referencia pendiente y generar una nueva operación.\n"
+                                "Existe un intento de cobro pendiente para este socio (Ref: {0}; plan #{1}, importe {2:C}, fecha {3:d}) que aún no figura registrado.\n\n"
+                                + "• Sí: reintentar ese cobro pendiente con la misma referencia, plan, importe y fecha.\n"
+                                + "• No: descartar la referencia pendiente y generar una nueva operación con los datos actuales.\n"
                                 + "• Cancelar: volver sin cobrar.",
-                                referenciaOperacion),
+                                referenciaPendiente,
+                                clavePendiente.IdMembresia,
+                                clavePendiente.Monto,
+                                clavePendiente.FechaPago),
                             "Operación pendiente",
                             MessageBoxButton.YesNoCancel,
                             MessageBoxImage.Question);
@@ -129,17 +157,33 @@ namespace Sistema_Gimnasio
                             return;
                         }
 
-                        if (decision == MessageBoxResult.No)
+                        if (decision == MessageBoxResult.Yes)
                         {
-                            _controlReintento.DescartarPendiente(_idMiembro, idMembresia, fechaPago, monto);
-                            referenciaOperacion = _controlReintento.ObtenerOReutilizarReferencia(
-                                _idMiembro,
-                                idMembresia,
-                                fechaPago,
-                                monto,
-                                out eraPendiente);
+                            idMembresia = clavePendiente.IdMembresia;
+                            fechaPago = clavePendiente.FechaPago;
+                            monto = clavePendiente.Monto;
+                        }
+                        else
+                        {
+                            _controlReintento.DescartarPendiente(
+                                clavePendiente.IdMiembro,
+                                clavePendiente.IdMembresia,
+                                clavePendiente.FechaPago,
+                                clavePendiente.Monto);
                         }
                     }
+
+                    // Obtiene o reutiliza la referencia GUID almacenada a nivel de aplicación. Tras la
+                    // verificación anterior, sólo se genera un GUID nuevo si no quedaba ninguna referencia
+                    // pendiente del socio (o se descartó explícitamente), de modo que una segunda renovación
+                    // legítima tras la confirmación recibe un GUID nuevo.
+                    bool eraPendiente;
+                    string referenciaOperacion = _controlReintento.ObtenerOReutilizarReferencia(
+                        _idMiembro,
+                        idMembresia,
+                        fechaPago,
+                        monto,
+                        out eraPendiente);
 
                     // Registro atómico transaccional e idempotente: valida CobrarPlan en Core, calcula vigencia bajo bloqueo SQL,
                     // vincula el pago al socio con referencia única e instantánea histórica del plan/socio, actualiza estado Activo

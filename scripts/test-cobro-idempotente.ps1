@@ -207,7 +207,7 @@ try {
     Assert-Check "PagoButWindow reutiliza referencia pendiente de app, consulta ObtenerPagoPorReferencia y permite descarte explícito" (
         ($pagoButText -match 'ControlReintentoCobro') -and
         ($pagoButText -match 'ObtenerOReutilizarReferencia\s*\(\s*_idMiembro\s*,\s*idMembresia\s*,\s*fechaPago\s*,\s*monto\s*,\s*out\s+eraPendiente\s*\)') -and
-        ($pagoButText -match 'conexion\.ObtenerPagoPorReferencia\s*\(\s*referenciaOperacion\s*\)') -and
+        ($pagoButText -match 'conexion\.ObtenerPagoPorReferencia\s*\(\s*referenciaPendiente\s*\)') -and
         ($pagoButText -match 'Cobro ya registrado') -and
         ($pagoButText -match 'DescartarPendiente') -and
         ($pagoButText -match 'ConfirmarCompletado') -and
@@ -216,6 +216,27 @@ try {
         (-not ($pagoButText -match 'RegistrarPagoHistorial')) -and
         (-not ($pagoButText -match 'Auditoria\.Registrar'))
     ) "PagoButWindow consulta ObtenerPagoPorReferencia ante referencia pendiente, informa 'Cobro ya registrado' y soporta descarte explícito"
+
+    # Bloqueante R-extra #1: la referencia pendiente se busca por socio (sin fecha ni importe), se consulta
+    # siempre en SQL antes de generar un GUID nuevo y se restauran plan/fecha pendientes al reabrir.
+    $idxBuscaSocio = $pagoButText.IndexOf('TryObtenerPendientePorSocio(_idMiembro, out clavePendiente, out referenciaPendiente)')
+    $idxConsulta = $pagoButText.IndexOf('conexion.ObtenerPagoPorReferencia(referenciaPendiente)')
+    $idxNuevoGuid = $pagoButText.IndexOf('_controlReintento.ObtenerOReutilizarReferencia(')
+    Assert-Check "PagoButWindow busca pendiente por socio y consulta ObtenerPagoPorReferencia antes de generar GUID (fecha/importe cambiados al reabrir)" (
+        ($idxBuscaSocio -ge 0) -and ($idxConsulta -gt $idxBuscaSocio) -and ($idxNuevoGuid -gt $idxConsulta) -and
+        ($pagoButText -match 'RestaurarOperacionPendiente\s*\(\s*\)\s*;') -and
+        ($pagoButText -match 'datePickerPago\.SelectedDate\s*=\s*clavePendiente\.FechaPago') -and
+        ($pagoButText -match 'fechaPago\s*=\s*clavePendiente\.FechaPago\s*;') -and
+        ($pagoButText -match 'monto\s*=\s*clavePendiente\.Monto\s*;') -and
+        ($pagoButText -match 'idMembresia\s*=\s*clavePendiente\.IdMembresia\s*;') -and
+        ($miembrosConnText -match 'public\s+bool\s+TryObtenerPendientePorSocio\s*\(\s*long\s+idMiembro')
+    ) "La pendiente se indexa por socio para la consulta previa en SQL; reabrir con la fecha en DateTime.Today ya no salta ObtenerPagoPorReferencia"
+
+    Assert-Check "RegistrarPagoIdempotente no acepta pagos con IdMiembro NULL sin verificar el socio original en la auditoría COBRO_PLAN" (
+        ($miembrosConnText -match '!miembroExiste\s*&&\s*SocioOriginalVerificadoPorAuditoria\s*\(') -and
+        ($miembrosConnText -match 'SocioId=\{0\};%') -and
+        (-not ($miembrosConnText -match ':\s*!miembroExiste\s*;'))
+    ) "Un pago huérfano sólo se devuelve como reintento si la auditoría inmutable prueba que pertenecía al socio solicitado"
 
     Assert-Check "Docs/OPERADORES_SEGURIDAD.md documenta riesgo residual de reinicio de app y permiso VerReportesIngresos" (
         ($docSecText -match 'RegistroReferenciasCobroPendientes\.Aplicacion') -and
@@ -359,6 +380,49 @@ namespace Gym_System.Tests
                         throw new Exception("ConfirmarCompletado no limpió el registro para una segunda operación.");
 
                     RegistroReferenciasCobroPendientes.Aplicacion.LimpiarTodo();
+                });
+
+                // 3b. Bloqueante R-extra #1: la pendiente se localiza por socio aunque la fecha/importe del diálogo cambien
+                Ejecutar(resultados, "TryObtenerPendientePorSocio localiza la referencia pendiente aunque al reabrir cambien fecha o importe, y la confirmación libera un GUID nuevo", () =>
+                {
+                    RegistroReferenciasCobroPendientes registro = new RegistroReferenciasCobroPendientes();
+                    DateTime ayer = new DateTime(2026, 7, 4);
+                    DateTime hoy = new DateTime(2026, 7, 5);
+
+                    // Ventana 1: cobro con fecha de ayer; el servidor confirma pero la respuesta se pierde y la ventana se cierra.
+                    ControlReintentoCobro ventana1 = new ControlReintentoCobro(registro);
+                    string refAyer = ventana1.ObtenerOReutilizarReferencia(44, 2, ayer, 500.00m);
+
+                    // Ventana 2: el selector vuelve a hoy. La búsqueda por socio debe devolver la referencia de ayer
+                    // con su plan, fecha e importe originales para consultar ObtenerPagoPorReferencia antes de cobrar.
+                    ControlReintentoCobro ventana2 = new ControlReintentoCobro(registro);
+                    ClaveOperacionCobro clave;
+                    string refPendiente;
+                    if (!ventana2.TryObtenerPendientePorSocio(44, out clave, out refPendiente))
+                        throw new Exception("No se encontró la referencia pendiente del socio tras reabrir con otra fecha.");
+                    if (refPendiente != refAyer || clave.FechaPago != ayer || clave.IdMembresia != 2 || clave.Monto != 500.00m || clave.IdMiembro != 44)
+                        throw new Exception("La pendiente por socio no conservó referencia/plan/fecha/importe originales.");
+
+                    // Otro socio no ve la pendiente ajena.
+                    ClaveOperacionCobro claveAjena;
+                    string refAjena;
+                    if (ventana2.TryObtenerPendientePorSocio(45, out claveAjena, out refAjena) || claveAjena != null || refAjena != null)
+                        throw new Exception("TryObtenerPendientePorSocio devolvió la pendiente de otro socio.");
+
+                    // Reintento con los datos pendientes restaurados reutiliza el mismo GUID.
+                    bool eraPendiente;
+                    string refReintento = ventana2.ObtenerOReutilizarReferencia(44, clave.IdMembresia, clave.FechaPago, clave.Monto, out eraPendiente);
+                    if (!eraPendiente || refReintento != refAyer)
+                        throw new Exception("El reintento con los datos pendientes restaurados no reutilizó la referencia.");
+
+                    // Confirmado en servidor -> se libera la pendiente; una segunda renovación legítima recibe GUID nuevo.
+                    ventana2.ConfirmarCompletado(clave.IdMiembro, clave.IdMembresia, clave.FechaPago, clave.Monto);
+                    if (ventana2.TryObtenerPendientePorSocio(44, out clave, out refPendiente))
+                        throw new Exception("La confirmación no liberó la pendiente del socio.");
+                    bool eraPendienteNueva;
+                    string refNueva = ventana2.ObtenerOReutilizarReferencia(44, 2, hoy, 500.00m, out eraPendienteNueva);
+                    if (eraPendienteNueva || refNueva == refAyer || string.IsNullOrWhiteSpace(refNueva))
+                        throw new Exception("La segunda renovación legítima tras la confirmación no recibió un GUID nuevo.");
                 });
 
                 // 4. Modelos PagoRegistrado y PagoReciente distinguen vinculación desconocida y conservan NombreSocioHistorico
@@ -673,6 +737,76 @@ namespace Gym_System.Tests
                         // 6) Pero reutilizar esa misma referencia para OTRO socio existente sí lanza conflicto
                         AssertLanza<ConflictoReferenciaOperacionException>(() =>
                             miembrosRuntime.RegistrarPagoIdempotente(new SolicitudCobro(idSocioOtro, idPlanQuincenal, refBaja, fechaCobroBaja, 250.00m)));
+                    });
+
+                    // SQL 3b: Bloqueante R-extra #2: tras borrar socios A y B, la referencia de A con el id de B no devuelve el pago de A
+                    Ejecutar(resultados, "SQL: Tras dar de baja a dos socios, reintentar con la referencia de A y el id de B lanza conflicto y no devuelve el pago ajeno", () =>
+                    {
+                        long idSocioA;
+                        long idSocioB;
+                        using (SqlConnection conn = new SqlConnection(adminConnectionString))
+                        {
+                            conn.Open();
+                            using (SqlCommand cmd = new SqlCommand(@"
+                                INSERT INTO dbo.Miembros (nombre, telefono, direccion, edad, estado, fechaRegistro, fechaInicio, fechaFin, idMembresia)
+                                OUTPUT INSERTED.id
+                                VALUES (@Nombre, N'5550099', N'Calle Baja', 31, N'Sin Membresía', '2026-01-05', NULL, NULL, NULL);", conn))
+                            {
+                                cmd.Parameters.Add("@Nombre", SqlDbType.NVarChar, 100).Value = "Socio Baja Cruzada A";
+                                idSocioA = Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+                                cmd.Parameters["@Nombre"].Value = "Socio Baja Cruzada B";
+                                idSocioB = Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+                            }
+                        }
+
+                        string refA = CobroReferencia.GenerarNueva();
+                        string refB = CobroReferencia.GenerarNueva();
+                        DateTime fechaCruzada = new DateTime(2026, 7, 5, 11, 9, 0);
+                        ResultadoRegistroPago pagoA = miembrosRuntime.RegistrarPagoIdempotente(new SolicitudCobro(idSocioA, idPlanQuincenal, refA, fechaCruzada, 250.00m));
+                        ResultadoRegistroPago pagoB = miembrosRuntime.RegistrarPagoIdempotente(new SolicitudCobro(idSocioB, idPlanQuincenal, refB, fechaCruzada, 250.00m));
+                        if (!pagoA.Exitoso || !pagoB.Exitoso || pagoA.IdPago == pagoB.IdPago)
+                            throw new Exception("Los cobros iniciales de los socios A y B no se registraron.");
+
+                        if (!miembrosRuntime.EliminarUsuario(idSocioA) || !miembrosRuntime.EliminarUsuario(idSocioB))
+                            throw new Exception("EliminarUsuario no dio de baja a los socios A y B.");
+
+                        long pagosAntes;
+                        using (SqlConnection conn = new SqlConnection(adminConnectionString))
+                        {
+                            conn.Open();
+                            long huerfanos = EjecutarEscalarLong(conn,
+                                "SELECT COUNT_BIG(*) FROM dbo.Pagos WHERE id IN (@A, @B) AND IdMiembro IS NULL;",
+                                new SqlParameter("@A", pagoA.IdPago), new SqlParameter("@B", pagoB.IdPago));
+                            if (huerfanos != 2)
+                                throw new Exception("Se esperaban 2 pagos con IdMiembro NULL tras la baja, encontrados: " + huerfanos);
+                            pagosAntes = EjecutarEscalarLong(conn, "SELECT COUNT_BIG(*) FROM dbo.Pagos;");
+                        }
+
+                        // Referencia de A con el id de B (y viceversa): conflicto, nunca éxito idempotente con el pago ajeno.
+                        AssertLanza<ConflictoReferenciaOperacionException>(() =>
+                            miembrosRuntime.RegistrarPagoIdempotente(new SolicitudCobro(idSocioB, idPlanQuincenal, refA, fechaCruzada, 250.00m)));
+                        AssertLanza<ConflictoReferenciaOperacionException>(() =>
+                            miembrosRuntime.RegistrarPagoIdempotente(new SolicitudCobro(idSocioA, idPlanQuincenal, refB, fechaCruzada, 250.00m)));
+                        AssertLanza<ConflictoReferenciaOperacionException>(() =>
+                            miembrosRuntime.RegistrarPago(idSocioB, idPlanQuincenal, fechaCruzada, 250.00m, refA));
+
+                        // Un id que nunca existió tampoco se acepta como dueño del pago huérfano.
+                        AssertLanza<ConflictoReferenciaOperacionException>(() =>
+                            miembrosRuntime.RegistrarPagoIdempotente(new SolicitudCobro(idSocioB + 100000, idPlanQuincenal, refA, fechaCruzada, 250.00m)));
+
+                        // El socio original sí recupera su propio pago (verificado por la auditoría COBRO_PLAN).
+                        ResultadoRegistroPago reintentoA = miembrosRuntime.RegistrarPagoIdempotente(new SolicitudCobro(idSocioA, idPlanQuincenal, refA, fechaCruzada, 250.00m));
+                        if (!reintentoA.Exitoso || !reintentoA.FueReintentoIdempotente || reintentoA.IdPago != pagoA.IdPago ||
+                            reintentoA.Pago.NombreSocioHistorico != "Socio Baja Cruzada A")
+                            throw new Exception("El socio A dado de baja no recuperó su propio pago como reintento idempotente.");
+
+                        using (SqlConnection conn = new SqlConnection(adminConnectionString))
+                        {
+                            conn.Open();
+                            long pagosDespues = EjecutarEscalarLong(conn, "SELECT COUNT_BIG(*) FROM dbo.Pagos;");
+                            if (pagosDespues != pagosAntes)
+                                throw new Exception("Los reintentos cruzados alteraron dbo.Pagos: antes=" + pagosAntes + ", después=" + pagosDespues);
+                        }
                     });
 
                     // SQL 4: Segunda operación distinta con nueva referencia

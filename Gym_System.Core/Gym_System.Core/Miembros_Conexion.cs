@@ -368,6 +368,31 @@ namespace Gym_System.Core
             }
         }
 
+        /// <summary>
+        /// Busca cualquier referencia pendiente del socio sin importar plan, importe ni fecha, para que
+        /// PagoButWindow consulte siempre el servidor antes de generar un GUID nuevo aunque al reabrir
+        /// el diálogo el selector de fecha o el plan hayan cambiado (p. ej. vuelva a DateTime.Today).
+        /// </summary>
+        public bool TryObtenerPendientePorSocio(long idMiembro, out ClaveOperacionCobro clave, out string referencia)
+        {
+            lock (_sync)
+            {
+                foreach (KeyValuePair<ClaveOperacionCobro, string> par in _pendientes)
+                {
+                    if (par.Key.IdMiembro == idMiembro && !string.IsNullOrWhiteSpace(par.Value))
+                    {
+                        clave = par.Key;
+                        referencia = par.Value;
+                        return true;
+                    }
+                }
+            }
+
+            clave = null;
+            referencia = null;
+            return false;
+        }
+
         public bool Confirmar(ClaveOperacionCobro clave)
         {
             if (clave == null)
@@ -443,6 +468,11 @@ namespace Gym_System.Core
         {
             ClaveOperacionCobro clave = new ClaveOperacionCobro(idMiembro, idMembresia, monto, fechaPago);
             return _registro.TryObtenerPendiente(clave, out referencia);
+        }
+
+        public bool TryObtenerPendientePorSocio(long idMiembro, out ClaveOperacionCobro clave, out string referencia)
+        {
+            return _registro.TryObtenerPendientePorSocio(idMiembro, out clave, out referencia);
         }
 
         public string ObtenerOReutilizarReferencia(long idMiembro, long idMembresia, DateTime fechaPago, decimal monto)
@@ -1050,7 +1080,7 @@ namespace Gym_System.Core
                         PagoRegistrado pagoExistente = LeerPagoPorReferenciaInterno(conn, transaccion, solicitud.ReferenciaOperacion);
                         if (pagoExistente != null)
                         {
-                            ValidarConsistenciaReintento(solicitud, pagoExistente, miembroExiste);
+                            ValidarConsistenciaReintento(conn, transaccion, solicitud, pagoExistente, miembroExiste);
                             transaccion.Rollback();
                             return ResultadoRegistroPago.CrearReintento(pagoExistente, fechaInicioActual, fechaFinActual);
                         }
@@ -1351,7 +1381,7 @@ namespace Gym_System.Core
                     }
                 }
 
-                ValidarConsistenciaReintento(solicitud, pagoExistente, miembroExiste);
+                ValidarConsistenciaReintento(conn, null, solicitud, pagoExistente, miembroExiste);
                 return ResultadoRegistroPago.CrearReintento(pagoExistente, fechaInicioActual, fechaFinActual);
             }
         }
@@ -1410,11 +1440,20 @@ namespace Gym_System.Core
             };
         }
 
-        private static void ValidarConsistenciaReintento(SolicitudCobro solicitud, PagoRegistrado pagoExistente, bool miembroExiste)
+        private static void ValidarConsistenciaReintento(
+            SqlConnection conn,
+            SqlTransaction transaccion,
+            SolicitudCobro solicitud,
+            PagoRegistrado pagoExistente,
+            bool miembroExiste)
         {
+            // Si el pago perdió su vínculo (IdMiembro NULL por ON DELETE SET NULL tras la baja del socio),
+            // no basta con que el socio solicitado tampoco exista: se exige demostrar con la auditoría
+            // inmutable COBRO_PLAN que el pago se registró para ese mismo socio. Así nunca se devuelve
+            // como propio el pago de otro socio dado de baja.
             bool socioCoincide = pagoExistente.IdMiembro.HasValue
                 ? pagoExistente.IdMiembro.Value == solicitud.IdMiembro
-                : !miembroExiste;
+                : !miembroExiste && SocioOriginalVerificadoPorAuditoria(conn, transaccion, pagoExistente.Id, solicitud.IdMiembro);
             bool planCoincide = pagoExistente.IdMembresia == solicitud.IdMembresia;
             bool montoCoincide = !solicitud.Monto.HasValue || pagoExistente.Monto == solicitud.Monto.Value;
 
@@ -1430,6 +1469,32 @@ namespace Gym_System.Core
                         pagoExistente.IdMiembro.HasValue ? pagoExistente.IdMiembro.Value.ToString(CultureInfo.InvariantCulture) : "Desconocido",
                         pagoExistente.IdMembresia,
                         pagoExistente.Monto));
+            }
+        }
+
+        private static bool SocioOriginalVerificadoPorAuditoria(
+            SqlConnection conn,
+            SqlTransaction transaccion,
+            long idPago,
+            long idMiembroSolicitado)
+        {
+            const string query = @"
+                SELECT COUNT_BIG(*)
+                FROM dbo.AuditoriaOperaciones
+                WHERE operacion = N'COBRO_PLAN'
+                  AND entidad = N'Pago'
+                  AND entidadId = @IdPago
+                  AND detalle LIKE @PatronSocio";
+
+            using (SqlCommand cmd = new SqlCommand(query, conn, transaccion))
+            {
+                cmd.Parameters.Add("@IdPago", SqlDbType.BigInt).Value = idPago;
+                cmd.Parameters.Add("@PatronSocio", SqlDbType.NVarChar, 60).Value = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "SocioId={0};%",
+                    idMiembroSolicitado);
+                object resultado = cmd.ExecuteScalar();
+                return resultado != null && resultado != DBNull.Value && Convert.ToInt64(resultado, CultureInfo.InvariantCulture) > 0;
             }
         }
 
@@ -1623,7 +1688,7 @@ namespace Gym_System.Core
                         PagoRegistrado pagoExistente = LeerPagoPorReferenciaInterno(connection, transaccion, solicitud.ReferenciaOperacion);
                         if (pagoExistente != null)
                         {
-                            ValidarConsistenciaReintento(solicitud, pagoExistente, miembroExiste);
+                            ValidarConsistenciaReintento(connection, transaccion, solicitud, pagoExistente, miembroExiste);
                             transaccion.Rollback();
                             UltimoResultadoPago = ResultadoRegistroPago.CrearReintento(pagoExistente, null, null);
                             return true;
