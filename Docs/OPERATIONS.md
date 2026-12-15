@@ -86,6 +86,9 @@ powershell -ExecutionPolicy Bypass -File scripts/Backup-Database.ps1 `
 - `-LogPath`: Archivo opcional para bitácora UTC de resultados (no se modifica bajo `-WhatIf`).
 - `-AlertScriptPath`: Script PowerShell opcional que se invoca únicamente ante fallo real para notificar al responsable (recibe `-Subject`, `-Message`, `-ServerInstance`, `-DatabaseName`, `-TimestampUtc`; no se invoca bajo `-WhatIf`). Si un fallo ocurre durante la retención tras haber borrado alguna copia previa, la alerta detalla con exactitud qué archivos se eliminaron, cuál falló y cuáles permanecen en disco.
 - `-RequireRestrictedAcl`: Falla de forma cerrada antes de respaldar o depurar si no puede inspeccionarse la ACL NTFS (error de `Get-Acl`) o si la carpeta de destino concede permisos `Allow` a `Everyone`, `BUILTIN\Users` o `Authenticated Users`.
+- `-AllowedAclPrincipals`: Lista blanca de cuentas de servicio (nombres o SIDs separados por `;`). Con ella, además de `SYSTEM` y `Administradores` **ninguna** otra cuenta puede tener permisos `Allow` en el destino y la herencia debe estar deshabilitada; junto con `-RequireRestrictedAcl` la tarea falla cerrada antes de respaldar si no se cumple.
+- `-StatusPath`: Archivo JSON de estado (`status` = `OK`/`FAILED`, `timestampUtc`, `backupFile`, `backupBytes`, `elapsedSeconds`, `detail`) reescrito en cada corrida real. Permite comprobar la antigüedad del último respaldo verificado (RPO) desde un monitor externo.
+- `-AlertConfigPath`: Configuración del notificador (JSON **fuera** del repositorio) que se entrega a `-AlertScriptPath` como `-ConfigPath`.
 - `-WhatIf`: Simula todas las acciones (`New-Item`, `sqlcmd`, `Remove-Item`) bajo `ShouldProcess`, garantizando cero modificaciones al sistema de archivos, a la base de datos y al Visor de Eventos.
 
 ### 1.5. Política de Retención, Regla 3-2-1, Acceso Restringido y Custodia de Claves
@@ -123,7 +126,18 @@ powershell -ExecutionPolicy Bypass -File scripts/Backup-Database.ps1 `
 #### Acceso Restringido al Destino (ACLs NTFS)
 Los archivos `.bak` contienen registros de socios, pagos y plantillas biométricas (`dbo.Miembros.huella`). La carpeta de respaldo no debe ser legible por usuarios estándar del equipo de recepción.
 
-Configure permisos NTFS restrictivos desde PowerShell como Administrador (use comillas simples alrededor de `'NT SERVICE\MSSQL$SQLEXPRESS01'` para evitar expansión de variables):
+**Opción recomendada — script de lista blanca:** [scripts/Set-BackupDirectoryAcl.ps1](../scripts/Set-BackupDirectoryAcl.ps1) reemplaza la DACL del destino para que solo `NT AUTHORITY\SYSTEM` y `BUILTIN\Administrators` (control total) y las cuentas de servicio indicadas (modificar) tengan acceso, deshabilita la herencia y vuelve a verificar (`ACL_RESTRICTED=OK`). Con `-VerifyOnly` solo comprueba y falla (código `1`) ante cualquier principal ajeno; con `-WhatIf` informa sin modificar nada.
+```powershell
+# Simulación (no modifica la ACL):
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/Set-BackupDirectoryAcl.ps1 -Path "D:\Backups\Gym" -ServiceAccount 'NT SERVICE\MSSQL$SQLEXPRESS01' -WhatIf
+# Aplicar y verificar (PowerShell como Administrador):
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/Set-BackupDirectoryAcl.ps1 -Path "D:\Backups\Gym" -ServiceAccount 'NT SERVICE\MSSQL$SQLEXPRESS01'
+# Solo verificar (p. ej. en la revisión mensual):
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/Set-BackupDirectoryAcl.ps1 -Path "D:\Backups\Gym" -ServiceAccount 'NT SERVICE\MSSQL$SQLEXPRESS01' -VerifyOnly
+```
+La tarea programada (sección 1.6) ejecuta el respaldo con `-RequireRestrictedAcl -AllowedAclPrincipals`, de modo que cualquier ampliación posterior de permisos hace fallar el respaldo y dispara la alerta.
+
+**Alternativa manual con `icacls`** — configure permisos NTFS restrictivos desde PowerShell como Administrador (use comillas simples alrededor de `'NT SERVICE\MSSQL$SQLEXPRESS01'` para evitar expansión de variables):
 ```powershell
 $backupDir = "D:\Backups\Gym"
 New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
@@ -141,6 +155,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/Backup-Database.ps1 
 ```
 
 #### Cifrado y Custodia de Claves (si aplica)
+- **Estado actual:** los scripts del repositorio **no cifran** el `.bak` (SQL Server Express no admite `WITH ENCRYPTION`), por lo que no generan ni custodian claves propias. La protección del destino local recae en la ACL de lista blanca anterior; la custodia de claves **solo aplica** si el gimnasio activa BitLocker / BitLocker To Go para el volumen o la copia externa, con las reglas siguientes.
 - **Limitación de SQL Server Express:** SQL Server Express **no** admite el cifrado nativo de respaldos mediante `BACKUP DATABASE ... WITH ENCRYPTION` (esa característica requiere SQL Server Standard, Enterprise o Developer).
 - **Protección en reposo recomendada en Express:**
   - **Destino local:** Carpeta protegida por ACL NTFS estricta (arriba) y cifrado de volumen del sistema operativo (**BitLocker** en Windows Pro/Enterprise, cuando el equipo lo soporte).
@@ -156,26 +171,36 @@ Cuando `scripts/Backup-Database.ps1` falla en una corrida real (por ausencia de 
 1. Finaliza con código de salida `1` (la tarea programada queda marcada como fallida).
 2. Registra el detalle en el Visor de Eventos de Windows (`Application`, origen `GymSystemBackup`, **Event ID `1001`** para error y **`1000`** para éxito; si se ejecuta sin elevación y el origen aún no existe, hace fallback al log `Application` vía `WScript.Shell`).
 3. Opcionalmente invoca `-AlertScriptPath` para enviar correo, aviso interno o mensaje al responsable (sin almacenar secretos ni credenciales en texto plano dentro del repositorio).
+4. Reescribe el archivo de estado `-StatusPath` con `status: FAILED` y el detalle, y anota `[ERROR]` en la bitácora `-LogPath`.
 
-**Registro de la tarea diaria (PowerShell como Administrador):**
-```powershell
-# 1. Registrar el origen de eventos una sola vez (requiere Administrador)
-if (-not [System.Diagnostics.EventLog]::SourceExists("GymSystemBackup")) {
-    [System.Diagnostics.EventLog]::CreateEventSource("GymSystemBackup", "Application")
+**Notificador incluido:** [scripts/Send-BackupAlert.ps1](../scripts/Send-BackupAlert.ps1) escribe **siempre** un archivo `backup-alert_<fechaUTC>_<id>.txt` en la bandeja del responsable (por defecto `%ProgramData%\GymSystem\BackupAlerts`) y, si se configura, envía además un correo. La configuración vive fuera del repositorio, en `%ProgramData%\GymSystem\backup-alert.json` (o en la ruta de `-AlertConfigPath`):
+```json
+{
+  "OutboxDirectory": "D:\\Backups\\Alertas",
+  "Smtp": {
+    "Server": "<servidor_smtp_del_gimnasio>",
+    "Port": 587,
+    "UseSsl": true,
+    "From": "<cuenta_remitente>",
+    "To": [ "<correo_del_responsable>" ],
+    "SmtpAuthFile": "C:\\ProgramData\\GymSystem\\smtp-auth.clixml"
+  }
 }
-
-# 2. Registrar tarea diaria de respaldo al cierre de jornada (23:15)
-$action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument (
-    '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\RutaDespliegue\scripts\Backup-Database.ps1" ' +
-    '-ServerInstance ".\SQLEXPRESS01" -BackupDirectory "D:\Backups\Gym" -RetentionDays 14 -RequireRestrictedAcl ' +
-    '-LogPath "D:\Backups\Logs\gym-backup.log" -AlertScriptPath "C:\RutaPrivada\Notify-BackupFailure.ps1"'
-)
-$trigger = New-ScheduledTaskTrigger -Daily -At 23:15
-$principal = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Highest
-$settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Hours 1)
-
-Register-ScheduledTask -TaskName "GymSystem-RespaldoDiario" -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force
 ```
+`SmtpAuthFile` es opcional: se genera **en el propio equipo y con la cuenta que ejecuta la tarea** mediante `Get-Credential | Export-Clixml -Path C:\ProgramData\GymSystem\smtp-auth.clixml`, que queda protegido con DPAPI (solo esa cuenta en ese equipo puede descifrarlo). Nunca se escribe una contraseña en el JSON, en la tarea ni en el repositorio. Si el correo falla, la alerta en bandeja y el evento `1001` ya quedaron registrados y el notificador sale con código `2`.
+
+**Registro de la tarea diaria con [scripts/Register-BackupTask.ps1](../scripts/Register-BackupTask.ps1):**
+```powershell
+# 1. Simulación: imprime la definición completa (TASK_PLAN_*) sin registrar la tarea ni tocar ACL, carpetas o Visor de eventos
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/Register-BackupTask.ps1 -BackupDirectory "D:\Backups\Gym" -LogDirectory "D:\Backups\Logs" -WhatIf
+
+# 2. Registro real (PowerShell como Administrador): crea el origen de eventos GymSystemBackup, aplica la ACL de lista blanca
+#    (SYSTEM, Administradores y 'NT SERVICE\MSSQL$SQLEXPRESS01') y registra \GymSystem\GymSystem-RespaldoDiario a las 23:15
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/Register-BackupTask.ps1 -BackupDirectory "D:\Backups\Gym" -LogDirectory "D:\Backups\Logs"
+```
+La tarea se ejecuta como `NT AUTHORITY\SYSTEM` (o una gMSA con `-RunAsAccount 'DOMINIO\cuenta$'`; el script no acepta ni guarda contraseñas), con límite de 60 minutos, `StartWhenAvailable` y la acción:
+`Backup-Database.ps1 -ServerInstance ".\SQLEXPRESS01" -BackupDirectory "D:\Backups\Gym" -RetentionDays 14 -RequireRestrictedAcl -LogPath ... -StatusPath ... -AlertScriptPath ...\Send-BackupAlert.ps1 -AllowedAclPrincipals "NT SERVICE\MSSQL$SQLEXPRESS01"`.
+La CI (`scripts/test-backup-drill.ps1`) registra una tarea equivalente en el runner, la fuerza a fallar y comprueba `LastTaskResult != 0`, la alerta en bandeja, el estado `FAILED` y el evento `1001`; después la elimina.
 
 > [!TIP]
 > **Alternativa de alerta por evento del sistema:** Si no usa `-AlertScriptPath`, configure en el Programador de Tareas de Windows una tarea disparada **Al producirse un evento** (`Registro: Application`, `Origen: GymSystemBackup`, `Id. de evento: 1001`) para ejecutar el aviso local o envío de alerta al responsable del gimnasio. Cualquier configuración de correo o webhook en `Notify-BackupFailure.ps1` debe vivir fuera del repositorio y usar el almacén protegido de Windows (DPAPI / Windows Credential Manager), nunca valores hardcodeados.
@@ -245,11 +270,25 @@ El script valida `RESTORE VERIFYONLY` antes de tocar una base `SistemaGimnasio_D
 
 Para comprobar de principio a fin los criterios operativos en un entorno Windows con SQL Server antes del arranque del piloto, utilice exclusivamente **datos sintéticos** (sin socios reales, secretos ni biometría).
 
-**Objetivos de recuperación propuestos** *(sujetos a confirmación formal del responsable del gimnasio en el ensayo del piloto)*:
+**Objetivos de recuperación propuestos — PENDIENTES DE APROBACIÓN DEL RESPONSABLE** *(sujetos a confirmación formal del responsable del gimnasio en el ensayo del piloto; son los valores por defecto de `-RtoTargetMinutes 30` y `-RpoTargetHours 24` en `scripts/test-backup-drill.ps1`)*:
 - **RTO (Tiempo máximo de recuperación):** `<= 30 minutos` (restauración aislada + `DBCC CHECKDB` + reconexión de la estación de recepción).
 - **RPO (Pérdida máxima de datos aceptable):** `<= 24 horas` con respaldo completo diario al cierre (o `<= 6 horas` si se habilita respaldo diferencial en cambio de turno).
 
-**Procedimiento reproducible paso a paso:**
+**Simulacro medido automatizado ([scripts/test-backup-drill.ps1](../scripts/test-backup-drill.ps1)):** se ejecuta en cada PR con `-RequireLive` (sin omisiones) y también puede lanzarse en el puesto Windows como Administrador:
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-backup-drill.ps1 -RequireLive -RtoTargetMinutes 30 -RpoTargetHours 24 -ResultDirectory "D:\Backups\Evidencia"
+```
+1. Crea dos instancias LocalDB privadas (origen y destino), aplica `database/SistemaGimnasio.sql` y carga datos sintéticos (planes, socios sin huella, pagos y visitas).
+2. Toma la huella de todas las tablas (`COUNT_BIG` + `CHECKSUM_AGG(BINARY_CHECKSUM(*))` y suma de `Pagos.Monto`); ese instante es el **punto de recuperación**.
+3. Aplica la ACL de lista blanca y ejecuta `Backup-Database.ps1` real (`sqlcmd -b`, `CHECKSUM`, `RESTORE VERIFYONLY`, `-RequireRestrictedAcl -AllowedAclPrincipals`), comprobando que la retención solo borra la copia vencida tras verificar la nueva.
+4. Inserta pagos y visitas **después** del respaldo y declara el incidente.
+5. Restaura en la **otra instancia** con `scripts/restore-drill.sql` (`VERIFYONLY` + `RESTORE ... WITH MOVE` + `DBCC CHECKDB`) y compara la huella de todas las tablas con la del punto de recuperación.
+6. Mide **RTO** = tiempo desde el incidente hasta la base restaurada y verificada, y **RPO** = incidente − punto de recuperación, más las filas perdidas (las escritas tras el respaldo). Con respaldo diario el RPO de peor caso es 24 h.
+7. Fuerza un error SQL real (base inexistente) y un fallo de la tarea programada, y comprueba alerta, estado `FAILED`, evento `1001` y conservación de copias.
+
+El resultado queda en `backup-drill-result.json` y `backup-drill-summary.md` (artefacto `backup-drill-results` de la CI y *Job Summary*). La medición en LocalDB demuestra el procedimiento y su instrumentación con volumen sintético pequeño; **el RTO/RPO del gimnasio debe medirse además en su equipo con su volumen real** y registrarse en la plantilla siguiente para la aprobación del responsable.
+
+**Procedimiento manual reproducible paso a paso (instancias SQL Server Express del piloto):**
 1. **Preparar instancia origen con datos sintéticos:** crear la base con [database/SistemaGimnasio.sql](../database/SistemaGimnasio.sql) en una instancia de prueba (p. ej. `.\SQLEXPRESS_ORIG`) e insertar registros ficticios:
    ```sql
    USE [SistemaGimnasio];
