@@ -646,6 +646,13 @@ namespace Gym_System.Tests
                 return new OperadorResumen(id, "admin.sql.comp", "Admin SQL Comprobantes", RolOperador.Admin, true, false, relojUtc);
             });
 
+            if (adminOperadorId <= 0 || recepcionOperadorId <= 0 || rcsiOperadorId <= 0 ||
+                adminOperadorId == recepcionOperadorId || adminOperadorId == rcsiOperadorId || recepcionOperadorId == rcsiOperadorId)
+            {
+                throw new InvalidOperationException("Fixture inválida: los IDs de operador deben ser positivos y distintos (admin=" +
+                    adminOperadorId + ", recepcion=" + recepcionOperadorId + ", rcsi=" + rcsiOperadorId + ").");
+            }
+
             OperadorAutenticado opAdmin = new OperadorAutenticado(
                 adminOperadorId, "admin.sql.comp", "Admin SQL Comprobantes", RolOperador.Admin, relojUtc);
             OperadorAutenticado opRecep = new OperadorAutenticado(
@@ -1119,7 +1126,7 @@ namespace Gym_System.Tests
                             long nuevosSinFolio = EjecutarEscalarLong(conn, "SELECT COUNT_BIG(*) FROM dbo.Pagos WHERE MedioPago IS NOT NULL AND (FolioComprobante IS NULL OR FolioComprobante NOT LIKE N'COMP-[0-9][0-9][0-9][0-9][0-9][0-9]%');");
                             if (conMedio < 5 || conMedio != foliosDistintos || legadosConFolio != 0 || nuevosSinFolio != 0)
                             {
-                                throw new Exception("Inconsistencia de folios: conMedio=" + conMedio + ", distintos=" + foliosDistintos + ", legadosConFolio=" + legadosConFolio + ", nuevosSinFolio=" + nuevosSinFolio);
+                                throw new Exception("Inconsistencia de folios (se esperan conMedio>=5 y conMedio=distintos): conMedio=" + conMedio + ", distintos=" + foliosDistintos + ", legadosConFolio=" + legadosConFolio + ", nuevosSinFolio=" + nuevosSinFolio);
                             }
                         }
                     });
@@ -1494,6 +1501,17 @@ INSERT INTO dbo.Pagos (IdMembresia, Fecha, Monto, OperadorId) VALUES (1, '2026-0
 
                     $rbAntesSinCols = ([int](Invoke-SqlScalar -Connection $rbConn -Sql "SELECT CASE WHEN COL_LENGTH(N'dbo.Pagos', N'MedioPago') IS NULL AND COL_LENGTH(N'dbo.Pagos', N'OperadorUsuario') IS NULL AND COL_LENGTH(N'dbo.Pagos', N'FolioComprobante') IS NULL THEN 1 ELSE 0 END;") -eq 1)
 
+                    # Testigo de cambios: un trigger DDL (creado fuera de la transacción de 005) emite un PRINT por
+                    # cada ALTER TABLE completado. Los mensajes viajan al cliente aunque la transacción se revierta,
+                    # así que prueban que el paso 1 sí modificó dbo.Pagos antes de la falla y del rollback.
+                    [void](Invoke-SqlScalar -Connection $rbConn -Sql "CREATE TRIGGER trg_rb005_testigo_ddl ON DATABASE FOR ALTER_TABLE AS BEGIN SET NOCOUNT ON; PRINT N'RB005_ALTER_TABLE_OK'; END;")
+                    $rbMensajes = New-Object 'System.Collections.Generic.List[string]'
+                    $rbHandler = [System.Data.SqlClient.SqlInfoMessageEventHandler]{
+                        param($src, $evt)
+                        foreach ($m in $evt.Errors) { [void]$rbMensajes.Add([string]$m.Message) }
+                    }.GetNewClosure()
+                    $rbConn.add_InfoMessage($rbHandler)
+
                     $rbSqlError = $null
                     try {
                         Invoke-SqlBatches -Connection $rbConn -SqlScript $mig005Text
@@ -1501,10 +1519,22 @@ INSERT INTO dbo.Pagos (IdMembresia, Fecha, Monto, OperadorId) VALUES (1, '2026-0
                         $e = $_.Exception
                         while ($null -ne $e -and -not ($e -is [System.Data.SqlClient.SqlException])) { $e = $e.InnerException }
                         $rbSqlError = $e
+                    } finally {
+                        $rbConn.remove_InfoMessage($rbHandler)
                     }
 
                     $rbFkFailure = ($null -ne $rbSqlError) -and
                         (@($rbSqlError.Errors | Where-Object { $_.Number -eq 547 -and $_.Message -match 'FK_Pago_Operador' }).Count -ge 1)
+
+                    # SqlClient entrega los PRINT previos al error dentro de SqlException.Errors (clase <= 10) en lugar de InfoMessage
+                    if ($null -ne $rbSqlError) {
+                        foreach ($m in $rbSqlError.Errors) { if ($m.Class -le 10) { [void]$rbMensajes.Add([string]$m.Message) } }
+                    }
+                    # Paso 1 sobre esta fixture (OperadorId ya existe): MedioPago, OperadorUsuario, OperadorNombreHistorico,
+                    # VigenciaInicioHistorico, VigenciaFinHistorico y FolioComprobante => 6 ALTER TABLE completados.
+                    $rbAlteraciones = @($rbMensajes | Where-Object { $_ -eq 'RB005_ALTER_TABLE_OK' }).Count
+                    $rbHuboCambios = ($rbAlteraciones -ge 6)
+                    [void](Invoke-SqlScalar -Connection $rbConn -Sql "IF EXISTS (SELECT 1 FROM sys.triggers WHERE name = N'trg_rb005_testigo_ddl' AND parent_class = 0) DROP TRIGGER trg_rb005_testigo_ddl ON DATABASE;")
 
                     $rbClean = ([int](Invoke-SqlScalar -Connection $rbConn -Sql @"
 SELECT CASE WHEN COL_LENGTH(N'dbo.Pagos', N'MedioPago') IS NULL
@@ -1520,8 +1550,8 @@ SELECT CASE WHEN COL_LENGTH(N'dbo.Pagos', N'MedioPago') IS NULL
 THEN 1 ELSE 0 END;
 "@) -eq 1)
                     $rbDetalle = if ($null -eq $rbSqlError) { "sin SqlException" } else { "SqlException $($rbSqlError.Number): $($rbSqlError.Message)" }
-                    Assert-Check "SQL: Rollback atómico de migración 005 falla en FK_Pago_Operador (547) tras paso 1 y revierte todas las columnas" ($rbAntesSinCols -and $rbFkFailure -and $rbClean) `
-                        "Fallo verificado: $rbDetalle; todas las columnas añadidas en el paso 1 (MedioPago..FolioComprobante) fueron revertidas"
+                    Assert-Check "SQL: Rollback atómico de migración 005 falla en FK_Pago_Operador (547) tras paso 1 y revierte todas las columnas" ($rbAntesSinCols -and $rbFkFailure -and $rbHuboCambios -and $rbClean) `
+                        "Fallo verificado: $rbDetalle; ALTER TABLE completados antes de la falla: $rbAlteraciones (mínimo 6); revertidas: $rbClean"
                 } finally {
                     $rbConn.Close()
                     $rbConn.Dispose()
@@ -1537,6 +1567,9 @@ THEN 1 ELSE 0 END;
                     $schemaRcsi = [System.Text.RegularExpressions.Regex]::Replace($schemaRcsi, '(?im)^\s*USE\s+SistemaGimnasio\s*;', "USE [$rcsiDbName];")
                     Invoke-SqlBatches -Connection $rcsiConn -SqlScript $schemaRcsi
 
+                    # IDs de operador disjuntos entre bases: el validador del harness resuelve el rol por id, y un
+                    # IDENTITY recién creado en ambas bases daría id=1 a admin (BD principal) y a recepción (BD RCSI).
+                    [void](Invoke-SqlScalar -Connection $rcsiConn -Sql "DBCC CHECKIDENT (N'dbo.Operadores', RESEED, 900000) WITH NO_INFOMSGS;")
                     $rcsiOpId = [long](Invoke-SqlScalar -Connection $rcsiConn -Sql "INSERT INTO dbo.Operadores (usuario, nombreCompleto, rol, claveHash, claveSal) OUTPUT INSERTED.id VALUES (N'recep.sql.comp', N'Recepcion SQL Comprobantes', N'recepcion', N'HASH_RCSI', N'SAL_RCSI');")
                     [void](Invoke-SqlScalar -Connection $rcsiConn -Sql @"
 INSERT INTO dbo.Membresias (nombre, duracion, precio, unidadDuracion) VALUES (N'Plan RCSI', 1, 500.00, N'Meses');
