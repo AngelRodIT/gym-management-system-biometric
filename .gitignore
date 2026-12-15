@@ -35,3 +35,6 @@ packages/
 Thumbs.db
 Desktop.ini
 $RECYCLE.BIN/
+
+# Paquetes generados por scripts/Build-Package.ps1
+artifacts/
