@@ -862,22 +862,25 @@ function Get-GymBackupHeader {
             if (-not $r.Read()) {
                 throw "RESTORE HEADERONLY no devolvió cabeceras para '$BackupFile'."
             }
-            function Read-ColStr($Reader, [string]$ColName) {
-                $ord = -1
-                for ($i = 0; $i -lt $Reader.FieldCount; $i++) {
-                    if ($Reader.GetName($i).Equals($ColName, [System.StringComparison]::OrdinalIgnoreCase)) { $ord = $i; break }
-                }
-                if ($ord -lt 0 -or $Reader.IsDBNull($ord)) { return "" }
-                return ([string]$Reader.GetValue($ord)).Trim()
+            $rowMap = @{}
+            for ($i = 0; $i -lt $r.FieldCount; $i++) {
+                $colKey = $r.GetName($i).ToLowerInvariant()
+                $rowMap[$colKey] = if ($r.IsDBNull($i)) { "" } else { ([string]$r.GetValue($i)).Trim() }
+            }
+            $getCol = {
+                param([string]$Key)
+                $k = $Key.ToLowerInvariant()
+                if ($rowMap.ContainsKey($k)) { return [string]$rowMap[$k] }
+                return ""
             }
             return [PSCustomObject]@{
-                ServerName       = (Read-ColStr $r "ServerName")
-                DatabaseName     = (Read-ColStr $r "DatabaseName")
-                BindingID        = (Read-ColStr $r "BindingID").ToLowerInvariant()
-                FamilyGUID       = (Read-ColStr $r "FamilyGUID").ToLowerInvariant()
-                BackupSetGUID    = (Read-ColStr $r "BackupSetGUID").ToLowerInvariant()
-                BackupStartDate  = (Read-ColStr $r "BackupStartDate")
-                BackupFinishDate = (Read-ColStr $r "BackupFinishDate")
+                ServerName       = (& $getCol "ServerName")
+                DatabaseName     = (& $getCol "DatabaseName")
+                BindingID        = (& $getCol "BindingID").ToLowerInvariant()
+                FamilyGUID       = (& $getCol "FamilyGUID").ToLowerInvariant()
+                BackupSetGUID    = (& $getCol "BackupSetGUID").ToLowerInvariant()
+                BackupStartDate  = (& $getCol "BackupStartDate")
+                BackupFinishDate = (& $getCol "BackupFinishDate")
             }
         } finally { $r.Close() }
     } finally { $conn.Dispose() }

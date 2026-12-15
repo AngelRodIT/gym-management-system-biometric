@@ -41,6 +41,9 @@
     Cuentas de servicio adicionales autorizadas en la ACL de -BackupDirectory (pasadas a -AllowedAclPrincipals de Backup-Database.ps1).
 .PARAMETER InitializeDatabase
     Permite crear la base desde database\SistemaGimnasio.sql si no existe (si no, falla cerrada).
+.PARAMETER DataDirectory
+    Carpeta opcional donde colocar los archivos físicos (.mdf/.ldf) al crear una base nueva con -InitializeDatabase.
+    Si se omite, SQL Server usa su carpeta de datos predeterminada.
 .PARAMETER AppSqlUser
     Login SQL (o Windows) ya existente al que aplicar scripts\Configure-SqlLeastPrivilege.sql (rol rl_GymAppRuntime).
 .PARAMETER VendorSdkPath
@@ -70,6 +73,7 @@ param(
     [string]$BackupDirectory = "",
     [string[]]$BackupAllowedPrincipals = @(),
     [switch]$InitializeDatabase,
+    [string]$DataDirectory = "",
     [string]$AppSqlUser = "",
     [string]$VendorSdkPath = "",
     [switch]$AllowMissingVendorSdk,
@@ -951,6 +955,16 @@ function Invoke-GymInstallMain {
         if (-not $SkipDatabase) {
             Write-Step "Base de datos [$($script:DatabaseName)] en $ServerInstance"
             if (-not $sqlInfo.DatabaseExists) {
+                if (-not [string]::IsNullOrWhiteSpace($DataDirectory)) {
+                    if ($DataDirectory -match "'") { throw "La ruta -DataDirectory ('$DataDirectory') no puede contener comillas simples." }
+                    if (-not (Test-Path -LiteralPath $DataDirectory)) { New-Item -ItemType Directory -Path $DataDirectory -Force | Out-Null }
+                    $resolvedDataDir = (Resolve-Path -LiteralPath $DataDirectory).Path
+                    $mdfPath = Join-Path $resolvedDataDir "$($script:DatabaseName).mdf"
+                    $ldfPath = Join-Path $resolvedDataDir "$($script:DatabaseName)_log.ldf"
+                    Write-Host "  Creando archivos físicos de [$($script:DatabaseName)] en $resolvedDataDir..."
+                    $createDbQuery = "IF DB_ID(N'$($script:DatabaseName)') IS NULL CREATE DATABASE [$($script:DatabaseName)] ON (NAME = N'$($script:DatabaseName)', FILENAME = N'$mdfPath') LOG ON (NAME = N'$($script:DatabaseName)_log', FILENAME = N'$ldfPath');"
+                    [void](Invoke-GymSqlcmd -SqlcmdExe $script:SqlcmdExe -ServerInstance $ServerInstance -Database "master" -Query $createDbQuery -Description "Creación de base en -DataDirectory")
+                }
                 Write-Host "  Creando base desde database\SistemaGimnasio.sql..."
                 [void](Invoke-GymSqlcmd -SqlcmdExe $script:SqlcmdExe -ServerInstance $ServerInstance -Database "master" -InputFile (Join-Path $packageRoot "database\SistemaGimnasio.sql") -Description "Creación de esquema inicial")
                 $dbCreated = $true

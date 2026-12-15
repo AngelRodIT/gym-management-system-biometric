@@ -626,10 +626,18 @@ try {
             $preDbExists = [int](Invoke-SqlScalar $testInstance "master" "SELECT CASE WHEN DB_ID(N'$dbName') IS NULL THEN 0 ELSE 1 END;")
             Assert-Check "Instancia efímera arranca limpia (sin [$dbName] preexistente)" ($preDbExists -eq 0)
 
+            $dbFilesMain = Join-Path $workRoot "dbfiles\principal"
+            $dbFilesOther = Join-Path $workRoot "dbfiles\secundaria"
+            New-Item -ItemType Directory -Path $dbFilesMain, $dbFilesOther -Force | Out-Null
+
             # ---------- 3a. Migraciones desde la base inicial ----------
             $histDb = "GymPkg_Historica_$sfx"
             $curDb = "GymPkg_Actual_$sfx"
-            foreach ($db in @($histDb, $curDb)) { Invoke-SqlNonQuery $testInstance "master" "CREATE DATABASE [$db];" }
+            foreach ($db in @($histDb, $curDb)) {
+                $mdf = Join-Path $dbFilesMain "$db.mdf"
+                $ldf = Join-Path $dbFilesMain "${db}_log.ldf"
+                Invoke-SqlNonQuery $testInstance "master" "CREATE DATABASE [$db] ON (NAME = N'$db', FILENAME = N'$mdf') LOG ON (NAME = N'${db}_log', FILENAME = N'$ldf');"
+            }
             $sqlDir = Join-Path $workRoot "sql"
             New-Item -ItemType Directory -Path $sqlDir -Force | Out-Null
             $histScript = Join-Path $sqlDir "historica.sql"
@@ -742,10 +750,17 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visita Sintética', '2
             $r = Invoke-ChildScript $installScript ($baseArgs + @("-PackagePath", $zipV1, "-BackupDirectory", $backupDir, "-InitializeDatabase"))
             Assert-Check "Falla cerrada: falta el SDK del fabricante sin -AllowMissingVendorSdk" (($r.ExitCode -eq 1) -and ($r.Output -match 'DPUruNet\.dll') -and -not (Test-Path -LiteralPath $appDir)) "código $($r.ExitCode)"
 
-            # Instalación nueva v1
-            $r = Invoke-ChildScript $installScript ($baseArgs + @("-PackagePath", $zipV1, "-BackupDirectory", $backupDir, "-VendorSdkPath", $sdkDir, "-InitializeDatabase", "-AppSqlUser", $runtimeLogin))
+            # Instalación nueva v1 (con -DataDirectory propio del ensayo para no crear ni chocar con .mdf en %USERPROFILE%)
+            $r = Invoke-ChildScript $installScript ($baseArgs + @("-PackagePath", $zipV1, "-BackupDirectory", $backupDir, "-VendorSdkPath", $sdkDir, "-InitializeDatabase", "-DataDirectory", $dbFilesMain, "-AppSqlUser", $runtimeLogin))
             Assert-Check "Instalación nueva del paquete v1 (código 0)" ($r.ExitCode -eq 0) "código $($r.ExitCode)"
             if ($r.ExitCode -ne 0) { Show-ChildOutput $r "Install-Gym (instalación)" }
+            $mainPhysicalFiles = @(Get-SqlRows $testInstance "master" "SELECT physical_name FROM sys.master_files WHERE database_id = DB_ID(N'$dbName');")
+            $allInIsolatedDir = ($mainPhysicalFiles.Count -ge 2) -and (@($mainPhysicalFiles | Where-Object {
+                $leafFile = Split-Path -Leaf $_
+                $parentLeaf = Split-Path -Leaf (Split-Path -Parent $_)
+                ($parentLeaf -ine "principal") -or -not (Test-Path -LiteralPath (Join-Path $dbFilesMain $leafFile) -PathType Leaf)
+            }).Count -eq 0)
+            Assert-Check "Archivos físicos .mdf/.ldf de [$dbName] aislados en carpeta temporal del ensayo" $allInIsolatedDir ($mainPhysicalFiles -join "; ")
 
             # Item 8: verificar ACL restringida en InstallRoot tras instalación
             $rootAclRes = Test-GymInstallRootAcl -InstallRoot $installRoot
@@ -895,8 +910,10 @@ GO
             Assert-Check "Paquete v2 de ensayo generado (binario y migración nuevos)" (($r.ExitCode -eq 0) -and $zipV2) $(if ($zipV2) { [System.IO.Path]::GetFileName($zipV2) } else { "sin paquete" })
             if ($r.ExitCode -ne 0) { Show-ChildOutput $r "Build-Package.ps1 v2" }
 
-            # Item 4: Crear una base SistemaGimnasio distinta en la segunda instancia LocalDB efímera para probar desalineación
-            Invoke-SqlNonQuery $otherInstance "master" "CREATE DATABASE [$dbName];"
+            # Item 4: Crear una base SistemaGimnasio distinta en la segunda instancia LocalDB efímera (en su propia carpeta de archivos)
+            $otherMdf = Join-Path $dbFilesOther "$dbName.mdf"
+            $otherLdf = Join-Path $dbFilesOther "${dbName}_log.ldf"
+            Invoke-SqlNonQuery $otherInstance "master" "CREATE DATABASE [$dbName] ON (NAME = N'$dbName', FILENAME = N'$otherMdf') LOG ON (NAME = N'${dbName}_log', FILENAME = N'$otherLdf');"
             $savedMainCfgText = Get-Content -LiteralPath (Join-Path $appDir "Sistema_Gimnasio.exe.config") -Raw -Encoding UTF8
             $savedBioCfgText = if (Test-Path -LiteralPath $bioCfg) { Get-Content -LiteralPath $bioCfg -Raw -Encoding UTF8 } else { "" }
             try {
