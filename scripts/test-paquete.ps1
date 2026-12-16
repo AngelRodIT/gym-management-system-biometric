@@ -121,15 +121,22 @@ function New-OwnedInstanceMarker([string]$Name) {
     return $token
 }
 
+function Get-LocalDbInstanceDirectory([string]$Name) {
+    return (Join-Path $env:LOCALAPPDATA "Microsoft\Microsoft SQL Server Local DB\Instances\$Name")
+}
+
 function New-OwnedEphemeralLocalDbInstance([string]$SqlLocalDbExe, [string]$Name, [scriptblock]$BeforeCreate = $null) {
-    # Crea una instancia LocalDB efímera y SOLO la adopta si es nueva: mutex por nombre, no listada en 'info', y tras
-    # 'create' (que puede devolver éxito aunque otro proceso la haya creado entretanto) sin bases de usuario ni marcador
-    # previo antes de escribir el token. Si no es nueva, lanza sin marcarla ni borrarla.
+    # Crea una instancia LocalDB efímera y SOLO la adopta si la creó esta llamada. 'sqllocaldb create' devuelve 0 aunque
+    # la instancia ya exista (incluso vacía y sin marcador), así que la propiedad se demuestra con la FECHA DE CREACIÓN de
+    # su carpeta y archivos: deben ser posteriores al instante inmediatamente anterior a 'create'. Además: mutex por
+    # nombre, carpeta ausente y nombre no listado antes, sin bases de usuario ni marcador previo, y marcador atómico.
     Enter-InstanceNameMutex -InstName $Name
-    if ((Get-LocalDbInstances -SqlLocalDbExe $SqlLocalDbExe) -contains $Name) {
+    $instDir = Get-LocalDbInstanceDirectory -Name $Name
+    if (((Get-LocalDbInstances -SqlLocalDbExe $SqlLocalDbExe) -contains $Name) -or (Test-Path -LiteralPath $instDir)) {
         throw "Guardrail: la instancia LocalDB '$Name' ya existe; el ensayo nunca la adopta ni la borra."
     }
     if ($null -ne $BeforeCreate) { & $BeforeCreate $Name }
+    $tCreate = [DateTime]::UtcNow
     $prev = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
@@ -137,6 +144,14 @@ function New-OwnedEphemeralLocalDbInstance([string]$SqlLocalDbExe, [string]$Name
         $createCode = $LASTEXITCODE
     } finally { $ErrorActionPreference = $prev }
     if ($createCode -ne 0) { throw "No se pudo crear la instancia LocalDB efímera '$Name' (código $createCode): $(@($createOut) -join ' ')" }
+    if (-not (Test-Path -LiteralPath $instDir -PathType Container)) {
+        throw "Guardrail: no se encontró la carpeta de la instancia LocalDB '$Name' ('$instDir') para comprobar que la creó esta corrida; no se adopta."
+    }
+    # La carpeta de la instancia la crea 'sqllocaldb create'; los archivos copiados de la plantilla podrían conservar fechas.
+    $older = @(@(Get-Item -LiteralPath $instDir -Force) | Where-Object { $_.CreationTimeUtc -lt $tCreate.AddMilliseconds(-500) })
+    if ($older.Count -gt 0) {
+        throw "Guardrail: la instancia LocalDB '$Name' no es nueva tras 'create': su carpeta/archivos son anteriores a la creación ($(@($older | ForEach-Object { "$($_.Name)=$($_.CreationTimeUtc.ToString('o'))" }) -join ', ') < $($tCreate.ToString('o'))); otro proceso la creó entre la comprobación y 'create'. No se adopta ni se borra."
+    }
     $probe = Get-SqlRows "(localdb)\$Name" "master" "SELECT CAST((SELECT COUNT(*) FROM sys.databases WHERE database_id > 4) AS VARCHAR(10)) + '|' + CAST((SELECT COUNT(*) FROM sys.extended_properties WHERE class = 0 AND name = N'GymPkgOwnerToken') AS VARCHAR(10));"
     if ([string]$probe[0] -ne "0|0") {
         throw "Guardrail: la instancia LocalDB '$Name' no es nueva tras 'create' (bases de usuario|marcadores = $($probe[0])); otro proceso la creó entre la comprobación y 'create'. No se adopta ni se borra."
@@ -144,6 +159,11 @@ function New-OwnedEphemeralLocalDbInstance([string]$SqlLocalDbExe, [string]$Name
     $token = New-OwnedInstanceMarker -Name $Name
     if ((Get-InstanceOwnerToken -Name $Name) -ne $token) { throw "Guardrail: el marcador de la instancia '$Name' no es el de esta corrida; no se adopta." }
     return $token
+}
+
+function New-RandomInstanceSuffix {
+    # Sufijo aleatorio no predecible (96 bits) para los nombres de instancia que genera el ensayo.
+    return [Guid]::NewGuid().ToString("N").Substring(0, 24)
 }
 
 function Get-InstanceOwnerToken([string]$Name) {
@@ -895,9 +915,9 @@ try {
             $ephemeralName = if (-not [string]::IsNullOrWhiteSpace($SqlServerInstance)) {
                 Assert-SafeEphemeralInstanceRequest -RequestedInstance $SqlServerInstance -SqlLocalDbExe $sqllocaldbExe
             } else {
-                "GymPkgTest_$sfx"
+                "GymPkgTest_$(New-RandomInstanceSuffix)"
             }
-            $otherName = "GymPkgOther_$sfx"
+            $otherName = "GymPkgOther_$(New-RandomInstanceSuffix)"
             $existingInstances = Get-LocalDbInstances -SqlLocalDbExe $sqllocaldbExe
             Assert-Check "Instancia LocalDB efímera no existía previamente" (($existingInstances -notcontains $ephemeralName) -and ($existingInstances -notcontains $otherName)) "$ephemeralName / $otherName"
 
@@ -917,7 +937,7 @@ try {
             )
 
             # Item 9: una instancia ajena con el mismo nombre explícito no se adopta ni se borra
-            $foreignName = "GymPkgAjena_$sfx"
+            $foreignName = "GymPkgAjena_$(New-RandomInstanceSuffix)"
             & $sqllocaldbExe create $foreignName | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "No se pudo crear la instancia ajena simulada '$foreignName' (código $LASTEXITCODE)." }
             try {
@@ -936,7 +956,7 @@ try {
             }
 
             # Deuda #44 (bloqueante 6): otro proceso crea (y marca) la instancia entre 'info' y 'create': no se adopta ni se borra
-            $raceName = "GymPkgCarrera_$sfx"
+            $raceName = "GymPkgCarrera_$(New-RandomInstanceSuffix)"
             $script:raceForeignToken = ""
             $raceRes = ""
             try {
@@ -960,6 +980,36 @@ try {
             $raceRemoved = $false
             if ($raceStill) { $raceRemoved = Remove-OwnedLocalDbInstance -SqlLocalDbExe $sqllocaldbExe -Name $raceName -Token $script:raceForeignToken }
             Assert-Check "LocalDB: la instancia simulada se borra solo con su propio marcador" ($raceRemoved -and -not ((Get-LocalDbInstances -SqlLocalDbExe $sqllocaldbExe) -contains $raceName))
+
+            # Ronda 1 (bloqueante 1): caso '0|0' — otro proceso crea una instancia VACÍA y SIN marcador entre 'info' y 'create'
+            # ('create' devuelve 0 y la consulta da 0|0): se detecta por la fecha de creación de su carpeta; no se marca ni se borra
+            $emptyName = "GymPkgVacia_$(New-RandomInstanceSuffix)"
+            $emptyRes = ""
+            try {
+                [void](New-OwnedEphemeralLocalDbInstance -SqlLocalDbExe $sqllocaldbExe -Name $emptyName -BeforeCreate {
+                    param($n)
+                    & $sqllocaldbExe create $n -s | Out-Null
+                    if ($LASTEXITCODE -ne 0) { throw "No se pudo simular la instancia ajena vacía '$n' (código $LASTEXITCODE)." }
+                    Start-Sleep -Seconds 2
+                })
+                $emptyRes = "adoptada"
+            } catch { $emptyRes = $_.Exception.Message }
+            $emptyStill = (Get-LocalDbInstances -SqlLocalDbExe $sqllocaldbExe) -contains $emptyName
+            $emptyProbe = ""
+            if ($emptyStill) {
+                $emptyRows = Get-SqlRows "(localdb)\$emptyName" "master" "SELECT CAST((SELECT COUNT(*) FROM sys.databases WHERE database_id > 4) AS VARCHAR(10)) + '|' + CAST((SELECT COUNT(*) FROM sys.extended_properties WHERE class = 0 AND name = N'GymPkgOwnerToken') AS VARCHAR(10));"
+                $emptyProbe = [string]$emptyRows[0]
+            }
+            $emptyRemovedByUs = if ($emptyStill) { Remove-OwnedLocalDbInstance -SqlLocalDbExe $sqllocaldbExe -Name $emptyName -Token ([Guid]::NewGuid().ToString("N")) } else { $true }
+            Assert-Check "LocalDB: instancia ajena vacía y sin marcador (0|0) creada entre 'info' y 'create' se detecta por fecha de creación; no se marca ni se borra" (
+                ($emptyRes -match 'anteriores a la creaci') -and $emptyStill -and ($emptyProbe -eq "0|0") -and (-not $emptyRemovedByUs) -and
+                ((Get-LocalDbInstances -SqlLocalDbExe $sqllocaldbExe) -contains $emptyName)
+            ) "resultado=$emptyRes; sigue=$emptyStill; bases|marcadores=$emptyProbe; borrada sin marcador=$emptyRemovedByUs"
+            # Limpieza de la instancia simulada (la creó el propio ensayo como "ajena"): se marca y se borra por la vía segura
+            if ($emptyStill) {
+                $emptyToken = New-OwnedInstanceMarker -Name $emptyName
+                Assert-Check "LocalDB: la instancia vacía simulada se borra solo con el marcador puesto por quien la creó" (Remove-OwnedLocalDbInstance -SqlLocalDbExe $sqllocaldbExe -Name $emptyName -Token $emptyToken)
+            }
 
             Write-Host "  Instancia LocalDB efímera principal: $testInstance (secundaria: $otherInstance)" -ForegroundColor Cyan
 
@@ -1217,17 +1267,31 @@ SELECT CASE WHEN COL_LENGTH(N'dbo.Membresias', N'activa') IS NOT NULL AND OBJECT
             # Deuda #44 (menor): solo 'archivo inexistente' (3201 + error de SO 2/3) prueba que SQL dejó de ver la sonda; un timeout no
             $probeNotFoundEx = $null; $probeTimeoutEx = $null
             try { [void](Get-GymBackupHeader -ServerInstance $testInstance -BackupFile (Join-Path $backupDir "sonda-inexistente-$sfx.bak")) } catch { $probeNotFoundEx = $_.Exception }
+            # El timeout debe venir del lote que contiene el RESTORE HEADERONLY (con la conexión ya abierta), no de un fallo de conexión:
+            # WAITFOR + HEADERONLY sobre la sonda inexistente con CommandTimeout=1 -> SqlException de timeout (número -2), sin 3201.
+            $probeConnOpened = $false
+            $tc = New-SqlConnection $testInstance "master"
             try {
-                $tc = New-SqlConnection $testInstance "master"
-                try { $tcmd = $tc.CreateCommand(); $tcmd.CommandTimeout = 1; $tcmd.CommandText = "WAITFOR DELAY '00:00:05';"; [void]$tcmd.ExecuteNonQuery() } finally { $tc.Dispose() }
-            } catch { $probeTimeoutEx = $_.Exception }
+                $probeConnOpened = ($tc.State -eq [System.Data.ConnectionState]::Open)
+                $tcmd = $tc.CreateCommand()
+                $tcmd.CommandTimeout = 1
+                $tcmd.CommandText = "WAITFOR DELAY '00:00:05'; RESTORE HEADERONLY FROM DISK = @Archivo;"
+                [void]$tcmd.Parameters.Add("@Archivo", [System.Data.SqlDbType]::NVarChar, 4000)
+                $tcmd.Parameters["@Archivo"].Value = (Join-Path $backupDir "sonda-inexistente-$sfx.bak")
+                try { [void]$tcmd.ExecuteNonQuery() } catch { $probeTimeoutEx = $_.Exception }
+            } finally { $tc.Dispose() }
+            $timeoutNumbers = @()
+            $curEx = $probeTimeoutEx
+            while ($null -ne $curEx -and -not ($curEx -is [System.Data.SqlClient.SqlException])) { $curEx = $curEx.InnerException }
+            if ($null -ne $curEx) { $timeoutNumbers = @($curEx.Errors | ForEach-Object { [int]$_.Number }) }
+            $isRealTimeout = $probeConnOpened -and ($timeoutNumbers -contains -2) -and -not ($timeoutNumbers -contains 3201)
             $modText = Get-Content -LiteralPath $modulePath -Raw -Encoding UTF8
             Assert-Check "Sonda compartida: un timeout de RESTORE HEADERONLY NO cuenta como sonda borrada; solo el error 3201 de archivo inexistente" (
-                ($null -ne $probeNotFoundEx) -and ($null -ne $probeTimeoutEx) -and
+                ($null -ne $probeNotFoundEx) -and ($null -ne $probeTimeoutEx) -and $isRealTimeout -and
                 (Test-GymSqlExceptionIsBackupFileNotFound -Exception $probeNotFoundEx) -and -not (Test-GymSqlExceptionIsBackupFileNotFound -Exception $probeTimeoutEx) -and
                 -not (Test-GymSqlExceptionIsBackupFileNotFound -Exception (New-Object System.IO.IOException("fallo genérico"))) -and
                 ($modText -match 'Test-GymSqlExceptionIsBackupFileNotFound -Exception \$_\.Exception')
-            ) "inexistente=$(if ($probeNotFoundEx) { Test-GymSqlExceptionIsBackupFileNotFound -Exception $probeNotFoundEx }); timeout=$(if ($probeTimeoutEx) { Test-GymSqlExceptionIsBackupFileNotFound -Exception $probeTimeoutEx })"
+            ) "inexistente=$(if ($probeNotFoundEx) { Test-GymSqlExceptionIsBackupFileNotFound -Exception $probeNotFoundEx }); timeout=$(if ($probeTimeoutEx) { Test-GymSqlExceptionIsBackupFileNotFound -Exception $probeTimeoutEx }); conexión abierta=$probeConnOpened; números SqlException del timeout=$($timeoutNumbers -join ',')"
 
             # Item 8: la sonda la escribe el servicio SQL con un BACKUP real COPY_ONLY (no OPENROWSET con la identidad del login) y se borra
             $probeBackups = [int](Invoke-SqlScalar $testInstance "msdb" "SELECT COUNT(*) FROM dbo.backupset bs JOIN dbo.backupmediafamily mf ON mf.media_set_id = bs.media_set_id WHERE bs.database_name = N'model' AND bs.is_copy_only = 1 AND mf.physical_device_name LIKE N'%gym-shared-probe-%';")
@@ -1375,6 +1439,43 @@ GO
             try { $nbCrash = Invoke-ChildScript $installScript $nbArgs } finally { Remove-Item Env:\GYM_INSTALL_TEST_CRASH_AT -ErrorAction SilentlyContinue }
             $nbStCrash = Read-NbState
             $nbDbAfterCrash = Test-OtherDbExists
+
+            # Ronda 1 (bloqueante 4): la identidad registrada se leyó en el mismo lote que el CREATE y coincide con la base real
+            $nbIdent = $nbStCrash.operacionEnCurso.baseCreadaIdentidad
+            $nbLive = Get-SqlRows $otherInstance "master" "SELECT LOWER(CAST(rs.family_guid AS NVARCHAR(64))) + '|' + LOWER(CAST(rs.database_guid AS NVARCHAR(64))) + '|' + CONVERT(NVARCHAR(30), d.create_date, 126) FROM sys.databases d JOIN sys.database_recovery_status rs ON rs.database_id = d.database_id WHERE d.name = N'$dbName';"
+            Assert-Check "Instalación nueva: identidad (family_guid|database_guid|create_date) leída en el mismo lote que CREATE DATABASE y coincidente con la base creada" (
+                ([string]$nbIdent.origen -eq "mismo_lote_create") -and ("$($nbIdent.familyGuid)|$($nbIdent.databaseGuid)|$($nbIdent.createDate)" -eq [string]$nbLive[0])
+            ) "registrada=$($nbIdent.familyGuid)|$($nbIdent.databaseGuid)|$($nbIdent.createDate); real=$($nbLive[0])"
+
+            # Ronda 1 (bloqueante 2): -RecoverOnly contra OTRA instancia (C, sin la base) no da la ausencia por buena: journal abierto, base en B intacta
+            $thirdName = "GymPkgTercera_$(New-RandomInstanceSuffix)"
+            $thirdToken = New-OwnedEphemeralLocalDbInstance -SqlLocalDbExe $sqllocaldbExe -Name $thirdName
+            $createdLocalDbInstances.Add([PSCustomObject]@{ Name = $thirdName; Token = $thirdToken })
+            $thirdInstance = "(localdb)\$thirdName"
+            $nbRecOther = Invoke-ChildScript $installScript @("-InstallRoot", $nbRoot, "-ServerInstance", $thirdInstance, "-SqlcmdPath", $sqlcmdExe, "-RecoverOnly")
+            $nbStOther = Read-NbState
+            Assert-Check "Recuperación contra otra instancia distinta de la registrada en el journal: código 1, journal abierto sin cambios y base de B intacta" (
+                ($nbRecOther.ExitCode -eq 1) -and ($nbRecOther.Output -match 'No se recupera contra otra instancia') -and
+                ($null -ne $nbStOther.operacionEnCurso) -and ([string]$nbStOther.operacionEnCurso.fase -eq "base_migrada") -and (Test-OtherDbExists)
+            ) "código $($nbRecOther.ExitCode); fase=$($nbStOther.operacionEnCurso.fase); base en B=$(Test-OtherDbExists)"
+            if ($nbRecOther.ExitCode -ne 1) { Show-ChildOutput $nbRecOther "Install-Gym -RecoverOnly (otra instancia)" }
+
+            # Ronda 1 (bloqueante 4, simulada): si la base de B ya no es la registrada (create_date distinto), la compensación no la elimina
+            $nbTamper = Read-NbState
+            $nbOrigCreate = [string]$nbTamper.operacionEnCurso.baseCreadaIdentidad.createDate
+            $nbTamper.operacionEnCurso.baseCreadaIdentidad.createDate = "2001-01-01T00:00:00"
+            Write-Utf8File $nbStateFile ($nbTamper | ConvertTo-Json -Depth 16) $false
+            $nbRecTamper = Invoke-ChildScript $installScript ($nbBase + @("-RecoverOnly"))
+            $nbStTamper = Read-NbState
+            Assert-Check "Compensación de instalación nueva: base con create_date distinto del registrado (sustituida) no se elimina; journal abierto con detalle" (
+                ($nbRecTamper.ExitCode -eq 1) -and ($nbRecTamper.Output -match 'identidad distinta') -and (Test-OtherDbExists) -and
+                ($null -ne $nbStTamper.operacionEnCurso) -and ([string]$nbStTamper.operacionEnCurso.fase -eq "compensacion_incompleta")
+            ) "código $($nbRecTamper.ExitCode); fase=$($nbStTamper.operacionEnCurso.fase); base en B=$(Test-OtherDbExists)"
+            if ($nbRecTamper.ExitCode -ne 1) { Show-ChildOutput $nbRecTamper "Install-Gym -RecoverOnly (identidad alterada)" }
+            $nbTamper = Read-NbState
+            $nbTamper.operacionEnCurso.baseCreadaIdentidad.createDate = $nbOrigCreate
+            Write-Utf8File $nbStateFile ($nbTamper | ConvertTo-Json -Depth 16) $false
+
             $nbRec = Invoke-ChildScript $installScript ($nbBase + @("-RecoverOnly"))
             $nbStRec = Read-NbState
             Assert-Check "Instalación nueva cortada en 'base_migrada': -RecoverOnly elimina SOLO la base creada por la operación y cierra el journal" (
@@ -1397,6 +1498,52 @@ GO
                 ($nbHist -contains "instalacion:FALLO")
             ) "código $($nbFail.ExitCode); base=$(Test-OtherDbExists); historial=$($nbHist -join ',')"
             if ($nbFail.ExitCode -ne 1 -or (Test-OtherDbExists)) { Show-ChildOutput $nbFail "Install-Gym (instalación nueva, activación fallida)" }
+
+            # Ronda 1 (bloqueante 3): journal en formato de #38 (baseNueva sin 'creacionBase' ni identidad) en 'migrando' con la base presente:
+            # se conserva el comportamiento de #38 (no se borra ni se da por ajena; journal abierto con instrucción)
+            $legacyMdf = Join-Path $dbFilesOther "legado38.mdf"
+            $legacyLdf = Join-Path $dbFilesOther "legado38_log.ldf"
+            Invoke-SqlNonQuery $otherInstance "master" "CREATE DATABASE [$dbName] ON (NAME = N'$dbName', FILENAME = N'$legacyMdf') LOG ON (NAME = N'${dbName}_log', FILENAME = N'$legacyLdf');"
+            $otherServerName = [string](Invoke-SqlScalar $otherInstance "master" "SELECT CAST(@@SERVERNAME AS NVARCHAR(256));")
+            $stLegacy = Read-NbState
+            $opLegacy = [ordered]@{}
+            $opLegacy["formatoOperacion"] = 2
+            $opLegacy["tipo"] = "instalacion"
+            $opLegacy["fase"] = "migrando"
+            $opLegacy["iniciadaUtc"] = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            $opLegacy["versionOrigen"] = ""
+            $opLegacy["versionDestino"] = [string]$manifestV1.version
+            $opLegacy["afectaSql"] = $true
+            $opLegacy["baseNueva"] = $true
+            $opLegacy["habiaApp"] = $false
+            $opLegacy["servidorSql"] = $otherInstance
+            $opLegacy["serverName"] = $otherServerName
+            $opLegacy["databaseName"] = $dbName
+            $opLegacy["respaldoRecuperacion"] = $null
+            $opLegacy["manifiestoOrigen"] = ""
+            $opLegacy["manifiestoDestino"] = ""
+            $opLegacy["pasos"] = @()
+            $opLegacy["estadoFinal"] = $null
+            $opLegacy["limpiezaTrasConfirmar"] = @()
+            $opLegacy["limpiezaTrasDeshacer"] = @()
+            $opLegacy["historialFases"] = @()
+            $stLegacy | Add-Member -MemberType NoteProperty -Name "operacionEnCurso" -Value $opLegacy -Force
+            Write-Utf8File $nbStateFile ($stLegacy | ConvertTo-Json -Depth 16) $false
+            $rLegacy = Invoke-ChildScript $installScript ($nbBase + @("-RecoverOnly"))
+            $stLegacyAfter = Read-NbState
+            Assert-Check "Journal de #38 (baseNueva sin creacionBase) en 'migrando' con la base presente: no la borra ni la da por ajena; journal abierto con instrucción (código 1)" (
+                ($rLegacy.ExitCode -eq 1) -and ($rLegacy.Output -match 'formato de journal anterior') -and ($rLegacy.Output -match 'RecoverOnly') -and (Test-OtherDbExists) -and
+                ($null -ne $stLegacyAfter.operacionEnCurso) -and ([string]$stLegacyAfter.operacionEnCurso.fase -eq "compensacion_incompleta")
+            ) "código $($rLegacy.ExitCode); fase=$($stLegacyAfter.operacionEnCurso.fase); base en B=$(Test-OtherDbExists)"
+            if ($rLegacy.ExitCode -ne 1) { Show-ChildOutput $rLegacy "Install-Gym -RecoverOnly (journal #38)" }
+            # Siguiendo la instrucción: se elimina la base a mano y -RecoverOnly cierra el journal
+            Invoke-SqlNonQuery $otherInstance "master" "ALTER DATABASE [$dbName] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$dbName];"
+            $rLegacy2 = Invoke-ChildScript $installScript ($nbBase + @("-RecoverOnly"))
+            $stLegacy2 = Read-NbState
+            Assert-Check "Journal de #38: tras eliminar la base a mano, -RecoverOnly cierra el journal (código 0)" (
+                ($rLegacy2.ExitCode -eq 0) -and ($null -eq $stLegacy2.operacionEnCurso) -and -not (Test-OtherDbExists)
+            ) "código $($rLegacy2.ExitCode)"
+            if ($rLegacy2.ExitCode -ne 0) { Show-ChildOutput $rLegacy2 "Install-Gym -RecoverOnly (journal #38 tras limpiar)" }
 
             # N3 (bloqueante 4): actualización con -InitializeDatabase sobre la MISMA instancia de la app cuando la base aún no existe
             $nbOk = Invoke-ChildScript $installScript $nbArgs
