@@ -2983,6 +2983,7 @@ DECLARE @tAdm VARBINARY(32), @tObj VARBINARY(32), @o BIGINT, @r NVARCHAR(20), @r
 DECLARE @obj2 BIGINT = (SELECT id FROM dbo.Operadores WHERE usuario = N'conc.obj2');
 DECLARE @aid BIGINT, @ya BIT, @fhe DATETIME2(3), @fhr DATETIME2(3);
 DECLARE @ahora DATETIME2(3) = SYSUTCDATETIME();
+DECLARE @fUtc DATETIME2(3) = DATEADD(MINUTE, -60, @ahora), @iUtc DATETIME2(3) = DATEADD(MINUTE, -120, @ahora), @finUtc DATETIME2(3) = DATEADD(MINUTE, -30, @ahora);
 EXEC dbo.usp_SesionOperador_Abrir @Usuario = N'conc.admin', @ClaveHash = N'H_CONC_ADMIN', @TokenSesion = @tAdm OUTPUT, @OperadorId = @o OUTPUT, @Rol = @r OUTPUT;
 EXEC dbo.usp_Operador_RestablecerClave @TokenSesion = @tAdm, @OperadorId = @obj2, @ClaveHash = N'H_OBJ2_TEMP', @ClaveSal = N'S3T', @ClaveIteraciones = 600000, @ClaveAlgoritmo = N'PBKDF2-SHA256', @RequiereCambioClave = 1, @Actualizado = @act OUTPUT;
 EXEC dbo.usp_SesionOperador_Abrir @Usuario = N'conc.obj2', @ClaveHash = N'H_OBJ2_TEMP', @TokenSesion = @tObj OUTPUT, @OperadorId = @o OUTPUT, @Rol = @r OUTPUT, @RequiereCambioClave = @req OUTPUT;
@@ -2993,7 +2994,7 @@ BEGIN TRY EXEC dbo.usp_Operador_RestablecerClave @TokenSesion = @tObj, @Operador
 BEGIN TRY EXEC dbo.usp_Operador_Listar @TokenSesion = @tObj; END TRY BEGIN CATCH IF ERROR_NUMBER() = 50078 SET @ok += 1; END CATCH;
 BEGIN TRY EXEC dbo.usp_Operador_ObtenerPorId @TokenSesion = @tObj, @OperadorId = $objId; END TRY BEGIN CATCH IF ERROR_NUMBER() = 50078 SET @ok += 1; END CATCH;
 BEGIN TRY
-    EXEC dbo.usp_Asistencia_RegistrarContingencia @TokenSesion = @tObj, @IdMiembro = 1, @FechaUtc = DATEADD(MINUTE, -60, @ahora), @InicioUtc = DATEADD(MINUTE, -120, @ahora), @FinUtc = DATEADD(MINUTE, -30, @ahora),
+    EXEC dbo.usp_Asistencia_RegistrarContingencia @TokenSesion = @tObj, @IdMiembro = 1, @FechaUtc = @fUtc, @InicioUtc = @iUtc, @FinUtc = @finUtc,
         @ZonaHorariaPuesto = N'UTC', @VentanaSegundos = 300, @Motivo = N'Hoja de prueba R2', @NombreSocio = N'Socio', @Decision = N'Admitir', @RequiereRevision = 0,
         @AsistenciaId = @aid OUTPUT, @YaRegistrada = @ya OUTPUT, @FechaHoraExistente = @fhe OUTPUT, @FechaHoraRegistrada = @fhr OUTPUT;
 END TRY BEGIN CATCH IF ERROR_NUMBER() = 50078 SET @ok += 1; END CATCH;
