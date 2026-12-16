@@ -418,6 +418,7 @@ try {
         ($deployDocText -match 'Encrypt=True;TrustServerCertificate=False') -and
         (-not ($deployDocText -match 'Encrypt=False;TrustServerCertificate=True')) -and
         ($appCsText -match 'ReintentarRevocacionesPendientesSeguro') -and
+        ($appCsText -match 'BiometricCache\.ValidadorCadenaConexion\s*=\s*ValidadorConexionSql\.ExigirCifradoSiEsRed') -and
         ($coreCsprojText -match '<Compile\s+Include="Seguridad\\ValidadorConexionSql\.cs"\s*/>')
     ) "Operadores endurecida, SPs completos, reparación exacta sin umbral 60 s, reintento al arrancar y TLS obligatorio en DEPLOYMENT.md"
 
@@ -1435,8 +1436,7 @@ namespace Gym_System.Tests
                         using (SesionOperador.UsarContextoTemporal(opAdmin, relojUtc))
                         {
                             long idPlan = Escalar(adminCs, "SELECT TOP 1 id FROM dbo.Membresias WHERE nombre = N'Plan Mensual Base';");
-                            ResultadoRegistroPago pago = new Miembro_Conexion(adminCs).RegistrarPagoIdempotente(
-                                new SolicitudCobro(id, idPlan, CobroReferencia.GenerarNueva(), DateTime.Now, null, "Efectivo"));
+                            ResultadoRegistroPago pago = CobrarConResumen(new Miembro_Conexion(adminCs), id, idPlan, DateTime.Now);
                             if (!pago.Exitoso) throw new Exception("La renovación en el puesto B falló: " + pago.MotivoFallo);
                         }
 
@@ -1685,8 +1685,8 @@ namespace Gym_System.Tests
                     {
                         Miembro_Conexion caja = new Miembro_Conexion(adminCs);
                         // Plan anterior pagado hace 40 días (vigente hasta hace ~10 días) y renovación hoy (ya vencido: reinicia hoy).
-                        if (!caja.RegistrarPagoIdempotente(new SolicitudCobro(id, idPlan, CobroReferencia.GenerarNueva(), hoy.AddDays(-40).AddHours(10), null, "Efectivo")).Exitoso ||
-                            !caja.RegistrarPagoIdempotente(new SolicitudCobro(id, idPlan, CobroReferencia.GenerarNueva(), hoy.AddHours(9), null, "Efectivo")).Exitoso)
+                        if (!CobrarConResumen(caja, id, idPlan, hoy.AddDays(-40).AddHours(10)).Exitoso ||
+                            !CobrarConResumen(caja, id, idPlan, hoy.AddHours(9)).Exitoso)
                             throw new Exception("No se pudieron registrar los pagos del escenario.");
 
                         DateTime declarada = hoy.AddDays(-15).AddHours(10);
@@ -1716,7 +1716,7 @@ namespace Gym_System.Tests
                     using (SesionOperador.UsarContextoTemporal(opAdmin, relojUtc))
                     {
                         // Plan anterior asignado sin pago (alta/edición) y renovación hoy: el plan actual empieza hoy.
-                        if (!new Miembro_Conexion(adminCs).RegistrarPagoIdempotente(new SolicitudCobro(id, idPlan, CobroReferencia.GenerarNueva(), hoy.AddHours(9), null, "Efectivo")).Exitoso)
+                        if (!CobrarConResumen(new Miembro_Conexion(adminCs), id, idPlan, hoy.AddHours(9)).Exitoso)
                             throw new Exception("No se pudo registrar la renovación del escenario.");
                         DateTime declarada = hoy.AddDays(-15).AddHours(10);
                         ResultadoAcceso r = puestoCont.RegistrarCargaContingencia(id, declarada, declarada.AddHours(-2), declarada.AddHours(2), "Hoja de contingencia 3, línea 2");
@@ -1817,8 +1817,8 @@ namespace Gym_System.Tests
                         Miembro_Conexion caja = new Miembro_Conexion(adminCs);
                         // Primero se cobra hoy; DESPUÉS se registra un pago fechado hace 40 días. Ordenado por fecha, el pago
                         // antiguo «cubriría» hace 15 días, pero al aplicarse solo extendió el periodo que empieza hoy.
-                        if (!caja.RegistrarPagoIdempotente(new SolicitudCobro(id, idPlan, CobroReferencia.GenerarNueva(), hoy.AddHours(9), null, "Efectivo")).Exitoso ||
-                            !caja.RegistrarPagoIdempotente(new SolicitudCobro(id, idPlan, CobroReferencia.GenerarNueva(), hoy.AddDays(-40).AddHours(10), null, "Efectivo")).Exitoso)
+                        if (!CobrarConResumen(caja, id, idPlan, hoy.AddHours(9)).Exitoso ||
+                            !CobrarConResumen(caja, id, idPlan, hoy.AddDays(-40).AddHours(10)).Exitoso)
                             throw new Exception("No se pudieron registrar los pagos del escenario.");
                         DateTime declarada = hoy.AddDays(-15).AddHours(10);
                         ResultadoAcceso r = puestoCont.RegistrarCargaContingencia(id, declarada, declarada.AddHours(-2), declarada.AddHours(2), "Hoja de contingencia 3, línea 3");
@@ -2026,8 +2026,16 @@ namespace Gym_System.Tests
                         if (restanteDespues < 540 || restanteDespues > 605)
                             throw new Exception("La expiración deslizante no se extendió a ~10 min tras actividad: restante=" + restanteDespues + "s.");
 
+                        // Tope absoluto: con 3 min de vida absoluta restante, la renovación no pasa del tope (ExpiraUtc = ExpiracionAbsolutaUtc).
+                        Ejecutar(adminCs, "UPDATE dbo.SesionesOperador SET ExpiracionAbsolutaUtc = DATEADD(MINUTE, 3, SYSUTCDATETIME()), ExpiraUtc = DATEADD(MINUTE, 1, SYSUTCDATETIME()) WHERE TokenHash = " + hash4Hex + ";");
+                        if (!opsRuntime.RenovarSesionServidor(tok4))
+                            throw new Exception("usp_SesionOperador_Renovar no renovó una sesión vigente cerca del tope absoluto.");
+                        if (Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.SesionesOperador WHERE TokenHash = " + hash4Hex + " AND ExpiraUtc = ExpiracionAbsolutaUtc AND DATEDIFF(SECOND, SYSUTCDATETIME(), ExpiraUtc) <= 180;") != 1)
+                            throw new Exception("La renovación sobrepasó el tope absoluto de la sesión.");
+
                         // Simular >10 min inactiva en SQL: renovación devuelve false y el procedimiento rechaza con 50097.
-                        Ejecutar(adminCs, "UPDATE dbo.SesionesOperador SET ExpiraUtc = DATEADD(SECOND, -5, SYSUTCDATETIME()) WHERE TokenHash = " + hash4Hex + ";");
+                        // Se envejece la sesión de forma coherente (emitida hace 20 min, última actividad hace 10 min 5 s) para respetar CK_SesionesOperador_Expira (ExpiraUtc > EmitidaUtc).
+                        Ejecutar(adminCs, "UPDATE dbo.SesionesOperador SET EmitidaUtc = DATEADD(MINUTE, -20, SYSUTCDATETIME()), UltimaActividadUtc = DATEADD(SECOND, -605, SYSUTCDATETIME()), ExpiraUtc = DATEADD(SECOND, -5, SYSUTCDATETIME()) WHERE TokenHash = " + hash4Hex + ";");
                         if (opsRuntime.RenovarSesionServidor(tok4))
                             throw new Exception("usp_SesionOperador_Renovar renovó una sesión ya expirada por inactividad.");
                         DateTime ahoraSrv = DateTime.MinValue;
@@ -2147,6 +2155,13 @@ namespace Gym_System.Tests
                 if (Math.Abs((TimeZoneInfo.ConvertTimeFromUtc(utc, z) - local).TotalSeconds) < 90) return z;
             }
             throw new Exception("No se encontró una zona que coincida con la hora local del servidor SQL.");
+        }
+
+        // Cobro con la API vigente (#40): resumen previo del servidor -> instantánea PlanMostrado, medio de pago y referencia nueva.
+        private static ResultadoRegistroPago CobrarConResumen(Miembro_Conexion caja, long idMiembro, long idPlan, DateTime fechaPago)
+        {
+            ResumenCobro resumen = caja.PrepararResumenCobro(idMiembro, idPlan, fechaPago);
+            return caja.RegistrarPagoIdempotente(SolicitudCobro.CrearConfirmada(resumen, "Efectivo", CobroReferencia.GenerarNueva()));
         }
 
         private static long IdSocio(string cs, string nombre)
@@ -2294,6 +2309,45 @@ namespace Gym_System.Tests
         }
     } else {
         Assert-Check "Compilación en fresco de BiometricApp/BiometricCache.cs (caché real para la prueba OFFLINE)" $false "Falta csc.exe o libs/DPUruNet.dll"
+    }
+
+    # TLS en red (#39 R1) también para la caché biométrica: las plantillas de huella no viajan por red sin Encrypt=True/TrustServerCertificate=False.
+    if (($null -ne $bioCacheType) -and ($null -ne $compiledAssembly)) {
+        $bfTls = [System.Reflection.BindingFlags]'Public,Static'
+        $pValTls = $bioCacheType.GetProperty('ValidadorCadenaConexion', $bfTls)
+        $pCadTls = $bioCacheType.GetProperty('SeamCadenaConexion', $bfTls)
+        $mConsTls = $bioCacheType.GetMethod('ConsultarPlantillasDesdeBd', [System.Reflection.BindingFlags]'NonPublic,Static')
+        $valCoreTls = $compiledAssembly.GetType('Gym_System.Core.ValidadorConexionSql')
+        $okTls = $false; $detTls = ''
+        if (($null -eq $pValTls) -or ($null -eq $pCadTls) -or ($null -eq $mConsTls) -or ($null -eq $valCoreTls)) {
+            $detTls = "Falta BiometricCache.ValidadorCadenaConexion/SeamCadenaConexion/ConsultarPlantillasDesdeBd o ValidadorConexionSql"
+        } else {
+            $delTls = [Delegate]::CreateDelegate([Action[string]], $valCoreTls.GetMethod('ExigirCifradoSiEsRed'))
+            $errRed = $null; $errSinPolitica = $null
+            try {
+                # a) Cadena de red sin TLS verificado (TEST-NET 192.0.2.0/24): rechazada por la política antes de abrir conexión.
+                $pValTls.SetValue($null, $delTls)
+                $pCadTls.SetValue($null, 'Data Source=192.0.2.10,1433;Initial Catalog=SistemaGimnasio;User ID=u;Password=p;Encrypt=False;TrustServerCertificate=True;Connect Timeout=1')
+                $swTls = [System.Diagnostics.Stopwatch]::StartNew()
+                try { [void]$mConsTls.Invoke($null, @()) } catch { $e = $_.Exception; while ($null -ne $e.InnerException) { $e = $e.InnerException }; $errRed = $e }
+                $swTls.Stop()
+                # b) Sin política configurada y sin seam (cadena de GymDbConnection): fail-closed sin conectar.
+                $pValTls.SetValue($null, $null)
+                $pCadTls.SetValue($null, $null)
+                try { [void]$mConsTls.Invoke($null, @()) } catch { $e = $_.Exception; while ($null -ne $e.InnerException) { $e = $e.InnerException }; $errSinPolitica = $e }
+            } finally {
+                $pValTls.SetValue($null, $null)
+                $pCadTls.SetValue($null, $null)
+            }
+            # Si no hay GymDbConnection en el host de pruebas la carga devuelve vacía sin conectar (no hay cadena que validar); ambas salidas son seguras.
+            $okRed = ($errRed -is [System.InvalidOperationException]) -and ($errRed.Message -match 'TLS') -and ($swTls.ElapsedMilliseconds -lt 900)
+            $okSinPol = ($null -eq $errSinPolitica) -or (($errSinPolitica -is [System.InvalidOperationException]) -and ($errSinPolitica.Message -match 'ValidadorCadenaConexion'))
+            $okTls = $okRed -and $okSinPol
+            $detTls = "red sin TLS: $(if ($errRed) { $errRed.GetType().Name + ': ' + $errRed.Message } else { 'sin excepción' }) ($($swTls.ElapsedMilliseconds) ms); sin política: $(if ($errSinPolitica) { $errSinPolitica.GetType().Name + ': ' + $errSinPolitica.Message } else { 'sin cadena configurada' })"
+        }
+        Assert-Check "Seguridad red (#39 R1): BiometricCache rechaza cargar plantillas por red sin TLS verificado y es fail-closed sin política configurada" $okTls $detTls
+    } else {
+        Assert-Check "Seguridad red (#39 R1): BiometricCache rechaza cargar plantillas por red sin TLS verificado y es fail-closed sin política configurada" $false "No se compiló BiometricCache.cs o el ensamblado de Core"
     }
 
     # Captura descartada (#39 + R1): FingerprintManager -> UCVerifyFingerprint -> LecturaNoIdentificada -> Dispatcher real (orden FIFO).
