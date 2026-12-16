@@ -710,59 +710,100 @@ function Test-OperationTouchedSql($Op) {
     return -not ((Get-OperationSqlPhase $Op) -in @("nueva", "preparado"))
 }
 
+function Get-CreatedDatabaseProbe([string]$Name) {
+    # Estado de una base candidata: existencia, marcador propio (propiedad extendida) e identidad, leídos por database_id.
+    $db = $Name.Replace("]", "]]")
+    $nameLit = $Name.Replace("'", "''")
+    $q = @"
+SET NOCOUNT ON;
+DECLARE @id INT = DB_ID(N'$nameLit');
+IF @id IS NULL BEGIN PRINT N'GYM_PROBE=ABSENT'; RETURN; END;
+DECLARE @mk NVARCHAR(200) = NULL;
+BEGIN TRY
+    EXEC sp_executesql N'SELECT @mk = CAST(value AS NVARCHAR(200)) FROM [$db].sys.extended_properties WHERE class = 0 AND name = N''GymInstalacionOperacion'';', N'@mk NVARCHAR(200) OUTPUT', @mk = @mk OUTPUT;
+END TRY
+BEGIN CATCH
+    SET @mk = N'ERROR:' + ERROR_MESSAGE();
+END CATCH;
+SELECT N'GYM_PROBE=' + ISNULL(@mk, N'') + N'|' + ISNULL(LOWER(CAST(rs.family_guid AS NVARCHAR(64))), N'') + N'|' + ISNULL(LOWER(CAST(rs.database_guid AS NVARCHAR(64))), N'') + N'|' + CONVERT(NVARCHAR(30), d.create_date, 126)
+FROM sys.databases d LEFT JOIN sys.database_recovery_status rs ON rs.database_id = d.database_id WHERE d.database_id = @id;
+"@
+    $out = Invoke-GymSqlcmd -SqlcmdExe $script:SqlcmdExe -ServerInstance $ServerInstance -Database "master" -Query $q -Description "Comprobación de la base [$Name]"
+    $line = @($out) | Where-Object { $_ -match '^\s*GYM_PROBE=' } | Select-Object -Last 1
+    if (-not $line) { throw "No se pudo comprobar la base [$Name]." }
+    $val = ([regex]::Match($line, '^\s*GYM_PROBE=(.*)$').Groups[1].Value).Trim()
+    if ($val -eq "ABSENT") { return [PSCustomObject]@{ Exists = $false; Marker = ""; FamilyGuid = ""; DatabaseGuid = ""; CreateDate = "" } }
+    $parts = $val.Split('|')
+    return [PSCustomObject]@{ Exists = $true; Marker = $parts[0]; FamilyGuid = $parts[1]; DatabaseGuid = $parts[2]; CreateDate = $parts[3] }
+}
+
 function Remove-OperationCreatedDatabase($Op) {
-    # Compensación de una instalación nueva con -InitializeDatabase: elimina SOLO la base creada por esta operación,
-    # comprobando en la misma sentencia T-SQL su identidad (family_guid + database_guid registrados tras crearla).
-    $info = Get-GymSqlInstanceInfo -ServerInstance $ServerInstance -Database $script:DatabaseName
-    if (-not $info.DatabaseExists) {
-        Write-Host "  La base [$($script:DatabaseName)] no existe en '$ServerInstance'; no hay base creada que eliminar." -ForegroundColor DarkGray
-        return
-    }
+    # Compensación de una instalación nueva con -InitializeDatabase: elimina SOLO la base creada por esta operación, que se
+    # reconoce por su MARCADOR (propiedad extendida GymInstalacionOperacion = GUID del journal) y su identidad registrada.
+    # Una base sin ese marcador nunca se borra.
+    $db = $script:DatabaseName
     if (-not $Op.Contains("creacionBase")) {
+        $info = Get-GymSqlInstanceInfo -ServerInstance $ServerInstance -Database $db
+        if (-not $info.DatabaseExists) {
+            Write-Host "  La base [$db] no existe en '$ServerInstance'; no hay base creada que eliminar." -ForegroundColor DarkGray
+            return
+        }
         # Journal de formato anterior (#38): no registraba si el CREATE DATABASE llegó a ejecutarse ni la identidad de la base.
         # Se conserva su comportamiento: no se borra ni se da por ajena; el journal queda abierto con la instrucción.
-        throw "La operación pendiente es de un formato de journal anterior (sin registro de creación de base) y la base [$($script:DatabaseName)] existe en '$ServerInstance' (fase '$(Get-OperationSqlPhase $Op)'): pudo crearla esta instalación y quedar a medias. No se elimina automáticamente. Compruébela, elimínela manualmente (DROP DATABASE [$($script:DatabaseName)]) si procede y repita con Install-Gym.ps1 -RecoverOnly."
+        throw "La operación pendiente es de un formato de journal anterior (sin registro de creación de base) y la base [$db] existe en '$ServerInstance' (fase '$(Get-OperationSqlPhase $Op)'): pudo crearla esta instalación y quedar a medias. No se elimina automáticamente. Compruébela, elimínela manualmente (DROP DATABASE [$db]) si procede y repita con Install-Gym.ps1 -RecoverOnly."
     }
-    $ident = $Op.baseCreadaIdentidad
-    if ($null -eq $ident) {
-        if ([string]$Op.creacionBase -eq "iniciada") {
-            throw "La base [$($script:DatabaseName)] pudo ser creada por esta instalación (CREATE DATABASE iniciado) pero su identidad no llegó a registrarse; no se elimina automáticamente. Compruebe en '$ServerInstance' que la base está vacía o a medias, elimínela manualmente (DROP DATABASE [$($script:DatabaseName)]) y repita con Install-Gym.ps1 -RecoverOnly."
-        }
-        Write-Host "  La base [$($script:DatabaseName)] existente no fue creada por esta operación; no se modifica." -ForegroundColor Yellow
+    $estado = [string]$Op.creacionBase
+    if ($estado -eq "no_iniciada") {
+        Write-Host "  Esta operación no llegó a crear la base [$db]; no se modifica ninguna base." -ForegroundColor DarkGray
         return
     }
-    $fg = ([string]$ident.familyGuid).ToLowerInvariant()
-    $dg = ([string]$ident.databaseGuid).ToLowerInvariant()
-    $cd = [string]$ident.createDate
-    $guidRx = '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-    if ($fg -notmatch $guidRx -or $dg -notmatch $guidRx -or $cd -notmatch '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,7})?$') {
-        throw "La identidad registrada de la base creada no es válida (family_guid '$fg', database_guid '$dg', create_date '$cd'); no se elimina automáticamente. Elimine la base manualmente si procede y repita con -RecoverOnly."
+    $tmpName = [string]$Op.baseNombreTemporal
+    $marker = ([string]$Op.baseMarcador).ToLowerInvariant()
+    if ([string]::IsNullOrWhiteSpace($tmpName) -or $marker -notmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') {
+        throw "El journal no registra el nombre temporal ni el marcador de la base creada; no se elimina ninguna base automáticamente. Compruebe la instancia '$ServerInstance', elimine manualmente la base creada si procede y repita con -RecoverOnly."
     }
-    $db = $script:DatabaseName
+    $ident = $Op.baseCreadaIdentidad
+    $tmpProbe = Get-CreatedDatabaseProbe -Name $tmpName
+    $finalProbe = Get-CreatedDatabaseProbe -Name $db
+    $target = $null; $targetProbe = $null
+    if ($tmpProbe.Exists -and $tmpProbe.Marker.ToLowerInvariant() -eq $marker) { $target = $tmpName; $targetProbe = $tmpProbe }
+    elseif ($finalProbe.Exists -and $finalProbe.Marker.ToLowerInvariant() -eq $marker) { $target = $db; $targetProbe = $finalProbe }
+    if ($null -eq $target) {
+        if ($tmpProbe.Exists) {
+            throw "La base temporal [$tmpName] de esta operación existe pero no lleva su marcador (identidad distinta o creación a medias); no se elimina automáticamente. Compruébela, elimínela manualmente si procede y repita con -RecoverOnly."
+        }
+        if ($finalProbe.Exists -and $estado -in @("creada_temporal", "hecha")) {
+            throw "La base [$db] de '$ServerInstance' no lleva el marcador de esta operación (identidad distinta: base sustituida o ajena) y la base creada por la operación ya no está; no se elimina. Compruebe la instancia y repita con -RecoverOnly."
+        }
+        Write-Host "  No queda ninguna base con el marcador de esta operación; la base [$db] existente (si la hay) no es suya y no se modifica." -ForegroundColor Yellow
+        return
+    }
+    if ($null -ne $ident) {
+        $sameIdent = ($targetProbe.FamilyGuid -eq ([string]$ident.familyGuid).ToLowerInvariant()) -and ($targetProbe.DatabaseGuid -eq ([string]$ident.databaseGuid).ToLowerInvariant())
+        if ($sameIdent -and $estado -eq "hecha" -and $target -eq $db) { $sameIdent = ($targetProbe.CreateDate -eq [string]$ident.createDate) }
+        if (-not $sameIdent) {
+            throw "La base [$target] lleva el marcador de esta operación pero su identidad no coincide con la registrada (identidad distinta: family_guid/database_guid/create_date $($targetProbe.FamilyGuid)/$($targetProbe.DatabaseGuid)/$($targetProbe.CreateDate)); no se elimina. Compruébela y repita con -RecoverOnly."
+        }
+    }
+    $tq = $target.Replace("]", "]]")
+    $tl = $target.Replace("'", "''")
     $dropSql = @"
 SET NOCOUNT ON;
-IF DB_ID(N'$db') IS NULL
-BEGIN
-    PRINT N'DROP_CREATED_DB=ABSENT';
-    RETURN;
-END;
-DECLARE @fg NVARCHAR(64), @dg NVARCHAR(64);
-DECLARE @cd NVARCHAR(30);
-SELECT @fg = LOWER(CAST(rs.family_guid AS NVARCHAR(64))), @dg = LOWER(CAST(rs.database_guid AS NVARCHAR(64))),
-       @cd = CONVERT(NVARCHAR(30), d.create_date, 126)
-FROM sys.databases d JOIN sys.database_recovery_status rs ON rs.database_id = d.database_id
-WHERE d.database_id = DB_ID(N'$db');
-IF @fg IS NULL OR @dg IS NULL OR @cd IS NULL OR @fg <> N'$fg' OR @dg <> N'$dg' OR @cd <> N'$cd'
-    THROW 51010, N'La base existente no es la creada por esta operación (identidad distinta: family_guid/database_guid/create_date); no se elimina.', 1;
-ALTER DATABASE [$db] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+DECLARE @id INT = DB_ID(N'$tl');
+IF @id IS NULL BEGIN PRINT N'DROP_CREATED_DB=ABSENT'; RETURN; END;
+DECLARE @mk NVARCHAR(200) = NULL;
+EXEC sp_executesql N'SELECT @mk = CAST(value AS NVARCHAR(200)) FROM [$tq].sys.extended_properties WHERE class = 0 AND name = N''GymInstalacionOperacion'';', N'@mk NVARCHAR(200) OUTPUT', @mk = @mk OUTPUT;
+IF @mk IS NULL OR LOWER(@mk) <> N'$marker'
+    THROW 51010, N'La base no lleva el marcador de esta operación (identidad distinta); no se elimina.', 1;
+ALTER DATABASE [$tq] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
 BEGIN TRY
-    DROP DATABASE [$db];
+    DROP DATABASE [$tq];
 END TRY
 BEGIN CATCH
     DECLARE @dropErr NVARCHAR(2048) = ERROR_MESSAGE();
     DECLARE @multiErr NVARCHAR(2048) = NULL;
     BEGIN TRY
-        IF DB_ID(N'$db') IS NOT NULL ALTER DATABASE [$db] SET MULTI_USER;
+        IF DB_ID(N'$tl') IS NOT NULL ALTER DATABASE [$tq] SET MULTI_USER;
     END TRY
     BEGIN CATCH
         SET @multiErr = ERROR_MESSAGE();
@@ -772,14 +813,13 @@ BEGIN CATCH
 END CATCH;
 PRINT N'DROP_CREATED_DB=OK';
 "@
-    Write-Host "  Eliminando la base [$db] creada por esta instalación (identidad $fg / $dg / $cd verificada en la misma sentencia)..." -ForegroundColor Yellow
+    Write-Host "  Eliminando la base [$target] creada por esta instalación (marcador $marker e identidad verificados)..." -ForegroundColor Yellow
     $out = Invoke-GymSqlcmd -SqlcmdExe $script:SqlcmdExe -ServerInstance $ServerInstance -Database "master" -Query $dropSql -Description "Eliminación de la base creada por la instalación"
     if (-not (@($out) | Where-Object { $_ -match '^DROP_CREATED_DB=(OK|ABSENT)$' })) {
         throw "La eliminación de la base creada no confirmó DROP_CREATED_DB=OK."
     }
-    $after = Get-GymSqlInstanceInfo -ServerInstance $ServerInstance -Database $db
-    if ($after.DatabaseExists) { throw "La base [$db] sigue existiendo tras eliminarla." }
-    Write-Host "  [OK] Base [$db] creada por la instalación eliminada; la instancia vuelve a su estado previo." -ForegroundColor Green
+    if ((Get-CreatedDatabaseProbe -Name $target).Exists) { throw "La base [$target] sigue existiendo tras eliminarla." }
+    Write-Host "  [OK] Base [$target] creada por la instalación eliminada; la instancia vuelve a su estado previo." -ForegroundColor Green
 }
 
 function New-MoveStep([string]$Id, [string]$From, [string]$To) {
@@ -1002,11 +1042,11 @@ function Invoke-PendingOperationRecovery($State, [string]$StatePath, [string]$In
         # contra otra instancia, «la base no existe» o «identidad distinta» no dicen nada de la base real.
         $curInfo = Get-GymSqlInstanceInfo -ServerInstance $ServerInstance -Database $script:DatabaseName
         $opServerName = [string]$op.serverName
-        $sameInstance = if (-not [string]::IsNullOrWhiteSpace($opServerName)) {
-            $opServerName.Equals([string]$curInfo.ServerName, [System.StringComparison]::OrdinalIgnoreCase)
-        } else {
-            ([string]$op.servidorSql).Equals($ServerInstance, [System.StringComparison]::OrdinalIgnoreCase)
+        if ([string]::IsNullOrWhiteSpace($opServerName)) {
+            # Sin @@SERVERNAME registrado no se puede demostrar que es la misma instancia (el texto de -ServerInstance no basta).
+            throw "La operación pendiente ($($op.tipo), fase '$($op.fase)') tocó la base pero el journal no registra el serverName (@@SERVERNAME) de la instancia en la que se ejecutó ('$($op.servidorSql)'); no se recupera automáticamente. Se conserva en estado\instalacion.json: compruebe en qué instancia se ejecutó, complete serverName en operacionEnCurso con su @@SERVERNAME o recupere manualmente, y repita con -RecoverOnly."
         }
+        $sameInstance = $opServerName.Equals([string]$curInfo.ServerName, [System.StringComparison]::OrdinalIgnoreCase)
         if (-not $sameInstance) {
             throw "La operación pendiente ($($op.tipo), fase '$($op.fase)') se ejecutó contra la instancia SQL '$($op.servidorSql)' ($opServerName) y ahora se indicó -ServerInstance '$ServerInstance' ($($curInfo.ServerName)). No se recupera contra otra instancia: se conserva en estado\instalacion.json. Repita -RecoverOnly con -ServerInstance '$($op.servidorSql)'."
         }
@@ -1527,59 +1567,74 @@ function Invoke-GymInstallMain {
             try {
                 Save-OperationPhase -State $state -StatePath $statePath -Phase "migrando"
                 if ([bool]$op.baseNueva) {
-                    # CREATE DATABASE explícito (sin IF): falla si otra sesión la creó entretanto, y la identidad de la base
-                    # creada se registra en el journal para que la compensación elimine SOLO esa base.
-                    $createDbTarget = "[$($script:DatabaseName)]"
+                    # La base se crea con un NOMBRE TEMPORAL ÚNICO (GUID) y un MARCADOR propio dentro de ella (propiedad
+                    # extendida con el GUID de esta operación). La identidad se lee por ese nombre único en el mismo lote, se
+                    # registra en el journal y solo después se renombra al nombre final si este no existe. La compensación solo
+                    # elimina una base que lleve el marcador de esta operación y la identidad registrada.
+                    $dbn = $script:DatabaseName
+                    $tmpName = "$($dbn)_crea_" + [Guid]::NewGuid().ToString("N")
+                    $markerGuid = [Guid]::NewGuid().ToString("D")
+                    $createDbTarget = "[$tmpName]"
                     if (-not [string]::IsNullOrWhiteSpace($DataDirectory)) {
                         if ($DataDirectory -match "'") { throw "La ruta -DataDirectory ('$DataDirectory') no puede contener comillas simples." }
                         if (-not (Test-Path -LiteralPath $DataDirectory)) { New-Item -ItemType Directory -Path $DataDirectory -Force | Out-Null }
                         $resolvedDataDir = (Resolve-Path -LiteralPath $DataDirectory).Path
-                        $mdfPath = Join-Path $resolvedDataDir "$($script:DatabaseName).mdf"
-                        $ldfPath = Join-Path $resolvedDataDir "$($script:DatabaseName)_log.ldf"
-                        Write-Host "  Creando archivos físicos de [$($script:DatabaseName)] en $resolvedDataDir..."
-                        $createDbTarget = "[$($script:DatabaseName)] ON (NAME = N'$($script:DatabaseName)', FILENAME = N'$mdfPath') LOG ON (NAME = N'$($script:DatabaseName)_log', FILENAME = N'$ldfPath')"
+                        $mdfPath = Join-Path $resolvedDataDir "$dbn.mdf"
+                        $ldfPath = Join-Path $resolvedDataDir "$($dbn)_log.ldf"
+                        Write-Host "  Creando archivos físicos de [$dbn] en $resolvedDataDir..."
+                        $createDbTarget = "[$tmpName] ON (NAME = N'$dbn', FILENAME = N'$mdfPath') LOG ON (NAME = N'$($dbn)_log', FILENAME = N'$ldfPath')"
                     }
-                    # La identidad se lee en el MISMO lote y conexión, justo tras el CREATE, por database_id y con create_date
-                    # posterior al inicio del lote: no puede registrarse la de una base sustituida entre dos conexiones.
-                    $dbn = $script:DatabaseName
+                    $op["creacionBase"] = "iniciada"
+                    $op["baseNombreTemporal"] = $tmpName
+                    $op["baseMarcador"] = $markerGuid
+                    Save-JsonFile -Path $statePath -Object $state
                     $createDbQuery = @"
 SET NOCOUNT ON;
-DECLARE @inicio DATETIME = DATEADD(SECOND, -1, GETDATE());
 CREATE DATABASE $createDbTarget;
-DECLARE @id INT = DB_ID(N'$dbn');
+EXEC [$tmpName].sys.sp_addextendedproperty @name = N'GymInstalacionOperacion', @value = N'$markerGuid';
+DECLARE @id INT = DB_ID(N'$tmpName');
 DECLARE @fg NVARCHAR(64), @dg NVARCHAR(64), @cd DATETIME;
 SELECT @fg = LOWER(CAST(rs.family_guid AS NVARCHAR(64))), @dg = LOWER(CAST(rs.database_guid AS NVARCHAR(64))), @cd = d.create_date
 FROM sys.databases d JOIN sys.database_recovery_status rs ON rs.database_id = d.database_id WHERE d.database_id = @id;
-IF @id IS NULL OR @fg IS NULL OR @dg IS NULL OR @cd IS NULL OR @cd < @inicio
-    THROW 51012, N'No se pudo leer en el mismo lote la identidad de la base recién creada (o su create_date es anterior al CREATE).', 1;
+IF @id IS NULL OR @fg IS NULL OR @dg IS NULL OR @cd IS NULL
+    THROW 51012, N'No se pudo leer la identidad de la base temporal recién creada.', 1;
 PRINT N'GYM_CREATED_DB=' + @fg + N'|' + @dg + N'|' + CONVERT(NVARCHAR(30), @cd, 126);
 "@
-                    $op["creacionBase"] = "iniciada"
-                    Save-JsonFile -Path $statePath -Object $state
-                    try {
-                        $createOut = Invoke-GymSqlcmd -SqlcmdExe $script:SqlcmdExe -ServerInstance $ServerInstance -Database "master" -Query $createDbQuery -Description "Creación de la base [$($script:DatabaseName)]"
-                    } catch {
-                        $createErr = $_.Exception.Message
-                        if (($createErr -match '\b1801\b') -or ($createErr -match '(?i)already exists|ya existe')) {
-                            # Otra sesión creó la base entre la comprobación y el CREATE: no es de esta operación.
-                            $op["creacionBase"] = "rechazada_existente"
-                            Save-JsonFile -Path $statePath -Object $state
-                        }
-                        throw
-                    }
-                    $identLine = @($createOut) | Where-Object { $_ -match '^\s*GYM_CREATED_DB=([0-9a-f\-]{36})\|([0-9a-f\-]{36})\|(\S+)\s*$' } | Select-Object -Last 1
+                    $identRx = '^\s*GYM_CREATED_DB=([0-9a-f\-]{36})\|([0-9a-f\-]{36})\|(\S+)\s*$'
+                    $createOut = Invoke-GymSqlcmd -SqlcmdExe $script:SqlcmdExe -ServerInstance $ServerInstance -Database "master" -Query $createDbQuery -Description "Creación de la base temporal [$tmpName]"
+                    $identLine = @($createOut) | Where-Object { $_ -match $identRx } | Select-Object -Last 1
                     if (-not $identLine) { throw "La creación de la base no devolvió su identidad (GYM_CREATED_DB) en el mismo lote." }
-                    $identMatch = [regex]::Match($identLine, '^\s*GYM_CREATED_DB=([0-9a-f\-]{36})\|([0-9a-f\-]{36})\|(\S+)\s*$')
+                    $identMatch = [regex]::Match($identLine, $identRx)
                     $ident = [ordered]@{}
                     $ident["familyGuid"] = $identMatch.Groups[1].Value
                     $ident["databaseGuid"] = $identMatch.Groups[2].Value
                     $ident["createDate"] = $identMatch.Groups[3].Value
-                    $ident["origen"] = "mismo_lote_create"
+                    $ident["nombre"] = $tmpName
+                    $ident["origen"] = "nombre_temporal_unico"
                     $ident["creadaUtc"] = Get-UtcStamp
                     $op["baseCreadaIdentidad"] = $ident
+                    $op["creacionBase"] = "creada_temporal"
+                    Save-JsonFile -Path $statePath -Object $state
+                    Invoke-TestCrashPoint "base_temporal"
+                    # Renombrado al nombre final SOLO si no existe; create_date se relee por database_id (no por nombre).
+                    $renameQuery = @"
+SET NOCOUNT ON;
+DECLARE @id INT = DB_ID(N'$tmpName');
+IF @id IS NULL THROW 51013, N'La base temporal creada por esta operación ya no existe.', 1;
+IF DB_ID(N'$dbn') IS NOT NULL THROW 51014, N'Ya existe una base con el nombre final; no se renombra la base temporal de esta operación.', 1;
+ALTER DATABASE [$tmpName] MODIFY NAME = [$dbn];
+DECLARE @cd DATETIME = (SELECT create_date FROM sys.databases WHERE database_id = @id AND name = N'$dbn');
+IF @cd IS NULL THROW 51015, N'No se pudo confirmar el renombrado de la base temporal.', 1;
+PRINT N'GYM_RENAMED_DB=' + CONVERT(NVARCHAR(30), @cd, 126);
+"@
+                    $renOut = Invoke-GymSqlcmd -SqlcmdExe $script:SqlcmdExe -ServerInstance $ServerInstance -Database "master" -Query $renameQuery -Description "Renombrado de la base temporal a [$dbn]"
+                    $renLine = @($renOut) | Where-Object { $_ -match '^\s*GYM_RENAMED_DB=(\S+)\s*$' } | Select-Object -Last 1
+                    if (-not $renLine) { throw "El renombrado de la base temporal no se confirmó (GYM_RENAMED_DB)." }
+                    $ident["createDate"] = [regex]::Match($renLine, '^\s*GYM_RENAMED_DB=(\S+)\s*$').Groups[1].Value
+                    $ident["nombre"] = $dbn
                     $op["creacionBase"] = "hecha"
                     Save-JsonFile -Path $statePath -Object $state
-                    Write-Host "  [journal] Base creada por esta operación registrada (family_guid $($ident.familyGuid))." -ForegroundColor DarkCyan
+                    Write-Host "  [journal] Base creada por esta operación registrada (family_guid $($ident.familyGuid); marcador $markerGuid)." -ForegroundColor DarkCyan
                     Invoke-TestCrashPoint "base_creada"
                     Write-Host "  Creando esquema desde database\SistemaGimnasio.sql..."
                     [void](Invoke-GymSqlcmd -SqlcmdExe $script:SqlcmdExe -ServerInstance $ServerInstance -Database "master" -InputFile (Join-Path $packageRoot "database\SistemaGimnasio.sql") -Description "Creación de esquema inicial")
