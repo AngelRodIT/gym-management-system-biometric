@@ -236,6 +236,19 @@ try {
         ($leastPrivText -match 'DENY\s+UPDATE,\s*DELETE\s+ON\s+dbo\.ReferenciasCobroEmitidas\s+TO\s+\[rl_GymAppRuntime\]')
     ) "Titularidad de referencias emitidas en 007, SistemaGimnasio.sql y Configure-SqlLeastPrivilege.sql"
 
+    Assert-Check "Migración 007 refuerza la titularidad en servidor: UNIQUE (referencia, socio), FK compuesta y CK de socio en ReferenciasCobroAnuladas, con backfill (#43 r1)" (
+        ($mig007Text -match 'UX_ReferenciasCobroEmitidas_ReferenciaMiembro\s+UNIQUE\s*\(\s*ReferenciaOperacion\s*,\s*IdMiembro\s*\)') -and
+        ($mig007Text -match 'FK_ReferenciaAnulada_Emision\s+FOREIGN\s+KEY\s*\(\s*ReferenciaOperacion\s*,\s*IdMiembro\s*\)\s*REFERENCES\s+dbo\.ReferenciasCobroEmitidas\s*\(\s*ReferenciaOperacion\s*,\s*IdMiembro\s*\)') -and
+        ($mig007Text -match 'CK_ReferenciasCobroAnuladas_IdMiembroAlta\s+CHECK\s*\(\s*IdMiembro\s+IS\s+NOT\s+NULL') -and
+        ($mig007Text -match 'INSERT\s+INTO\s+dbo\.ReferenciasCobroEmitidas[\s\S]{0,200}FROM\s+dbo\.ReferenciasCobroAnuladas') -and
+        ($mig007Text -match 'is_disabled\s*=\s*1') -and
+        ($schemaText -match 'UX_ReferenciasCobroEmitidas_ReferenciaMiembro\s+UNIQUE\s*\(\s*ReferenciaOperacion\s*,\s*IdMiembro\s*\)') -and
+        ($schemaText -match 'FK_ReferenciaAnulada_Emision\s+FOREIGN\s+KEY\s*\(\s*ReferenciaOperacion\s*,\s*IdMiembro\s*\)') -and
+        ($schemaText -match 'CK_ReferenciasCobroAnuladas_IdMiembroAlta') -and
+        ($miembrosConnText -match 'class\s+EsquemaIncompletoException') -and
+        ($miembrosConnText -match '!TieneEsquemaTitularidadReferencias\(conn,\s*transaccion\)\)\s*\{\s*throw\s+new\s+EsquemaIncompletoException')
+    ) "007 y SistemaGimnasio.sql vinculan cada anulación a su emisión; AnularReferenciaPendiente falla cerrado sin la 007"
+
     Assert-Check "PagoButWindow protege todos los manejadores async void y vincula referencia antes del cobro (#43)" (
         ($pagoButCsText -match 'btnVerificarCobro_Click[\s\S]{0,200}try[\s\S]{0,200}EjecutarVerificacionCobroAsync[\s\S]{0,200}catch\s*\(\s*Exception\s+ex\s*\)[\s\S]{0,120}ManejarErrorInesperadoAsync') -and
         ($pagoButCsText -match 'btnAnularPendiente_Click[\s\S]{0,200}try[\s\S]{0,200}EjecutarAnulacionPendienteAsync[\s\S]{0,200}catch\s*\(\s*Exception\s+ex\s*\)[\s\S]{0,120}ManejarErrorInesperadoAsync') -and
@@ -907,6 +920,81 @@ namespace Gym_System.Tests
                 MedioPagoCatalogo.RestablecerPorDefecto();
                 RegistroReferenciasCobroPendientes.Aplicacion.LimpiarTodo();
                 SesionOperador.Cerrar();
+                SesionOperador.RestablecerRelojPorDefecto();
+                Autorizacion.RestablecerValidadorPorDefecto();
+            }
+
+            return resultados;
+        }
+
+        /// <summary>
+        /// Bloqueante #1 (ronda 1 de #43): base con la 005 actual aplicada pero SIN la 007 (actualización parcial).
+        /// Sin dbo.ReferenciasCobroEmitidas no puede validarse la titularidad, así que la anulación debe fallar
+        /// con EsquemaIncompletoException sin escribir anulaciones ni auditoría (antes del arreglo se insertaba).
+        /// </summary>
+        public static List<ComprobanteTestResultado> EjecutarPruebasEsquemaSin007(
+            string adminConnectionString,
+            string runtimeConnectionString,
+            long operadorId,
+            long idSocioA,
+            long idSocioB)
+        {
+            List<ComprobanteTestResultado> resultados = new List<ComprobanteTestResultado>();
+            DateTime relojUtc = new DateTime(2026, 8, 10, 16, 0, 0, DateTimeKind.Utc);
+            SesionOperador.ConfigurarRelojUtc(() => relojUtc);
+            Autorizacion.ConfigurarValidadorOperador(id =>
+                new OperadorResumen(id, "recep.upg005", "Recepcion Upgrade 005", RolOperador.Recepcion, true, false, relojUtc));
+            OperadorAutenticado op = new OperadorAutenticado(
+                operadorId, "recep.upg005", "Recepcion Upgrade 005", RolOperador.Recepcion, relojUtc);
+
+            try
+            {
+                using (SesionOperador.UsarContextoTemporal(op, relojUtc))
+                {
+                    Ejecutar(resultados, "SQL Bloqueante #1 (#43 r1): con 005 sin 007, AnularReferenciaPendiente falla con EsquemaIncompletoException (ni el titular ni otro socio anulan) sin escribir anulación ni auditoría", () =>
+                    {
+                        Miembro_Conexion miembros = new Miembro_Conexion(runtimeConnectionString);
+                        long anuladasAntes;
+                        long auditAntes;
+                        using (SqlConnection conn = new SqlConnection(adminConnectionString))
+                        {
+                            conn.Open();
+                            if (EjecutarEscalarLong(conn, "SELECT CASE WHEN OBJECT_ID(N'dbo.ReferenciasCobroAnuladas', N'U') IS NOT NULL AND OBJECT_ID(N'dbo.ReferenciasCobroEmitidas', N'U') IS NULL THEN 1 ELSE 0 END;") != 1)
+                            {
+                                throw new Exception("Fixture inválida: se esperaba la 005 aplicada sin la 007.");
+                            }
+
+                            anuladasAntes = EjecutarEscalarLong(conn, "SELECT COUNT_BIG(*) FROM dbo.ReferenciasCobroAnuladas;");
+                            auditAntes = EjecutarEscalarLong(conn, "SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'COBRO_ANULAR_REFERENCIA';");
+                        }
+
+                        string refA = "ref-sin007-a-" + Guid.NewGuid().ToString("N").Substring(0, 8);
+                        // El registro de titularidad no puede persistirse sin la 007 (el cobro sigue funcionando)
+                        miembros.RegistrarReferenciaPendiente(idSocioA, refA);
+
+                        EsquemaIncompletoException exCruzada = null;
+                        try { miembros.AnularReferenciaPendiente(idSocioB, refA, "Anulacion cruzada sin 007"); }
+                        catch (EsquemaIncompletoException ex) { exCruzada = ex; }
+                        if (exCruzada == null)
+                            throw new Exception("La anulación cruzada (socio B sobre la referencia de A) con 005 sin 007 no falló con EsquemaIncompletoException.");
+                        if (exCruzada.MigracionRequerida != "007_anulacion_titularidad.sql" || exCruzada.Message.IndexOf("007_anulacion_titularidad.sql", StringComparison.Ordinal) < 0)
+                            throw new Exception("El mensaje de esquema incompleto no indica la migración 007: " + exCruzada.Message);
+
+                        AssertLanza<EsquemaIncompletoException>(() => miembros.AnularReferenciaPendiente(idSocioA, refA, "Anulacion del titular sin 007"));
+
+                        using (SqlConnection conn = new SqlConnection(adminConnectionString))
+                        {
+                            conn.Open();
+                            long anuladasDespues = EjecutarEscalarLong(conn, "SELECT COUNT_BIG(*) FROM dbo.ReferenciasCobroAnuladas;");
+                            long auditDespues = EjecutarEscalarLong(conn, "SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'COBRO_ANULAR_REFERENCIA';");
+                            if (anuladasDespues != anuladasAntes || auditDespues != auditAntes)
+                                throw new Exception("Con esquema incompleto se escribieron anulaciones (" + anuladasAntes + "->" + anuladasDespues + ") o auditoría (" + auditAntes + "->" + auditDespues + ").");
+                        }
+                    });
+                }
+            }
+            finally
+            {
                 SesionOperador.RestablecerRelojPorDefecto();
                 Autorizacion.RestablecerValidadorPorDefecto();
             }
@@ -1917,6 +2005,27 @@ namespace Gym_System.Tests
                                     ", Mensaje=" + win.Coordinador.MensajeEstado + ").");
                             }
 
+                            // 3b) La anulación de la referencia original quedó persistida en SQL (para este socio y sin pago)
+                            using (SqlConnection connVerif = new SqlConnection(adminConnectionString))
+                            {
+                                connVerif.Open();
+                                long anulacionesRef1 = EjecutarEscalarLong(connVerif,
+                                    "SELECT COUNT_BIG(*) FROM dbo.ReferenciasCobroAnuladas WHERE ReferenciaOperacion = @Ref AND IdMiembro = @IdMiembro;",
+                                    new SqlParameter("@Ref", SqlDbType.NVarChar, 64) { Value = refWin1 },
+                                    new SqlParameter("@IdMiembro", SqlDbType.BigInt) { Value = idSocioAnticipado });
+                                long anulacionesRef1Total = EjecutarEscalarLong(connVerif,
+                                    "SELECT COUNT_BIG(*) FROM dbo.ReferenciasCobroAnuladas WHERE ReferenciaOperacion = @Ref;",
+                                    new SqlParameter("@Ref", SqlDbType.NVarChar, 64) { Value = refWin1 });
+                                long pagosRef1 = EjecutarEscalarLong(connVerif,
+                                    "SELECT COUNT_BIG(*) FROM dbo.Pagos WHERE ReferenciaOperacion = @Ref;",
+                                    new SqlParameter("@Ref", SqlDbType.NVarChar, 64) { Value = refWin1 });
+                                if (anulacionesRef1 != 1 || anulacionesRef1Total != 1 || pagosRef1 != 0)
+                                {
+                                    throw new Exception("La ventana pasó a Selección pero SQL no refleja la anulación de la referencia original " + refWin1 +
+                                        " (anulacionesSocio=" + anulacionesRef1 + ", anulacionesTotal=" + anulacionesRef1Total + ", pagos=" + pagosRef1 + ").");
+                                }
+                            }
+
                             // 4) Cobro nuevo con Tarjeta desde la misma ventana ya desbloqueada
                             List<Membresias_agregar> planesCombo = win.cmbMembresias.ItemsSource as List<Membresias_agregar>;
                             if (planesCombo == null || planesCombo.Count == 0)
@@ -2674,10 +2783,82 @@ SELECT CASE WHEN OBJECT_ID(N'dbo.ReferenciasCobroAnuladas', N'U') IS NULL
 THEN 1 ELSE 0 END;
 "@) -eq 1)
 
-                    # Ejecutar actualización con 005 actual y luego 007 (dos veces) SIN re-ejecutar Configure-SqlLeastPrivilege.sql
+                    # Ejecutar actualización con 005 actual SIN re-ejecutar Configure-SqlLeastPrivilege.sql
                     Invoke-SqlBatches -Connection $upgConn -SqlScript $mig005Text
+
+                    # Bloqueante #1 (#43 r1): actualización parcial (005 sin 007). La anulación debe fallar con
+                    # EsquemaIncompletoException, tanto la cruzada (B sobre referencia de A) como la del titular.
+                    $upgSocioB = [long](Invoke-SqlScalar -Connection $upgConn -Sql "INSERT INTO dbo.Miembros (nombre, estado, fechaRegistro) OUTPUT INSERTED.id VALUES (N'Socio B Upgrade 005', N'Sin Membresía', '2026-01-02');")
+                    $sin007Results = @()
+                    if ($null -ne $compiledAssembly) {
+                        $upgEffectiveRuntimeCs = if ($isIntegratedOnly) { $upgrade005DbBuilder.ConnectionString } else { $upgrade005RuntimeDbBuilder.ConnectionString }
+                        $runnerSin007 = $compiledAssembly.GetType("Gym_System.Tests.ComprobantesSuiteRunner")
+                        $sin007Results = @($runnerSin007.GetMethod("EjecutarPruebasEsquemaSin007").Invoke($null, @(
+                            $upgrade005DbBuilder.ConnectionString,
+                            $upgEffectiveRuntimeCs,
+                            [long]$upgOpId,
+                            [long]1,
+                            [long]$upgSocioB
+                        )))
+                        foreach ($r in $sin007Results) {
+                            Assert-Check $r.Nombre ([bool]$r.Exito) $r.Detalle
+                        }
+                    }
+                    Assert-Check "SQL Bloqueante #1 (#43 r1): la prueba C# sobre base 005 sin 007 se ejecutó" ($sin007Results.Count -ge 1) `
+                        "Casos ejecutados sobre 005 sin 007: $($sin007Results.Count)"
+
+                    # Anulaciones creadas por la 005 antes de la 007 (como las insertaba la aplicación anterior),
+                    # incluida una histórica sin socio (IdMiembro NULL)
+                    [void](Invoke-SqlScalar -Connection $upgConn -Sql @"
+INSERT INTO dbo.ReferenciasCobroAnuladas (ReferenciaOperacion, IdMiembro, Motivo, OperadorId, OperadorUsuario)
+VALUES (N'ref-upg005-anul-pre', 1, N'Anulada antes de 007', $upgOpId, N'recep.upg005'),
+       (N'ref-upg005-anul-null', NULL, N'Anulada sin socio antes de 007', $upgOpId, N'recep.upg005');
+"@)
+
+                    # Aplicar 007 (dos veces)
                     Invoke-SqlBatches -Connection $upgConn -SqlScript $mig007Text
                     Invoke-SqlBatches -Connection $upgConn -SqlScript $mig007Text
+
+                    $backfillOk = ([int](Invoke-SqlScalar -Connection $upgConn -Sql @"
+SELECT CASE WHEN (SELECT COUNT(*) FROM dbo.ReferenciasCobroEmitidas WHERE ReferenciaOperacion = N'ref-upg005-anul-pre' AND IdMiembro = 1 AND OperadorUsuario = N'recep.upg005') = 1
+    AND NOT EXISTS (SELECT 1 FROM dbo.ReferenciasCobroEmitidas WHERE ReferenciaOperacion = N'ref-upg005-anul-null')
+    AND (SELECT COUNT(*) FROM dbo.ReferenciasCobroAnuladas) = 2
+    AND EXISTS (SELECT 1 FROM sys.key_constraints WHERE name = N'UX_ReferenciasCobroEmitidas_ReferenciaMiembro' AND parent_object_id = OBJECT_ID(N'dbo.ReferenciasCobroEmitidas') AND type = 'UQ')
+    AND EXISTS (SELECT 1 FROM sys.foreign_keys WHERE name = N'FK_ReferenciaAnulada_Emision' AND parent_object_id = OBJECT_ID(N'dbo.ReferenciasCobroAnuladas') AND referenced_object_id = OBJECT_ID(N'dbo.ReferenciasCobroEmitidas') AND is_disabled = 0 AND is_not_trusted = 0)
+    AND (SELECT COUNT(*) FROM sys.foreign_key_columns fkc JOIN sys.foreign_keys fk ON fk.object_id = fkc.constraint_object_id WHERE fk.name = N'FK_ReferenciaAnulada_Emision') = 2
+    AND EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = N'CK_ReferenciasCobroAnuladas_IdMiembroAlta' AND is_disabled = 0 AND is_not_trusted = 1)
+THEN 1 ELSE 0 END;
+"@) -eq 1)
+                    Assert-Check "SQL Bloqueante #2 (#43 r1): 007 completa la emisión de anulaciones previas (backfill) y crea FK compuesta confiable; la histórica sin socio queda exenta (CK WITH NOCHECK)" $backfillOk `
+                        "ref-upg005-anul-pre -> emisión socio 1; ref-upg005-anul-null sin emisión; FK_ReferenciaAnulada_Emision (2 columnas, trusted) y CK_ReferenciasCobroAnuladas_IdMiembroAlta"
+
+                    # 007 aplicada sobre una 007 anterior (sin clave compuesta, FK ni CK) que dejó pasar una anulación cruzada
+                    # por INSERT directo (referencia emitida a 1 anulada para B) y otra anulación sin emisión.
+                    [void](Invoke-SqlScalar -Connection $upgConn -Sql @"
+ALTER TABLE dbo.ReferenciasCobroAnuladas DROP CONSTRAINT FK_ReferenciaAnulada_Emision;
+ALTER TABLE dbo.ReferenciasCobroAnuladas DROP CONSTRAINT CK_ReferenciasCobroAnuladas_IdMiembroAlta;
+ALTER TABLE dbo.ReferenciasCobroEmitidas DROP CONSTRAINT UX_ReferenciasCobroEmitidas_ReferenciaMiembro;
+INSERT INTO dbo.ReferenciasCobroEmitidas (ReferenciaOperacion, IdMiembro, OperadorId, OperadorUsuario)
+VALUES (N'ref-upg007-cruzada', 1, $upgOpId, N'recep.upg005');
+INSERT INTO dbo.ReferenciasCobroAnuladas (ReferenciaOperacion, IdMiembro, Motivo, OperadorId, OperadorUsuario)
+VALUES (N'ref-upg007-cruzada', $upgSocioB, N'Cruzada con 007 anterior', $upgOpId, N'recep.upg005'),
+       (N'ref-upg007-sinemision', 1, N'Sin emision con 007 anterior', $upgOpId, N'recep.upg005');
+"@)
+                    $prev007Ok = ([int](Invoke-SqlScalar -Connection $upgConn -Sql "SELECT CASE WHEN OBJECT_ID(N'FK_ReferenciaAnulada_Emision', N'F') IS NULL AND OBJECT_ID(N'UX_ReferenciasCobroEmitidas_ReferenciaMiembro', N'UQ') IS NULL THEN 1 ELSE 0 END;") -eq 1)
+                    Invoke-SqlBatches -Connection $upgConn -SqlScript $mig007Text
+                    Invoke-SqlBatches -Connection $upgConn -SqlScript $mig007Text
+                    $prev007Ok = $prev007Ok -and ([int](Invoke-SqlScalar -Connection $upgConn -Sql @"
+SELECT CASE WHEN (SELECT COUNT(*) FROM dbo.ReferenciasCobroEmitidas WHERE ReferenciaOperacion = N'ref-upg007-sinemision' AND IdMiembro = 1) = 1
+    AND (SELECT COUNT(*) FROM dbo.ReferenciasCobroEmitidas WHERE ReferenciaOperacion = N'ref-upg007-cruzada') = 1
+    AND (SELECT IdMiembro FROM dbo.ReferenciasCobroEmitidas WHERE ReferenciaOperacion = N'ref-upg007-cruzada') = 1
+    AND (SELECT COUNT(*) FROM dbo.ReferenciasCobroAnuladas) = 4
+    AND EXISTS (SELECT 1 FROM sys.key_constraints WHERE name = N'UX_ReferenciasCobroEmitidas_ReferenciaMiembro' AND type = 'UQ')
+    AND EXISTS (SELECT 1 FROM sys.foreign_keys WHERE name = N'FK_ReferenciaAnulada_Emision' AND is_disabled = 0 AND is_not_trusted = 1)
+    AND EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = N'CK_ReferenciasCobroAnuladas_IdMiembroAlta' AND is_disabled = 0)
+THEN 1 ELSE 0 END;
+"@) -eq 1)
+                    Assert-Check "SQL Bloqueante #2 (#43 r1): 007 sobre una 007 anterior es idempotente, completa emisiones faltantes y exenta (WITH NOCHECK) solo la anulación cruzada histórica" $prev007Ok `
+                        "Emisión de ref-upg007-cruzada conserva su titular (1); FK_ReferenciaAnulada_Emision activa y no confiable solo por la fila histórica"
 
                     $postUpgSchemaOk = ([int](Invoke-SqlScalar -Connection $upgConn -Sql @"
 SELECT CASE WHEN OBJECT_ID(N'dbo.ReferenciasCobroAnuladas', N'U') IS NOT NULL
@@ -2700,9 +2881,13 @@ IF EXISTS (SELECT 1 FROM dbo.ReferenciasCobroEmitidas WHERE ReferenciaOperacion 
 BEGIN TRY UPDATE dbo.ReferenciasCobroEmitidas SET IdMiembro = 2; END TRY BEGIN CATCH IF ERROR_NUMBER() = 229 SET @Ok += 1; END CATCH;
 BEGIN TRY DELETE FROM dbo.ReferenciasCobroEmitidas; END TRY BEGIN CATCH IF ERROR_NUMBER() = 229 SET @Ok += 1; END CATCH;
 
+BEGIN TRY
+    INSERT INTO dbo.ReferenciasCobroAnuladas (ReferenciaOperacion, IdMiembro, Motivo, OperadorId, OperadorUsuario)
+    VALUES (N'ref-upg-rt-001', $upgSocioB, N'Cruzada tras upgrade', @IdOp, N'recep.upg005');
+END TRY BEGIN CATCH IF ERROR_NUMBER() = 547 SET @Ok += 1; END CATCH;
 INSERT INTO dbo.ReferenciasCobroAnuladas (ReferenciaOperacion, IdMiembro, Motivo, OperadorId, OperadorUsuario)
 VALUES (N'ref-upg-rt-001', 1, N'Upgrade 005 verificado', @IdOp, N'recep.upg005');
-IF EXISTS (SELECT 1 FROM dbo.ReferenciasCobroAnuladas WHERE ReferenciaOperacion = N'ref-upg-rt-001') SET @Ok += 1;
+IF EXISTS (SELECT 1 FROM dbo.ReferenciasCobroAnuladas WHERE ReferenciaOperacion = N'ref-upg-rt-001' AND IdMiembro = 1) SET @Ok += 1;
 BEGIN TRY UPDATE dbo.ReferenciasCobroAnuladas SET Motivo = N'alterado'; END TRY BEGIN CATCH IF ERROR_NUMBER() = 229 SET @Ok += 1; END CATCH;
 BEGIN TRY DELETE FROM dbo.ReferenciasCobroAnuladas; END TRY BEGIN CATCH IF ERROR_NUMBER() = 229 SET @Ok += 1; END CATCH;
 SELECT @Ok;
@@ -2712,17 +2897,17 @@ SELECT @Ok;
                         $upgRtConn = New-Object System.Data.SqlClient.SqlConnection($upgrade005RuntimeDbBuilder.ConnectionString)
                         $upgRtConn.Open()
                         try {
-                            $upgPermOk = ([int](Invoke-SqlScalar -Connection $upgRtConn -Sql $upgPermSql) -eq 6)
+                            $upgPermOk = ([int](Invoke-SqlScalar -Connection $upgRtConn -Sql $upgPermSql) -eq 7)
                         } finally {
                             $upgRtConn.Close()
                             $upgRtConn.Dispose()
                         }
                     } else {
-                        $upgPermOk = ([int](Invoke-SqlScalar -Connection $upgConn -Sql "EXECUTE AS USER = N'$runtimeLogin';`n$upgPermSql`nREVERT;") -eq 6)
+                        $upgPermOk = ([int](Invoke-SqlScalar -Connection $upgConn -Sql "EXECUTE AS USER = N'$runtimeLogin';`n$upgPermSql`nREVERT;") -eq 7)
                     }
 
                     Assert-Check "SQL Menor #2 (#43): actualización desde 005 anterior (sin ReferenciasCobroAnuladas) con comprobantes emitidos y rl_GymAppRuntime ya configurado" ($preUpgOk -and $postUpgSchemaOk -and $upgPermOk) `
-                        "pre=$preUpgOk, postSchemaYComprobantes=$postUpgSchemaOk, permisosAutomaticosRlGymAppRuntime=$upgPermOk (6/6 sin re-ejecutar Configure-SqlLeastPrivilege)"
+                        "pre=$preUpgOk, postSchemaYComprobantes=$postUpgSchemaOk, permisosAutomaticosRlGymAppRuntime=$upgPermOk (7/7 sin re-ejecutar Configure-SqlLeastPrivilege, incluida anulación cruzada directa rechazada con 547)"
                 } finally {
                     $upgConn.Close()
                     $upgConn.Dispose()
@@ -2893,6 +3078,28 @@ BEGIN TRY
     END;
     COMMIT TRANSACTION;
 END TRY BEGIN CATCH IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION; END CATCH;
+-- Bloqueante #2 (#43 r1): INSERT directo en ReferenciasCobroAnuladas acotado por FK_ReferenciaAnulada_Emision y
+-- CK_ReferenciasCobroAnuladas_IdMiembroAlta (547): atribuir a B la referencia emitida a A, una referencia no emitida
+-- o una anulación sin socio; después, la anulación legítima de A sobre la misma referencia sí entra.
+DECLARE @IdSocioB BIGINT = (SELECT TOP 1 id FROM dbo.Miembros WHERE nombre = N'Socio Anticipado Comp');
+INSERT INTO dbo.ReferenciasCobroEmitidas (ReferenciaOperacion, IdMiembro, OperadorId, OperadorUsuario)
+VALUES (N'ref-anul-perm-002', @IdSocio, @IdOp, N'recep.sql.comp');
+BEGIN TRY
+    INSERT INTO dbo.ReferenciasCobroAnuladas (ReferenciaOperacion, IdMiembro, Motivo, OperadorId, OperadorUsuario)
+    VALUES (N'ref-anul-perm-002', @IdSocioB, N'Cruzada directa', @IdOp, N'recep.sql.comp');
+END TRY BEGIN CATCH IF ERROR_NUMBER() = 547 AND ERROR_MESSAGE() LIKE N'%FK_ReferenciaAnulada_Emision%' SET @Ok += 1; END CATCH;
+BEGIN TRY
+    INSERT INTO dbo.ReferenciasCobroAnuladas (ReferenciaOperacion, IdMiembro, Motivo, OperadorId, OperadorUsuario)
+    VALUES (N'ref-anul-perm-noemit', @IdSocioB, N'Referencia no emitida', @IdOp, N'recep.sql.comp');
+END TRY BEGIN CATCH IF ERROR_NUMBER() = 547 AND ERROR_MESSAGE() LIKE N'%FK_ReferenciaAnulada_Emision%' SET @Ok += 1; END CATCH;
+BEGIN TRY
+    INSERT INTO dbo.ReferenciasCobroAnuladas (ReferenciaOperacion, IdMiembro, Motivo, OperadorId, OperadorUsuario)
+    VALUES (N'ref-anul-perm-002', NULL, N'Sin socio', @IdOp, N'recep.sql.comp');
+END TRY BEGIN CATCH IF ERROR_NUMBER() = 547 AND ERROR_MESSAGE() LIKE N'%CK_ReferenciasCobroAnuladas_IdMiembroAlta%' SET @Ok += 1; END CATCH;
+IF NOT EXISTS (SELECT 1 FROM dbo.ReferenciasCobroAnuladas WHERE ReferenciaOperacion IN (N'ref-anul-perm-002', N'ref-anul-perm-noemit')) SET @Ok += 1;
+INSERT INTO dbo.ReferenciasCobroAnuladas (ReferenciaOperacion, IdMiembro, Motivo, OperadorId, OperadorUsuario)
+VALUES (N'ref-anul-perm-002', @IdSocio, N'Anulacion legitima directa', @IdOp, N'recep.sql.comp');
+IF EXISTS (SELECT 1 FROM dbo.ReferenciasCobroAnuladas WHERE ReferenciaOperacion = N'ref-anul-perm-002' AND IdMiembro = @IdSocio) SET @Ok += 1;
 BEGIN TRY UPDATE dbo.ReferenciasCobroEmitidas SET IdMiembro = @IdSocio + 1; END TRY BEGIN CATCH IF ERROR_NUMBER() = 229 SET @Ok += 1; END CATCH;
 BEGIN TRY DELETE FROM dbo.ReferenciasCobroEmitidas; END TRY BEGIN CATCH IF ERROR_NUMBER() = 229 SET @Ok += 1; END CATCH;
 BEGIN TRY UPDATE dbo.ReferenciasCobroAnuladas SET Motivo = N'alterado'; END TRY BEGIN CATCH IF ERROR_NUMBER() = 229 SET @Ok += 1; END CATCH;
@@ -2904,23 +3111,23 @@ SELECT @Ok;
                         $rtConn2 = New-Object System.Data.SqlClient.SqlConnection($runtimeDbBuilder.ConnectionString)
                         $rtConn2.Open()
                         try {
-                            $anulPermOk = ([int](Invoke-SqlScalar -Connection $rtConn2 -Sql $anulPermSql) -eq 6)
+                            $anulPermOk = ([int](Invoke-SqlScalar -Connection $rtConn2 -Sql $anulPermSql) -eq 11)
                         } finally {
                             $rtConn2.Close()
                             $rtConn2.Dispose()
                         }
                     } else {
-                        $anulPermOk = ([int](Invoke-SqlScalar -Connection $adminConn -Sql "EXECUTE AS USER = N'$runtimeLogin';`n$anulPermSql`nREVERT;") -eq 6)
+                        $anulPermOk = ([int](Invoke-SqlScalar -Connection $adminConn -Sql "EXECUTE AS USER = N'$runtimeLogin';`n$anulPermSql`nREVERT;") -eq 11)
                     }
                     $anulPersistida = ([long](Invoke-SqlScalar -Connection $adminConn -Sql "SELECT COUNT_BIG(*) FROM dbo.ReferenciasCobroAnuladas WHERE ReferenciaOperacion = N'ref-anul-perm-001' AND Motivo = N'Prueba de permisos';") -eq 1)
                     $emitPersistida = ([long](Invoke-SqlScalar -Connection $adminConn -Sql "SELECT COUNT_BIG(*) FROM dbo.ReferenciasCobroEmitidas WHERE ReferenciaOperacion = N'ref-anul-perm-001';") -eq 1)
-                    [void](Invoke-SqlScalar -Connection $adminConn -Sql "DELETE FROM dbo.ReferenciasCobroAnuladas WHERE ReferenciaOperacion = N'ref-anul-perm-001'; DELETE FROM dbo.ReferenciasCobroEmitidas WHERE ReferenciaOperacion = N'ref-anul-perm-001';")
+                    [void](Invoke-SqlScalar -Connection $adminConn -Sql "DELETE FROM dbo.ReferenciasCobroAnuladas WHERE ReferenciaOperacion IN (N'ref-anul-perm-001', N'ref-anul-perm-002', N'ref-anul-perm-noemit'); DELETE FROM dbo.ReferenciasCobroEmitidas WHERE ReferenciaOperacion IN (N'ref-anul-perm-001', N'ref-anul-perm-002');")
 
                     $modoAuth = if ($isIntegratedOnly) { "EXECUTE AS USER [$runtimeLogin] (LocalDB/Windows Auth)" } else { "login SQL dedicado [$runtimeLogin]" }
                     Assert-Check "SQL: rl_GymAppRuntime aplica DENY UPDATE/DELETE (229), exige MedioPago+OperadorId en nuevos pagos (547) y emite folio" $permCheckOk `
                         "Verificado con ${modoAuth}: 7/7 guardrails de permisos y CK_Pagos_Comprobante_Obligatorio cumplidos"
-                    Assert-Check "SQL: rl_GymAppRuntime puede emitir/anular referencias (UPDLOCK/HOLDLOCK + INSERT) y no puede modificarlas ni borrarlas (229)" ($anulPermOk -and $anulPersistida -and $emitPersistida) `
-                        "Verificado con ${modoAuth}: emitida=$emitPersistida, anulada=$anulPersistida, 6/6 esperado=$anulPermOk"
+                    Assert-Check "SQL: rl_GymAppRuntime puede emitir/anular referencias (UPDLOCK/HOLDLOCK + INSERT), no puede modificarlas ni borrarlas (229) y su INSERT directo que atribuye a B la referencia de A falla (547, #43 r1)" ($anulPermOk -and $anulPersistida -and $emitPersistida) `
+                        "Verificado con ${modoAuth}: emitida=$emitPersistida, anulada=$anulPersistida, 11/11 esperado (cruzada/no emitida/sin socio rechazadas con 547)=$anulPermOk"
                 } finally {
                     $adminConn.Close()
                     $adminConn.Dispose()

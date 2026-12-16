@@ -15,7 +15,8 @@
  - Impide DELETE sobre dbo.Operadores y dbo.Membresias (retiro lógico y cuentas).
  - dbo.Asistencias (migración 004) es append-only: SELECT/INSERT y DENY UPDATE, DELETE.
  - dbo.Pagos (incluye medio de pago y comprobante interno de migración 005) es append-only: SELECT/INSERT y DENY UPDATE, DELETE.
- - dbo.ReferenciasCobroAnuladas (migración 005) es append-only: SELECT/INSERT y DENY UPDATE, DELETE.
+ - dbo.ReferenciasCobroAnuladas (migración 005) es append-only: SELECT/INSERT y DENY UPDATE, DELETE;
+   su INSERT directo queda acotado en servidor por FK_ReferenciaAnulada_Emision (migración 007).
  - dbo.ReferenciasCobroEmitidas (migración 007) es append-only: SELECT/INSERT y DENY UPDATE, DELETE.
  - Retira db_owner / db_datawriter genéricos si el usuario los tenía y deniega DDL.
  - La cuenta Windows del puesto de recepción NO debe recibir login directo a SQL

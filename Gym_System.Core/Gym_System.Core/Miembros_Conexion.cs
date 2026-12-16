@@ -113,6 +113,22 @@ namespace Gym_System.Core
         }
     }
 
+    /// <summary>
+    /// La base de datos no tiene completo el esquema que exige la operación (por ejemplo, una actualización
+    /// parcial con la migración 005 aplicada pero sin la 007 de titularidad de referencias). La operación se
+    /// rechaza sin escribir nada en lugar de continuar sin la validación de titularidad.
+    /// </summary>
+    public sealed class EsquemaIncompletoException : InvalidOperationException
+    {
+        public string MigracionRequerida { get; }
+
+        public EsquemaIncompletoException(string migracionRequerida, string message)
+            : base(message)
+        {
+            MigracionRequerida = migracionRequerida;
+        }
+    }
+
     public enum EstadoAnulacionReferencia
     {
         /// <summary>La referencia quedó anulada en esta operación.</summary>
@@ -3074,6 +3090,17 @@ namespace Gym_System.Core
                                 "La base de datos requiere aplicar database/migrations/005_comprobantes.sql (dbo.ReferenciasCobroAnuladas) para anular cobros pendientes.");
                         }
 
+                        // Sin el esquema de titularidad (migración 007) no hay forma de comprobar en el servidor que la
+                        // referencia pertenece a este socio: fallar cerrado en lugar de permitir anulaciones cruzadas
+                        // en una actualización parcial (005 aplicada sin 007).
+                        if (!TieneEsquemaTitularidadReferencias(conn, transaccion))
+                        {
+                            throw new EsquemaIncompletoException(
+                                "007_anulacion_titularidad.sql",
+                                "Esquema incompleto: la base de datos no tiene dbo.ReferenciasCobroEmitidas (titularidad de referencias de cobro). " +
+                                "Aplica database/migrations/007_anulacion_titularidad.sql antes de anular cobros pendientes; no se anuló nada.");
+                        }
+
                         // 1. Serializar con cualquier cobro del mismo socio (RegistrarPago toma el mismo UPDLOCK)
                         bool miembroExiste;
                         using (SqlCommand cmdLock = new SqlCommand("SELECT id FROM dbo.Miembros WITH (UPDLOCK, ROWLOCK) WHERE id = @IdMiembro;", conn, transaccion))
@@ -3142,25 +3169,23 @@ namespace Gym_System.Core
                             return ResultadoAnulacionReferencia.Crear(EstadoAnulacionReferencia.YaAnulada, referencia, idAnulacionPrevia, null);
                         }
 
-                        // 4. Titularidad en servidor (migración 007): rechazar anulaciones cruzadas o sin titularidad
-                        if (TieneEsquemaTitularidadReferencias(conn, transaccion))
+                        // 4. Titularidad en servidor (migración 007, obligatoria): rechazar anulaciones cruzadas o sin
+                        //    titularidad. El servidor lo refuerza con FK_ReferenciaAnulada_Emision (referencia + socio).
+                        long? socioEmitido = LeerSocioReferenciaEmitida(conn, transaccion, referencia, conBloqueoActualizacion: false);
+                        if (!socioEmitido.HasValue)
                         {
-                            long? socioEmitido = LeerSocioReferenciaEmitida(conn, transaccion, referencia, conBloqueoActualizacion: false);
-                            if (!socioEmitido.HasValue)
-                            {
-                                transaccion.Rollback();
-                                throw new ConflictoReferenciaOperacionException(
-                                    referencia,
-                                    "La referencia de operación no está vinculada a este socio en el servidor y no puede anularse.");
-                            }
+                            transaccion.Rollback();
+                            throw new ConflictoReferenciaOperacionException(
+                                referencia,
+                                "La referencia de operación no está vinculada a este socio en el servidor y no puede anularse.");
+                        }
 
-                            if (socioEmitido.Value != idMiembro)
-                            {
-                                transaccion.Rollback();
-                                throw new ConflictoReferenciaOperacionException(
-                                    referencia,
-                                    "La referencia de operación pertenece a otro socio; no se anuló.");
-                            }
+                        if (socioEmitido.Value != idMiembro)
+                        {
+                            transaccion.Rollback();
+                            throw new ConflictoReferenciaOperacionException(
+                                referencia,
+                                "La referencia de operación pertenece a otro socio; no se anuló.");
                         }
 
                         // 5. Registrar la anulación y su auditoría en la misma transacción
