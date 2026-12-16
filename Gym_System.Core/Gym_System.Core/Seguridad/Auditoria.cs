@@ -22,6 +22,7 @@ namespace Gym_System.Core
     public static class OperacionAuditoria
     {
         public const string CobroPlan = "COBRO_PLAN";
+        public const string CobroAnularReferencia = "COBRO_ANULAR_REFERENCIA";
         public const string CobroVisita = "COBRO_VISITA";
         public const string PlanCrear = "PLAN_CREAR";
         public const string PlanEditar = "PLAN_EDITAR";
