@@ -143,6 +143,56 @@ namespace Gym_System.Core
             return ex.Number == 208;
         }
 
+        private static byte[] TokenSesionActual()
+        {
+            OperadorAutenticado actual = SesionOperador.Actual;
+            return actual != null && actual.TieneSesionServidor ? actual.TokenSesionServidor : null;
+        }
+
+        private static AutorizacionException AutorizacionDesdeServidor(SqlException ex)
+        {
+            OperadorAutenticado actual = SesionOperador.Actual;
+            return new AutorizacionException(
+                ex.Message,
+                PermisoOperacion.GestionarOperadores,
+                actual != null ? actual.Rol : string.Empty,
+                actual != null ? actual.Usuario : string.Empty);
+        }
+
+        /// <summary>
+        /// Con la migración 006 el rol de la app no puede leer dbo.Operadores: la lectura pasa por
+        /// dbo.usp_Operador_ObtenerPorId con el token de la sesión (propia cuenta o admin). Devuelve false
+        /// solo si la base aún no tiene el procedimiento (2812) para usar la ruta legada.
+        /// </summary>
+        private bool TryObtenerPorIdServidor(byte[] token, long id, out OperadorResumen resumen)
+        {
+            resumen = null;
+            try
+            {
+                using (SqlConnection conn = AbrirConexion())
+                using (SqlCommand cmd = new SqlCommand("dbo.usp_Operador_ObtenerPorId", conn))
+                {
+                    cmd.CommandType = CommandType.StoredProcedure;
+                    cmd.Parameters.Add("@TokenSesion", SqlDbType.VarBinary, 32).Value = token;
+                    cmd.Parameters.Add("@OperadorId", SqlDbType.BigInt).Value = id;
+                    using (SqlDataReader reader = cmd.ExecuteReader())
+                    {
+                        resumen = reader.Read() ? MapearResumen(reader) : null;
+                    }
+                }
+
+                return true;
+            }
+            catch (SqlException ex) when (ex.Number == 2812)
+            {
+                return false;
+            }
+            catch (SqlException ex) when (ex.Number == 50081 || ex.Number == 50078)
+            {
+                throw AutorizacionDesdeServidor(ex);
+            }
+        }
+
         internal OperadorResumen ObtenerResumenPorUsuario(string usuarioNormalizado)
         {
             if (string.IsNullOrWhiteSpace(usuarioNormalizado))
@@ -294,6 +344,13 @@ namespace Gym_System.Core
                 return null;
             }
 
+            byte[] tokenServidor = TokenSesionActual();
+            OperadorResumen resumenServidor;
+            if (tokenServidor != null && TryObtenerPorIdServidor(tokenServidor, id, out resumenServidor))
+            {
+                return resumenServidor;
+            }
+
             try
             {
                 using (SqlConnection conn = AbrirConexion())
@@ -333,6 +390,37 @@ namespace Gym_System.Core
             Autorizacion.Exigir(PermisoOperacion.GestionarOperadores, "Listar cuentas de operador");
 
             List<OperadorResumen> lista = new List<OperadorResumen>();
+
+            byte[] tokenServidor = TokenSesionActual();
+            if (tokenServidor != null)
+            {
+                try
+                {
+                    using (SqlConnection conn = AbrirConexion())
+                    using (SqlCommand cmd = new SqlCommand("dbo.usp_Operador_Listar", conn))
+                    {
+                        cmd.CommandType = CommandType.StoredProcedure;
+                        cmd.Parameters.Add("@TokenSesion", SqlDbType.VarBinary, 32).Value = tokenServidor;
+                        using (SqlDataReader reader = cmd.ExecuteReader())
+                        {
+                            while (reader.Read())
+                            {
+                                lista.Add(MapearResumen(reader));
+                            }
+                        }
+                    }
+
+                    return lista;
+                }
+                catch (SqlException ex) when (ex.Number == 2812)
+                {
+                    lista.Clear();
+                }
+                catch (SqlException ex) when (ex.Number == 50081 || ex.Number == 50078)
+                {
+                    throw AutorizacionDesdeServidor(ex);
+                }
+            }
 
             try
             {
@@ -396,6 +484,24 @@ namespace Gym_System.Core
 
         public int ContarOperadoresTotales()
         {
+            // Migración 006: el rol de la app no lee dbo.Operadores; el procedimiento solo indica si existe alguna cuenta.
+            try
+            {
+                using (SqlConnection conn = AbrirConexion())
+                using (SqlCommand cmd = new SqlCommand("dbo.usp_Operador_HayRegistrados", conn))
+                {
+                    cmd.CommandType = CommandType.StoredProcedure;
+                    SqlParameter pHay = cmd.Parameters.Add("@Hay", SqlDbType.Bit);
+                    pHay.Direction = ParameterDirection.Output;
+                    cmd.ExecuteNonQuery();
+                    return pHay.Value != null && pHay.Value != DBNull.Value && Convert.ToBoolean(pHay.Value) ? 1 : 0;
+                }
+            }
+            catch (SqlException ex) when (ex.Number == 2812)
+            {
+                // Base sin migración 006: ruta legada.
+            }
+
             try
             {
                 using (SqlConnection conn = AbrirConexion())
@@ -476,7 +582,7 @@ namespace Gym_System.Core
                     return nuevoId;
                 }
             }
-            catch (SqlException ex) when (ex.Number == 50081)
+            catch (SqlException ex) when (ex.Number == 50081 || ex.Number == 50078)
             {
                 throw new AutorizacionException(ex.Message, PermisoOperacion.GestionarOperadores, admin.Rol, admin.Usuario);
             }
@@ -622,7 +728,7 @@ namespace Gym_System.Core
                     return pAct.Value != null && pAct.Value != DBNull.Value && Convert.ToBoolean(pAct.Value);
                 }
             }
-            catch (SqlException ex) when (ex.Number == 50081)
+            catch (SqlException ex) when (ex.Number == 50081 || ex.Number == 50078)
             {
                 throw new AutorizacionException(ex.Message, PermisoOperacion.GestionarOperadores, admin.Rol, admin.Usuario);
             }
@@ -788,7 +894,7 @@ namespace Gym_System.Core
                     return pAct.Value != null && pAct.Value != DBNull.Value && Convert.ToBoolean(pAct.Value);
                 }
             }
-            catch (SqlException ex) when (ex.Number == 50081)
+            catch (SqlException ex) when (ex.Number == 50081 || ex.Number == 50078)
             {
                 throw new AutorizacionException(ex.Message, PermisoOperacion.GestionarOperadores, actual.Rol, actual.Usuario);
             }

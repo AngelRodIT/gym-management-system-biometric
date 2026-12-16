@@ -391,16 +391,7 @@ namespace Gym_System.Core
                 ClaveHasher.EjecutarDerivacionSimulada(clave);
                 int bloqueoSecs = _controlIntentos.RegistrarFallo(claveRastreo, marcaUtc);
 
-                OperadorResumen resumenInactivo = null;
-                try { resumenInactivo = sql.ObtenerResumenPorUsuario(usuarioNormalizado); } catch { }
-                if (resumenInactivo != null)
-                {
-                    RegistrarAuditoriaLoginFallido(resumenInactivo.Usuario, resumenInactivo.Id, marcaUtc);
-                }
-                else
-                {
-                    RegistrarAuditoriaLoginFallido("desconocido", null, marcaUtc);
-                }
+                RegistrarAuditoriaLoginFallido("desconocido", null, marcaUtc);
 
                 if (bloqueoSecs > 0)
                 {
@@ -420,13 +411,9 @@ namespace Gym_System.Core
 
             if (string.IsNullOrEmpty(hashDerivado))
             {
+                // El rol de la app no puede leer dbo.Operadores (#39): se audita sin resolver la cuenta.
                 int bloqueoSecs = _controlIntentos.RegistrarFallo(claveRastreo, marcaUtc);
-                OperadorResumen resumen = null;
-                try { resumen = sql.ObtenerResumenPorUsuario(usuarioNormalizado); } catch { }
-                RegistrarAuditoriaLoginFallido(
-                    resumen != null ? resumen.Usuario : "desconocido",
-                    resumen != null ? (long?)resumen.Id : null,
-                    marcaUtc);
+                RegistrarAuditoriaLoginFallido("desconocido", null, marcaUtc);
 
                 if (bloqueoSecs > 0)
                 {
@@ -443,15 +430,18 @@ namespace Gym_System.Core
             {
                 sesionServidor = sql.AbrirSesionServidorCompleta(usuarioNormalizado, hashDerivado);
             }
+            catch (SqlException ex) when (ex.Number == 50079)
+            {
+                // Limitación de intentos en el servidor (no revela si la cuenta existe).
+                _controlIntentos.RegistrarFallo(claveRastreo, marcaUtc);
+                return ResultadoAutenticacion.Fallido(
+                    "Demasiados intentos fallidos. Espera unos minutos antes de volver a intentar.",
+                    bloqueadoPorIntentos: true);
+            }
             catch (SqlException ex) when (ex.Number == 50080)
             {
+                // dbo.usp_SesionOperador_Abrir ya registró el intento y lo auditó en el servidor.
                 int bloqueoSecs = _controlIntentos.RegistrarFallo(claveRastreo, marcaUtc);
-                OperadorResumen resumen = null;
-                try { resumen = sql.ObtenerResumenPorUsuario(usuarioNormalizado); } catch { }
-                RegistrarAuditoriaLoginFallido(
-                    resumen != null ? resumen.Usuario : "desconocido",
-                    resumen != null ? (long?)resumen.Id : null,
-                    marcaUtc);
 
                 if (bloqueoSecs > 0)
                 {
@@ -572,10 +562,8 @@ namespace Gym_System.Core
                 throw new ArgumentException("El rol debe ser 'admin' o 'recepcion'.", nameof(rol));
             }
 
-            Operadores_conexion sqlCrear = _repositorio as Operadores_conexion;
-            bool yaExiste = sqlCrear != null
-                ? sqlCrear.ObtenerResumenPorUsuario(usuarioNorm) != null
-                : _repositorio.ObtenerPorUsuario(usuarioNorm) != null;
+            // En SQL el duplicado lo rechaza el procedimiento (50082) o la restricción única; el rol de la app no lee dbo.Operadores.
+            bool yaExiste = !(_repositorio is Operadores_conexion) && _repositorio.ObtenerPorUsuario(usuarioNorm) != null;
             if (yaExiste)
             {
                 throw new InvalidOperationException("Ya existe un operador con el usuario '" + usuarioNorm + "'.");

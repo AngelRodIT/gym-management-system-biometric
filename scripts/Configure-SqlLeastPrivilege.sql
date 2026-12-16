@@ -13,9 +13,9 @@
  - Impide UPDATE y DELETE sobre dbo.AuditoriaOperaciones y dbo.AuditoriaArchivoTrimestral
    (auditoría estrictamente append-only en SQL Server).
  - Impide DELETE sobre dbo.Membresias (retiro lógico).
- - dbo.Operadores: SELECT únicamente sobre columnas no sensibles; DENY SELECT en columnas de
-   credenciales (claveHash, claveSal, claveIteraciones, claveAlgoritmo) y DENY INSERT/UPDATE/DELETE
-   directos. Alta, edición de rol/estado, restablecimiento, cambio propio y obtención de sal pasan
+ - dbo.Operadores: DENY SELECT sobre toda la tabla (usuarios, roles, estados y credenciales) y
+   DENY INSERT/UPDATE/DELETE directos; lectura de cuentas solo por procedimiento con token admin.
+   dbo.SecretosServidor e dbo.IntentosLoginFallidos (006): sin acceso directo. Alta, edición de rol/estado, restablecimiento, cambio propio y obtención de sal pasan
    por procedimientos WITH EXECUTE AS OWNER (migración 006). El primer admin se da de alta solo
    como DBA mediante scripts/Initialize-FirstAdmin.ps1.
  - dbo.Asistencias (migración 004) es append-only: SELECT/INSERT y DENY UPDATE, DELETE.
@@ -145,6 +145,9 @@ BEGIN TRY
     BEGIN
         EXEC sp_executesql N'
             DENY SELECT, INSERT, UPDATE, DELETE ON dbo.SesionesOperador TO [rl_GymAppRuntime];
+            DENY SELECT, INSERT, UPDATE, DELETE ON dbo.SecretosServidor TO [rl_GymAppRuntime];
+            DENY SELECT, INSERT, UPDATE, DELETE ON dbo.IntentosLoginFallidos TO [rl_GymAppRuntime];
+            DENY EXECUTE ON dbo.fn_Operador_HmacUsuario TO [rl_GymAppRuntime];
             GRANT SELECT ON dbo.ConfiguracionGimnasio TO [rl_GymAppRuntime];
             DENY INSERT, UPDATE, DELETE ON dbo.ConfiguracionGimnasio TO [rl_GymAppRuntime];
             GRANT EXECUTE ON dbo.usp_Operador_ObtenerParametrosClave TO [rl_GymAppRuntime];
@@ -156,15 +159,19 @@ BEGIN TRY
             GRANT EXECUTE ON dbo.usp_Operador_ActualizarPerfil TO [rl_GymAppRuntime];
             GRANT EXECUTE ON dbo.usp_Operador_RestablecerClave TO [rl_GymAppRuntime];
             GRANT EXECUTE ON dbo.usp_Operador_CambiarClavePropia TO [rl_GymAppRuntime];
+            GRANT EXECUTE ON dbo.usp_Operador_HayRegistrados TO [rl_GymAppRuntime];
+            GRANT EXECUTE ON dbo.usp_Operador_ObtenerPorId TO [rl_GymAppRuntime];
+            GRANT EXECUTE ON dbo.usp_Operador_Listar TO [rl_GymAppRuntime];
             DENY EXECUTE ON dbo.usp_Configuracion_FijarZonaHoraria TO [rl_GymAppRuntime];
             DENY EXECUTE ON dbo.usp_Asistencia_RepararFechaRegistroUtc TO [rl_GymAppRuntime];
         ';
     END;
 
-    -- dbo.Operadores: prohibida lectura directa de columnas de credenciales y toda escritura directa.
-    -- El alta inicial del primer administrador corresponde al DBA (scripts/Initialize-FirstAdmin.ps1).
-    GRANT SELECT ON dbo.Operadores TO [rl_GymAppRuntime];
-    DENY SELECT ON dbo.Operadores (claveHash, claveSal, claveIteraciones, claveAlgoritmo) TO [rl_GymAppRuntime];
+    -- dbo.Operadores: prohibida toda lectura directa (usuarios, roles, estados y credenciales) y toda escritura directa.
+    -- Cuentas solo por procedimiento con token (migración 006). El primer administrador lo da de alta el DBA
+    -- (scripts/Initialize-FirstAdmin.ps1).
+    REVOKE SELECT ON dbo.Operadores FROM [rl_GymAppRuntime];
+    DENY SELECT ON dbo.Operadores TO [rl_GymAppRuntime];
     REVOKE INSERT, UPDATE ON dbo.Operadores FROM [rl_GymAppRuntime];
     DENY INSERT, UPDATE ON dbo.Operadores TO [rl_GymAppRuntime];
     DENY DELETE ON dbo.Operadores TO [rl_GymAppRuntime];

@@ -669,7 +669,7 @@ namespace Gym_System.Core
                         tx.Commit();
                         return resultado;
                     }
-                    catch (SqlException ex) when (ex.Number == 50097)
+                    catch (SqlException ex) when (ex.Number == 50097 || ex.Number == 50078)
                     {
                         // El servidor no reconoce una sesión de administrador vigente para este puesto.
                         try { tx.Rollback(); } catch { }

@@ -400,11 +400,13 @@ try {
         (-not ([regex]::Match($asistenciaText, 'private static void RegistrarContingenciaEnServidor[\s\S]*?cmd\.ExecuteNonQuery').Value -match '"@OperadorId"|"@FechaHora"|"@InicioLocal"|"@FinLocal"'))
     ) "El procedimiento no recibe Id de operador ni hora local; SesionesOperador inaccesible para la app salvo por procedimiento"
 
-    Assert-Check "Migración 006 (#39 R1): dbo.Operadores protegida (DENY SELECT credenciales, DENY INSERT/UPDATE/DELETE) y gestión por SPs, reparación exacta sin umbral 60 s y TLS en red" (
-        ($leastPrivText -match "DENY\s+SELECT\s+ON\s+dbo\.Operadores\s*\(\s*claveHash,\s*claveSal,\s*claveIteraciones,\s*claveAlgoritmo\s*\)\s+TO\s+\[rl_GymAppRuntime\]") -and
+    Assert-Check "Migración 006 (#39 R1+R2): dbo.Operadores protegida (DENY SELECT de toda la tabla, DENY INSERT/UPDATE/DELETE) y gestión por SPs, reparación exacta sin umbral 60 s y TLS en red" (
+        ($leastPrivText -match "DENY\s+SELECT\s+ON\s+dbo\.Operadores\s+TO\s+\[rl_GymAppRuntime\]") -and
+        (-not ($leastPrivText -match "GRANT\s+SELECT\s+ON\s+dbo\.Operadores")) -and
+        (-not ($mig006Text -match "GRANT\s+SELECT\s+ON\s+dbo\.Operadores")) -and
         ($leastPrivText -match "DENY\s+INSERT,\s*UPDATE\s+ON\s+dbo\.Operadores\s+TO\s+\[rl_GymAppRuntime\]") -and
         ($leastPrivText -match "DENY\s+DELETE\s+ON\s+dbo\.Operadores\s+TO\s+\[rl_GymAppRuntime\]") -and
-        ($mig006Text -match "DENY\s+SELECT\s+ON\s+dbo\.Operadores\s*\(\s*claveHash,\s*claveSal,\s*claveIteraciones,\s*claveAlgoritmo\s*\)\s+TO\s+\[rl_GymAppRuntime\]") -and
+        ($mig006Text -match "DENY\s+SELECT\s+ON\s+dbo\.Operadores\s+TO\s+\[rl_GymAppRuntime\]") -and
         ($mig006Text -match "PROCEDURE\s+dbo\.usp_Operador_ObtenerParametrosClave") -and
         ($mig006Text -match "PROCEDURE\s+dbo\.usp_Operador_Crear") -and
         ($mig006Text -match "PROCEDURE\s+dbo\.usp_Operador_ActualizarPerfil") -and
@@ -421,6 +423,37 @@ try {
         ($appCsText -match 'BiometricCache\.ValidadorCadenaConexion\s*=\s*ValidadorConexionSql\.ExigirCifradoSiEsRed') -and
         ($coreCsprojText -match '<Compile\s+Include="Seguridad\\ValidadorConexionSql\.cs"\s*/>')
     ) "Operadores endurecida, SPs completos, reparación exacta sin umbral 60 s, reintento al arrancar y TLS obligatorio en DEPLOYMENT.md"
+
+    Assert-Check "Migración 006 (#39 R2): sal falsa HMAC sin enumeración, limitación de intentos, Abrir bajo UPDLOCK/HOLDLOCK en una transacción, 50078 por cambio de clave pendiente, ventana de 12 min y reparación solo con marca del DBA" (
+        ($mig006Text -match "CREATE\s+OR\s+ALTER\s+FUNCTION\s+dbo\.fn_Operador_HmacUsuario") -and
+        ($mig006Text -match "CREATE\s+TABLE\s+dbo\.SecretosServidor") -and ($mig006Text -match "CREATE\s+TABLE\s+dbo\.IntentosLoginFallidos") -and
+        ($schemaText -match "CREATE\s+TABLE\s+dbo\.SecretosServidor") -and ($schemaText -match "CREATE\s+OR\s+ALTER\s+FUNCTION\s+dbo\.fn_Operador_HmacUsuario") -and
+        ([regex]::Match($mig006Text, "PROCEDURE\s+dbo\.usp_SesionOperador_Abrir[\s\S]*?\nEND';").Value -match "BEGIN\s+TRANSACTION;[\s\S]*FROM\s+dbo\.Operadores\s+WITH\s+\(UPDLOCK,\s*HOLDLOCK\)[\s\S]*INSERT\s+INTO\s+dbo\.SesionesOperador") -and
+        ($mig006Text -match "THROW\s+50079") -and ((([regex]::Matches($mig006Text, "THROW\s+50078")).Count) -ge 6) -and
+        (-not ($mig006Text -match "DATEADD\(MINUTE,\s*10,\s*@Ahora\)")) -and
+        (-not ($mig006Text -match "SIN_MARCA_004'' *\)")) -and (-not ($mig006Text -match "sys\.default_constraints")) -and
+        ($leastPrivText -match "GRANT\s+EXECUTE\s+ON\s+dbo\.usp_Operador_Listar") -and ($leastPrivText -match "DENY\s+EXECUTE\s+ON\s+dbo\.fn_Operador_HmacUsuario")
+    ) "Sin token admin no se enumeran cuentas; credencial y token se comparan e insertan atómicamente; servidor exige el cambio de clave; reparación sin adivinar"
+
+    # Menor R2: el incremento atómico de la secuencia debe ocurrir en el hilo de captura ANTES de Dispatcher.BeginInvoke, nunca dentro.
+    $incFuera = $true; $detInc = @()
+    foreach ($h in @("Verificador_HuellaVerificada", "Verificador_IdentificacionNoDisponible", "Verificador_LecturaNoIdentificada")) {
+        $mH = [regex]::Match($accesoCsText, "private\s+void\s+$h\s*\([^)]*\)\s*\{(?<pre>[\s\S]*?)Dispatcher\.BeginInvoke\s*\((?<post>[\s\S]*?)\r?\n        \}")
+        $okH = $mH.Success -and ($mH.Groups['pre'].Value -match '_coordinadorSolicitudes\.Iniciar\(\)') -and -not ($mH.Groups['post'].Value -match '\.Iniciar\(\)')
+        if (-not $okH) { $incFuera = $false }
+        $detInc += "$h=$okH"
+    }
+    Assert-Check "UI (#39 R2 menor): en los manejadores de producción de SistemaAcceso, _coordinadorSolicitudes.Iniciar() se ejecuta antes de Dispatcher.BeginInvoke y nunca dentro" $incFuera ($detInc -join "; ")
+
+    # Punto 5 R2: el instalador aplica la misma política TLS que la app (Gym_System.Core.ValidadorConexionSql del paquete).
+    $installGymText = Get-Content -LiteralPath (Join-Path $RepoRoot "scripts\Install-Gym.ps1") -Raw -Encoding UTF8
+    Assert-Check "Instalador (#39 R2): usa Test-GymConnectionStringTls con el Gym_System.Core.dll del paquete; en red nueva genera Encrypt=True y en actualización cancela o migra con -MigrarCadenaConexionTls" (
+        ($installGymText -match '\[switch\]\$MigrarCadenaConexionTls') -and
+        ($installGymText -match 'Test-GymConnectionStringTls\s+-ConnectionString\s+\$defaultCs\s+-CoreAssemblyPath\s+\$coreDllNueva') -and
+        ($installGymText -match 'Add-GymConnectionStringTls\s+-ConnectionString\s+\$defaultCs') -and
+        ($installGymText -match 'Test-GymConnectionStringTls\s+-ConnectionString\s+\$effTls\.ConnectionString') -and
+        ($installGymText -match 'if\s*\(-not\s+\$MigrarCadenaConexionTls\)\s*\{\s*throw')
+    ) "Política de conexión idéntica a la app"
 
     Assert-Check "UI (#39): toda captura descartada (incompleta o sin características) invalida la decisión pendiente" (
         ($fingerprintMgrText -match 'event\s+EventHandler<string>\s+CapturaDescartada') -and
@@ -1959,7 +1992,7 @@ namespace Gym_System.Tests
                     }
                 });
 
-                Ejecutar(resultados, "SQL (#39 R1): camino real de cierre revoca síncronamente; fallo persiste SHA-256 y reintenta al siguiente inicio; expiración deslizante de 10 min", () =>
+                Ejecutar(resultados, "SQL (#39 R1+R2): camino real de cierre revoca síncronamente; fallo persiste SHA-256 y reintenta al siguiente inicio; expiración deslizante de 12 min con tope de 12 h; si la renovación devuelve false la app cierra la sesión", () =>
                 {
                     string archivoTmp = Path.Combine(Path.GetTempPath(), "revocar_sql_" + Guid.NewGuid().ToString("N") + ".txt");
                     string rutaPrevia = SesionOperador.RutaArchivoPendientesRevocacion;
@@ -1982,8 +2015,8 @@ namespace Gym_System.Tests
 
                         long ventanaSegs = Escalar(adminCs, "SELECT DATEDIFF(SECOND, EmitidaUtc, ExpiraUtc) FROM dbo.SesionesOperador WHERE TokenHash = " + hash1Hex + ";");
                         long topeHoras = Escalar(adminCs, "SELECT DATEDIFF(HOUR, EmitidaUtc, ExpiracionAbsolutaUtc) FROM dbo.SesionesOperador WHERE TokenHash = " + hash1Hex + ";");
-                        if (ventanaSegs != 600 || topeHoras != 12)
-                            throw new Exception("La sesión no nació con ventana deslizante de 10 min y tope de 12 h: segs=" + ventanaSegs + ", h=" + topeHoras);
+                        if (ventanaSegs != 720 || topeHoras != 12 || SesionOperador.VentanaDeslizanteServidor < SesionOperador.TiempoInactividadPorDefecto + SesionOperador.IntervaloRenovacionPorDefecto)
+                            throw new Exception("La sesión no nació con ventana deslizante de 12 min (>= bloqueo local 10 min + renovación 2 min) y tope de 12 h: segs=" + ventanaSegs + ", h=" + topeHoras);
 
                         // 2) Camino real de cierre voluntario (logout): inmediatamente al regresar ya está cerrada en SQL (sin sleep).
                         svcOps.CerrarSesion(porInactividad: false, ahoraUtc: relojUtc);
@@ -2013,7 +2046,7 @@ namespace Gym_System.Tests
                         if (revocados != 1 || Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.SesionesOperador WHERE TokenHash = " + hash3Hex + " AND CerradaUtc IS NOT NULL;") != 1)
                             throw new Exception("El reintento tras reinicio no revocó la sesión pendiente en SQL (revocados=" + revocados + ").");
 
-                        // 5) Expiración deslizante: simular que quedan 2 min -> RegistrarActividad extiende ~10 min; si expiró (>10 min) se rechaza.
+                        // 5) Expiración deslizante: simular que quedan 2 min -> RegistrarActividad extiende ~12 min; si expiró se rechaza y la app cierra la sesión.
                         ResultadoAutenticacion r4 = svcOps.Autenticar("admin.r1.real", "AdminReal#2026!", relojUtc);
                         byte[] tok4 = r4.Operador.TokenSesionServidor;
                         string hash4Hex;
@@ -2023,8 +2056,8 @@ namespace Gym_System.Tests
                         if (!SesionOperador.RegistrarActividad(relojUtc.AddMinutes(3)))
                             throw new Exception("RegistrarActividad no renovó sesión local vigente.");
                         long restanteDespues = Escalar(adminCs, "SELECT DATEDIFF(SECOND, SYSUTCDATETIME(), ExpiraUtc) FROM dbo.SesionesOperador WHERE TokenHash = " + hash4Hex + ";");
-                        if (restanteDespues < 540 || restanteDespues > 605)
-                            throw new Exception("La expiración deslizante no se extendió a ~10 min tras actividad: restante=" + restanteDespues + "s.");
+                        if (restanteDespues < 660 || restanteDespues > 725)
+                            throw new Exception("La expiración deslizante no se extendió a ~12 min tras actividad: restante=" + restanteDespues + "s.");
 
                         // Tope absoluto: con 3 min de vida absoluta restante, la renovación no pasa del tope (ExpiraUtc = ExpiracionAbsolutaUtc).
                         Ejecutar(adminCs, "UPDATE dbo.SesionesOperador SET ExpiracionAbsolutaUtc = DATEADD(MINUTE, 3, SYSUTCDATETIME()), ExpiraUtc = DATEADD(MINUTE, 1, SYSUTCDATETIME()) WHERE TokenHash = " + hash4Hex + ";");
@@ -2038,6 +2071,18 @@ namespace Gym_System.Tests
                         Ejecutar(adminCs, "UPDATE dbo.SesionesOperador SET EmitidaUtc = DATEADD(MINUTE, -20, SYSUTCDATETIME()), UltimaActividadUtc = DATEADD(SECOND, -605, SYSUTCDATETIME()), ExpiraUtc = DATEADD(SECOND, -5, SYSUTCDATETIME()) WHERE TokenHash = " + hash4Hex + ";");
                         if (opsRuntime.RenovarSesionServidor(tok4))
                             throw new Exception("usp_SesionOperador_Renovar renovó una sesión ya expirada por inactividad.");
+
+                        // (#39 R2) Estado de la app: la renovación real devuelve false -> RegistrarActividad lo refleja, la sesión queda
+                        // finalizada con el motivo del servidor y la siguiente operación la cierra (mismo flujo que la inactividad).
+                        if (SesionOperador.RegistrarActividad(relojUtc.AddMinutes(4)))
+                            throw new Exception("RegistrarActividad ignoró el false de la renovación en el servidor.");
+                        if (!SesionOperador.EstaInactiva(null, relojUtc.AddMinutes(4)) || SesionOperador.MotivoFinSesion != SesionOperador.MotivoFinServidor)
+                            throw new Exception("La app no marcó la sesión como finalizada por el servidor: motivo=" + (SesionOperador.MotivoFinSesion ?? "(null)"));
+                        string msgBloqueo = null;
+                        try { Autorizacion.ExigirAutenticado("Operación tras rechazo del servidor"); }
+                        catch (AutorizacionException exB) { msgBloqueo = exB.Message; }
+                        if (msgBloqueo != SesionOperador.MotivoFinServidor || SesionOperador.Actual != null)
+                            throw new Exception("Tras el rechazo del servidor la app no bloqueó/cerró la sesión: mensaje=" + (msgBloqueo ?? "(sin excepción)") + ", sesión local abierta=" + (SesionOperador.Actual != null));
                         DateTime ahoraSrv = DateTime.MinValue;
                         using (SqlConnection conn = new SqlConnection(adminCs))
                         {
@@ -2350,6 +2395,31 @@ namespace Gym_System.Tests
         Assert-Check "Seguridad red (#39 R1): BiometricCache rechaza cargar plantillas por red sin TLS verificado y es fail-closed sin política configurada" $false "No se compiló BiometricCache.cs o el ensamblado de Core"
     }
 
+    # Punto 5 R2: funciones del instalador con el MISMO validador de la app (cargado desde un Gym_System.Core compilado en fresco).
+    if (($null -ne $compiledAssembly) -and ($null -ne $asmBytes)) {
+        $tlsTemp = Join-Path ([System.IO.Path]::GetTempPath()) ("AsistenciaTlsInst_" + [System.Guid]::NewGuid().ToString("N"))
+        New-Item -ItemType Directory -Path $tlsTemp -Force | Out-Null
+        try {
+            $coreTmpDll = Join-Path $tlsTemp "Gym_System.Core.dll"
+            [System.IO.File]::WriteAllBytes($coreTmpDll, $asmBytes)
+            Import-Module (Join-Path $RepoRoot "scripts\GymPackage.Common.psm1") -Force
+            $csRed = "Data Source=sql-gimnasio.local,1433;Initial Catalog=SistemaGimnasio;Integrated Security=True"
+            $rechazoRed = Test-GymConnectionStringTls -ConnectionString $csRed -CoreAssemblyPath $coreTmpDll
+            $csRedTls = Add-GymConnectionStringTls -ConnectionString $csRed
+            $rechazoTls = Test-GymConnectionStringTls -ConnectionString $csRedTls -CoreAssemblyPath $coreTmpDll
+            $rechazoTrust = Test-GymConnectionStringTls -ConnectionString ($csRed + ";Encrypt=True;TrustServerCertificate=True") -CoreAssemblyPath $coreTmpDll
+            $rechazoLocal = Test-GymConnectionStringTls -ConnectionString "Data Source=(localdb)\MSSQLLocalDB;Initial Catalog=SistemaGimnasio;Integrated Security=True" -CoreAssemblyPath $coreTmpDll
+            $bTls = New-Object System.Data.SqlClient.SqlConnectionStringBuilder($csRedTls)
+            $okInst = (-not [string]::IsNullOrWhiteSpace($rechazoRed)) -and ($rechazoRed -match 'TLS') -and ($null -eq $rechazoTls) -and
+                (-not [string]::IsNullOrWhiteSpace($rechazoTrust)) -and ($null -eq $rechazoLocal) -and $bTls.Encrypt -and (-not $bTls.TrustServerCertificate) -and ($bTls.DataSource -eq 'sql-gimnasio.local,1433')
+            Assert-Check "Instalador (#39 R2): Test-GymConnectionStringTls aplica el validador de la app (red sin TLS o con TrustServerCertificate=True rechazada; LocalDB aceptada) y Add-GymConnectionStringTls genera una cadena aceptada" $okInst "red=$rechazoRed; con TLS=$rechazoTls; trust=$(-not [string]::IsNullOrWhiteSpace($rechazoTrust)); local=$rechazoLocal"
+        } finally {
+            Remove-Item -LiteralPath $tlsTemp -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    } else {
+        Assert-Check "Instalador (#39 R2): Test-GymConnectionStringTls aplica el validador de la app" $false "No se compiló Gym_System.Core"
+    }
+
     # Captura descartada (#39 + R1): FingerprintManager -> UCVerifyFingerprint -> LecturaNoIdentificada -> Dispatcher real (orden FIFO).
     if ($cscExe -and (Test-Path -LiteralPath $dpurunetDllPath) -and ($null -ne $compiledAssembly)) {
         $bioUiTemp = Join-Path ([System.IO.Path]::GetTempPath()) ("AsistenciaBioUi_" + [System.Guid]::NewGuid().ToString("N"))
@@ -2497,6 +2567,126 @@ namespace Gym_System.Tests
         }
     } else {
         Assert-Check "UI (#39 R1): captura descartada con Dispatcher real" $false "Falta csc.exe, libs/DPUruNet.dll o el ensamblado de Core"
+    }
+
+    # Fin de sesión por el servidor o por el tope de 12 h (#39 R2 #4): el MonitorInactividad de producción dispara el mismo
+    # bloqueo que la inactividad (#31) en cuanto la renovación devuelve false o se alcanza el tope; un fallo transitorio no bloquea.
+    $monitorPath = Join-Path $RepoRoot "Sistema_Gimnasio\Seguridad\MonitorInactividad.cs"
+    if ($cscExe -and (Test-Path -LiteralPath $monitorPath)) {
+        $finTemp = Join-Path ([System.IO.Path]::GetTempPath()) ("AsistenciaFinSesion_" + [System.Guid]::NewGuid().ToString("N"))
+        New-Item -ItemType Directory -Path $finTemp -Force | Out-Null
+        try {
+            Add-Type -AssemblyName WindowsBase
+            Add-Type -AssemblyName PresentationCore
+            Add-Type -AssemblyName System.Xaml
+            $wbDll = [System.Windows.Threading.Dispatcher].Assembly.Location
+            $pcDll = [System.Windows.Input.InputManager].Assembly.Location
+            $xamlDll = [System.Xaml.XamlType].Assembly.Location
+            $finHarness = Join-Path $finTemp "FinSesionHarness.cs"
+            $finDll = Join-Path $finTemp "FinSesion.dll"
+            [System.IO.File]::WriteAllText($finHarness, @'
+using System;
+using System.Reflection;
+using Gym_System.Core;
+using Sistema_Gimnasio.Seguridad;
+
+namespace Gym_System.Tests
+{
+    public static class FinSesionAppTest
+    {
+        private static DateTime _reloj;
+
+        private static bool Disparar(MonitorInactividad monitor)
+        {
+            bool disparado = false;
+            EventHandler h = (s, e) => disparado = true;
+            monitor.InactividadDetectada += h;
+            typeof(MonitorInactividad).GetField("_activo", BindingFlags.NonPublic | BindingFlags.Instance).SetValue(monitor, true);
+            typeof(MonitorInactividad).GetField("_bloqueoEnCurso", BindingFlags.NonPublic | BindingFlags.Instance).SetValue(monitor, false);
+            typeof(MonitorInactividad).GetMethod("Timer_Tick", BindingFlags.NonPublic | BindingFlags.Instance).Invoke(monitor, new object[] { null, EventArgs.Empty });
+            monitor.InactividadDetectada -= h;
+            return disparado;
+        }
+
+        public static string Ejecutar()
+        {
+            DateTime t0 = new DateTime(2026, 12, 1, 12, 0, 0, DateTimeKind.Utc);
+            _reloj = t0;
+            SesionOperador.ConfigurarRelojUtc(() => _reloj);
+            TimeSpan intervaloPrevio = SesionOperador.IntervaloRenovacionServidor;
+            Func<byte[], bool> renovadorPrevio = SesionOperador.RenovadorSesionServidor;
+            MonitorInactividad monitor = new MonitorInactividad(intervaloRevision: TimeSpan.FromHours(1));
+            try
+            {
+                SesionOperador.IntervaloRenovacionServidor = TimeSpan.Zero;
+                OperadorAutenticado op = new OperadorAutenticado(7, "admin.app", "Admin App", RolOperador.Admin, t0, false, new byte[32]);
+
+                // a) Fallo transitorio de la renovación (excepción): la sesión sigue vigente y el monitor no bloquea.
+                SesionOperador.RenovadorSesionServidor = t => { throw new InvalidOperationException("SQL caído"); };
+                SesionOperador.Iniciar(op, t0);
+                _reloj = t0.AddSeconds(30);
+                if (!SesionOperador.RegistrarActividad(_reloj)) throw new Exception("Un fallo transitorio de la renovación cerró la sesión.");
+                if (Disparar(monitor)) throw new Exception("El monitor bloqueó por un fallo transitorio de la renovación.");
+
+                // b) El servidor rechaza la renovación (false): RegistrarActividad false, motivo del servidor y el monitor bloquea.
+                SesionOperador.RenovadorSesionServidor = t => false;
+                _reloj = t0.AddSeconds(60);
+                if (SesionOperador.RegistrarActividad(_reloj)) throw new Exception("RegistrarActividad ignoró el false de la renovación.");
+                if (SesionOperador.MotivoFinSesion != SesionOperador.MotivoFinServidor) throw new Exception("Motivo inesperado: " + SesionOperador.MotivoFinSesion);
+                if (!Disparar(monitor)) throw new Exception("El MonitorInactividad no disparó el bloqueo tras el rechazo del servidor.");
+                string msg = null;
+                try { Autorizacion.ExigirAutenticado("Prueba fin de sesión"); } catch (AutorizacionException ex) { msg = ex.Message; }
+                if (msg != SesionOperador.MotivoFinServidor || SesionOperador.Actual != null) throw new Exception("Autorizacion no cerró la sesión con el motivo del servidor: " + (msg ?? "(sin excepción)"));
+
+                // c) Tope absoluto de 12 h con actividad continua y renovaciones aceptadas: bloqueo inmediato con su motivo.
+                SesionOperador.RenovadorSesionServidor = t => true;
+                SesionOperador.Iniciar(op, t0);
+                TimeSpan paso = TimeSpan.FromMinutes(9);
+                for (DateTime t = t0.Add(paso); t < t0.AddHours(12); t = t.Add(paso))
+                {
+                    _reloj = t;
+                    if (!SesionOperador.RegistrarActividad(t)) throw new Exception("Se cerró antes del tope con actividad a las " + (t - t0));
+                }
+                if (Disparar(monitor)) throw new Exception("El monitor bloqueó antes del tope de 12 h.");
+                _reloj = t0.AddHours(12).AddSeconds(1);
+                if (SesionOperador.RegistrarActividad(_reloj)) throw new Exception("RegistrarActividad renovó pasado el tope de 12 h.");
+                if (SesionOperador.MotivoFinSesion != SesionOperador.MotivoFinTopeAbsoluto) throw new Exception("Motivo de tope inesperado: " + SesionOperador.MotivoFinSesion);
+                if (!Disparar(monitor)) throw new Exception("El MonitorInactividad no disparó el bloqueo al alcanzar el tope de 12 h.");
+
+                return "transitorio sin bloqueo; false del servidor -> monitor bloquea y Autorizacion cierra; tope 12 h -> monitor bloquea";
+            }
+            finally
+            {
+                SesionOperador.Cerrar();
+                monitor.Dispose();
+                SesionOperador.RenovadorSesionServidor = renovadorPrevio;
+                SesionOperador.IntervaloRenovacionServidor = intervaloPrevio;
+                SesionOperador.RestablecerRelojPorDefecto();
+            }
+        }
+    }
+}
+'@, (New-Object System.Text.UTF8Encoding($false)))
+            $coreDirFin = Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core"
+            $segFilesFin = Get-ChildItem -LiteralPath (Join-Path $coreDirFin "Seguridad") -Filter "*.cs" -File | ForEach-Object { $_.FullName }
+            $finArgs = @("/nologo", "/target:library", "/langversion:7.3", "/out:$finDll", "/r:$wbDll", "/r:$pcDll", "/r:$xamlDll",
+                "/r:System.dll", "/r:System.Core.dll", "/r:System.Data.dll", "/r:System.Configuration.dll", "/r:System.Xml.dll",
+                (Join-Path $coreDirFin "VigenciaCalculador.cs"), (Join-Path $coreDirFin "Asistencia.cs"), $monitorPath, $finHarness) + $segFilesFin
+            $finOut = & $cscExe @finArgs 2>&1
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $finDll)) {
+                Assert-Check "Sesión (#39 R2): rechazo de la renovación o tope de 12 h bloquean la app con el MonitorInactividad de producción" $false "Error compilando: $($finOut -join '; ')"
+            } else {
+                $finAsm = [System.Reflection.Assembly]::Load([System.IO.File]::ReadAllBytes($finDll))
+                $finDet = $null; $finOk = $false
+                try { $finDet = [string]$finAsm.GetType("Gym_System.Tests.FinSesionAppTest").GetMethod("Ejecutar").Invoke($null, $null); $finOk = $true }
+                catch { $e = $_.Exception; while ($null -ne $e.InnerException) { $e = $e.InnerException }; $finDet = $e.GetType().Name + ": " + $e.Message }
+                Assert-Check "Sesión (#39 R2): rechazo de la renovación o tope de 12 h bloquean la app con el MonitorInactividad de producción (mismo flujo que la inactividad); un fallo transitorio no" $finOk $finDet
+            }
+        } finally {
+            Remove-Item -LiteralPath $finTemp -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    } else {
+        Assert-Check "Sesión (#39 R2): rechazo de la renovación o tope de 12 h bloquean la app con el MonitorInactividad de producción" $false "Falta csc.exe o MonitorInactividad.cs"
     }
 
     # ---------------------------------------------------------
@@ -2679,24 +2869,147 @@ INSERT INTO dbo.AuditoriaOperaciones (fechaUtc, operadorId, operadorUsuario, ope
 VALUES ('2026-11-02T08:00:05', @op, N'admin.upg', N'admin', N'ACCESO', N'ASISTENCIA_CONTINGENCIA', N'Asistencia', @idAud, N'Hoja de contingencia 7', N'SocioId=1; Decision=Admitir; Resultado=REGISTRADA; Revision=NO', N'EXITOSO', '2026-Q4');
 INSERT INTO dbo.Asistencias (FechaHora, FechaUtc, Origen, OperadorId, OperadorUsuario, Motivo, NombreSocioHistorico, FechaRegistroUtc)
 VALUES ('2026-11-01T04:00:00', '2026-11-01T10:00:00', N'CONTINGENCIA', @op, N'admin.upg', N'Hoja de contingencia 8', N'Contingencia Sin Auditoria', '2026-12-01T12:00:00');
+-- Entrada MANUAL legítima registrada en los primeros instantes tras el DDL, con la MISMA marca (FechaUtc = FechaRegistroUtc = marca): nunca debe tocarse.
+DECLARE @Marca DATETIME2(3) = (SELECT TOP 1 FechaRegistroUtc FROM dbo.Asistencias WHERE NombreSocioHistorico = N'Entrada previa antigua');
+INSERT INTO dbo.Asistencias (FechaHora, FechaUtc, Origen, OperadorId, OperadorUsuario, Motivo, NombreSocioHistorico, FechaRegistroUtc)
+VALUES (SYSDATETIME(), @Marca, N'MANUAL', @op, N'admin.upg', N'Entrada manual legítima', N'Manual Primeros Segundos', @Marca);
 SELECT 1;
 "@)
+                $marca004 = [string](Invoke-SqlScalar -Connection $cleanConn -Sql "SELECT CONVERT(NVARCHAR(30), FechaRegistroUtc, 126) FROM dbo.Asistencias WHERE NombreSocioHistorico = N'Entrada previa antigua';")
+                # a) Sin marca fijada por el DBA: la 006 (dos veces) NO repara ni adivina, y no graba estado que bloquee una reparación posterior.
+                [void](Invoke-SqlScalar -Connection $cleanConn -Sql "INSERT INTO dbo.ConfiguracionGimnasio (Clave, Valor) VALUES (N'Migracion006_ReparacionFechaRegistroUtc', N'SIN_MARCA_004'); SELECT 1;")
                 Invoke-SqlBatches -Connection $cleanConn -SqlScript $mig006Text
                 Invoke-SqlBatches -Connection $cleanConn -SqlScript $mig006Text
+                $sinMarcaOk = ([int](Invoke-SqlScalar -Connection $cleanConn -Sql @"
+SELECT CASE WHEN
+    (SELECT COUNT(*) FROM dbo.Asistencias WHERE NombreSocioHistorico IN (N'Entrada previa antigua', N'Entrada previa <60s', N'Manual Primeros Segundos') AND CONVERT(NVARCHAR(30), FechaRegistroUtc, 126) = N'$marca004') = 3
+    AND NOT EXISTS (SELECT 1 FROM dbo.ConfiguracionGimnasio WHERE Clave = N'Migracion006_ReparacionFechaRegistroUtc')
+    AND NOT EXISTS (SELECT 1 FROM dbo.ConfiguracionGimnasio WHERE Valor = N'SIN_MARCA_004')
+THEN 1 ELSE 0 END;
+"@) -eq 1)
+                Assert-Check "SQL (#39 R2): sin marca de la 004 fijada por el DBA, la 006 no repara ni adivina (filas estampadas y manual legítima intactas) y no deja SIN_MARCA_004 ni otro estado que bloquee" $sinMarcaOk "Marca real $marca004 sin aplicar tras 2 ejecuciones"
+
+                # b) Con la marca explícita: repara solo coincidencias exactas; c) reejecutar es idempotente.
+                [void](Invoke-SqlScalar -Connection $cleanConn -Sql "INSERT INTO dbo.ConfiguracionGimnasio (Clave, Valor) VALUES (N'Migracion004_MarcaFechaRegistroUtc', N'$marca004'); SELECT 1;")
+                Invoke-SqlBatches -Connection $cleanConn -SqlScript $mig006Text
+                $estadoSql = @"
+SELECT CASE WHEN
+    EXISTS (SELECT 1 FROM dbo.Asistencias WHERE NombreSocioHistorico = N'Entrada previa antigua' AND FechaRegistroUtc = '2026-11-01T10:00:00')
+    AND EXISTS (SELECT 1 FROM dbo.Asistencias WHERE NombreSocioHistorico = N'Entrada previa <60s' AND FechaRegistroUtc = FechaUtc AND CONVERT(NVARCHAR(30), FechaRegistroUtc, 126) <> N'$marca004')
+    AND EXISTS (SELECT 1 FROM dbo.Asistencias WHERE NombreSocioHistorico = N'Manual Primeros Segundos' AND CONVERT(NVARCHAR(30), FechaRegistroUtc, 126) = N'$marca004' AND CONVERT(NVARCHAR(30), FechaUtc, 126) = N'$marca004')
+    AND EXISTS (SELECT 1 FROM dbo.Asistencias WHERE NombreSocioHistorico = N'Contingencia Espera Larga' AND FechaRegistroUtc = '2026-11-05T10:01:35')
+    AND (SELECT COUNT(*) FROM dbo.Asistencias) = 6
+THEN 1 ELSE 0 END;
+"@
+                $conMarcaOk = ([int](Invoke-SqlScalar -Connection $cleanConn -Sql $estadoSql) -eq 1)
+                Invoke-SqlBatches -Connection $cleanConn -SqlScript $mig006Text
+                $idemOk = ([int](Invoke-SqlScalar -Connection $cleanConn -Sql $estadoSql) -eq 1)
+                Assert-Check "SQL (#39 R2): con la marca explícita del DBA, la 006 repara solo coincidencias exactas (antigua y < 60 s), deja intactas la manual legítima de los primeros segundos y la contingencia con espera larga, y reejecutar es idempotente" ($conMarcaOk -and $idemOk) "con marca=$conMarcaOk; reejecución=$idemOk"
+
                 [void](Invoke-SqlScalar -Connection $cleanConn -Sql "DECLARE @rep INT; EXEC dbo.usp_Asistencia_RepararFechaRegistroUtc @MarcaMigracion004Utc = '2026-12-01T12:00:00', @FilasReparadas = @rep OUTPUT; SELECT @rep;")
-                # Reejecutar la 006 una tercera vez tras tener filas con espera larga: no debe tocar ninguna fila correcta.
                 Invoke-SqlBatches -Connection $cleanConn -SqlScript $mig006Text
                 $repOk = ([int](Invoke-SqlScalar -Connection $cleanConn -Sql @"
 SELECT CASE WHEN
-    EXISTS (SELECT 1 FROM dbo.Asistencias WHERE NombreSocioHistorico = N'Entrada previa antigua' AND FechaRegistroUtc = '2026-11-01T10:00:00')
-    AND EXISTS (SELECT 1 FROM dbo.Asistencias WHERE NombreSocioHistorico = N'Entrada previa <60s' AND FechaRegistroUtc = FechaUtc)
-    AND EXISTS (SELECT 1 FROM dbo.Asistencias WHERE NombreSocioHistorico = N'Contingencia Espera Larga' AND FechaRegistroUtc = '2026-11-05T10:01:35')
-    AND EXISTS (SELECT 1 FROM dbo.Asistencias WHERE NombreSocioHistorico = N'Contingencia Auditada' AND FechaRegistroUtc = '2026-11-02T08:00:05')
+    EXISTS (SELECT 1 FROM dbo.Asistencias WHERE NombreSocioHistorico = N'Contingencia Auditada' AND FechaRegistroUtc = '2026-11-02T08:00:05')
     AND EXISTS (SELECT 1 FROM dbo.Asistencias WHERE NombreSocioHistorico = N'Contingencia Sin Auditoria' AND FechaRegistroUtc = '2026-12-01T12:00:00')
-    AND (SELECT COUNT(*) FROM dbo.Asistencias) = 5
+    AND EXISTS (SELECT 1 FROM dbo.Asistencias WHERE NombreSocioHistorico = N'Manual Primeros Segundos' AND CONVERT(NVARCHAR(30), FechaRegistroUtc, 126) = N'$marca004')
+    AND EXISTS (SELECT 1 FROM dbo.Asistencias WHERE NombreSocioHistorico = N'Contingencia Espera Larga' AND FechaRegistroUtc = '2026-11-05T10:01:35')
 THEN 1 ELSE 0 END;
 "@) -eq 1)
-                Assert-Check "SQL (#39 R1): reparación exacta de FechaRegistroUtc (sin umbral de 60 s) recupera filas antiguas y < 60 s, no sobrescribe contingencia con espera larga por bloqueo (95 s) y reejecutar la 006 no toca filas correctas" $repOk "Antigua + <60s recuperadas; espera larga intacta tras 3 ejecuciones de 006; DBA SP recupera auditada y deja sin auditoría"
+                Assert-Check "SQL (#39 R1): el procedimiento DBA con marca explícita recupera la contingencia auditada, deja la que no tiene auditoría y no toca filas correctas al reejecutar la 006" $repOk "Auditada recuperada; sin auditoría y espera larga intactas"
+
+                # R2 #2: usp_SesionOperador_Abrir compara e inserta el token en la MISMA transacción con la fila del operador bloqueada.
+                # Con READ_COMMITTED_SNAPSHOT (lectura sin bloqueo), un restablecimiento en curso y confirmado mientras se abre la sesión
+                # con la clave anterior no debe dejar una sesión válida: Abrir espera al reset y falla con 50080.
+                $cleanConn.Close()
+                Invoke-SqlNonQuery -ConnectionString $masterBuilder.ConnectionString -Sql "ALTER DATABASE [$cleanDbName] SET READ_COMMITTED_SNAPSHOT ON WITH ROLLBACK IMMEDIATE;"
+                $cleanConn.Open()
+                $tokConcAdmin = [byte[]](Invoke-SqlScalar -Connection $cleanConn -Sql @"
+SET NOCOUNT ON;
+INSERT INTO dbo.Operadores (usuario, nombreCompleto, rol, claveHash, claveSal) VALUES
+    (N'conc.admin', N'Conc Admin', N'admin', N'H_CONC_ADMIN', N'S1'),
+    (N'conc.obj', N'Conc Objetivo', N'recepcion', N'H_CONC_VIEJO', N'S2'),
+    (N'conc.obj2', N'Conc Admin Reset', N'admin', N'H_OBJ2_VIEJO', N'S3');
+DECLARE @t VARBINARY(32), @o BIGINT, @r NVARCHAR(20);
+EXEC dbo.usp_SesionOperador_Abrir @Usuario = N'conc.admin', @ClaveHash = N'H_CONC_ADMIN', @TokenSesion = @t OUTPUT, @OperadorId = @o OUTPUT, @Rol = @r OUTPUT;
+SELECT @t;
+"@)
+                $objId = [long](Invoke-SqlScalar -Connection $cleanConn -Sql "SELECT id FROM dbo.Operadores WHERE usuario = N'conc.obj';")
+                $connB = New-Object System.Data.SqlClient.SqlConnection($cleanDbBuilder.ConnectionString)
+                $connA = New-Object System.Data.SqlClient.SqlConnection($cleanDbBuilder.ConnectionString)
+                $concDetalle = ""; $concOk = $false
+                try {
+                    $connB.Open(); $connA.Open()
+                    $rcsi = [int](Invoke-SqlScalar -Connection $cleanConn -Sql "SELECT CAST(is_read_committed_snapshot_on AS INT) FROM sys.databases WHERE name = DB_NAME();")
+                    $txB = $connB.BeginTransaction()
+                    $cmdB = $connB.CreateCommand(); $cmdB.Transaction = $txB; $cmdB.CommandType = [System.Data.CommandType]::StoredProcedure
+                    $cmdB.CommandText = "dbo.usp_Operador_RestablecerClave"
+                    [void]$cmdB.Parameters.Add("@TokenSesion", [System.Data.SqlDbType]::VarBinary, 32); $cmdB.Parameters["@TokenSesion"].Value = $tokConcAdmin
+                    [void]$cmdB.Parameters.AddWithValue("@OperadorId", $objId)
+                    [void]$cmdB.Parameters.AddWithValue("@ClaveHash", "H_CONC_NUEVO")
+                    [void]$cmdB.Parameters.AddWithValue("@ClaveSal", "S2N")
+                    [void]$cmdB.Parameters.AddWithValue("@ClaveIteraciones", 600000)
+                    [void]$cmdB.Parameters.AddWithValue("@ClaveAlgoritmo", "PBKDF2-SHA256")
+                    [void]$cmdB.Parameters.AddWithValue("@RequiereCambioClave", $false)
+                    $pActB = $cmdB.Parameters.Add("@Actualizado", [System.Data.SqlDbType]::Bit); $pActB.Direction = [System.Data.ParameterDirection]::Output
+                    [void]$cmdB.ExecuteNonQuery()
+
+                    $cmdA = $connA.CreateCommand(); $cmdA.CommandType = [System.Data.CommandType]::StoredProcedure; $cmdA.CommandTimeout = 60
+                    $cmdA.CommandText = "dbo.usp_SesionOperador_Abrir"
+                    [void]$cmdA.Parameters.AddWithValue("@Usuario", "conc.obj")
+                    [void]$cmdA.Parameters.AddWithValue("@ClaveHash", "H_CONC_VIEJO")
+                    $pTokA = $cmdA.Parameters.Add("@TokenSesion", [System.Data.SqlDbType]::VarBinary, 32); $pTokA.Direction = [System.Data.ParameterDirection]::Output
+                    $pOidA = $cmdA.Parameters.Add("@OperadorId", [System.Data.SqlDbType]::BigInt); $pOidA.Direction = [System.Data.ParameterDirection]::Output
+                    $pRolA = $cmdA.Parameters.Add("@Rol", [System.Data.SqlDbType]::NVarChar, 20); $pRolA.Direction = [System.Data.ParameterDirection]::Output
+                    $taskA = $cmdA.ExecuteNonQueryAsync()
+                    $esperoAlReset = -not $taskA.Wait(1500)
+                    $txB.Commit()
+                    $errA = $null
+                    try { [void]$taskA.Wait(60000) } catch { $e = $_.Exception; while ($null -ne $e.InnerException) { $e = $e.InnerException }; $errA = $e }
+                    $abiertas = [int](Invoke-SqlScalar -Connection $cleanConn -Sql "SELECT COUNT(*) FROM dbo.SesionesOperador WHERE OperadorId = $objId AND CerradaUtc IS NULL;")
+                    $concOk = ($rcsi -eq 1) -and ($errA -is [System.Data.SqlClient.SqlException]) -and ($errA.Number -eq 50080) -and ($abiertas -eq 0)
+                    $concDetalle = "RCSI=$rcsi; Abrir esperó al reset=$esperoAlReset; error=$(if ($errA) { $errA.GetType().Name + ' ' + $errA.Number } else { 'ninguno (sesión emitida con la clave anterior)' }); sesiones abiertas del operador=$abiertas"
+                } finally {
+                    $connA.Close(); $connA.Dispose(); $connB.Close(); $connB.Dispose()
+                }
+                Assert-Check "SQL (#39 R2): un restablecimiento confirmado mientras se abre sesión con la clave anterior (RCSI) no deja sesión válida: Abrir compara e inserta bajo UPDLOCK/HOLDLOCK y falla con 50080" $concOk $concDetalle
+
+                # R2 #3: tras un restablecimiento con cambio obligatorio, la sesión del admin afectado no puede ejecutar operaciones
+                # privilegiadas en el servidor (50078) hasta cambiar su clave; sí puede renovar, leer su cuenta y cambiar la clave propia.
+                $reqRes = [int](Invoke-SqlScalar -Connection $cleanConn -Sql @"
+SET NOCOUNT ON;
+DECLARE @ok INT = 0, @act BIT, @newId BIGINT, @vig BIT, @exp DATETIME2(3);
+DECLARE @tAdm VARBINARY(32), @tObj VARBINARY(32), @o BIGINT, @r NVARCHAR(20), @req BIT;
+DECLARE @obj2 BIGINT = (SELECT id FROM dbo.Operadores WHERE usuario = N'conc.obj2');
+DECLARE @aid BIGINT, @ya BIT, @fhe DATETIME2(3), @fhr DATETIME2(3);
+DECLARE @ahora DATETIME2(3) = SYSUTCDATETIME();
+EXEC dbo.usp_SesionOperador_Abrir @Usuario = N'conc.admin', @ClaveHash = N'H_CONC_ADMIN', @TokenSesion = @tAdm OUTPUT, @OperadorId = @o OUTPUT, @Rol = @r OUTPUT;
+EXEC dbo.usp_Operador_RestablecerClave @TokenSesion = @tAdm, @OperadorId = @obj2, @ClaveHash = N'H_OBJ2_TEMP', @ClaveSal = N'S3T', @ClaveIteraciones = 600000, @ClaveAlgoritmo = N'PBKDF2-SHA256', @RequiereCambioClave = 1, @Actualizado = @act OUTPUT;
+EXEC dbo.usp_SesionOperador_Abrir @Usuario = N'conc.obj2', @ClaveHash = N'H_OBJ2_TEMP', @TokenSesion = @tObj OUTPUT, @OperadorId = @o OUTPUT, @Rol = @r OUTPUT, @RequiereCambioClave = @req OUTPUT;
+IF @tObj IS NOT NULL AND @req = 1 SET @ok += 1;
+BEGIN TRY EXEC dbo.usp_Operador_Crear @TokenSesion = @tObj, @Usuario = N'req.nuevo', @NombreCompleto = N'Req Nuevo', @Rol = N'admin', @ClaveHash = N'H', @ClaveSal = N'S', @ClaveIteraciones = 600000, @ClaveAlgoritmo = N'PBKDF2-SHA256', @RequiereCambioClave = 0, @NuevoOperadorId = @newId OUTPUT; END TRY BEGIN CATCH IF ERROR_NUMBER() = 50078 SET @ok += 1; END CATCH;
+BEGIN TRY EXEC dbo.usp_Operador_ActualizarPerfil @TokenSesion = @tObj, @OperadorId = $objId, @NombreCompleto = N'Escalado', @Rol = N'admin', @Activo = 1, @Actualizado = @act OUTPUT; END TRY BEGIN CATCH IF ERROR_NUMBER() = 50078 SET @ok += 1; END CATCH;
+BEGIN TRY EXEC dbo.usp_Operador_RestablecerClave @TokenSesion = @tObj, @OperadorId = $objId, @ClaveHash = N'H', @ClaveSal = N'S', @ClaveIteraciones = 600000, @ClaveAlgoritmo = N'PBKDF2-SHA256', @RequiereCambioClave = 0, @Actualizado = @act OUTPUT; END TRY BEGIN CATCH IF ERROR_NUMBER() = 50078 SET @ok += 1; END CATCH;
+BEGIN TRY EXEC dbo.usp_Operador_Listar @TokenSesion = @tObj; END TRY BEGIN CATCH IF ERROR_NUMBER() = 50078 SET @ok += 1; END CATCH;
+BEGIN TRY EXEC dbo.usp_Operador_ObtenerPorId @TokenSesion = @tObj, @OperadorId = $objId; END TRY BEGIN CATCH IF ERROR_NUMBER() = 50078 SET @ok += 1; END CATCH;
+BEGIN TRY
+    EXEC dbo.usp_Asistencia_RegistrarContingencia @TokenSesion = @tObj, @IdMiembro = 1, @FechaUtc = DATEADD(MINUTE, -60, @ahora), @InicioUtc = DATEADD(MINUTE, -120, @ahora), @FinUtc = DATEADD(MINUTE, -30, @ahora),
+        @ZonaHorariaPuesto = N'UTC', @VentanaSegundos = 300, @Motivo = N'Hoja de prueba R2', @NombreSocio = N'Socio', @Decision = N'Admitir', @RequiereRevision = 0,
+        @AsistenciaId = @aid OUTPUT, @YaRegistrada = @ya OUTPUT, @FechaHoraExistente = @fhe OUTPUT, @FechaHoraRegistrada = @fhr OUTPUT;
+END TRY BEGIN CATCH IF ERROR_NUMBER() = 50078 SET @ok += 1; END CATCH;
+CREATE TABLE #propia (id BIGINT, usuario NVARCHAR(50), nombreCompleto NVARCHAR(120), rol NVARCHAR(20), activo BIT, req BIT, fc DATETIME2(0), fa DATETIME2(0) NULL, ua DATETIME2(0) NULL);
+INSERT INTO #propia EXEC dbo.usp_Operador_ObtenerPorId @TokenSesion = @tObj, @OperadorId = @obj2;
+IF EXISTS (SELECT 1 FROM #propia WHERE id = @obj2 AND req = 1) SET @ok += 1;
+EXEC dbo.usp_SesionOperador_Renovar @TokenSesion = @tObj, @Vigente = @vig OUTPUT, @ExpiraUtc = @exp OUTPUT;
+IF @vig = 1 AND DATEDIFF(SECOND, SYSUTCDATETIME(), @exp) BETWEEN 700 AND 721 SET @ok += 1;
+EXEC dbo.usp_Operador_CambiarClavePropia @TokenSesion = @tObj, @ClaveHashActual = N'H_OBJ2_TEMP', @ClaveHashNueva = N'H_OBJ2_DEFINITIVA', @ClaveSalNueva = N'S3D', @ClaveIteracionesNueva = 600000, @ClaveAlgoritmoNueva = N'PBKDF2-SHA256', @Actualizado = @act OUTPUT;
+BEGIN TRY
+    EXEC dbo.usp_Operador_Crear @TokenSesion = @tObj, @Usuario = N'req.nuevo', @NombreCompleto = N'Req Nuevo', @Rol = N'recepcion', @ClaveHash = N'H', @ClaveSal = N'S', @ClaveIteraciones = 600000, @ClaveAlgoritmo = N'PBKDF2-SHA256', @RequiereCambioClave = 1, @NuevoOperadorId = @newId OUTPUT;
+    IF @act = 1 AND @newId IS NOT NULL SET @ok += 1;
+END TRY BEGIN CATCH END CATCH;
+SELECT @ok;
+"@)
+                Assert-Check "SQL (#39 R2): tras restablecer a un admin con cambio obligatorio, su sesión es rechazada (50078) en Crear, ActualizarPerfil, RestablecerClave, Listar, ObtenerPorId ajeno y contingencia; puede leer su cuenta, renovar (12 min) y cambiar su clave, y después opera" ($reqRes -eq 10) "$reqRes/10 condiciones"
             } finally {
                 $cleanConn.Close()
                 $cleanConn.Dispose()
@@ -3004,8 +3317,9 @@ DECLARE @ok INT = 0;
 BEGIN TRY DECLARE @h NVARCHAR(256) = (SELECT TOP 1 claveHash FROM dbo.Operadores WHERE usuario = N'admin.sql.asis'); END TRY BEGIN CATCH IF ERROR_NUMBER() IN (229, 230) SET @ok += 1; END CATCH;
 BEGIN TRY DECLARE @s NVARCHAR(128) = (SELECT TOP 1 claveSal FROM dbo.Operadores WHERE usuario = N'admin.sql.asis'); END TRY BEGIN CATCH IF ERROR_NUMBER() IN (229, 230) SET @ok += 1; END CATCH;
 BEGIN TRY DECLARE @x INT = (SELECT COUNT(*) FROM (SELECT TOP 1 * FROM dbo.Operadores) AS q); END TRY BEGIN CATCH IF ERROR_NUMBER() IN (229, 230) SET @ok += 1; END CATCH;
--- 2) SELECT de columnas no sensibles sigue permitido.
-IF EXISTS (SELECT 1 FROM dbo.Operadores WHERE id = $adminOpId AND usuario = N'admin.sql.asis' AND rol = N'admin' AND activo = 1) SET @ok += 1;
+-- 2) (#39 R2) Sin token admin tampoco se leen usuarios, roles ni estados: DENY SELECT sobre toda la tabla (229).
+BEGIN TRY DECLARE @u NVARCHAR(50) = (SELECT TOP 1 usuario FROM dbo.Operadores WHERE rol = N'admin' AND activo = 1); END TRY BEGIN CATCH IF ERROR_NUMBER() IN (229, 230) SET @ok += 1; END CATCH;
+BEGIN TRY DECLARE @n INT = (SELECT COUNT(*) FROM dbo.Operadores); END TRY BEGIN CATCH IF ERROR_NUMBER() IN (229, 230) SET @ok += 1; END CATCH;
 -- 3) INSERT, UPDATE y DELETE directos sobre dbo.Operadores fallan con 229.
 BEGIN TRY UPDATE dbo.Operadores SET rol = N'admin' WHERE id = $recepOpId; END TRY BEGIN CATCH IF ERROR_NUMBER() = 229 SET @ok += 1; END CATCH;
 BEGIN TRY UPDATE dbo.Operadores SET claveHash = N'HACKED' WHERE id = $adminOpId; END TRY BEGIN CATCH IF ERROR_NUMBER() = 229 SET @ok += 1; END CATCH;
@@ -3015,6 +3329,28 @@ BEGIN TRY DELETE FROM dbo.Operadores WHERE id = $recepOpId; END TRY BEGIN CATCH 
 DECLARE @sal NVARCHAR(128), @iter INT, @alg NVARCHAR(40), @enc BIT;
 EXEC dbo.usp_Operador_ObtenerParametrosClave @Usuario = N'admin.sql.asis', @ClaveSal = @sal OUTPUT, @ClaveIteraciones = @iter OUTPUT, @ClaveAlgoritmo = @alg OUTPUT, @Encontrado = @enc OUTPUT;
 IF @enc = 1 AND @sal = N'SAL_ASIS_TEST' AND @iter >= 600000 AND @alg = N'PBKDF2-SHA256' SET @ok += 1;
+-- 4b) (#39 R2) Usuario inexistente: misma forma de respuesta (Encontrado=1, sal base64 de 32 bytes, 600000, PBKDF2-SHA256),
+--     determinista para el mismo usuario y distinta entre usuarios: no permite enumerar cuentas.
+DECLARE @sal1 NVARCHAR(128), @sal2 NVARCHAR(128), @sal3 NVARCHAR(128), @it1 INT, @al1 NVARCHAR(40), @en1 BIT, @it3 INT, @al3 NVARCHAR(40), @en3 BIT;
+EXEC dbo.usp_Operador_ObtenerParametrosClave @Usuario = N'no.existe.asis', @ClaveSal = @sal1 OUTPUT, @ClaveIteraciones = @it1 OUTPUT, @ClaveAlgoritmo = @al1 OUTPUT, @Encontrado = @en1 OUTPUT;
+EXEC dbo.usp_Operador_ObtenerParametrosClave @Usuario = N'NO.EXISTE.ASIS ', @ClaveSal = @sal2 OUTPUT, @ClaveIteraciones = @it3 OUTPUT, @ClaveAlgoritmo = @al3 OUTPUT, @Encontrado = @en3 OUTPUT;
+EXEC dbo.usp_Operador_ObtenerParametrosClave @Usuario = N'otro.inexistente', @ClaveSal = @sal3 OUTPUT, @ClaveIteraciones = @it3 OUTPUT, @ClaveAlgoritmo = @al3 OUTPUT, @Encontrado = @en3 OUTPUT;
+IF @en1 = 1 AND @en3 = 1 AND LEN(@sal1) = 44 AND DATALENGTH(CAST(N'' AS XML).value('xs:base64Binary(sql:variable("@sal1"))', 'VARBINARY(64)')) = 32
+   AND @it1 = 600000 AND @al1 = N'PBKDF2-SHA256' AND @sal1 = @sal2 AND @sal1 <> @sal3 SET @ok += 1;
+-- 4c) (#39 R2) Listado y lectura de otras cuentas solo con token admin; sin token no hay filas; secreto, intentos y HMAC inaccesibles.
+DECLARE @tR2 VARBINARY(32), @oidR2 BIGINT, @rolR2 NVARCHAR(20);
+EXEC dbo.usp_SesionOperador_Abrir @Usuario = N'recep.sql.asis', @ClaveHash = N'HASH_RECEP_ASIS', @TokenSesion = @tR2 OUTPUT, @OperadorId = @oidR2 OUTPUT, @Rol = @rolR2 OUTPUT;
+BEGIN TRY EXEC dbo.usp_Operador_Listar @TokenSesion = @tR2; END TRY BEGIN CATCH IF ERROR_NUMBER() = 50081 SET @ok += 1; END CATCH;
+BEGIN TRY EXEC dbo.usp_Operador_Listar @TokenSesion = NULL; END TRY BEGIN CATCH IF ERROR_NUMBER() = 50081 SET @ok += 1; END CATCH;
+BEGIN TRY EXEC dbo.usp_Operador_ObtenerPorId @TokenSesion = @tR2, @OperadorId = $adminOpId; END TRY BEGIN CATCH IF ERROR_NUMBER() = 50081 SET @ok += 1; END CATCH;
+CREATE TABLE #propia (id BIGINT, usuario NVARCHAR(50), nombreCompleto NVARCHAR(120), rol NVARCHAR(20), activo BIT, req BIT, fc DATETIME2(0), fa DATETIME2(0) NULL, ua DATETIME2(0) NULL);
+INSERT INTO #propia EXEC dbo.usp_Operador_ObtenerPorId @TokenSesion = @tR2, @OperadorId = $recepOpId;
+INSERT INTO #propia EXEC dbo.usp_Operador_ObtenerPorId @TokenSesion = NULL, @OperadorId = $adminOpId;
+IF (SELECT COUNT(*) FROM #propia) = 1 AND EXISTS (SELECT 1 FROM #propia WHERE id = $recepOpId AND rol = N'recepcion') SET @ok += 1;
+EXEC dbo.usp_SesionOperador_Cerrar @TokenSesion = @tR2;
+BEGIN TRY DECLARE @sv VARBINARY(64) = (SELECT TOP 1 Valor FROM dbo.SecretosServidor); END TRY BEGIN CATCH IF ERROR_NUMBER() = 229 SET @ok += 1; END CATCH;
+BEGIN TRY DECLARE @ni INT = (SELECT COUNT(*) FROM dbo.IntentosLoginFallidos); END TRY BEGIN CATCH IF ERROR_NUMBER() = 229 SET @ok += 1; END CATCH;
+BEGIN TRY DECLARE @hm VARBINARY(32) = dbo.fn_Operador_HmacUsuario(N'sal', N'no.existe.asis'); END TRY BEGIN CATCH IF ERROR_NUMBER() = 229 SET @ok += 1; END CATCH;
 -- 5) Intentar abrir sesión de admin con la sal obtenida (sin conocer la contraseña / sin poder leer claveHash) falla con 50080.
 DECLARE @tFake VARBINARY(32), @oidF BIGINT, @rolF NVARCHAR(20);
 BEGIN TRY
@@ -3036,7 +3372,38 @@ EXEC dbo.usp_SesionOperador_Cerrar @TokenSesion = @tR;
 SELECT @ok;
 "@
                 $opsHardRes = [int](& $invokeRuntime $opsHardSql)
-                Assert-Check "SQL (#39 R1): login restringido no puede leer claveHash/claveSal (230) ni insertar/actualizar/borrar dbo.Operadores (229); SP de sal no expone hash y SPs admin rechazan token de recepción (50081)" ($opsHardRes -eq 13) "Verificado con $modoAuth; $opsHardRes/13 condiciones"
+                Assert-Check "SQL (#39 R1+R2): login restringido no lee dbo.Operadores (ni credenciales ni usuarios/roles/estados), no escribe (229); sal falsa determinista para inexistentes (sin enumeración); listado/lectura solo con token admin; secreto, intentos y HMAC inaccesibles; SPs admin rechazan token de recepción (50081)" ($opsHardRes -eq 22) "Verificado con $modoAuth; $opsHardRes/22 condiciones"
+
+                # R2 #1: limitación de intentos en el servidor por HMAC del usuario (no revela existencia): 10 fallos en 15 min
+                # pausan el usuario (50079) incluso con la clave correcta; los fallos quedan auditados como DENEGADO.
+                [void](Invoke-SqlScalar -Connection $adminConn -Sql "INSERT INTO dbo.Operadores (usuario, nombreCompleto, rol, claveHash, claveSal) VALUES (N'limite.asis', N'Limite Intentos', N'recepcion', N'HASH_LIMITE_ASIS', N'SAL_LIMITE_ASIS'); SELECT 1;")
+                $limiteSql = @"
+SET NOCOUNT ON;
+DECLARE @ok INT = 0, @i INT = 0, @fallos50080 INT = 0, @t VARBINARY(32), @oid BIGINT, @rol NVARCHAR(20);
+WHILE @i < 10
+BEGIN
+    BEGIN TRY EXEC dbo.usp_SesionOperador_Abrir @Usuario = N'limite.asis', @ClaveHash = N'MAL', @TokenSesion = @t OUTPUT, @OperadorId = @oid OUTPUT, @Rol = @rol OUTPUT; END TRY
+    BEGIN CATCH IF ERROR_NUMBER() = 50080 SET @fallos50080 += 1; END CATCH;
+    BEGIN TRY EXEC dbo.usp_SesionOperador_Abrir @Usuario = N'fantasma.asis', @ClaveHash = N'MAL', @TokenSesion = @t OUTPUT, @OperadorId = @oid OUTPUT, @Rol = @rol OUTPUT; END TRY
+    BEGIN CATCH IF ERROR_NUMBER() = 50080 SET @fallos50080 += 1; END CATCH;
+    SET @i += 1;
+END;
+IF @fallos50080 = 20 SET @ok += 1;
+SET @t = NULL;
+BEGIN TRY EXEC dbo.usp_SesionOperador_Abrir @Usuario = N'limite.asis', @ClaveHash = N'HASH_LIMITE_ASIS', @TokenSesion = @t OUTPUT, @OperadorId = @oid OUTPUT, @Rol = @rol OUTPUT; END TRY
+BEGIN CATCH IF ERROR_NUMBER() = 50079 AND @t IS NULL SET @ok += 1; END CATCH;
+BEGIN TRY EXEC dbo.usp_SesionOperador_Abrir @Usuario = N'fantasma.asis', @ClaveHash = N'MAL', @TokenSesion = @t OUTPUT, @OperadorId = @oid OUTPUT, @Rol = @rol OUTPUT; END TRY
+BEGIN CATCH IF ERROR_NUMBER() = 50079 SET @ok += 1; END CATCH;
+-- Otro usuario no queda afectado.
+DECLARE @tOk VARBINARY(32);
+EXEC dbo.usp_SesionOperador_Abrir @Usuario = N'recep.sql.asis', @ClaveHash = N'HASH_RECEP_ASIS', @TokenSesion = @tOk OUTPUT, @OperadorId = @oid OUTPUT, @Rol = @rol OUTPUT;
+IF @tOk IS NOT NULL SET @ok += 1;
+EXEC dbo.usp_SesionOperador_Cerrar @TokenSesion = @tOk;
+SELECT @ok;
+"@
+                $limiteRes = [int](& $invokeRuntime $limiteSql)
+                $limiteAud = [int](Invoke-SqlScalar -Connection $adminConn -Sql "SELECT CASE WHEN (SELECT COUNT(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'SESION_LOGIN' AND resultado = N'DENEGADO' AND operadorUsuario = N'limite.asis' AND operadorId IS NOT NULL) = 10 AND (SELECT COUNT(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'SESION_LOGIN' AND resultado = N'DENEGADO' AND operadorUsuario = N'desconocido' AND detalle LIKE N'%inexistente%') >= 10 AND NOT EXISTS (SELECT 1 FROM dbo.AuditoriaOperaciones WHERE operadorUsuario = N'fantasma.asis' OR detalle LIKE N'%fantasma%') AND NOT EXISTS (SELECT 1 FROM dbo.SesionesOperador s JOIN dbo.Operadores o ON o.id = s.OperadorId WHERE o.usuario = N'limite.asis') THEN 1 ELSE 0 END;")
+                Assert-Check "SQL (#39 R2): limitación de intentos en el servidor: 10 fallos en 15 min pausan el usuario (50079) aunque la clave sea correcta, igual para cuentas inexistentes; otro usuario no se ve afectado; fallos auditados sin guardar el texto tecleado" (($limiteRes -eq 4) -and ($limiteAud -eq 1)) "Verificado con $modoAuth; $limiteRes/4 condiciones; auditoría=$limiteAud"
 
                 $execOk = ([int](Invoke-SqlScalar -Connection $adminConn -Sql "SELECT CASE WHEN EXISTS (SELECT 1 FROM sys.database_permissions WHERE major_id = OBJECT_ID(N'dbo.usp_Asistencia_RegistrarContingencia') AND grantee_principal_id = DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime') AND permission_name = N'EXECUTE' AND state = 'G') THEN 1 ELSE 0 END;") -eq 1)
                 Assert-Check "SQL: Configure-SqlLeastPrivilege.sql concede EXECUTE del procedimiento de contingencia a rl_GymAppRuntime" $execOk "GRANT EXECUTE presente"

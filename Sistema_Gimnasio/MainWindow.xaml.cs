@@ -72,9 +72,10 @@ namespace Sistema_Gimnasio
 
         private void MonitorInactividad_InactividadDetectada(object sender, EventArgs e)
         {
+            // Mismo flujo para inactividad, rechazo de la renovación en el servidor o tope de 12 h (#31/#39).
             BloquearPorInactividadOCambio(
                 porInactividad: true,
-                mensajeBloqueo: "La sesión se bloqueó automáticamente tras 10 minutos de inactividad.");
+                mensajeBloqueo: SesionOperador.MotivoFinSesion ?? SesionOperador.MotivoFinInactividad);
         }
 
         private void BloquearPorInactividadOCambio(bool porInactividad, string mensajeBloqueo)

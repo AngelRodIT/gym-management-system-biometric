@@ -3372,15 +3372,15 @@ namespace Gym_System.Core
                         COALESCE(p.UnidadDuracionHistorico, me.unidadDuracion) AS UnidadDuracion,
                         p.MedioPago,
                         p.OperadorId,
-                        COALESCE(p.OperadorUsuario, op.usuario) AS OperadorUsuario,
-                        COALESCE(p.OperadorNombreHistorico, op.nombreCompleto, p.OperadorUsuario) AS OperadorNombre,
+                        p.OperadorUsuario AS OperadorUsuario,
+                        COALESCE(p.OperadorNombreHistorico, p.OperadorUsuario) AS OperadorNombre,
                         p.VigenciaInicioHistorico,
                         p.VigenciaFinHistorico,
                         p.FolioComprobante
                     FROM dbo.Pagos AS p
                     LEFT JOIN dbo.Miembros AS mi ON p.IdMiembro = mi.id
-                    LEFT JOIN dbo.Membresias AS me ON p.IdMembresia = me.id
-                    LEFT JOIN dbo.Operadores AS op ON p.OperadorId = op.id";
+                    LEFT JOIN dbo.Membresias AS me ON p.IdMembresia = me.id";
+                // Sin JOIN a dbo.Operadores: el rol de la app no puede leer cuentas (#39); el comprobante usa la instantánea histórica del pago.
             }
 
             return @"

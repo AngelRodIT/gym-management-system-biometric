@@ -20,6 +20,20 @@ namespace Gym_System.Core
         public static readonly TimeSpan TimeoutRevocacionPorDefecto = TimeSpan.FromSeconds(3);
         public static readonly TimeSpan IntervaloRenovacionPorDefecto = TimeSpan.FromMinutes(2);
 
+        /// <summary>
+        /// Ventana deslizante de la sesión en SQL Server (procedimientos de la migración 006): debe ser al menos el
+        /// bloqueo local por inactividad más el intervalo de renovación, para que el servidor nunca caduque antes
+        /// que el bloqueo local mientras el operador está activo.
+        /// </summary>
+        public static readonly TimeSpan VentanaDeslizanteServidor = TimeSpan.FromMinutes(12);
+
+        /// <summary>Tope absoluto de una sesión (igual que ExpiracionAbsolutaUtc en el servidor).</summary>
+        public static readonly TimeSpan DuracionMaximaSesion = TimeSpan.FromHours(12);
+
+        public const string MotivoFinInactividad = "La sesión se bloqueó automáticamente tras 10 minutos de inactividad.";
+        public const string MotivoFinServidor = "La sesión ya no es válida en el servidor (cerrada, caducada o la cuenta cambió). Inicia sesión nuevamente.";
+        public const string MotivoFinTopeAbsoluto = "La sesión alcanzó el máximo de 12 horas. Inicia sesión nuevamente.";
+
         private const int MaxPendientesRevocacion = 100;
         private static readonly TimeSpan AntiguedadMaximaPendiente = TimeSpan.FromHours(12);
 
@@ -28,6 +42,8 @@ namespace Gym_System.Core
         private static OperadorAutenticado _actual;
         private static DateTime _ultimaActividadUtc = DateTime.MinValue;
         private static DateTime _ultimaRenovacionServidorUtc = DateTime.MinValue;
+        private static DateTime _inicioSesionUtc = DateTime.MinValue;
+        private static string _motivoFinSesion;
         private static Func<DateTime> _proveedorRelojUtc = () => DateTime.UtcNow;
 
         private static TimeSpan _timeoutRevocacion = TimeoutRevocacionPorDefecto;
@@ -163,9 +179,17 @@ namespace Gym_System.Core
             DateTime marca = ahoraUtc ?? ObtenerAhoraUtc();
             lock (_sync)
             {
+                bool mismaSesion = _actual != null && _actual.Id == operador.Id && _inicioSesionUtc != DateTime.MinValue && _motivoFinSesion == null;
                 _actual = operador;
                 _ultimaActividadUtc = marca;
                 _ultimaRenovacionServidorUtc = marca;
+                if (!mismaSesion)
+                {
+                    // Una reemisión de la misma sesión (p. ej. tras cambiar la clave propia) conserva el tope absoluto.
+                    _inicioSesionUtc = marca;
+                }
+
+                _motivoFinSesion = null;
             }
 
             NotificarCambio(operador);
@@ -208,9 +232,24 @@ namespace Gym_System.Core
         internal static Action<byte[]> CerradorHashSesionServidor { get; set; }
 
         /// <summary>
-        /// Renueva en el servidor la ventana deslizante de 10 minutos para el token activo.
+        /// Renueva en el servidor la ventana deslizante (12 minutos) del token activo; devuelve false si el servidor ya no la reconoce.
         /// </summary>
-        internal static Action<byte[]> RenovadorSesionServidor { get; set; }
+        internal static Func<byte[], bool> RenovadorSesionServidor { get; set; }
+
+        /// <summary>
+        /// Motivo por el que la sesión dejó de ser válida (inactividad, rechazo del servidor o tope de 12 h);
+        /// null mientras siga vigente. La app lo muestra al bloquear con el mismo flujo que la inactividad.
+        /// </summary>
+        public static string MotivoFinSesion
+        {
+            get
+            {
+                lock (_sync)
+                {
+                    return _motivoFinSesion;
+                }
+            }
+        }
 
         public static void Cerrar()
         {
@@ -222,6 +261,8 @@ namespace Gym_System.Core
                 _actual = null;
                 _ultimaActividadUtc = DateTime.MinValue;
                 _ultimaRenovacionServidorUtc = DateTime.MinValue;
+                _inicioSesionUtc = DateTime.MinValue;
+                _motivoFinSesion = null;
                 timeout = _timeoutRevocacion;
             }
 
@@ -351,7 +392,7 @@ namespace Gym_System.Core
                     return false;
                 }
 
-                if ((marca - _ultimaActividadUtc) >= umbral)
+                if (SesionFinalizadaEnBloqueo(marca, umbral))
                 {
                     return false;
                 }
@@ -367,16 +408,33 @@ namespace Gym_System.Core
                 }
             }
 
-            Action<byte[]> renovador = RenovadorSesionServidor;
+            Func<byte[], bool> renovador = RenovadorSesionServidor;
             if (tokenARenovar != null && renovador != null)
             {
+                bool? vigenteEnServidor;
                 try
                 {
-                    IntentarEjecutarConTimeout(() => renovador(tokenARenovar), timeout);
+                    vigenteEnServidor = IntentarRenovarConTimeout(renovador, tokenARenovar, timeout);
                 }
                 finally
                 {
                     Array.Clear(tokenARenovar, 0, tokenARenovar.Length);
+                }
+
+                // false definitivo del servidor (sesión cerrada, caducada, cuenta inactiva o tope de 12 h): la sesión
+                // termina de inmediato y la app la bloquea con el mismo flujo que la inactividad. Un fallo transitorio
+                // (timeout o SQL caído) no la invalida: el servidor seguirá decidiendo en cada operación sensible.
+                if (vigenteEnServidor == false)
+                {
+                    lock (_sync)
+                    {
+                        if (_actual != null && _motivoFinSesion == null)
+                        {
+                            _motivoFinSesion = MotivoFinServidor;
+                        }
+                    }
+
+                    return false;
                 }
             }
 
@@ -399,7 +457,7 @@ namespace Gym_System.Core
                     return false;
                 }
 
-                return (referencia - _ultimaActividadUtc) >= umbral;
+                return SesionFinalizadaEnBloqueo(referencia, umbral);
             }
         }
 
@@ -411,6 +469,8 @@ namespace Gym_System.Core
             OperadorAutenticado previo;
             DateTime actividadPrevia;
             DateTime renovacionPrevia;
+            DateTime inicioPrevio;
+            string motivoPrevio;
             DateTime marca = ahoraUtc ?? ObtenerAhoraUtc();
 
             lock (_sync)
@@ -418,12 +478,60 @@ namespace Gym_System.Core
                 previo = _actual;
                 actividadPrevia = _ultimaActividadUtc;
                 renovacionPrevia = _ultimaRenovacionServidorUtc;
+                inicioPrevio = _inicioSesionUtc;
+                motivoPrevio = _motivoFinSesion;
                 _actual = operador;
                 _ultimaActividadUtc = operador != null ? marca : DateTime.MinValue;
                 _ultimaRenovacionServidorUtc = operador != null ? marca : DateTime.MinValue;
+                _inicioSesionUtc = operador != null ? marca : DateTime.MinValue;
+                _motivoFinSesion = null;
             }
 
-            return new AlcanceSesionTemporal(previo, actividadPrevia, renovacionPrevia);
+            return new AlcanceSesionTemporal(previo, actividadPrevia, renovacionPrevia, inicioPrevio, motivoPrevio);
+        }
+
+        /// <summary>
+        /// Debe invocarse con <c>_sync</c> tomado. Devuelve true si la sesión ya no es válida: rechazo del servidor,
+        /// tope absoluto de 12 h o inactividad, y fija el motivo correspondiente.
+        /// </summary>
+        private static bool SesionFinalizadaEnBloqueo(DateTime referencia, TimeSpan umbral)
+        {
+            if (_motivoFinSesion != null)
+            {
+                return true;
+            }
+
+            if (_inicioSesionUtc != DateTime.MinValue && (referencia - _inicioSesionUtc) >= DuracionMaximaSesion)
+            {
+                _motivoFinSesion = MotivoFinTopeAbsoluto;
+                return true;
+            }
+
+            if ((referencia - _ultimaActividadUtc) >= umbral)
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        private static bool? IntentarRenovarConTimeout(Func<byte[], bool> renovador, byte[] token, TimeSpan timeout)
+        {
+            byte[] copia = (byte[])token.Clone();
+            try
+            {
+                Task<bool> tarea = Task.Run(() => renovador(copia));
+                if (!tarea.Wait(timeout))
+                {
+                    return null;
+                }
+
+                return tarea.Result;
+            }
+            catch
+            {
+                return null;
+            }
         }
 
         private static bool IntentarEjecutarConTimeout(Action accion, TimeSpan timeout)
@@ -732,13 +840,17 @@ namespace Gym_System.Core
             private readonly OperadorAutenticado _previo;
             private readonly DateTime _actividadPrevia;
             private readonly DateTime _renovacionPrevia;
+            private readonly DateTime _inicioPrevio;
+            private readonly string _motivoPrevio;
             private bool _dispuesto;
 
-            public AlcanceSesionTemporal(OperadorAutenticado previo, DateTime actividadPrevia, DateTime renovacionPrevia)
+            public AlcanceSesionTemporal(OperadorAutenticado previo, DateTime actividadPrevia, DateTime renovacionPrevia, DateTime inicioPrevio, string motivoPrevio)
             {
                 _previo = previo;
                 _actividadPrevia = actividadPrevia;
                 _renovacionPrevia = renovacionPrevia;
+                _inicioPrevio = inicioPrevio;
+                _motivoPrevio = motivoPrevio;
             }
 
             public void Dispose()
@@ -754,6 +866,8 @@ namespace Gym_System.Core
                     _actual = _previo;
                     _ultimaActividadUtc = _actividadPrevia;
                     _ultimaRenovacionServidorUtc = _renovacionPrevia;
+                    _inicioSesionUtc = _inicioPrevio;
+                    _motivoFinSesion = _motivoPrevio;
                 }
             }
         }
