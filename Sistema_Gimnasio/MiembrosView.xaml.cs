@@ -38,7 +38,15 @@ namespace Sistema_Gimnasio.Views
 
                 if (dt != null)
                 {
-                    membersDataGrid.ItemsSource = null;
+                    dt.Columns.Add("Iniciales", typeof(string));
+                    foreach (DataRow fila in dt.Rows)
+                    {
+                        var palabras = fila["nombre"].ToString().Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+                        fila["Iniciales"] = string.Concat(palabras.Take(2).Select(p => StringInfo.GetNextTextElement(p))).ToUpperInvariant();
+                    }
+                    dt.DefaultView.Sort = (membersDataGrid.ItemsSource as DataView)?.Sort ?? "id DESC";
+                    FiltroTabla.Aplicar(dt.DefaultView, txtSearch.Text);
+
                     membersDataGrid.ItemsSource = dt.DefaultView;
                 }
                 else
@@ -85,41 +93,6 @@ namespace Sistema_Gimnasio.Views
            
         }
 
-        // Lógica para buscar un miembro con el buscador
-        private void txtSearch_TextChanged(object sender, TextChangedEventArgs e)
-        {
-            string filtro = txtSearch.Text.Trim().ToLower().Replace("'", "''");
-
-            if (string.IsNullOrEmpty(filtro))
-            {
-                CargarMiembros();
-                return;
-            }
-
-            try
-            {
-                Miembro_Conexion conexion = new Miembro_Conexion();
-                DataTable dt = conexion.ObtenerMiembros();
-
-                if (dt != null)
-                {
-                    DataView dv = dt.DefaultView;
-
-                    dv.RowFilter = $"nombre LIKE '%{filtro}%'"; 
-
-                    membersDataGrid.ItemsSource = null;
-                    membersDataGrid.ItemsSource = dv; 
-                }
-                else
-                {
-                    System.Windows.MessageBox.Show("No se pudo obtener la lista de miembros.");
-                }
-            }
-            catch (Exception ex)
-            {
-                System.Windows.MessageBox.Show("Error al filtrar miembros: " + ex.Message);
-            }
-        }
         // Lógica para editar un miembro
         private void editButton_Click(object sender, RoutedEventArgs e)
         {
@@ -127,7 +100,7 @@ namespace Sistema_Gimnasio.Views
             {
                 Autorizacion.Exigir(PermisoOperacion.EditarSocio, "Editar socio");
 
-                if (membersDataGrid.SelectedItem is DataRowView selectedRow)
+                if ((sender as Button)?.DataContext is DataRowView selectedRow)
                 {
                     long idUsuario = (long)selectedRow.Row["id"];
                     using (FormEditar formEditar = new FormEditar(idUsuario))
@@ -174,7 +147,7 @@ namespace Sistema_Gimnasio.Views
                 return;
             }
 
-            if (membersDataGrid.SelectedItem is DataRowView selectedRow)
+            if ((sender as Button)?.DataContext is DataRowView selectedRow)
             {
                 long idUsuario = (long)selectedRow.Row["id"];
 
@@ -226,7 +199,7 @@ namespace Sistema_Gimnasio.Views
             {
                 Autorizacion.Exigir(PermisoOperacion.CobrarPlan, "Cobrar plan de membresía");
 
-                if (membersDataGrid.SelectedItem is DataRowView selectedRow)
+                if ((sender as Button)?.DataContext is DataRowView selectedRow)
                 {
                     long idUsuario = (long)selectedRow.Row["id"];
 
@@ -254,7 +227,7 @@ namespace Sistema_Gimnasio.Views
             {
                 Autorizacion.Exigir(PermisoOperacion.CobrarPlan, "Consultar comprobantes del socio");
 
-                if (membersDataGrid.SelectedItem is DataRowView selectedRow)
+                if ((sender as Button)?.DataContext is DataRowView selectedRow)
                 {
                     long idUsuario = (long)selectedRow.Row["id"];
                     string nombreSocio = selectedRow.Row["nombre"] != DBNull.Value
@@ -321,5 +294,9 @@ namespace Sistema_Gimnasio.Views
 
 
 
+        private void txtSearch_TextChanged(object sender, TextChangedEventArgs e)
+        {
+            FiltroTabla.Aplicar(membersDataGrid?.ItemsSource as DataView, ((TextBox)sender).Text);
+        }
     }
 }

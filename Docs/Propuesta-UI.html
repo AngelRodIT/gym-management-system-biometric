@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="es">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Zona Fitness · Propuesta de interfaz</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font:14px "Segoe UI",Arial,sans-serif;color:#20271e}
+button,input{font:inherit;color:inherit}
+button{cursor:pointer;border:0;background:transparent;display:inline-flex;align-items:center;justify-content:center;gap:8px;border-radius:7px}
+button:focus-visible,input:focus-visible{outline:3px solid #98b573;outline-offset:2px}
+svg{width:17px;height:17px;flex:none}
+.app{display:grid;grid-template-columns:190px minmax(0,1fr);max-width:1360px;margin:0 auto;background:white;border-radius:22px;overflow:hidden}
+aside{background:#465c2e;color:white;border-radius:0 46px 0 0;padding:24px 13px;display:flex;flex-direction:column;gap:5px}
+img{width:76px;border-radius:50%;background:white;padding:3px;align-self:center}
+strong{text-align:center;margin:6px 0 30px;font-size:15px}
+aside button,aside span{display:flex;align-items:center;justify-content:start;gap:13px;padding:13px 14px}
+aside button:hover{background:#ffffff18}
+aside button[aria-pressed=true]{background:white;color:#465c2e;font-weight:600}
+aside span{color:#e3eadc}
+aside span:last-child{margin-top:auto;padding-top:40px;font-size:13px}
+main{padding:30px 24px;min-width:0}
+header,.tools,footer{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+h1{font-size:30px;letter-spacing:-.8px;margin:0}
+#add{background:#465c2e;color:white;padding:11px 15px;font-weight:600}
+#add:hover{background:#334721}
+.tools{margin:24px 0 14px}
+label{display:flex;align-items:center;gap:8px;border:1px solid #cdd5c9;border-radius:7px;padding:9px 12px;color:#63715d;max-width:100%}
+input{border:0;min-width:0;width:220px;background:white;color:#20271e}
+label:focus-within{border-color:#465c2e;box-shadow:0 0 0 2px #e3ecd9}
+input:focus-visible{outline:none}
+#refresh{color:#465c2e;border:1px solid #ccd6c2;padding:9px 12px;font-weight:600}
+#refresh:hover,.act:hover{background:#eaf0e5}
+.grid{overflow:auto;border:1px solid #dfe5db;border-radius:11px}
+table{width:100%;border-collapse:collapse;font-size:13px;white-space:nowrap; font-variant-numeric:tabular-nums}
+th,td{text-align:left;padding:0 9px;height:52px}
+th{height:40px;background:#f2f5ef;color:#48573f;font-size:12px}
+th button{font-weight:600;padding:0;gap:4px}
+th button:hover{text-decoration:underline}
+td{border-top:1px solid #e8ece5}
+tr:hover td{background:#f7faf5}
+td:first-child,th:first-child{padding-left:14px;color:#667062}
+td:nth-child(2){width:100%;font-weight:600}
+.name{display:flex;align-items:center;gap:8px}
+.name span{overflow:hidden;text-overflow:ellipsis;width:0;flex:1;min-width:108px}
+i{font-style:normal;background:#e8efdf;color:#465c2e;border-radius:50%;width:28px;line-height:28px;text-align:center;font-size:11px}
+.badge{display:inline-block;padding:4px 8px;border-radius:6px;font-size:12px;font-weight:600;background:#eef0ed;color:#525b50}
+.Activo{background:#e2f3e8;color:#216640}
+.Inactivo{background:#fff0dd;color:#8a4c0b}
+.money{text-align:right}
+.act{width:30px;height:30px;color:#2866ab}
+.act+.act{margin-left:3px}
+.act.delete{color:#b33b38}
+.act.delete:hover{background:#fcebea}
+.act.pay{color:#367340}
+footer{margin:13px 1px;color:#687363;font-size:12px}
+#note{line-height:1.5;min-height:44px;color:#465c2e}
+.empty{text-align:center;height:156px}
+@media(max-width:1010px){
+.app{grid-template-columns:1fr}
+aside{flex-direction:row;align-items:center;padding:10px 14px;border-radius:0;flex-wrap:wrap}
+aside span,aside span:last-child{display:none}
+img{width:42px}strong{margin:0 auto 0 4px;font-size:14px}
+aside button{padding:9px;gap:6px;font-size:13px}
+main{padding:20px 14px}
+}
+@media(max-width:790px){
+th,td{padding:0 5px;font-size:12px}
+.name span{min-width:92px}
+i{display:none}
+.badge{font-size:11px;padding:4px 5px}
+.act{width:26px}
+}
+@media(max-width:590px){
+strong{width:calc(100% - 60px);text-align:left}
+aside button{flex:1;padding:9px 3px}
+aside button svg{display:none}
+h1{font-size:24px}
+#add{font-size:12px;padding:10px}
+label{flex:1;min-width:145px}
+input{width:100%}
+}
+</style>
+<div class="app">
+<aside>
+<img src="../Sistema_Gimnasio/Images/Logo_zonafitness-modified.png" alt="">
+<strong>Gimnasio Zona Fitness</strong>
+<span data-icon="home">Inicio</span>
+<button data-icon="users">Miembros</button>
+<span data-icon="pay">Pagos</span>
+<button data-icon="card">Membresías</button>
+<button data-icon="user">Visitas</button>
+<span data-icon="screen">Sistema de acceso</span>
+</aside>
+<main>
+<header><h1></h1><button id="add"></button></header>
+<div class="tools">
+<label data-icon="search"><input type="search" aria-label="Buscar en la tabla"></label>
+<button id="refresh" data-icon="refresh">Actualizar estados</button>
+</div>
+<div class="grid" tabindex="0" role="region" aria-label="Registros">
+<table><thead></thead><tbody></tbody></table>
+</div>
+<footer><span id="count" aria-live="polite"></span><span>Propuesta · Datos de ejemplo</span></footer>
+<div id="note" role="status"></div>
+</main>
+</div>
+<script>
+const paths={
+ home:'M3 10 12 3 21 10V21H15V14H9V21H3Z',
+ user:'M16 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M4 21v-2a8 5 0 0 1 16 0v2',
+ users:'M13 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M2 20a7 5 0 0 1 14 0M16 4q7 4 0 8M18 15q4 1 4 5',
+ pay:'M2 5H22V19H2ZM15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0M5 12h.2M19 12h-.2',
+ card:'M2 5H22V19H2ZM2 10H22M6 15H10',
+ screen:'M2 4H22V17H2ZM12 17V21M7 21H17',
+ search:'M18 10a8 8 0 1 1-16 0 8 8 0 1 1 16 0M16 16l6 6',
+ refresh:'M20 10a8 8 0 1 0-1 7M20 4v6h-6',
+ add:'M12 4v16M4 12h16',
+ edit:'M4 16 17 3 21 7 8 20 3 21ZM14 6l4 4',
+ delete:'M3 6H21M9 6V3H15V6M6 6l1 15H17L18 6M10 10v7M14 10v7'
+}
+const icon=k=>'<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="'+paths[k]+'"/></svg>'
+const $=s=>document.querySelector(s)
+document.querySelectorAll('[data-icon]').forEach(el=>el.insertAdjacentHTML('afterbegin',icon(el.dataset.icon)))
+const views=[
+ ['Miembros','Agregar miembro','Buscar por nombre, ID o plan',['ID','Miembro','Estado','Membresía','Inicio','Fin'],[
+ [228,'Ana Torres','Activo','Mensual','05/12/2026','05/01/2027'],
+ [227,'Luis Herrera','Sin membresía','—','—','—'],
+ [226,'María Fernanda del Río','Activo','Trimestral','12/10/2026','12/01/2027'],
+ [225,'Diego Cruz','Inactivo','Mensual','08/11/2026','08/12/2026'],
+ [224,'Sofía Pérez','Activo','Anual','02/06/2026','02/06/2027'],
+ [223,'Hugo Medina','Activo','Mensual','10/12/2026','10/01/2027'],
+ [222,'Julia Santos','Sin membresía','—','—','—'],
+ [221,'Raúl Vega','Inactivo','Trimestral','10/09/2026','10/12/2026']]],
+ ['Membresías','Agregar membresía','Buscar membresía',['ID','Membresía','Duración','Precio'],[
+ [4,'Anual','12 meses',4800],[3,'Trimestral','3 meses',1350],[2,'Mensual','1 mes',500],[1,'Semanal','7 días',180]]],
+ ['Visitas','Registrar visita','Buscar por nombre o ID',['ID','Nombre','Fecha','Precio'],[
+ [314,'Gabriela Flores','16/12/2026',80],[313,'Carlos Gómez','16/12/2026',80],[312,'Alejandra Ortiz','15/12/2026',80],[311,'José León','14/12/2026',75]]]
+]
+const menu=document.querySelectorAll('aside button'), search=$('input')
+let page=0,sort=0,dir=-1
+const normalize=s=>s.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'')
+const key=v=>typeof v==='string'&&v.includes('/')?v.split('/').reverse().join(''):v
+function draw(){
+ const [title,add,hint,columns,data]=views[page]
+ const rows=data.filter(r=>normalize(r.join(' ')).includes(normalize(search.value.trim())))
+ rows.sort((a,b)=>dir*String(key(a[sort])).localeCompare(String(key(b[sort])),'es',{numeric:true}))
+ $('thead').innerHTML='<tr>'+columns.map((c,j)=>'<th class="'+(c==='Precio'?'money':'')+'" aria-sort="'+(sort===j?(dir===1?'ascending':'descending'):'none')+'"><button>'+c+(sort===j?(dir===1?' ↑':' ↓'):'')+'</button></th>').join('')+(page===2?'':'<th>Opciones</th>')+'</tr>'
+ document.querySelectorAll('th button').forEach((b,j)=>b.onclick=()=>{dir=sort===j?-dir:1;sort=j;draw();document.querySelectorAll('th button')[j].focus()})
+ $('tbody').innerHTML=rows.map(r=>{
+ const name=r[1],initials=name.split(' ').map(w=>w[0]).slice(0,2).join('')
+ const actions=page===2?'':'<td>'+[['edit','Editar'],['delete','Eliminar'],['pay','Registrar pago']].slice(0,page===0?3:2).map(([k,t])=>'<button class="act '+k+'" title="'+t+'" aria-label="'+t+' · '+name+'">'+icon(k)+'</button>').join('')+'</td>'
+ return '<tr>'+r.map((v,j)=>{
+ if(j===1)return '<td><div class="name">'+(page===0?'<i>'+initials+'</i>':'')+'<span title="'+name+'">'+name+'</span></div></td>'
+ if(page===0&&j===2)return '<td><span class="badge '+v+'">'+v+'</span></td>'
+ if(columns[j]==='Precio')return '<td class="money">'+v.toLocaleString('es-MX',{style:'currency',currency:'MXN'})+'</td>'
+ return '<td>'+v+'</td>'
+ }).join('')+actions+'</tr>'
+ }).join('')||'<tr><td class="empty" colspan="'+(columns.length+(page===2?0:1))+'">Sin resultados. Prueba con otro término o borra la búsqueda.</td></tr>'
+ $('#count').textContent=rows.length+' de '+data.length+' registros'
+ $('#note').textContent=''
+}
+function select(j){
+ page=j;sort=0;dir=-1;search.value=''
+ menu.forEach((b,n)=>b.setAttribute('aria-pressed',n===j))
+ const [title,add,hint]=views[j]
+ $('h1').textContent=title
+ $('#add').innerHTML=icon('add')+add
+ $('#refresh').style.display=j===0?'inline-flex':'none'
+ search.placeholder=hint
+ draw()
+}
+menu.forEach((b,j)=>b.onclick=()=>select(j))
+search.oninput=draw
+$('main').onclick=e=>{
+ const b=e.target.closest('.act,#add,#refresh')
+ if(b)$('#note').textContent=(b.getAttribute('aria-label')||b.textContent)+' · Vista de ejemplo. Esta acción no modifica registros.'
+}
+select(0)
+</script>
+</html>

@@ -5,186 +5,138 @@
              xmlns:local="clr-namespace:Sistema_Gimnasio"
              xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
              xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
-             mc:Ignorable="d"
-             HorizontalAlignment="Stretch"
-             VerticalAlignment="Stretch"
-             d:DesignHeight="500" d:DesignWidth="800">
-    <UserControl.Resources>
-        <BooleanToVisibilityConverter x:Key="BoolToVis"/>
-        <Style x:Key="gridRetireButton" TargetType="Button" BasedOn="{StaticResource gridRemoveButton}">
-            <Style.Triggers>
-                <Trigger Property="IsEnabled" Value="False">
-                    <Setter Property="Background" Value="#9CA3AF"/>
-                    <Setter Property="BorderBrush" Value="#6B7280"/>
-                    <Setter Property="Opacity" Value="0.6"/>
-                </Trigger>
-            </Style.Triggers>
-        </Style>
-    </UserControl.Resources>
-
-    <!--Seccion Principal-->
-    <Grid Background="White" Grid.Column="1" Margin="0,20,-47,10" Grid.Row="1">
-        <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="51*"/>
-            <ColumnDefinition Width="26*"/>
-        </Grid.ColumnDefinitions>
+             mc:Ignorable="d" d:DesignHeight="600" d:DesignWidth="880"
+             FontSize="13" Language="es-MX" UseLayoutRounding="True">
+    <Grid Margin="24,16,24,20">
         <Grid.RowDefinitions>
-            <RowDefinition Height="63*" />
-            <RowDefinition Height="auto" MinHeight="55" />
-            <RowDefinition Height="auto" />
-            <RowDefinition Height="352*" MinHeight="300" />
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
-        <!--Titulo de la pagina-->
-        <TextBlock Text="Membresias" Grid.Row="0" Grid.Column="0" FontSize="32" FontWeight="Bold" Margin="10,4,0,17"
-                   HorizontalAlignment="Left" Foreground="Black" Width="200"/>
-
-        <!--Nota operativa sobre retiro de planes y filtro de visibilidad-->
-        <StackPanel Grid.Row="1" Grid.Column="0" Margin="28,0,32,6" Orientation="Vertical">
-            <TextBlock Text="Retirar un plan lo oculta de los cobros nuevos y conserva pagos, montos y vigencias de los socios actuales."
-                       Foreground="#4B5563"
-                       FontSize="12"
-                       TextWrapping="Wrap"/>
-            <CheckBox x:Name="chkMostrarRetiradas"
-                      Content="Mostrar planes retirados"
-                      IsChecked="True"
-                      Margin="0,6,0,0"
-                      Checked="chkMostrarRetiradas_Changed"
-                      Unchecked="chkMostrarRetiradas_Changed"/>
-        </StackPanel>
-
-        <Button x:Name="addButton" Style="{StaticResource addButton}" Height="35" Margin="0,192,0,0" VerticalAlignment="Top" Click="addButton_Click" HorizontalAlignment="Left" Grid.Row="3" Grid.Column="1" Width="150">
-            <StackPanel Orientation="Horizontal">
-                <Icon:PackIconMaterial Kind="Plus" VerticalAlignment="Center" Width="11" Height="11" Margin="0 1 8 0"/>
-                <TextBlock Text="Agregar Membresia"/>
-            </StackPanel>
-        </Button>
-
-        <!--Catalogo de membresias-->
-        <DataGrid
-                AutoGenerateColumns="False"
-                Style="{DynamicResource DataGridStyle1}"
-                CellStyle="{DynamicResource DataGridCellStyle1}"
-                RowStyle="{DynamicResource DataGridRowStyle1}"
-                Grid.Row="3"
-                MinHeight="200"
-                MaxWidth="700"
-                x:Name="membershipsDataGrid"
-                SelectionChanged="membershipsDataGrid_SelectionChanged"
-                Margin="28,16,32,-11"
-                RenderTransformOrigin="0.5,0.5"
-                ColumnWidth="*"
-                HeadersVisibility="Column"
-                HorizontalScrollBarVisibility="Auto"
-                CanUserAddRows="False">
-            <DataGrid.RenderTransform>
-                <TransformGroup>
-                    <ScaleTransform/>
-                    <RotateTransform/>
-                </TransformGroup>
-            </DataGrid.RenderTransform>
-            <DataGrid.Columns>
-                <DataGridCheckBoxColumn CanUserResize="False" Width="auto">
-                    <DataGridCheckBoxColumn.HeaderTemplate>
-                        <DataTemplate>
-                            <CheckBox/>
-                        </DataTemplate>
-                    </DataGridCheckBoxColumn.HeaderTemplate>
-                </DataGridCheckBoxColumn>
-
-                <DataGridTextColumn Header="Id" IsReadOnly="True" CanUserResize="False" Width="auto" Binding="{Binding id}" />
-                <DataGridTemplateColumn Header="Membresia" IsReadOnly="True" Width="*" >
-                    <DataGridTemplateColumn.CellTemplate>
-                        <DataTemplate>
-                            <StackPanel Orientation="Horizontal">
-                                <Border Width="25" Height="25" CornerRadius="50" Margin="0 0 10 0" Background="red">
-                                    <TextBlock Text="..."
-                                               VerticalAlignment="Center"
-                                               HorizontalAlignment="Center"
-                                               Foreground="White"
-                                               Margin="0 0 0 1"
-                                               />
-                                </Border>
-                                <TextBlock Text="{Binding Nombre}" VerticalAlignment="Center"/>
-                            </StackPanel>
-                        </DataTemplate>
-                    </DataGridTemplateColumn.CellTemplate>
-                </DataGridTemplateColumn>
-                <DataGridTextColumn Header="Duración" IsReadOnly="True" CanUserResize="False" Width="auto" Binding="{Binding Duracion}" />
-                <DataGridTextColumn Header="Unidad" IsReadOnly="True" CanUserResize="False" Width="auto" Binding="{Binding UnidadDuracion}" />
-                <DataGridTextColumn Header="Precio" IsReadOnly="True" CanUserResize="False" Width="auto" Binding="{Binding Precio}"/>
-                <DataGridTextColumn Header="Estado" IsReadOnly="True" CanUserResize="False" Width="auto" Binding="{Binding Estado}"/>
-                <DataGridTemplateColumn Header="Opciones" IsReadOnly="True" Width="auto">
-                    <DataGridTemplateColumn.CellTemplate>
-                        <DataTemplate>
-                            <StackPanel Orientation="Horizontal">
-                                <Button x:Name="editButton" Style="{StaticResource gridEditButton}" Click="editButton_Click" ToolTip="Editar membresía" Margin="0,0,6,0">
-                                    <Icon:PackIconMaterial Kind="PencilOutline" Style="{StaticResource gridButtonIcon}"/>
-                                </Button>
-                                <Button x:Name="retireButton"
-                                        Style="{StaticResource gridRetireButton}"
-                                        Click="retireButton_Click"
-                                        IsEnabled="{Binding activa}"
-                                        ToolTip="Retirar plan de cobros nuevos sin eliminar pagos ni vigencias">
-                                    <StackPanel Orientation="Horizontal">
-                                        <Icon:PackIconMaterial Kind="Archive" Style="{StaticResource gridButtonIcon}"/>
-                                        <TextBlock Text="Retirar" Margin="4,0,0,0" VerticalAlignment="Center" FontSize="11"/>
-                                    </StackPanel>
-                                </Button>
-                            </StackPanel>
-                        </DataTemplate>
-                    </DataGridTemplateColumn.CellTemplate>
-                </DataGridTemplateColumn>
-            </DataGrid.Columns>
-        </DataGrid>
-        <!--Panel de alta de plan-->
-        <Border HorizontalAlignment="Left" Height="177" Margin="0,10,0,0"
-                Grid.Row="3" VerticalAlignment="Top"
-                Width="250" Grid.Column="1"
-                Background="#465C2E"
-                CornerRadius="10">
+        <Grid>
+            <TextBlock Style="{StaticResource PageTitle}" Text="Membresías"/>
+        </Grid>
+        <Border Grid.Row="1" Margin="0,16,0,0" Background="#F5F8F2" CornerRadius="9" Padding="14">
             <Grid>
-                <Grid.RowDefinitions>
-                    <RowDefinition Height="auto" />
-                    <RowDefinition Height="auto" />
-                    <RowDefinition Height="auto" />
-                    <RowDefinition Height="auto" />
-                    <RowDefinition Height="auto" />
-                </Grid.RowDefinitions>
+                <Grid.Resources>
+                    <Style TargetType="TextBox">
+                        <Setter Property="Height" Value="34"/>
+                        <Setter Property="VerticalContentAlignment" Value="Center"/>
+                        <Setter Property="Padding" Value="7,0"/>
+                        <Setter Property="BorderBrush" Value="#BCCAB4"/>
+                    </Style>
+                </Grid.Resources>
                 <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="auto"/>
-                    <ColumnDefinition Width="auto"/>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="102"/>
+                    <ColumnDefinition Width="110"/>
+                    <ColumnDefinition Width="122"/>
+                    <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
-
-                <!-- Titulo del grid -->
-                <TextBlock Text="Introducir nueva Membresia: "
-                      HorizontalAlignment="Center" Margin="0,0,0,10"
-                      Grid.Row="0" FontWeight="SemiBold" />
-                <!-- Fixed Rectangle with TextBlock -->
-                <Grid Grid.Row="1" Width="250" Height="50">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="21*"/>
-                        <ColumnDefinition Width="229*"/>
-                    </Grid.ColumnDefinitions>
-                    <TextBlock Text="Nombre:" HorizontalAlignment="Left" VerticalAlignment="Center" FontWeight="SemiBold" Grid.ColumnSpan="2"/>
-                    <TextBox x:Name="txtNombre" HorizontalAlignment="Left"
-                             Width="190" Foreground="Black" Style="{DynamicResource textbox}" Grid.Column="1" Margin="39,0,0,0"/>
-                </Grid>
-                <Grid Grid.Row="2" Width="250" Height="50">
-                    <TextBlock Text="Duracion:" HorizontalAlignment="Left" VerticalAlignment="Center" FontWeight="SemiBold"/>
-                    <TextBox x:Name="txtDuracion" HorizontalAlignment="Left"
-                 Width="116" Foreground="Black" Style="{DynamicResource textbox}" Margin="61,0,0,0"/>
-                </Grid>
-                <ComboBox x:Name="cbUnidadTiempo" Width="50" Height="20" Margin="5" Grid.Row="2" HorizontalAlignment="Right">
-                    <ComboBoxItem Content="Días" IsSelected="True"/>
-                    <ComboBoxItem Content="Meses"/>
-                </ComboBox>
-                <Grid Grid.Row="3" Width="250" Height="50">
-                    <TextBlock Text="Precio:" HorizontalAlignment="Left" VerticalAlignment="Center" FontWeight="SemiBold"/>
-                    <TextBox x:Name="txtPrecio" HorizontalAlignment="Right" VerticalAlignment="Center"
-                 Width="190" Foreground="Black" Style="{DynamicResource textbox}"/>
-                </Grid>
-                <Separator Grid.Row="4" Background="#465C2E" Margin="0,0,10,0" />
+                <StackPanel Grid.Column="0" Margin="0,0,12,0">
+                    <TextBlock Text="Nombre" Margin="0,0,0,5" FontWeight="SemiBold"/>
+                    <TextBox x:Name="txtNombre" AutomationProperties.Name="Nombre"/>
+                </StackPanel>
+                <StackPanel Grid.Column="1" Margin="0,0,12,0">
+                    <TextBlock Text="Duración" Margin="0,0,0,5" FontWeight="SemiBold"/>
+                    <TextBox x:Name="txtDuracion" AutomationProperties.Name="Duración"/>
+                </StackPanel>
+                <StackPanel Grid.Column="2" Margin="0,0,12,0">
+                    <TextBlock Text="Unidad" Margin="0,0,0,5" FontWeight="SemiBold"/>
+                    <ComboBox x:Name="cbUnidadTiempo" AutomationProperties.Name="Unidad" Height="34" VerticalContentAlignment="Center">
+                        <ComboBoxItem Content="Días" IsSelected="True"/>
+                        <ComboBoxItem Content="Meses"/>
+                    </ComboBox>
+                </StackPanel>
+                <StackPanel Grid.Column="3" Margin="0,0,12,0">
+                    <TextBlock Text="Precio" Margin="0,0,0,5" FontWeight="SemiBold"/>
+                    <TextBox x:Name="txtPrecio" AutomationProperties.Name="Precio"/>
+                </StackPanel>
+                <Button x:Name="addButton" Grid.Column="4" Style="{StaticResource PrimaryAction}" Height="34" VerticalAlignment="Bottom"
+                        Content="Agregar membresía" Click="addButton_Click"/>
             </Grid>
         </Border>
+        <Grid Grid.Row="2" Margin="0,18,0,14">
+            <TextBox x:Name="txtSearch" Style="{StaticResource SearchBox}" TextChanged="txtSearch_TextChanged"
+                     Tag="Buscar por nombre o ID"/>
+            <CheckBox x:Name="chkMostrarRetiradas" HorizontalAlignment="Right" VerticalAlignment="Center"
+                      Content="Mostrar planes retirados" IsChecked="True" Checked="chkMostrarRetiradas_Changed"
+                      Unchecked="chkMostrarRetiradas_Changed"
+                      ToolTip="Retirar un plan lo oculta de los cobros nuevos y conserva pagos y vigencias."/>
+        </Grid>
+        <Border Grid.Row="3" BorderBrush="#DFE5DB" BorderThickness="1" CornerRadius="10" Padding="3">
+            <Grid>
+                <DataGrid x:Name="membershipsDataGrid" Style="{StaticResource RecordsTable}">
+                    <DataGrid.Columns>
+                        <DataGridTextColumn Header="ID" Binding="{Binding id}" Width="Auto" MinWidth="54"
+                                            ElementStyle="{StaticResource TableText}" SortDirection="Descending"/>
+                        <DataGridTextColumn Header="Membresía" Binding="{Binding Nombre}" Width="*" MinWidth="145"
+                                            ElementStyle="{StaticResource NameText}"/>
+                        <DataGridTemplateColumn Header="Duración" SortMemberPath="Duracion" Width="150">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <TextBlock>
+                                        <TextBlock.Text>
+                                            <MultiBinding StringFormat="{}{0} {1}">
+                                                <Binding Path="Duracion"/>
+                                                <Binding Path="UnidadDuracion"/>
+                                            </MultiBinding>
+                                        </TextBlock.Text>
+                                    </TextBlock>
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
+                        <DataGridTextColumn Header="Precio" Binding="{Binding Precio, StringFormat=C2, ConverterCulture=es-MX}"
+                                            Width="Auto" MinWidth="120" HeaderStyle="{StaticResource PriceHeader}"
+                                            ElementStyle="{StaticResource PriceText}"/>
+                        <DataGridTextColumn Header="Estado" Binding="{Binding Estado}" Width="Auto" MinWidth="105"
+                                            ElementStyle="{StaticResource TableText}"/>
+                        <DataGridTemplateColumn Header="Opciones" CanUserSort="False" Width="Auto">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
+                                        <Button Style="{StaticResource RowAction}" Click="editButton_Click"
+                                                ToolTip="Editar membresía" Foreground="#2866AB">
+                                            <Icon:PackIconMaterial Kind="PencilOutline" Width="17" Height="17"/>
+                                        </Button>
+                                        <Button Style="{StaticResource RowAction}" Click="retireButton_Click"
+                                                IsEnabled="{Binding activa}" Foreground="#465C2E" Width="Auto" Padding="7,0"
+                                                ToolTip="Retirar plan de cobros nuevos sin eliminar pagos ni vigencias">
+                                            <StackPanel Orientation="Horizontal">
+                                                <Icon:PackIconMaterial Kind="Archive" Width="17" Height="17"/>
+                                                <TextBlock Text="Retirar" Margin="5,0,0,0" VerticalAlignment="Center"/>
+                                            </StackPanel>
+                                        </Button>
+                                    </StackPanel>
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
+                    </DataGrid.Columns>
+                </DataGrid>
+                <TextBlock HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="#63715D"
+                           Text="Sin registros. Revisa la búsqueda o agrega un registro.">
+                    <TextBlock.Style>
+                        <Style TargetType="TextBlock">
+                            <Setter Property="Visibility" Value="Collapsed"/>
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding HasItems, ElementName=membershipsDataGrid}" Value="False">
+                                    <Setter Property="Visibility" Value="Visible"/>
+                                </DataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </TextBlock.Style>
+                </TextBlock>
+            </Grid>
+        </Border>
+        <TextBlock Grid.Row="4" Margin="0,12,0,0" Foreground="#63715D">
+            <TextBlock.Text>
+                <MultiBinding StringFormat="{}{0} de {1} registros" FallbackValue="Sin registros">
+                    <Binding ElementName="membershipsDataGrid" Path="Items.Count"/>
+                    <Binding ElementName="membershipsDataGrid" Path="ItemsSource.Table.Rows.Count"/>
+                </MultiBinding>
+            </TextBlock.Text>
+        </TextBlock>
     </Grid>
 </UserControl>
