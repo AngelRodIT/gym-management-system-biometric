@@ -780,6 +780,13 @@ try {
         $shaOk = (Test-Path -LiteralPath $shaFile) -and ((Get-Content -LiteralPath $shaFile -Raw).Split(' ')[0].Trim() -eq (Get-GymFileSha256 -Path $zipV1))
         Assert-Check "Hash SHA-256 publicado junto al paquete" $shaOk
 
+
+        $extractV1 = Expand-GymPackage -PackagePath $zipV1 -StagingRoot (Join-Path $workRoot "extraido")
+        $manifestV1 = Read-GymManifest -PackageRoot $extractV1
+        $integrity = Test-GymPackageIntegrity -PackageRoot $extractV1 -Manifest $manifestV1
+        Assert-Check "Manifiesto: SHA-256 y tamaño de cada archivo coinciden (-Force)" ($integrity.Count -eq 0) ("$(@($manifestV1.archivos).Count) archivos; " + ($integrity -join "; "))
+        Assert-Check "Manifiesto: versión y commit" (([string]$manifestV1.version -match '^\d+(\.\d+){1,3}[0-9A-Za-z.\-]*\+[0-9a-f]{7}$') -and ([string]$manifestV1.commit -match '^[0-9a-f]{7,40}$')) "version=$($manifestV1.version) origen=$($manifestV1.origenVersion)"
+
         # Deuda #44 (bloqueante 5): hash publicado, manifiesto y contenido se verifican sobre la MISMA apertura del .zip;
         # sustituir el archivo entre la comprobación del hash y la lectura del manifiesto no es posible.
         $toctouDir = Join-Path $workRoot "toctou-unidad"
@@ -809,13 +816,7 @@ try {
             ($null -ne $toctouRes) -and (@($toctouRes.Problems).Count -eq 0) -and ([string]$toctouRes.Manifest.version -eq [string]$manifestV1.version) -and
             ($script:toctouSwap.Overwrite -eq "bloqueado") -and ($script:toctouSwap.Rename -eq "bloqueado") -and
             ($toctouHashAfter -eq (Get-GymFileSha256 -Path $zipV1)) -and $controlSwap
-        ) "sustitución=$($script:toctouSwap.Overwrite); renombrado=$($script:toctouSwap.Rename); versión=$(if ($toctouRes) { $toctouRes.Manifest.version }); control sin retener=$controlSwap; $toctouErr"
-
-        $extractV1 = Expand-GymPackage -PackagePath $zipV1 -StagingRoot (Join-Path $workRoot "extraido")
-        $manifestV1 = Read-GymManifest -PackageRoot $extractV1
-        $integrity = Test-GymPackageIntegrity -PackageRoot $extractV1 -Manifest $manifestV1
-        Assert-Check "Manifiesto: SHA-256 y tamaño de cada archivo coinciden (-Force)" ($integrity.Count -eq 0) ("$(@($manifestV1.archivos).Count) archivos; " + ($integrity -join "; "))
-        Assert-Check "Manifiesto: versión y commit" (([string]$manifestV1.version -match '^\d+(\.\d+){1,3}[0-9A-Za-z.\-]*\+[0-9a-f]{7}$') -and ([string]$manifestV1.commit -match '^[0-9a-f]{7,40}$')) "version=$($manifestV1.version) origen=$($manifestV1.origenVersion)"
+        ) "sustitución=$($script:toctouSwap.Overwrite); renombrado=$($script:toctouSwap.Rename); versión=$(if ($toctouRes) { $toctouRes.Manifest.version }); control sin retener=$controlSwap; problemas=$(if ($toctouRes) { @($toctouRes.Problems).Count }); esperada=$($manifestV1.version); hash intacto=$($toctouHashAfter -eq (Get-GymFileSha256 -Path $zipV1)); $toctouErr"
         $archMain = [string]$manifestV1.arquitectura.ensambladoPrincipal
         $archActual = Get-GymPeArchitecture -Path (Join-Path $extractV1 "app\Sistema_Gimnasio.exe")
         Assert-Check "Manifiesto: arquitectura coincide con la cabecera PE del ejecutable" (($archMain -eq $archActual) -and ($archMain -match '^(AnyCPU|AnyCPU-32BitPreferred|x86|x64)$')) "$archMain"
