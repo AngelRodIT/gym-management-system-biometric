@@ -13,8 +13,9 @@
                          marcadas como propias (token en master) y eliminadas por esta corrida; un nombre explícito se protege
                          con un mutex con nombre, nunca se adopta una instancia preexistente y solo se borra una instancia con el
                          marcador de esta corrida; si la base no está limpia, el ensayo aborta:
-                           - migraciones 001..004 desde la base inicial histórica (v1, con datos) y desde
-                             database/SistemaGimnasio.sql, re-ejecución idempotente y convergencia de esquema;
+                           - migraciones 001..005 desde la base inicial histórica (v1, con datos) y desde
+                             database/SistemaGimnasio.sql, re-ejecución idempotente, convergencia de esquema y
+                             restricción de comprobante obligatorio (005) en dbo.Pagos;
                            - instalación con verificación del paquete ANTES de tocar el puesto (ZIP sin .sha256: sin carpetas,
                              sin cambios de ACL y sin RESTORE automático), ACL con propietario Administradores, casos de falla
                              cerrada, sonda de directorio compartido con BACKUP ... COPY_ONLY real y .bak comparado por SHA-256
@@ -527,6 +528,7 @@ try {
         @{ Cadena = "Data Source=x;User ID=u;$pk='Sint;Secreto1=a';Encrypt=False"; Fragmentos = @("Sint", "Secreto1") },
         @{ Cadena = "Data Source=x;Pwd=`"Sint;Secreto2`";Encrypt=False"; Fragmentos = @("Sint", "Secreto2") },
         @{ Cadena = "Data Source=x; pwd = 'Sint''Doble;Secreto3'"; Fragmentos = @("Sint", "Doble", "Secreto3") },
+        @{ Cadena = "Data Source=x;Pwd=`"Sint`"`"Doble;Secreto5`";Encrypt=False"; Fragmentos = @("Sint", "Doble", "Secreto5") },
         @{ Cadena = "Data Source=x;$pk='SinCerrar;Secreto4"; Fragmentos = @("SinCerrar", "Secreto4") }
     )
     $redactFails = @()
@@ -566,6 +568,7 @@ try {
             "atributo-comillas-simples"   = "<?xml version='1.0'?><configuration><connectionStrings><add name='GymDbConnection' connectionString='Data Source=SRV;Initial Catalog=SistemaGimnasio;User ID=u;$pwk=Sint123' /></connectionStrings></configuration>"
             "valor-simple-con-punto-coma" = "<configuration><connectionStrings><add name=`"G`" connectionString=`"Data Source=SRV;$pwk='Sint;Valor=1';`" /></connectionStrings></configuration>"
             "valor-doble-entidad"         = "<configuration><connectionStrings><add name=`"G`" connectionString=`"Data Source=SRV;Pwd=&quot;Sint;Valor&quot;`" /></connectionStrings></configuration>"
+            "valor-doble-escapada"        = "<configuration><connectionStrings><add name=`"G`" connectionString=`"Data Source=SRV;Pwd=&quot;Sint&quot;&quot;Esc;Valor&quot;`" /></connectionStrings></configuration>"
             "pwd-espacios-comilla-doble"  = "<configuration><connectionStrings><add name='G' connectionString=`"Data Source=SRV; pwd = 'Sint''x;y'`" /></connectionStrings></configuration>"
             "solo-user-id-entrecomillado" = "<configuration><connectionStrings><add name='G' connectionString=`"Data Source=SRV;User ID='u;x'`" /></connectionStrings></configuration>"
             "appsettings-con-cadena"      = "<configuration><appSettings><add key='Otra' value='Server=SRV;$pwk=Sint' /></appSettings></configuration>"
@@ -724,9 +727,10 @@ try {
             (Test-Path -LiteralPath (Join-Path $extractV1 "scripts\Install-Gym.ps1")) -and (Test-Path -LiteralPath (Join-Path $extractV1 "scripts\Backup-Database.ps1"))
         )
         $repoMigrations = @(Get-ChildItem -LiteralPath (Join-Path $RepoRoot "database\migrations") -Filter "*.sql" | Sort-Object Name | ForEach-Object { $_.Name })
-        Assert-Check "Paquete incluye esquema inicial y migraciones 001..004 en orden" (
+        Assert-Check "Paquete incluye esquema inicial y migraciones 001..005 en orden" (
             (Test-Path -LiteralPath (Join-Path $extractV1 "database\SistemaGimnasio.sql")) -and
             ($repoMigrations -contains "004_asistencia.sql") -and
+            ($repoMigrations -contains "005_comprobantes.sql") -and
             ((@($manifestV1.migraciones) -join ",") -eq ($repoMigrations -join ","))
         ) (@($manifestV1.migraciones) -join ", ")
         $forbidden = @(Get-ChildItem -LiteralPath $extractV1 -Recurse -File -Force | Where-Object { $_.Extension -in @(".pdb", ".bak", ".mdf", ".ldf", ".user") })
@@ -801,16 +805,19 @@ try {
             $foreignName = "GymPkgAjena_$sfx"
             & $sqllocaldbExe create $foreignName | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "No se pudo crear la instancia ajena simulada '$foreignName' (código $LASTEXITCODE)." }
-            $rForeign = Invoke-ChildScript -ScriptPath $selfScript -Arguments @("-SqlServerInstance", "(localdb)\$foreignName")
-            $removedForeign = Remove-OwnedLocalDbInstance -SqlLocalDbExe $sqllocaldbExe -Name $foreignName -Token ([Guid]::NewGuid().ToString("N"))
-            $foreignStill = (Get-LocalDbInstances -SqlLocalDbExe $sqllocaldbExe) -contains $foreignName
-            Assert-Check "Guardrail: instancia LocalDB ajena con el mismo nombre explícito no se adopta (código 1) ni se borra sin el marcador propio" (
-                ($rForeign.ExitCode -eq 1) -and ($rForeign.Output -match 'ya existe') -and (-not $removedForeign) -and $foreignStill
-            ) "código $($rForeign.ExitCode); borrada=$removedForeign; sigue=$foreignStill"
-            # Limpieza de la instancia simulada (creada por este ensayo): se marca y se borra por la vía segura
-            $foreignToken = New-OwnedInstanceMarker -Name $foreignName
-            if (-not (Remove-OwnedLocalDbInstance -SqlLocalDbExe $sqllocaldbExe -Name $foreignName -Token $foreignToken)) {
-                throw "No se pudo borrar la instancia simulada '$foreignName' del ensayo."
+            try {
+                $rForeign = Invoke-ChildScript -ScriptPath $selfScript -Arguments @("-SqlServerInstance", "(localdb)\$foreignName")
+                $removedForeign = Remove-OwnedLocalDbInstance -SqlLocalDbExe $sqllocaldbExe -Name $foreignName -Token ([Guid]::NewGuid().ToString("N"))
+                $foreignStill = (Get-LocalDbInstances -SqlLocalDbExe $sqllocaldbExe) -contains $foreignName
+                Assert-Check "Guardrail: instancia LocalDB ajena con el mismo nombre explícito no se adopta (código 1) ni se borra sin el marcador propio" (
+                    ($rForeign.ExitCode -eq 1) -and ($rForeign.Output -match 'ya existe') -and (-not $removedForeign) -and $foreignStill
+                ) "código $($rForeign.ExitCode); borrada=$removedForeign; sigue=$foreignStill"
+            } finally {
+                # Limpieza de la instancia simulada (creada por este ensayo): se marca y se borra por la vía segura
+                $foreignToken = New-OwnedInstanceMarker -Name $foreignName
+                if (-not (Remove-OwnedLocalDbInstance -SqlLocalDbExe $sqllocaldbExe -Name $foreignName -Token $foreignToken)) {
+                    throw "No se pudo borrar la instancia simulada '$foreignName' del ensayo."
+                }
             }
 
             Write-Host "  Instancia LocalDB efímera principal: $testInstance (secundaria: $otherInstance)" -ForegroundColor Cyan
@@ -840,8 +847,8 @@ try {
             Write-Utf8File $curScript (Get-IsolatedSchemaScript (Get-Content -LiteralPath (Join-Path $RepoRoot "database\SistemaGimnasio.sql") -Raw -Encoding UTF8) $curDb) $true
             [void](Invoke-GymSqlcmd -SqlcmdExe $sqlcmdExe -ServerInstance $testInstance -Database $histDb -InputFile $histScript -Description "Base inicial histórica v1")
             [void](Invoke-GymSqlcmd -SqlcmdExe $sqlcmdExe -ServerInstance $testInstance -Database $curDb -InputFile $curScript -Description "database/SistemaGimnasio.sql")
-            Assert-Check "Base inicial histórica v1 creada (sin objetos/columnas de 001..004)" (
-                [int](Invoke-SqlScalar $testInstance $histDb "SELECT CASE WHEN COL_LENGTH(N'dbo.Membresias', N'activa') IS NULL AND OBJECT_ID(N'dbo.Operadores') IS NULL AND COL_LENGTH(N'dbo.Pagos', N'ReferenciaOperacion') IS NULL AND OBJECT_ID(N'dbo.Asistencias') IS NULL THEN 1 ELSE 0 END;") -eq 1
+            Assert-Check "Base inicial histórica v1 creada (sin objetos/columnas de 001..005)" (
+                [int](Invoke-SqlScalar $testInstance $histDb "SELECT CASE WHEN COL_LENGTH(N'dbo.Membresias', N'activa') IS NULL AND OBJECT_ID(N'dbo.Operadores') IS NULL AND COL_LENGTH(N'dbo.Pagos', N'ReferenciaOperacion') IS NULL AND OBJECT_ID(N'dbo.Asistencias') IS NULL AND COL_LENGTH(N'dbo.Pagos', N'MedioPago') IS NULL AND OBJECT_ID(N'dbo.ReferenciasCobroAnuladas') IS NULL THEN 1 ELSE 0 END;") -eq 1
             )
             Invoke-SqlNonQuery $testInstance $histDb @"
 INSERT INTO dbo.Membresias (nombre, duracion, precio, unidadDuracion) VALUES (N'Mensual Ensayo', 1, 350.00, N'Meses'), (N'Anual Ensayo', 12, 3200.00, N'Meses');
@@ -875,6 +882,25 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visita Sintética', '2
             Assert-Check "Convergencia: base inicial v1 + migraciones = SistemaGimnasio.sql + migraciones" ([string]::IsNullOrEmpty($schemaDiff)) $(if ($schemaDiff) { "Diferencias: $schemaDiff" } else { "$($curSchema.Count) elementos de esquema idénticos" })
             $dataKept = Get-SqlRows $testInstance $histDb "SELECT CAST((SELECT COUNT(*) FROM dbo.Membresias) AS VARCHAR(10)) + '|' + CAST((SELECT COUNT(*) FROM dbo.Miembros) AS VARCHAR(10)) + '|' + CAST((SELECT COUNT(*) FROM dbo.Pagos) AS VARCHAR(10)) + '|' + CAST((SELECT COUNT(*) FROM dbo.Visitas) AS VARCHAR(10)) + '|' + CAST((SELECT SUM(Monto) FROM dbo.Pagos) AS VARCHAR(20));"
             Assert-Check "Migraciones conservan los datos de la base inicial" ($dataKept[0] -eq "2|1|2|1|3550.00") "Membresias|Miembros|Pagos|Visitas|SumaPagos = $($dataKept[0])"
+
+            # 005_comprobantes: pagos nuevos deben incluir MedioPago/OperadorId/OperadorUsuario; los legados previos se conservan sin folio
+            $pago005Rejected = $false
+            try {
+                Invoke-SqlNonQuery $testInstance $histDb "INSERT INTO dbo.Pagos (IdMembresia, Fecha, Monto) VALUES (1, '2026-01-05', 350.00);"
+            } catch {
+                $pago005Rejected = ($_.Exception.Message -match 'CK_Pagos_Comprobante_Obligatorio')
+            }
+            Invoke-SqlNonQuery $testInstance $histDb "INSERT INTO dbo.Operadores (usuario, nombreCompleto, rol, claveHash, claveSal) VALUES (N'ensayo_op', N'Operador Sintético', N'recepcion', N'hash_sintetico', N'sal_sintetica');"
+            $folio005 = [string](Invoke-SqlScalar $testInstance $histDb @"
+DECLARE @OpId BIGINT = (SELECT id FROM dbo.Operadores WHERE usuario = N'ensayo_op');
+INSERT INTO dbo.Pagos (IdMembresia, IdMiembro, Fecha, Monto, MedioPago, OperadorId, OperadorUsuario, OperadorNombreHistorico)
+VALUES (1, 1, '2026-01-05', 350.00, N'Efectivo', @OpId, N'ensayo_op', N'Operador Sintético');
+SELECT FolioComprobante FROM dbo.Pagos WHERE id = SCOPE_IDENTITY();
+"@)
+            $legacyNullFolios = [int](Invoke-SqlScalar $testInstance $histDb "SELECT COUNT(*) FROM dbo.Pagos WHERE id <= 2 AND FolioComprobante IS NULL;")
+            Assert-Check "Migración 005 activa: rechaza pago nuevo sin MedioPago/OperadorId y genera FolioComprobante en pago válido (legados conservados)" (
+                $pago005Rejected -and ($folio005 -match '^COMP-\d{6}$') -and ($legacyNullFolios -eq 2)
+            ) "rechazado=$pago005Rejected; folio=$folio005; legadosSinFolio=$legacyNullFolios"
 
             # ---------- 3b. Instalación del paquete y guardrails ----------
             $installRoot = Join-Path $workRoot "instalacion"
@@ -918,6 +944,23 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visita Sintética', '2
             Write-Utf8File "$zipNoSha.sha256" ("0" * 64 + "  $zipName`n")
             $r = Invoke-ChildScript $installScript ($baseArgs + @("-PackagePath", $zipNoSha, "-BackupDirectory", $backupDir, "-VendorSdkPath", $sdkDir, "-InitializeDatabase"))
             Assert-Check "Falla cerrada: paquete .zip con .sha256 que no coincide" (($r.ExitCode -eq 1) -and ($r.Output -match 'SHA-256.*no coincide') -and -not (Test-Path -LiteralPath $appDir)) "código $($r.ExitCode)"
+
+            # Item 5: ZIP alterado por dentro CON .sha256 válido del ZIP alterado -> rechazado por manifiesto ANTES de crear carpetas o cambiar ACL
+            $zipTamperedDir = Join-Path $workRoot "zip-manifiesto-alterado"
+            $zipTamperedSrc = Join-Path $zipTamperedDir "src"
+            Copy-Item -LiteralPath $extractV1 -Destination $zipTamperedSrc -Recurse
+            Add-Content -LiteralPath (Join-Path $zipTamperedSrc "app\Sistema_Gimnasio.exe.config") -Value "<!-- alterado en zip -->"
+            $zipTamperedPath = Join-Path $zipTamperedDir $zipName
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            [System.IO.Compression.ZipFile]::CreateFromDirectory($zipTamperedSrc, $zipTamperedPath, [System.IO.Compression.CompressionLevel]::Optimal, $false)
+            Write-Utf8File "$zipTamperedPath.sha256" ("$(Get-GymFileSha256 -Path $zipTamperedPath)  $zipName`n")
+            $sddlBeforeZipMan = (Get-Acl -LiteralPath $installRoot).Sddl
+            $rZipMan = Invoke-ChildScript $installScript ($baseArgs + @("-PackagePath", $zipTamperedPath, "-BackupDirectory", $backupDir, "-VendorSdkPath", $sdkDir, "-InitializeDatabase"))
+            $sddlAfterZipMan = (Get-Acl -LiteralPath $installRoot).Sddl
+            $childrenAfterZipMan = @(Get-ChildItem -LiteralPath $installRoot -Force)
+            Assert-Check "Falla cerrada: .zip con archivo alterado y .sha256 recalculado falla por manifiesto ANTES de tocar InstallRoot o ACL" (
+                ($rZipMan.ExitCode -eq 1) -and ($rZipMan.Output -match 'SHA-256 no coincide') -and ($sddlAfterZipMan -eq $sddlBeforeZipMan) -and ($childrenAfterZipMan.Count -eq 0)
+            ) "código $($rZipMan.ExitCode); hijos=$($childrenAfterZipMan.Count); acl igual=$($sddlAfterZipMan -eq $sddlBeforeZipMan)"
 
             # Item 5: Modo directorio con archivo oculto no declarado (-Force)
             $hiddenPkg = Join-Path $workRoot "paquete-oculto"
@@ -999,10 +1042,11 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visita Sintética', '2
             $dbChecks = [int](Invoke-SqlScalar $testInstance $dbName @"
 SELECT CASE WHEN COL_LENGTH(N'dbo.Membresias', N'activa') IS NOT NULL AND OBJECT_ID(N'dbo.Operadores') IS NOT NULL AND COL_LENGTH(N'dbo.Pagos', N'ReferenciaOperacion') IS NOT NULL
  AND OBJECT_ID(N'dbo.Asistencias', N'U') IS NOT NULL AND OBJECT_ID(N'dbo.usp_Asistencia_RegistrarContingencia', N'P') IS NOT NULL AND OBJECT_ID(N'dbo.TR_Asistencias_ContingenciaSoloPorProcedimiento', N'TR') IS NOT NULL
+ AND COL_LENGTH(N'dbo.Pagos', N'MedioPago') IS NOT NULL AND COL_LENGTH(N'dbo.Pagos', N'FolioComprobante') IS NOT NULL AND OBJECT_ID(N'dbo.ReferenciasCobroAnuladas', N'U') IS NOT NULL
  AND DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime') IS NOT NULL AND IS_ROLEMEMBER(N'rl_GymAppRuntime', N'$runtimeLogin') = 1
  AND ISNULL(IS_ROLEMEMBER(N'db_datawriter', N'$runtimeLogin'), 0) = 0 AND ISNULL(IS_ROLEMEMBER(N'db_owner', N'$runtimeLogin'), 0) = 0 THEN 1 ELSE 0 END;
 "@)
-            Assert-Check "Base creada, migrada (001..004) y con rl_GymAppRuntime para la cuenta de operación" ($dbChecks -eq 1) "Login $runtimeLogin solo en rl_GymAppRuntime"
+            Assert-Check "Base creada, migrada (001..005) y con rl_GymAppRuntime para la cuenta de operación" ($dbChecks -eq 1) "Login $runtimeLogin solo en rl_GymAppRuntime"
 
             $r = Invoke-ChildScript $installScript ($baseArgs + @("-PackagePath", $zipV1, "-BackupDirectory", $backupDir))
             Assert-Check "Misma versión sin -Force: no hace cambios" (($r.ExitCode -eq 0) -and ($r.Output -match 'ya est. activa')) "código $($r.ExitCode)"
@@ -1237,6 +1281,8 @@ GO
             Invoke-CrashCase "Journal: corte en actualización tras 'preparado' -> -RecoverOnly vuelve a v1 (app y base exactas)" "preparado" $updArgs "preparado" $v1Ver $appFingerprintV1 $dbFingerprintV1 'volver al estado de origen'
             # U2: corte tras 'base_migrada' (base en v2, carpetas sin tocar) -> restaura la base y vuelve a v1
             Invoke-CrashCase "Journal: corte en actualización tras 'base_migrada' -> -RecoverOnly restaura la base y vuelve a v1" "base_migrada" $updArgs "base_migrada" $v1Ver $appFingerprintV1 $dbFingerprintV1 'volver al estado de origen'
+            # U2b: corte tras el renombrado intermedio 'app_a_anterior' ('app' ausente, 'app.nueva' sin mover) -> deshace renombrados, restaura base y vuelve a v1
+            Invoke-CrashCase "Journal: corte en actualización tras renombrado intermedio (app ausente) -> -RecoverOnly deshace renombrados y vuelve a v1" "renombrado:app_a_anterior" $updArgs "activando_app" $v1Ver $appFingerprintV1 $dbFingerprintV1 'volver al estado de origen'
 
             # Item 2 (U3): falla el último renombrado Y la devolución de la carpeta original -> se conserva operacionEnCurso y se sale con error
             $env:GYM_INSTALL_TEST_FAIL_MOVE = "app.nueva>app;app.anterior>app"

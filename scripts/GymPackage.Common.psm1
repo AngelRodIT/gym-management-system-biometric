@@ -238,11 +238,11 @@ function Test-GymZipPackage {
         $entries = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([System.StringComparer]::OrdinalIgnoreCase)
         foreach ($e in $archive.Entries) {
             $rel = $e.FullName.Replace('\', '/')
-            if ($rel.EndsWith('/')) { continue }
             if ($rel -match '(^|/)\.\.(/|$)' -or $rel.StartsWith('/') -or $rel -match '^[A-Za-z]:') {
                 $problems.Add("Entrada no permitida en el .zip: '$($e.FullName)'")
                 continue
             }
+            if ($rel.EndsWith('/')) { continue }
             if ($entries.ContainsKey($rel)) {
                 $problems.Add("Entrada duplicada en el .zip: '$($e.FullName)'")
                 continue
@@ -254,10 +254,13 @@ function Test-GymZipPackage {
         }
         $mEntry = $entries["manifest.json"]
         $mBytes = New-Object System.IO.MemoryStream
-        $mStream = $mEntry.Open()
-        try { $mStream.CopyTo($mBytes) } finally { $mStream.Dispose() }
-        $manifestSha = ([BitConverter]::ToString($sha.ComputeHash($mBytes.ToArray())) -replace '-', '').ToLowerInvariant()
-        $mText = (New-Object System.Text.UTF8Encoding($false)).GetString($mBytes.ToArray()).TrimStart([char]0xFEFF)
+        try {
+            $mStream = $mEntry.Open()
+            try { $mStream.CopyTo($mBytes) } finally { $mStream.Dispose() }
+            $rawManifestBytes = $mBytes.ToArray()
+        } finally { $mBytes.Dispose() }
+        $manifestSha = ([BitConverter]::ToString($sha.ComputeHash($rawManifestBytes)) -replace '-', '').ToLowerInvariant()
+        $mText = (New-Object System.Text.UTF8Encoding($false)).GetString($rawManifestBytes).TrimStart([char]0xFEFF)
         $manifest = $mText | ConvertFrom-Json
         if ($null -eq $manifest.formatoManifiesto -or [int]$manifest.formatoManifiesto -ne 1) {
             throw "Formato de manifiesto no soportado en el paquete '$resolved'."
@@ -1160,17 +1163,25 @@ function Confirm-GymSharedBackupDirectory {
         }
     } finally { $conn.Dispose() }
 
-    $header = Get-GymBackupHeader -ServerInstance $ServerInstance -BackupFile $probePath
-    if (-not $header.DatabaseName.Equals("model", [System.StringComparison]::OrdinalIgnoreCase)) {
-        throw "La sonda '$probePath' leída por SQL Server declara la base '$($header.DatabaseName)' y no 'model'."
+    $probeRemoved = $false
+    try {
+        $header = Get-GymBackupHeader -ServerInstance $ServerInstance -BackupFile $probePath
+        if (-not $header.DatabaseName.Equals("model", [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "La sonda '$probePath' leída por SQL Server declara la base '$($header.DatabaseName)' y no 'model'."
+        }
+        if (-not (Test-Path -LiteralPath $probePath -PathType Leaf)) {
+            throw "SQL Server escribió la sonda '$probePath', pero este puesto no la ve: el servicio SQL Server y el puesto no ven el mismo directorio de respaldos. Retire la sonda manualmente en el servidor."
+        }
+        if ((Get-Item -LiteralPath $probePath -Force).Length -le 0) {
+            throw "La sonda '$probePath' está vacía vista desde este puesto."
+        }
+        Remove-Item -LiteralPath $probePath -Force -ErrorAction Stop
+        $probeRemoved = $true
+    } finally {
+        if (-not $probeRemoved -and (Test-Path -LiteralPath $probePath -PathType Leaf)) {
+            Remove-Item -LiteralPath $probePath -Force -ErrorAction SilentlyContinue
+        }
     }
-    if (-not (Test-Path -LiteralPath $probePath -PathType Leaf)) {
-        throw "SQL Server escribió la sonda '$probePath', pero este puesto no la ve: el servicio SQL Server y el puesto no ven el mismo directorio de respaldos. Retire la sonda manualmente en el servidor."
-    }
-    if ((Get-Item -LiteralPath $probePath -Force).Length -le 0) {
-        throw "La sonda '$probePath' está vacía vista desde este puesto."
-    }
-    Remove-Item -LiteralPath $probePath -Force -ErrorAction Stop
     $stillVisible = $true
     try {
         [void](Get-GymBackupHeader -ServerInstance $ServerInstance -BackupFile $probePath)
@@ -1432,11 +1443,23 @@ function Test-GymInstallRootAcl {
     }
 
     & $inspect $fullRoot $true $true
-    foreach ($top in @(Get-ChildItem -LiteralPath $fullRoot -Force -ErrorAction SilentlyContinue)) {
+    $topItems = @()
+    try {
+        $topItems = @(Get-ChildItem -LiteralPath $fullRoot -Force -ErrorAction Stop)
+    } catch {
+        $violations.Add("$fullRoot [no se pudo enumerar el contenido: $($_.Exception.Message)]")
+    }
+    foreach ($top in $topItems) {
         $isStaging = $top.PSIsContainer -and ($top.FullName.TrimEnd('\') -ieq $stagingFull)
         & $inspect $top.FullName $isStaging (-not $isStaging)
         if ($top.PSIsContainer) {
-            foreach ($child in @(Get-ChildItem -LiteralPath $top.FullName -Recurse -Force -ErrorAction SilentlyContinue)) {
+            $children = @()
+            try {
+                $children = @(Get-ChildItem -LiteralPath $top.FullName -Recurse -Force -ErrorAction Stop)
+            } catch {
+                $violations.Add("$($top.FullName) [no se pudo enumerar el subárbol: $($_.Exception.Message)]")
+            }
+            foreach ($child in $children) {
                 & $inspect $child.FullName $false (-not $isStaging)
             }
         }
@@ -1819,6 +1842,7 @@ SELECT DB_NAME() AS baseDatos,
        CASE WHEN OBJECT_ID(N'dbo.Operadores') IS NOT NULL AND OBJECT_ID(N'dbo.AuditoriaOperaciones') IS NOT NULL THEN 1 ELSE 0 END AS migracion002,
        CASE WHEN COL_LENGTH(N'dbo.Pagos', N'ReferenciaOperacion') IS NOT NULL THEN 1 ELSE 0 END AS migracion003,
        CASE WHEN OBJECT_ID(N'dbo.Asistencias', N'U') IS NOT NULL AND OBJECT_ID(N'dbo.usp_Asistencia_RegistrarContingencia', N'P') IS NOT NULL THEN 1 ELSE 0 END AS migracion004,
+       CASE WHEN COL_LENGTH(N'dbo.Pagos', N'MedioPago') IS NOT NULL AND COL_LENGTH(N'dbo.Pagos', N'FolioComprobante') IS NOT NULL AND OBJECT_ID(N'dbo.ReferenciasCobroAnuladas', N'U') IS NOT NULL THEN 1 ELSE 0 END AS migracion005,
        CASE WHEN DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime') IS NOT NULL THEN 1 ELSE 0 END AS rolRuntime,
        CAST(IS_SRVROLEMEMBER(N'sysadmin') AS INT) AS esSysadmin,
        CAST(IS_ROLEMEMBER(N'db_owner') AS INT) AS esDbOwner;
@@ -1835,7 +1859,8 @@ SELECT DB_NAME() AS baseDatos,
             if ([int]$schema.migracion002 -eq 1) { $migrations += "002" }
             if ([int]$schema.migracion003 -eq 1) { $migrations += "003" }
             if ([int]$schema.migracion004 -eq 1) { $migrations += "004" }
-            Add-Diag "Migraciones detectadas" $(if ($migrations.Count -eq 4) { "OK" } else { "ERROR" }) ("Presentes: " + $(if ($migrations.Count -gt 0) { $migrations -join ", " } else { "ninguna" }))
+            if ([int]$schema.migracion005 -eq 1) { $migrations += "005" }
+            Add-Diag "Migraciones detectadas" $(if ($migrations.Count -eq 5) { "OK" } else { "ERROR" }) ("Presentes: " + $(if ($migrations.Count -gt 0) { $migrations -join ", " } else { "ninguna" }))
             Add-Diag "Rol rl_GymAppRuntime" $(if ([int]$schema.rolRuntime -eq 1) { "OK" } else { "AVISO" }) $(if ([int]$schema.rolRuntime -eq 1) { "Rol de privilegios mínimos presente" } else { "Aplique scripts/Configure-SqlLeastPrivilege.sql (-AppSqlUser)" })
             $privileged = ([int]$schema.esSysadmin -eq 1) -or ([int]$schema.esDbOwner -eq 1)
             Add-Diag "Privilegios de la cuenta que ejecuta el diagnóstico" $(if ($privileged) { "AVISO" } else { "OK" }) $(if ($privileged) { "La cuenta actual es sysadmin/db_owner: correcto para instalar, NUNCA para operar la recepción." } else { "Cuenta sin sysadmin/db_owner" })

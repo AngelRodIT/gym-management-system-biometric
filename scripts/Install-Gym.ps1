@@ -857,6 +857,13 @@ function Invoke-GymInstallMain {
         $envConfig = Import-PowerShellDataFile -LiteralPath $ConfigFile
         foreach ($k in @($envConfig.Keys)) {
             if ($k -match '(?i)pass|pwd|secret|token') { throw "La plantilla de entorno no debe contener secretos (clave '$k')." }
+            $v = $envConfig[$k]
+            if ($v -is [string] -and $v.IndexOf('=') -ge 0) {
+                $vCred = Get-GymConnectionStringCredentialKeys -ConnectionString $v
+                if (-not $vCred.Parsed -or @($vCred.Kinds).Count -gt 0) {
+                    throw "La plantilla de entorno contiene credenciales o una cadena no analizable en la clave '$k'."
+                }
+            }
         }
     }
     function Resolve-Setting([string]$Explicit, [string]$Key, [string]$Default) {

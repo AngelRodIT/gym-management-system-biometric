@@ -205,10 +205,13 @@ try {
         $tData = Import-PowerShellDataFile -LiteralPath $t.FullName
         foreach ($tk in @($tData.Keys)) {
             if ($tk -match '(?i)pass|pwd|secret|token') { throw "La plantilla de entorno '$($t.Name)' no debe contener secretos (clave '$tk')." }
-        }
-        $tRaw = Get-Content -LiteralPath $t.FullName -Raw -Encoding UTF8
-        if ($tRaw -match '(?i)(?:password|pwd)\s*=\s*[^;''"\s<]') {
-            throw "La plantilla de entorno '$($t.Name)' contiene credenciales en texto plano."
+            $tVal = $tData[$tk]
+            if ($tVal -is [string] -and $tVal.IndexOf('=') -ge 0) {
+                $tCred = Get-GymConnectionStringCredentialKeys -ConnectionString $tVal
+                if (-not $tCred.Parsed -or @($tCred.Kinds).Count -gt 0) {
+                    throw "La plantilla de entorno '$($t.Name)' contiene credenciales o una cadena no analizable en la clave '$tk'."
+                }
+            }
         }
         Copy-Item -LiteralPath $t.FullName -Destination $configDir
     }
