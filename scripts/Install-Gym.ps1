@@ -82,6 +82,10 @@
     Solo verificación inicial / diagnóstico del puesto instalado.
 .PARAMETER Force
     Reinstala aunque la versión del paquete coincida con la activa.
+.PARAMETER MigrarCadenaConexionTls
+    En actualización, si la cadena GymDbConnection conservada (texto plano) apunta a una instancia de red sin
+    Encrypt=True/TrustServerCertificate=False (la nueva versión la rechazaría), la reescribe con TLS en lugar de
+    cancelar. Requiere certificado TLS válido en el servidor SQL (Docs/DEPLOYMENT.md §5).
 #>
 [CmdletBinding()]
 param(
@@ -101,7 +105,8 @@ param(
     [switch]$Rollback,
     [switch]$RecoverOnly,
     [switch]$DiagnoseOnly,
-    [switch]$Force
+    [switch]$Force,
+    [switch]$MigrarCadenaConexionTls
 )
 
 $ErrorActionPreference = "Stop"
@@ -1171,12 +1176,39 @@ function Invoke-GymInstallMain {
             if ($isUpdate) {
                 $preservedSec = Preserve-ConnectionStringsFromActiveApp -SourceAppDir $appDir -TargetAppDir $newAppDir
             }
+            # Política TLS de la app (#39): misma regla que Gym_System.Core.ValidadorConexionSql del paquete.
+            $coreDllNueva = Join-Path $newAppDir "Gym_System.Core.dll"
+            if (-not (Test-Path -LiteralPath $coreDllNueva)) { throw "El paquete no contiene Gym_System.Core.dll; instalación cancelada sin cambios." }
             if ($null -eq $preservedSec -or (-not $preservedSec.IsEncrypted -and $preservedSec.ConnectionStrings.Count -eq 0)) {
-                $defaultConns = @{ GymDbConnection = @{ connectionString = "Data Source=$ServerInstance;Initial Catalog=$($script:DatabaseName);Integrated Security=True"; providerName = "System.Data.SqlClient" } }
-                Write-Host "  Cadena GymDbConnection: autenticación integrada contra $ServerInstance."
+                $defaultCs = "Data Source=$ServerInstance;Initial Catalog=$($script:DatabaseName);Integrated Security=True"
+                if ($null -ne (Test-GymConnectionStringTls -ConnectionString $defaultCs -CoreAssemblyPath $coreDllNueva)) {
+                    $defaultCs = Add-GymConnectionStringTls -ConnectionString $defaultCs
+                    Write-Host "  Cadena GymDbConnection: autenticación integrada contra $ServerInstance (instancia de red: Encrypt=True;TrustServerCertificate=False)."
+                } else {
+                    Write-Host "  Cadena GymDbConnection: autenticación integrada contra $ServerInstance."
+                }
+                $defaultConns = @{ GymDbConnection = @{ connectionString = $defaultCs; providerName = "System.Data.SqlClient" } }
                 foreach ($cfg in @("Sistema_Gimnasio.exe.config", "BiometricApp.exe.config")) {
                     $p = Join-Path $newAppDir $cfg
                     if (Test-Path -LiteralPath $p) { Set-GymConnectionStrings -ConfigPath $p -ConnectionStrings $defaultConns }
+                }
+            } else {
+                foreach ($cfg in @("Sistema_Gimnasio.exe.config", "BiometricApp.exe.config")) {
+                    $p = Join-Path $newAppDir $cfg
+                    if (-not (Test-Path -LiteralPath $p)) { continue }
+                    $effTls = Get-GymEffectiveConnectionString -ConfigPath $p
+                    if (-not $effTls.Exists -or [string]::IsNullOrWhiteSpace($effTls.ConnectionString)) { continue }
+                    $rechazoTls = Test-GymConnectionStringTls -ConnectionString $effTls.ConnectionString -CoreAssemblyPath $coreDllNueva
+                    if ($null -eq $rechazoTls) { continue }
+                    if ($effTls.IsEncrypted) {
+                        throw "La cadena GymDbConnection conservada (cifrada) en '$cfg' sería rechazada por la nueva versión: $rechazoTls Descífrela, añada Encrypt=True;TrustServerCertificate=False y vuelva a cifrarla. Actualización cancelada sin cambios."
+                    }
+                    if (-not $MigrarCadenaConexionTls) {
+                        throw "La cadena GymDbConnection conservada en '$cfg' sería rechazada por la nueva versión: $rechazoTls Corríjala (certificado TLS válido en el servidor) o vuelva a ejecutar con -MigrarCadenaConexionTls. Actualización cancelada sin cambios."
+                    }
+                    $csTls = Add-GymConnectionStringTls -ConnectionString $effTls.ConnectionString
+                    Set-GymConnectionStrings -ConfigPath $p -ConnectionStrings @{ GymDbConnection = @{ connectionString = $csTls; providerName = "System.Data.SqlClient" } }
+                    Write-Host "  Cadena GymDbConnection de '$cfg' migrada a Encrypt=True;TrustServerCertificate=False (-MigrarCadenaConexionTls)."
                 }
             }
 

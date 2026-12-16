@@ -1978,12 +1978,14 @@ THEN 1 ELSE 0 END;
                     # 5. INSERT nuevo con MedioPago pero OperadorId=NULL -> Error 547 (CK_Pagos_Comprobante_Obligatorio)
                     # 6. INSERT nuevo con OperadorId pero MedioPago=NULL -> Error 547
                     # 7. INSERT nuevo válido con MedioPago + OperadorId + OperadorUsuario -> OK con Folio COMP-xxxxxx
+                    # El rol de la app no puede leer dbo.Operadores (#39): el Id del operador se resuelve con la conexión de administración.
+                    $idOpComp = [long](Invoke-SqlScalar -Connection $adminConn -Sql "SELECT TOP 1 id FROM dbo.Operadores WHERE usuario = N'recep.sql.comp';")
                     $permSql = @"
 SET NOCOUNT ON;
 DECLARE @Ok INT = 0;
 DECLARE @IdPlan BIGINT = (SELECT TOP 1 id FROM dbo.Membresias WHERE nombre = N'Plan Mensual Comp');
 DECLARE @IdSocio BIGINT = (SELECT TOP 1 id FROM dbo.Miembros WHERE nombre = N'Socio Nuevo Comp');
-DECLARE @IdOp BIGINT = (SELECT TOP 1 id FROM dbo.Operadores WHERE usuario = N'recep.sql.comp');
+DECLARE @IdOp BIGINT = $idOpComp;
 
 BEGIN TRY UPDATE dbo.Pagos SET MedioPago = N'Efectivo'; END TRY BEGIN CATCH IF ERROR_NUMBER() = 229 SET @Ok += 1; END CATCH;
 BEGIN TRY DELETE FROM dbo.Pagos; END TRY BEGIN CATCH IF ERROR_NUMBER() = 229 SET @Ok += 1; END CATCH;
@@ -2033,7 +2035,7 @@ SELECT @Ok;
 SET NOCOUNT ON;
 DECLARE @Ok INT = 0;
 DECLARE @IdSocio BIGINT = (SELECT TOP 1 id FROM dbo.Miembros WHERE nombre = N'Socio Nuevo Comp');
-DECLARE @IdOp BIGINT = (SELECT TOP 1 id FROM dbo.Operadores WHERE usuario = N'recep.sql.comp');
+DECLARE @IdOp BIGINT = $idOpComp;
 BEGIN TRY
     BEGIN TRANSACTION;
     SELECT @IdSocio = id FROM dbo.Miembros WITH (UPDLOCK, ROWLOCK) WHERE id = @IdSocio;

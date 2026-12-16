@@ -169,13 +169,15 @@ namespace Gym_System.Core
             }
 
             // 1. Verificar caducidad por inactividad (10 min) directamente en Core
+            //    (también si el servidor rechazó la renovación o se alcanzó el tope de 12 h: SesionOperador.MotivoFinSesion)
             if (SesionOperador.EstaInactiva())
             {
+                string motivoFin = SesionOperador.MotivoFinSesion;
                 Auditoria.RegistrarBloqueoInactividadSeguro(actual);
                 SesionOperador.Cerrar();
 
                 throw new AutorizacionException(
-                    "La sesión expiró tras 10 minutos de inactividad. Inicia sesión nuevamente.",
+                    motivoFin ?? "La sesión expiró tras 10 minutos de inactividad. Inicia sesión nuevamente.",
                     permiso,
                     actual.Rol,
                     actual.Usuario);

@@ -14,6 +14,8 @@ namespace Sistema_Gimnasio
         {
             base.OnStartup(e);
             NotificadorCambioMiembro.OnMiembroModificado = BiometricCache.Invalidar;
+            BiometricCache.ValidadorCadenaConexion = ValidadorConexionSql.ExigirCifradoSiEsRed;
+            ServicioOperadores.ReintentarRevocacionesPendientesSeguro();
 
             LoginWindow login = new LoginWindow();
             bool? autenticado = login.ShowDialog();
