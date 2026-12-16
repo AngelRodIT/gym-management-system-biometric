@@ -1,0 +1,42 @@
+SDK DIGITALPERSONA - PROCEDENCIA, DERECHOS Y COMO OBTENERLO
+============================================================
+
+Este paquete NO incluye el SDK ni el runtime del lector de huellas.
+
+Componentes requeridos
+----------------------
+1. DigitalPersona U.are.U RTE (runtime y driver nativo del lector U.are.U 4500,
+   USB\VID_05BA&PID_000A). Lo instala el operador con el instalador oficial.
+2. Envoltorios .NET del U.are.U SDK, que deben quedar junto a Sistema_Gimnasio.exe:
+     DPUruNet.dll, DPCtlUruNet.dll, DPXUru.dll, DPCtlXUru.dll
+   La version de ensamblado y el SHA-256 con los que se compilo esta version
+   figuran en manifest.json (sdkFabricante.archivosRequeridos).
+
+Procedencia
+-----------
+Fabricante: HID Global (DigitalPersona, antes Crossmatch). Las DLL que estan en
+libs/ del repositorio se usan solo para compilar. El repositorio no incluye
+ninguna licencia ni permiso del fabricante que autorice redistribuirlas.
+
+Derechos de redistribucion
+--------------------------
+No constan. Por eso se excluyen del paquete. Antes de incluirlas en un paquete,
+el titular del proyecto debe conservar por escrito el acuerdo de licencia del
+U.are.U SDK que permita redistribuir los archivos de runtime a los puestos
+del gimnasio. Mientras tanto, cada puesto los obtiene del canal oficial.
+
+Como obtenerlos
+---------------
+1. Descargue el U.are.U SDK / RTE para Windows desde el portal de HID Global
+   o use el medio de instalacion entregado con el lector. Use solo canales
+   autorizados, nunca copias de terceros.
+2. Instale el RTE de la arquitectura del proceso de la aplicacion (vea
+   manifest.json -> arquitectura): AnyCPU en Windows x64 = RTE x64;
+   x86 o AnyCPU-32BitPreferred = RTE x86.
+3. Localice la carpeta del SDK que contiene DPUruNet.dll (por ejemplo, la
+   subcarpeta .NET de la instalacion del SDK) y ejecute la instalacion con:
+     scripts\Install-Gym.ps1 ... -VendorSdkPath "<carpeta del SDK>"
+   El instalador copia las cuatro DLL a app\ y compara su version y SHA-256 con
+   las del manifiesto. Si no coinciden, el diagnostico avisa o da error.
+4. En las actualizaciones, el instalador reutiliza las DLL de la version activa
+   si no se indica -VendorSdkPath.
