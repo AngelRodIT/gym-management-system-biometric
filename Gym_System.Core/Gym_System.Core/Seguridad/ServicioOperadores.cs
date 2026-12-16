@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Data.SqlClient;
 using System.Text.RegularExpressions;
 
 namespace Gym_System.Core
@@ -218,6 +219,28 @@ namespace Gym_System.Core
             return _repositorio.ContarOperadoresTotales() > 0;
         }
 
+        /// <summary>
+        /// Reintenta de forma segura revocar en SQL Server sesiones pendientes cuyo cierre anterior falló
+        /// (p. ej. al arrancar la aplicación tras un corte de red). Nunca lanza excepción al llamador.
+        /// </summary>
+        public static int ReintentarRevocacionesPendientesSeguro()
+        {
+            try
+            {
+                if (SesionOperador.ContarPendientesRevocacion() == 0)
+                {
+                    return 0;
+                }
+
+                Operadores_conexion sql = new Operadores_conexion();
+                return SesionOperador.ReintentarRevocacionesPendientes(h => sql.CerrarSesionServidorPorHash(h));
+            }
+            catch
+            {
+                return 0;
+            }
+        }
+
         public ResultadoAutenticacion Autenticar(string usuario, string clave, DateTime? ahoraUtc = null)
         {
             DateTime marcaUtc = ahoraUtc ?? SesionOperador.ObtenerAhoraUtc();
@@ -239,6 +262,25 @@ namespace Gym_System.Core
                 return ResultadoAutenticacion.Fallido(
                     "Demasiados intentos fallidos. Espera " + segundosRestantes + " segundo(s) antes de volver a intentar.",
                     bloqueadoPorIntentos: true);
+            }
+
+            Operadores_conexion sqlRepo = _repositorio as Operadores_conexion;
+            if (sqlRepo != null)
+            {
+                try
+                {
+                    SesionOperador.ReintentarRevocacionesPendientes(h => sqlRepo.CerrarSesionServidorPorHash(h));
+                }
+                catch
+                {
+                    // Reintento best-effort; no interrumpe el intento de inicio de sesión actual.
+                }
+
+                OperadorParametrosClave parametros;
+                if (sqlRepo.TryObtenerParametrosClave(usuarioNormalizado, out parametros))
+                {
+                    return AutenticarConProcedimientoServidor(sqlRepo, usuarioNormalizado, claveRastreo, clave, marcaUtc, parametros);
+                }
             }
 
             OperadorCredencialRegistro registro = _repositorio.ObtenerPorUsuario(usuarioNormalizado);
@@ -336,6 +378,115 @@ namespace Gym_System.Core
             return ResultadoAutenticacion.Correcto(autenticado);
         }
 
+        private ResultadoAutenticacion AutenticarConProcedimientoServidor(
+            Operadores_conexion sql,
+            string usuarioNormalizado,
+            string claveRastreo,
+            string clave,
+            DateTime marcaUtc,
+            OperadorParametrosClave parametros)
+        {
+            if (parametros == null || !parametros.Encontrado)
+            {
+                ClaveHasher.EjecutarDerivacionSimulada(clave);
+                int bloqueoSecs = _controlIntentos.RegistrarFallo(claveRastreo, marcaUtc);
+
+                OperadorResumen resumenInactivo = null;
+                try { resumenInactivo = sql.ObtenerResumenPorUsuario(usuarioNormalizado); } catch { }
+                if (resumenInactivo != null)
+                {
+                    RegistrarAuditoriaLoginFallido(resumenInactivo.Usuario, resumenInactivo.Id, marcaUtc);
+                }
+                else
+                {
+                    RegistrarAuditoriaLoginFallido("desconocido", null, marcaUtc);
+                }
+
+                if (bloqueoSecs > 0)
+                {
+                    return ResultadoAutenticacion.Fallido(
+                        "Usuario o contraseña incorrectos. Acceso pausado " + bloqueoSecs + " segundo(s) por intentos fallidos.",
+                        bloqueadoPorIntentos: true);
+                }
+
+                return ResultadoAutenticacion.Fallido("Usuario o contraseña incorrectos.");
+            }
+
+            string hashDerivado = ClaveHasher.DerivarHashBase64(
+                clave,
+                parametros.ClaveSal,
+                parametros.ClaveIteraciones,
+                parametros.ClaveAlgoritmo);
+
+            if (string.IsNullOrEmpty(hashDerivado))
+            {
+                int bloqueoSecs = _controlIntentos.RegistrarFallo(claveRastreo, marcaUtc);
+                OperadorResumen resumen = null;
+                try { resumen = sql.ObtenerResumenPorUsuario(usuarioNormalizado); } catch { }
+                RegistrarAuditoriaLoginFallido(
+                    resumen != null ? resumen.Usuario : "desconocido",
+                    resumen != null ? (long?)resumen.Id : null,
+                    marcaUtc);
+
+                if (bloqueoSecs > 0)
+                {
+                    return ResultadoAutenticacion.Fallido(
+                        "Usuario o contraseña incorrectos. Acceso pausado " + bloqueoSecs + " segundo(s) por intentos fallidos.",
+                        bloqueadoPorIntentos: true);
+                }
+
+                return ResultadoAutenticacion.Fallido("Usuario o contraseña incorrectos.");
+            }
+
+            ResultadoAperturaSesionServidor sesionServidor;
+            try
+            {
+                sesionServidor = sql.AbrirSesionServidorCompleta(usuarioNormalizado, hashDerivado);
+            }
+            catch (SqlException ex) when (ex.Number == 50080)
+            {
+                int bloqueoSecs = _controlIntentos.RegistrarFallo(claveRastreo, marcaUtc);
+                OperadorResumen resumen = null;
+                try { resumen = sql.ObtenerResumenPorUsuario(usuarioNormalizado); } catch { }
+                RegistrarAuditoriaLoginFallido(
+                    resumen != null ? resumen.Usuario : "desconocido",
+                    resumen != null ? (long?)resumen.Id : null,
+                    marcaUtc);
+
+                if (bloqueoSecs > 0)
+                {
+                    return ResultadoAutenticacion.Fallido(
+                        "Usuario o contraseña incorrectos. Acceso pausado " + bloqueoSecs + " segundo(s) por intentos fallidos.",
+                        bloqueadoPorIntentos: true);
+                }
+
+                return ResultadoAutenticacion.Fallido("Usuario o contraseña incorrectos.");
+            }
+
+            if (sesionServidor == null || sesionServidor.TokenSesion == null)
+            {
+                return ResultadoAutenticacion.Fallido("No se pudo abrir la sesión de operador en el servidor.");
+            }
+
+            _controlIntentos.Reiniciar(claveRastreo);
+
+            SesionOperador.CerradorSesionServidor = t => sql.CerrarSesionServidor(t);
+            SesionOperador.CerradorHashSesionServidor = h => sql.CerrarSesionServidorPorHash(h);
+            SesionOperador.RenovadorSesionServidor = t => sql.RenovarSesionServidor(t);
+
+            OperadorAutenticado autenticado = new OperadorAutenticado(
+                sesionServidor.OperadorId,
+                usuarioNormalizado,
+                sesionServidor.NombreCompleto,
+                sesionServidor.Rol,
+                marcaUtc,
+                sesionServidor.RequiereCambioClave,
+                sesionServidor.TokenSesion);
+
+            SesionOperador.Iniciar(autenticado, marcaUtc);
+            return ResultadoAutenticacion.Correcto(autenticado);
+        }
+
         private OperadorAutenticado AbrirSesionServidor(OperadorAutenticado autenticado, OperadorCredencialRegistro registro)
         {
             Operadores_conexion sql = _repositorio as Operadores_conexion;
@@ -353,6 +504,8 @@ namespace Gym_System.Core
                 }
 
                 SesionOperador.CerradorSesionServidor = t => sql.CerrarSesionServidor(t);
+                SesionOperador.CerradorHashSesionServidor = h => sql.CerrarSesionServidorPorHash(h);
+                SesionOperador.RenovadorSesionServidor = t => sql.RenovarSesionServidor(t);
                 return autenticado.ConSesionServidor(token);
             }
             catch
@@ -419,7 +572,11 @@ namespace Gym_System.Core
                 throw new ArgumentException("El rol debe ser 'admin' o 'recepcion'.", nameof(rol));
             }
 
-            if (_repositorio.ObtenerPorUsuario(usuarioNorm) != null)
+            Operadores_conexion sqlCrear = _repositorio as Operadores_conexion;
+            bool yaExiste = sqlCrear != null
+                ? sqlCrear.ObtenerResumenPorUsuario(usuarioNorm) != null
+                : _repositorio.ObtenerPorUsuario(usuarioNorm) != null;
+            if (yaExiste)
             {
                 throw new InvalidOperationException("Ya existe un operador con el usuario '" + usuarioNorm + "'.");
             }
@@ -633,6 +790,56 @@ namespace Gym_System.Core
             if (string.IsNullOrEmpty(claveActual))
             {
                 throw new ArgumentException("Ingresa tu contraseña actual.", nameof(claveActual));
+            }
+
+            Operadores_conexion sqlCambio = _repositorio as Operadores_conexion;
+            OperadorParametrosClave parametrosCambio;
+            if (sqlCambio != null && sqlCambio.TryObtenerParametrosClave(actual.Usuario, out parametrosCambio))
+            {
+                if (parametrosCambio == null || !parametrosCambio.Encontrado)
+                {
+                    throw new InvalidOperationException("La cuenta actual no se encuentra activa.");
+                }
+
+                string hashActual = ClaveHasher.DerivarHashBase64(
+                    claveActual,
+                    parametrosCambio.ClaveSal,
+                    parametrosCambio.ClaveIteraciones,
+                    parametrosCambio.ClaveAlgoritmo);
+                if (string.IsNullOrEmpty(hashActual))
+                {
+                    throw new InvalidOperationException("La contraseña actual no es correcta.");
+                }
+
+                if (string.Equals(claveActual, nuevaClave, StringComparison.Ordinal))
+                {
+                    throw new ArgumentException("La nueva contraseña debe ser diferente a la actual.", nameof(nuevaClave));
+                }
+
+                ClaveHashResultado nuevoHashServidor = ClaveHasher.GenerarHash(nuevaClave);
+                DateTime marcaServidorUtc = ahoraUtc ?? SesionOperador.ObtenerAhoraUtc();
+
+                bool actualizadoServidor = sqlCambio.CambiarClavePropiaServidor(
+                    actual.TokenSesionServidor,
+                    hashActual,
+                    nuevoHashServidor,
+                    actual.Rol,
+                    actual.Usuario);
+                if (!actualizadoServidor)
+                {
+                    throw new InvalidOperationException("No se pudo actualizar la contraseña.");
+                }
+
+                OperadorAutenticado actualizadoSesionServidor = new OperadorAutenticado(
+                    actual.Id,
+                    actual.Usuario,
+                    actual.NombreCompleto,
+                    actual.Rol,
+                    actual.InicioSesionUtc,
+                    requiereCambioClave: false,
+                    tokenSesionServidor: actual.TokenSesionServidor);
+                SesionOperador.Iniciar(actualizadoSesionServidor, marcaServidorUtc);
+                return;
             }
 
             OperadorCredencialRegistro registro = _repositorio.ObtenerPorUsuario(actual.Usuario);

@@ -105,14 +105,28 @@
                             <TextBox x:Name="txtContMotivo" Height="28" Padding="6,4" MaxLength="300" Margin="0,3,0,0"/>
                         </StackPanel>
                     </Grid>
-                    <StackPanel Margin="0,0,0,8">
-                        <TextBlock Text="Si la hora se repite por el atraso del reloj (fin del horario de verano)" FontSize="12" Foreground="#374151"/>
-                        <ComboBox x:Name="cmbContDesambiguacion" Height="28" Margin="0,3,0,0" SelectedIndex="0">
-                            <ComboBoxItem Content="La hora no se repite"/>
-                            <ComboBoxItem Content="Primera vez (antes de atrasar el reloj)"/>
-                            <ComboBoxItem Content="Segunda vez (después de atrasar el reloj)"/>
-                        </ComboBox>
-                    </StackPanel>
+                    <Grid Margin="0,0,0,8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0" Margin="0,0,8,0">
+                            <TextBlock Text="Si la hora en la hoja se repite (atraso del reloj)" FontSize="12" Foreground="#374151" TextWrapping="Wrap"/>
+                            <ComboBox x:Name="cmbContDesambiguacion" Height="28" Margin="0,3,0,0" SelectedIndex="0">
+                                <ComboBoxItem Content="La hora no se repite"/>
+                                <ComboBoxItem Content="Primera vez (antes de atrasar el reloj)"/>
+                                <ComboBoxItem Content="Segunda vez (después de atrasar el reloj)"/>
+                            </ComboBox>
+                        </StackPanel>
+                        <StackPanel Grid.Column="1">
+                            <TextBlock Text="Si el fin de la caída se repite (atraso del reloj)" FontSize="12" Foreground="#374151" TextWrapping="Wrap"/>
+                            <ComboBox x:Name="cmbContDesambiguacionFin" Height="28" Margin="0,3,0,0" SelectedIndex="0">
+                                <ComboBoxItem Content="Automático / 2.ª vez (tras atrasar)"/>
+                                <ComboBoxItem Content="Primera vez (antes de atrasar el reloj)"/>
+                                <ComboBoxItem Content="Segunda vez (después de atrasar el reloj)"/>
+                            </ComboBox>
+                        </StackPanel>
+                    </Grid>
                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,4,0,0">
                         <Button x:Name="btnCargarContingencia"
                                 Content="Cargar entrada de la hoja"

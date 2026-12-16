@@ -151,6 +151,53 @@ namespace Gym_System.Core
         }
 
         /// <summary>
+        /// Deriva el hash PBKDF2-SHA256 en Base64 a partir de la contraseña ingresada y los parámetros
+        /// de sal/iteraciones/algoritmo obtenidos por procedimiento almacenado, sin conocer ni leer el hash guardado.
+        /// Devuelve null si los parámetros no son válidos.
+        /// </summary>
+        internal static string DerivarHashBase64(
+            string claveIngresada,
+            string salBase64,
+            int iteraciones,
+            string algoritmo)
+        {
+            if (string.IsNullOrEmpty(claveIngresada)
+                || string.IsNullOrWhiteSpace(salBase64)
+                || iteraciones < IteracionesMinimas
+                || !string.Equals(algoritmo, AlgoritmoPbkdf2Sha256, StringComparison.Ordinal))
+            {
+                return null;
+            }
+
+            byte[] sal;
+            try
+            {
+                sal = Convert.FromBase64String(salBase64);
+            }
+            catch (FormatException)
+            {
+                return null;
+            }
+
+            if (sal.Length < 16)
+            {
+                Array.Clear(sal, 0, sal.Length);
+                return null;
+            }
+
+            byte[] hashCalculado = DerivarClave(claveIngresada, sal, iteraciones, TamanoHashBytes);
+            try
+            {
+                return Convert.ToBase64String(hashCalculado);
+            }
+            finally
+            {
+                Array.Clear(hashCalculado, 0, hashCalculado.Length);
+                Array.Clear(sal, 0, sal.Length);
+            }
+        }
+
+        /// <summary>
         /// Ejecuta una derivación PBKDF2-SHA256 con sal fija para mitigar diferencias de tiempo
         /// entre usuarios inexistentes/inactivos y usuarios existentes con contraseña incorrecta.
         /// </summary>

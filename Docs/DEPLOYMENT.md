@@ -222,14 +222,19 @@ El sistema utiliza la clave centralizada `GymDbConnection`. Existen dos archivos
 </connectionStrings>
 ```
 
-#### Para Autenticación SQL Server en Red:
+#### Para Autenticación SQL Server en Red (TLS Obligatorio):
 ```xml
 <connectionStrings>
     <add name="GymDbConnection"
-         connectionString="Data Source=192.168.1.50,1433;Initial Catalog=SistemaGimnasio;User ID=GymAppRuntimeUser;Password=<PasswordSeguro>;Integrated Security=False;Encrypt=False;TrustServerCertificate=True"
+         connectionString="Data Source=sql-gimnasio.local,1433;Initial Catalog=SistemaGimnasio;User ID=GymAppRuntimeUser;Password=<PasswordSeguro>;Integrated Security=False;Encrypt=True;TrustServerCertificate=False"
          providerName="System.Data.SqlClient" />
 </connectionStrings>
 ```
+
+**Política de cifrado en red y certificado del servidor:**
+- En despliegues de red local (servidor SQL separado de los puestos), la cadena **debe** incluir `Encrypt=True;TrustServerCertificate=False` y apuntar al FQDN del servidor que coincide con el `CN`/`SAN` del certificado TLS.
+- **Certificado en SQL Server:** Instale en el servidor SQL un certificado TLS emitido por la CA interna del dominio (o un certificado de servidor cuya raíz/certificado público se instale en *Entidades de certificación raíz de confianza* de cada estación cliente), vincúlelo en **SQL Server Configuration Manager** > *Protocolos* > *Propiedades* > pestaña *Certificado* y active **Forzar cifrado** (*Force Encryption = Yes*). No utilice `Encrypt=False` ni `TrustServerCertificate=True` en red, pues las credenciales y tokens de sesión viajarían expuestos a interceptación.
+- **Validación en la aplicación (rechazo cerrado):** `Gym_System.Core.ValidadorConexionSql` **rechaza** (`InvalidOperationException`) cualquier conexión SQL de red que no tenga `Encrypt=True` y `TrustServerCertificate=False`. Las conexiones locales (`.`, `.\SQLEXPRESS01`, `(local)`, `(localdb)\...`, `localhost`, `127.0.0.1`, `::1`, memoria compartida `lpc:` o el propio equipo) pueden operar sin TLS.
 
 > [!TIP]
 > Tras modificar cualquier cadena de conexión, ejecute siempre el script de consistencia del repositorio para verificar que no existan discrepancias:
@@ -343,8 +348,8 @@ Finalizada la instalación y configuración, ejecute la siguiente batería de va
 
 Tras crear o migrar la base de datos (`database/migrations/002_operadores_auditoria.sql`):
 
-1. Configure el login SQL dedicado de la aplicación con privilegios mínimos por tabla (sin `UPDATE`/`DELETE` sobre `dbo.AuditoriaOperaciones` ni `dbo.AuditoriaArchivoTrimestral`, y sin acceso SQL directo para la cuenta Windows de recepción en producción) mediante [scripts/Configure-SqlLeastPrivilege.sql](../scripts/Configure-SqlLeastPrivilege.sql).
-2. Dé de alta el primer administrador de forma interactiva con [scripts/Initialize-FirstAdmin.ps1](../scripts/Initialize-FirstAdmin.ps1).
+1. Configure el login SQL dedicado de la aplicación con privilegios mínimos por tabla (sin `UPDATE`/`DELETE` sobre `dbo.AuditoriaOperaciones` ni `dbo.AuditoriaArchivoTrimestral`, con `DENY SELECT` en columnas de credenciales y `DENY INSERT/UPDATE/DELETE` directos sobre `dbo.Operadores`, y sin acceso SQL directo para la cuenta Windows de recepción en producción) mediante [scripts/Configure-SqlLeastPrivilege.sql](../scripts/Configure-SqlLeastPrivilege.sql).
+2. **Bootstrap del primer administrador (solo DBA):** dado que `[rl_GymAppRuntime]` no puede insertar directamente en `dbo.Operadores` y el alta desde la aplicación exige un token de sesión de administrador válido, el DBA (con permisos `dbo`/`sysadmin` sobre SQL Server) debe dar de alta el primer administrador de forma interactiva con [scripts/Initialize-FirstAdmin.ps1](../scripts/Initialize-FirstAdmin.ps1). A partir de esa cuenta inicial, la gestión ordinaria de operadores se realiza desde la aplicación mediante los procedimientos almacenados de la migración `006`.
 3. Consulte el detalle completo de roles, matriz de permisos, endurecimiento SQL, riesgo residual documentado, bloqueo por inactividad y retención trimestral en [Docs/OPERADORES_SEGURIDAD.md](./OPERADORES_SEGURIDAD.md).
 
 ---

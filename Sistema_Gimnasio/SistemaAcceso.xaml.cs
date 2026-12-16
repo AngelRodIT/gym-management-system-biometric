@@ -198,6 +198,9 @@ namespace Sistema_Gimnasio
 
         private void Verificador_HuellaVerificada(object sender, HuellaVerificadaEventArgs e)
         {
+            // Incremento atómico (Interlocked) en el hilo de captura ANTES de encolar en Dispatcher:
+            // cualquier resultado ya encolado de una persona anterior queda invalidado de inmediato.
+            long solicitud = _coordinadorSolicitudes.Iniciar();
             if (Dispatcher == null || Dispatcher.HasShutdownStarted) return;
 
             // La huella solo identifica al socio. Nombre, plan y vigencia de la caché biométrica pueden estar
@@ -206,41 +209,47 @@ namespace Sistema_Gimnasio
             Dispatcher.BeginInvoke((Action)(() =>
             {
                 if (!this.IsLoaded) return;
-                MostrarConsultando("Huella reconocida. Verificando vigencia…");
-                EjecutarAcceso(() => ObtenerServicioAsistencia().RegistrarPorHuella(idMiembro), idMiembro, OrigenAsistencia.Huella, null);
+                _coordinadorSolicitudes.PublicarSiVigente(solicitud, () =>
+                {
+                    MostrarConsultando("Huella reconocida. Verificando vigencia…");
+                    EjecutarAccesoConSolicitud(solicitud, () => ObtenerServicioAsistencia().RegistrarPorHuella(idMiembro), idMiembro, OrigenAsistencia.Huella, null);
+                });
             }));
         }
 
         private void Verificador_IdentificacionNoDisponible(object sender, string detalle)
         {
+            // Incremento atómico (Interlocked) en el hilo de captura ANTES de encolar en Dispatcher.
+            long solicitud = _coordinadorSolicitudes.Iniciar();
             if (Dispatcher == null || Dispatcher.HasShutdownStarted) return;
 
             // Caché biométrica vacía o invalidada y SQL caído: no se pudo ni identificar. Contingencia visible.
             Dispatcher.BeginInvoke((Action)(() =>
             {
                 if (!this.IsLoaded) return;
-                long solicitud = _coordinadorSolicitudes.Iniciar();
-                MostrarDecision(
-                    ResultadoAcceso.NoDisponible(null, OrigenAsistencia.Huella, new InvalidOperationException(detalle ?? "Base de datos no disponible")),
-                    mantener: false,
-                    solicitud: solicitud);
+                _coordinadorSolicitudes.PublicarSiVigente(solicitud, () =>
+                    MostrarDecision(
+                        ResultadoAcceso.NoDisponible(null, OrigenAsistencia.Huella, new InvalidOperationException(detalle ?? "Base de datos no disponible")),
+                        mantener: false,
+                        solicitud: solicitud));
             }));
         }
 
         private void Verificador_LecturaNoIdentificada(object sender, string motivo)
         {
+            // Incremento atómico (Interlocked) en el hilo de captura ANTES de encolar nada en Dispatcher:
+            // un resultado de otra persona ya encolado en la UI se descarta al ejecutarse antes que esta invalidación.
+            long solicitud = _coordinadorSolicitudes.Iniciar();
             if (Dispatcher == null || Dispatcher.HasShutdownStarted) return;
 
-            // Toda lectura toma número de solicitud: una huella sin coincidencia (u error del lector) invalida
-            // el resultado pendiente de una persona anterior, que ya no podrá pintarse sobre quien está delante.
             Dispatcher.BeginInvoke((Action)(() =>
             {
                 if (!this.IsLoaded) return;
-                long solicitud = _coordinadorSolicitudes.Iniciar();
-                MostrarDecision(
-                    new ResultadoAcceso { Decision = DecisionAcceso.CrearNoIdentificado(motivo), Origen = OrigenAsistencia.Huella },
-                    mantener: false,
-                    solicitud: solicitud);
+                _coordinadorSolicitudes.PublicarSiVigente(solicitud, () =>
+                    MostrarDecision(
+                        new ResultadoAcceso { Decision = DecisionAcceso.CrearNoIdentificado(motivo), Origen = OrigenAsistencia.Huella },
+                        mantener: false,
+                        solicitud: solicitud));
             }));
         }
 
@@ -280,12 +289,23 @@ namespace Sistema_Gimnasio
             }
 
             DesambiguacionHora desambiguacion = (DesambiguacionHora)Math.Max(0, cmbContDesambiguacion.SelectedIndex);
+            DesambiguacionHora desambiguacionFin = cmbContDesambiguacionFin != null && cmbContDesambiguacionFin.SelectedIndex == 1
+                ? DesambiguacionHora.PrimeraOcurrencia
+                : DesambiguacionHora.SegundaOcurrencia;
             string motivo = txtContMotivo.Text;
             btnCargarContingencia.IsEnabled = false;
             MostrarResultadoHistorico("Cargando entrada histórica…", string.Empty, requiereAccion: false);
 
             // Carga histórica: NO pasa por el panel de decisión ni por el coordinador de lecturas en vivo.
-            Task.Run(() => ObtenerServicioAsistencia().RegistrarCargaContingencia(idMiembro, fechaHoraReal, inicioCaida, finCaida, motivo, desambiguacion))
+            Task.Run(() => ObtenerServicioAsistencia().RegistrarCargaContingencia(
+                    idMiembro,
+                    fechaHoraReal,
+                    inicioCaida,
+                    finCaida,
+                    motivo,
+                    desambiguacion,
+                    DesambiguacionHora.PrimeraOcurrencia,
+                    desambiguacionFin))
                 .ContinueWith(t =>
                 {
                     if (Dispatcher == null || Dispatcher.HasShutdownStarted) return;
@@ -353,7 +373,11 @@ namespace Sistema_Gimnasio
             // Número de esta solicitud: si mientras tanto llega otra lectura (otra persona), este resultado
             // queda obsoleto y no se pinta sobre el de la persona actual.
             long solicitud = _coordinadorSolicitudes.Iniciar();
+            EjecutarAccesoConSolicitud(solicitud, accion, idMiembro, origen, alTerminar);
+        }
 
+        private void EjecutarAccesoConSolicitud(long solicitud, Func<ResultadoAcceso> accion, long idMiembro, string origen, Action alTerminar)
+        {
             Task.Run(accion).ContinueWith(t =>
             {
                 if (Dispatcher == null || Dispatcher.HasShutdownStarted) return;

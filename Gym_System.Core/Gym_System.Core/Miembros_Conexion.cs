@@ -1713,6 +1713,7 @@ namespace Gym_System.Core
                 throw new InvalidOperationException("No se encontró la cadena de conexión 'GymDbConnection' en la configuración.");
             }
 
+            ValidadorConexionSql.ExigirCifradoSiEsRed(settings.ConnectionString);
             connectionString = settings.ConnectionString;
         }
 
@@ -1726,6 +1727,7 @@ namespace Gym_System.Core
                 throw new ArgumentException("La cadena de conexión no puede estar vacía.", nameof(customConnectionString));
             }
 
+            ValidadorConexionSql.ExigirCifradoSiEsRed(customConnectionString);
             connectionString = customConnectionString;
         }
 
@@ -2522,9 +2524,24 @@ namespace Gym_System.Core
                             ? (string.IsNullOrWhiteSpace(operador.NombreCompleto) ? operador.Usuario : operador.NombreCompleto.Trim())
                             : null;
 
+                        bool tieneAplicaVigencia = TieneColumnaAplicaVigencia(conn, transaccion);
+
                         if (tieneEsquema005)
                         {
-                            const string insertPago005 = @"
+                            string insertPago005 = tieneAplicaVigencia
+                                ? @"
+                                INSERT INTO dbo.Pagos
+                                    (IdMembresia, IdMiembro, Fecha, Monto, ReferenciaOperacion, NombreSocioHistorico,
+                                     NombrePlanHistorico, PrecioPlanHistorico, DuracionPlanHistorico, UnidadDuracionHistorico,
+                                     MedioPago, OperadorId, OperadorUsuario, OperadorNombreHistorico,
+                                     VigenciaInicioHistorico, VigenciaFinHistorico, AplicaVigencia)
+                                OUTPUT INSERTED.id, INSERTED.FolioComprobante
+                                VALUES
+                                    (@IdMembresia, @IdMiembro, @Fecha, @Monto, @ReferenciaOperacion, @NombreSocioHistorico,
+                                     @NombrePlanHistorico, @PrecioPlanHistorico, @DuracionPlanHistorico, @UnidadDuracionHistorico,
+                                     @MedioPago, @OperadorId, @OperadorUsuario, @OperadorNombreHistorico,
+                                     @VigenciaInicioHistorico, @VigenciaFinHistorico, 1)"
+                                : @"
                                 INSERT INTO dbo.Pagos
                                     (IdMembresia, IdMiembro, Fecha, Monto, ReferenciaOperacion, NombreSocioHistorico,
                                      NombrePlanHistorico, PrecioPlanHistorico, DuracionPlanHistorico, UnidadDuracionHistorico,
@@ -2578,7 +2595,18 @@ namespace Gym_System.Core
                         }
                         else
                         {
-                            const string insertPago003 = @"
+                            string insertPago003 = tieneAplicaVigencia
+                                ? @"
+                                INSERT INTO dbo.Pagos
+                                    (IdMembresia, IdMiembro, Fecha, Monto, ReferenciaOperacion, NombreSocioHistorico,
+                                     NombrePlanHistorico, PrecioPlanHistorico, DuracionPlanHistorico, UnidadDuracionHistorico,
+                                     AplicaVigencia)
+                                OUTPUT INSERTED.id
+                                VALUES
+                                    (@IdMembresia, @IdMiembro, @Fecha, @Monto, @ReferenciaOperacion, @NombreSocioHistorico,
+                                     @NombrePlanHistorico, @PrecioPlanHistorico, @DuracionPlanHistorico, @UnidadDuracionHistorico,
+                                     1)"
+                                : @"
                                 INSERT INTO dbo.Pagos
                                     (IdMembresia, IdMiembro, Fecha, Monto, ReferenciaOperacion, NombreSocioHistorico,
                                      NombrePlanHistorico, PrecioPlanHistorico, DuracionPlanHistorico, UnidadDuracionHistorico)
@@ -2988,6 +3016,16 @@ namespace Gym_System.Core
         private static bool TieneEsquemaComprobantes(SqlConnection conn, SqlTransaction transaccion)
         {
             const string sql = "SELECT CASE WHEN COL_LENGTH(N'dbo.Pagos', N'MedioPago') IS NOT NULL AND COL_LENGTH(N'dbo.Pagos', N'FolioComprobante') IS NOT NULL THEN 1 ELSE 0 END;";
+            using (SqlCommand cmd = new SqlCommand(sql, conn, transaccion))
+            {
+                object res = cmd.ExecuteScalar();
+                return res != null && res != DBNull.Value && Convert.ToInt32(res, CultureInfo.InvariantCulture) == 1;
+            }
+        }
+
+        private static bool TieneColumnaAplicaVigencia(SqlConnection conn, SqlTransaction transaccion)
+        {
+            const string sql = "SELECT CASE WHEN COL_LENGTH(N'dbo.Pagos', N'AplicaVigencia') IS NOT NULL THEN 1 ELSE 0 END;";
             using (SqlCommand cmd = new SqlCommand(sql, conn, transaccion))
             {
                 object res = cmd.ExecuteScalar();
@@ -3905,9 +3943,22 @@ namespace Gym_System.Core
                             ? (string.IsNullOrWhiteSpace(operador.NombreCompleto) ? operador.Usuario : operador.NombreCompleto.Trim())
                             : null;
 
+                        bool tieneAplicaVigencia = TieneColumnaAplicaVigencia(connection, transaccion);
+
                         if (tieneEsquema005)
                         {
-                            const string query005 = @"
+                            string query005 = tieneAplicaVigencia
+                                ? @"
+                                INSERT INTO dbo.Pagos
+                                    (IdMembresia, IdMiembro, Fecha, Monto, ReferenciaOperacion, NombreSocioHistorico,
+                                     NombrePlanHistorico, PrecioPlanHistorico, DuracionPlanHistorico, UnidadDuracionHistorico,
+                                     MedioPago, OperadorId, OperadorUsuario, OperadorNombreHistorico, AplicaVigencia)
+                                OUTPUT INSERTED.id, INSERTED.FolioComprobante
+                                VALUES
+                                    (@IdMembresia, @IdMiembro, @Fecha, @Monto, @ReferenciaOperacion, @NombreSocioHistorico,
+                                     @NombrePlanHistorico, @PrecioPlanHistorico, @DuracionPlanHistorico, @UnidadDuracionHistorico,
+                                     @MedioPago, @OperadorId, @OperadorUsuario, @OperadorNombreHistorico, 0)"
+                                : @"
                                 INSERT INTO dbo.Pagos
                                     (IdMembresia, IdMiembro, Fecha, Monto, ReferenciaOperacion, NombreSocioHistorico,
                                      NombrePlanHistorico, PrecioPlanHistorico, DuracionPlanHistorico, UnidadDuracionHistorico,
@@ -3957,7 +4008,18 @@ namespace Gym_System.Core
                         }
                         else
                         {
-                            const string query003 = @"
+                            string query003 = tieneAplicaVigencia
+                                ? @"
+                                INSERT INTO dbo.Pagos
+                                    (IdMembresia, IdMiembro, Fecha, Monto, ReferenciaOperacion, NombreSocioHistorico,
+                                     NombrePlanHistorico, PrecioPlanHistorico, DuracionPlanHistorico, UnidadDuracionHistorico,
+                                     AplicaVigencia)
+                                OUTPUT INSERTED.id
+                                VALUES
+                                    (@IdMembresia, @IdMiembro, @Fecha, @Monto, @ReferenciaOperacion, @NombreSocioHistorico,
+                                     @NombrePlanHistorico, @PrecioPlanHistorico, @DuracionPlanHistorico, @UnidadDuracionHistorico,
+                                     0)"
+                                : @"
                                 INSERT INTO dbo.Pagos
                                     (IdMembresia, IdMiembro, Fecha, Monto, ReferenciaOperacion, NombreSocioHistorico,
                                      NombrePlanHistorico, PrecioPlanHistorico, DuracionPlanHistorico, UnidadDuracionHistorico)

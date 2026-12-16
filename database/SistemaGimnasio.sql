@@ -133,6 +133,8 @@ CREATE TABLE dbo.Pagos
 
     VigenciaFinHistorico DATETIME NULL,
 
+    AplicaVigencia BIT NULL,
+
     FolioComprobante AS (
         CASE
             WHEN MedioPago IS NOT NULL AND LEN(LTRIM(RTRIM(MedioPago))) > 0
@@ -579,8 +581,9 @@ GO
 
 /*==========================================================
   TABLA: SesionesOperador (sesiones emitidas por el servidor)
-  - usp_SesionOperador_Abrir compara la prueba de la contraseña con
-    dbo.Operadores y devuelve un token de 32 bytes (se guarda su SHA-256).
+  - usp_SesionOperador_Abrir compara el derivado PBKDF2 con
+    dbo.Operadores (sin exponer claveHash) y devuelve un token de 32 bytes
+    (se guarda solo su SHA-256) con expiración deslizante de 10 min y tope de 12 h.
   - El rol de la app no lee ni escribe la tabla: solo los procedimientos.
 ==========================================================*/
 
@@ -591,10 +594,14 @@ CREATE TABLE dbo.SesionesOperador
     TokenHash VARBINARY(32) NOT NULL,
     EmitidaUtc DATETIME2(3) NOT NULL
         CONSTRAINT DF_SesionesOperador_EmitidaUtc DEFAULT (SYSUTCDATETIME()),
+    UltimaActividadUtc DATETIME2(3) NOT NULL
+        CONSTRAINT DF_SesionesOperador_UltimaActividadUtc DEFAULT (SYSUTCDATETIME()),
     ExpiraUtc DATETIME2(3) NOT NULL,
+    ExpiracionAbsolutaUtc DATETIME2(3) NOT NULL,
     CerradaUtc DATETIME2(3) NULL,
     CONSTRAINT UQ_SesionesOperador_TokenHash UNIQUE (TokenHash),
     CONSTRAINT CK_SesionesOperador_Expira CHECK (ExpiraUtc > EmitidaUtc),
+    CONSTRAINT CK_SesionesOperador_Absoluta CHECK (ExpiracionAbsolutaUtc >= ExpiraUtc),
     CONSTRAINT FK_SesionesOperador_Operador
         FOREIGN KEY (OperadorId) REFERENCES dbo.Operadores(id) ON DELETE NO ACTION
 );
@@ -635,28 +642,70 @@ BEGIN
 END
 GO
 
+CREATE OR ALTER PROCEDURE dbo.usp_Operador_ObtenerParametrosClave
+    @Usuario NVARCHAR(50),
+    @ClaveSal NVARCHAR(128) OUTPUT,
+    @ClaveIteraciones INT OUTPUT,
+    @ClaveAlgoritmo NVARCHAR(40) OUTPUT,
+    @Encontrado BIT OUTPUT
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    -- Devuelve únicamente sal y parámetros PBKDF2 para derivar en cliente; nunca expone claveHash.
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    SET @ClaveSal = NULL;
+    SET @ClaveIteraciones = NULL;
+    SET @ClaveAlgoritmo = NULL;
+    SET @Encontrado = 0;
+
+    DECLARE @UsuarioLimpio NVARCHAR(50) = LOWER(LTRIM(RTRIM(@Usuario)));
+    IF @UsuarioLimpio IS NULL OR LEN(@UsuarioLimpio) = 0 RETURN;
+
+    SELECT
+        @ClaveSal = claveSal,
+        @ClaveIteraciones = claveIteraciones,
+        @ClaveAlgoritmo = claveAlgoritmo,
+        @Encontrado = 1
+    FROM dbo.Operadores
+    WHERE usuario = @UsuarioLimpio AND activo = 1;
+END
+GO
+
 CREATE OR ALTER PROCEDURE dbo.usp_SesionOperador_Abrir
     @Usuario NVARCHAR(50),
     @ClaveHash NVARCHAR(256),
     @TokenSesion VARBINARY(32) OUTPUT,
     @OperadorId BIGINT OUTPUT,
-    @Rol NVARCHAR(20) OUTPUT
+    @Rol NVARCHAR(20) OUTPUT,
+    @NombreCompleto NVARCHAR(120) = NULL OUTPUT,
+    @RequiereCambioClave BIT = NULL OUTPUT
 WITH EXECUTE AS OWNER
 AS
 BEGIN
-    -- La sesión se emite solo con la prueba de la contraseña (hash PBKDF2 derivado por la app) que coincide
-    -- con dbo.Operadores. La identidad que usan los procedimientos sale de esta sesión, no de un parámetro.
+    -- Compara el derivado PBKDF2 enviado por la app con claveHash sin exponer el almacenado.
+    -- Emite token de 32 bytes con expiración deslizante de 10 min (tope 12 h), actualiza ultimoAccesoUtc y audita.
     SET NOCOUNT ON;
     SET XACT_ABORT ON;
 
     SET @TokenSesion = NULL;
     SET @OperadorId = NULL;
     SET @Rol = NULL;
+    SET @NombreCompleto = NULL;
+    SET @RequiereCambioClave = NULL;
 
-    DECLARE @Id BIGINT, @RolActual NVARCHAR(20), @Hash NVARCHAR(256);
-    SELECT @Id = id, @RolActual = rol, @Hash = claveHash
+    DECLARE @UsuarioLimpio NVARCHAR(50) = LOWER(LTRIM(RTRIM(@Usuario)));
+    DECLARE @Id BIGINT, @RolActual NVARCHAR(20), @Hash NVARCHAR(256), @Nombre NVARCHAR(120), @ReqCambio BIT;
+
+    SELECT
+        @Id = id,
+        @RolActual = rol,
+        @Hash = claveHash,
+        @Nombre = nombreCompleto,
+        @ReqCambio = requiereCambioClave
     FROM dbo.Operadores
-    WHERE usuario = LOWER(LTRIM(RTRIM(@Usuario))) AND activo = 1;
+    WHERE usuario = @UsuarioLimpio AND activo = 1;
 
     IF @Id IS NULL OR @ClaveHash IS NULL OR LEN(@ClaveHash) = 0
         OR CONVERT(VARBINARY(512), @Hash) <> CONVERT(VARBINARY(512), @ClaveHash)
@@ -666,13 +715,96 @@ BEGIN
 
     DECLARE @Ahora DATETIME2(3) = SYSUTCDATETIME();
     DECLARE @Token VARBINARY(32) = CRYPT_GEN_RANDOM(32);
+    DECLARE @ExpiraDeslizante DATETIME2(3) = DATEADD(MINUTE, 10, @Ahora);
+    DECLARE @ExpiraAbsoluta DATETIME2(3) = DATEADD(HOUR, 12, @Ahora);
 
-    INSERT INTO dbo.SesionesOperador (OperadorId, TokenHash, EmitidaUtc, ExpiraUtc)
-    VALUES (@Id, HASHBYTES('SHA2_256', @Token), @Ahora, DATEADD(HOUR, 12, @Ahora));
+    DECLARE @TranPropia BIT = CASE WHEN @@TRANCOUNT = 0 THEN 1 ELSE 0 END;
+    IF @TranPropia = 1
+        BEGIN TRANSACTION;
+    ELSE
+        SAVE TRANSACTION sp_SesionOperadorAbrir;
+
+    BEGIN TRY
+        INSERT INTO dbo.SesionesOperador
+            (OperadorId, TokenHash, EmitidaUtc, UltimaActividadUtc, ExpiraUtc, ExpiracionAbsolutaUtc)
+        VALUES
+            (@Id, HASHBYTES('SHA2_256', @Token), @Ahora, @Ahora, @ExpiraDeslizante, @ExpiraAbsoluta);
+
+        UPDATE dbo.Operadores
+        SET ultimoAccesoUtc = CAST(@Ahora AS DATETIME2(0))
+        WHERE id = @Id;
+
+        INSERT INTO dbo.AuditoriaOperaciones
+            (fechaUtc, operadorId, operadorUsuario, operadorRol, categoria, operacion, entidad, entidadId, motivo, detalle, resultado, trimestre)
+        VALUES
+            (CAST(@Ahora AS DATETIME2(0)), @Id, @UsuarioLimpio, @RolActual, N'SESION', N'SESION_LOGIN', N'Operador', @Id, NULL,
+             N'Inicio de sesión correcto.', N'EXITOSO',
+             CAST(YEAR(@Ahora) AS NCHAR(4)) + N'-Q' + CAST(DATEPART(QUARTER, @Ahora) AS NCHAR(1)));
+
+        IF @TranPropia = 1
+            COMMIT TRANSACTION;
+    END TRY
+    BEGIN CATCH
+        IF @TranPropia = 1
+        BEGIN
+            IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
+        END
+        ELSE IF XACT_STATE() = 1
+        BEGIN
+            ROLLBACK TRANSACTION sp_SesionOperadorAbrir;
+        END;
+        THROW;
+    END CATCH;
 
     SET @TokenSesion = @Token;
     SET @OperadorId = @Id;
     SET @Rol = @RolActual;
+    SET @NombreCompleto = @Nombre;
+    SET @RequiereCambioClave = @ReqCambio;
+END
+GO
+
+CREATE OR ALTER PROCEDURE dbo.usp_SesionOperador_Renovar
+    @TokenSesion VARBINARY(32),
+    @Vigente BIT OUTPUT,
+    @ExpiraUtc DATETIME2(3) OUTPUT
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    SET @Vigente = 0;
+    SET @ExpiraUtc = NULL;
+
+    IF @TokenSesion IS NULL OR DATALENGTH(@TokenSesion) <> 32 RETURN;
+
+    DECLARE @Ahora DATETIME2(3) = SYSUTCDATETIME();
+    DECLARE @SesionId BIGINT, @Absoluta DATETIME2(3);
+
+    SELECT @SesionId = s.id, @Absoluta = s.ExpiracionAbsolutaUtc
+    FROM dbo.SesionesOperador AS s
+    INNER JOIN dbo.Operadores AS o ON o.id = s.OperadorId
+    WHERE s.TokenHash = HASHBYTES('SHA2_256', @TokenSesion)
+      AND s.CerradaUtc IS NULL
+      AND s.ExpiraUtc > @Ahora
+      AND s.ExpiracionAbsolutaUtc > @Ahora
+      AND o.activo = 1;
+
+    IF @SesionId IS NULL RETURN;
+
+    DECLARE @NuevaExpira DATETIME2(3) = CASE
+        WHEN DATEADD(MINUTE, 10, @Ahora) < @Absoluta THEN DATEADD(MINUTE, 10, @Ahora)
+        ELSE @Absoluta
+    END;
+
+    UPDATE dbo.SesionesOperador
+    SET UltimaActividadUtc = @Ahora,
+        ExpiraUtc = @NuevaExpira
+    WHERE id = @SesionId AND CerradaUtc IS NULL;
+
+    SET @Vigente = 1;
+    SET @ExpiraUtc = @NuevaExpira;
 END
 GO
 
@@ -687,6 +819,483 @@ BEGIN
     UPDATE dbo.SesionesOperador
     SET CerradaUtc = SYSUTCDATETIME()
     WHERE TokenHash = HASHBYTES('SHA2_256', @TokenSesion) AND CerradaUtc IS NULL;
+END
+GO
+
+CREATE OR ALTER PROCEDURE dbo.usp_SesionOperador_CerrarPorHash
+    @TokenHash VARBINARY(32)
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+    IF @TokenHash IS NULL OR DATALENGTH(@TokenHash) <> 32 RETURN;
+    UPDATE dbo.SesionesOperador
+    SET CerradaUtc = SYSUTCDATETIME()
+    WHERE TokenHash = @TokenHash AND CerradaUtc IS NULL;
+END
+GO
+
+CREATE OR ALTER PROCEDURE dbo.usp_Operador_Crear
+    @TokenSesion VARBINARY(32),
+    @Usuario NVARCHAR(50),
+    @NombreCompleto NVARCHAR(120),
+    @Rol NVARCHAR(20),
+    @ClaveHash NVARCHAR(256),
+    @ClaveSal NVARCHAR(128),
+    @ClaveIteraciones INT,
+    @ClaveAlgoritmo NVARCHAR(40),
+    @RequiereCambioClave BIT,
+    @NuevoOperadorId BIGINT OUTPUT
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    SET @NuevoOperadorId = NULL;
+
+    DECLARE @Ahora DATETIME2(3) = SYSUTCDATETIME();
+    DECLARE @SesionId BIGINT, @AdminId BIGINT, @AdminUsuario NVARCHAR(50), @AdminRol NVARCHAR(20), @Absoluta DATETIME2(3);
+
+    IF @TokenSesion IS NOT NULL AND DATALENGTH(@TokenSesion) = 32
+    BEGIN
+        SELECT @SesionId = s.id, @AdminId = o.id, @AdminUsuario = o.usuario, @AdminRol = o.rol, @Absoluta = s.ExpiracionAbsolutaUtc
+        FROM dbo.SesionesOperador AS s
+        INNER JOIN dbo.Operadores AS o ON o.id = s.OperadorId
+        WHERE s.TokenHash = HASHBYTES('SHA2_256', @TokenSesion)
+          AND s.CerradaUtc IS NULL
+          AND s.ExpiraUtc > @Ahora
+          AND s.ExpiracionAbsolutaUtc > @Ahora
+          AND o.activo = 1;
+    END;
+
+    IF @AdminId IS NULL OR @AdminRol <> N'admin'
+    BEGIN
+        THROW 50081, N'Solo un administrador activo con sesión vigente en el servidor puede gestionar operadores.', 1;
+    END;
+
+    UPDATE dbo.SesionesOperador
+    SET UltimaActividadUtc = @Ahora,
+        ExpiraUtc = CASE WHEN DATEADD(MINUTE, 10, @Ahora) < @Absoluta THEN DATEADD(MINUTE, 10, @Ahora) ELSE @Absoluta END
+    WHERE id = @SesionId AND CerradaUtc IS NULL;
+
+    DECLARE @UsuarioLimpio NVARCHAR(50) = LOWER(LTRIM(RTRIM(@Usuario)));
+    DECLARE @NombreLimpio NVARCHAR(120) = LTRIM(RTRIM(@NombreCompleto));
+    DECLARE @RolLimpio NVARCHAR(20) = LOWER(LTRIM(RTRIM(@Rol)));
+
+    IF @UsuarioLimpio IS NULL OR LEN(@UsuarioLimpio) < 3 OR LEN(@UsuarioLimpio) > 50
+        THROW 50085, N'El usuario del operador no es válido.', 1;
+    IF @NombreLimpio IS NULL OR LEN(@NombreLimpio) < 2 OR LEN(@NombreLimpio) > 120
+        THROW 50085, N'El nombre completo del operador no es válido.', 1;
+    IF @RolLimpio NOT IN (N'admin', N'recepcion')
+        THROW 50085, N'El rol del operador debe ser admin o recepcion.', 1;
+    IF @ClaveHash IS NULL OR LEN(@ClaveHash) = 0 OR @ClaveSal IS NULL OR LEN(@ClaveSal) = 0
+        OR @ClaveIteraciones IS NULL OR @ClaveIteraciones < 600000
+        OR @ClaveAlgoritmo <> N'PBKDF2-SHA256'
+        THROW 50085, N'Los parámetros criptográficos de la contraseña no cumplen la política.', 1;
+
+    DECLARE @TranPropia BIT = CASE WHEN @@TRANCOUNT = 0 THEN 1 ELSE 0 END;
+    IF @TranPropia = 1
+        BEGIN TRANSACTION;
+    ELSE
+        SAVE TRANSACTION sp_OperadorCrear;
+
+    BEGIN TRY
+        IF EXISTS (SELECT 1 FROM dbo.Operadores WITH (UPDLOCK, HOLDLOCK) WHERE usuario = @UsuarioLimpio)
+        BEGIN
+            THROW 50082, N'Ya existe un operador con el usuario indicado.', 1;
+        END;
+
+        INSERT INTO [dbo].[Operadores]
+        (
+            usuario,
+            nombreCompleto,
+            rol,
+            claveHash,
+            claveSal,
+            claveIteraciones,
+            claveAlgoritmo,
+            activo,
+            requiereCambioClave,
+            fechaCreacionUtc,
+            creadoPorOperadorId
+        )
+        VALUES
+        (
+            @UsuarioLimpio,
+            @NombreLimpio,
+            @RolLimpio,
+            @ClaveHash,
+            @ClaveSal,
+            @ClaveIteraciones,
+            @ClaveAlgoritmo,
+            1,
+            ISNULL(@RequiereCambioClave, 1),
+            CAST(@Ahora AS DATETIME2(0)),
+            @AdminId
+        );
+
+        SET @NuevoOperadorId = CAST(SCOPE_IDENTITY() AS BIGINT);
+
+        INSERT INTO dbo.AuditoriaOperaciones
+            (fechaUtc, operadorId, operadorUsuario, operadorRol, categoria, operacion, entidad, entidadId, motivo, detalle, resultado, trimestre)
+        VALUES
+            (CAST(@Ahora AS DATETIME2(0)), @AdminId, @AdminUsuario, @AdminRol, N'OPERADOR', N'OPERADOR_CREAR', N'Operador', @NuevoOperadorId, NULL,
+             LEFT(N'Usuario=' + @UsuarioLimpio + N'; Rol=' + @RolLimpio + N'; RequiereCambioClave=' + CASE WHEN ISNULL(@RequiereCambioClave, 1) = 1 THEN N'True' ELSE N'False' END, 500),
+             N'EXITOSO',
+             CAST(YEAR(@Ahora) AS NCHAR(4)) + N'-Q' + CAST(DATEPART(QUARTER, @Ahora) AS NCHAR(1)));
+
+        IF @TranPropia = 1
+            COMMIT TRANSACTION;
+    END TRY
+    BEGIN CATCH
+        IF @TranPropia = 1
+        BEGIN
+            IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
+        END
+        ELSE IF XACT_STATE() = 1
+        BEGIN
+            ROLLBACK TRANSACTION sp_OperadorCrear;
+        END;
+        SET @NuevoOperadorId = NULL;
+        THROW;
+    END CATCH;
+END
+GO
+
+CREATE OR ALTER PROCEDURE dbo.usp_Operador_ActualizarPerfil
+    @TokenSesion VARBINARY(32),
+    @OperadorId BIGINT,
+    @NombreCompleto NVARCHAR(120),
+    @Rol NVARCHAR(20),
+    @Activo BIT,
+    @Actualizado BIT OUTPUT
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    SET @Actualizado = 0;
+
+    DECLARE @Ahora DATETIME2(3) = SYSUTCDATETIME();
+    DECLARE @SesionId BIGINT, @AdminId BIGINT, @AdminUsuario NVARCHAR(50), @AdminRol NVARCHAR(20), @Absoluta DATETIME2(3);
+
+    IF @TokenSesion IS NOT NULL AND DATALENGTH(@TokenSesion) = 32
+    BEGIN
+        SELECT @SesionId = s.id, @AdminId = o.id, @AdminUsuario = o.usuario, @AdminRol = o.rol, @Absoluta = s.ExpiracionAbsolutaUtc
+        FROM dbo.SesionesOperador AS s
+        INNER JOIN dbo.Operadores AS o ON o.id = s.OperadorId
+        WHERE s.TokenHash = HASHBYTES('SHA2_256', @TokenSesion)
+          AND s.CerradaUtc IS NULL
+          AND s.ExpiraUtc > @Ahora
+          AND s.ExpiracionAbsolutaUtc > @Ahora
+          AND o.activo = 1;
+    END;
+
+    IF @AdminId IS NULL OR @AdminRol <> N'admin'
+    BEGIN
+        THROW 50081, N'Solo un administrador activo con sesión vigente en el servidor puede gestionar operadores.', 1;
+    END;
+
+    UPDATE dbo.SesionesOperador
+    SET UltimaActividadUtc = @Ahora,
+        ExpiraUtc = CASE WHEN DATEADD(MINUTE, 10, @Ahora) < @Absoluta THEN DATEADD(MINUTE, 10, @Ahora) ELSE @Absoluta END
+    WHERE id = @SesionId AND CerradaUtc IS NULL;
+
+    DECLARE @NombreLimpio NVARCHAR(120) = LTRIM(RTRIM(@NombreCompleto));
+    DECLARE @RolLimpio NVARCHAR(20) = LOWER(LTRIM(RTRIM(@Rol)));
+    IF @NombreLimpio IS NULL OR LEN(@NombreLimpio) < 2 OR LEN(@NombreLimpio) > 120
+        THROW 50085, N'El nombre completo del operador no es válido.', 1;
+    IF @RolLimpio NOT IN (N'admin', N'recepcion')
+        THROW 50085, N'El rol del operador debe ser admin o recepcion.', 1;
+
+    DECLARE @TranPropia BIT = CASE WHEN @@TRANCOUNT = 0 THEN 1 ELSE 0 END;
+    IF @TranPropia = 1
+        BEGIN TRANSACTION;
+    ELSE
+        SAVE TRANSACTION sp_OperadorEditar;
+
+    BEGIN TRY
+        DECLARE @UsuarioObj NVARCHAR(50), @RolActual NVARCHAR(20), @ActivoActual BIT;
+        SELECT @UsuarioObj = usuario, @RolActual = rol, @ActivoActual = activo
+        FROM dbo.Operadores WITH (UPDLOCK, HOLDLOCK)
+        WHERE id = @OperadorId;
+
+        IF @UsuarioObj IS NULL
+        BEGIN
+            IF @TranPropia = 1 COMMIT TRANSACTION;
+            RETURN;
+        END;
+
+        IF @ActivoActual = 1 AND @RolActual = N'admin' AND NOT (@Activo = 1 AND @RolLimpio = N'admin')
+        BEGIN
+            DECLARE @OtrosAdmins INT;
+            SELECT @OtrosAdmins = COUNT(*)
+            FROM dbo.Operadores WITH (UPDLOCK, HOLDLOCK)
+            WHERE rol = N'admin' AND activo = 1 AND id <> @OperadorId;
+
+            IF @OtrosAdmins < 1
+            BEGIN
+                THROW 50083, N'No se puede desactivar ni cambiar de rol al último administrador activo del sistema.', 1;
+            END;
+        END;
+
+        UPDATE dbo.Operadores
+        SET nombreCompleto = @NombreLimpio,
+            rol = @RolLimpio,
+            activo = @Activo,
+            fechaActualizacionUtc = CAST(@Ahora AS DATETIME2(0))
+        WHERE id = @OperadorId;
+
+        IF @Activo = 0
+        BEGIN
+            UPDATE dbo.SesionesOperador
+            SET CerradaUtc = @Ahora
+            WHERE OperadorId = @OperadorId AND CerradaUtc IS NULL;
+        END;
+
+        INSERT INTO dbo.AuditoriaOperaciones
+            (fechaUtc, operadorId, operadorUsuario, operadorRol, categoria, operacion, entidad, entidadId, motivo, detalle, resultado, trimestre)
+        VALUES
+            (CAST(@Ahora AS DATETIME2(0)), @AdminId, @AdminUsuario, @AdminRol, N'OPERADOR', N'OPERADOR_EDITAR', N'Operador', @OperadorId, NULL,
+             LEFT(N'Usuario=' + @UsuarioObj + N'; Rol=' + @RolActual + N'->' + @RolLimpio + N'; Activo=' + CASE WHEN @Activo = 1 THEN N'True' ELSE N'False' END, 500),
+             N'EXITOSO',
+             CAST(YEAR(@Ahora) AS NCHAR(4)) + N'-Q' + CAST(DATEPART(QUARTER, @Ahora) AS NCHAR(1)));
+
+        SET @Actualizado = 1;
+
+        IF @TranPropia = 1
+            COMMIT TRANSACTION;
+    END TRY
+    BEGIN CATCH
+        IF @TranPropia = 1
+        BEGIN
+            IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
+        END
+        ELSE IF XACT_STATE() = 1
+        BEGIN
+            ROLLBACK TRANSACTION sp_OperadorEditar;
+        END;
+        SET @Actualizado = 0;
+        THROW;
+    END CATCH;
+END
+GO
+
+CREATE OR ALTER PROCEDURE dbo.usp_Operador_RestablecerClave
+    @TokenSesion VARBINARY(32),
+    @OperadorId BIGINT,
+    @ClaveHash NVARCHAR(256),
+    @ClaveSal NVARCHAR(128),
+    @ClaveIteraciones INT,
+    @ClaveAlgoritmo NVARCHAR(40),
+    @RequiereCambioClave BIT,
+    @Actualizado BIT OUTPUT
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    SET @Actualizado = 0;
+
+    DECLARE @Ahora DATETIME2(3) = SYSUTCDATETIME();
+    DECLARE @SesionId BIGINT, @AdminId BIGINT, @AdminUsuario NVARCHAR(50), @AdminRol NVARCHAR(20), @Absoluta DATETIME2(3);
+
+    IF @TokenSesion IS NOT NULL AND DATALENGTH(@TokenSesion) = 32
+    BEGIN
+        SELECT @SesionId = s.id, @AdminId = o.id, @AdminUsuario = o.usuario, @AdminRol = o.rol, @Absoluta = s.ExpiracionAbsolutaUtc
+        FROM dbo.SesionesOperador AS s
+        INNER JOIN dbo.Operadores AS o ON o.id = s.OperadorId
+        WHERE s.TokenHash = HASHBYTES('SHA2_256', @TokenSesion)
+          AND s.CerradaUtc IS NULL
+          AND s.ExpiraUtc > @Ahora
+          AND s.ExpiracionAbsolutaUtc > @Ahora
+          AND o.activo = 1;
+    END;
+
+    IF @AdminId IS NULL OR @AdminRol <> N'admin'
+    BEGIN
+        THROW 50081, N'Solo un administrador activo con sesión vigente en el servidor puede restablecer contraseñas.', 1;
+    END;
+
+    UPDATE dbo.SesionesOperador
+    SET UltimaActividadUtc = @Ahora,
+        ExpiraUtc = CASE WHEN DATEADD(MINUTE, 10, @Ahora) < @Absoluta THEN DATEADD(MINUTE, 10, @Ahora) ELSE @Absoluta END
+    WHERE id = @SesionId AND CerradaUtc IS NULL;
+
+    IF @ClaveHash IS NULL OR LEN(@ClaveHash) = 0 OR @ClaveSal IS NULL OR LEN(@ClaveSal) = 0
+        OR @ClaveIteraciones IS NULL OR @ClaveIteraciones < 600000
+        OR @ClaveAlgoritmo <> N'PBKDF2-SHA256'
+        THROW 50085, N'Los parámetros criptográficos de la contraseña no cumplen la política.', 1;
+
+    DECLARE @TranPropia BIT = CASE WHEN @@TRANCOUNT = 0 THEN 1 ELSE 0 END;
+    IF @TranPropia = 1
+        BEGIN TRANSACTION;
+    ELSE
+        SAVE TRANSACTION sp_OperadorResetClave;
+
+    BEGIN TRY
+        DECLARE @UsuarioObj NVARCHAR(50);
+        SELECT @UsuarioObj = usuario FROM dbo.Operadores WITH (UPDLOCK, HOLDLOCK) WHERE id = @OperadorId;
+
+        IF @UsuarioObj IS NULL
+        BEGIN
+            IF @TranPropia = 1 COMMIT TRANSACTION;
+            RETURN;
+        END;
+
+        UPDATE dbo.Operadores
+        SET claveHash = @ClaveHash,
+            claveSal = @ClaveSal,
+            claveIteraciones = @ClaveIteraciones,
+            claveAlgoritmo = @ClaveAlgoritmo,
+            requiereCambioClave = ISNULL(@RequiereCambioClave, 1),
+            fechaActualizacionUtc = CAST(@Ahora AS DATETIME2(0))
+        WHERE id = @OperadorId;
+
+        UPDATE dbo.SesionesOperador
+        SET CerradaUtc = @Ahora
+        WHERE OperadorId = @OperadorId
+          AND CerradaUtc IS NULL
+          AND id <> @SesionId;
+
+        INSERT INTO dbo.AuditoriaOperaciones
+            (fechaUtc, operadorId, operadorUsuario, operadorRol, categoria, operacion, entidad, entidadId, motivo, detalle, resultado, trimestre)
+        VALUES
+            (CAST(@Ahora AS DATETIME2(0)), @AdminId, @AdminUsuario, @AdminRol, N'OPERADOR', N'OPERADOR_RESTABLECER_CLAVE', N'Operador', @OperadorId,
+             N'Restablecimiento administrativo de credencial',
+             LEFT(N'Usuario=' + @UsuarioObj + N'; RequiereCambioClave=' + CASE WHEN ISNULL(@RequiereCambioClave, 1) = 1 THEN N'True' ELSE N'False' END, 500),
+             N'EXITOSO',
+             CAST(YEAR(@Ahora) AS NCHAR(4)) + N'-Q' + CAST(DATEPART(QUARTER, @Ahora) AS NCHAR(1)));
+
+        SET @Actualizado = 1;
+
+        IF @TranPropia = 1
+            COMMIT TRANSACTION;
+    END TRY
+    BEGIN CATCH
+        IF @TranPropia = 1
+        BEGIN
+            IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
+        END
+        ELSE IF XACT_STATE() = 1
+        BEGIN
+            ROLLBACK TRANSACTION sp_OperadorResetClave;
+        END;
+        SET @Actualizado = 0;
+        THROW;
+    END CATCH;
+END
+GO
+
+CREATE OR ALTER PROCEDURE dbo.usp_Operador_CambiarClavePropia
+    @TokenSesion VARBINARY(32),
+    @ClaveHashActual NVARCHAR(256),
+    @ClaveHashNueva NVARCHAR(256),
+    @ClaveSalNueva NVARCHAR(128),
+    @ClaveIteracionesNueva INT,
+    @ClaveAlgoritmoNueva NVARCHAR(40),
+    @Actualizado BIT OUTPUT
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    SET @Actualizado = 0;
+
+    DECLARE @Ahora DATETIME2(3) = SYSUTCDATETIME();
+    DECLARE @SesionId BIGINT, @OperadorId BIGINT, @Usuario NVARCHAR(50), @Rol NVARCHAR(20), @HashGuardado NVARCHAR(256), @Absoluta DATETIME2(3);
+
+    IF @TokenSesion IS NOT NULL AND DATALENGTH(@TokenSesion) = 32
+    BEGIN
+        SELECT
+            @SesionId = s.id,
+            @OperadorId = o.id,
+            @Usuario = o.usuario,
+            @Rol = o.rol,
+            @HashGuardado = o.claveHash,
+            @Absoluta = s.ExpiracionAbsolutaUtc
+        FROM dbo.SesionesOperador AS s
+        INNER JOIN dbo.Operadores AS o ON o.id = s.OperadorId
+        WHERE s.TokenHash = HASHBYTES('SHA2_256', @TokenSesion)
+          AND s.CerradaUtc IS NULL
+          AND s.ExpiraUtc > @Ahora
+          AND s.ExpiracionAbsolutaUtc > @Ahora
+          AND o.activo = 1;
+    END;
+
+    IF @OperadorId IS NULL
+    BEGIN
+        THROW 50084, N'Se requiere una sesión vigente en el servidor para cambiar la contraseña propia.', 1;
+    END;
+
+    UPDATE dbo.SesionesOperador
+    SET UltimaActividadUtc = @Ahora,
+        ExpiraUtc = CASE WHEN DATEADD(MINUTE, 10, @Ahora) < @Absoluta THEN DATEADD(MINUTE, 10, @Ahora) ELSE @Absoluta END
+    WHERE id = @SesionId AND CerradaUtc IS NULL;
+
+    IF @ClaveHashActual IS NULL OR LEN(@ClaveHashActual) = 0
+        OR CONVERT(VARBINARY(512), @HashGuardado) <> CONVERT(VARBINARY(512), @ClaveHashActual)
+    BEGIN
+        THROW 50080, N'La contraseña actual no es correcta.', 1;
+    END;
+
+    IF @ClaveHashNueva IS NULL OR LEN(@ClaveHashNueva) = 0 OR @ClaveSalNueva IS NULL OR LEN(@ClaveSalNueva) = 0
+        OR @ClaveIteracionesNueva IS NULL OR @ClaveIteracionesNueva < 600000
+        OR @ClaveAlgoritmoNueva <> N'PBKDF2-SHA256'
+        THROW 50085, N'Los parámetros criptográficos de la nueva contraseña no cumplen la política.', 1;
+
+    DECLARE @TranPropia BIT = CASE WHEN @@TRANCOUNT = 0 THEN 1 ELSE 0 END;
+    IF @TranPropia = 1
+        BEGIN TRANSACTION;
+    ELSE
+        SAVE TRANSACTION sp_OperadorCambiarClave;
+
+    BEGIN TRY
+        UPDATE dbo.Operadores
+        SET claveHash = @ClaveHashNueva,
+            claveSal = @ClaveSalNueva,
+            claveIteraciones = @ClaveIteracionesNueva,
+            claveAlgoritmo = @ClaveAlgoritmoNueva,
+            requiereCambioClave = 0,
+            fechaActualizacionUtc = CAST(@Ahora AS DATETIME2(0))
+        WHERE id = @OperadorId;
+
+        UPDATE dbo.SesionesOperador
+        SET CerradaUtc = @Ahora
+        WHERE OperadorId = @OperadorId
+          AND CerradaUtc IS NULL
+          AND id <> @SesionId;
+
+        INSERT INTO dbo.AuditoriaOperaciones
+            (fechaUtc, operadorId, operadorUsuario, operadorRol, categoria, operacion, entidad, entidadId, motivo, detalle, resultado, trimestre)
+        VALUES
+            (CAST(@Ahora AS DATETIME2(0)), @OperadorId, @Usuario, @Rol, N'OPERADOR', N'OPERADOR_CAMBIAR_CLAVE', N'Operador', @OperadorId, NULL,
+             N'Cambio de contraseña realizado por el propio operador.',
+             N'EXITOSO',
+             CAST(YEAR(@Ahora) AS NCHAR(4)) + N'-Q' + CAST(DATEPART(QUARTER, @Ahora) AS NCHAR(1)));
+
+        SET @Actualizado = 1;
+
+        IF @TranPropia = 1
+            COMMIT TRANSACTION;
+    END TRY
+    BEGIN CATCH
+        IF @TranPropia = 1
+        BEGIN
+            IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
+        END
+        ELSE IF XACT_STATE() = 1
+        BEGIN
+            ROLLBACK TRANSACTION sp_OperadorCambiarClave;
+        END;
+        SET @Actualizado = 0;
+        THROW;
+    END CATCH;
 END
 GO
 
@@ -716,7 +1325,7 @@ BEGIN
 
     DECLARE @Ahora DATETIME2(3) = SYSUTCDATETIME();
     DECLARE @MotivoLimpio NVARCHAR(300) = LTRIM(RTRIM(@Motivo));
-    DECLARE @OperadorId BIGINT, @Usuario NVARCHAR(50), @Rol NVARCHAR(20);
+    DECLARE @SesionId BIGINT, @OperadorId BIGINT, @Usuario NVARCHAR(50), @Rol NVARCHAR(20), @Absoluta DATETIME2(3);
     DECLARE @Zona NVARCHAR(128);
     DECLARE @FechaHora DATETIME2(3), @InicioLocal DATETIME2(3), @FinLocal DATETIME2(3);
 
@@ -754,21 +1363,27 @@ BEGIN
         THROW 50096, N'Ventana anti-duplicado fuera de rango (1 a 120 minutos).', 1;
     END;
 
-    -- Identidad: la de la sesión emitida por el servidor, nunca un Id declarado por el llamador.
+    -- Identidad: la de la sesión emitida por el servidor (expiración deslizante de 10 min y tope de 12 h).
     IF @TokenSesion IS NOT NULL AND DATALENGTH(@TokenSesion) = 32
     BEGIN
-        SELECT @OperadorId = o.id, @Usuario = o.usuario, @Rol = o.rol
+        SELECT @SesionId = s.id, @OperadorId = o.id, @Usuario = o.usuario, @Rol = o.rol, @Absoluta = s.ExpiracionAbsolutaUtc
         FROM dbo.SesionesOperador AS s
         INNER JOIN dbo.Operadores AS o ON o.id = s.OperadorId
         WHERE s.TokenHash = HASHBYTES('SHA2_256', @TokenSesion)
           AND s.CerradaUtc IS NULL
           AND s.ExpiraUtc > @Ahora
+          AND s.ExpiracionAbsolutaUtc > @Ahora
           AND o.activo = 1;
     END;
     IF @OperadorId IS NULL OR @Rol <> N'admin'
     BEGIN
         THROW 50097, N'Solo un administrador activo con una sesión abierta en el servidor puede cargar la hoja de contingencia.', 1;
     END;
+
+    UPDATE dbo.SesionesOperador
+    SET UltimaActividadUtc = @Ahora,
+        ExpiraUtc = CASE WHEN DATEADD(MINUTE, 10, @Ahora) < @Absoluta THEN DATEADD(MINUTE, 10, @Ahora) ELSE @Absoluta END
+    WHERE id = @SesionId AND CerradaUtc IS NULL;
 
     -- Hora local derivada de la UTC con la zona que fijó el DBA (no se acepta una hora local del llamador).
     SELECT @Zona = Valor FROM dbo.ConfiguracionGimnasio WHERE Clave = N'ZonaHorariaGimnasio';
@@ -805,6 +1420,8 @@ BEGIN
           AND FechaUtc < DATEADD(SECOND, @VentanaSegundos, @FechaUtc)
         ORDER BY FechaUtc DESC, id DESC;
 
+        DECLARE @AhoraRegistro DATETIME2(3) = SYSUTCDATETIME();
+
         IF @AsistenciaId IS NOT NULL
         BEGIN
             SET @YaRegistrada = 1;
@@ -813,9 +1430,9 @@ BEGIN
         ELSE
         BEGIN
             INSERT INTO dbo.Asistencias
-                (IdMiembro, FechaHora, FechaUtc, Origen, OperadorId, OperadorUsuario, Motivo, NombreSocioHistorico, RequiereRevision)
+                (IdMiembro, FechaHora, FechaUtc, Origen, OperadorId, OperadorUsuario, Motivo, NombreSocioHistorico, FechaRegistroUtc, RequiereRevision)
             VALUES
-                (@IdMiembro, @FechaHora, @FechaUtc, N'CONTINGENCIA', @OperadorId, @Usuario, @MotivoLimpio, @NombreSocio, ISNULL(@RequiereRevision, 0));
+                (@IdMiembro, @FechaHora, @FechaUtc, N'CONTINGENCIA', @OperadorId, @Usuario, @MotivoLimpio, @NombreSocio, @AhoraRegistro, ISNULL(@RequiereRevision, 0));
             SET @AsistenciaId = CAST(SCOPE_IDENTITY() AS BIGINT);
             SET @FechaHoraRegistrada = @FechaHora;
         END;
@@ -823,7 +1440,7 @@ BEGIN
         INSERT INTO dbo.AuditoriaOperaciones
             (fechaUtc, operadorId, operadorUsuario, operadorRol, categoria, operacion, entidad, entidadId, motivo, detalle, resultado, trimestre)
         VALUES
-            (@Ahora, @OperadorId, @Usuario, @Rol, N'ACCESO', N'ASISTENCIA_CONTINGENCIA', N'Asistencia', @AsistenciaId, @MotivoLimpio,
+            (CAST(@AhoraRegistro AS DATETIME2(0)), @OperadorId, @Usuario, @Rol, N'ACCESO', N'ASISTENCIA_CONTINGENCIA', N'Asistencia', @AsistenciaId, @MotivoLimpio,
              LEFT(N'SocioId=' + CAST(@IdMiembro AS NVARCHAR(20))
                   + N'; Decision=' + ISNULL(@Decision, N'?')
                   + N'; Resultado=' + CASE WHEN @YaRegistrada = 1 THEN N'DUPLICADA_EN_VENTANA' ELSE N'REGISTRADA' END
@@ -832,7 +1449,7 @@ BEGIN
                   + N'; Caida=' + CONVERT(NVARCHAR(16), @InicioLocal, 120) + N'..' + CONVERT(NVARCHAR(16), @FinLocal, 120)
                   + N'; Zona=' + @Zona, 500),
              N'EXITOSO',
-             CAST(YEAR(@Ahora) AS NCHAR(4)) + N'-Q' + CAST(DATEPART(QUARTER, @Ahora) AS NCHAR(1)));
+             CAST(YEAR(@AhoraRegistro) AS NCHAR(4)) + N'-Q' + CAST(DATEPART(QUARTER, @AhoraRegistro) AS NCHAR(1)));
 
         IF @TranPropia = 1
             COMMIT TRANSACTION;
@@ -851,5 +1468,47 @@ BEGIN
         SET @FechaHoraRegistrada = NULL;
         THROW;
     END CATCH;
+END
+GO
+
+CREATE OR ALTER PROCEDURE dbo.usp_Asistencia_RepararFechaRegistroUtc
+    @MarcaMigracion004Utc DATETIME2(3),
+    @FilasReparadas INT = NULL OUTPUT
+AS
+BEGIN
+    -- Solo DBA: no se concede EXECUTE al rol de la aplicación.
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    SET @FilasReparadas = 0;
+    IF @MarcaMigracion004Utc IS NULL RETURN;
+
+    DECLARE @Total INT = 0;
+
+    UPDATE dbo.Asistencias
+    SET FechaRegistroUtc = FechaUtc
+    WHERE Origen IN (N'HUELLA', N'MANUAL')
+      AND FechaRegistroUtc = @MarcaMigracion004Utc
+      AND FechaUtc < @MarcaMigracion004Utc;
+    SET @Total += @@ROWCOUNT;
+
+    UPDATE a
+    SET FechaRegistroUtc = CAST(au.fechaUtc AS DATETIME2(3))
+    FROM dbo.Asistencias AS a
+    CROSS APPLY (
+        SELECT TOP (1) x.fechaUtc
+        FROM dbo.AuditoriaOperaciones AS x
+        WHERE x.operacion = N'ASISTENCIA_CONTINGENCIA'
+          AND x.entidad = N'Asistencia'
+          AND x.entidadId = a.id
+          AND x.detalle LIKE N'%Resultado=REGISTRADA%'
+        ORDER BY x.id ASC
+    ) AS au
+    WHERE a.Origen = N'CONTINGENCIA'
+      AND a.FechaRegistroUtc = @MarcaMigracion004Utc
+      AND CAST(au.fechaUtc AS DATETIME2(3)) < @MarcaMigracion004Utc;
+    SET @Total += @@ROWCOUNT;
+
+    SET @FilasReparadas = @Total;
 END
 GO

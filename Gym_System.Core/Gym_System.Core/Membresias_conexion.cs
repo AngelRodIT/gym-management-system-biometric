@@ -29,6 +29,7 @@ namespace Gym_System.Data
                 throw new ArgumentException("La cadena de conexión no puede estar vacía.", nameof(connectionString));
             }
 
+            ValidadorConexionSql.ExigirCifradoSiEsRed(connectionString);
             this.connectionString = connectionString;
         }
 

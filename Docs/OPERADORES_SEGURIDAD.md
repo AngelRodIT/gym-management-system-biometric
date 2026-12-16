@@ -38,7 +38,7 @@ Si la aplicación intenta iniciar sesión contra una base sin la migración 002,
 
 ## 3. Alta del Primer Administrador (Sin Contraseña por Defecto en Git)
 
-El repositorio **no** incluye cuentas administrativas ni credenciales preconfiguradas. Para habilitar el primer administrador en una estación nueva o migrada, utilice el script interactivo [scripts/Initialize-FirstAdmin.ps1](../scripts/Initialize-FirstAdmin.ps1):
+El repositorio **no** incluye cuentas administrativas ni credenciales preconfiguradas. Como el rol de la aplicación `[rl_GymAppRuntime]` tiene `DENY INSERT/UPDATE/DELETE` directos sobre `dbo.Operadores` y el alta desde la aplicación exige una sesión activa de administrador en el servidor (migración `006`), **el alta del primer administrador es una tarea exclusiva del DBA** (conectado con permisos `dbo`/`sysadmin`, no con el login de runtime) mediante el script interactivo [scripts/Initialize-FirstAdmin.ps1](../scripts/Initialize-FirstAdmin.ps1):
 
 ```powershell
 # Simulación sin cambios en SQL Server
@@ -84,11 +84,13 @@ Privilegios efectivos del rol `[rl_GymAppRuntime]`:
 - `dbo.AuditoriaOperaciones`: **solo `SELECT, INSERT`** (`DENY UPDATE, DELETE`).
 - `dbo.AuditoriaArchivoTrimestral`: **solo `SELECT, INSERT`** (`DENY UPDATE, DELETE`).
 - `dbo.Pagos`, `dbo.Visitas`, `dbo.ExcepcionesAcceso`: **solo `SELECT, INSERT`** (`DENY UPDATE, DELETE`).
-- `dbo.Membresias`, `dbo.Operadores`: **solo `SELECT, INSERT, UPDATE`** (`DENY DELETE`).
+- `dbo.Membresias`: **solo `SELECT, INSERT, UPDATE`** (`DENY DELETE`).
+- `dbo.Operadores`: **`SELECT` únicamente sobre columnas no sensibles**, **`DENY SELECT` en columnas de credenciales** (`claveHash`, `claveSal`, `claveIteraciones`, `claveAlgoritmo`) y **`DENY INSERT, UPDATE, DELETE` directos**. El login, obtención de sal, alta, edición de rol/estado, restablecimiento y cambio propio de contraseña se ejecutan mediante procedimientos `WITH EXECUTE AS OWNER` de la migración `006` (`usp_Operador_ObtenerParametrosClave`, `usp_SesionOperador_Abrir/Renovar/Cerrar/CerrarPorHash`, `usp_Operador_Crear`, `usp_Operador_ActualizarPerfil`, `usp_Operador_RestablecerClave`, `usp_Operador_CambiarClavePropia`).
+- `dbo.SesionesOperador`: **`DENY SELECT, INSERT, UPDATE, DELETE`** (acceso exclusivo por procedimientos de sesión con expiración deslizante de 10 min).
 - `dbo.Miembros`: `SELECT, INSERT, UPDATE, DELETE` (borrado controlado en Core solo para `admin`).
 - Base de datos: `DENY ALTER, ALTER ANY SCHEMA, ALTER ANY USER, ALTER ANY ROLE, CREATE TABLE, CREATE VIEW, CREATE PROCEDURE, CREATE FUNCTION, TAKE OWNERSHIP` (sin `DENY CONTROL` ni `DENY CONNECT` a nivel de base, y con revocación automática de `db_owner`, `db_ddladmin`, `db_securityadmin`, `db_datareader` y `db_datawriter`).
 
-3. Proteger la cadena de conexión en `Sistema_Gimnasio.exe.config` y `BiometricApp.exe.config` mediante cifrado DPAPI/RSA (`aspnet_regiis -pef "connectionStrings"`) y permisos NTFS restrictivos (cuenta estándar de recepción sin privilegios de Administrador de Windows).
+3. Proteger la cadena de conexión en `Sistema_Gimnasio.exe.config` y `BiometricApp.exe.config` mediante cifrado DPAPI/RSA (`aspnet_regiis -pef "connectionStrings"`) y permisos NTFS restrictivos (cuenta estándar de recepción sin privilegios de Administrador de Windows). En despliegues en red, configurar `Encrypt=True;TrustServerCertificate=False` con certificado del servidor (`Docs/DEPLOYMENT.md §5`); la aplicación rechaza conexiones de red sin cifrado TLS verificado.
 
 ### 4.2. Riesgo Residual Documentado (Arquitectura Cliente de Escritorio)
 

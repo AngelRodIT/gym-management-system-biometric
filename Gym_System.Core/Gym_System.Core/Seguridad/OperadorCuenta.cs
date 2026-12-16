@@ -134,6 +134,52 @@ namespace Gym_System.Core
     }
 
     /// <summary>
+    /// Parámetros no secretos (sal, iteraciones, algoritmo) obtenidos por dbo.usp_Operador_ObtenerParametrosClave
+    /// para derivar PBKDF2 en cliente sin exponer jamás claveHash.
+    /// </summary>
+    internal sealed class OperadorParametrosClave
+    {
+        public bool Encontrado { get; }
+        public string ClaveSal { get; }
+        public int ClaveIteraciones { get; }
+        public string ClaveAlgoritmo { get; }
+
+        public OperadorParametrosClave(bool encontrado, string claveSal, int claveIteraciones, string claveAlgoritmo)
+        {
+            Encontrado = encontrado;
+            ClaveSal = claveSal ?? string.Empty;
+            ClaveIteraciones = claveIteraciones;
+            ClaveAlgoritmo = claveAlgoritmo ?? string.Empty;
+        }
+    }
+
+    /// <summary>
+    /// Resultado de abrir sesión directamente en SQL Server mediante dbo.usp_SesionOperador_Abrir.
+    /// </summary>
+    internal sealed class ResultadoAperturaSesionServidor
+    {
+        public byte[] TokenSesion { get; }
+        public long OperadorId { get; }
+        public string Rol { get; }
+        public string NombreCompleto { get; }
+        public bool RequiereCambioClave { get; }
+
+        public ResultadoAperturaSesionServidor(
+            byte[] tokenSesion,
+            long operadorId,
+            string rol,
+            string nombreCompleto,
+            bool requiereCambioClave)
+        {
+            TokenSesion = tokenSesion == null ? null : (byte[])tokenSesion.Clone();
+            OperadorId = operadorId;
+            Rol = RolOperador.Normalizar(rol);
+            NombreCompleto = nombreCompleto ?? string.Empty;
+            RequiereCambioClave = requiereCambioClave;
+        }
+    }
+
+    /// <summary>
     /// Registro de persistencia de credenciales usado exclusivamente durante la verificación de acceso.
     /// </summary>
     public sealed class OperadorCredencialRegistro
