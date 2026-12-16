@@ -16,13 +16,39 @@ namespace Sistema_Gimnasio
     public partial class PagoButWindow : Window
     {
         private readonly long _idMiembro;
-        private readonly ControlReintentoCobro _controlReintento = new ControlReintentoCobro();
+        private readonly ControlReintentoCobro _controlReintento;
         private readonly CoordinadorEstadoCobro _coordinador = new CoordinadorEstadoCobro();
+        private readonly Func<Miembro_Conexion> _crearMiembroConexion;
+        private readonly Func<Membresias_conexion> _crearMembresiasConexion;
+        private readonly Func<string, string, MessageBoxButton, MessageBoxImage, MessageBoxResult> _mostrarMensaje;
         private bool _cobroEnCurso;
 
+        internal CoordinadorEstadoCobro Coordinador => _coordinador;
+        internal bool CobroEnCurso => _cobroEnCurso;
+
         public PagoButWindow(long idMiembro)
+            : this(
+                idMiembro,
+                new ControlReintentoCobro(),
+                () => new Miembro_Conexion(),
+                () => new Membresias_conexion(),
+                (mensaje, titulo, botones, icono) => MessageBox.Show(mensaje, titulo, botones, icono))
+        {
+        }
+
+        internal PagoButWindow(
+            long idMiembro,
+            ControlReintentoCobro controlReintento,
+            Func<Miembro_Conexion> crearMiembroConexion,
+            Func<Membresias_conexion> crearMembresiasConexion,
+            Func<string, string, MessageBoxButton, MessageBoxImage, MessageBoxResult> mostrarMensaje)
         {
             Autorizacion.Exigir(PermisoOperacion.CobrarPlan, "Abrir cobro de plan");
+            _controlReintento = controlReintento ?? throw new ArgumentNullException(nameof(controlReintento));
+            _crearMiembroConexion = crearMiembroConexion ?? throw new ArgumentNullException(nameof(crearMiembroConexion));
+            _crearMembresiasConexion = crearMembresiasConexion ?? throw new ArgumentNullException(nameof(crearMembresiasConexion));
+            _mostrarMensaje = mostrarMensaje ?? throw new ArgumentNullException(nameof(mostrarMensaje));
+
             InitializeComponent();
             _idMiembro = idMiembro;
 
@@ -38,7 +64,7 @@ namespace Sistema_Gimnasio
         {
             try
             {
-                Miembro_Conexion conexion = new Miembro_Conexion();
+                Miembro_Conexion conexion = _crearMiembroConexion();
                 DataTable dt = conexion.ObtenerUsuarioPorId(_idMiembro);
                 if (dt != null && dt.Rows.Count > 0)
                 {
@@ -160,7 +186,7 @@ namespace Sistema_Gimnasio
         {
             try
             {
-                Membresias_conexion conexion = new Membresias_conexion();
+                Membresias_conexion conexion = _crearMembresiasConexion();
                 List<Membresias_agregar> membresias = conexion.ObtenerMembresiasActivas();
                 cmbMembresias.ItemsSource = membresias;
                 cmbMembresias.DisplayMemberPath = "Nombre";
@@ -168,11 +194,11 @@ namespace Sistema_Gimnasio
             }
             catch (AutorizacionException ex)
             {
-                MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+                _mostrarMensaje(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
             catch (Exception ex)
             {
-                MessageBox.Show("Error al cargar membresías: " + ex.Message);
+                _mostrarMensaje("Error al cargar membresías: " + ex.Message, "Error", MessageBoxButton.OK, MessageBoxImage.Error);
             }
         }
 
@@ -214,14 +240,14 @@ namespace Sistema_Gimnasio
             Membresias_agregar seleccionada = cmbMembresias.SelectedItem as Membresias_agregar;
             if (seleccionada == null)
             {
-                MessageBox.Show("Selecciona una membresía.", "Advertencia", MessageBoxButton.OK, MessageBoxImage.Warning);
+                _mostrarMensaje("Selecciona una membresía.", "Advertencia", MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
 
             string medioSeleccionado = cmbMedioPago.SelectedItem as string;
             if (string.IsNullOrWhiteSpace(medioSeleccionado))
             {
-                MessageBox.Show(
+                _mostrarMensaje(
                     "Selecciona el medio de pago (" + string.Join(", ", MedioPagoCatalogo.ObtenerOpciones()) + ").",
                     "Medio de pago obligatorio",
                     MessageBoxButton.OK,
@@ -233,18 +259,18 @@ namespace Sistema_Gimnasio
 
             try
             {
-                Miembro_Conexion conexion = new Miembro_Conexion();
+                Miembro_Conexion conexion = _crearMiembroConexion();
                 ResumenCobro resumen = conexion.PrepararResumenCobro(_idMiembro, seleccionada.id, fechaPago);
                 _coordinador.MostrarResumen(resumen, medioSeleccionado);
                 ActualizarInterfazEstado();
             }
             catch (AutorizacionException ex)
             {
-                MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+                _mostrarMensaje(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
             catch (Exception ex)
             {
-                MessageBox.Show("No se pudo preparar el resumen de cobro: " + ex.Message, "Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                _mostrarMensaje("No se pudo preparar el resumen de cobro: " + ex.Message, "Error", MessageBoxButton.OK, MessageBoxImage.Error);
                 CargarComboMembresias();
             }
         }
@@ -261,6 +287,18 @@ namespace Sistema_Gimnasio
         }
 
         private async void btnVerificarCobro_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                await EjecutarVerificacionCobroAsync();
+            }
+            catch (Exception ex)
+            {
+                ManejarErrorInesperadoAsync("verificar el cobro pendiente", ex);
+            }
+        }
+
+        private async Task EjecutarVerificacionCobroAsync()
         {
             if (_cobroEnCurso)
             {
@@ -283,7 +321,7 @@ namespace Sistema_Gimnasio
             try
             {
                 Autorizacion.Exigir(PermisoOperacion.CobrarPlan, "Verificar estado de cobro pendiente");
-                Miembro_Conexion conexion = new Miembro_Conexion();
+                Miembro_Conexion conexion = _crearMiembroConexion();
 
                 // Verificación bloqueante (UPDLOCK en Miembros + READCOMMITTEDLOCK en Pagos) para
                 // esperar a cualquier transacción de cobro en curso incluso bajo READ_COMMITTED_SNAPSHOT.
@@ -307,7 +345,7 @@ namespace Sistema_Gimnasio
                         return;
                     }
 
-                    MessageBox.Show(
+                    _mostrarMensaje(
                         string.Format(
                             CultureInfo.CurrentCulture,
                             "Cobro ya registrado (Pago #{0}, Ref: {1}). No se realizó un nuevo cargo ni se volvió a extender la vigencia.",
@@ -327,7 +365,7 @@ namespace Sistema_Gimnasio
             {
                 _coordinador.RegistrarResultadoIncierto(referenciaPendiente, ex.Message, verificadoNoExiste: false);
                 ActualizarInterfazEstado();
-                MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+                _mostrarMensaje(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
             catch (Exception ex)
             {
@@ -352,6 +390,18 @@ namespace Sistema_Gimnasio
         /// </summary>
         private async void btnAnularPendiente_Click(object sender, RoutedEventArgs e)
         {
+            try
+            {
+                await EjecutarAnulacionPendienteAsync();
+            }
+            catch (Exception ex)
+            {
+                ManejarErrorInesperadoAsync("anular el cobro pendiente", ex);
+            }
+        }
+
+        private async Task EjecutarAnulacionPendienteAsync()
+        {
             if (_cobroEnCurso)
             {
                 return;
@@ -366,7 +416,7 @@ namespace Sistema_Gimnasio
                 return;
             }
 
-            MessageBoxResult confirmacion = MessageBox.Show(
+            MessageBoxResult confirmacion = _mostrarMensaje(
                 string.Format(
                     CultureInfo.CurrentCulture,
                     "Se anulará definitivamente en el servidor la referencia pendiente {0}.\n\n" +
@@ -388,7 +438,7 @@ namespace Sistema_Gimnasio
             try
             {
                 Autorizacion.Exigir(PermisoOperacion.CobrarPlan, "Anular cobro pendiente");
-                Miembro_Conexion conexion = new Miembro_Conexion();
+                Miembro_Conexion conexion = _crearMiembroConexion();
                 ResultadoAnulacionReferencia resultado = await Task.Run(() =>
                     _controlReintento.AnularPendienteEnServidor(
                         conexion,
@@ -412,7 +462,8 @@ namespace Sistema_Gimnasio
                 if (comprobante != null)
                 {
                     _coordinador.RegistrarConfirmado(comprobante, yaEstabaRegistrado: true);
-                    MessageBox.Show(
+                    ActualizarInterfazEstado();
+                    _mostrarMensaje(
                         "El cobro ya estaba registrado en el servidor, por lo que no se anuló. Se muestra su comprobante.",
                         "Cobro ya registrado",
                         MessageBoxButton.OK,
@@ -420,7 +471,7 @@ namespace Sistema_Gimnasio
                     return;
                 }
 
-                MessageBox.Show(
+                _mostrarMensaje(
                     string.Format(
                         CultureInfo.CurrentCulture,
                         "El cobro ya estaba registrado (Ref: {0}), por lo que no se anuló.",
@@ -433,7 +484,7 @@ namespace Sistema_Gimnasio
             catch (AutorizacionException ex)
             {
                 _coordinador.RegistrarResultadoIncierto(referenciaPendiente, ex.Message, verificadoNoExiste: false);
-                MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+                _mostrarMensaje(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
             catch (Exception ex)
             {
@@ -452,6 +503,18 @@ namespace Sistema_Gimnasio
 
         private async void regPagoButton_Click(object sender, RoutedEventArgs e)
         {
+            try
+            {
+                await EjecutarConfirmacionCobroAsync();
+            }
+            catch (Exception ex)
+            {
+                ManejarErrorInesperadoAsync("procesar el cobro", ex);
+            }
+        }
+
+        private async Task EjecutarConfirmacionCobroAsync()
+        {
             if (_cobroEnCurso)
             {
                 return;
@@ -460,7 +523,7 @@ namespace Sistema_Gimnasio
             bool esReintentoDesdeIncierto = _coordinador.EstadoActual == EstadoInterfazCobro.ResultadoIncierto;
             if (esReintentoDesdeIncierto && !_coordinador.PuedeReintentarMismaReferencia)
             {
-                MessageBox.Show(
+                _mostrarMensaje(
                     "Primero pulsa «Verificar estado del cobro» para confirmar si la operación pendiente ya quedó registrada.",
                     "Verificación obligatoria",
                     MessageBoxButton.OK,
@@ -470,7 +533,7 @@ namespace Sistema_Gimnasio
 
             if (!esReintentoDesdeIncierto && !_coordinador.PuedeConfirmarResumen)
             {
-                MessageBox.Show(
+                _mostrarMensaje(
                     "Primero revisa el resumen del cobro y selecciona un medio de pago.",
                     "Resumen requerido",
                     MessageBoxButton.OK,
@@ -492,7 +555,7 @@ namespace Sistema_Gimnasio
             {
                 RestaurarOperacionPendiente();
                 ActualizarInterfazEstado();
-                MessageBox.Show(
+                _mostrarMensaje(
                     "Existe una operación pendiente sin resolver para este socio. Verifica su estado antes de continuar.",
                     "Operación pendiente",
                     MessageBoxButton.OK,
@@ -540,13 +603,13 @@ namespace Sistema_Gimnasio
             }
             else
             {
-                MessageBox.Show("Selecciona una membresía y revisa el resumen antes de confirmar.", "Advertencia", MessageBoxButton.OK, MessageBoxImage.Warning);
+                _mostrarMensaje("Selecciona una membresía y revisa el resumen antes de confirmar.", "Advertencia", MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
 
             if (string.IsNullOrWhiteSpace(medioPago))
             {
-                MessageBox.Show(
+                _mostrarMensaje(
                     "Selecciona el medio de pago (" + string.Join(", ", MedioPagoCatalogo.ObtenerOpciones()) + ").",
                     "Medio de pago obligatorio",
                     MessageBoxButton.OK,
@@ -556,7 +619,7 @@ namespace Sistema_Gimnasio
 
             if (planMostrado == null)
             {
-                MessageBox.Show(
+                _mostrarMensaje(
                     "No se cuenta con la instantánea del resumen previo para validar el plan en el servidor. Verifica el estado del cobro o prepara nuevamente el resumen.",
                     "Resumen requerido",
                     MessageBoxButton.OK,
@@ -571,13 +634,14 @@ namespace Sistema_Gimnasio
             ActualizarInterfazEstado();
 
             string referenciaOperacion = null;
+            bool cobroEnviadoAlServidor = tienePendienteSocio;
             try
             {
                 Autorizacion.Exigir(
                     PermisoOperacion.CobrarPlan,
                     "Cobrar plan de membresía");
 
-                Miembro_Conexion conexion = new Miembro_Conexion();
+                Miembro_Conexion conexion = _crearMiembroConexion();
 
                 // Antes de generar un GUID nuevo, buscar cualquier referencia pendiente del socio
                 // y consultar siempre en SQL con lectura confirmada bloqueante si ya se confirmó.
@@ -603,7 +667,7 @@ namespace Sistema_Gimnasio
                             return;
                         }
 
-                        MessageBox.Show(
+                        _mostrarMensaje(
                             string.Format(
                                 CultureInfo.CurrentCulture,
                                 "Cobro ya registrado (Pago #{0}, Ref: {1}). No se realizó un nuevo cargo.",
@@ -632,6 +696,11 @@ namespace Sistema_Gimnasio
                     out eraPendiente);
                 _controlReintento.GuardarContextoPendiente(_idMiembro, idMembresia, fechaPago, monto, medioPago, planMostrado);
 
+                // Vincular la referencia al socio titular en el servidor antes del intento de cobro
+                // (migración 007) para rechazar cualquier anulación cruzada por otro socio.
+                await Task.Run(() => conexion.RegistrarReferenciaPendiente(_idMiembro, referenciaOperacion));
+                cobroEnviadoAlServidor = true;
+
                 // Registro atómico transaccional e idempotente con validación de plan mostrado, medio de pago y comprobante interno.
                 bool exito = await Task.Run(() =>
                     conexion.RegistrarPago(_idMiembro, idMembresia, fechaPago, monto, referenciaOperacion, medioPago, planMostrado));
@@ -650,7 +719,7 @@ namespace Sistema_Gimnasio
                     }
                     else
                     {
-                        MessageBox.Show("Pago registrado exitosamente.", "Éxito", MessageBoxButton.OK, MessageBoxImage.Information);
+                        _mostrarMensaje("Pago registrado exitosamente.", "Éxito", MessageBoxButton.OK, MessageBoxImage.Information);
                         this.Close();
                         return;
                     }
@@ -663,7 +732,7 @@ namespace Sistema_Gimnasio
                     _coordinador.RegistrarRechazoLimpio("No se pudo registrar el pago. Verifica que el socio exista y que el plan siga activo.");
                     CargarComboMembresias();
                     ActualizarInterfazEstado();
-                    MessageBox.Show(
+                    _mostrarMensaje(
                         "No se pudo registrar el pago. Verifica que el socio exista y que el plan seleccionado siga activo.",
                         "Error",
                         MessageBoxButton.OK,
@@ -682,7 +751,7 @@ namespace Sistema_Gimnasio
                 }
 
                 ActualizarInterfazEstado();
-                MessageBox.Show(
+                _mostrarMensaje(
                     ex.MotivoCambio,
                     "Plan modificado — Reconfirmación requerida",
                     MessageBoxButton.OK,
@@ -694,38 +763,40 @@ namespace Sistema_Gimnasio
                 _controlReintento.DescartarPendiente(_idMiembro, idMembresia, fechaPago, monto);
                 _coordinador.RegistrarAnulacion(ex.Message);
                 CargarComboMembresias();
+                cmbMedioPago.SelectedIndex = -1;
                 ActualizarInterfazEstado();
-                MessageBox.Show(ex.Message, "Referencia anulada", MessageBoxButton.OK, MessageBoxImage.Warning);
+                _mostrarMensaje(ex.Message, "Referencia anulada", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
             catch (ConflictoReferenciaOperacionException ex)
             {
                 _controlReintento.DescartarPendiente();
                 _coordinador.RegistrarRechazoLimpio(ex.Message);
                 ActualizarInterfazEstado();
-                MessageBox.Show(ex.Message, "Conflicto de operación", MessageBoxButton.OK, MessageBoxImage.Warning);
+                _mostrarMensaje(ex.Message, "Conflicto de operación", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
             catch (AutorizacionException ex)
             {
                 _coordinador.RegistrarRechazoLimpio(ex.Message);
                 ActualizarInterfazEstado();
-                MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+                _mostrarMensaje(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
             catch (ArgumentException ex)
             {
                 _controlReintento.DescartarPendiente(_idMiembro, idMembresia, fechaPago, monto);
                 _coordinador.RegistrarRechazoLimpio(ex.Message);
                 ActualizarInterfazEstado();
-                MessageBox.Show(ex.Message, "Datos inválidos", MessageBoxButton.OK, MessageBoxImage.Warning);
+                _mostrarMensaje(ex.Message, "Datos inválidos", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
             catch (Exception ex)
             {
                 // Timeout o conexión perdida: se conserva la referencia pendiente y se bloquea un nuevo cobro
-                // hasta verificar el estado con ObtenerPagoPorReferencia.
+                // hasta verificar el estado con ObtenerPagoPorReferencia. Si falló antes de registrar/enviar
+                // un cobro nuevo al servidor, no hubo intento de cargo y se limpia la pendiente local.
                 string refIncierta = !string.IsNullOrWhiteSpace(referenciaOperacion)
                     ? referenciaOperacion
                     : (tienePendienteSocio ? referenciaPendiente : null);
 
-                if (!string.IsNullOrWhiteSpace(refIncierta))
+                if (cobroEnviadoAlServidor && !string.IsNullOrWhiteSpace(refIncierta))
                 {
                     _coordinador.RegistrarResultadoIncierto(
                         refIncierta,
@@ -737,8 +808,13 @@ namespace Sistema_Gimnasio
                 }
                 else
                 {
+                    if (!string.IsNullOrWhiteSpace(referenciaOperacion))
+                    {
+                        _controlReintento.DescartarPendiente(_idMiembro, idMembresia, fechaPago, monto);
+                    }
+
                     _coordinador.RegistrarRechazoLimpio("No se pudo comunicar con el servidor antes de iniciar el cobro: " + ex.Message);
-                    MessageBox.Show("Error antes de enviar el cobro: " + ex.Message, "Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                    _mostrarMensaje("Error antes de enviar el cobro: " + ex.Message, "Error", MessageBoxButton.OK, MessageBoxImage.Error);
                 }
                 ActualizarInterfazEstado();
             }
@@ -746,6 +822,46 @@ namespace Sistema_Gimnasio
             {
                 _cobroEnCurso = false;
                 ActualizarInterfazEstado();
+            }
+        }
+
+        private void ManejarErrorInesperadoAsync(string accion, Exception ex)
+        {
+            _cobroEnCurso = false;
+            try
+            {
+                ClaveOperacionCobro clavePendiente;
+                string referenciaPendiente;
+                if (_controlReintento.TryObtenerPendientePorSocio(_idMiembro, out clavePendiente, out referenciaPendiente))
+                {
+                    _coordinador.RegistrarResultadoIncierto(
+                        referenciaPendiente,
+                        "Error inesperado al " + accion + ": " + ex.Message,
+                        verificadoNoExiste: false);
+                }
+                else
+                {
+                    _coordinador.RegistrarRechazoLimpio("Error inesperado al " + accion + ": " + ex.Message);
+                }
+
+                ActualizarInterfazEstado();
+            }
+            catch
+            {
+                // Nunca dejar escapar una excepción desde un manejador async void.
+            }
+
+            try
+            {
+                _mostrarMensaje(
+                    "Error inesperado al " + accion + ": " + ex.Message,
+                    "Error",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Error);
+            }
+            catch
+            {
+                // Nunca dejar escapar una excepción desde un manejador async void.
             }
         }
 
@@ -930,7 +1046,7 @@ namespace Sistema_Gimnasio
             }
             catch (AutorizacionException ex)
             {
-                MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+                _mostrarMensaje(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
         }
 
@@ -950,11 +1066,11 @@ namespace Sistema_Gimnasio
             }
             catch (AutorizacionException ex)
             {
-                MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+                _mostrarMensaje(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
             catch (Exception ex)
             {
-                MessageBox.Show("Error al imprimir el comprobante: " + ex.Message, "Error de impresión", MessageBoxButton.OK, MessageBoxImage.Error);
+                _mostrarMensaje("Error al imprimir el comprobante: " + ex.Message, "Error de impresión", MessageBoxButton.OK, MessageBoxImage.Error);
             }
         }
 
@@ -968,7 +1084,7 @@ namespace Sistema_Gimnasio
             if (_cobroEnCurso && SesionOperador.EstaAutenticado)
             {
                 e.Cancel = true;
-                MessageBox.Show(
+                _mostrarMensaje(
                     "Hay un cobro en curso. Espera a que termine o se muestre el resultado antes de cerrar la ventana.",
                     "Operación en curso",
                     MessageBoxButton.OK,

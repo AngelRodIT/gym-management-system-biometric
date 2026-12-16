@@ -339,6 +339,37 @@ GO
 
 
 /*==========================================================
+  TABLA: ReferenciasCobroEmitidas (migración 007, append-only)
+  - Vincula cada referencia de cobro pendiente a su socio titular
+    en el servidor antes del intento de cobro, impidiendo que otro
+    socio anule o se apropie de la referencia.
+==========================================================*/
+
+CREATE TABLE dbo.ReferenciasCobroEmitidas
+(
+    id BIGINT IDENTITY(1,1) NOT NULL
+        CONSTRAINT PK_ReferenciasCobroEmitidas PRIMARY KEY,
+    ReferenciaOperacion NVARCHAR(64) NOT NULL,
+    IdMiembro BIGINT NOT NULL,
+    OperadorId BIGINT NOT NULL,
+    OperadorUsuario NVARCHAR(50) NOT NULL,
+    FechaEmisionUtc DATETIME2(0) NOT NULL
+        CONSTRAINT DF_ReferenciasCobroEmitidas_FechaUtc DEFAULT (SYSUTCDATETIME()),
+    CONSTRAINT UX_ReferenciasCobroEmitidas_Referencia UNIQUE (ReferenciaOperacion),
+    CONSTRAINT CK_ReferenciasCobroEmitidas_Referencia CHECK (LEN(LTRIM(RTRIM(ReferenciaOperacion))) > 0),
+    CONSTRAINT CK_ReferenciasCobroEmitidas_IdMiembro CHECK (IdMiembro > 0),
+    CONSTRAINT CK_ReferenciasCobroEmitidas_Operador CHECK (LEN(LTRIM(RTRIM(OperadorUsuario))) > 0),
+    CONSTRAINT FK_ReferenciaEmitida_Operador FOREIGN KEY (OperadorId)
+        REFERENCES dbo.Operadores(id) ON DELETE NO ACTION
+);
+GO
+
+CREATE NONCLUSTERED INDEX IX_ReferenciasCobroEmitidas_IdMiembro
+    ON dbo.ReferenciasCobroEmitidas (IdMiembro, FechaEmisionUtc DESC, id DESC);
+GO
+
+
+/*==========================================================
   TABLA: AuditoriaOperaciones (append-only, sin UPDATE/DELETE en runtime)
 ==========================================================*/
 

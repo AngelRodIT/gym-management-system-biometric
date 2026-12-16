@@ -57,13 +57,15 @@ Columnas añadidas a `dbo.Pagos`:
 
 La migración crea además `dbo.ReferenciasCobroAnuladas` (append-only, `UX_ReferenciasCobroAnuladas_Referencia` única y `FK_ReferenciaAnulada_Operador`) para la anulación definitiva de referencias pendientes.
 
+- **Titularidad de referencias pendientes (migración 007):** ejecutar [database/migrations/007_anulacion_titularidad.sql](../database/migrations/007_anulacion_titularidad.sql) tras la migración 005. Crea `dbo.ReferenciasCobroEmitidas` (append-only, `UX_ReferenciasCobroEmitidas_Referencia` única y `IdMiembro > 0`) para vincular cada referencia al socio titular antes del intento de cobro e impedir anulaciones cruzadas por otro socio.
+
 ---
 
 ## 3. Permisos SQL y de Operadores
 
-- **Rol SQL `rl_GymAppRuntime`** ([scripts/Configure-SqlLeastPrivilege.sql](../scripts/Configure-SqlLeastPrivilege.sql)): mantiene `GRANT SELECT, INSERT ON dbo.Pagos` y `DENY UPDATE, DELETE ON dbo.Pagos`. Los comprobantes no pueden editarse ni borrarse desde la aplicación. `dbo.ReferenciasCobroAnuladas` es igualmente append-only (`GRANT SELECT, INSERT`, `DENY UPDATE, DELETE`).
+- **Rol SQL `rl_GymAppRuntime`** ([scripts/Configure-SqlLeastPrivilege.sql](../scripts/Configure-SqlLeastPrivilege.sql)): mantiene `GRANT SELECT, INSERT ON dbo.Pagos` y `DENY UPDATE, DELETE ON dbo.Pagos`. Los comprobantes no pueden editarse ni borrarse desde la aplicación. `dbo.ReferenciasCobroAnuladas` y `dbo.ReferenciasCobroEmitidas` son igualmente append-only (`GRANT SELECT, INSERT`, `DENY UPDATE, DELETE`).
 - **Permisos Core:**
-  - `PrepararResumenCobro`, `RegistrarPago`, `RegistrarPagoIdempotente`, `ObtenerPagoPorReferencia`, `ObtenerComprobantesPorMiembro`, `ObtenerComprobantePorPagoId`, `ObtenerComprobantePorReferencia`, `ObtenerComprobantePorFolio` y `AnularReferenciaPendiente` exigen `PermisoOperacion.CobrarPlan` (`recepcion` y `admin`).
+  - `PrepararResumenCobro`, `RegistrarReferenciaPendiente`, `RegistrarPago`, `RegistrarPagoIdempotente`, `ObtenerPagoPorReferencia`, `ObtenerComprobantesPorMiembro`, `ObtenerComprobantePorPagoId`, `ObtenerComprobantePorReferencia`, `ObtenerComprobantePorFolio` y `AnularReferenciaPendiente` exigen `PermisoOperacion.CobrarPlan` (`recepcion` y `admin`).
   - `ObtenerPagosPorMiembro` (historial financiero general) permanece reservado a `admin` (`PermisoOperacion.VerReportesIngresos`).
 
 ---
