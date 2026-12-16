@@ -2,6 +2,9 @@
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Linq;
+using System.Globalization;
+using System.Windows;
+using System.Windows.Media;
 using System.Runtime.CompilerServices;
 using System.Windows.Controls;
 using Gym_System.Core;
@@ -15,6 +18,14 @@ namespace Sistema_Gimnasio
     /// </summary>
     public partial class InicioView : UserControl, INotifyPropertyChanged
     {
+        private static readonly CultureInfo Mexico = CultureInfo.GetCultureInfo("es-MX");
+        public Func<double, string> FormatoEje { get; } = valor => valor.ToString("N0", Mexico);
+
+        private void VerPagos_Click(object sender, RoutedEventArgs e)
+        {
+            (Window.GetWindow(this) as MainWindow)?.AbrirPagos();
+        }
+
         private readonly Pagos_conexion pagosConexion = new Pagos_conexion();
 
         public event PropertyChangedEventHandler PropertyChanged;
@@ -106,6 +117,10 @@ namespace Sistema_Gimnasio
         public void CargarTablero(DateTime fechaReferencia)
         {
             DateTime referencia = fechaReferencia.Date;
+            var semana = ReportesPeriodoCalculador.CalcularSemanaLunesADomingo(referencia);
+            FechaTablero.Text = referencia.ToString("D", Mexico);
+            SemanaTablero.Text = $"{semana.Lunes:dd/MM} al {semana.Domingo:dd/MM} · Por día";
+            MesTablero.Text = referencia.ToString("MMMM yyyy", Mexico) + " · Por semana";
             CargarGraficoSemanaActual(referencia);
             CargarDatos(referencia);
             CargarGraficoMensual();
@@ -121,26 +136,29 @@ namespace Sistema_Gimnasio
         {
             var datos = pagosConexion.ObtenerPagosPorSemanaDelMesActual(fechaReferencia);
 
-            LabelsSemanaActual = datos.Select(d => d.Semana).ToArray();
+            LabelsSemanaActual = ReportesPeriodoCalculador.CalcularSemanasDelMes(fechaReferencia)
+                .Select(s => $"{s.InicioVisible.Day}–{s.FinVisible.Day}").ToArray();
             var valores = datos.Select(d => (double)d.Total).ToArray();
 
             decimal totalFiltrado = pagosConexion.ObtenerTotal();
-            txtTotalPagado.Text = totalFiltrado.ToString("C");
+            txtTotalPagado.Content = totalFiltrado.ToString("C2", Mexico);
             decimal totalFiltradoDias = pagosConexion.ObtenerTotalDias(fechaReferencia);
-            txtTotalPagadoDias.Text = totalFiltradoDias.ToString("C");
+            txtTotalPagadoDias.Content = totalFiltradoDias.ToString("C2", Mexico);
             decimal totalFiltradoSemana = pagosConexion.ObtenerTotalSemana(fechaReferencia);
-            txtTotalPagadoSemana.Text = totalFiltradoSemana.ToString("C");
+            txtTotalPagadoSemana.Content = totalFiltradoSemana.ToString("C2", Mexico);
             decimal totalFiltradoMeses = pagosConexion.ObtenerTotalMes(fechaReferencia);
-            txtTotalPagadoMes.Text = totalFiltradoMeses.ToString("C");
+            txtTotalPagadoMes.Content = totalFiltradoMeses.ToString("C2", Mexico);
 
             SeriesCollection = new SeriesCollection
             {
-                new LineSeries
+                new ColumnSeries
                 {
                     Title = "Ingresos",
                     Values = new ChartValues<double>(valores),
-                    PointGeometry = DefaultGeometries.Circle,
-                    PointGeometrySize = 5
+                    Fill = new SolidColorBrush(Color.FromRgb(111, 143, 89)),
+                    StrokeThickness = 0,
+                    MaxColumnWidth = 42,
+                    LabelPoint = p => p.Y.ToString("C2", Mexico)
                 }
             };
         }
@@ -156,17 +174,19 @@ namespace Sistema_Gimnasio
             var datos = pagosConexion.ObtenerPagosSemanaActual(fechaReferencia);
             decimal[] montosOrdenados = ReportesPeriodoCalculador.ProyectarMontosSemanaActual(datos);
 
-            LabelsSemanasMes = ReportesPeriodoCalculador.NombresDiasSemana;
+            LabelsSemanasMes = ReportesPeriodoCalculador.NombresDiasSemana.Select(d => d.Substring(0, 3)).ToArray();
             var valores = montosOrdenados.Select(m => (double)m).ToArray();
 
             SeriesCollection1 = new SeriesCollection
             {
-                new LineSeries
+                new ColumnSeries
                 {
                     Title = "Ingresos",
                     Values = new ChartValues<double>(valores),
-                    PointGeometry = DefaultGeometries.Circle,
-                    PointGeometrySize = 5
+                    Fill = new SolidColorBrush(Color.FromRgb(111, 143, 89)),
+                    StrokeThickness = 0,
+                    MaxColumnWidth = 42,
+                    LabelPoint = p => p.Y.ToString("C2", Mexico)
                 }
             };
         }
