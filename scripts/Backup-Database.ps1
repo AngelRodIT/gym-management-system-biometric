@@ -39,6 +39,9 @@
 .PARAMETER AlertConfigPath
     Ruta opcional a la configuracion del notificador (JSON fuera del repositorio). Si se indica, se entrega al script
     de -AlertScriptPath como -ConfigPath.
+.PARAMETER SkipRetention
+    Si se especifica, omite la fase de depuración por retención tras verificar el respaldo y conserva todas las copias
+    anteriores intactas (útil para respaldos previos a migración o respaldos de seguridad en reversión).
 .PARAMETER WhatIf
     Modo simulado; describe las acciones sin modificar el sistema de archivos, la base de datos ni el visor de eventos.
 .EXAMPLE
@@ -59,7 +62,8 @@ param(
     [switch]$RequireRestrictedAcl,
     [string[]]$AllowedAclPrincipals = @(),
     [string]$StatusPath = "",
-    [string]$AlertConfigPath = ""
+    [string]$AlertConfigPath = "",
+    [switch]$SkipRetention
 )
 
 $ErrorActionPreference = "Stop"
@@ -717,7 +721,9 @@ try {
     }
 
     $deletedCount = 0
-    if (Test-Path -LiteralPath $BackupDirectory) {
+    if ($SkipRetention) {
+        Write-Host "`n[Paso 2] Retención omitida explícitamente (-SkipRetention); todas las copias anteriores se conservan intactas." -ForegroundColor Gray
+    } elseif (Test-Path -LiteralPath $BackupDirectory) {
         Write-Host "`n[Paso 2] Evaluando política de retención en '$BackupDirectory'..." -ForegroundColor Yellow
         if ($WhatIfPreference -and -not $backupVerified) {
             Write-Host "  [WhatIf] En ejecución real esta fase solo se ejecuta después de confirmar BACKUP DATABASE + RESTORE VERIFYONLY." -ForegroundColor Gray
