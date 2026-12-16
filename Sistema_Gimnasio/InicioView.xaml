@@ -1,157 +1,124 @@
-<UserControl
-             
+<UserControl x:Class="Sistema_Gimnasio.InicioView"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" 
-             xmlns:d="http://schemas.microsoft.com/expression/blend/2008" 
-             xmlns:local="clr-namespace:Sistema_Gimnasio" xmlns:Icon="http://metro.mahapps.com/winfx/xaml/iconpacks"
-             xmlns:Wpf="clr-namespace:LiveCharts.Wpf;assembly=LiveCharts.Wpf" x:Class="Sistema_Gimnasio.InicioView"
-             
-             mc:Ignorable="d"
-             HorizontalAlignment="Stretch"
-             VerticalAlignment="Stretch"
-             d:DesignHeight="500" d:DesignWidth="800">
-    <Grid Background="White">
+             xmlns:Wpf="clr-namespace:LiveCharts.Wpf;assembly=LiveCharts.Wpf"
+             xml:lang="es-MX" FontSize="13" Foreground="#20291F" UseLayoutRounding="True">
+    <Grid Margin="22,12,22,20">
         <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="*"/>
         </Grid.RowDefinitions>
-        <!-- Cuadro para pagos -->
-        <UniformGrid Grid.Row="0" Rows="1" Columns="4" Margin="0 0 0 10">
-            <!-- Total Visitas -->
-            <Border Background="#465C2E" CornerRadius="10" Margin="5" Padding="10">
-                <StackPanel>
-                    <Grid >
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="auto"/>
-                            <ColumnDefinition Width="Auto"/>
-                        </Grid.ColumnDefinitions>
-                        <Icon:PackIconMaterial Grid.Column="0" Kind="Cash" Width="50" Height="50" Foreground="White" VerticalAlignment="Center" HorizontalAlignment="Left"/>
-                        <TextBlock  Grid.Column="1" Text="Total pagos" Foreground="White" FontWeight="Bold" VerticalAlignment="Top" HorizontalAlignment="Left" Margin="35,2,0,0" />
-                        <TextBlock Grid.Column="1" x:Name="txtTotalPagado" FontSize="24" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Bottom"/>
-                    </Grid>
-                </StackPanel>
-            </Border>
-            <!-- Pagos hoy -->
-            <Border Background="#465C2E" CornerRadius="10" Margin="5" Padding="10">
-                <StackPanel>
-                    <Grid >
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="auto"/>
-                            <ColumnDefinition Width="Auto"/>
-                        </Grid.ColumnDefinitions>
-                        <Icon:PackIconMaterial Grid.Column="0" Kind="CashSync" Width="50" Height="50" Foreground="White" VerticalAlignment="Center" HorizontalAlignment="Left"/>
-                        <TextBlock  Grid.Column="1" Text="Pagos hoy" Foreground="White" FontWeight="Bold" VerticalAlignment="Top" HorizontalAlignment="Left" Margin="35,2,0,0" />
-                        <TextBlock Grid.Column="1" x:Name="txtTotalPagadoDias" FontSize="24" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Bottom"/>
-                    </Grid>
-                </StackPanel>
-            </Border>
-            <!-- Visitas semana -->
-            <Border Background="#465C2E" CornerRadius="10" Margin="5" Padding="10">
-                <StackPanel>
-                    <Grid >
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="auto"/>
-                            <ColumnDefinition Width="Auto"/>
-                        </Grid.ColumnDefinitions>
-                        <Icon:PackIconMaterial Grid.Column="0" Kind="CashClock" Width="50" Height="50" Foreground="White" VerticalAlignment="Center" HorizontalAlignment="Left"/>
-                        <TextBlock  Grid.Column="1" Text="Pagos semana" Foreground="White" FontWeight="Bold" VerticalAlignment="Top" HorizontalAlignment="Left" Margin="35,2,0,0" />
-                        <TextBlock Grid.Column="1" x:Name="txtTotalPagadoSemana" FontSize="24" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Bottom"/>
-                    </Grid>
-                </StackPanel>
-            </Border>
-            <!-- Visitas mes -->
-            <Border Background="#465C2E " CornerRadius="10" Margin="5" Padding="10">
-                <StackPanel>
-                    <Grid >
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="auto"/>
-                            <ColumnDefinition Width="Auto"/>
-                        </Grid.ColumnDefinitions>
-                        <Icon:PackIconMaterial Grid.Column="0" Kind="CashMultiple" Width="50" Height="50" Foreground="White" VerticalAlignment="Center" HorizontalAlignment="Left"/>
-                        <TextBlock  Grid.Column="1" Text="Pagos mes" Foreground="White" FontWeight="Bold" VerticalAlignment="Top" HorizontalAlignment="Left" Margin="35,2,0,0" />
-                        <TextBlock Grid.Column="1" x:Name="txtTotalPagadoMes" FontSize="24" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Bottom"/>
-                    </Grid>
-                </StackPanel>
-            </Border>
+        <Grid>
+            <TextBlock Text="Inicio" Style="{StaticResource PageTitle}"/>
+            <TextBlock x:Name="FechaTablero" HorizontalAlignment="Right" VerticalAlignment="Center" Foreground="#53634E"/>
+        </Grid>
+        <UniformGrid Grid.Row="1" Rows="1" Columns="4" Margin="-5,14,-5,15">
+            <ContentControl Style="{StaticResource ReportMetric}" x:Name="txtTotalPagado" Tag="Total histórico" Background="#465C2E" Foreground="White"/>
+            <ContentControl Style="{StaticResource ReportMetric}" x:Name="txtTotalPagadoDias" Tag="Hoy"/>
+            <ContentControl Style="{StaticResource ReportMetric}" x:Name="txtTotalPagadoSemana" Tag="Esta semana"/>
+            <ContentControl Style="{StaticResource ReportMetric}" x:Name="txtTotalPagadoMes" Tag="Este mes"/>
         </UniformGrid>
-        <!-- Panel de Pagos Recientes-Graficas-->
-        <Grid Grid.Row="1">
+        <Grid Grid.Row="2">
             <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="1.23*"/>
+                <ColumnDefinition Width="16"/>
                 <ColumnDefinition Width="*"/>
             </Grid.ColumnDefinitions>
-            <!-- Pagos Recientes -->
-            <Border Background="White" CornerRadius="10" Margin="5" Padding="0,0,0,0" Grid.Column="0">
-                <Grid >
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="auto"/>
-                        <RowDefinition Height="auto"/>
-                    </Grid.RowDefinitions>
-                    <TextBlock Text="Pagos Recientes" Foreground="Black" Grid.Row="0" Padding="0,0,0,15" FontWeight="Bold" FontSize="13"/>
-                    <ItemsControl x:Name="icPagosRecientes" Grid.Row="1">
-                        <ItemsControl.ItemTemplate>
-                            <DataTemplate>
-                                <Border Margin="5" Padding="10" CornerRadius="10" Background="#F5F5F5">
-                                    <StackPanel Orientation="Horizontal">
-                                        <Ellipse Width="20" Height="20" Fill="#4CAF50"/>
-                                        <StackPanel Margin="10,0,0,0">
-                                            <TextBlock FontWeight="Bold" FontSize="14">
-                            <Run Text="{Binding NombreMembresia}"/>
-                                            </TextBlock>
-                                            <TextBlock Foreground="Gray">
-                            <Run Text="$"/>
-                            <Run Text="{Binding Monto}"/>
-                            <Run Text=" • "/>
-                            <Run Text="{Binding TiempoRelativo, Mode=OneWay}"/>
-                                            </TextBlock>
-                                        </StackPanel>
-                                    </StackPanel>
-                                </Border>
-                            </DataTemplate>
-                        </ItemsControl.ItemTemplate>
-                    </ItemsControl>
-                </Grid>
-                <!--SubPanel de Graficas-->
-            </Border>
-            <Grid Grid.Column="1" >
+            <Grid>
                 <Grid.RowDefinitions>
                     <RowDefinition Height="*"/>
+                    <RowDefinition Height="14"/>
                     <RowDefinition Height="*"/>
                 </Grid.RowDefinitions>
-                <!--Grafico Ingresos Semanalmente (mes actual)-->
-                <Grid Grid.Row="0" Margin="10,10,10,10">
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="*"/>
-                    </Grid.RowDefinitions>
-                    <TextBlock Grid.Row="0" Text="Ingresos por semana (mes actual)" FontSize="12" FontWeight="Bold" HorizontalAlignment="Center" Margin="0,0,0,5"/>
-                    <Wpf:CartesianChart Grid.Row="1" Series="{Binding SeriesCollection}" Background="WhiteSmoke" HorizontalAlignment="Stretch" VerticalAlignment="Stretch">
-                        <Wpf:CartesianChart.AxisX>
-                            <Wpf:Axis ShowLabels="True" Labels="{Binding LabelsSemanaActual}"/>
-                        </Wpf:CartesianChart.AxisX>
-                        <Wpf:CartesianChart.AxisY>
-                            <Wpf:Axis />
-                        </Wpf:CartesianChart.AxisY>
-                    </Wpf:CartesianChart>
-                </Grid>
-                <!--Grafico Ingreso semana actual (Lunes a Domingo)-->
-                <Grid Grid.Row="1" Margin="10,10,10,10">
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="*"/>
-                    </Grid.RowDefinitions>
-                    <TextBlock Grid.Row="0" Text="Ingresos de la semana actual (Lun–Dom)" FontSize="12" FontWeight="Bold" HorizontalAlignment="Center" Margin="0,0,0,5"/>
-                    <Wpf:CartesianChart Grid.Row="1" Series="{Binding SeriesCollection1}" Background="WhiteSmoke" HorizontalAlignment="Stretch" VerticalAlignment="Stretch">
-                        <Wpf:CartesianChart.AxisX>
-                            <Wpf:Axis ShowLabels="True" Labels="{Binding LabelsSemanasMes}"/>
-                        </Wpf:CartesianChart.AxisX>
-                        <Wpf:CartesianChart.AxisY>
-                            <Wpf:Axis />
-                        </Wpf:CartesianChart.AxisY>
-                    </Wpf:CartesianChart>
-                </Grid>
+                <Border Grid.Row="0" Style="{StaticResource ReportPanel}">
+                    <DockPanel>
+                        <TextBlock DockPanel.Dock="Top" Text="Ingresos de la semana" Style="{StaticResource ReportHeading}"/>
+                        <TextBlock DockPanel.Dock="Top" x:Name="SemanaTablero" Foreground="#636E61" FontSize="12" Margin="0,3,0,8"/>
+                        <Wpf:CartesianChart Series="{Binding SeriesCollection1}" DisableAnimations="True" LegendLocation="None">
+                            <Wpf:CartesianChart.AxisX>
+                                <Wpf:Axis Labels="{Binding LabelsSemanasMes}" ShowLabels="True" FontSize="11" Foreground="#53634E">
+                                    <Wpf:Axis.Separator>
+                                        <Wpf:Separator Step="1" IsEnabled="False"/>
+                                    </Wpf:Axis.Separator>
+                                </Wpf:Axis>
+                            </Wpf:CartesianChart.AxisX>
+                            <Wpf:CartesianChart.AxisY>
+                                <Wpf:Axis MinValue="0" LabelFormatter="{Binding FormatoEje}" Foreground="#63715D" FontSize="11">
+                                    <Wpf:Axis.Separator>
+                                        <Wpf:Separator Stroke="#E4EAE0" StrokeThickness="1"/>
+                                    </Wpf:Axis.Separator>
+                                </Wpf:Axis>
+                            </Wpf:CartesianChart.AxisY>
+                        </Wpf:CartesianChart>
+                    </DockPanel>
+                </Border>
+                <Border Grid.Row="2" Style="{StaticResource ReportPanel}">
+                    <DockPanel>
+                        <TextBlock DockPanel.Dock="Top" Text="Ingresos del mes" Style="{StaticResource ReportHeading}"/>
+                        <TextBlock DockPanel.Dock="Top" x:Name="MesTablero" Foreground="#636E61" FontSize="12" Margin="0,3,0,8"/>
+                        <Wpf:CartesianChart Series="{Binding SeriesCollection}" DisableAnimations="True" LegendLocation="None">
+                            <Wpf:CartesianChart.AxisX>
+                                <Wpf:Axis Labels="{Binding LabelsSemanaActual}" ShowLabels="True" FontSize="11" Foreground="#53634E">
+                                    <Wpf:Axis.Separator>
+                                        <Wpf:Separator Step="1" IsEnabled="False"/>
+                                    </Wpf:Axis.Separator>
+                                </Wpf:Axis>
+                            </Wpf:CartesianChart.AxisX>
+                            <Wpf:CartesianChart.AxisY>
+                                <Wpf:Axis MinValue="0" LabelFormatter="{Binding FormatoEje}" Foreground="#63715D" FontSize="11">
+                                    <Wpf:Axis.Separator>
+                                        <Wpf:Separator Stroke="#E4EAE0" StrokeThickness="1"/>
+                                    </Wpf:Axis.Separator>
+                                </Wpf:Axis>
+                            </Wpf:CartesianChart.AxisY>
+                        </Wpf:CartesianChart>
+                    </DockPanel>
+                </Border>
             </Grid>
+            <Border Grid.Column="2" Style="{StaticResource ReportPanel}">
+                <DockPanel>
+                    <Grid DockPanel.Dock="Top" Margin="0,0,0,7">
+                        <TextBlock Text="Pagos recientes" Style="{StaticResource ReportHeading}" VerticalAlignment="Center"/>
+                        <Button Content="Ver pagos →" Click="VerPagos_Click" Foreground="#465C2E" Background="Transparent"
+                                BorderThickness="0" Padding="7,5" HorizontalAlignment="Right" FontWeight="SemiBold"/>
+                    </Grid>
+                    <Grid>
+                        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                            <ItemsControl x:Name="icPagosRecientes">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Border BorderThickness="0,0,0,1" BorderBrush="#E7ECE4" Padding="0,10,6,10">
+                                            <DockPanel>
+                                                <Ellipse Fill="#7E9C65" Width="8" Height="8" Margin="0,0,10,0"/>
+                                                <TextBlock DockPanel.Dock="Right" VerticalAlignment="Center" FontWeight="SemiBold"
+                                                           Text="{Binding Monto, StringFormat=C2}" Margin="8,0,0,0"/>
+                                                <StackPanel>
+                                                    <TextBlock Text="{Binding NombreMembresia}" ToolTip="{Binding NombreMembresia}"
+                                                               FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                                                    <TextBlock Text="{Binding TiempoRelativo}" Foreground="#63715D" FontSize="12"/>
+                                                </StackPanel>
+                                            </DockPanel>
+                                        </Border>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </ScrollViewer>
+                        <TextBlock Text="Aún no hay pagos de membresías." VerticalAlignment="Center" HorizontalAlignment="Center">
+                            <TextBlock.Style>
+                                <Style TargetType="TextBlock">
+                                    <Setter Property="Visibility" Value="Collapsed"/>
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding HasItems, ElementName=icPagosRecientes}" Value="False">
+                                            <Setter Property="Visibility" Value="Visible"/>
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </TextBlock.Style>
+                        </TextBlock>
+                    </Grid>
+                </DockPanel>
+            </Border>
         </Grid>
     </Grid>
 </UserControl>

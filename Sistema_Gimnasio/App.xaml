@@ -279,5 +279,37 @@
                 </Setter.Value>
             </Setter>
         </Style>
+        <Style x:Key="ReportPanel" TargetType="Border">
+            <Setter Property="CornerRadius" Value="12"/>
+            <Setter Property="BorderBrush" Value="#DFE5DC"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="16"/>
+        </Style>
+        <Style x:Key="ReportHeading" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="16"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Foreground" Value="#20291F"/>
+        </Style>
+        <Style x:Key="ReportMetric" TargetType="ContentControl">
+            <Setter Property="Margin" Value="5,0"/>
+            <Setter Property="Foreground" Value="#20291F"/>
+            <Setter Property="Background" Value="#F3F6F0"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ContentControl">
+                        <Border Background="{TemplateBinding Background}" Padding="14,12" CornerRadius="11">
+                            <StackPanel>
+                                <TextBlock Text="{Binding Tag, RelativeSource={RelativeSource TemplatedParent}}"
+                                           FontWeight="SemiBold" FontSize="13" Opacity="0.9"/>
+                                <Viewbox Height="32" StretchDirection="DownOnly" HorizontalAlignment="Left" Margin="0,5,0,0">
+                                    <TextBlock Text="{Binding Content, RelativeSource={RelativeSource TemplatedParent}}"
+                                               FontWeight="SemiBold" FontSize="24"/>
+                                </Viewbox>
+                            </StackPanel>
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
     </Application.Resources>
 </Application>

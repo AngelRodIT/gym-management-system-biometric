@@ -293,6 +293,11 @@ namespace Sistema_Gimnasio
 
         private void pagosButton_Click(object sender, RoutedEventArgs e)
         {
+            AbrirPagos();
+        }
+
+        internal void AbrirPagos()
+        {
             EjecutarConPermiso(PermisoOperacion.VerReportesIngresos, "Ver reportes de ingresos", () =>
             {
                 MostrarVista(pagosButton, new PagosView());

@@ -195,6 +195,7 @@ namespace Gym_System.Core
                     {
                         lista.Add(new Pagos_agregar
                         {
+                            IdMembresia = Convert.ToInt64(reader["IdMembresia"]),
                             NombreMembresia = reader["NombreMembresia"].ToString(),
                             Precio = Convert.ToDecimal(reader["Precio"]),
                             TotalUsuarios = Convert.ToInt32(reader["TotalUsuarios"]),
@@ -285,6 +286,7 @@ namespace Gym_System.Core
 
                             lista.Add(new Pagos_agregar
                             {
+                                IdMembresia = reader.IsDBNull(0) ? (long?)null : Convert.ToInt64(reader["IdMembresia"]),
                                 NombreMembresia = nombre,
                                 NombreMembresia2 = nombre,
                                 Monto = monto,
