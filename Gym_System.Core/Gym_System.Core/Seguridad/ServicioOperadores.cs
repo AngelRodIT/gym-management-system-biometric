@@ -826,7 +826,7 @@ namespace Gym_System.Core
                     actual.InicioSesionUtc,
                     requiereCambioClave: false,
                     tokenSesionServidor: actual.TokenSesionServidor);
-                SesionOperador.Iniciar(actualizadoSesionServidor, marcaServidorUtc);
+                SesionOperador.Iniciar(actualizadoSesionServidor, marcaServidorUtc, conservarInicioSesion: true);
                 return;
             }
 
@@ -896,7 +896,7 @@ namespace Gym_System.Core
                     actualizadoSesion);
             }
 
-            SesionOperador.Iniciar(actualizadoSesion, marcaUtc);
+            SesionOperador.Iniciar(actualizadoSesion, marcaUtc, conservarInicioSesion: true);
         }
 
         private static void RegistrarAuditoriaLoginFallido(string usuarioSeguroRegistradoODesconocido, long? operadorId, DateTime marcaUtc)

@@ -169,7 +169,7 @@ namespace Gym_System.Core
             }
         }
 
-        internal static void Iniciar(OperadorAutenticado operador, DateTime? ahoraUtc = null)
+        internal static void Iniciar(OperadorAutenticado operador, DateTime? ahoraUtc = null, bool conservarInicioSesion = false)
         {
             if (operador == null)
             {
@@ -179,13 +179,14 @@ namespace Gym_System.Core
             DateTime marca = ahoraUtc ?? ObtenerAhoraUtc();
             lock (_sync)
             {
-                bool mismaSesion = _actual != null && _actual.Id == operador.Id && _inicioSesionUtc != DateTime.MinValue && _motivoFinSesion == null;
+                // Solo una reemisión de la MISMA sesión (p. ej. tras cambiar la clave propia) conserva el tope absoluto;
+                // un inicio de sesión nuevo siempre lo reinicia.
+                bool mismaSesion = conservarInicioSesion && _actual != null && _actual.Id == operador.Id && _inicioSesionUtc != DateTime.MinValue && _motivoFinSesion == null;
                 _actual = operador;
                 _ultimaActividadUtc = marca;
                 _ultimaRenovacionServidorUtc = marca;
                 if (!mismaSesion)
                 {
-                    // Una reemisión de la misma sesión (p. ej. tras cambiar la clave propia) conserva el tope absoluto.
                     _inicioSesionUtc = marca;
                 }
 
