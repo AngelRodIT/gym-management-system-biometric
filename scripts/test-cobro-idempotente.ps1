@@ -206,12 +206,12 @@ try {
 
     Assert-Check "PagoButWindow reutiliza referencia pendiente de app, consulta ObtenerPagoPorReferencia y permite descarte explícito" (
         ($pagoButText -match 'ControlReintentoCobro') -and
-        ($pagoButText -match 'ObtenerOReutilizarReferencia\s*\(\s*_idMiembro\s*,\s*idMembresia\s*,\s*fechaPago\s*,\s*monto\s*,\s*out\s+eraPendiente\s*\)') -and
+        ($pagoButText -match 'ObtenerOReutilizarReferenciaUnicaPorSocio\s*\(\s*_idMiembro\s*,\s*idMembresia\s*,\s*fechaPago\s*,\s*monto\s*,\s*out\s+eraPendiente\s*\)') -and
         ($pagoButText -match 'conexion\.ObtenerPagoPorReferencia\s*\(\s*referenciaPendiente\s*\)') -and
         ($pagoButText -match 'Cobro ya registrado') -and
         ($pagoButText -match 'DescartarPendiente') -and
         ($pagoButText -match 'ConfirmarCompletado') -and
-        ($pagoButText -match 'conexion\.RegistrarPago\s*\(\s*_idMiembro\s*,\s*idMembresia\s*,\s*fechaPago\s*,\s*monto\s*,\s*referenciaOperacion\s*\)') -and
+        ($pagoButText -match 'conexion\.RegistrarPago\s*\(\s*_idMiembro\s*,\s*idMembresia\s*,\s*fechaPago\s*,\s*monto\s*,\s*referenciaOperacion(?:\s*,\s*[^)]*)?\)') -and
         ($pagoButText -match 'BiometricApp\.BiometricCache\.Invalidar\s*\(\s*\)') -and
         (-not ($pagoButText -match 'RegistrarPagoHistorial')) -and
         (-not ($pagoButText -match 'Auditoria\.Registrar'))
@@ -221,7 +221,7 @@ try {
     # siempre en SQL antes de generar un GUID nuevo y se restauran plan/fecha pendientes al reabrir.
     $idxBuscaSocio = $pagoButText.IndexOf('TryObtenerPendientePorSocio(_idMiembro, out clavePendiente, out referenciaPendiente)')
     $idxConsulta = $pagoButText.IndexOf('conexion.ObtenerPagoPorReferencia(referenciaPendiente)')
-    $idxNuevoGuid = $pagoButText.IndexOf('_controlReintento.ObtenerOReutilizarReferencia(')
+    $idxNuevoGuid = $pagoButText.IndexOf('_controlReintento.ObtenerOReutilizarReferenciaUnicaPorSocio(')
     Assert-Check "PagoButWindow busca pendiente por socio y consulta ObtenerPagoPorReferencia antes de generar GUID (fecha/importe cambiados al reabrir)" (
         ($idxBuscaSocio -ge 0) -and ($idxConsulta -gt $idxBuscaSocio) -and ($idxNuevoGuid -gt $idxConsulta) -and
         ($pagoButText -match 'RestaurarOperacionPendiente\s*\(\s*\)\s*;') -and
@@ -1528,19 +1528,23 @@ SELECT CASE WHEN @Denegados = 2 AND @CascadaOk = 1 THEN 1 ELSE 0 END;
 
                 # Ejecutar suite completa C# (en Mixed Mode usa el login SQL restringido; en LocalDB solo-Windows usa conexión integrada)
                 $effectiveRuntimeCs = if ($isIntegratedOnly) { $adminDbBuilder.ConnectionString } else { $runtimeDbBuilder.ConnectionString }
+                # Mínimo de casos de la fase SQL de Core: una suite que ejecute cero (o menos) casos no puede pasar en verde
+                $minSqlCases = 12
                 if ($null -ne $compiledAssembly) {
                     $runnerType = $compiledAssembly.GetType("Gym_System.Tests.CobroIdempotenteSuiteRunner")
-                    $sqlResults = $runnerType.GetMethod("EjecutarPruebasSqlEnVivo").Invoke($null, @(
+                    $sqlResults = @($runnerType.GetMethod("EjecutarPruebasSqlEnVivo").Invoke($null, @(
                         $adminDbBuilder.ConnectionString,
                         $effectiveRuntimeCs,
                         [long]$adminOpId,
                         [long]$recepOpId
-                    ))
+                    )))
                     foreach ($r in $sqlResults) {
                         Assert-Check $r.Nombre ([bool]$r.Exito) $r.Detalle
                     }
+                    Assert-Check "SQL: Suite C# en vivo de Core ejecutó mínimo de $minSqlCases casos reales" ($sqlResults.Count -ge $minSqlCases) `
+                        "Casos SQL en vivo ejecutados: $($sqlResults.Count) (mínimo esperado: $minSqlCases)"
                 } else {
-                    Assert-Check "SQL: Suite C# en vivo" $false "No se pudo compilar el ensamblado C# para ejecutar pruebas SQL en vivo"
+                    Assert-Check "SQL: Suite C# en vivo de Core ejecutó mínimo de $minSqlCases casos reales" $false "No se pudo compilar el ensamblado C# para ejecutar pruebas SQL en vivo"
                 }
             } finally {
                 [System.Data.SqlClient.SqlConnection]::ClearAllPools()

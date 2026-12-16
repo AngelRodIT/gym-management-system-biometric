@@ -775,14 +775,19 @@ INSERT INTO dbo.Membresias (nombre, duracion, precio, unidadDuracion)
 VALUES (N'Plan Sintetico Mensual', 30, 500.00, N'Dias'),
        (N'Plan Sintetico Trimestral', 90, 1350.00, N'Dias'),
        (N'Plan Sintetico Anual', 12, 4800.00, N'Meses');
+-- Migracion 005: todo pago nuevo exige MedioPago y operador (CK_Pagos_Comprobante_Obligatorio)
+INSERT INTO dbo.Operadores (usuario, nombreCompleto, rol, claveHash, claveSal)
+VALUES (N'recep.sintetica', N'Recepcion Sintetica', N'recepcion', N'HASH_SINTETICO', N'SAL_SINTETICA');
 ;WITH n AS (SELECT TOP (__MEMBERS__) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS i FROM sys.all_objects a CROSS JOIN sys.all_objects b)
 INSERT INTO dbo.Miembros (nombre, telefono, direccion, edad, estado, fechaRegistro, fechaInicio, fechaFin, idMembresia, huella)
 SELECT CONCAT(N'Socio Sintetico ', i), CONCAT(N'555', RIGHT(CONCAT(N'0000000', i), 7)), N'Domicilio sintetico', 18 + (i % 50), N'Activo',
        DATEADD(DAY, -(i % 365), '2026-11-30'), DATEADD(DAY, -(i % 30), '2026-11-30'), DATEADD(DAY, 30 - (i % 30), '2026-11-30'), (i % 3) + 1, NULL
 FROM n;
 ;WITH n AS (SELECT TOP (__PAYMENTS__) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS i FROM sys.all_objects a CROSS JOIN sys.all_objects b)
-INSERT INTO dbo.Pagos (IdMembresia, IdMiembro, Fecha, Monto)
-SELECT (i % 3) + 1, (i % __MEMBERS__) + 1, DATEADD(MINUTE, -7 * i, '2026-11-30T21:00:00'), CASE i % 3 WHEN 0 THEN 500.00 WHEN 1 THEN 1350.00 ELSE 4800.00 END
+INSERT INTO dbo.Pagos (IdMembresia, IdMiembro, Fecha, Monto, MedioPago, OperadorId, OperadorUsuario, OperadorNombreHistorico)
+SELECT (i % 3) + 1, (i % __MEMBERS__) + 1, DATEADD(MINUTE, -7 * i, '2026-11-30T21:00:00'), CASE i % 3 WHEN 0 THEN 500.00 WHEN 1 THEN 1350.00 ELSE 4800.00 END,
+       CASE i % 3 WHEN 0 THEN N'Efectivo' WHEN 1 THEN N'Tarjeta' ELSE N'Transferencia' END,
+       (SELECT id FROM dbo.Operadores WHERE usuario = N'recep.sintetica'), N'recep.sintetica', N'Recepcion Sintetica'
 FROM n;
 ;WITH n AS (SELECT TOP (__VISITS__) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS i FROM sys.all_objects a CROSS JOIN sys.all_objects b)
 INSERT INTO dbo.Visitas (nombre, fecha, precio)
@@ -855,7 +860,7 @@ SELECT CONCAT(t, N'|', c, N'|', k) FROM #fp ORDER BY t;
         # ---------------- B3: escrituras posteriores e incidente ----------------
         Write-Host "`n--- B3: Escrituras posteriores al respaldo (perdida simulada) ---" -ForegroundColor Yellow
         $lostSql = "SET NOCOUNT ON; " +
-            "INSERT INTO dbo.Pagos (IdMembresia, IdMiembro, Fecha, Monto) SELECT TOP ($LostPayments) 1, 1, GETDATE(), 500.00 FROM sys.all_objects; " +
+            "INSERT INTO dbo.Pagos (IdMembresia, IdMiembro, Fecha, Monto, MedioPago, OperadorId, OperadorUsuario) SELECT TOP ($LostPayments) 1, 1, GETDATE(), 500.00, N'Efectivo', (SELECT id FROM dbo.Operadores WHERE usuario = N'recep.sintetica'), N'recep.sintetica' FROM sys.all_objects; " +
             "INSERT INTO dbo.Visitas (nombre, fecha, precio) SELECT TOP ($LostVisits) N'Visitante Posterior Sintetico', GETDATE(), 80.00 FROM sys.all_objects;"
         $lost = Invoke-Native -Exe $sqlcmdExe -Arguments @("-S", $origInst, "-E", "-b", "-I", "-d", "SistemaGimnasio", "-Q", $lostSql)
         $fpAfterWrites = Get-Fingerprint -Instance $origInst -Database "SistemaGimnasio"

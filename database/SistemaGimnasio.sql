@@ -121,6 +121,32 @@ CREATE TABLE dbo.Pagos
 
     UnidadDuracionHistorico NVARCHAR(20) NULL,
 
+    MedioPago NVARCHAR(40) NULL,
+
+    OperadorId BIGINT NULL,
+
+    OperadorUsuario NVARCHAR(50) NULL,
+
+    OperadorNombreHistorico NVARCHAR(120) NULL,
+
+    VigenciaInicioHistorico DATETIME NULL,
+
+    VigenciaFinHistorico DATETIME NULL,
+
+    FolioComprobante AS (
+        CASE
+            WHEN MedioPago IS NOT NULL AND LEN(LTRIM(RTRIM(MedioPago))) > 0
+            THEN CONVERT(
+                NVARCHAR(32),
+                N'COMP-' + CASE
+                    WHEN id < 1000000 THEN RIGHT(N'000000' + CAST(id AS NVARCHAR(20)), 6)
+                    ELSE CAST(id AS NVARCHAR(20))
+                END
+            )
+            ELSE NULL
+        END
+    ) PERSISTED,
+
     CONSTRAINT CK_Pagos_ReferenciaOperacion_NoVacia
         CHECK (ReferenciaOperacion IS NULL OR LEN(LTRIM(RTRIM(ReferenciaOperacion))) > 0),
 
@@ -139,6 +165,25 @@ CREATE TABLE dbo.Pagos
                 AND UnidadDuracionHistorico IS NOT NULL
                 AND LEN(LTRIM(RTRIM(UnidadDuracionHistorico))) > 0
             )
+        ),
+
+    CONSTRAINT CK_Pagos_MedioPago_NoVacio
+        CHECK (MedioPago IS NULL OR LEN(LTRIM(RTRIM(MedioPago))) > 0),
+
+    CONSTRAINT CK_Pagos_Comprobante_Obligatorio
+        CHECK (
+            MedioPago IS NOT NULL
+            AND LEN(LTRIM(RTRIM(MedioPago))) > 0
+            AND OperadorId IS NOT NULL
+            AND OperadorUsuario IS NOT NULL
+            AND LEN(LTRIM(RTRIM(OperadorUsuario))) > 0
+        ),
+
+    CONSTRAINT CK_Pagos_VigenciaHistorica_Coherente
+        CHECK (
+            VigenciaInicioHistorico IS NULL
+            OR VigenciaFinHistorico IS NULL
+            OR VigenciaFinHistorico >= VigenciaInicioHistorico
         )
 );
 GO
@@ -146,6 +191,11 @@ GO
 CREATE UNIQUE NONCLUSTERED INDEX UX_Pagos_ReferenciaOperacion
     ON dbo.Pagos (ReferenciaOperacion)
     WHERE ReferenciaOperacion IS NOT NULL;
+GO
+
+CREATE UNIQUE NONCLUSTERED INDEX UX_Pagos_FolioComprobante
+    ON dbo.Pagos (FolioComprobante)
+    WHERE MedioPago IS NOT NULL;
 GO
 
 CREATE NONCLUSTERED INDEX IX_Pagos_IdMiembro_Fecha
@@ -250,6 +300,40 @@ CREATE TABLE dbo.Operadores
         FOREIGN KEY (creadoPorOperadorId)
         REFERENCES dbo.Operadores(id)
         ON DELETE NO ACTION
+);
+GO
+
+ALTER TABLE dbo.Pagos
+ADD CONSTRAINT FK_Pago_Operador
+FOREIGN KEY(OperadorId)
+REFERENCES dbo.Operadores(id)
+ON DELETE NO ACTION;
+GO
+
+
+/*==========================================================
+  TABLA: ReferenciasCobroAnuladas (migración 005, append-only)
+  - Anulación definitiva y auditada de la referencia de un cobro
+    pendiente sin resolver; ningún pago puede usar una referencia anulada.
+==========================================================*/
+
+CREATE TABLE dbo.ReferenciasCobroAnuladas
+(
+    id BIGINT IDENTITY(1,1) NOT NULL
+        CONSTRAINT PK_ReferenciasCobroAnuladas PRIMARY KEY,
+    ReferenciaOperacion NVARCHAR(64) NOT NULL,
+    IdMiembro BIGINT NULL,
+    Motivo NVARCHAR(250) NOT NULL,
+    OperadorId BIGINT NOT NULL,
+    OperadorUsuario NVARCHAR(50) NOT NULL,
+    FechaAnulacionUtc DATETIME2(0) NOT NULL
+        CONSTRAINT DF_ReferenciasCobroAnuladas_FechaUtc DEFAULT (SYSUTCDATETIME()),
+    CONSTRAINT UX_ReferenciasCobroAnuladas_Referencia UNIQUE (ReferenciaOperacion),
+    CONSTRAINT CK_ReferenciasCobroAnuladas_Referencia CHECK (LEN(LTRIM(RTRIM(ReferenciaOperacion))) > 0),
+    CONSTRAINT CK_ReferenciasCobroAnuladas_Motivo CHECK (LEN(LTRIM(RTRIM(Motivo))) >= 3),
+    CONSTRAINT CK_ReferenciasCobroAnuladas_Operador CHECK (LEN(LTRIM(RTRIM(OperadorUsuario))) > 0),
+    CONSTRAINT FK_ReferenciaAnulada_Operador FOREIGN KEY (OperadorId)
+        REFERENCES dbo.Operadores(id) ON DELETE NO ACTION
 );
 GO
 

@@ -248,6 +248,33 @@ namespace Sistema_Gimnasio.Views
             }
         }
 
+        private void receiptButton_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                Autorizacion.Exigir(PermisoOperacion.CobrarPlan, "Consultar comprobantes del socio");
+
+                if (membersDataGrid.SelectedItem is DataRowView selectedRow)
+                {
+                    long idUsuario = (long)selectedRow.Row["id"];
+                    string nombreSocio = selectedRow.Row["nombre"] != DBNull.Value
+                        ? selectedRow.Row["nombre"].ToString()
+                        : ("Socio #" + idUsuario);
+
+                    HistorialComprobantesWindow historialWindow = new HistorialComprobantesWindow(idUsuario, nombreSocio);
+                    historialWindow.ShowDialog();
+                }
+                else
+                {
+                    System.Windows.MessageBox.Show("Seleccione un miembro para consultar sus comprobantes.");
+                }
+            }
+            catch (AutorizacionException ex)
+            {
+                System.Windows.MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+        }
+
 
         private void ActualizarEstados_Click(object sender, RoutedEventArgs e)
         {

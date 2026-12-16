@@ -106,8 +106,11 @@
                                 <Button x:Name="trashButton" Style="{StaticResource gridRemoveButton}" Click="trashButton_Click" Loaded="trashButton_Loaded">
                                     <Icon:PackIconMaterial Kind="TrashCanOutline" Style="{StaticResource gridButtonIcon}"/>
                                 </Button>
-                                <Button x:Name="payButton" Style="{StaticResource gridPayButton}" Click="payButton_Click">
+                                <Button x:Name="payButton" Style="{StaticResource gridPayButton}" Click="payButton_Click" ToolTip="Registrar pago">
                                     <Icon:PackIconMaterial Kind="Cash" Style="{StaticResource gridButtonIcon}"/>
+                                </Button>
+                                <Button x:Name="receiptButton" Style="{StaticResource gridEditButton}" Click="receiptButton_Click" Margin="4,0,0,0" ToolTip="Historial y comprobantes del socio">
+                                    <Icon:PackIconMaterial Kind="Receipt" Style="{StaticResource gridButtonIcon}"/>
                                 </Button>
                             </StackPanel>
                         </DataTemplate>
