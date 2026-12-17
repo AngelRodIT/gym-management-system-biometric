@@ -10,7 +10,8 @@
 | Categoría | Síntoma Principal | Causa Frecuente | Solución Rápida |
 | :--- | :--- | :--- | :--- |
 | **Base de Datos** | Error 26 / 40 al iniciar la app | Servicio SQL detenido o protocolo TCP inactivo | Iniciar servicio `MSSQL$SQLEXPRESS01` y habilitar TCP/IP. |
-| **Base de Datos** | Error 18456 (*Login failed*) | Usuario de Windows sin permisos en `SistemaGimnasio` | Asignar roles `db_datareader` y `db_datawriter` al usuario. |
+| **Base de Datos** | Error 18456 (*Login failed*) | Cuenta de operación sin login o sin permisos en `SistemaGimnasio` | Asignar **solo** el rol `[rl_GymAppRuntime]` con `scripts/Configure-SqlLeastPrivilege.sql` (nunca `db_datawriter`). |
+| **Instalación** | `Install-Gym.ps1` termina con código 1 o 2 | Paquete alterado, SDK ausente, migración fallida o diagnóstico con errores | Ver sección 6 y `estado\registro-puesto-*.json`. |
 | **Hardware** | Lector no enciende luz roja | Falta driver RTE del fabricante o cable USB suelto | Instalar DigitalPersona RTE y conectar a puerto USB directo. |
 | **Hardware** | Error `DP_DEVICE_FAILURE` | Fluctuación de voltaje USB o desconexión en caliente | Desconectar y reconectar lector; el software recupera sin reiniciar. |
 | **Biometría** | Huella no reconocida | Prisma sucio, dedo muy reseco o enrolamiento deficiente | Limpiar prisma con microfibra; re-enrolar con 4 tomas consistentes. |
@@ -70,19 +71,11 @@ System.Data.SqlClient.SqlException: Error de inicio de sesión del usuario 'DOMI
 El usuario de Windows que inició sesión en el equipo no cuenta con un Login en SQL Server o carece de permisos sobre la base de datos `SistemaGimnasio`.
 
 #### Solución
-Ejecute en SSMS o `sqlcmd` con una cuenta administradora:
-```sql
-USE master;
-GO
-CREATE LOGIN [DOMINIO\usuario] FROM WINDOWS;
-GO
-USE SistemaGimnasio;
-GO
-CREATE USER [Operador] FOR LOGIN [DOMINIO\usuario];
-ALTER ROLE db_datareader ADD MEMBER [Operador];
-ALTER ROLE db_datawriter ADD MEMBER [Operador];
-GO
+No conceda `db_datareader` ni `db_datawriter`: con esos roles la cuenta podría alterar `dbo.AuditoriaOperaciones`, `dbo.Operadores` o `dbo.Pagos` desde SSMS. Con una cuenta administradora, cree el login (Windows o SQL) si no existe y asígnele **solo** el rol granular `[rl_GymAppRuntime]`:
+```powershell
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -v AppSqlUser="DOMINIO\usuario" -i "scripts/Configure-SqlLeastPrivilege.sql"
 ```
+También puede hacerlo `Install-Gym.ps1 -AppSqlUser "DOMINIO\usuario"` (ver [DEPLOYMENT.md](DEPLOYMENT.md), secciones 4.3 y 10.4). El diagnóstico `Install-Gym.ps1 -DiagnoseOnly` avisa si falta el rol.
 
 ---
 
@@ -226,3 +219,67 @@ Si el comando genérico `msbuild` no se reconoce en su terminal, utilice la ruta
 ```powershell
 & "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\MSBuild\Current\Bin\MSBuild.exe" Sistema_Gimnasio.sln /p:Configuration=Debug
 ```
+
+---
+
+## 6. Instalación, Actualización y Reversión (`Install-Gym.ps1`)
+
+Cada ejecución de [scripts/Install-Gym.ps1](../scripts/Install-Gym.ps1) deja dos archivos:
+
+- `<InstallRoot>\logs\install-<fechaUTC>.log`: transcripción completa de la ejecución.
+- `<InstallRoot>\estado\registro-puesto-<fechaUTC>.json`: verificación inicial, con cada comprobación marcada como `OK`, `AVISO` o `ERROR`.
+
+El estado de la instalación (versión activa, versión previa, respaldo previo a la migración e historial) está en `<InstallRoot>\estado\instalacion.json`.
+
+### 6.1. Códigos de salida
+
+| Código | Significado | Qué hacer |
+| :--- | :--- | :--- |
+| `0` | Operación completada; el diagnóstico no tiene errores. | Nada. Los `AVISO` (p. ej. el lector desconectado) no bloquean la operación. |
+| `1` | Operación cancelada o fallida (falla cerrada). | Lea el mensaje `[ERROR]` y la transcripción. La versión activa no cambió. |
+| `2` | Operación completada, pero el diagnóstico tiene errores. | Revise las comprobaciones `ERROR` del registro del puesto antes de operar. |
+
+### 6.2. Mensajes frecuentes
+
+| Mensaje | Causa | Solución |
+| :--- | :--- | :--- |
+| `Paquete alterado o incompleto ... SHA-256 no coincide` / `Falta el archivo de verificación SHA-256` | Falta el `.zip.sha256`, el `.zip` se dañó o hay archivos alterados/ocultos no declarados en el manifiesto. | Descargue juntos el `.zip` y el `.zip.sha256` desde la CI sin añadir ni modificar archivos. |
+| `Validación del SDK DigitalPersona fallida` | Faltan DLL o su versión de ensamblado / SHA-256 no coincide exactamente con `manifest.json`. | Obtenga las DLL oficiales exactas (`vendor-sdk\LEEME.txt`) y repita con `-VendorSdkPath`. |
+| `La base [SistemaGimnasio] no existe` | La instancia es incorrecta o es la primera instalación. | Verifique `-ServerInstance`. Si es la primera instalación, use `-InitializeDatabase`. |
+| `Se requiere -BackupDirectory` / `En modo red ... ruta UNC compartida` | Falta `-BackupDirectory` o se indicó una ruta local en modo red. | En monopuesto use una carpeta NTFS restringida; en modo red use una ruta UNC compartida (`\\servidor\recurso\...`) accesible por SQL y el puesto. |
+| `ERROR DE SEGURIDAD DE DESTINO` / `No se pudo asegurar la ACL restringida` | `InstallRoot` o `-BackupDirectory` tiene permisos amplios (`Everyone`, `Users`, herencia) o falta elevación de Administrador. | Ejecute como Administrador y restrinja las ACL NTFS de `-BackupDirectory` (`-BackupAllowedPrincipals`). |
+| `La cadena GymDbConnection ... apunta a la instancia/base ... distinta` | `Sistema_Gimnasio.exe.config` y `-ServerInstance` apuntan a instancias o bases distintas. | Corrija `-ServerInstance` o la configuración de la app antes de actualizar. |
+| `Backup-Database.ps1 terminó con código ...` | El respaldo, la ACL (`-AllowedAclPrincipals`) o `RESTORE VERIFYONLY` falló; consulte [OPERATIONS.md](OPERATIONS.md). | Corrija los permisos o el espacio de `-BackupDirectory`. No se migró nada. |
+| `Migración fallida` / `Activación fallida; la base y las carpetas fueron compensadas` | Una migración falló o un archivo en `app\` estaba bloqueado al renombrar. | Cierre la aplicación/procesos que usen `app\`, revise la transcripción y reintente; base y app siguen alineadas en la versión previa. |
+| `No se encontró sqlcmd.exe` | Faltan las herramientas de línea de comandos de SQL Server. | Instálelas o indique `-SqlcmdPath`. |
+| `No hay versión previa conservada` / `No hay un respaldo previo a la migración registrado` | Se pidió `-Rollback` sin `app.anterior` o sin registro de respaldo correspondiente a la versión activa. | Reinstale la versión deseada con su paquete (o use `-SkipDatabase` solo si busca revertir explícitamente solo los binarios). |
+| `RESTORE HEADERONLY indica ... restauración rechazada` / `está ONLINE con FamilyGUID ... distinto` | El `.bak` corresponde a otra instancia SQL (`@@SERVERNAME`) u otra base (`FamilyGUID`/`BindingID`). | Verifique `-ServerInstance` y que el respaldo corresponda a la base destino. |
+| `Compensación incompleta ... ejecute Install-Gym.ps1 -RecoverOnly` | Falló una operación y también su compensación (p. ej. no se pudo devolver una carpeta a `app`). `operacionEnCurso` se conserva con fase `compensacion_incompleta` y el detalle. | Corrija la causa (cierre procesos, libere archivos, revise permisos) y ejecute `-RecoverOnly`. |
+| `La cuenta del servicio SQL Server no pudo escribir la sonda de respaldo` / `no ven el mismo directorio de respaldos` | La cuenta del **servicio** SQL Server no puede escribir en `-BackupDirectory`, o el servicio y el puesto no ven la misma carpeta. | Conceda escritura a la cuenta del servicio en la carpeta (y en el recurso compartido en modo red) y use la misma ruta UNC en ambos lados. |
+| `afecta a la base ... con -SkipDatabase no se puede recuperar` | Se pidió `-RecoverOnly -SkipDatabase` con una operación pendiente que modifica SQL. | Ejecute `-RecoverOnly` sin `-SkipDatabase`. |
+
+### 6.3. Diagnóstico del puesto (`-DiagnoseOnly`)
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Install-Gym.ps1 -DiagnoseOnly
+```
+
+| Comprobación con `ERROR`/`AVISO` | Interpretación |
+| :--- | :--- |
+| `.NET Framework 4.8` | Instale .NET Framework 4.8 desde el canal oficial de Microsoft. |
+| `SDK fabricante ... Versión de ensamblado distinta` | Las DLL no corresponden a la versión del SDK con la que se compiló. Use las indicadas en `manifest.json`. |
+| `Lector U.are.U 4500` en `AVISO` | El lector no está conectado o no se reconoce; ver sección 2.1 (`USB\VID_05BA&PID_000A`). |
+| `RTE/driver DigitalPersona` en `AVISO` | Falta el RTE del fabricante; ver [DEPLOYMENT.md](DEPLOYMENT.md), sección 6. |
+| `Compatibilidad lector/arquitectura` en `AVISO` | No hay bibliotecas nativas (`dpfpdd.dll`, `dpfj.dll`) para los bits del proceso. `AnyCPU` en Windows x64 se ejecuta a 64 bits y necesita el RTE x64; `AnyCPU-32BitPreferred` o `x86` necesitan el RTE x86. |
+| `Conexión SQL con la cadena de la aplicación` | Ver secciones 1.1 y 1.2. La prueba usa exactamente la cadena de `Sistema_Gimnasio.exe.config`. |
+| `Migraciones detectadas` | La base no tiene 001..004. Reinstale con el paquete o aplique `database/migrations` en orden. |
+| `Privilegios de la cuenta que ejecuta el diagnóstico` en `AVISO` | Es lo esperado al instalar como DBA. La recepción **nunca** debe operar con esa cuenta. |
+
+### 6.4. Reversión (`-Rollback`) y recuperación tras interrupción (`-RecoverOnly`)
+
+- Cierre la aplicación en todos los puestos antes de revertir: la restauración usa `SINGLE_USER WITH ROLLBACK IMMEDIATE` y desconecta las sesiones abiertas.
+- Antes de ejecutar `RESTORE`, `Install-Gym.ps1` persiste el respaldo de seguridad (`ultimoRespaldoSeguridadReversion`, creado con `-SkipRetention`) y `operacionEnCurso` en `estado\instalacion.json`.
+- Si falla la activación de carpetas (p. ej. archivo bloqueado), el script compensa automáticamente re-restaurando el respaldo de seguridad y conservando `app` y `app.anterior` en la versión previa.
+- Si el proceso o la red se interrumpen en cualquier punto, `operacionEnCurso` conserva la última fase registrada (`preparado`, `migrando`/`restaurando_base`, `base_migrada`/`base_restaurada`, `activando_app` con cada renombrado, `app_activada`). Al ejecutar `Install-Gym.ps1 -RecoverOnly` (o al repetir `-Rollback`/actualización), el instalador decide por esa fase y por la **versión real de `app`** (sus binarios comparados con el manifiesto): si la base y `app` ya están en la versión de destino, **completa** la operación; si no, deshace los renombrados, comprueba que `app` es la versión de origen y **re-restaura el respaldo registrado** (aunque la base haya quedado en `SINGLE_USER` o `RESTORING`), devolviéndola a `ONLINE` y `MULTI_USER`.
+- `-RecoverOnly -SkipDatabase` no limpia una operación pendiente que afecte a SQL: falla y la conserva.
+- Los movimientos registrados después de la actualización solo quedan en el respaldo de seguridad (`ultimoRespaldoSeguridadReversion` en `instalacion.json`). Para recuperarlos, use un simulacro aislado ([scripts/restore-drill.sql](../scripts/restore-drill.sql)) y no restaure sobre producción.

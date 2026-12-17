@@ -67,6 +67,7 @@
     <Compile Include="Seguridad\Operadores_conexion.cs" />
     <Compile Include="Seguridad\ServicioOperadores.cs" />
     <Compile Include="Seguridad\ExcepcionesAcceso.cs" />
+    <Compile Include="Seguridad\ValidadorConexionSql.cs" />
   </ItemGroup>
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
 </Project>

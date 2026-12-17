@@ -164,6 +164,7 @@ namespace Sistema_Gimnasio.Views
                 }
 
                 _idPlanEnEdicion = idPlan;
+                addButton.Content = "Guardar cambios";
                 txtNombre.Text = selectedRow.Row["Nombre"]?.ToString() ?? string.Empty;
                 txtDuracion.Text = selectedRow.Row["Duracion"]?.ToString() ?? string.Empty;
                 txtPrecio.Text = selectedRow.Row["Precio"] != DBNull.Value
@@ -261,6 +262,7 @@ namespace Sistema_Gimnasio.Views
         private void LimpiarFormularioEdicion()
         {
             _idPlanEnEdicion = null;
+            addButton.Content = "Agregar membresía";
             txtNombre.Text = string.Empty;
             txtDuracion.Text = string.Empty;
             txtPrecio.Text = string.Empty;
@@ -276,7 +278,9 @@ namespace Sistema_Gimnasio.Views
 
                 if (dt != null)
                 {
-                    membershipsDataGrid.ItemsSource = null;
+                    dt.DefaultView.Sort = (membershipsDataGrid.ItemsSource as DataView)?.Sort ?? "id DESC";
+                    FiltroTabla.Aplicar(dt.DefaultView, txtSearch.Text);
+
                     membershipsDataGrid.ItemsSource = dt.DefaultView;
                 }
                 else
@@ -297,6 +301,10 @@ namespace Sistema_Gimnasio.Views
 
         private void membershipsDataGrid_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
+        }
+        private void txtSearch_TextChanged(object sender, TextChangedEventArgs e)
+        {
+            FiltroTabla.Aplicar(membershipsDataGrid?.ItemsSource as DataView, ((TextBox)sender).Text);
         }
     }
 }

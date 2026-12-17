@@ -219,6 +219,9 @@ BEGIN
     END;
 END';
 
+    -- Si la 006 ya se aplicó (dbo.SesionesOperador existe), su versión del procedimiento (transacción propia,
+    -- operador por sesión y hora local derivada en servidor) se conserva: reejecutar la 004 no la degrada.
+    IF OBJECT_ID(N'dbo.SesionesOperador', N'U') IS NULL
     EXEC sp_executesql N'CREATE OR ALTER PROCEDURE dbo.usp_Asistencia_RegistrarContingencia
     @IdMiembro BIGINT,
     @FechaHora DATETIME2(3),

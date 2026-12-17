@@ -20,7 +20,7 @@ jobs:
   build-release:
     name: Build Release (Windows)
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     defaults:
       run:
         shell: powershell
@@ -56,6 +56,69 @@ jobs:
             }
             $item = Get-Item -LiteralPath $artifact
             Write-Host "[OK] $artifact ($($item.Length) bytes)"
+          }
+
+      - name: Generar paquete versionado (Issue #14)
+        id: build_package
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/Build-Package.ps1 -OutputDirectory artifacts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $zip = Get-ChildItem -Path artifacts -Filter "SistemaGimnasio-*.zip" -File | Select-Object -First 1
+          if ($null -eq $zip) { Write-Error "No se generó el paquete .zip"; exit 1 }
+          "PACKAGE_ZIP=$($zip.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "package_name=$($zip.BaseName)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Publicar paquete como artefacto de CI
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.build_package.outputs.package_name }}
+          path: |
+            artifacts/SistemaGimnasio-*.zip
+            artifacts/SistemaGimnasio-*.zip.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Ensayo de instalación, actualización y reversión (SQL LocalDB)
+        id: test_paquete
+        run: |
+          $sqllocaldb = $null
+          $cmdLocalDb = Get-Command sqllocaldb.exe -ErrorAction SilentlyContinue
+          if ($null -ne $cmdLocalDb) {
+            $sqllocaldb = $cmdLocalDb.Source
+          } else {
+            $foundLocalDb = Get-ChildItem -Path "C:\Program Files\Microsoft SQL Server\*\Tools\Binn\SqlLocalDB.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+            if ($null -ne $foundLocalDb) { $sqllocaldb = $foundLocalDb.FullName }
+          }
+          if ($null -eq $sqllocaldb) {
+            Write-Error "SqlLocalDB.exe no encontrado en windows-latest; no se pudo ejecutar el ensayo SQL."
+            exit 1
+          }
+          $sqlcmd = Get-Command sqlcmd.exe -ErrorAction SilentlyContinue
+          if ($null -ne $sqlcmd) { Write-Host "sqlcmd: $($sqlcmd.Source)"; & $sqlcmd.Source -? | Select-Object -First 2 }
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-paquete.ps1 -PackagePath $env:PACKAGE_ZIP -RequireSql
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Registrar resumen del paquete
+        if: always()
+        env:
+          OUTCOME_PACKAGE: ${{ steps.build_package.outcome }}
+          OUTCOME_TEST_PAQUETE: ${{ steps.test_paquete.outcome }}
+          PACKAGE_NAME: ${{ steps.build_package.outputs.package_name }}
+        run: |
+          $summaryLines = @(
+            '## Paquete versionado y ensayo de instalación (Issue #14)',
+            '',
+            '| Paso | Resultado |',
+            '| :--- | :--- |',
+            ('| `scripts/Build-Package.ps1` ({0}) | {1} |' -f $env:PACKAGE_NAME, $env:OUTCOME_PACKAGE),
+            ('| `scripts/test-paquete.ps1` (instalación, actualización y reversión sobre LocalDB) | {0} |' -f $env:OUTCOME_TEST_PAQUETE),
+            '',
+            '> Pendiente fuera del runner: instalación en el puesto Windows limpio real con lector físico (ver `Docs/DEPLOYMENT.md`, sección 10).'
+          )
+          $summaryText = $summaryLines -join [Environment]::NewLine
+          Write-Host $summaryText
+          if (-not [string]::IsNullOrWhiteSpace($env:GITHUB_STEP_SUMMARY)) {
+            $summaryText | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
           }
 
   verify-scripts:

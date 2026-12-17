@@ -12,10 +12,10 @@ namespace Sistema_Gimnasio
     {
         private static readonly Color ColorCampoNormal = Color.White;
         private static readonly Color ColorCampoError = Color.FromArgb(254, 242, 242);
-        private static readonly Color ColorBannerErrorFondo = Color.FromArgb(74, 24, 24);
-        private static readonly Color ColorBannerErrorTexto = Color.FromArgb(254, 226, 226);
-        private static readonly Color ColorBannerExitoFondo = Color.FromArgb(20, 83, 45);
-        private static readonly Color ColorBannerExitoTexto = Color.FromArgb(220, 252, 231);
+        private static readonly Color ColorBannerErrorFondo = Color.FromArgb(254, 242, 242);
+        private static readonly Color ColorBannerErrorTexto = Color.FromArgb(153, 27, 27);
+        private static readonly Color ColorBannerExitoFondo = Color.FromArgb(240, 253, 244);
+        private static readonly Color ColorBannerExitoTexto = Color.FromArgb(22, 101, 52);
 
         private readonly long _idUsuario;
         private readonly Func<IRepositorioMiembros> _repositorioFactory;
@@ -262,12 +262,6 @@ namespace Sistema_Gimnasio
             ReintentarBut.Enabled = false;
         }
 
-        // Evento para el botón de cerrar
-        private void closeButton_Click(object sender, EventArgs e)
-        {
-            this.Close();
-        }
-
         private void ContinuarBut_Click(object sender, EventArgs e)
         {
             IntentarGuardarCambios();
@@ -436,10 +430,6 @@ namespace Sistema_Gimnasio
             {
                 _cargandoDatos = false;
             }
-        }
-
-        private void NombreText_TextChanged(object sender, EventArgs e)
-        {
         }
     }
 }

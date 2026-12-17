@@ -76,6 +76,7 @@ namespace BiometricApp
             FingerprintManager.Instance.HuellaParaVerificar += OnHuellaParaVerificar;
             FingerprintManager.Instance.ErrorLector += OnErrorLectorDispositivo;
             FingerprintManager.Instance.ImagenCapturada += OnImagenCapturada;
+            FingerprintManager.Instance.CapturaDescartada += OnCapturaDescartada;
 
             // Precargar la caché biométrica en segundo plano para respuesta instantánea al escanear
             Task.Run(() =>
@@ -379,6 +380,18 @@ namespace BiometricApp
             VerificarEnBaseDeDatos(fmd);
         }
 
+        private void OnCapturaDescartada(object sender, string motivo)
+        {
+            // Captura incompleta o sin características: no identifica a nadie, pero alguien está delante del lector.
+            // Se avisa SIEMPRE a la vista de acceso para que invalide la decisión pendiente y limpie el panel.
+            if (IsDisposed) return;
+            if (IsHandleCreated)
+            {
+                OnErrorLector(sender, motivo);
+            }
+            NotificarLecturaNoIdentificada(motivo ?? "Captura incompleta. Vuelva a colocar el dedo.");
+        }
+
         private void OnErrorLectorDispositivo(object sender, string mensaje)
         {
             // Error del lector (FingerprintManager): también es una lectura que no identificó a nadie.
@@ -463,6 +476,7 @@ namespace BiometricApp
             FingerprintManager.Instance.HuellaParaVerificar -= OnHuellaParaVerificar;
             FingerprintManager.Instance.ErrorLector -= OnErrorLectorDispositivo;
             FingerprintManager.Instance.ImagenCapturada -= OnImagenCapturada;
+            FingerprintManager.Instance.CapturaDescartada -= OnCapturaDescartada;
             FingerprintManager.Instance.Detener();
         }
 

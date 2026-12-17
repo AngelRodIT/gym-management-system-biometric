@@ -184,6 +184,7 @@ namespace Sistema_Gimnasio
 {
     public partial class VisitasView
     {
+        internal TextBox txtSearch;
         internal TextBox txtNombre;
         internal TextBlock txtErrorNombre;
         internal TextBox txtPrecio;
@@ -198,6 +199,9 @@ namespace Sistema_Gimnasio
         private void InitializeComponent()
         {
             Language = XmlLanguage.GetLanguage("es-MX");
+
+            txtSearch = new TextBox();
+            txtSearch.TextChanged += txtSearch_TextChanged;
 
             txtNombre = new TextBox { MaxLength = 100 };
             txtNombre.TextChanged += txtNombre_TextChanged;
@@ -1083,7 +1087,8 @@ namespace Gym_System.Tests
         if (Test-Path -LiteralPath $seguridadDir) {
             $segFiles = Get-ChildItem -LiteralPath $seguridadDir -Filter "*.cs" -File | ForEach-Object { $_.FullName }
         }
-        $cscArgs = @("/nologo", "/target:library", "/out:$tempDll", "/r:System.Data.dll", "/r:System.Configuration.dll", "/r:System.Xml.dll", "/r:System.Core.dll") + $wpfRefArgs + @("$visitasAgregarPath", "$visitasConexionPath", "$visitasViewCsPath", "$harnessPath") + $segFiles
+        $filtroTablaPath = Join-Path $RepoRoot "Sistema_Gimnasio\FiltroTabla.cs"
+        $cscArgs = @("/nologo", "/target:library", "/out:$tempDll", "/r:System.Data.dll", "/r:System.Configuration.dll", "/r:System.Xml.dll", "/r:System.Core.dll") + $wpfRefArgs + @("$visitasAgregarPath", "$visitasConexionPath", "$visitasViewCsPath", "$filtroTablaPath", "$harnessPath") + $segFiles
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
         try {

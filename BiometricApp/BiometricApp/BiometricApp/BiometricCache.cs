@@ -225,6 +225,14 @@ namespace BiometricApp
         public static string SeamCadenaConexion { get; set; }
 
         /// <summary>
+        /// Política de cifrado en tránsito que la aplicación inyecta al arrancar
+        /// (Gym_System.Core.ValidadorConexionSql.ExigirCifradoSiEsRed): las plantillas de huella
+        /// solo viajan por red con Encrypt=True y TrustServerCertificate=False.
+        /// Fail-closed: sin validador configurado, la cadena de GymDbConnection se rechaza sin conectar.
+        /// </summary>
+        public static Action<string> ValidadorCadenaConexion { get; set; }
+
+        /// <summary>
         /// Evento notificado cuando ocurre un fallo al cargar datos desde la BD.
         /// </summary>
         public static event EventHandler<string> OnErrorCarga;
@@ -430,6 +438,18 @@ namespace BiometricApp
             if (string.IsNullOrEmpty(connStr))
             {
                 return nuevaLista;
+            }
+
+            Action<string> validador = ValidadorCadenaConexion;
+            if (validador != null)
+            {
+                // Lanza InvalidOperationException ante una cadena de red sin TLS verificado; la carga se marca fallida (DatosNoDisponibles).
+                validador(connStr);
+            }
+            else if (string.IsNullOrEmpty(SeamCadenaConexion))
+            {
+                throw new InvalidOperationException(
+                    "No se cargaron las plantillas de huella: falta la política de cifrado SQL (ValidadorCadenaConexion) que configura la aplicación al arrancar.");
             }
 
             using (SqlConnection conn = new SqlConnection(connStr))

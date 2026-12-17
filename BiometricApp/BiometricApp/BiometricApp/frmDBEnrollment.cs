@@ -30,12 +30,12 @@ namespace BiometricApp
             // Inicializar el lector si todavía no está abierto
             if (!FingerprintManager.Instance.Inicializar())
             {
-                ActualizarLabel("No se pudo inicializar el lector.", Color.Red);
+                ActualizarLabel("No se pudo inicializar el lector.", Color.FromArgb(153, 27, 27));
                 return;
             }
 
             ActualizarLabel("Coloque su dedo (1/" +
-                            FingerprintManager.CAPTURAS_REQUERIDAS + ")...", Color.DarkGoldenrod);
+                            FingerprintManager.CAPTURAS_REQUERIDAS + ")...", Color.FromArgb(70, 92, 46));
 
             FingerprintManager.Instance.IniciarEnrolamiento();
         }
@@ -91,7 +91,7 @@ namespace BiometricApp
             ActualizarLabel(
                 $"Huella {count}/{FingerprintManager.CAPTURAS_REQUERIDAS} capturada. " +
                 (count < FingerprintManager.CAPTURAS_REQUERIDAS ? "Continúe..." : "Procesando..."),
-                Color.DarkGoldenrod);
+                Color.FromArgb(70, 92, 46));
         }
 
         private void OnCompleto(object sender, Fmd template)
@@ -126,18 +126,18 @@ namespace BiometricApp
         public void ReiniciarEnrolamiento()
         {
             TemplateHuellaFinal = null;
-            ActualizarLabel($"Coloque su dedo (1/{FingerprintManager.CAPTURAS_REQUERIDAS})...", Color.DarkGoldenrod);
+            ActualizarLabel($"Coloque su dedo (1/{FingerprintManager.CAPTURAS_REQUERIDAS})...", Color.FromArgb(70, 92, 46));
             FingerprintManager.Instance.IniciarEnrolamiento();
         }
 
         private void OnError(object sender, string mensaje)
         {
-            ActualizarLabel("Error: " + mensaje + " — Intente de nuevo.", Color.Red);
+            ActualizarLabel("Error: " + mensaje + " — Intente de nuevo.", Color.FromArgb(153, 27, 27));
         }
 
         private void OnErrorLector(object sender, string mensaje)
         {
-            ActualizarLabel("Error del lector: " + mensaje, Color.Red);
+            ActualizarLabel("Error del lector: " + mensaje, Color.FromArgb(153, 27, 27));
         }
 
         #endregion

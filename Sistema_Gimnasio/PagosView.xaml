@@ -1,132 +1,123 @@
-﻿<UserControl x:Class="Sistema_Gimnasio.PagosView"
-            xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-            xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-            xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" 
-            xmlns:d="http://schemas.microsoft.com/expression/blend/2008" 
-            xmlns:local="clr-namespace:Sistema_Gimnasio" 
-            xmlns:Icon="http://metro.mahapps.com/winfx/xaml/iconpacks"
-            mc:Ignorable="d" 
-            Loaded="UserControl_Loaded"
-            d:DesignHeight="500" d:DesignWidth="800">
-
-   <Grid Background="White" Margin="20">
-       <Grid.RowDefinitions>
-           <RowDefinition Height="Auto"/>
-           <!-- Título -->
-           <RowDefinition Height="Auto"/>
-           <!-- Subtítulo1 -->
-           <RowDefinition Height="Auto"/>
-           <!-- Contenido1 -->
-           <RowDefinition Height="auto"/>
-           <!-- Fechas -->
-           <RowDefinition Height="auto"/>
-           <!-- Subtítulo2 -->
-           <RowDefinition Height="Auto"/>
-           <!-- Contenido 2 -->
-           <RowDefinition Height="*"/>
-           <!-- Datos de Visitas-->
+<UserControl x:Class="Sistema_Gimnasio.PagosView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xml:lang="es-MX" FontSize="13" Foreground="#20291F" UseLayoutRounding="True">
+    <UserControl.Resources>
+        <Style x:Key="Periodo" TargetType="RadioButton">
+            <Setter Property="Foreground" Value="#52604B"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="RadioButton">
+                        <Border x:Name="Fondo" CornerRadius="6" Padding="12,7" Background="Transparent">
+                            <ContentPresenter/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Fondo" Property="Background" Value="#E5EDDF"/>
+                            </Trigger>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="Fondo" Property="Background" Value="#465C2E"/>
+                                <Setter Property="Foreground" Value="White"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </UserControl.Resources>
+    <Grid Margin="22,12,22,20">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
         </Grid.RowDefinitions>
-
-       <!-- Título y Total Pagado + Botón -->
-        <Grid Grid.Row="0">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*"/>
-                <ColumnDefinition Width="Auto"/>
-            </Grid.ColumnDefinitions>
-
-            <StackPanel Orientation="Vertical">
-                <TextBlock Text="Pagos de Membresías" FontSize="32" FontWeight="Bold" Foreground="Black"/>
-                <TextBlock x:Name="txtTotalPagado" Text="$" FontSize="22" FontWeight="DemiBold" Foreground="#465C2E"/>
-            </StackPanel>
-
-            <Button x:Name="ActualizarEstados" Grid.Column="1" Height="30" Width="130" Margin="10,0,0,0"
-       Style="{StaticResource addButton}" Click="ActualizarEstados_Click" VerticalAlignment="Top">
-                <TextBlock Text="Cargar Datos" FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center"/>
-            </Button>
-        </Grid>
-        <!-- Subtítulo -->
-        <TextBlock Grid.Row="1" Text="Pagos realizados por membresía" FontSize="18" FontWeight="Light"
-                  Foreground="Black" Margin="0,20,0,10"/>
-        <!-- Contenido Scrollable -->
-       <!-- Reporte de Membresías Activas -->
-       <ScrollViewer Grid.Row="2" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
-           <ItemsControl ItemsSource="{Binding ReporteMembresiasActivas}">
-               <ItemsControl.ItemsPanel>
-                   <ItemsPanelTemplate>
-                        <WrapPanel Orientation="Horizontal" HorizontalAlignment="Center" ItemWidth="200" ItemHeight="140"/>
-                   </ItemsPanelTemplate>
-               </ItemsControl.ItemsPanel>
-
-               <ItemsControl.ItemTemplate>
-                   <DataTemplate>
-                       <Border BorderBrush="#DDD" BorderThickness="1" Background="White" CornerRadius="8" Margin="10" Width="200" Padding="10">
-                           <StackPanel>
-                                <TextBlock Text="{Binding NombreMembresia}" FontWeight="Bold" FontSize="16" Foreground="#465C2E" Margin="0,0,0,5"/>
-                               <TextBlock Text="Usuarios:" FontWeight="SemiBold"/>
-                               <TextBlock Text="{Binding TotalUsuarios}" FontSize="14"/>
-                               <TextBlock Text="Esperado:" FontWeight="SemiBold"/>
-                               <TextBlock Text="{Binding TotalEsperado, StringFormat=C}" FontSize="14"/>
-                           </StackPanel>
-                       </Border>
-                   </DataTemplate>
-               </ItemsControl.ItemTemplate>
-           </ItemsControl>
-       </ScrollViewer>
-        <!-- Filtros de Fechas -->
-        <Grid Grid.Row="4" Margin="0,20,0,0">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*"/>
-                <ColumnDefinition Width="*"/>
-            </Grid.ColumnDefinitions>
-
-            <!-- Fecha de Inicio -->
-            <StackPanel Grid.Column="0" Orientation="Vertical" Margin="0,0,10,0">
-                <TextBlock Text="Fecha de Inicio:" FontSize="12"/>
-                <DatePicker x:Name="datePickerInicio" SelectedDateChanged="DatePicker_SelectedDateChanged"/>
-            </StackPanel>
-
-            <!-- Fecha de Fin -->
-            <StackPanel Grid.Column="1" Orientation="Vertical" Margin="10,0,0,0">
-                <TextBlock Text="Fecha de Fin:" FontSize="12"/>
-                <DatePicker x:Name="datePickerFin" SelectedDateChanged="DatePicker_SelectedDateChanged" />
-            </StackPanel>
-        </Grid>
-        <!-- Subtítulo -->
-        <TextBlock Grid.Row="3" Text="Pagos filtrados por fecha" FontSize="18" FontWeight="Light"
-           Foreground="Black" Margin="0,20,0,10"  />
-        <!-- Reporte de Pagos por Rango de Fecha -->
-        <ScrollViewer Grid.Row="5" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled" >
-           <ItemsControl ItemsSource="{Binding ReporteMembresiasFiltradas}" Height="auto" >
-               <ItemsControl.ItemsPanel>
-                   <ItemsPanelTemplate>
-                       <WrapPanel Orientation="Horizontal" VerticalAlignment="Top" HorizontalAlignment="Center" ItemWidth="200" ItemHeight="150"/>
-                   </ItemsPanelTemplate>
-               </ItemsControl.ItemsPanel>
-
-               <ItemsControl.ItemTemplate>
-                   <DataTemplate>
-                       <Border BorderBrush="#DDD" BorderThickness="1" Background="White" CornerRadius="8" Margin="10" Width="200" Padding="10" >
-                           <StackPanel>
-                                <TextBlock Text="{Binding NombreMembresia2}" FontWeight="Bold" FontSize="16" Foreground="#465C2E" Margin="0,0,0,5"/>
-                               
-                               <TextBlock Text="Total Pagado:" FontWeight="SemiBold"/>
-                               <TextBlock Text="{Binding Monto, StringFormat=C}" FontSize="14"/>
-                               <TextBlock Text="{Binding DataContext.FechaInicio, RelativeSource={RelativeSource AncestorType=UserControl}, StringFormat='{}{0:dd/MM/yyyy}'}" Margin="0,0,10,0"/>
-                               <TextBlock Text="{Binding DataContext.FechaFin, RelativeSource={RelativeSource AncestorType=UserControl}, StringFormat='{}{0:dd/MM/yyyy}'}"/>
-                           </StackPanel>
-                       </Border>
-                   </DataTemplate>
-               </ItemsControl.ItemTemplate>
-           </ItemsControl>
-       </ScrollViewer>
-        <StackPanel Grid.Row="6" Orientation="Horizontal" Margin="10,0,0,0">
-            <TextBlock Text="Pagos de visitas " FontSize="18" FontWeight="DemiBold" Foreground="Black"/>
-            <TextBlock x:Name="txtTotalPagadoVisitas" Text="$" FontSize="18" FontWeight="DemiBold" Foreground="#465C2E"/>
+        <StackPanel>
+            <Grid>
+                <TextBlock Text="Pagos" Style="{StaticResource PageTitle}"/>
+                <Border HorizontalAlignment="Right" Background="#F2F5EE" CornerRadius="8" Padding="3">
+                    <StackPanel Orientation="Horizontal">
+                        <RadioButton x:Name="Hoy" Content="Hoy" Style="{StaticResource Periodo}" Click="Periodo_Click"/>
+                        <RadioButton x:Name="Semana" Content="Esta semana" Style="{StaticResource Periodo}" Click="Periodo_Click"/>
+                        <RadioButton x:Name="Mes" Content="Este mes" Style="{StaticResource Periodo}" Click="Periodo_Click"/>
+                    </StackPanel>
+                </Border>
+            </Grid>
+            <DockPanel Margin="0,12,0,0">
+                <StackPanel Width="146">
+                    <TextBlock Text="Desde" Margin="0,0,0,4"/>
+                    <DatePicker x:Name="Desde" AutomationProperties.Name="Desde" Height="32"
+                                SelectedDateChanged="Fechas_Changed" DateValidationError="Fecha_Error"/>
+                </StackPanel>
+                <StackPanel Width="146" Margin="12,0">
+                    <TextBlock Text="Hasta" Margin="0,0,0,4"/>
+                    <DatePicker x:Name="Hasta" AutomationProperties.Name="Hasta" Height="32"
+                                SelectedDateChanged="Fechas_Changed" DateValidationError="Fecha_Error"/>
+                </StackPanel>
+                <Button Style="{StaticResource PrimaryAction}" Content="Cargar datos" Height="32" VerticalAlignment="Bottom"
+                        Click="Cargar_Click"/>
+                <TextBlock x:Name="PeriodoAplicado" Foreground="#53634E" HorizontalAlignment="Right"
+                           VerticalAlignment="Bottom" Margin="10,0,0,7" TextWrapping="Wrap"/>
+            </DockPanel>
+            <TextBlock x:Name="ErrorPeriodo" Foreground="#A23224" TextWrapping="Wrap" Visibility="Collapsed" Margin="0,6,0,0"/>
         </StackPanel>
-        <StackPanel Grid.Row="6" Orientation="Horizontal" Margin="300,0,0,0">
-            <TextBlock Text="Total de visitas  " FontSize="18" FontWeight="DemiBold" Foreground="Black"/>
-            <TextBlock x:Name="txtTotalVisitas" Text="..." FontSize="18" FontWeight="DemiBold" Foreground="#465C2E"/>
+        <UniformGrid Grid.Row="1" Rows="1" Columns="4" Margin="-5,14,-5,15">
+            <ContentControl Style="{StaticResource ReportMetric}" x:Name="TotalCobrado" Tag="Total cobrado" Background="#465C2E" Foreground="White"/>
+            <ContentControl Style="{StaticResource ReportMetric}" x:Name="TotalPlanes" Tag="Membresías"/>
+            <ContentControl Style="{StaticResource ReportMetric}" x:Name="TotalVisitas" Tag="Visitas"/>
+            <ContentControl Style="{StaticResource ReportMetric}" x:Name="CantidadVisitas" Tag="N.º de visitas"/>
+        </UniformGrid>
+        <StackPanel Grid.Row="2" Margin="0,0,0,15">
+            <ProgressBar x:Name="Distribucion" AutomationProperties.Name="Porcentaje de cobros de membresías"
+                         Maximum="1" Height="9" Foreground="#465C2E" Background="#C29349" BorderThickness="0"/>
+            <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                <Ellipse Fill="#465C2E" Width="9" Height="9"/>
+                <TextBlock x:Name="LeyendaPlanes" Margin="6,0,20,0"/>
+                <Ellipse x:Name="PuntoVisitas" Fill="#C29349" Width="9" Height="9"/>
+                <TextBlock x:Name="LeyendaVisitas" Margin="6,0,0,0"/>
+            </StackPanel>
         </StackPanel>
-
+        <Border Grid.Row="3" Style="{StaticResource ReportPanel}" Padding="4">
+            <DockPanel>
+                <Grid DockPanel.Dock="Top" Margin="10,10,10,14">
+                    <TextBlock Text="Desglose por membresía" Style="{StaticResource ReportHeading}"/>
+                    <TextBlock Text="Socios e importe esperado al día de hoy" HorizontalAlignment="Right"
+                               VerticalAlignment="Center" Foreground="#636E61" FontSize="12"/>
+                </Grid>
+                <Border DockPanel.Dock="Bottom" Background="#F3F6F0" Padding="10,11" CornerRadius="0,0,9,9">
+                    <TextBlock x:Name="Resumen" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                </Border>
+                <Grid>
+                    <DataGrid x:Name="Desglose" Style="{StaticResource RecordsTable}" RowHeight="41">
+                        <DataGrid.Columns>
+                            <DataGridTextColumn Header="Plan" Binding="{Binding Nombre}" Width="*" MinWidth="140"
+                                                ElementStyle="{StaticResource NameText}"/>
+                            <DataGridTextColumn Header="Socios activos" Binding="{Binding Socios}" Width="120"
+                                                HeaderStyle="{StaticResource PriceHeader}" ElementStyle="{StaticResource PriceText}"/>
+                            <DataGridTextColumn Header="Esperado actual" Binding="{Binding Esperado, StringFormat=C2}" Width="142"
+                                                HeaderStyle="{StaticResource PriceHeader}" ElementStyle="{StaticResource PriceText}"/>
+                            <DataGridTextColumn Header="Cobrado en el periodo" Binding="{Binding Cobrado, StringFormat=C2}" Width="166"
+                                                HeaderStyle="{StaticResource PriceHeader}" ElementStyle="{StaticResource PriceText}"/>
+                            <DataGridTemplateColumn Header="% de cobros de planes" SortMemberPath="Participacion" Width="166"
+                                                    HeaderStyle="{StaticResource PriceHeader}">
+                                <DataGridTemplateColumn.CellTemplate>
+                                    <DataTemplate>
+                                        <DockPanel>
+                                            <TextBlock DockPanel.Dock="Right" Width="68" TextAlignment="Right"
+                                                       Text="{Binding Participacion, StringFormat=P1, TargetNullValue=—}"/>
+                                            <ProgressBar Maximum="1" Value="{Binding Participacion, Mode=OneWay, TargetNullValue=0}"
+                                                         Height="6" Background="#EAF0E5" Foreground="#78955C" BorderThickness="0"/>
+                                        </DockPanel>
+                                    </DataTemplate>
+                                </DataGridTemplateColumn.CellTemplate>
+                            </DataGridTemplateColumn>
+                        </DataGrid.Columns>
+                    </DataGrid>
+                    <TextBlock x:Name="SinPlanes" Text="Sin planes para mostrar." HorizontalAlignment="Center"
+                               VerticalAlignment="Center" Visibility="Collapsed"/>
+                </Grid>
+            </DockPanel>
+        </Border>
     </Grid>
 </UserControl>

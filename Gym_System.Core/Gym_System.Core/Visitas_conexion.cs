@@ -19,6 +19,7 @@ namespace Gym_System.Core
                 throw new InvalidOperationException("No se encontró la cadena de conexión 'GymDbConnection' en la configuración.");
             }
 
+            ValidadorConexionSql.ExigirCifradoSiEsRed(settings.ConnectionString);
             connectionString = settings.ConnectionString;
         }
 
@@ -40,6 +41,7 @@ namespace Gym_System.Core
                 throw new ArgumentException("La cadena de conexión no puede estar vacía.", nameof(customConnectionString));
             }
 
+            ValidadorConexionSql.ExigirCifradoSiEsRed(customConnectionString);
             connectionString = customConnectionString;
             this.configurarConexion = configurarConexion;
         }

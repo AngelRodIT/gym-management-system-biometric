@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Windows;
 using System.Windows.Input;
+using System.Windows.Controls;
 using System.Windows.Threading;
 using Gym_System.Core;
 using Sistema_Gimnasio.Seguridad;
@@ -13,6 +14,7 @@ namespace Sistema_Gimnasio
         private readonly MonitorInactividad _monitorInactividad;
         private SistemaAcceso _ventanaAcceso;
         private bool _bloqueoEnCurso;
+        private Button _botonActivo;
 
         public MainWindow()
         {
@@ -51,17 +53,27 @@ namespace Sistema_Gimnasio
             auditoriaButton.Visibility = puedeVerAuditoria ? Visibility.Visible : Visibility.Collapsed;
         }
 
+        private void MostrarVista(Button boton, UserControl vista)
+        {
+            if (_botonActivo != null)
+                _botonActivo.Tag = null;
+
+            _botonActivo = boton;
+            _botonActivo.Tag = "Active";
+            MainContent.Content = vista;
+        }
+
         private void CargarVistaInicial()
         {
             try
             {
                 if (Autorizacion.TienePermisoActual(PermisoOperacion.VerReportesIngresos))
                 {
-                    MainContent.Content = new InicioView();
+                    MostrarVista(InicioButton, new InicioView());
                 }
                 else
                 {
-                    MainContent.Content = new MiembrosView();
+                    MostrarVista(miembrosButton, new MiembrosView());
                 }
             }
             catch (AutorizacionException ex)
@@ -72,9 +84,10 @@ namespace Sistema_Gimnasio
 
         private void MonitorInactividad_InactividadDetectada(object sender, EventArgs e)
         {
+            // Mismo flujo para inactividad, rechazo de la renovación en el servidor o tope de 12 h (#31/#39).
             BloquearPorInactividadOCambio(
                 porInactividad: true,
-                mensajeBloqueo: "La sesión se bloqueó automáticamente tras 10 minutos de inactividad.");
+                mensajeBloqueo: SesionOperador.MotivoFinSesion ?? SesionOperador.MotivoFinInactividad);
         }
 
         private void BloquearPorInactividadOCambio(bool porInactividad, string mensajeBloqueo)
@@ -266,7 +279,7 @@ namespace Sistema_Gimnasio
         {
             EjecutarConPermiso(PermisoOperacion.VerReportesIngresos, "Ver tablero de ingresos", () =>
             {
-                MainContent.Content = new InicioView();
+                MostrarVista(InicioButton, new InicioView());
             });
         }
 
@@ -274,15 +287,20 @@ namespace Sistema_Gimnasio
         {
             EjecutarConPermiso(PermisoOperacion.VerSocios, "Ver socios", () =>
             {
-                MainContent.Content = new MiembrosView();
+                MostrarVista(miembrosButton, new MiembrosView());
             });
         }
 
         private void pagosButton_Click(object sender, RoutedEventArgs e)
         {
+            AbrirPagos();
+        }
+
+        internal void AbrirPagos()
+        {
             EjecutarConPermiso(PermisoOperacion.VerReportesIngresos, "Ver reportes de ingresos", () =>
             {
-                MainContent.Content = new PagosView();
+                MostrarVista(pagosButton, new PagosView());
             });
         }
 
@@ -290,7 +308,7 @@ namespace Sistema_Gimnasio
         {
             EjecutarConPermiso(PermisoOperacion.VerCatalogoPlanes, "Administrar planes de membresía", () =>
             {
-                MainContent.Content = new MembresiasView();
+                MostrarVista(membresiasButton, new MembresiasView());
             });
         }
 
@@ -298,7 +316,7 @@ namespace Sistema_Gimnasio
         {
             EjecutarConPermiso(PermisoOperacion.VerVisitas, "Ver y cobrar visitas", () =>
             {
-                MainContent.Content = new VisitasView();
+                MostrarVista(visitasButton, new VisitasView());
             });
         }
 
