@@ -81,36 +81,36 @@ namespace Sistema_Gimnasio
                 doc.Blocks.Add(bannerReimpresion);
             }
 
-            Table tabla = new Table
+            // Bloques apilados etiqueta/valor en lugar de una tabla de dos columnas: en
+            // FlowDocumentScrollViewer la tabla con columna fija + 1* llegó a repartir casi
+            // todo el ancho a la etiqueta y dejar el valor en una franja de un carácter por
+            // línea. Cada campo ocupa ahora el ancho completo de la columna, así que folio,
+            // fecha y referencias largas siguen legibles tanto en la vista (430) como en el
+            // ancho imprimible de cualquier impresora, incluidas las térmicas angostas.
+            Section campos = new Section
             {
-                CellSpacing = 0,
                 Margin = new Thickness(0, 4, 0, 10)
             };
-            tabla.Columns.Add(new TableColumn { Width = new GridLength(130) });
-            tabla.Columns.Add(new TableColumn { Width = new GridLength(1, GridUnitType.Star) });
-
-            TableRowGroup grupo = new TableRowGroup();
-            tabla.RowGroups.Add(grupo);
 
             string socioTexto = comprobante.IdMiembro.HasValue
                 ? string.Format(CultureInfo.CurrentCulture, "{0} (ID #{1})", comprobante.NombreSocio, comprobante.IdMiembro.Value)
                 : comprobante.NombreSocio;
 
-            AgregarFila(grupo, "Folio:", comprobante.Folio, resaltarValor: true);
-            AgregarFila(grupo, "Fecha:", comprobante.Fecha.ToString("dd/MM/yyyy HH:mm", CultureInfo.CurrentCulture));
-            AgregarFila(grupo, "Socio:", socioTexto);
-            AgregarFila(grupo, "Concepto:", comprobante.Concepto);
-            AgregarFila(grupo, "Vigencia:", comprobante.VigenciaVisible);
-            AgregarFila(grupo, "Medio de pago:", comprobante.MedioPagoVisible, resaltarValor: true);
-            AgregarFila(grupo, "Monto:", comprobante.Monto.ToString("C", CultureInfo.CurrentCulture), resaltarValor: true);
-            AgregarFila(grupo, "Operador:", comprobante.OperadorVisible);
-            AgregarFila(
-                grupo,
+            AgregarCampo(campos, "Folio:", comprobante.Folio, resaltarValor: true);
+            AgregarCampo(campos, "Fecha:", comprobante.Fecha.ToString("dd/MM/yyyy HH:mm", CultureInfo.CurrentCulture));
+            AgregarCampo(campos, "Socio:", socioTexto);
+            AgregarCampo(campos, "Concepto:", comprobante.Concepto);
+            AgregarCampo(campos, "Vigencia:", comprobante.VigenciaVisible);
+            AgregarCampo(campos, "Medio de pago:", comprobante.MedioPagoVisible, resaltarValor: true);
+            AgregarCampo(campos, "Monto:", comprobante.Monto.ToString("C", CultureInfo.CurrentCulture), resaltarValor: true);
+            AgregarCampo(campos, "Operador:", comprobante.OperadorVisible);
+            AgregarCampo(
+                campos,
                 "Referencia:",
                 string.IsNullOrWhiteSpace(comprobante.ReferenciaOperacion) ? "N/D" : comprobante.ReferenciaOperacion,
                 valorChico: true);
 
-            doc.Blocks.Add(tabla);
+            doc.Blocks.Add(campos);
 
             Paragraph pie = new Paragraph
             {
@@ -153,42 +153,39 @@ namespace Sistema_Gimnasio
             return true;
         }
 
-        private static void AgregarFila(
-            TableRowGroup grupo,
+        private static void AgregarCampo(
+            Section campos,
             string etiqueta,
             string valor,
             bool resaltarValor = false,
             bool valorChico = false)
         {
-            TableRow fila = new TableRow();
-
-            TableCell celdaEtiqueta = new TableCell(new Paragraph(new Run(etiqueta))
+            Paragraph campo = new Paragraph
             {
-                FontWeight = FontWeights.SemiBold,
-                Foreground = new SolidColorBrush(Color.FromRgb(55, 65, 81)),
-                Margin = new Thickness(0, 4, 8, 4)
-            })
-            {
+                Margin = new Thickness(0),
+                Padding = new Thickness(0, 4, 0, 5),
                 BorderBrush = new SolidColorBrush(Color.FromRgb(229, 231, 235)),
-                BorderThickness = new Thickness(0, 0, 0, 1)
+                BorderThickness = new Thickness(0, 0, 0, 1),
+                KeepTogether = true
             };
 
-            Paragraph pValor = new Paragraph(new Run(valor ?? string.Empty))
+            campo.Inlines.Add(new Run(etiqueta)
+            {
+                FontSize = 10.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = new SolidColorBrush(Color.FromRgb(55, 65, 81))
+            });
+            campo.Inlines.Add(new LineBreak());
+            // Un Run dentro de un Paragraph usa el ancho completo de la columna y, si un
+            // token no cabe (p. ej. una referencia sin espacios), WPF lo parte por carácter.
+            campo.Inlines.Add(new Run(valor ?? string.Empty)
             {
                 FontWeight = resaltarValor ? FontWeights.Bold : FontWeights.Normal,
                 FontSize = valorChico ? 10 : (resaltarValor ? 13 : 12),
-                Margin = new Thickness(0, 4, 0, 4)
-            };
+                Foreground = Brushes.Black
+            });
 
-            TableCell celdaValor = new TableCell(pValor)
-            {
-                BorderBrush = new SolidColorBrush(Color.FromRgb(229, 231, 235)),
-                BorderThickness = new Thickness(0, 0, 0, 1)
-            };
-
-            fila.Cells.Add(celdaEtiqueta);
-            fila.Cells.Add(celdaValor);
-            grupo.Rows.Add(fila);
+            campos.Blocks.Add(campo);
         }
     }
 }
