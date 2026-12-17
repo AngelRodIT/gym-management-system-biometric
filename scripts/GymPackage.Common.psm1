@@ -1030,6 +1030,52 @@ function Test-GymIsRemoteSqlInstance {
     return $true
 }
 
+# Lectores privados de identidad (no exportados: Export-ModuleMember solo publica *-Gym*). Devuelven family_guid y
+# database_guid en minúsculas, o cadenas vacías si sys.database_recovery_status da NULL o no hay fila.
+function Read-RecoveryIdentityRow {
+    param([Parameter(Mandatory = $true)][System.Data.SqlClient.SqlCommand]$Command)
+    $familyGuid = ""; $databaseGuid = ""
+    $r = $Command.ExecuteReader()
+    try {
+        if ($r.Read()) {
+            if (-not $r.IsDBNull(0)) { $familyGuid = ([string]$r["FamilyGuid"]).ToLowerInvariant() }
+            if (-not $r.IsDBNull(1)) { $databaseGuid = ([string]$r["DatabaseGuid"]).ToLowerInvariant() }
+        }
+    } finally { $r.Close() }
+    return [PSCustomObject]@{ FamilyGuid = $familyGuid; DatabaseGuid = $databaseGuid }
+}
+
+function Read-RecoveryIdentityFromMaster {
+    # Lectura desde master, sin abrir la base: da NULL si la base está cerrada por AUTO_CLOSE.
+    param(
+        [Parameter(Mandatory = $true)][System.Data.SqlClient.SqlConnection]$Connection,
+        [Parameter(Mandatory = $true)][string]$Database
+    )
+    $cmd = $Connection.CreateCommand()
+    $cmd.CommandTimeout = 30
+    $cmd.CommandText = "SELECT CAST(rs.family_guid AS NVARCHAR(64)) AS FamilyGuid, CAST(rs.database_guid AS NVARCHAR(64)) AS DatabaseGuid FROM sys.database_recovery_status rs WHERE rs.database_id = DB_ID(@DbName);"
+    [void]$cmd.Parameters.Add("@DbName", [System.Data.SqlDbType]::NVarChar, 128)
+    $cmd.Parameters["@DbName"].Value = $Database
+    return Read-RecoveryIdentityRow -Command $cmd
+}
+
+function Read-RecoveryIdentityInDatabase {
+    # Lectura de respaldo DENTRO del contexto de la base ([db].sys.sp_executesql con DB_ID()), lo que la abre si estaba cerrada.
+    param(
+        [Parameter(Mandatory = $true)][System.Data.SqlClient.SqlConnection]$Connection,
+        [Parameter(Mandatory = $true)][string]$Database
+    )
+    $cmd = $Connection.CreateCommand()
+    $cmd.CommandTimeout = 30
+    $cmd.CommandText = @"
+DECLARE @proc NVARCHAR(400) = QUOTENAME(@DbName) + N'.sys.sp_executesql';
+EXEC @proc N'SELECT CAST(rs.family_guid AS NVARCHAR(64)) AS FamilyGuid, CAST(rs.database_guid AS NVARCHAR(64)) AS DatabaseGuid FROM sys.database_recovery_status rs WHERE rs.database_id = DB_ID();';
+"@
+    [void]$cmd.Parameters.Add("@DbName", [System.Data.SqlDbType]::NVarChar, 128)
+    $cmd.Parameters["@DbName"].Value = $Database
+    return Read-RecoveryIdentityRow -Command $cmd
+}
+
 function Get-GymSqlInstanceInfo {
     <#
     .SYNOPSIS
@@ -1077,18 +1123,8 @@ SELECT CAST(@@SERVERNAME AS NVARCHAR(256)) AS ServerName,
         $familyGuid = ""; $databaseGuid = ""; $identityError = ""; $serviceError = ""
         if ($dbExists) {
             try {
-                $cmd2 = $conn.CreateCommand()
-                $cmd2.CommandTimeout = 30
-                $cmd2.CommandText = "SELECT CAST(rs.family_guid AS NVARCHAR(64)) AS FamilyGuid, CAST(rs.database_guid AS NVARCHAR(64)) AS DatabaseGuid FROM sys.database_recovery_status rs WHERE rs.database_id = DB_ID(@DbName);"
-                [void]$cmd2.Parameters.Add("@DbName", [System.Data.SqlDbType]::NVarChar, 128)
-                $cmd2.Parameters["@DbName"].Value = $Database
-                $r2 = $cmd2.ExecuteReader()
-                try {
-                    if ($r2.Read()) {
-                        if (-not $r2.IsDBNull(0)) { $familyGuid = ([string]$r2["FamilyGuid"]).ToLowerInvariant() }
-                        if (-not $r2.IsDBNull(1)) { $databaseGuid = ([string]$r2["DatabaseGuid"]).ToLowerInvariant() }
-                    }
-                } finally { $r2.Close() }
+                $id = Read-RecoveryIdentityFromMaster -Connection $conn -Database $Database
+                $familyGuid = $id.FamilyGuid; $databaseGuid = $id.DatabaseGuid
             } catch {
                 $identityError = $_.Exception.Message
             }
@@ -1098,21 +1134,9 @@ SELECT CAST(@@SERVERNAME AS NVARCHAR(256)) AS ServerName,
                 # abre) para no tomar una base sana por «identidad desconocida». Si no se puede entrar (SINGLE_USER ocupada,
                 # permisos), se conserva el resultado anterior y el error queda en IdentityError.
                 try {
-                    $cmd2b = $conn.CreateCommand()
-                    $cmd2b.CommandTimeout = 30
-                    $cmd2b.CommandText = @"
-DECLARE @proc NVARCHAR(400) = QUOTENAME(@DbName) + N'.sys.sp_executesql';
-EXEC @proc N'SELECT CAST(rs.family_guid AS NVARCHAR(64)) AS FamilyGuid, CAST(rs.database_guid AS NVARCHAR(64)) AS DatabaseGuid FROM sys.database_recovery_status rs WHERE rs.database_id = DB_ID();';
-"@
-                    [void]$cmd2b.Parameters.Add("@DbName", [System.Data.SqlDbType]::NVarChar, 128)
-                    $cmd2b.Parameters["@DbName"].Value = $Database
-                    $r2b = $cmd2b.ExecuteReader()
-                    try {
-                        if ($r2b.Read()) {
-                            if (-not $r2b.IsDBNull(0)) { $familyGuid = ([string]$r2b["FamilyGuid"]).ToLowerInvariant() }
-                            if (-not $r2b.IsDBNull(1)) { $databaseGuid = ([string]$r2b["DatabaseGuid"]).ToLowerInvariant() }
-                        }
-                    } finally { $r2b.Close() }
+                    $id = Read-RecoveryIdentityInDatabase -Connection $conn -Database $Database
+                    if (-not [string]::IsNullOrWhiteSpace($id.FamilyGuid)) { $familyGuid = $id.FamilyGuid }
+                    if (-not [string]::IsNullOrWhiteSpace($id.DatabaseGuid)) { $databaseGuid = $id.DatabaseGuid }
                 } catch {
                     $identityError = (@($identityError, $_.Exception.Message) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) -join " | "
                 }
