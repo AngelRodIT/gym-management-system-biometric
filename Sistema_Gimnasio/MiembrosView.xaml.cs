@@ -46,6 +46,14 @@ namespace Sistema_Gimnasio.Views
             txtSearch.Focus();
         }
 
+        /// <summary>Muestra solo los socios que vencen pronto (enlace "Ver todos" del tablero).</summary>
+        public void MostrarVencenPronto()
+        {
+            chipVencen.IsChecked = true;
+            _filtroEstado = "vencen";
+            AplicarFiltros();
+        }
+
         /// <summary>Atajo "Nuevo miembro" del shell: abre el mismo alta de siempre (WinForms).</summary>
         public void IniciarAlta()
         {

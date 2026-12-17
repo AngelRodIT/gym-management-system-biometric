@@ -291,6 +291,19 @@ namespace Sistema_Gimnasio
             });
         }
 
+        /// <summary>Abre Miembros (con permiso) y aplica búsqueda, filtro "vencen pronto" o prepara el cobro.</summary>
+        internal void AbrirMiembros(string busqueda, bool vencenPronto, bool prepararCobro)
+        {
+            EjecutarConPermiso(PermisoOperacion.VerSocios, "Ver socios", () =>
+            {
+                MiembrosView vista = new MiembrosView();
+                MostrarVista(miembrosButton, vista);
+                if (!string.IsNullOrWhiteSpace(busqueda)) vista.AplicarBusqueda(busqueda);
+                if (vencenPronto) vista.MostrarVencenPronto();
+                if (prepararCobro) vista.PrepararCobro();
+            });
+        }
+
         private void pagosButton_Click(object sender, RoutedEventArgs e)
         {
             AbrirPagos();
