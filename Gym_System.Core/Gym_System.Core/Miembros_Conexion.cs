@@ -2073,6 +2073,77 @@ namespace Gym_System.Core
             return dt;
         }
 
+        /// <summary>
+        /// Identificadores de socios sin plantilla de huella registrada (solo lectura; no transfiere la plantilla).
+        /// Alimenta el filtro "Sin huella" de la lista de miembros.
+        /// </summary>
+        public HashSet<long> ObtenerIdsSociosSinHuella()
+        {
+            Autorizacion.Exigir(PermisoOperacion.VerSocios, "Consultar socios sin huella");
+
+            HashSet<long> ids = new HashSet<long>();
+
+            using (SqlConnection connection = new SqlConnection(connectionString))
+            {
+                connection.Open();
+
+                using (SqlCommand cmd = new SqlCommand(
+                    "SELECT id FROM Miembros WHERE huella IS NULL OR LEN(huella) = 0", connection))
+                using (SqlDataReader reader = cmd.ExecuteReader())
+                {
+                    while (reader.Read())
+                    {
+                        ids.Add(Convert.ToInt64(reader["id"]));
+                    }
+                }
+            }
+
+            return ids;
+        }
+
+        /// <summary>
+        /// Socios cuyo vencimiento cae entre (hoy - diasPasados) y (hoy + diasFuturos), ambos inclusivos.
+        /// Solo lectura y parametrizada; la usa el tablero de inicio ("Vencen esta semana").
+        /// </summary>
+        public DataTable ObtenerSociosPorVencer(DateTime hoy, int diasPasados, int diasFuturos)
+        {
+            Autorizacion.Exigir(PermisoOperacion.VerSocios, "Consultar socios por vencer");
+
+            DataTable dt = new DataTable();
+            DateTime desde = hoy.Date.AddDays(-Math.Abs(diasPasados));
+            DateTime hastaExclusivo = hoy.Date.AddDays(Math.Abs(diasFuturos) + 1);
+
+            using (SqlConnection connection = new SqlConnection(connectionString))
+            {
+                connection.Open();
+
+                const string query = @"
+                    SELECT
+                        m.id,
+                        m.nombre,
+                        m.fechaFin,
+                        me.nombre AS NombreMembresia,
+                        me.precio AS PrecioMembresia
+                    FROM Miembros m
+                    LEFT JOIN Membresias me ON m.idMembresia = me.id
+                    WHERE m.fechaFin >= @Desde AND m.fechaFin < @HastaExclusivo
+                    ORDER BY m.fechaFin ASC, m.id ASC";
+
+                using (SqlCommand cmd = new SqlCommand(query, connection))
+                {
+                    cmd.Parameters.Add("@Desde", SqlDbType.DateTime).Value = desde;
+                    cmd.Parameters.Add("@HastaExclusivo", SqlDbType.DateTime).Value = hastaExclusivo;
+
+                    using (SqlDataAdapter adapter = new SqlDataAdapter(cmd))
+                    {
+                        adapter.Fill(dt);
+                    }
+                }
+            }
+
+            return dt;
+        }
+
         public DataTable ObtenerUsuarioPorId(long idUsuario)
         {
             Autorizacion.Exigir(PermisoOperacion.VerSocios, "Consultar detalle de socio");

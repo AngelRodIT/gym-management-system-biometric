@@ -715,5 +715,146 @@ namespace Gym_System.Core
 
             return lista;
         }
+
+        // 13. Total de ingresos (pagos + visitas) en el rango de fechas inclusivo; sirve para comparar periodos.
+        public decimal ObtenerTotalIngresosRango(DateTime fechaInicio, DateTime fechaFin)
+        {
+            Autorizacion.Exigir(PermisoOperacion.VerReportesIngresos, "Consultar ingresos de un rango de fechas");
+
+            decimal total = 0m;
+            var rango = ReportesPeriodoCalculador.CalcularRangoFechaInclusivo(fechaInicio, fechaFin);
+
+            using (SqlConnection conn = new SqlConnection(connectionString))
+            {
+                conn.Open();
+                using (SqlCommand cmd = new SqlCommand(@"
+                    SELECT
+                        CAST(
+                            CAST(ISNULL((SELECT SUM(Monto) FROM Pagos WHERE Fecha >= @FechaInicio AND Fecha < @FinExclusivo), 0) AS DECIMAL(18, 2)) +
+                            CAST(ISNULL((SELECT SUM(Precio) FROM Visitas WHERE Fecha >= @FechaInicio AND Fecha < @FinExclusivo), 0) AS DECIMAL(18, 2))
+                        AS DECIMAL(18, 2)) AS Total;
+                ", conn))
+                {
+                    cmd.Parameters.Add("@FechaInicio", SqlDbType.DateTime).Value = rango.Inicio;
+                    cmd.Parameters.Add("@FinExclusivo", SqlDbType.DateTime).Value = rango.FinExclusivo;
+
+                    object result = cmd.ExecuteScalar();
+                    if (result != null && result != DBNull.Value)
+                    {
+                        total = Convert.ToDecimal(result);
+                    }
+                }
+            }
+
+            return total;
+        }
+
+        // 14. Pagos de membresía del periodo con el nombre del socio (conserva planes retirados y socios eliminados)
+        public List<PagoPeriodo> ObtenerPagosDelPeriodo(DateTime fechaInicio, DateTime fechaFin)
+        {
+            Autorizacion.Exigir(PermisoOperacion.VerReportesIngresos, "Consultar pagos del periodo");
+
+            List<PagoPeriodo> lista = new List<PagoPeriodo>();
+            var rango = ReportesPeriodoCalculador.CalcularRangoFechaInclusivo(fechaInicio, fechaFin);
+
+            using (SqlConnection conn = new SqlConnection(connectionString))
+            {
+                conn.Open();
+                using (SqlCommand cmd = new SqlCommand(@"
+                    SELECT
+                        p.id AS IdPago,
+                        p.IdMembresia,
+                        COALESCE(mi.nombre, p.NombreSocioHistorico, N'Socio desconocido') AS NombreSocio,
+                        COALESCE(p.NombrePlanHistorico, me.nombre, N'Sin Membresía') AS NombreMembresia,
+                        p.Monto,
+                        p.Fecha
+                    FROM Pagos p
+                    LEFT JOIN Miembros mi ON p.IdMiembro = mi.id
+                    LEFT JOIN Membresias me ON p.IdMembresia = me.id
+                    WHERE p.Fecha >= @FechaInicio AND p.Fecha < @FinExclusivo
+                    ORDER BY p.Fecha DESC, p.id DESC
+                ", conn))
+                {
+                    cmd.Parameters.Add("@FechaInicio", SqlDbType.DateTime).Value = rango.Inicio;
+                    cmd.Parameters.Add("@FinExclusivo", SqlDbType.DateTime).Value = rango.FinExclusivo;
+
+                    using (SqlDataReader reader = cmd.ExecuteReader())
+                    {
+                        while (reader.Read())
+                        {
+                            lista.Add(new PagoPeriodo
+                            {
+                                IdPago = Convert.ToInt64(reader["IdPago"]),
+                                IdMembresia = Convert.ToInt64(reader["IdMembresia"]),
+                                NombreSocio = reader["NombreSocio"].ToString(),
+                                NombreMembresia = reader["NombreMembresia"].ToString(),
+                                Monto = Convert.ToDecimal(reader["Monto"]),
+                                Fecha = Convert.ToDateTime(reader["Fecha"])
+                            });
+                        }
+                    }
+                }
+            }
+
+            return lista;
+        }
+
+        // 15. Movimientos recientes: pagos de membresía y visitas mezclados, del más reciente al más antiguo
+        public List<ActividadReciente> ObtenerActividadReciente(int maximo)
+        {
+            Autorizacion.Exigir(PermisoOperacion.VerReportesIngresos, "Consultar movimientos recientes");
+
+            List<ActividadReciente> lista = new List<ActividadReciente>();
+
+            using (SqlConnection conn = new SqlConnection(connectionString))
+            {
+                conn.Open();
+                using (SqlCommand cmd = new SqlCommand(@"
+                    SELECT TOP (@Maximo) EsVisita, Titulo, Detalle, Monto, Fecha
+                    FROM (
+                        SELECT
+                            CAST(0 AS BIT) AS EsVisita,
+                            COALESCE(mi.nombre, p.NombreSocioHistorico, N'Socio desconocido') AS Titulo,
+                            COALESCE(p.NombrePlanHistorico, me.nombre, N'Sin Membresía') AS Detalle,
+                            p.Monto AS Monto,
+                            p.Fecha AS Fecha,
+                            p.id AS Orden
+                        FROM Pagos p
+                        LEFT JOIN Miembros mi ON p.IdMiembro = mi.id
+                        LEFT JOIN Membresias me ON p.IdMembresia = me.id
+                        UNION ALL
+                        SELECT
+                            CAST(1 AS BIT),
+                            v.nombre,
+                            N'Pase de día',
+                            v.precio,
+                            v.fecha,
+                            v.id
+                        FROM Visitas v
+                    ) AS Movimientos
+                    ORDER BY Fecha DESC, Orden DESC
+                ", conn))
+                {
+                    cmd.Parameters.Add("@Maximo", SqlDbType.Int).Value = Math.Max(1, maximo);
+
+                    using (SqlDataReader reader = cmd.ExecuteReader())
+                    {
+                        while (reader.Read())
+                        {
+                            lista.Add(new ActividadReciente
+                            {
+                                EsVisita = Convert.ToBoolean(reader["EsVisita"]),
+                                Titulo = reader["Titulo"].ToString(),
+                                Detalle = reader["Detalle"].ToString(),
+                                Monto = Convert.ToDecimal(reader["Monto"]),
+                                Fecha = Convert.ToDateTime(reader["Fecha"])
+                            });
+                        }
+                    }
+                }
+            }
+
+            return lista;
+        }
     }
 }
