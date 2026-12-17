@@ -1,100 +1,56 @@
-﻿namespace BiometricApp
+using System.Drawing;
+using System.Windows.Forms;
+
+namespace BiometricApp
 {
     partial class frmDBEnrollment
     {
-        /// <summary>
-        /// Required designer variable.
-        /// </summary>
         private System.ComponentModel.IContainer components = null;
+        internal Label lblPlaceFinger;
+        internal PictureBox pbFingerprint;
 
-        /// <summary>
-        /// Clean up any resources being used.
-        /// </summary>
-        /// <param name="disposing">true if managed resources should be disposed; otherwise, false.</param>
-        
-
-        #region Windows Form Designer generated code
-
-        /// <summary>
-        /// Required method for Designer support - do not modify
-        /// the contents of this method with the code editor.
-        /// </summary>
         private void InitializeComponent()
         {
-            this.lblPlaceFinger = new System.Windows.Forms.Label();
-            this.cboReaders = new System.Windows.Forms.ComboBox();
-            this.lblSelectReader = new System.Windows.Forms.Label();
-            this.pbFingerprint = new System.Windows.Forms.PictureBox();
-            ((System.ComponentModel.ISupportInitialize)(this.pbFingerprint)).BeginInit();
-            this.SuspendLayout();
-            // 
-            // lblPlaceFinger
-            // 
-            this.lblPlaceFinger.Font = new System.Drawing.Font("Segoe UI", 7.8F, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Point, ((byte)(0)));
-            this.lblPlaceFinger.ForeColor = System.Drawing.Color.FromArgb(((int)(((byte)(154)))), ((int)(((byte)(136)))), ((int)(((byte)(90)))));
-            this.lblPlaceFinger.Location = new System.Drawing.Point(10, 301);
-            this.lblPlaceFinger.Margin = new System.Windows.Forms.Padding(4, 0, 4, 0);
-            this.lblPlaceFinger.Name = "lblPlaceFinger";
-            this.lblPlaceFinger.Size = new System.Drawing.Size(195, 23);
-            this.lblPlaceFinger.TabIndex = 8;
-            this.lblPlaceFinger.Text = "Verificación del lector:";
-            // 
-            // cboReaders
-            // 
-            this.cboReaders.Font = new System.Drawing.Font("Segoe UI", 7.8F, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, ((byte)(0)));
-            this.cboReaders.Location = new System.Drawing.Point(13, 328);
-            this.cboReaders.Margin = new System.Windows.Forms.Padding(4);
-            this.cboReaders.Name = "cboReaders";
-            this.cboReaders.Size = new System.Drawing.Size(211, 25);
-            this.cboReaders.TabIndex = 16;
-            // 
-            // lblSelectReader
-            // 
-            this.lblSelectReader.Font = new System.Drawing.Font("Segoe UI", 7.8F, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Point, ((byte)(0)));
-            this.lblSelectReader.ForeColor = System.Drawing.Color.FromArgb(((int)(((byte)(154)))), ((int)(((byte)(136)))), ((int)(((byte)(90)))));
-            this.lblSelectReader.Location = new System.Drawing.Point(20, 251);
-            this.lblSelectReader.Margin = new System.Windows.Forms.Padding(4, 0, 4, 0);
-            this.lblSelectReader.Name = "lblSelectReader";
-            this.lblSelectReader.Size = new System.Drawing.Size(161, 16);
-            this.lblSelectReader.TabIndex = 15;
-            this.lblSelectReader.Text = "Coloque un dedo cuatro veces.";
-            // 
-            // pbFingerprint
-            // 
-            this.pbFingerprint.Location = new System.Drawing.Point(23, 39);
-            this.pbFingerprint.Margin = new System.Windows.Forms.Padding(4);
-            this.pbFingerprint.Name = "pbFingerprint";
-            this.pbFingerprint.Size = new System.Drawing.Size(212, 208);
-            this.pbFingerprint.SizeMode = System.Windows.Forms.PictureBoxSizeMode.Zoom;
-            this.pbFingerprint.TabIndex = 9;
-            this.pbFingerprint.TabStop = false;
-            // 
-            // frmDBEnrollment
-            // 
-            this.AutoScaleDimensions = new System.Drawing.SizeF(8F, 16F);
-            this.AutoScaleMode = System.Windows.Forms.AutoScaleMode.Font;
-            this.BackColor = System.Drawing.Color.FromArgb(((int)(((byte)(29)))), ((int)(((byte)(39)))), ((int)(((byte)(28)))));
-            this.ClientSize = new System.Drawing.Size(265, 389);
-            this.Controls.Add(this.cboReaders);
-            this.Controls.Add(this.lblSelectReader);
-            this.Controls.Add(this.lblPlaceFinger);
-            this.Controls.Add(this.pbFingerprint);
-            this.ForeColor = System.Drawing.Color.Coral;
-            this.FormBorderStyle = System.Windows.Forms.FormBorderStyle.None;
-            this.Margin = new System.Windows.Forms.Padding(4);
-            this.Name = "frmDBEnrollment";
-            this.Text = "frmDBEnrollment";
-            this.FormClosing += new System.Windows.Forms.FormClosingEventHandler(this.frmDBEnrollment_FormClosing);
-            this.Load += new System.EventHandler(this.frmDBEnrollment_Load);
-            ((System.ComponentModel.ISupportInitialize)(this.pbFingerprint)).EndInit();
-            this.ResumeLayout(false);
-
+            SuspendLayout();
+            FormBorderStyle = FormBorderStyle.None;
+            AutoScaleMode = AutoScaleMode.Inherit;
+            ClientSize = new Size(325, 340);
+            Font = new Font("Segoe UI", 10);
+            BackColor = Color.White;
+            Text = "Registro de huella";
+            var lector = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3,
+                Padding = new Padding(8), AutoScroll = true
+            };
+            lector.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            lector.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            lector.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            lector.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            lector.Controls.Add(new Label
+            {
+                Text = "Vista previa del lector", AutoSize = true,
+                ForeColor = Color.FromArgb(32, 41, 31), Font = new Font(Font, FontStyle.Bold),
+                Margin = new Padding(0, 0, 0, 10)
+            }, 0, 0);
+            pbFingerprint = new PictureBox
+            {
+                Dock = DockStyle.Fill, SizeMode = PictureBoxSizeMode.Zoom,
+                BackColor = Color.FromArgb(243, 246, 240), Margin = Padding.Empty,
+                AccessibleName = "Huella capturada", MinimumSize = new Size(80, 90)
+            };
+            lector.Controls.Add(pbFingerprint, 0, 1);
+            lblPlaceFinger = new Label
+            {
+                Dock = DockStyle.Fill, AutoSize = true, UseMnemonic = false,
+                TextAlign = ContentAlignment.MiddleCenter, Font = new Font(Font, FontStyle.Bold),
+                Margin = new Padding(0, 10, 0, 0), Text = "Iniciando lector…"
+            };
+            lector.Controls.Add(lblPlaceFinger, 0, 2);
+            Controls.Add(lector);
+            FormClosing += frmDBEnrollment_FormClosing;
+            Load += frmDBEnrollment_Load;
+            ResumeLayout(true);
         }
-
-        #endregion
-        internal System.Windows.Forms.Label lblPlaceFinger;
-        internal System.Windows.Forms.PictureBox pbFingerprint;
-        internal System.Windows.Forms.ComboBox cboReaders;
-        internal System.Windows.Forms.Label lblSelectReader;
     }
 }
