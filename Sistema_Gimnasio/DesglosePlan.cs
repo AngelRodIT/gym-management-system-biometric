@@ -6,6 +6,7 @@ namespace Sistema_Gimnasio
 {
     internal sealed class DesglosePlan
     {
+        public long? IdMembresia { get; private set; }
         public string Nombre { get; private set; }
         public int Socios { get; private set; }
         public decimal Esperado { get; private set; }
@@ -23,6 +24,7 @@ namespace Sistema_Gimnasio
                     decimal importe = grupo.Sum(p => p.Monto);
                     return new DesglosePlan
                     {
+                        IdMembresia = grupo.Key,
                         Nombre = grupo.First().NombreMembresia,
                         Socios = grupo.Sum(p => p.TotalUsuarios),
                         Esperado = grupo.Sum(p => p.TotalEsperado),

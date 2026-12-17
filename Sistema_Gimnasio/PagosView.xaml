@@ -78,46 +78,83 @@
                 <TextBlock x:Name="LeyendaVisitas" Margin="6,0,0,0"/>
             </StackPanel>
         </StackPanel>
-        <Border Grid.Row="3" Style="{StaticResource ReportPanel}" Padding="4">
-            <DockPanel>
-                <Grid DockPanel.Dock="Top" Margin="10,10,10,14">
-                    <TextBlock Text="Desglose por membresía" Style="{StaticResource ReportHeading}"/>
-                    <TextBlock Text="Socios e importe esperado al día de hoy" HorizontalAlignment="Right"
-                               VerticalAlignment="Center" Foreground="{DynamicResource Muted}" FontSize="12"/>
-                </Grid>
-                <Border DockPanel.Dock="Bottom" Background="{DynamicResource Soft}" Padding="10,11" CornerRadius="0,0,12,12">
-                    <TextBlock x:Name="Resumen" FontWeight="SemiBold" TextWrapping="Wrap"/>
-                </Border>
-                <Grid>
-                    <DataGrid x:Name="Desglose" Style="{StaticResource RecordsTable}" RowHeight="41">
-                        <DataGrid.Columns>
-                            <DataGridTextColumn Header="Plan" Binding="{Binding Nombre}" Width="*" MinWidth="140"
-                                                ElementStyle="{StaticResource NameText}"/>
-                            <DataGridTextColumn Header="Socios activos" Binding="{Binding Socios}" Width="120"
-                                                HeaderStyle="{StaticResource PriceHeader}" ElementStyle="{StaticResource PriceText}"/>
-                            <DataGridTextColumn Header="Esperado actual" Binding="{Binding Esperado, StringFormat=C2}" Width="142"
-                                                HeaderStyle="{StaticResource PriceHeader}" ElementStyle="{StaticResource PriceText}"/>
-                            <DataGridTextColumn Header="Cobrado en el periodo" Binding="{Binding Cobrado, StringFormat=C2}" Width="166"
-                                                HeaderStyle="{StaticResource PriceHeader}" ElementStyle="{StaticResource PriceText}"/>
-                            <DataGridTemplateColumn Header="% de cobros de planes" SortMemberPath="Participacion" Width="166"
-                                                    HeaderStyle="{StaticResource PriceHeader}">
-                                <DataGridTemplateColumn.CellTemplate>
-                                    <DataTemplate>
-                                        <DockPanel>
-                                            <TextBlock DockPanel.Dock="Right" Width="68" TextAlignment="Right"
-                                                       Text="{Binding Participacion, StringFormat=P1, TargetNullValue=—}"/>
-                                            <ProgressBar Maximum="1" Value="{Binding Participacion, Mode=OneWay, TargetNullValue=0}"
-                                                         Height="6" Background="{DynamicResource Track}" Foreground="{DynamicResource Brand}" BorderThickness="0"/>
-                                        </DockPanel>
-                                    </DataTemplate>
-                                </DataGridTemplateColumn.CellTemplate>
-                            </DataGridTemplateColumn>
-                        </DataGrid.Columns>
-                    </DataGrid>
-                    <TextBlock x:Name="SinPlanes" Text="Sin planes para mostrar." HorizontalAlignment="Center"
-                               VerticalAlignment="Center" Visibility="Collapsed"/>
-                </Grid>
-            </DockPanel>
-        </Border>
+        <Grid Grid.Row="3">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="3*"/>
+                <ColumnDefinition Width="2*" MinWidth="320"/>
+            </Grid.ColumnDefinitions>
+            <Border Grid.Row="3" Style="{StaticResource ReportPanel}" Padding="4" Margin="0,0,12,0">
+                <DockPanel>
+                    <Grid DockPanel.Dock="Top" Margin="10,10,10,14">
+                        <TextBlock Text="Desglose por membresía" Style="{StaticResource ReportHeading}"/>
+                        <TextBlock Text="Selecciona un plan para filtrar los pagos" HorizontalAlignment="Right"
+                                   VerticalAlignment="Center" Foreground="{DynamicResource Muted}" FontSize="12"/>
+                    </Grid>
+                    <Border DockPanel.Dock="Bottom" Background="{DynamicResource Soft}" Padding="10,11" CornerRadius="0,0,12,12">
+                        <TextBlock x:Name="Resumen" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                    </Border>
+                    <Grid>
+                        <DataGrid x:Name="Desglose" Style="{StaticResource RecordsTable}" RowHeight="41" SelectionMode="Single" SelectionChanged="Desglose_SelectionChanged">
+                            <DataGrid.Columns>
+                                <DataGridTextColumn Header="Plan" Binding="{Binding Nombre}" Width="*" MinWidth="140"
+                                                    ElementStyle="{StaticResource NameText}"/>
+                                <DataGridTextColumn Header="Socios" Binding="{Binding Socios}" Width="100"
+                                                    HeaderStyle="{StaticResource PriceHeader}" ElementStyle="{StaticResource PriceText}"/>
+                                <DataGridTextColumn Header="Esperado" Binding="{Binding Esperado, StringFormat=C2}" Width="120"
+                                                    HeaderStyle="{StaticResource PriceHeader}" ElementStyle="{StaticResource PriceText}"/>
+                                <DataGridTextColumn Header="Cobrado" Binding="{Binding Cobrado, StringFormat=C2}" Width="130"
+                                                    HeaderStyle="{StaticResource PriceHeader}" ElementStyle="{StaticResource PriceText}"/>
+                                <DataGridTemplateColumn Header="% de cobros" SortMemberPath="Participacion" Width="140"
+                                                        HeaderStyle="{StaticResource PriceHeader}">
+                                    <DataGridTemplateColumn.CellTemplate>
+                                        <DataTemplate>
+                                            <DockPanel>
+                                                <TextBlock DockPanel.Dock="Right" Width="68" TextAlignment="Right"
+                                                           Text="{Binding Participacion, StringFormat=P1, TargetNullValue=—}"/>
+                                                <ProgressBar Maximum="1" Value="{Binding Participacion, Mode=OneWay, TargetNullValue=0}"
+                                                             Height="6" Background="{DynamicResource Track}" Foreground="{DynamicResource Brand}" BorderThickness="0"/>
+                                            </DockPanel>
+                                        </DataTemplate>
+                                    </DataGridTemplateColumn.CellTemplate>
+                                </DataGridTemplateColumn>
+                            </DataGrid.Columns>
+                        </DataGrid>
+                        <TextBlock x:Name="SinPlanes" Text="Sin planes para mostrar." HorizontalAlignment="Center"
+                                   VerticalAlignment="Center" Visibility="Collapsed"/>
+                    </Grid>
+                </DockPanel>
+            </Border>
+            <Border Grid.Column="1" Style="{StaticResource ReportPanel}" Padding="4">
+                <DockPanel>
+                    <Grid DockPanel.Dock="Top" Margin="10,10,10,10">
+                        <TextBlock x:Name="TituloPagos" Text="Pagos del periodo" Style="{StaticResource ReportHeading}"/>
+                        <Button x:Name="QuitarFiltroPlan" Content="Ver todos" Style="{StaticResource RowAction}" HorizontalAlignment="Right"
+                                Visibility="Collapsed" Click="QuitarFiltroPlan_Click"/>
+                    </Grid>
+                    <Grid>
+                        <DataGrid x:Name="ListaPagos" Style="{StaticResource RecordsTable}" RowHeight="44">
+                            <DataGrid.Columns>
+                                <DataGridTemplateColumn Header="Socio" Width="*" MinWidth="130" SortMemberPath="NombreSocio">
+                                    <DataGridTemplateColumn.CellTemplate>
+                                        <DataTemplate>
+                                            <StackPanel VerticalAlignment="Center">
+                                                <TextBlock Text="{Binding NombreSocio}" Style="{StaticResource NameText}" TextTrimming="CharacterEllipsis"/>
+                                                <TextBlock Text="{Binding NombreMembresia}" Foreground="{DynamicResource Muted}" FontSize="11" TextTrimming="CharacterEllipsis"/>
+                                            </StackPanel>
+                                        </DataTemplate>
+                                    </DataGridTemplateColumn.CellTemplate>
+                                </DataGridTemplateColumn>
+                                <DataGridTextColumn Header="Fecha" Binding="{Binding Fecha, StringFormat=dd/MM/yyyy}" Width="90"
+                                                    ElementStyle="{StaticResource TableText}"/>
+                                <DataGridTextColumn Header="Monto" Binding="{Binding Monto, StringFormat=C2}" Width="90"
+                                                    HeaderStyle="{StaticResource PriceHeader}" ElementStyle="{StaticResource PriceText}"/>
+                            </DataGrid.Columns>
+                        </DataGrid>
+                        <TextBlock x:Name="SinPagos" Text="Sin pagos de membresía en el periodo." HorizontalAlignment="Center"
+                                   VerticalAlignment="Center" Foreground="{DynamicResource Muted}" Visibility="Collapsed"/>
+                    </Grid>
+                </DockPanel>
+            </Border>
+        </Grid>
     </Grid>
 </UserControl>
