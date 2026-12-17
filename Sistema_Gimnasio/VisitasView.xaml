@@ -17,15 +17,15 @@
         <Grid>
             <TextBlock Style="{StaticResource PageTitle}" Text="Visitas"/>
         </Grid>
-        <Border Grid.Row="1" Margin="0,16,0,0" Background="#F5F8F2" CornerRadius="9" Padding="14">
+        <Border Grid.Row="1" Margin="0,16,0,0" Style="{StaticResource GlassCard}" Padding="14">
             <StackPanel>
                 <Grid>
                     <Grid.Resources>
-                        <Style TargetType="TextBox">
+                        <Style TargetType="TextBox" BasedOn="{StaticResource {x:Type TextBox}}">
                             <Setter Property="Height" Value="34"/>
                             <Setter Property="VerticalContentAlignment" Value="Center"/>
                             <Setter Property="Padding" Value="7,0"/>
-                            <Setter Property="BorderBrush" Value="#BCCAB4"/>
+                            <Setter Property="BorderBrush" Value="{DynamicResource Line}"/>
                         </Style>
                     </Grid.Resources>
                     <Grid.ColumnDefinitions>
@@ -38,7 +38,7 @@
                         <TextBlock Text="Nombre" Margin="0,0,0,5" FontWeight="SemiBold"/>
                         <TextBox x:Name="txtNombre" MaxLength="100" TextChanged="txtNombre_TextChanged" AutomationProperties.Name="Nombre"/>
                         <TextBlock x:Name="txtErrorNombre"
-                                   Foreground="#C62828"
+                                   Foreground="{DynamicResource Bad}"
                                    FontSize="11"
                                    TextWrapping="Wrap"
                                    Margin="0,2,0,8"
@@ -48,7 +48,7 @@
                         <TextBlock Text="Fecha de pago" Margin="0,0,0,5" FontWeight="SemiBold"/>
                         <DatePicker x:Name="datePickerPago" AutomationProperties.Name="Fecha de pago" Height="34" SelectedDateChanged="datePickerPago_SelectedDateChanged" DateValidationError="datePickerPago_DateValidationError"/>
                         <TextBlock x:Name="txtErrorFecha"
-                                   Foreground="#C62828"
+                                   Foreground="{DynamicResource Bad}"
                                    FontSize="11"
                                    TextWrapping="Wrap"
                                    Margin="0,2,0,8"
@@ -57,9 +57,9 @@
                     <StackPanel Grid.Column="2" Margin="0,0,12,0">
                         <TextBlock Text="Precio" Margin="0,0,0,5" FontWeight="SemiBold"/>
                         <TextBox x:Name="txtPrecio" TextChanged="txtPrecio_TextChanged" AutomationProperties.Name="Precio"/>
-                        <TextBlock Text="Ej. 50.00 MXN" Foreground="#5F6B7A" FontSize="11" Margin="0,3,0,0"/>
+                        <TextBlock Text="Ej. 50.00 MXN" Foreground="{DynamicResource Muted}" FontSize="11" Margin="0,3,0,0"/>
                         <TextBlock x:Name="txtErrorPrecio"
-                                   Foreground="#C62828"
+                                   Foreground="{DynamicResource Bad}"
                                    FontSize="11"
                                    TextWrapping="Wrap"
                                    Margin="0,2,0,8"
@@ -83,9 +83,9 @@
         <Grid Grid.Row="2" Margin="0,18,0,14">
             <TextBox x:Name="txtSearch" Style="{StaticResource SearchBox}" TextChanged="txtSearch_TextChanged"
                      Tag="Buscar por nombre o ID"/>
-            <TextBlock HorizontalAlignment="Right" VerticalAlignment="Center" Text="Visitas del mes actual" Foreground="#48573F"/>
+            <TextBlock HorizontalAlignment="Right" VerticalAlignment="Center" Text="Visitas del mes actual" Foreground="{DynamicResource Muted}"/>
         </Grid>
-        <Border Grid.Row="3" BorderBrush="#DFE5DB" BorderThickness="1" CornerRadius="10" Padding="3">
+        <Border Grid.Row="3" Style="{StaticResource GlassCard}" Padding="3">
             <Grid>
                 <DataGrid x:Name="visitasDataGrid" Style="{StaticResource RecordsTable}">
                     <DataGrid.Columns>
@@ -100,7 +100,7 @@
                                             ElementStyle="{StaticResource PriceText}"/>
                     </DataGrid.Columns>
                 </DataGrid>
-                <TextBlock HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="#63715D"
+                <TextBlock HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="{DynamicResource Muted}"
                            Text="Sin registros. Revisa la búsqueda o agrega un registro.">
                     <TextBlock.Style>
                         <Style TargetType="TextBlock">
@@ -115,7 +115,7 @@
                 </TextBlock>
             </Grid>
         </Border>
-        <TextBlock Grid.Row="4" Margin="0,12,0,0" Foreground="#63715D">
+        <TextBlock Grid.Row="4" Margin="0,12,0,0" Foreground="{DynamicResource Muted}">
             <TextBlock.Text>
                 <MultiBinding StringFormat="{}{0} de {1} registros" FallbackValue="Sin registros">
                     <Binding ElementName="visitasDataGrid" Path="Items.Count"/>

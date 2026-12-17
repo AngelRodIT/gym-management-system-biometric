@@ -863,10 +863,10 @@ namespace Sistema_Gimnasio
             switch (estado)
             {
                 case EstadoInterfazCobro.Seleccion:
-                    bannerEstado.Background = new SolidColorBrush(Color.FromRgb(239, 246, 255));
-                    bannerEstado.BorderBrush = new SolidColorBrush(Color.FromRgb(147, 197, 253));
-                    txtEstadoTitulo.Foreground = new SolidColorBrush(Color.FromRgb(30, 64, 175));
-                    txtEstadoDetalle.Foreground = new SolidColorBrush(Color.FromRgb(30, 58, 138));
+                    bannerEstado.SetResourceReference(Border.BackgroundProperty, "Soft");
+                    bannerEstado.SetResourceReference(Border.BorderBrushProperty, "Line");
+                    txtEstadoTitulo.SetResourceReference(TextBlock.ForegroundProperty, "Ink");
+                    txtEstadoDetalle.SetResourceReference(TextBlock.ForegroundProperty, "Ink2");
                     txtEstadoTitulo.Text = "Paso 1: Selecciona plan, medio de pago y fecha";
                     txtEstadoDetalle.Text = string.IsNullOrWhiteSpace(_coordinador.MensajeEstado)
                         ? "Antes de cobrar se mostrará el resumen completo con la nueva vigencia."
@@ -874,37 +874,37 @@ namespace Sistema_Gimnasio
                     break;
 
                 case EstadoInterfazCobro.Resumen:
-                    bannerEstado.Background = new SolidColorBrush(Color.FromRgb(236, 253, 245));
-                    bannerEstado.BorderBrush = new SolidColorBrush(Color.FromRgb(110, 231, 183));
-                    txtEstadoTitulo.Foreground = new SolidColorBrush(Color.FromRgb(6, 95, 70));
-                    txtEstadoDetalle.Foreground = new SolidColorBrush(Color.FromRgb(4, 120, 87));
+                    bannerEstado.SetResourceReference(Border.BackgroundProperty, "OkBg");
+                    bannerEstado.SetResourceReference(Border.BorderBrushProperty, "Ok");
+                    txtEstadoTitulo.SetResourceReference(TextBlock.ForegroundProperty, "Ok");
+                    txtEstadoDetalle.SetResourceReference(TextBlock.ForegroundProperty, "Ok");
                     txtEstadoTitulo.Text = "Paso 2: Verifica el resumen antes de confirmar";
                     txtEstadoDetalle.Text = _coordinador.MensajeEstado ?? "Confirma el cobro si los datos coinciden.";
                     break;
 
                 case EstadoInterfazCobro.EnCurso:
-                    bannerEstado.Background = new SolidColorBrush(Color.FromRgb(239, 246, 255));
-                    bannerEstado.BorderBrush = new SolidColorBrush(Color.FromRgb(59, 130, 246));
-                    txtEstadoTitulo.Foreground = new SolidColorBrush(Color.FromRgb(29, 78, 216));
-                    txtEstadoDetalle.Foreground = new SolidColorBrush(Color.FromRgb(30, 64, 175));
+                    bannerEstado.SetResourceReference(Border.BackgroundProperty, "Soft");
+                    bannerEstado.SetResourceReference(Border.BorderBrushProperty, "Muted");
+                    txtEstadoTitulo.SetResourceReference(TextBlock.ForegroundProperty, "Ink");
+                    txtEstadoDetalle.SetResourceReference(TextBlock.ForegroundProperty, "Ink2");
                     txtEstadoTitulo.Text = "En curso...";
                     txtEstadoDetalle.Text = _coordinador.MensajeEstado ?? "Guardando cobro en el servidor. Controles bloqueados.";
                     break;
 
                 case EstadoInterfazCobro.ResultadoIncierto:
-                    bannerEstado.Background = new SolidColorBrush(Color.FromRgb(254, 243, 199));
-                    bannerEstado.BorderBrush = new SolidColorBrush(Color.FromRgb(245, 158, 11));
-                    txtEstadoTitulo.Foreground = new SolidColorBrush(Color.FromRgb(146, 64, 14));
-                    txtEstadoDetalle.Foreground = new SolidColorBrush(Color.FromRgb(120, 53, 15));
+                    bannerEstado.SetResourceReference(Border.BackgroundProperty, "WarnBg");
+                    bannerEstado.SetResourceReference(Border.BorderBrushProperty, "Warn");
+                    txtEstadoTitulo.SetResourceReference(TextBlock.ForegroundProperty, "Warn");
+                    txtEstadoDetalle.SetResourceReference(TextBlock.ForegroundProperty, "Warn");
                     txtEstadoTitulo.Text = "Resultado incierto — No cobrar de nuevo";
                     txtEstadoDetalle.Text = "Usa «Verificar estado del cobro» para consultar con la misma referencia, o «Anular cobro pendiente» si el socio paga con otro medio o cancela.";
                     break;
 
                 case EstadoInterfazCobro.Confirmado:
-                    bannerEstado.Background = new SolidColorBrush(Color.FromRgb(220, 252, 231));
-                    bannerEstado.BorderBrush = new SolidColorBrush(Color.FromRgb(22, 163, 74));
-                    txtEstadoTitulo.Foreground = new SolidColorBrush(Color.FromRgb(22, 101, 52));
-                    txtEstadoDetalle.Foreground = new SolidColorBrush(Color.FromRgb(21, 128, 61));
+                    bannerEstado.SetResourceReference(Border.BackgroundProperty, "OkBg");
+                    bannerEstado.SetResourceReference(Border.BorderBrushProperty, "Ok");
+                    txtEstadoTitulo.SetResourceReference(TextBlock.ForegroundProperty, "Ok");
+                    txtEstadoDetalle.SetResourceReference(TextBlock.ForegroundProperty, "Ok");
                     txtEstadoTitulo.Text = _coordinador.EsReintentoConfirmado ? "Confirmado (Cobro ya registrado)" : "Confirmado";
                     txtEstadoDetalle.Text = _coordinador.MensajeEstado ?? "Comprobante interno emitido.";
                     break;

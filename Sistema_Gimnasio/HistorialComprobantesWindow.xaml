@@ -7,7 +7,7 @@
         MinHeight="420"
         MinWidth="680"
         WindowStartupLocation="CenterScreen"
-        Background="#F9FAFB">
+        Background="{DynamicResource WindowBg}" Foreground="{DynamicResource Ink}">
 
     <Grid Margin="16">
         <Grid.RowDefinitions>
@@ -22,10 +22,10 @@
                        Text="Comprobantes del socio"
                        FontSize="18"
                        FontWeight="Bold"
-                       Foreground="#111827"/>
+                       Foreground="{DynamicResource Ink}"/>
             <TextBlock Text="Consulta de solo lectura: reconsultar o reimprimir un comprobante no genera cargos nuevos ni modifica la vigencia."
                        FontSize="12"
-                       Foreground="#4B5563"
+                       Foreground="{DynamicResource Ink2}"
                        Margin="0,2,0,0"/>
         </StackPanel>
 
@@ -46,20 +46,20 @@
                     Click="btnBuscarFolio_Click"
                     Margin="8,0,0,0"
                     Padding="12,5"
-                    Background="#1575D7"
-                    Foreground="White"
+                    Background="{DynamicResource Brand}"
+                    Foreground="{DynamicResource OnBrand}"
                     BorderThickness="0"/>
             <Button x:Name="btnActualizar"
                     Grid.Column="4"
                     Content="Actualizar lista"
                     Click="btnActualizar_Click"
                     Padding="12,5"
-                    Background="#E5E7EB"
-                    Foreground="#111827"
+                    Background="{DynamicResource Soft}"
+                    Foreground="{DynamicResource Ink}"
                     BorderThickness="0"/>
         </Grid>
 
-        <DataGrid x:Name="dgComprobantes"
+        <DataGrid x:Name="dgComprobantes" Style="{StaticResource RecordsTable}" RowHeight="38"
                   Grid.Row="2"
                   AutoGenerateColumns="False"
                   IsReadOnly="True"
@@ -67,8 +67,6 @@
                   CanUserAddRows="False"
                   CanUserDeleteRows="False"
                   GridLinesVisibility="Horizontal"
-                  RowBackground="White"
-                  AlternatingRowBackground="#F3F4F6"
                   MouseDoubleClick="dgComprobantes_MouseDoubleClick">
             <DataGrid.Columns>
                 <DataGridTextColumn Header="Folio" Binding="{Binding Folio}" Width="110"/>
@@ -89,7 +87,7 @@
             <TextBlock x:Name="txtResumenLista"
                        Grid.Column="0"
                        VerticalAlignment="Center"
-                       Foreground="#4B5563"
+                       Foreground="{DynamicResource Ink2}"
                        FontSize="12"/>
 
             <StackPanel Grid.Column="1" Orientation="Horizontal">
@@ -98,16 +96,16 @@
                         Click="btnVerComprobante_Click"
                         Padding="14,7"
                         Margin="0,0,8,0"
-                        Background="#465C2E"
-                        Foreground="White"
+                        Background="{DynamicResource Brand}"
+                        Foreground="{DynamicResource OnBrand}"
                         FontWeight="SemiBold"
                         BorderThickness="0"/>
                 <Button x:Name="btnCerrar"
                         Content="Cerrar"
                         Click="btnCerrar_Click"
                         Padding="14,7"
-                        Background="#E5E7EB"
-                        Foreground="#111827"
+                        Background="{DynamicResource Soft}"
+                        Foreground="{DynamicResource Ink}"
                         BorderThickness="0"/>
             </StackPanel>
         </Grid>
