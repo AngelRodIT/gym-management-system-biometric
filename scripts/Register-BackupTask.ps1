@@ -3,8 +3,14 @@
     Registra la tarea programada de Windows que ejecuta el respaldo verificado diario y alerta al responsable si falla.
 .DESCRIPTION
     La tarea se ejecuta con privilegios (SYSTEM o una gMSA), por lo que NUNCA ejecuta los scripts del checkout:
+      0. Si se indica -AlertConfigPath, verifica ANTES de leerlo que el JSON de origen no sea un enlace y que ni el archivo,
+         ni su carpeta, ni sus carpetas superiores sean modificables o propiedad de cuentas no administradoras
+         (CONFIG_NO_CONFIABLE). Lo lee una sola vez e instala exactamente ese contenido. OutboxDirectory debe ser una
+         ruta absoluta valida (RUTA_INVALIDA).
       1. Valida que -InstallDirectory no se solape (ni coincida ni sea padre/subcarpeta) con -BackupDirectory,
-         -LogDirectory ni con ninguna bandeja de alertas (configurada o de reserva).
+         -LogDirectory ni con ninguna bandeja de alertas (configurada o de reserva), y que ninguna bandeja se solape con
+         -BackupDirectory ni -LogDirectory. Compara la ruta escrita y la ruta final resuelta (junctions, enlaces
+         simbolicos, puntos de montaje), de modo que dos nombres del mismo directorio cuentan como solapados (RUTA_SOLAPADA).
       2. Instala (copia) Backup-Database.ps1, backup-database.sql, el notificador y su configuracion en un directorio
          protegido (-InstallDirectory, por defecto %ProgramFiles%\GymSystem\Backup) cuya DACL queda en
          SYSTEM y Administradores (control total) mas la cuenta de ejecucion (lectura/ejecucion), sin herencia
@@ -21,8 +27,9 @@
          bandeja definida en -AlertConfigPath: propietario Administradores, sin herencia, solo SYSTEM/Administradores
          (control total) y la cuenta de la tarea (Modificar/escritura).
       7. Vuelve a verificar la proteccion del codigo instalado justo antes de crear la tarea programada y la registra
-         con -RequireRestrictedAcl, -AllowedAclPrincipals SIEMPRE activo, -StatusPath, -LogPath, -AlertScriptPath y
-         -SqlcmdPath con la ruta verificada.
+         con -RequireRestrictedAcl, -AllowedAclPrincipals SIEMPRE activo, -StatusPath, -LogPath, -AlertScriptPath,
+         -SqlcmdPath con la ruta verificada y, si la cuenta no es SYSTEM, -TaskAccount con el SID de -RunAsAccount
+         (el notificador acepta asi la bandeja concedida a una cuenta S4U sin '$').
     Con -WhatIf no modifica nada (ni archivos, ni ACL, ni bandejas, ni tarea, ni Visor de eventos): imprime la
     definicion completa (TASK_PLAN_*) y ejecuta igualmente las verificaciones de solo lectura sobre rutas, solapamiento,
     powershell.exe y sqlcmd.exe.
@@ -88,21 +95,6 @@ foreach ($required in @($sourceFiles + $aclScript)) {
     }
 }
 
-$configuredAlertOutbox = $null
-if (-not [string]::IsNullOrWhiteSpace($AlertConfigPath)) {
-    $AlertConfigPath = [System.IO.Path]::GetFullPath($AlertConfigPath)
-    if (-not (Test-Path -LiteralPath $AlertConfigPath -PathType Leaf)) { throw "No se encontro -AlertConfigPath '$AlertConfigPath'." }
-    try {
-        $parsedAlertCfg = Get-Content -LiteralPath $AlertConfigPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
-        if ($null -eq $parsedAlertCfg) { throw "el archivo esta vacio" }
-        if (-not [string]::IsNullOrWhiteSpace([string]$parsedAlertCfg.OutboxDirectory)) {
-            $configuredAlertOutbox = [System.IO.Path]::GetFullPath([string]$parsedAlertCfg.OutboxDirectory).TrimEnd('\')
-        }
-    } catch {
-        throw "El archivo -AlertConfigPath '$AlertConfigPath' no es un JSON valido: $($_.Exception.Message)"
-    }
-}
-
 if ($RetentionDays -lt 1) { throw "-RetentionDays debe ser >= 1." }
 if ($BackupDirectory -match '[''"]') { throw "-BackupDirectory no debe contener comillas." }
 $atTime = [datetime]::MinValue
@@ -124,11 +116,6 @@ $powershellExe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powe
 $programData = if ([string]::IsNullOrWhiteSpace($env:ProgramData)) { "C:\ProgramData" } else { $env:ProgramData }
 $defaultAlertParent = [System.IO.Path]::GetFullPath((Join-Path $programData "GymSystem")).TrimEnd('\')
 $defaultAlertOutbox = [System.IO.Path]::GetFullPath((Join-Path $defaultAlertParent "BackupAlerts")).TrimEnd('\')
-$outboxesToProtect = New-Object System.Collections.Generic.List[string]
-$outboxesToProtect.Add($defaultAlertOutbox)
-if (-not [string]::IsNullOrWhiteSpace($configuredAlertOutbox) -and -not $outboxesToProtect.Contains($configuredAlertOutbox)) {
-    $outboxesToProtect.Add($configuredAlertOutbox)
-}
 
 $runAsIsBuiltin = $RunAsAccount -match '^(NT AUTHORITY\\SYSTEM|SYSTEM|S-1-5-18)$'
 $serviceAccounts = @()
@@ -136,29 +123,6 @@ if (-not $NoSqlServiceAccount -and -not [string]::IsNullOrWhiteSpace($SqlService
 if (-not $runAsIsBuiltin) { $serviceAccounts += $RunAsAccount }
 # Lista blanca SIEMPRE activa: sin cuentas de servicio queda en SYSTEM (+ Administradores, implicitos en Backup-Database.ps1)
 $allowedArg = if ($serviceAccounts.Count -gt 0) { ($serviceAccounts -join ';') } else { $SidSystem }
-
-# ---------------- Validacion de solapamiento de rutas ----------------
-function Test-PathOverlap {
-    param([string]$PathA, [string]$PathB)
-    $normA = [System.IO.Path]::GetFullPath($PathA).TrimEnd('\', '/')
-    $normB = [System.IO.Path]::GetFullPath($PathB).TrimEnd('\', '/')
-    if ($normA.Equals($normB, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
-    if ($normA.StartsWith(($normB + '\'), [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
-    if ($normB.StartsWith(($normA + '\'), [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
-    return $false
-}
-
-if (Test-PathOverlap -PathA $InstallDirectory -PathB $BackupDirectory) {
-    throw "RUTA_SOLAPADA: -InstallDirectory ('$InstallDirectory') y -BackupDirectory ('$BackupDirectory') no pueden coincidir ni estar una dentro de la otra."
-}
-if (Test-PathOverlap -PathA $InstallDirectory -PathB $LogDirectory) {
-    throw "RUTA_SOLAPADA: -InstallDirectory ('$InstallDirectory') y -LogDirectory ('$LogDirectory') no pueden coincidir ni estar una dentro de la otra."
-}
-foreach ($ob in $outboxesToProtect) {
-    if (Test-PathOverlap -PathA $InstallDirectory -PathB $ob) {
-        throw "RUTA_SOLAPADA: -InstallDirectory ('$InstallDirectory') y la bandeja de alertas ('$ob') no pueden coincidir ni estar una dentro de la otra."
-    }
-}
 
 # ---------------- Verificacion de rutas protegidas ----------------
 $WriteMask = 0x2 -bor 0x4 -bor 0x10 -bor 0x40 -bor 0x100 -bor 0x10000 -bor 0x40000 -bor 0x80000 -bor 0x10000000 -bor 0x40000000
@@ -271,6 +235,200 @@ function Assert-ProtectedAlertOutbox {
     }
 }
 
+# ---------------- Rutas absolutas y ruta final (junctions, enlaces simbolicos, puntos de montaje) ----------------
+function ConvertTo-AbsoluteDirectoryPath {
+    param([Parameter(Mandatory = $true)][string]$Value, [Parameter(Mandatory = $true)][string]$Label)
+    $raw = $Value.Trim()
+    # Solo rutas completas con unidad (C:\...) o UNC (\\servidor\recurso\...); nada relativo ni dependiente del directorio actual
+    if ($raw -notmatch '^(?:[A-Za-z]:\\|\\\\[^\\/?*:]+\\[^\\/]+)') {
+        throw "RUTA_INVALIDA: $Label ('$raw') debe ser una ruta absoluta con unidad (C:\...) o UNC (\\servidor\recurso\...)."
+    }
+    try {
+        $full = [System.IO.Path]::GetFullPath($raw)
+    } catch {
+        throw "RUTA_INVALIDA: $Label ('$raw') no es una ruta valida: $($_.Exception.Message)"
+    }
+    $root = [System.IO.Path]::GetPathRoot($full)
+    if ($full.TrimEnd('\').Equals($root.TrimEnd('\'), [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "RUTA_INVALIDA: $Label ('$raw') no puede ser la raiz de una unidad o recurso compartido."
+    }
+    return $full.TrimEnd('\')
+}
+
+if (-not ('GymBackup.FinalPath' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+namespace GymBackup {
+    public static class FinalPath {
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr sa, uint disposition, uint flags, IntPtr template);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern uint GetFinalPathNameByHandleW(SafeFileHandle handle, StringBuilder buffer, uint length, uint flags);
+        // flags: 0 = VOLUME_NAME_DOS, 1 = VOLUME_NAME_GUID. Sigue junctions, enlaces simbolicos y puntos de montaje.
+        public static string Get(string path, uint flags) {
+            // acceso 0 (solo atributos), compartir lectura/escritura/borrado, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS
+            using (SafeFileHandle h = CreateFileW(path, 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero)) {
+                if (h.IsInvalid) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+                StringBuilder sb = new StringBuilder(1024);
+                uint n = GetFinalPathNameByHandleW(h, sb, (uint)sb.Capacity, flags);
+                if (n == 0) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+                if (n >= sb.Capacity) {
+                    sb = new StringBuilder((int)n + 1);
+                    n = GetFinalPathNameByHandleW(h, sb, (uint)sb.Capacity, flags);
+                    if (n == 0) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+                }
+                return sb.ToString(0, (int)n);
+            }
+        }
+    }
+}
+'@
+}
+
+function Get-FinalPathForms {
+    # Devuelve la ruta final (resolviendo junctions/enlaces/puntos de montaje del tramo existente) en forma de volumen GUID y DOS.
+    # El tramo que aun no existe se anexa literal: lo crea este mismo script.
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $full = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
+    $existing = $full
+    $tail = New-Object System.Collections.Generic.List[string]
+    while (-not [string]::IsNullOrEmpty($existing) -and -not (Test-Path -LiteralPath $existing)) {
+        $tail.Insert(0, [System.IO.Path]::GetFileName($existing))
+        $parentDir = [System.IO.Path]::GetDirectoryName($existing)
+        if ([string]::IsNullOrEmpty($parentDir) -or $parentDir -eq $existing) { $existing = $null; break }
+        $existing = $parentDir.TrimEnd('\')
+    }
+    $forms = [ordered]@{ Guid = $null; Dos = $null }
+    if ([string]::IsNullOrEmpty($existing)) { return [PSCustomObject]$forms }
+    $probe = if ($existing.EndsWith(':')) { $existing + '\' } else { $existing }
+    foreach ($kind in @(@{ Name = 'Guid'; Flag = [uint32]1 }, @{ Name = 'Dos'; Flag = [uint32]0 })) {
+        try {
+            $final = [GymBackup.FinalPath]::Get($probe, $kind.Flag)
+            if ($final.StartsWith('\\?\UNC\')) { $final = '\\' + $final.Substring(8) }
+            elseif ($final.StartsWith('\\?\') -and $kind.Name -eq 'Dos') { $final = $final.Substring(4) }
+            $final = $final.TrimEnd('\')
+            foreach ($seg in $tail) { $final = $final + '\' + $seg }
+            $forms[$kind.Name] = $final
+        } catch {
+            $forms[$kind.Name] = $null
+        }
+    }
+    if ($null -eq $forms.Guid -and $null -eq $forms.Dos) {
+        throw "RUTA_NO_VERIFICABLE: no se pudo resolver la ruta final de '$existing' para comparar solapamientos."
+    }
+    return [PSCustomObject]$forms
+}
+
+function Test-NormalizedOverlap {
+    param([string]$A, [string]$B)
+    $a1 = $A.TrimEnd('\', '/')
+    $b1 = $B.TrimEnd('\', '/')
+    if ($a1.Equals($b1, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+    if ($a1.StartsWith(($b1 + '\'), [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+    if ($b1.StartsWith(($a1 + '\'), [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+    return $false
+}
+
+# ---------------- Validacion de solapamiento de rutas ----------------
+function Test-PathOverlap {
+    # Compara la ruta escrita Y la ruta final resuelta (volumen GUID y DOS): dos rutas distintas que llegan al mismo
+    # directorio por una junction, un enlace simbolico, un punto de montaje o subst cuentan como solapadas.
+    param([string]$PathA, [string]$PathB)
+    if (Test-NormalizedOverlap -A ([System.IO.Path]::GetFullPath($PathA)) -B ([System.IO.Path]::GetFullPath($PathB))) { return $true }
+    $fa = Get-FinalPathForms -Path $PathA
+    $fb = Get-FinalPathForms -Path $PathB
+    if ($null -ne $fa.Guid -and $null -ne $fb.Guid -and (Test-NormalizedOverlap -A $fa.Guid -B $fb.Guid)) { return $true }
+    if ($null -ne $fa.Dos -and $null -ne $fb.Dos -and (Test-NormalizedOverlap -A $fa.Dos -B $fb.Dos)) { return $true }
+    return $false
+}
+
+# ---------------- Configuracion de alertas: origen confiable antes de leerla ----------------
+# El JSON de origen se instala como configuracion protegida de la tarea (SYSTEM/gMSA): si otro usuario pudiera
+# modificarlo, podria redirigir la bandeja o el destinatario. Se verifica ACL, propietario y ausencia de enlaces
+# ANTES de leerlo, se lee una sola vez y se instala exactamente el contenido verificado.
+$configuredAlertOutbox = $null
+$alertConfigBytes = $null
+if (-not [string]::IsNullOrWhiteSpace($AlertConfigPath)) {
+    try {
+        $AlertConfigPath = [System.IO.Path]::GetFullPath($AlertConfigPath)
+    } catch {
+        throw "RUTA_INVALIDA: -AlertConfigPath ('$AlertConfigPath') no es una ruta valida: $($_.Exception.Message)"
+    }
+    if (-not (Test-Path -LiteralPath $AlertConfigPath -PathType Leaf)) { throw "No se encontro -AlertConfigPath '$AlertConfigPath'." }
+    $cfgItem = Get-Item -LiteralPath $AlertConfigPath -Force -ErrorAction Stop
+    if (($cfgItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "CONFIG_NO_CONFIABLE: -AlertConfigPath ('$AlertConfigPath') es un enlace simbolico o punto de analisis; use el archivo real."
+    }
+    try {
+        Assert-ProtectedPath -Label "configuracion de alertas" -Path $AlertConfigPath
+        # Si alguna carpeta del camino es una junction o enlace, verificar tambien la ruta real y sus carpetas superiores
+        $cfgFinal = (Get-FinalPathForms -Path $AlertConfigPath).Dos
+        if ([string]::IsNullOrWhiteSpace($cfgFinal)) { throw "no se pudo resolver la ruta final de '$AlertConfigPath'" }
+        if (-not $cfgFinal.Equals($AlertConfigPath, [System.StringComparison]::OrdinalIgnoreCase)) {
+            Assert-ProtectedPath -Label "configuracion de alertas (ruta final $cfgFinal)" -Path $cfgFinal
+        }
+    } catch {
+        throw "CONFIG_NO_CONFIABLE: -AlertConfigPath debe estar en una carpeta que solo SYSTEM/Administradores puedan modificar (p. ej. %ProgramData%\GymSystem tras endurecerla). $($_.Exception.Message)"
+    }
+    $alertConfigBytes = [System.IO.File]::ReadAllBytes($AlertConfigPath)
+    try {
+        $cfgText = (New-Object System.Text.UTF8Encoding($false)).GetString($alertConfigBytes).TrimStart([char]0xFEFF)
+        $parsedAlertCfg = $cfgText | ConvertFrom-Json -ErrorAction Stop
+        if ($null -eq $parsedAlertCfg) { throw "el archivo esta vacio" }
+    } catch {
+        throw "El archivo -AlertConfigPath '$AlertConfigPath' no es un JSON valido: $($_.Exception.Message)"
+    }
+    if (-not [string]::IsNullOrWhiteSpace([string]$parsedAlertCfg.OutboxDirectory)) {
+        $configuredAlertOutbox = ConvertTo-AbsoluteDirectoryPath -Value ([string]$parsedAlertCfg.OutboxDirectory) -Label "OutboxDirectory de -AlertConfigPath"
+    }
+}
+
+$outboxesToProtect = New-Object System.Collections.Generic.List[string]
+$outboxesToProtect.Add($defaultAlertOutbox)
+if (-not [string]::IsNullOrWhiteSpace($configuredAlertOutbox) -and -not $outboxesToProtect.Contains($configuredAlertOutbox)) {
+    $outboxesToProtect.Add($configuredAlertOutbox)
+}
+
+# SID de la cuenta de la tarea: se fija en la tarea (-TaskAccount) para que el notificador acepte la bandeja que se le
+# concede aunque la cuenta no termine en '$' (S4U con cuenta de usuario).
+$runAsSid = $SidSystem
+if (-not $runAsIsBuiltin) {
+    try {
+        $runAsSid = (New-Object System.Security.Principal.NTAccount($RunAsAccount)).Translate([System.Security.Principal.SecurityIdentifier]).Value
+    } catch {
+        throw "No se pudo resolver -RunAsAccount '$RunAsAccount' a un SID: $($_.Exception.Message)"
+    }
+}
+
+if (Test-PathOverlap -PathA $InstallDirectory -PathB $BackupDirectory) {
+    throw "RUTA_SOLAPADA: -InstallDirectory ('$InstallDirectory') y -BackupDirectory ('$BackupDirectory') no pueden coincidir ni estar una dentro de la otra (tambien a traves de junctions o enlaces)."
+}
+if (Test-PathOverlap -PathA $InstallDirectory -PathB $LogDirectory) {
+    throw "RUTA_SOLAPADA: -InstallDirectory ('$InstallDirectory') y -LogDirectory ('$LogDirectory') no pueden coincidir ni estar una dentro de la otra (tambien a traves de junctions o enlaces)."
+}
+foreach ($ob in $outboxesToProtect) {
+    if (Test-Path -LiteralPath $ob) {
+        $obItem = Get-Item -LiteralPath $ob -Force -ErrorAction Stop
+        if (($obItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "RUTA_NO_PROTEGIDA (bandeja de alertas): '$ob' es una junction o enlace; el notificador la rechazaria. Use un directorio real."
+        }
+    }
+    if (Test-PathOverlap -PathA $InstallDirectory -PathB $ob) {
+        throw "RUTA_SOLAPADA: -InstallDirectory ('$InstallDirectory') y la bandeja de alertas ('$ob') no pueden coincidir ni estar una dentro de la otra (tambien a traves de junctions o enlaces)."
+    }
+    # La ACL de la bandeja reemplaza la del destino (y viceversa): si coinciden, el servicio SQL perderia la escritura del .bak
+    if (Test-PathOverlap -PathA $BackupDirectory -PathB $ob) {
+        throw "RUTA_SOLAPADA: -BackupDirectory ('$BackupDirectory') y la bandeja de alertas ('$ob') no pueden coincidir ni estar una dentro de la otra (tambien a traves de junctions o enlaces)."
+    }
+    if (Test-PathOverlap -PathA $LogDirectory -PathB $ob) {
+        throw "RUTA_SOLAPADA: -LogDirectory ('$LogDirectory') y la bandeja de alertas ('$ob') no pueden coincidir ni estar una dentro de la otra (tambien a traves de junctions o enlaces)."
+    }
+}
+
 function Find-SqlcmdForTask {
     $cmd = Get-Command sqlcmd.exe -ErrorAction SilentlyContinue
     if ($cmd) { return $cmd.Source }
@@ -329,6 +487,8 @@ $argParts = @(
     "-AlertScriptPath", (Format-TaskArg $installedAlert)
 )
 if ($installedConfig) { $argParts += @("-AlertConfigPath", (Format-TaskArg $installedConfig)) }
+# Cuenta efectiva de la tarea para el notificador: sin ella, una cuenta S4U sin '$' no podria usar la bandeja que se le concede
+if (-not $runAsIsBuiltin) { $argParts += @("-TaskAccount", (Format-TaskArg $runAsSid)) }
 if ($SqlcmdPath) { $argParts += @("-SqlcmdPath", (Format-TaskArg $SqlcmdPath)) }
 $taskArguments = $argParts -join " "
 
@@ -337,7 +497,7 @@ Write-Host " Gym System - Registro de tarea programada de respaldo" -ForegroundC
 Write-Host "====================================================" -ForegroundColor Cyan
 Write-Host "TASK_PLAN_NAME=$TaskPath$TaskName"
 Write-Host "TASK_PLAN_TRIGGER=Daily $DailyAt"
-Write-Host "TASK_PLAN_RUNAS=$RunAsAccount"
+Write-Host "TASK_PLAN_RUNAS=$RunAsAccount ($runAsSid)"
 Write-Host "TASK_PLAN_INSTALL=$InstallDirectory"
 Write-Host "TASK_PLAN_EXECUTE=$powershellExe"
 Write-Host "TASK_PLAN_ARGUMENTS=$taskArguments"
@@ -392,7 +552,10 @@ if ($PSCmdlet.ShouldProcess($InstallDirectory, "Instalar codigo de respaldo en d
     $copies = @($sourceFiles | ForEach-Object { @{ From = $_; To = (Join-Path $InstallDirectory ([System.IO.Path]::GetFileName($_))) } })
     if ($installedConfig) { $copies += @{ From = $AlertConfigPath; To = $installedConfig } }
     foreach ($c in $copies) {
-        if (-not [System.IO.Path]::GetFullPath($c.From).Equals([System.IO.Path]::GetFullPath($c.To), [System.StringComparison]::OrdinalIgnoreCase)) {
+        if ($installedConfig -and $c.To -eq $installedConfig) {
+            # Se instala exactamente el contenido verificado y leido una sola vez (no se vuelve a leer el origen)
+            [System.IO.File]::WriteAllBytes($c.To, $alertConfigBytes)
+        } elseif (-not [System.IO.Path]::GetFullPath($c.From).Equals([System.IO.Path]::GetFullPath($c.To), [System.StringComparison]::OrdinalIgnoreCase)) {
             Copy-Item -LiteralPath $c.From -Destination $c.To -Force
         }
         $ownFileOut = & $icacls $c.To "/setowner" "*$SidAdmins" "/C" "/Q" 2>&1
@@ -435,12 +598,6 @@ if ($PSCmdlet.ShouldProcess($LogDirectory, "Crear directorio de bitacora y estad
 # ---------------- Proteccion de bandejas de alertas (reserva + configurada) ----------------
 foreach ($ob in $outboxesToProtect) {
     if ($PSCmdlet.ShouldProcess($ob, "Crear y proteger bandeja de alertas (SYSTEM/Administradores + escritura para cuenta de tarea)")) {
-        $runAsSid = if ($runAsIsBuiltin) {
-            $SidSystem
-        } else {
-            (New-Object System.Security.Principal.NTAccount($RunAsAccount)).Translate([System.Security.Principal.SecurityIdentifier]).Value
-        }
-
         if ($ob.Equals($defaultAlertOutbox, [System.StringComparison]::OrdinalIgnoreCase)) {
             if (-not (Test-Path -LiteralPath $defaultAlertParent -PathType Container)) {
                 New-Item -ItemType Directory -Path $defaultAlertParent -Force | Out-Null
