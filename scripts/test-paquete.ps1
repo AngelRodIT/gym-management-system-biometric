@@ -1471,11 +1471,28 @@ GO
             try { $nbCrash = Invoke-ChildScript $installScript $nbArgs } finally { Remove-Item Env:\GYM_INSTALL_TEST_CRASH_AT -ErrorAction SilentlyContinue }
             $nbStCrash = Read-NbState
             $nbDbAfterCrash = Test-OtherDbExists
+            # Diagnóstico temprano: si el corte no terminó con 99 o la base no quedó en B, mostrar la salida del hijo, la fase
+            # del journal y el estado de las bases de B ANTES de consultar el marcador (si no, solo se vería «Cannot open database»).
+            if (($nbCrash.ExitCode -ne 99) -or -not $nbDbAfterCrash) {
+                Show-ChildOutput $nbCrash "Install-Gym (instalación nueva en B, corte base_migrada)"
+                $nbDbsB = @(Get-SqlRows $otherInstance "master" "SELECT name + ' state=' + state_desc + ' acceso=' + user_access_desc + ' auto_close=' + CAST(is_auto_close_on AS NVARCHAR(1)) FROM sys.databases WHERE database_id > 4 ORDER BY name;")
+                Write-Host "      Diagnóstico B: código=$($nbCrash.ExitCode); fase=$($nbStCrash.operacionEnCurso.fase); creacionBase=$($nbStCrash.operacionEnCurso.creacionBase); bases=[$($nbDbsB -join '; ')]" -ForegroundColor DarkGray
+            }
 
             # Ronda 1 (bloqueante 4): la identidad registrada se leyó en el mismo lote que el CREATE y coincide con la base real
             $nbIdent = $nbStCrash.operacionEnCurso.baseCreadaIdentidad
             $nbLive = Get-SqlRows $otherInstance "master" "SELECT LOWER(CAST(rs.family_guid AS NVARCHAR(64))) + '|' + LOWER(CAST(rs.database_guid AS NVARCHAR(64))) + '|' + CONVERT(NVARCHAR(30), d.create_date, 126) FROM sys.databases d JOIN sys.database_recovery_status rs ON rs.database_id = d.database_id WHERE d.name = N'$dbName';"
-            $nbMarkerLive = [string](Invoke-SqlScalar $otherInstance $dbName "SELECT CAST(value AS NVARCHAR(200)) FROM sys.extended_properties WHERE class = 0 AND name = N'GymInstalacionOperacion';")
+            $nbMarkerLive = ""
+            if ($nbDbAfterCrash) {
+                try {
+                    $nbMarkerLive = [string](Invoke-SqlScalar $otherInstance $dbName "SELECT CAST(value AS NVARCHAR(200)) FROM sys.extended_properties WHERE class = 0 AND name = N'GymInstalacionOperacion';")
+                } catch {
+                    Write-Host "      Diagnóstico B: la base [$dbName] figura en sys.databases pero no abre: $($_.Exception.Message)" -ForegroundColor DarkGray
+                    $nbDbsB = @(Get-SqlRows $otherInstance "master" "SELECT name + ' state=' + state_desc + ' acceso=' + user_access_desc + ' auto_close=' + CAST(is_auto_close_on AS NVARCHAR(1)) + ' owner=' + ISNULL(SUSER_SNAME(owner_sid), N'?') FROM sys.databases WHERE database_id > 4 ORDER BY name;")
+                    Write-Host "      Diagnóstico B: bases=[$($nbDbsB -join '; ')]" -ForegroundColor DarkGray
+                    Show-ChildOutput $nbCrash "Install-Gym (instalación nueva en B, corte base_migrada)"
+                }
+            }
             Assert-Check "Instalación nueva: base creada con nombre temporal único, identidad registrada antes del renombrado y marcador propio dentro de la base" (
                 ([string]$nbIdent.origen -eq "nombre_temporal_unico") -and ([string]$nbIdent.nombre -eq $dbName) -and ([string]$nbStCrash.operacionEnCurso.baseNombreTemporal -match ('^' + $dbName + '_crea_[0-9a-f]{32}$')) -and
                 ("$($nbIdent.familyGuid)|$($nbIdent.databaseGuid)|$($nbIdent.createDate)" -eq [string]$nbLive[0]) -and
