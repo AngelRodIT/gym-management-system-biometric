@@ -1918,6 +1918,36 @@ VALUES (@PlanId, '2026-02-01', 777.77, N'Efectivo', @OpId, N'ensayo_corte', N'Op
                 (-not [string]::IsNullOrWhiteSpace([string]$backupRec.familyGuid))
             ) "server=$($backupRec.serverName) family=$($backupRec.familyGuid)"
 
+            # Regresión (#44): una base ONLINE con AUTO_CLOSE y cerrada devuelve family_guid NULL en sys.database_recovery_status
+            # leída desde master; Get-GymSqlInstanceInfo debe leer igualmente su identidad (si no, toda restauración se rechaza).
+            $acDb = "GymAutoClose_$sfx"
+            $acMdf = Join-Path $dbFilesMain "$acDb.mdf"
+            $acLdf = Join-Path $dbFilesMain "$($acDb)_log.ldf"
+            try {
+                Invoke-SqlNonQuery $testInstance "master" "CREATE DATABASE [$acDb] ON (NAME = N'$acDb', FILENAME = N'$acMdf') LOG ON (NAME = N'$($acDb)_log', FILENAME = N'$acLdf'); ALTER DATABASE [$acDb] SET AUTO_CLOSE ON;"
+                $acClosed = $false
+                for ($i = 0; $i -lt 40 -and -not $acClosed; $i++) {
+                    Start-Sleep -Milliseconds 500
+                    $acRaw = Invoke-SqlScalar $testInstance "master" "SELECT CAST(family_guid AS NVARCHAR(64)) FROM sys.database_recovery_status WHERE database_id = DB_ID(N'$acDb');"
+                    $acClosed = ($null -eq $acRaw) -or ($acRaw -is [DBNull])
+                }
+                if (-not $acClosed) {
+                    $script:skipped.Add("Regresión AUTO_CLOSE: la base de prueba no llegó a cerrarse en 20 s; no se pudo reproducir family_guid NULL.")
+                    Write-Host "[SKIP] Regresión AUTO_CLOSE: la base no llegó a cerrarse." -ForegroundColor DarkYellow
+                } else {
+                    $acInfo = Get-GymSqlInstanceInfo -ServerInstance $testInstance -Database $acDb
+                    $acReal = [string](Invoke-SqlScalar $testInstance $acDb "SELECT LOWER(CAST(family_guid AS NVARCHAR(64))) FROM sys.database_recovery_status WHERE database_id = DB_ID();")
+                    Assert-Check "Identidad de base ONLINE con AUTO_CLOSE cerrada (family_guid NULL desde master): Get-GymSqlInstanceInfo la lee igualmente" (
+                        ([string]$acInfo.DatabaseStatus -eq "ONLINE") -and -not [string]::IsNullOrWhiteSpace([string]$acInfo.FamilyGuid) -and ([string]$acInfo.FamilyGuid -eq $acReal)
+                    ) "estado=$($acInfo.DatabaseStatus); leída=$($acInfo.FamilyGuid); real=$acReal; error=$($acInfo.IdentityError)"
+                }
+            } finally {
+                try { Invoke-SqlNonQuery $testInstance "master" "IF DB_ID(N'$acDb') IS NOT NULL BEGIN ALTER DATABASE [$acDb] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$acDb]; END;" } catch { Assert-Check "Limpieza de la base de regresión AUTO_CLOSE [$acDb]" $false $_.Exception.Message }
+            }
+            # Evidencia para diagnóstico: opciones de la base y family_guid leído desde master (sin abrirla) frente al de la función
+            $liveDiag = @(Get-SqlRows $testInstance "master" "SELECT CAST(d.is_auto_close_on AS NVARCHAR(4)), d.state_desc, ISNULL(LOWER(CAST(rs.family_guid AS NVARCHAR(64))), N'NULL') FROM sys.databases d LEFT JOIN sys.database_recovery_status rs ON rs.database_id = d.database_id WHERE d.name = N'$dbName';")
+            Write-Host "      [$dbName] auto_close|estado|family_guid(master)=$($liveDiag -join ';'); Get-GymSqlInstanceInfo=$($liveInfoV2.FamilyGuid); error=$($liveInfoV2.IdentityError)" -ForegroundColor DarkGray
+
             # Item 3: la identidad (FamilyGUID) solo se omite si la base NO está ONLINE; ONLINE con otra identidad se rechaza siempre
             $fakeOnline = $liveInfoV2 | Select-Object *
             $fakeOnline.FamilyGuid = [Guid]::NewGuid().ToString().ToLowerInvariant()

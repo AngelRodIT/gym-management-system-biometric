@@ -1092,6 +1092,31 @@ SELECT CAST(@@SERVERNAME AS NVARCHAR(256)) AS ServerName,
             } catch {
                 $identityError = $_.Exception.Message
             }
+            if ([string]::IsNullOrWhiteSpace($familyGuid) -and $dbStatus.Equals("ONLINE", [System.StringComparison]::OrdinalIgnoreCase)) {
+                # Una base ONLINE con AUTO_CLOSE (predeterminado en LocalDB/Express) que está cerrada devuelve NULL en
+                # sys.database_recovery_status consultada desde master. Se relee DENTRO del contexto de la base (lo que la
+                # abre) para no tomar una base sana por «identidad desconocida». Si no se puede entrar (SINGLE_USER ocupada,
+                # permisos), se conserva el resultado anterior y el error queda en IdentityError.
+                try {
+                    $cmd2b = $conn.CreateCommand()
+                    $cmd2b.CommandTimeout = 30
+                    $cmd2b.CommandText = @"
+DECLARE @proc NVARCHAR(400) = QUOTENAME(@DbName) + N'.sys.sp_executesql';
+EXEC @proc N'SELECT CAST(rs.family_guid AS NVARCHAR(64)) AS FamilyGuid, CAST(rs.database_guid AS NVARCHAR(64)) AS DatabaseGuid FROM sys.database_recovery_status rs WHERE rs.database_id = DB_ID();';
+"@
+                    [void]$cmd2b.Parameters.Add("@DbName", [System.Data.SqlDbType]::NVarChar, 128)
+                    $cmd2b.Parameters["@DbName"].Value = $Database
+                    $r2b = $cmd2b.ExecuteReader()
+                    try {
+                        if ($r2b.Read()) {
+                            if (-not $r2b.IsDBNull(0)) { $familyGuid = ([string]$r2b["FamilyGuid"]).ToLowerInvariant() }
+                            if (-not $r2b.IsDBNull(1)) { $databaseGuid = ([string]$r2b["DatabaseGuid"]).ToLowerInvariant() }
+                        }
+                    } finally { $r2b.Close() }
+                } catch {
+                    $identityError = (@($identityError, $_.Exception.Message) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) -join " | "
+                }
+            }
         }
 
         $serviceAccount = ""
