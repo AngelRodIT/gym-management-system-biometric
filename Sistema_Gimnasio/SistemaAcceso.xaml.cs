@@ -40,6 +40,16 @@ namespace Sistema_Gimnasio
             }
         }
 
+        private void MostrarFormulario(object sender, RoutedEventArgs e)
+        {
+            var formulario = (Expander)sender;
+            Dispatcher.InvokeAsync(() =>
+            {
+                var contenido = (UIElement)scrollFormularios.Content;
+                scrollFormularios.ScrollToVerticalOffset(formulario.TranslatePoint(new Point(), contenido).Y);
+            }, System.Windows.Threading.DispatcherPriority.Loaded);
+        }
+
         private void ConfigurarBloqueContingencia()
         {
             bool puedeCargar;
@@ -431,8 +441,16 @@ namespace Sistema_Gimnasio
             }
         }
 
+        private void MostrarSocio(DecisionAcceso decision)
+        {
+            txtNombre.Text = decision?.NombreSocio ?? "—";
+            txtMembresia.Text = decision?.NombrePlan ?? "—";
+            txtFechaFin.Text = decision?.FechaFin?.ToString("dd/MM/yyyy") ?? "—";
+        }
+
         private void MostrarConsultando(string mensaje)
         {
+            MostrarSocio(null);
             bdDecision.Background = new SolidColorBrush(Color.FromRgb(243, 244, 246));
             bdDecision.BorderBrush = new SolidColorBrush(Color.FromRgb(209, 213, 219));
             txtDecision.Foreground = new SolidColorBrush(Color.FromRgb(55, 65, 81));
@@ -446,6 +464,7 @@ namespace Sistema_Gimnasio
         {
             // Un error de entrada invalida cualquier resultado pendiente anterior.
             _coordinadorSolicitudes.Iniciar();
+            MostrarSocio(null);
             bdDecision.Background = new SolidColorBrush(Color.FromRgb(254, 242, 242));
             bdDecision.BorderBrush = new SolidColorBrush(Color.FromRgb(185, 28, 28));
             txtDecision.Foreground = new SolidColorBrush(Color.FromRgb(185, 28, 28));
@@ -489,9 +508,7 @@ namespace Sistema_Gimnasio
             txtMotivoDecision.Text = "Motivo: " + decision.Motivo;
             txtAccionDecision.Text = "Siguiente paso: " + decision.AccionSugerida;
 
-            txtNombre.Text = "Nombre: " + (decision.NombreSocio ?? string.Empty);
-            txtMembresia.Text = "Membresía: " + (decision.NombrePlan ?? string.Empty);
-            txtFechaFin.Text = "Vigencia: " + (decision.FechaFin.HasValue ? decision.FechaFin.Value.ToString("dd/MM/yyyy") : string.Empty);
+            MostrarSocio(decision);
 
             if (resultado.AsistenciaRegistrada && resultado.FechaHoraServidor.HasValue)
             {
@@ -523,9 +540,6 @@ namespace Sistema_Gimnasio
                     if (!this.IsLoaded) return;
                     _coordinadorSolicitudes.PublicarSiVigente(solicitud, () =>
                     {
-                        txtNombre.Text = "Nombre: ";
-                        txtMembresia.Text = "Membresía: ";
-                        txtFechaFin.Text = "Vigencia: ";
                         MostrarConsultando("Esperando lectura de huella…");
                     });
                 }));

@@ -14,7 +14,7 @@
             MouseLeftButtonDown="Border_MouseLeftButtonDown" Margin="0,0,0,-6">
         <Grid>
             <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="210" />
+                <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="*" />
             </Grid.ColumnDefinitions>
 
@@ -25,9 +25,34 @@
             </Grid.RowDefinitions>
 
             <!--Icono del menú-->
-            <Button Margin="20 28 0 35" Style="{StaticResource topButton}">
-                <Icon:PackIconMaterial Kind="Menu" Width="15" Height="15"/>
-            </Button>
+            <ToggleButton x:Name="hamburguerMenu" IsChecked="True" Width="40" Height="40"
+                          HorizontalAlignment="Left" Margin="22.5,20,0,33" Foreground="#465C2E"
+                          AutomationProperties.Name="Menú lateral">
+                <ToggleButton.Style>
+                    <Style TargetType="ToggleButton">
+                        <Setter Property="ToolTip" Value="Mostrar nombres del menú"/>
+                        <Setter Property="Background" Value="Transparent"/>
+                        <Setter Property="Template">
+                            <Setter.Value>
+                                <ControlTemplate TargetType="ToggleButton">
+                                    <Border Background="{TemplateBinding Background}" CornerRadius="10">
+                                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                    </Border>
+                                </ControlTemplate>
+                            </Setter.Value>
+                        </Setter>
+                        <Style.Triggers>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter Property="ToolTip" Value="Contraer menú"/>
+                            </Trigger>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter Property="Background" Value="#EDF2EA"/>
+                            </Trigger>
+                        </Style.Triggers>
+                    </Style>
+                </ToggleButton.Style>
+                <Icon:PackIconMaterial Kind="Menu" Width="21" Height="21"/>
+            </ToggleButton>
             <!--Panel superior: operador actual y controles de ventana-->
             <Grid Grid.Column="1" HorizontalAlignment="Right" VerticalAlignment="Top" Height="36" Margin="0,10,14,0">
                 <Grid.ColumnDefinitions>
@@ -78,14 +103,46 @@
                 </Button>
             </Grid>
 
-            <Border Grid.Row="1" Background="#465C2E" CornerRadius="0 50 0 30">
-                <DockPanel>
+            <Border Grid.Row="1" Background="#465C2E">
+                <Border.Style>
+                    <Style TargetType="Border">
+                        <Setter Property="Width" Value="210"/>
+                        <Setter Property="CornerRadius" Value="0,50,0,30"/>
+                        <Style.Triggers>
+                            <DataTrigger Binding="{Binding IsChecked, ElementName=hamburguerMenu}" Value="False">
+                                <!-- 15 px de margen + 20 px de espacio a cada lado del icono de 15 px. -->
+                                <Setter Property="Width" Value="85"/>
+                                <Setter Property="CornerRadius" Value="0,24,0,30"/>
+                            </DataTrigger>
+                        </Style.Triggers>
+                    </Style>
+                </Border.Style>
+                <DockPanel LastChildFill="False">
+                    <DockPanel.Resources>
+                        <Style TargetType="TextBlock">
+                            <Setter Property="Visibility" Value="{Binding IsChecked, ElementName=hamburguerMenu, Converter={StaticResource BoolToVis}}"/>
+                        </Style>
+                    </DockPanel.Resources>
                     <!--Menu logo-->
-                    <Border Width="80" Height="80" Padding="3" Background="White" CornerRadius="100"
-                            DockPanel.Dock="Top" HorizontalAlignment="Left" Margin="20 -30 0 0">
+                    <Border Padding="3" Background="White" CornerRadius="100" DockPanel.Dock="Top"
+                            HorizontalAlignment="Center" ToolTip="Gimnasio Zona Fitness">
+                        <Border.Style>
+                            <Style TargetType="Border">
+                                <Setter Property="Width" Value="80"/>
+                                <Setter Property="Height" Value="80"/>
+                                <Setter Property="Margin" Value="0,-28,0,6"/>
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding IsChecked, ElementName=hamburguerMenu}" Value="False">
+                                        <Setter Property="Width" Value="56"/>
+                                        <Setter Property="Height" Value="56"/>
+                                        <Setter Property="Margin" Value="0,14,0,0"/>
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </Border.Style>
                         <Ellipse>
                             <Ellipse.Fill>
-                                <ImageBrush ImageSource="/Images/Logo_zonafitness-modified.png" />
+                                <ImageBrush ImageSource="/Images/Logo_zonafitness-modified.png" Stretch="UniformToFill" />
                             </Ellipse.Fill>
                         </Ellipse>
                     </Border>
@@ -97,7 +154,7 @@
                     <Separator Margin="18" DockPanel.Dock="Top" Height="0.8" Background="#465C2E"/>
                     <!--Botones del menú-->
                     <StackPanel DockPanel.Dock="Top">
-                        <Button x:Name="InicioButton" Style="{StaticResource menuButton}" Click="InicioButton_Click">
+                        <Button x:Name="InicioButton" ToolTip="Inicio" Style="{StaticResource menuButton}" Click="InicioButton_Click">
                             <StackPanel Orientation="Horizontal">
                                 <Icon:PackIconMaterial Kind="WeightKilogram" Style="{StaticResource menuButtonIcon}"/>
                                 <TextBlock Text="Inicio"/>
@@ -106,7 +163,7 @@
                     </StackPanel>
                     <!--Boton miembros-->
                     <StackPanel DockPanel.Dock="Top">
-                        <Button x:Name="miembrosButton" Style="{StaticResource menuButton}" Click="miembrosButton_Click">
+                        <Button x:Name="miembrosButton" ToolTip="Miembros" Style="{StaticResource menuButton}" Click="miembrosButton_Click">
                             <StackPanel Orientation="Horizontal">
                                 <Icon:PackIconMaterial Kind="AccountMultipleOutline" Style="{StaticResource menuButtonIcon}"/>
                                 <TextBlock Text="Miembros"/>
@@ -115,7 +172,7 @@
                     </StackPanel>
                     <!--Boton pagos-->
                     <StackPanel DockPanel.Dock="Top">
-                        <Button x:Name="pagosButton" Style="{StaticResource menuButton}" Click="pagosButton_Click">
+                        <Button x:Name="pagosButton" ToolTip="Pagos" Style="{StaticResource menuButton}" Click="pagosButton_Click">
                             <StackPanel Orientation="Horizontal">
                                 <Icon:PackIconMaterial Kind="CashMultiple" Style="{StaticResource menuButtonIcon}"/>
                                 <TextBlock Text="Pagos"/>
@@ -124,7 +181,7 @@
                     </StackPanel>
                     <!--Boton membresías-->
                     <StackPanel DockPanel.Dock="Top">
-                        <Button x:Name="membresiasButton" Style="{StaticResource menuButton}" Click="membresiasButton_Click">
+                        <Button x:Name="membresiasButton" ToolTip="Membresías" Style="{StaticResource menuButton}" Click="membresiasButton_Click">
                             <StackPanel Orientation="Horizontal">
                                 <Icon:PackIconMaterial Kind="WalletMembership" Style="{StaticResource menuButtonIcon}"/>
                                 <TextBlock Text="Membresías"/>
@@ -133,7 +190,7 @@
                     </StackPanel>
                     <!--Boton Visitas-->
                     <StackPanel DockPanel.Dock="Top">
-                        <Button x:Name="visitasButton" Style="{StaticResource menuButton}" Click="visitasButton_Click">
+                        <Button x:Name="visitasButton" ToolTip="Visitas" Style="{StaticResource menuButton}" Click="visitasButton_Click">
                             <StackPanel Orientation="Horizontal">
                                 <Icon:PackIconMaterial Kind="Account" Style="{StaticResource menuButtonIcon}"/>
                                 <TextBlock Text="Visitas"/>
@@ -142,7 +199,7 @@
                     </StackPanel>
                     <!--Boton Sistema de acceso-->
                     <StackPanel DockPanel.Dock="Top">
-                        <Button x:Name="accesoButton" Style="{StaticResource menuButton}" Click="acessoButton_Click">
+                        <Button x:Name="accesoButton" ToolTip="Sistema de acceso" Style="{StaticResource menuButton}" Click="acessoButton_Click">
                             <StackPanel Orientation="Horizontal">
                                 <Icon:PackIconMaterial Kind="Application" Style="{StaticResource menuButtonIcon}"/>
                                 <TextBlock Text="Sistema de acceso"/>
@@ -151,7 +208,7 @@
                     </StackPanel>
                     <!--Boton Usuarios (solo admin)-->
                     <StackPanel DockPanel.Dock="Top">
-                        <Button x:Name="usuariosButton" Style="{StaticResource menuButton}" Click="usuariosButton_Click">
+                        <Button x:Name="usuariosButton" ToolTip="Usuarios" Style="{StaticResource menuButton}" Click="usuariosButton_Click">
                             <StackPanel Orientation="Horizontal">
                                 <Icon:PackIconMaterial Kind="AccountMultiple" Style="{StaticResource menuButtonIcon}"/>
                                 <TextBlock Text="Usuarios"/>
@@ -160,7 +217,7 @@
                     </StackPanel>
                     <!--Boton Auditoria (solo admin)-->
                     <StackPanel DockPanel.Dock="Top">
-                        <Button x:Name="auditoriaButton" Style="{StaticResource menuButton}" Click="auditoriaButton_Click">
+                        <Button x:Name="auditoriaButton" ToolTip="Auditoría" Style="{StaticResource menuButton}" Click="auditoriaButton_Click">
                             <StackPanel Orientation="Horizontal">
                                 <Icon:PackIconMaterial Kind="FileDocument" Style="{StaticResource menuButtonIcon}"/>
                                 <TextBlock Text="Auditoría"/>
