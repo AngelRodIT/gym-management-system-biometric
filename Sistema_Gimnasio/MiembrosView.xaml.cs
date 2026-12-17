@@ -23,12 +23,41 @@ namespace Sistema_Gimnasio.Views
   
     public partial class MiembrosView : UserControl
     {
+        private static readonly CultureInfo Mexico = CultureInfo.GetCultureInfo("es-MX");
+
+        // Filtro por estado activo: todos, activos, vencen, inactivos o sinhuella
+        private string _filtroEstado = "todos";
+        private long? _idSeleccionado;
+
         public MiembrosView()
         {
             InitializeComponent();
             CargarMiembros();
 
         }
+
+        /// <summary>Muestra la lista ya filtrada por el texto indicado (búsqueda global del shell).</summary>
+        public void AplicarBusqueda(string texto)
+        {
+            chipTodos.IsChecked = true;
+            _filtroEstado = "todos";
+            txtSearch.Text = texto ?? string.Empty;
+            AplicarFiltros();
+            txtSearch.Focus();
+        }
+
+        /// <summary>Atajo "Nuevo miembro" del shell: abre el mismo alta de siempre (WinForms).</summary>
+        public void IniciarAlta()
+        {
+            addButton_Click(this, new RoutedEventArgs());
+        }
+
+        /// <summary>Atajo "Registrar pago": deja la búsqueda lista; el cobro se abre desde la ficha del socio.</summary>
+        public void PrepararCobro()
+        {
+            txtSearch.Focus();
+        }
+
         private void CargarMiembros()
         {
             try
@@ -38,16 +67,13 @@ namespace Sistema_Gimnasio.Views
 
                 if (dt != null)
                 {
-                    dt.Columns.Add("Iniciales", typeof(string));
-                    foreach (DataRow fila in dt.Rows)
-                    {
-                        var palabras = fila["nombre"].ToString().Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
-                        fila["Iniciales"] = string.Concat(palabras.Take(2).Select(p => StringInfo.GetNextTextElement(p))).ToUpperInvariant();
-                    }
+                    PrepararColumnasVista(dt, ObtenerIdsSinHuella(conexion), ObtenerPlanes());
                     dt.DefaultView.Sort = (membersDataGrid.ItemsSource as DataView)?.Sort ?? "id DESC";
-                    FiltroTabla.Aplicar(dt.DefaultView, txtSearch.Text);
+                    FiltroTabla.Aplicar(dt.DefaultView, txtSearch.Text, ExpresionFiltroEstado());
 
                     membersDataGrid.ItemsSource = dt.DefaultView;
+                    ActualizarConteos(dt);
+                    RestaurarSeleccion(dt.DefaultView);
                 }
                 else
                 {
@@ -88,9 +114,25 @@ namespace Sistema_Gimnasio.Views
             }
         }
 
-         private void membersDataGrid_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        private void membersDataGrid_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
-           
+            MostrarFicha(membersDataGrid.SelectedItem as DataRowView);
+        }
+
+        private void CerrarFicha_Click(object sender, RoutedEventArgs e)
+        {
+            membersDataGrid.SelectedItem = null;
+        }
+
+        private void Filtro_Click(object sender, RoutedEventArgs e)
+        {
+            if (ReferenceEquals(sender, chipActivos)) _filtroEstado = "activos";
+            else if (ReferenceEquals(sender, chipVencen)) _filtroEstado = "vencen";
+            else if (ReferenceEquals(sender, chipInactivos)) _filtroEstado = "inactivos";
+            else if (ReferenceEquals(sender, chipSinHuella)) _filtroEstado = "sinhuella";
+            else _filtroEstado = "todos";
+
+            AplicarFiltros();
         }
 
         // Lógica para editar un miembro
@@ -296,7 +338,250 @@ namespace Sistema_Gimnasio.Views
 
         private void txtSearch_TextChanged(object sender, TextChangedEventArgs e)
         {
-            FiltroTabla.Aplicar(membersDataGrid?.ItemsSource as DataView, ((TextBox)sender).Text);
+            AplicarFiltros();
+        }
+
+        private void AplicarFiltros()
+        {
+            if (membersDataGrid == null)
+            {
+                return;
+            }
+
+            FiltroTabla.Aplicar(membersDataGrid.ItemsSource as DataView, txtSearch.Text, ExpresionFiltroEstado());
+        }
+
+        private string ExpresionFiltroEstado()
+        {
+            switch (_filtroEstado)
+            {
+                case "activos": return "EstadoClave IN ('ok', 'warn')";
+                case "vencen": return "EstadoClave = 'warn'";
+                case "inactivos": return "EstadoClave IN ('bad', 'gray')";
+                case "sinhuella": return "TieneHuella = false";
+                default: return null;
+            }
+        }
+
+        // ---------- Datos derivados para la vista (solo presentación; no se escriben en la base) ----------
+
+        private static HashSet<long> ObtenerIdsSinHuella(Miembro_Conexion conexion)
+        {
+            try
+            {
+                return conexion.ObtenerIdsSociosSinHuella();
+            }
+            catch (Exception)
+            {
+                // Sin permiso o sin conexión: el filtro "Sin huella" queda vacío, el resto sigue funcionando.
+                return new HashSet<long>();
+            }
+        }
+
+        private static Dictionary<long, Membresias_agregar> ObtenerPlanes()
+        {
+            Dictionary<long, Membresias_agregar> planes = new Dictionary<long, Membresias_agregar>();
+            try
+            {
+                DataTable catalogo = new Membresias_conexion().ObtenerMembresia(true);
+                foreach (DataRow fila in catalogo.Rows)
+                {
+                    long id = Convert.ToInt64(fila["id"]);
+                    planes[id] = new Membresias_agregar
+                    {
+                        id = id,
+                        Nombre = fila["Nombre"].ToString(),
+                        Duracion = Convert.ToInt32(fila["Duracion"]),
+                        Precio = Convert.ToDecimal(fila["Precio"]),
+                        UnidadDuracion = fila["UnidadDuracion"] == DBNull.Value ? string.Empty : fila["UnidadDuracion"].ToString()
+                    };
+                }
+            }
+            catch (Exception)
+            {
+                // Sin permiso de catálogo: la lista se muestra sin precio ni aviso de renovación.
+            }
+
+            return planes;
+        }
+
+        private static string TextoDuracion(Membresias_agregar plan)
+        {
+            bool meses = string.Equals(plan.UnidadDuracion, "Meses", StringComparison.OrdinalIgnoreCase);
+            string unidad = meses ? (plan.Duracion == 1 ? "mes" : "meses") : (plan.Duracion == 1 ? "día" : "días");
+            return plan.Duracion.ToString(Mexico) + " " + unidad;
+        }
+
+        private static string TextoPrecio(decimal precio)
+        {
+            return precio.ToString(precio % 1 == 0 ? "C0" : "C2", Mexico);
+        }
+
+        private static string TextoOVacio(object valor, string vacio)
+        {
+            string texto = valor == null || valor == DBNull.Value ? null : valor.ToString().Trim();
+            return string.IsNullOrEmpty(texto) ? vacio : texto;
+        }
+
+        private static void AgregarColumna(DataTable dt, string nombre, Type tipo)
+        {
+            if (!dt.Columns.Contains(nombre))
+            {
+                dt.Columns.Add(nombre, tipo);
+            }
+        }
+
+        private static void PrepararColumnasVista(DataTable dt, HashSet<long> sinHuella, Dictionary<long, Membresias_agregar> planes)
+        {
+            string[] textos =
+            {
+                "Iniciales", "EstadoClave", "EstadoEtiqueta", "VigenciaTexto", "VigenciaRango", "HuellaTexto", "PlanDetalle",
+                "TelefonoTexto", "DireccionTexto", "EdadTexto", "RegistroTexto", "InicioTexto", "FinTexto", "RestanTexto", "AvisoPago"
+            };
+            foreach (string nombre in textos)
+            {
+                AgregarColumna(dt, nombre, typeof(string));
+            }
+
+            AgregarColumna(dt, "Progreso", typeof(double));
+            AgregarColumna(dt, "DiasRestantes", typeof(int));
+            AgregarColumna(dt, "TieneHuella", typeof(bool));
+
+            DateTime hoy = DateTime.Today;
+
+            foreach (DataRow fila in dt.Rows)
+            {
+                var palabras = fila["nombre"].ToString().Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+                fila["Iniciales"] = string.Concat(palabras.Take(2).Select(p => StringInfo.GetNextTextElement(p))).ToUpperInvariant();
+
+                DateTime? inicio = fila["fechaInicio"] == DBNull.Value ? (DateTime?)null : Convert.ToDateTime(fila["fechaInicio"]);
+                DateTime? fin = fila["fechaFin"] == DBNull.Value ? (DateTime?)null : Convert.ToDateTime(fila["fechaFin"]);
+                EstadoVigencia estado = VigenciaVista.Evaluar(inicio, fin, hoy);
+
+                fila["EstadoClave"] = estado.Clave;
+                fila["EstadoEtiqueta"] = estado.Etiqueta;
+                fila["VigenciaTexto"] = estado.Texto;
+                fila["Progreso"] = estado.Progreso;
+                fila["DiasRestantes"] = estado.Dias.HasValue ? (object)estado.Dias.Value : DBNull.Value;
+                fila["VigenciaRango"] = fin.HasValue
+                    ? (inicio.HasValue ? inicio.Value.ToString("dd/MM/yyyy") : "—") + " → " + fin.Value.ToString("dd/MM/yyyy")
+                    : "Sin vigencia";
+                fila["InicioTexto"] = inicio.HasValue ? inicio.Value.ToString("dd/MM/yyyy") : "—";
+                fila["FinTexto"] = fin.HasValue ? fin.Value.ToString("dd/MM/yyyy") : "—";
+                fila["RestanTexto"] = estado.Dias.HasValue ? VigenciaVista.Plural(Math.Max(0, estado.Dias.Value)) : "—";
+
+                long id = Convert.ToInt64(fila["id"]);
+                bool tieneHuella = !sinHuella.Contains(id);
+                fila["TieneHuella"] = tieneHuella;
+                fila["HuellaTexto"] = tieneHuella ? "Registrada" : "Sin registrar";
+
+                fila["TelefonoTexto"] = TextoOVacio(fila["telefono"], "Sin teléfono");
+                fila["DireccionTexto"] = TextoOVacio(fila["direccion"], "—");
+                fila["EdadTexto"] = fila["edad"] == DBNull.Value ? "—" : fila["edad"] + " años";
+                fila["RegistroTexto"] = fila["fechaRegistro"] == DBNull.Value ? "—" : Convert.ToDateTime(fila["fechaRegistro"]).ToString("dd/MM/yyyy");
+
+                Membresias_agregar plan = null;
+                if (fila["idMembresia"] != DBNull.Value)
+                {
+                    planes.TryGetValue(Convert.ToInt64(fila["idMembresia"]), out plan);
+                }
+
+                fila["PlanDetalle"] = plan == null ? string.Empty : TextoPrecio(plan.Precio) + " · " + TextoDuracion(plan);
+                fila["AvisoPago"] = ConstruirAvisoPago(estado, inicio, fin, plan, hoy);
+            }
+        }
+
+        private static string ConstruirAvisoPago(EstadoVigencia estado, DateTime? inicio, DateTime? fin, Membresias_agregar plan, DateTime hoy)
+        {
+            if (!fin.HasValue)
+            {
+                return string.Empty;
+            }
+
+            if (estado.Clave == "bad")
+            {
+                return estado.Texto + ". Al pagar, la vigencia empieza hoy.";
+            }
+
+            if (plan == null || plan.Duracion <= 0)
+            {
+                return string.Empty;
+            }
+
+            DateTime nuevoFin = VigenciaCalculador.CalcularVigencia(inicio, fin, hoy, plan.Duracion, plan.UnidadDuracion).FechaFin;
+            return "Si paga hoy, los días se suman: terminaría el " + nuevoFin.ToString("dd/MM/yyyy") + ".";
+        }
+
+        private void ActualizarConteos(DataTable dt)
+        {
+            int total = dt.Rows.Count;
+            int activos = 0, vencen = 0, inactivos = 0, sinHuella = 0;
+            foreach (DataRow fila in dt.Rows)
+            {
+                string clave = fila["EstadoClave"] as string;
+                if (clave == "ok" || clave == "warn") activos++;
+                if (clave == "warn") vencen++;
+                if (clave == "bad" || clave == "gray") inactivos++;
+                if (!(bool)fila["TieneHuella"]) sinHuella++;
+            }
+
+            chipTodos.Content = "Todos  " + total;
+            chipActivos.Content = "Activos  " + activos;
+            chipVencen.Content = "Vencen pronto  " + vencen;
+            chipInactivos.Content = "Inactivos  " + inactivos;
+            chipSinHuella.Content = "Sin huella  " + sinHuella;
+            txtResumenMiembros.Text = activos + " activos de " + total;
+        }
+
+        private void RestaurarSeleccion(DataView vista)
+        {
+            if (!_idSeleccionado.HasValue)
+            {
+                return;
+            }
+
+            foreach (DataRowView fila in vista)
+            {
+                if ((long)fila.Row["id"] == _idSeleccionado.Value)
+                {
+                    membersDataGrid.SelectedItem = fila;
+                    return;
+                }
+            }
+
+            MostrarFicha(null);
+        }
+
+        // ---------- Ficha lateral ----------
+
+        private void MostrarFicha(DataRowView fila)
+        {
+            if (fila == null)
+            {
+                _idSeleccionado = null;
+                fichaPanel.DataContext = null;
+                fichaPanel.Visibility = Visibility.Collapsed;
+                return;
+            }
+
+            _idSeleccionado = (long)fila.Row["id"];
+            fichaPanel.DataContext = fila;
+
+            string clave = fila.Row["EstadoClave"] as string;
+            string texto = clave == "ok" ? "Ok" : clave == "warn" ? "Warn" : clave == "bad" ? "Bad" : "Muted";
+            string fondo = clave == "ok" ? "OkBg" : clave == "warn" ? "WarnBg" : clave == "bad" ? "BadBg" : "GrayBg";
+
+            FichaBadge.SetResourceReference(Border.BackgroundProperty, fondo);
+            FichaStatus.SetResourceReference(TextBlock.ForegroundProperty, texto);
+            FichaBarra.SetResourceReference(ProgressBar.ForegroundProperty, clave == "warn" ? "Warn" : clave == "bad" ? "Bad" : "Brand");
+
+            string aviso = fila.Row["AvisoPago"] as string;
+            FichaAviso.Visibility = string.IsNullOrEmpty(aviso) ? Visibility.Collapsed : Visibility.Visible;
+            FichaAviso.SetResourceReference(Border.BackgroundProperty, clave == "bad" ? "BadBg" : clave == "warn" ? "WarnBg" : "Soft");
+            FichaAvisoTexto.SetResourceReference(TextBlock.ForegroundProperty, clave == "bad" ? "Bad" : clave == "warn" ? "Warn" : "Ink2");
+
+            FichaHuella.SetResourceReference(TextBlock.ForegroundProperty, (bool)fila.Row["TieneHuella"] ? "Ok" : "Warn");
+            fichaPanel.Visibility = Visibility.Visible;
         }
     }
 }

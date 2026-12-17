@@ -1,0 +1,60 @@
+using System;
+using System.Globalization;
+
+namespace Sistema_Gimnasio
+{
+    /// <summary>
+    /// Estado visual de la vigencia de un socio (Activo, Vence pronto, Inactivo, Sin membresía).
+    /// Solo presentación: calcula a partir de fechaInicio/fechaFin y no escribe nada en la base de datos.
+    /// </summary>
+    internal sealed class EstadoVigencia
+    {
+        /// <summary>"ok", "warn", "bad" o "gray"; coincide con las claves de color del tema (Ok, Warn, Bad).</summary>
+        public string Clave { get; set; }
+        public string Etiqueta { get; set; }
+        public string Texto { get; set; }
+        public int? Dias { get; set; }
+        /// <summary>Fracción de la vigencia que aún queda, de 0 a 1.</summary>
+        public double Progreso { get; set; }
+    }
+
+    internal static class VigenciaVista
+    {
+        /// <summary>Días restantes a partir de los cuales el socio se considera "Vence pronto".</summary>
+        public const int DiasVencePronto = 5;
+
+        public static EstadoVigencia Evaluar(DateTime? inicio, DateTime? fin, DateTime hoy)
+        {
+            if (!fin.HasValue)
+            {
+                return new EstadoVigencia { Clave = "gray", Etiqueta = "Sin membresía", Texto = "Sin vigencia", Dias = null, Progreso = 0 };
+            }
+
+            int dias = (int)(fin.Value.Date - hoy.Date).TotalDays;
+            double progreso = 0;
+            if (dias > 0)
+            {
+                double total = inicio.HasValue ? (fin.Value.Date - inicio.Value.Date).TotalDays : 0;
+                progreso = total > 0 ? Math.Max(0, Math.Min(1, dias / total)) : 1;
+            }
+
+            if (dias < 0)
+            {
+                return new EstadoVigencia { Clave = "bad", Etiqueta = "Inactivo", Texto = "Venció hace " + Plural(-dias), Dias = dias, Progreso = 0 };
+            }
+
+            if (dias <= DiasVencePronto)
+            {
+                string texto = dias == 0 ? "Vence hoy" : "Quedan " + Plural(dias);
+                return new EstadoVigencia { Clave = "warn", Etiqueta = "Vence pronto", Texto = texto, Dias = dias, Progreso = progreso };
+            }
+
+            return new EstadoVigencia { Clave = "ok", Etiqueta = "Activo", Texto = "Quedan " + Plural(dias), Dias = dias, Progreso = progreso };
+        }
+
+        public static string Plural(int dias)
+        {
+            return dias == 1 ? "1 día" : dias.ToString(CultureInfo.InvariantCulture) + " días";
+        }
+    }
+}

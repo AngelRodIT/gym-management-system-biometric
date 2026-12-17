@@ -677,4 +677,62 @@
             </Setter.Value>
         </Setter>
     </Style>
+
+    <!-- ===================== Chips de filtro y barras de progreso ===================== -->
+    <Style x:Key="FiltroChip" TargetType="RadioButton">
+        <Setter Property="Foreground" Value="{DynamicResource Ink2}"/>
+        <Setter Property="FontWeight" Value="Medium"/>
+        <Setter Property="Margin" Value="0,0,8,0"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="RadioButton">
+                    <Border x:Name="Fondo" CornerRadius="16" Padding="14,6" Background="{DynamicResource Soft}"
+                            BorderBrush="{DynamicResource Line}" BorderThickness="1">
+                        <ContentPresenter VerticalAlignment="Center"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="Fondo" Property="Background" Value="{DynamicResource Hover}"/>
+                        </Trigger>
+                        <Trigger Property="IsChecked" Value="True">
+                            <Setter TargetName="Fondo" Property="Background" Value="{DynamicResource Brand}"/>
+                            <Setter TargetName="Fondo" Property="BorderBrush" Value="{DynamicResource Brand}"/>
+                            <Setter Property="Foreground" Value="{DynamicResource OnBrand}"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+    <Style TargetType="ProgressBar">
+        <Setter Property="Height" Value="6"/>
+        <Setter Property="Foreground" Value="{DynamicResource Brand}"/>
+        <Setter Property="Background" Value="{DynamicResource Track}"/>
+        <Setter Property="BorderThickness" Value="0"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="ProgressBar">
+                    <Grid>
+                        <Border x:Name="PART_Track" CornerRadius="3" Background="{TemplateBinding Background}"/>
+                        <Border x:Name="PART_Indicator" CornerRadius="3" HorizontalAlignment="Left" Background="{TemplateBinding Foreground}"/>
+                    </Grid>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+    <!-- Etiqueta de estado: fondo tenue y texto del color de estado (se cambian con DataTrigger) -->
+    <Style x:Key="EstadoBadge" TargetType="Border">
+        <Setter Property="Background" Value="{DynamicResource GrayBg}"/>
+        <Setter Property="CornerRadius" Value="8"/>
+        <Setter Property="Padding" Value="8,3"/>
+        <Setter Property="HorizontalAlignment" Value="Left"/>
+    </Style>
+    <Style x:Key="Avatar" TargetType="Border">
+        <Setter Property="Background" Value="{DynamicResource GrayBg}"/>
+        <Setter Property="Width" Value="32"/>
+        <Setter Property="Height" Value="32"/>
+        <Setter Property="CornerRadius" Value="16"/>
+    </Style>
 </ResourceDictionary>

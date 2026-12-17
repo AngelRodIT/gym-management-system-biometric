@@ -7,7 +7,17 @@ namespace Sistema_Gimnasio
     {
         public static void Aplicar(DataView vista, string texto)
         {
+            Aplicar(vista, texto, null);
+        }
+
+        /// <summary>
+        /// Igual que la sobrecarga de dos parámetros, pero combina el texto con una condición adicional
+        /// de RowFilter (por ejemplo el chip de estado de Miembros). La condición es una expresión interna, no texto del usuario.
+        /// </summary>
+        public static void Aplicar(DataView vista, string texto, string filtroAdicional)
+        {
             if (vista == null) return;
+            if (texto == null) texto = "";
 
             // RowFilter interpreta estos caracteres como patrones incluso entre comillas.
             var literal = new StringBuilder();
@@ -24,9 +34,11 @@ namespace Sistema_Gimnasio
                 }
             }
 
+            bool hayAdicional = !string.IsNullOrWhiteSpace(filtroAdicional);
+
             if (literal.Length == 0)
             {
-                vista.RowFilter = "";
+                vista.RowFilter = hayAdicional ? filtroAdicional : "";
                 return;
             }
 
@@ -34,7 +46,7 @@ namespace Sistema_Gimnasio
             string filtro = $"[{nombre}] LIKE '%{literal}%' OR Convert(id, 'System.String') LIKE '%{literal}%'";
             if (vista.Table.Columns.Contains("NombreMembresia"))
                 filtro += $" OR NombreMembresia LIKE '%{literal}%'";
-            vista.RowFilter = filtro;
+            vista.RowFilter = hayAdicional ? $"({filtro}) AND ({filtroAdicional})" : filtro;
         }
     }
 }
