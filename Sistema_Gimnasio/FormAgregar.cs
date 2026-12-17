@@ -19,7 +19,6 @@ namespace Sistema_Gimnasio
         private static readonly Color ColorBannerExitoTexto = Color.FromArgb(22, 101, 52);
 
         private frmDBEnrollment Huella;
-        private bool mostrarEnUnaSolaPagina = false;
         private readonly Func<IRepositorioMiembros> _repositorioFactory;
         private MiembrosRegistroServicio _servicioRegistro;
         private bool _validacionMostrada;
@@ -218,20 +217,11 @@ namespace Sistema_Gimnasio
 
         private void MostrarPanelDatosPersonales()
         {
-            if (mostrarEnUnaSolaPagina)
-            {
-                return;
-            }
-
-            panelDatosper.Size = new Size(1214, 446);
-            panelDatosper.Location = new Point(16, 63);
+            panelBiometrico.Visible = false;
             panelDatosper.Visible = true;
-            panelDatosper.SendToBack();
-
-            panelBiometrico.Size = new Size(1214, 56);
-            panelBiometrico.Location = new Point(16, 515);
-            panelBiometrico.Visible = true;
-            panelBiometrico.BringToFront();
+            paso.Text = "1 de 2   ·   Datos personales";
+            AcceptButton = ContinuarBut;
+            NombreText.Focus();
 
             // Si se regresa a datos personales, pausar la captura del lector
             FingerprintManager.Instance.Detener();
@@ -252,7 +242,7 @@ namespace Sistema_Gimnasio
             AceptarBut.Visible = false;
         }
 
-        private void button2_Click(object sender, EventArgs e)
+        private void RegresarBut_Click(object sender, EventArgs e)
         {
             MostrarPanelDatosPersonales();
         }
@@ -409,20 +399,12 @@ namespace Sistema_Gimnasio
                 return;
             }
 
-            if (mostrarEnUnaSolaPagina)
-            {
-                return;
-            }
-
-            panelDatosper.Size = new Size(1214, 56);
-            panelDatosper.Location = new Point(16, 63);
-            panelDatosper.Visible = true;
-            panelDatosper.SendToBack();
-
-            panelBiometrico.Size = new Size(1214, 446);
-            panelBiometrico.Location = new Point(16, 124);
+            socio.Text = NombreText.Text.Trim();
+            paso.Text = "2 de 2   ·   Huella digital";
+            panelDatosper.Visible = false;
             panelBiometrico.Visible = true;
-            panelBiometrico.BringToFront();
+            AcceptButton = null;
+            RegresarBut.Focus();
 
             if (Huella == null || Huella.IsDisposed)
             {
@@ -441,30 +423,13 @@ namespace Sistema_Gimnasio
 
         private void AbrirFormularioEnPanel(Form formulario)
         {
+            if (formulario.Parent == panelContenedor) return;
             panelContenedor.Controls.Clear();
             formulario.TopLevel = false;
             formulario.Dock = DockStyle.Fill;
             panelContenedor.Controls.Add(formulario);
             panelContenedor.Tag = formulario;
             formulario.Show();
-        }
-
-        private void NombreText_TextChanged(object sender, EventArgs e)
-        {
-        }
-
-        private void FormAgregar_Load_1(object sender, EventArgs e)
-        {
-        }
-
-        private void panelDatosper_Paint(object sender, PaintEventArgs e)
-        {
-        }
-
-        private void closeButton_Click(object sender, EventArgs e)
-        {
-            LimpiarControlHuella();
-            this.Close();
         }
 
         private void LimpiarControlHuella()
@@ -485,14 +450,6 @@ namespace Sistema_Gimnasio
             {
                 Debug.WriteLine("Error al limpiar control de huella: " + ex.Message);
             }
-        }
-
-        private void panel1_Paint(object sender, PaintEventArgs e)
-        {
-        }
-
-        private void NombreText_TextChanged_1(object sender, EventArgs e)
-        {
         }
     }
 }

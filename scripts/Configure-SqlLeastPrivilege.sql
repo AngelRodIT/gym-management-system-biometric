@@ -12,10 +12,17 @@
    mínimos por tabla para el login SQL propio de la aplicación.
  - Impide UPDATE y DELETE sobre dbo.AuditoriaOperaciones y dbo.AuditoriaArchivoTrimestral
    (auditoría estrictamente append-only en SQL Server).
- - Impide DELETE sobre dbo.Operadores y dbo.Membresias (retiro lógico y cuentas).
+ - Impide DELETE sobre dbo.Membresias (retiro lógico).
+ - dbo.Operadores: DENY SELECT sobre toda la tabla (usuarios, roles, estados y credenciales) y
+   DENY INSERT/UPDATE/DELETE directos; lectura de cuentas solo por procedimiento con token admin.
+   dbo.SecretosServidor e dbo.IntentosLoginFallidos (006): sin acceso directo. Alta, edición de rol/estado, restablecimiento, cambio propio y obtención de sal pasan
+   por procedimientos WITH EXECUTE AS OWNER (migración 006). El primer admin se da de alta solo
+   como DBA mediante scripts/Initialize-FirstAdmin.ps1.
  - dbo.Asistencias (migración 004) es append-only: SELECT/INSERT y DENY UPDATE, DELETE.
  - dbo.Pagos (incluye medio de pago y comprobante interno de migración 005) es append-only: SELECT/INSERT y DENY UPDATE, DELETE.
  - dbo.ReferenciasCobroAnuladas (migración 005) es append-only: SELECT/INSERT y DENY UPDATE, DELETE.
+ - dbo.SesionesOperador (migración 006): sin acceso directo; solo EXECUTE de los procedimientos de sesión y operadores.
+   dbo.ConfiguracionGimnasio: solo SELECT (la zona horaria y la reparación de 004 son solo DBA).
  - Retira db_owner / db_datawriter genéricos si el usuario los tenía y deniega DDL.
  - La cuenta Windows del puesto de recepción NO debe recibir login directo a SQL
    en producción; solo la aplicación usa este login SQL dedicado (ver Docs/OPERADORES_SEGURIDAD.md).
@@ -133,7 +140,40 @@ BEGIN TRY
         PRINT N'AVISO: dbo.Asistencias no existe todavía; aplica database/migrations/004_asistencia.sql (concede los permisos del rol) o re-ejecuta este script después.';
     END;
 
-    GRANT SELECT, INSERT, UPDATE ON dbo.Operadores TO [rl_GymAppRuntime];
+    -- Migración 006: sesiones de operador y gestión de cuentas solo por procedimiento; configuración de solo lectura.
+    IF OBJECT_ID(N'dbo.SesionesOperador', N'U') IS NOT NULL
+    BEGIN
+        EXEC sp_executesql N'
+            DENY SELECT, INSERT, UPDATE, DELETE ON dbo.SesionesOperador TO [rl_GymAppRuntime];
+            DENY SELECT, INSERT, UPDATE, DELETE ON dbo.SecretosServidor TO [rl_GymAppRuntime];
+            DENY SELECT, INSERT, UPDATE, DELETE ON dbo.IntentosLoginFallidos TO [rl_GymAppRuntime];
+            DENY EXECUTE ON dbo.fn_Operador_HmacUsuario TO [rl_GymAppRuntime];
+            GRANT SELECT ON dbo.ConfiguracionGimnasio TO [rl_GymAppRuntime];
+            DENY INSERT, UPDATE, DELETE ON dbo.ConfiguracionGimnasio TO [rl_GymAppRuntime];
+            GRANT EXECUTE ON dbo.usp_Operador_ObtenerParametrosClave TO [rl_GymAppRuntime];
+            GRANT EXECUTE ON dbo.usp_SesionOperador_Abrir TO [rl_GymAppRuntime];
+            GRANT EXECUTE ON dbo.usp_SesionOperador_Renovar TO [rl_GymAppRuntime];
+            GRANT EXECUTE ON dbo.usp_SesionOperador_Cerrar TO [rl_GymAppRuntime];
+            GRANT EXECUTE ON dbo.usp_SesionOperador_CerrarPorHash TO [rl_GymAppRuntime];
+            GRANT EXECUTE ON dbo.usp_Operador_Crear TO [rl_GymAppRuntime];
+            GRANT EXECUTE ON dbo.usp_Operador_ActualizarPerfil TO [rl_GymAppRuntime];
+            GRANT EXECUTE ON dbo.usp_Operador_RestablecerClave TO [rl_GymAppRuntime];
+            GRANT EXECUTE ON dbo.usp_Operador_CambiarClavePropia TO [rl_GymAppRuntime];
+            GRANT EXECUTE ON dbo.usp_Operador_HayRegistrados TO [rl_GymAppRuntime];
+            GRANT EXECUTE ON dbo.usp_Operador_ObtenerPorId TO [rl_GymAppRuntime];
+            GRANT EXECUTE ON dbo.usp_Operador_Listar TO [rl_GymAppRuntime];
+            DENY EXECUTE ON dbo.usp_Configuracion_FijarZonaHoraria TO [rl_GymAppRuntime];
+            DENY EXECUTE ON dbo.usp_Asistencia_RepararFechaRegistroUtc TO [rl_GymAppRuntime];
+        ';
+    END;
+
+    -- dbo.Operadores: prohibida toda lectura directa (usuarios, roles, estados y credenciales) y toda escritura directa.
+    -- Cuentas solo por procedimiento con token (migración 006). El primer administrador lo da de alta el DBA
+    -- (scripts/Initialize-FirstAdmin.ps1).
+    REVOKE SELECT ON dbo.Operadores FROM [rl_GymAppRuntime];
+    DENY SELECT ON dbo.Operadores TO [rl_GymAppRuntime];
+    REVOKE INSERT, UPDATE ON dbo.Operadores FROM [rl_GymAppRuntime];
+    DENY INSERT, UPDATE ON dbo.Operadores TO [rl_GymAppRuntime];
     DENY DELETE ON dbo.Operadores TO [rl_GymAppRuntime];
 
     -- Auditoría estrictamente append-only: NUNCA UPDATE ni DELETE desde la app

@@ -1,131 +1,112 @@
 using System;
-using System.Collections.ObjectModel;
-using System.ComponentModel;
-using System.Runtime.CompilerServices;
+using System.Globalization;
+using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
 using Gym_System.Core;
 
 namespace Sistema_Gimnasio
 {
-    public partial class PagosView : UserControl, INotifyPropertyChanged
+    public partial class PagosView : UserControl
     {
-        public event PropertyChangedEventHandler PropertyChanged;
-
-        private DateTime _fechaInicio;
-        public DateTime FechaInicio
-        {
-            get => _fechaInicio;
-            set
-            {
-                if (_fechaInicio != value)
-                {
-                    _fechaInicio = value;
-                    OnPropertyChanged();
-                }
-            }
-        }
-
-        private DateTime _fechaFin;
-        public DateTime FechaFin
-        {
-            get => _fechaFin;
-            set
-            {
-                if (_fechaFin != value)
-                {
-                    _fechaFin = value;
-                    OnPropertyChanged();
-                }
-            }
-        }
-
-        private void OnPropertyChanged([CallerMemberName] string name = null)
-        {
-            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
-        }
-
-        private ObservableCollection<Pagos_agregar> _reporteMembresiasActivas;
-        public ObservableCollection<Pagos_agregar> ReporteMembresiasActivas
-        {
-            get => _reporteMembresiasActivas;
-            set
-            {
-                _reporteMembresiasActivas = value;
-                OnPropertyChanged(nameof(ReporteMembresiasActivas));
-            }
-        }
-
-        private ObservableCollection<Pagos_agregar> _reporteMembresiasFiltradas;
-        public ObservableCollection<Pagos_agregar> ReporteMembresiasFiltradas
-        {
-            get => _reporteMembresiasFiltradas;
-            set
-            {
-                _reporteMembresiasFiltradas = value;
-                OnPropertyChanged(nameof(ReporteMembresiasFiltradas));
-            }
-        }
+        private static readonly CultureInfo Mexico = CultureInfo.GetCultureInfo("es-MX");
+        private readonly Pagos_conexion conexion = new Pagos_conexion();
+        private bool cambiandoPeriodo;
 
         public PagosView()
         {
             Autorizacion.Exigir(PermisoOperacion.VerReportesIngresos, "Abrir reportes de ingresos");
             InitializeComponent();
-            DataContext = this;
-            CargarDatos(DateTime.Today, DateTime.Today);
+            AplicarPeriodo(Mes);
         }
 
-        private void CargarDatos(DateTime inicio, DateTime fin)
+        private void Periodo_Click(object sender, RoutedEventArgs e)
         {
-            Pagos_conexion pagosConexion = new Pagos_conexion();
-
-            // Cargar reporte general (membresías activas)
-            ReporteMembresiasActivas = pagosConexion.ObtenerReporteMembresiasActivos();
-
-            // Total general de Membresias
-            decimal totalFiltrado = pagosConexion.ObtenerTotalEsperadoPagado();
-            txtTotalPagado.Text = totalFiltrado.ToString("C");
-
-            // Cargar filtrado si hay cambio en las fechas
-            var datosFiltrados = pagosConexion.ReportePagosConNombreMembresia(inicio, fin);
-            ReporteMembresiasFiltradas = datosFiltrados ?? new ObservableCollection<Pagos_agregar>();
-            // Total general de visitas
-            var (totalVisitas, totalVisitasIds) = pagosConexion.ObtenerTotalesVisitasPorFecha(inicio, fin);
-            txtTotalPagadoVisitas.Text = totalVisitas.ToString("C");
-            txtTotalVisitas.Text = totalVisitasIds.ToString();
-
+            AplicarPeriodo((RadioButton)sender);
         }
 
-        private void ActualizarEstados_Click(object sender, RoutedEventArgs e)
+        private void AplicarPeriodo(RadioButton periodo)
         {
-            FechaInicio = datePickerInicio.SelectedDate ?? DateTime.Today;
-            FechaFin = datePickerFin.SelectedDate ?? DateTime.Today;
-
-            CargarDatos(FechaInicio, FechaFin);
+            DateTime hoy = DateTime.Today;
+            var semana = ReportesPeriodoCalculador.CalcularSemanaLunesADomingo(hoy);
+            var mes = ReportesPeriodoCalculador.CalcularRangoMes(hoy);
+            cambiandoPeriodo = true;
+            Desde.SelectedDate = periodo == Mes ? mes.InicioMes : periodo == Semana ? semana.Lunes : hoy;
+            Hasta.SelectedDate = periodo == Mes ? mes.UltimoDiaMes : periodo == Semana ? semana.Domingo : hoy;
+            periodo.IsChecked = true;
+            cambiandoPeriodo = false;
+            CargarDatos();
         }
 
-
-        private void DatePicker_SelectedDateChanged(object sender, SelectionChangedEventArgs e)
+        private void Fechas_Changed(object sender, SelectionChangedEventArgs e)
         {
-            FechaInicio = datePickerInicio.SelectedDate ?? DateTime.Today;
-            FechaFin = datePickerFin.SelectedDate ?? DateTime.Today;
-            CargarDatos(FechaInicio, FechaFin);
+            if (cambiandoPeriodo) return;
+            Hoy.IsChecked = Semana.IsChecked = Mes.IsChecked = false;
+            ErrorPeriodo.Visibility = Visibility.Collapsed;
         }
 
-
-
-        private void UserControl_Loaded(object sender, RoutedEventArgs e)
+        private void Fecha_Error(object sender, DatePickerDateValidationErrorEventArgs e)
         {
-            // Primer y último día del mes
-            DateTime fechaInicio = new DateTime(DateTime.Now.Year, DateTime.Now.Month, 1);
-            DateTime fechaFin = new DateTime(DateTime.Now.Year, DateTime.Now.Month,
-                DateTime.DaysInMonth(DateTime.Now.Year, DateTime.Now.Month));
-
-            datePickerInicio.SelectedDate = fechaInicio;
-            datePickerFin.SelectedDate = fechaFin;
-
-            CargarDatos(fechaInicio, fechaFin);
+            e.ThrowException = false;
+            ((DatePicker)sender).SelectedDate = null;
+            MostrarError("Escribe una fecha válida en formato día/mes/año.");
         }
 
+        private void Cargar_Click(object sender, RoutedEventArgs e)
+        {
+            CargarDatos();
+        }
+
+        private void MostrarError(string mensaje)
+        {
+            ErrorPeriodo.Text = mensaje;
+            ErrorPeriodo.Visibility = Visibility.Visible;
+        }
+
+        private void CargarDatos()
+        {
+            if (!Desde.SelectedDate.HasValue || !Hasta.SelectedDate.HasValue)
+            {
+                MostrarError("Selecciona las dos fechas del periodo.");
+                return;
+            }
+
+            DateTime inicio = Desde.SelectedDate.Value;
+            DateTime fin = Hasta.SelectedDate.Value;
+            if (inicio > fin || inicio.Year < 1753 || fin == DateTime.MaxValue.Date)
+            {
+                MostrarError("Revisa el periodo. La fecha inicial debe ser anterior o igual a la final y estar dentro del rango admitido.");
+                return;
+            }
+
+            try
+            {
+                var activos = conexion.ObtenerReporteMembresiasActivos();
+                var pagos = conexion.ReportePagosConNombreMembresia(inicio, fin);
+                var visitas = conexion.ObtenerTotalesVisitasPorFecha(inicio, fin);
+                decimal planes = pagos.Sum(p => p.Monto);
+                decimal total = planes + visitas.TotalVisitas;
+                var filas = DesglosePlan.Combinar(activos, pagos, planes);
+
+                Desglose.ItemsSource = filas;
+                SinPlanes.Visibility = filas.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+                TotalCobrado.Content = total.ToString("C2", Mexico);
+                TotalPlanes.Content = planes.ToString("C2", Mexico);
+                TotalVisitas.Content = visitas.TotalVisitas.ToString("C2", Mexico);
+                CantidadVisitas.Content = visitas.TotalIds.ToString("N0", Mexico);
+                Resumen.Text = string.Format(Mexico, "{0:N0} socios activos     ·     Esperado actual {1:C2}     ·     Cobrado en planes {2:C2}",
+                    activos.Sum(p => p.TotalUsuarios), activos.Sum(p => p.TotalEsperado), planes);
+                PeriodoAplicado.Text = $"Periodo aplicado · {inicio:dd/MM/yyyy} – {fin:dd/MM/yyyy}";
+                Distribucion.Visibility = PuntoVisitas.Visibility = total > 0 ? Visibility.Visible : Visibility.Collapsed;
+                Distribucion.Value = total > 0 ? (double)(planes / total) : 0;
+                LeyendaPlanes.Text = total > 0 ? "Membresías " + (planes / total).ToString("P1", Mexico) : "Sin cobros en el periodo seleccionado.";
+                LeyendaVisitas.Text = total > 0 ? "Visitas " + (visitas.TotalVisitas / total).ToString("P1", Mexico) : "";
+                ErrorPeriodo.Visibility = Visibility.Collapsed;
+            }
+            catch (Exception)
+            {
+                MostrarError("No se pudo actualizar el reporte. Verifica la conexión y tus permisos antes de volver a cargar los datos.");
+            }
+        }
     }
 }

@@ -2062,7 +2062,7 @@ SELECT DB_NAME() AS baseDatos,
        CAST(SERVERPROPERTY('Edition') AS NVARCHAR(128)) AS edicion,
        CASE WHEN OBJECT_ID(N'dbo.Membresias') IS NOT NULL AND OBJECT_ID(N'dbo.Miembros') IS NOT NULL AND OBJECT_ID(N'dbo.Pagos') IS NOT NULL AND OBJECT_ID(N'dbo.Visitas') IS NOT NULL THEN 1 ELSE 0 END AS tablasBase,
        CASE WHEN COL_LENGTH(N'dbo.Membresias', N'activa') IS NOT NULL THEN 1 ELSE 0 END AS migracion001,
-       CASE WHEN OBJECT_ID(N'dbo.Operadores') IS NOT NULL AND OBJECT_ID(N'dbo.AuditoriaOperaciones') IS NOT NULL THEN 1 ELSE 0 END AS migracion002,
+       CASE WHEN (OBJECT_ID(N'dbo.Operadores') IS NOT NULL OR OBJECT_ID(N'dbo.usp_SesionOperador_Abrir', N'P') IS NOT NULL) AND OBJECT_ID(N'dbo.AuditoriaOperaciones') IS NOT NULL THEN 1 ELSE 0 END AS migracion002,
        CASE WHEN COL_LENGTH(N'dbo.Pagos', N'ReferenciaOperacion') IS NOT NULL THEN 1 ELSE 0 END AS migracion003,
        CASE WHEN OBJECT_ID(N'dbo.Asistencias', N'U') IS NOT NULL AND OBJECT_ID(N'dbo.usp_Asistencia_RegistrarContingencia', N'P') IS NOT NULL THEN 1 ELSE 0 END AS migracion004,
        CASE WHEN COL_LENGTH(N'dbo.Pagos', N'MedioPago') IS NOT NULL AND COL_LENGTH(N'dbo.Pagos', N'FolioComprobante') IS NOT NULL AND OBJECT_ID(N'dbo.ReferenciasCobroAnuladas', N'U') IS NOT NULL THEN 1 ELSE 0 END AS migracion005,
@@ -2122,6 +2122,38 @@ function Write-GymDiagnosticsSummary {
         Write-Host ("  [{0}] {1}: {2}" -f $c.estado, $c.comprobacion, $c.detalle) -ForegroundColor $color
     }
     Write-Host ("  Resultado del diagnóstico: {0} error(es), {1} aviso(s)." -f $Diagnostics.errores, $Diagnostics.avisos)
+}
+
+function Test-GymConnectionStringTls {
+    <#
+    .SYNOPSIS
+        Aplica a una cadena de conexión el MISMO criterio que la aplicación (Gym_System.Core.ValidadorConexionSql.
+        ExigirCifradoSiEsRed), cargado del Gym_System.Core.dll del paquete sin bloquear el archivo.
+        Devuelve $null si la app la aceptará o el mensaje de rechazo (red sin Encrypt=True/TrustServerCertificate=False).
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$ConnectionString,
+        [Parameter(Mandatory = $true)][string]$CoreAssemblyPath
+    )
+    $asm = [System.Reflection.Assembly]::Load([System.IO.File]::ReadAllBytes($CoreAssemblyPath))
+    $tipo = $asm.GetType('Gym_System.Core.ValidadorConexionSql', $true)
+    try {
+        [void]$tipo.GetMethod('ExigirCifradoSiEsRed').Invoke($null, @($ConnectionString))
+        return $null
+    } catch {
+        $e = $_.Exception
+        while ($null -ne $e.InnerException) { $e = $e.InnerException }
+        return [string]$e.Message
+    }
+}
+
+function Add-GymConnectionStringTls {
+    <# Devuelve la cadena con Encrypt=True y TrustServerCertificate=False (TLS con validación del certificado). #>
+    param([Parameter(Mandatory = $true)][string]$ConnectionString)
+    $builder = New-Object System.Data.SqlClient.SqlConnectionStringBuilder($ConnectionString)
+    $builder.Encrypt = $true
+    $builder.TrustServerCertificate = $false
+    return $builder.ConnectionString
 }
 
 Export-ModuleMember -Function *-Gym*

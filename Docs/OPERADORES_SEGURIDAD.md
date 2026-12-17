@@ -38,7 +38,7 @@ Si la aplicación intenta iniciar sesión contra una base sin la migración 002,
 
 ## 3. Alta del Primer Administrador (Sin Contraseña por Defecto en Git)
 
-El repositorio **no** incluye cuentas administrativas ni credenciales preconfiguradas. Para habilitar el primer administrador en una estación nueva o migrada, utilice el script interactivo [scripts/Initialize-FirstAdmin.ps1](../scripts/Initialize-FirstAdmin.ps1):
+El repositorio **no** incluye cuentas administrativas ni credenciales preconfiguradas. Como el rol de la aplicación `[rl_GymAppRuntime]` tiene `DENY INSERT/UPDATE/DELETE` directos sobre `dbo.Operadores` y el alta desde la aplicación exige una sesión activa de administrador en el servidor (migración `006`), **el alta del primer administrador es una tarea exclusiva del DBA** (conectado con permisos `dbo`/`sysadmin`, no con el login de runtime) mediante el script interactivo [scripts/Initialize-FirstAdmin.ps1](../scripts/Initialize-FirstAdmin.ps1):
 
 ```powershell
 # Simulación sin cambios en SQL Server
@@ -84,18 +84,20 @@ Privilegios efectivos del rol `[rl_GymAppRuntime]`:
 - `dbo.AuditoriaOperaciones`: **solo `SELECT, INSERT`** (`DENY UPDATE, DELETE`).
 - `dbo.AuditoriaArchivoTrimestral`: **solo `SELECT, INSERT`** (`DENY UPDATE, DELETE`).
 - `dbo.Pagos`, `dbo.Visitas`, `dbo.ExcepcionesAcceso`: **solo `SELECT, INSERT`** (`DENY UPDATE, DELETE`).
-- `dbo.Membresias`, `dbo.Operadores`: **solo `SELECT, INSERT, UPDATE`** (`DENY DELETE`).
+- `dbo.Membresias`: **solo `SELECT, INSERT, UPDATE`** (`DENY DELETE`).
+- `dbo.Operadores`: **`DENY SELECT` sobre toda la tabla** (credenciales, usuarios, roles y estados) y **`DENY INSERT, UPDATE, DELETE` directos**; la lectura de cuentas pasa por `usp_Operador_ObtenerPorId` / `usp_Operador_Listar` con token (propia cuenta o admin) y `usp_Operador_HayRegistrados`. La obtención de sal no permite enumerar cuentas (sal falsa HMAC para inexistentes) y `usp_SesionOperador_Abrir` limita a 10 fallos por usuario en 15 min (50079). `dbo.SecretosServidor` e `dbo.IntentosLoginFallidos`: sin acceso directo. El login, obtención de sal, alta, edición de rol/estado, restablecimiento y cambio propio de contraseña se ejecutan mediante procedimientos `WITH EXECUTE AS OWNER` de la migración `006` (`usp_Operador_ObtenerParametrosClave`, `usp_SesionOperador_Abrir/Renovar/Cerrar/CerrarPorHash`, `usp_Operador_Crear`, `usp_Operador_ActualizarPerfil`, `usp_Operador_RestablecerClave`, `usp_Operador_CambiarClavePropia`).
+- `dbo.SesionesOperador`: **`DENY SELECT, INSERT, UPDATE, DELETE`** (acceso exclusivo por procedimientos de sesión con expiración deslizante de 12 min: bloqueo local de 10 min + renovación cada 2 min). Las operaciones privilegiadas rechazan (50078) sesiones con cambio de clave pendiente.
 - `dbo.Miembros`: `SELECT, INSERT, UPDATE, DELETE` (borrado controlado en Core solo para `admin`).
 - Base de datos: `DENY ALTER, ALTER ANY SCHEMA, ALTER ANY USER, ALTER ANY ROLE, CREATE TABLE, CREATE VIEW, CREATE PROCEDURE, CREATE FUNCTION, TAKE OWNERSHIP` (sin `DENY CONTROL` ni `DENY CONNECT` a nivel de base, y con revocación automática de `db_owner`, `db_ddladmin`, `db_securityadmin`, `db_datareader` y `db_datawriter`).
 
-3. Proteger la cadena de conexión en `Sistema_Gimnasio.exe.config` y `BiometricApp.exe.config` mediante cifrado DPAPI/RSA (`aspnet_regiis -pef "connectionStrings"`) y permisos NTFS restrictivos (cuenta estándar de recepción sin privilegios de Administrador de Windows).
+3. Proteger la cadena de conexión en `Sistema_Gimnasio.exe.config` y `BiometricApp.exe.config` mediante cifrado DPAPI/RSA (`aspnet_regiis -pef "connectionStrings"`) y permisos NTFS restrictivos (cuenta estándar de recepción sin privilegios de Administrador de Windows). En despliegues en red, configurar `Encrypt=True;TrustServerCertificate=False` con certificado del servidor (`Docs/DEPLOYMENT.md §5`); la aplicación rechaza conexiones de red sin cifrado TLS verificado.
 
 ### 4.2. Riesgo Residual Documentado (Arquitectura Cliente de Escritorio)
 
 Dado que el sistema opera como aplicación de escritorio WPF (.NET Framework 4.8) conectada directamente por ADO.NET a SQL Server (sin servidor API intermedio):
 
 - **Aislamiento de proceso local:** La aplicación comparte el equipo con el operador en turno y posee el login SQL dedicado `rl_GymAppRuntime`. Un usuario con privilegios de **Administrador local de Windows** (o acceso físico irrestricto al equipo/SQL local) podría depurar el proceso en memoria o descifrar la cadena local y ejecutar consultas SQL permitidas al login de la app.
-- **Límite anti fuerza bruta en memoria por proceso:** `ControlIntentosLogin` aplica bloqueo progresivo (3 fallos → 5 s, 5 fallos → 30 s, 8+ fallos → 5 min) en la memoria del proceso local. Reiniciar la aplicación en la estación o abrir otra instancia reinicia dicho contador temporal; el costo de PBKDF2-HMAC-SHA256 con 600,000 iteraciones actúa como freno criptográfico base en cada intento. Si en el futuro se requiere bloqueo distribuido persistente entre reinicios o puestos, deberá registrarse el estado de intentos en SQL Server o en un servicio de autenticación centralizado.
+- **Límite anti fuerza bruta:** `ControlIntentosLogin` aplica bloqueo progresivo (3 fallos → 5 s, 5 fallos → 30 s, 8+ fallos → 5 min) en la memoria del proceso local y, con la migración 006, el servidor persiste los fallos por HMAC del usuario (`dbo.IntentosLoginFallidos`) y pausa el usuario tras 10 fallos en 15 min en todos los puestos y reinicios (50079). Riesgo aceptado: alguien con acceso al login SQL puede pausar 15 min una cuenta concreta; el costo de PBKDF2-HMAC-SHA256 con 600,000 iteraciones sigue siendo el freno base.
 - **Referencias pendientes de cobro en memoria del proceso (reinicio de la aplicación):** `RegistroReferenciasCobroPendientes.Aplicacion` conserva en memoria la referencia GUID pendiente por clave `(socio, plan, importe, fecha)` entre cierres y reaperturas de `PagoButWindow` (incluido el cierre automático por bloqueo por inactividad). Al reabrir, `PagoButWindow` localiza cualquier referencia pendiente **del socio** (sin depender de plan, importe ni fecha), restaura su plan y fecha y consulta siempre `ObtenerPagoPorReferencia` antes de permitir un cobro nuevo. Un pago cuyo socio fue dado de baja (`IdMiembro` NULL) sólo se devuelve como reintento idempotente si la auditoría `COBRO_PLAN` prueba que pertenecía al socio solicitado; en otro caso se lanza `ConflictoReferenciaOperacionException`. **Riesgo residual:** si la aplicación completa se cierra o se reinicia (o se apaga el equipo) tras una respuesta incierta de red, las referencias pendientes en memoria se pierden y el siguiente intento generará una nueva referencia GUID; ante un corte con reinicio de la aplicación, recepción o administración debe verificar la vigencia del socio o los pagos recientes antes de reintentar el cobro.
 - **Mitigaciones aplicadas en esta fase:**
   - En Core: identidades de sesión (`OperadorAutenticado`, `SesionOperador.Iniciar`) son `internal` para impedir suplantación desde código externo; `Autorizacion.Exigir` valida sesión vigente (expiración 10 min) y estado/rol vivo en `dbo.Operadores` en cada operación.
@@ -108,7 +110,7 @@ Dado que el sistema opera como aplicación de escritorio WPF (.NET Framework 4.8
 ## 5. Inicio de Sesión, Bloqueo por Inactividad, Revocación y Concurrencia
 
 - **Pantalla de acceso obligatoria:** `App.xaml.cs` abre `LoginWindow` antes de construir `MainWindow`.
-- **Bloqueo automático por inactividad (10 minutos) en UI y Core:**
+- **Bloqueo automático por inactividad (10 minutos) en UI y Core** (el mismo flujo se dispara si el servidor rechaza la renovación de la sesión o se alcanza el tope de 12 h, con su propio mensaje):
   - `MonitorInactividad` supervisa actividad de teclado y ratón; si la sesión ya venció antes del siguiente tick, **no** renueva el reloj y dispara el bloqueo inmediato.
   - Al bloquear, `MainWindow` cierra **todas** las ventanas auxiliares abiertas (`SistemaAcceso`, `AuditoriaWindow`, `UsuariosWindow`, `CambiarClaveWindow`, `PagoButWindow`), cierra la sesión, audita `SESION_BLOQUEO_INACTIVIDAD` y exige reautenticación.
   - Además, `Autorizacion.Exigir` verifica la caducidad de 10 minutos directamente en Core: una sesión vencida nunca puede ejecutar operaciones aunque un evento de UI falle.

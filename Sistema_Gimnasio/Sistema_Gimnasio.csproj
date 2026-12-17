@@ -240,6 +240,9 @@
       <Generator>MSBuild:Compile</Generator>
       <SubType>Designer</SubType>
     </Page>
+    <Compile Include="DesglosePlan.cs" />
+    <Compile Include="DisenoMiembro.cs" />
+    <Compile Include="FiltroTabla.cs" />
     <Compile Include="App.xaml.cs">
       <DependentUpon>App.xaml</DependentUpon>
       <SubType>Code</SubType>

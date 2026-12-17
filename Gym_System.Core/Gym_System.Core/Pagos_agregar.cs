@@ -9,6 +9,7 @@ namespace Gym_System.Core
     public class Pagos_agregar
     {
 
+        public long? IdMembresia { get; set; }
         public string NombreMembresia { get; set; }
         public decimal Precio { get; set; }
         public int TotalUsuarios { get; set; }

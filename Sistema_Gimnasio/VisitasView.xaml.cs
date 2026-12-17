@@ -529,7 +529,9 @@ namespace Sistema_Gimnasio
 
                 if (dt != null)
                 {
-                    visitasDataGrid.ItemsSource = null;
+                    dt.DefaultView.Sort = (visitasDataGrid.ItemsSource as DataView)?.Sort ?? "id DESC";
+                    FiltroTabla.Aplicar(dt.DefaultView, txtSearch.Text);
+
                     visitasDataGrid.ItemsSource = dt.DefaultView;
                 }
                 else
@@ -554,6 +556,10 @@ namespace Sistema_Gimnasio
 
         private void visitasDataGrid_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
+        }
+        private void txtSearch_TextChanged(object sender, TextChangedEventArgs e)
+        {
+            FiltroTabla.Aplicar(visitasDataGrid?.ItemsSource as DataView, ((TextBox)sender).Text);
         }
     }
 }

@@ -77,6 +77,13 @@ namespace BiometricApp
         public event EventHandler<string> ErrorLector;
 
         /// <summary>
+        /// Modo Verificacion: alguien puso el dedo pero la captura se descartó (vacía, incompleta o sin características
+        /// extraíbles) y el lector reintenta. Aunque no identifica a nadie, es una lectura nueva: la vista de acceso debe
+        /// invalidar la decisión pendiente de la persona anterior y limpiar el panel. El argumento es el motivo legible.
+        /// </summary>
+        public event EventHandler<string> CapturaDescartada;
+
+        /// <summary>
         /// Imagen cruda capturada (bytes, ancho, alto).
         /// Se dispara en ambos modos para que el formulario muestre la vista previa.
         /// </summary>
@@ -309,6 +316,7 @@ namespace BiometricApp
 
                 if (captureResult == null)
                 {
+                    NotificarCapturaDescartada("El lector no devolvió la captura.");
                     IniciarCaptura();
                     return;
                 }
@@ -325,10 +333,14 @@ namespace BiometricApp
                     return;
                 }
 
-                // Captura vacía o incompleta — reintentar captura silenciosamente
+                // Captura vacía o incompleta: se reintenta, pero la lectura se notifica para invalidar la decisión pendiente.
                 if (captureResult.Data == null ||
                     captureResult.ResultCode != Constants.ResultCode.DP_SUCCESS)
                 {
+                    if (captureResult.ResultCode != Constants.ResultCode.DP_DEVICE_BUSY)
+                    {
+                        NotificarCapturaDescartada("Captura incompleta (" + captureResult.ResultCode + "). Vuelva a colocar el dedo.");
+                    }
                     IniciarCaptura();
                     return;
                 }
@@ -354,6 +366,7 @@ namespace BiometricApp
 
                 if (conversionResult.ResultCode != Constants.ResultCode.DP_SUCCESS || conversionResult.Data == null)
                 {
+                    NotificarCapturaDescartada("No se pudieron extraer las características de la huella. Vuelva a colocar el dedo.");
                     IniciarCaptura();
                     return;
                 }
@@ -393,6 +406,29 @@ namespace BiometricApp
                 catch (Exception ex)
                 {
                     NotificarErrorLector("Excepción en suscriptor de verificación: " + ex.Message);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Notifica una captura descartada (solo en modo Verificacion) a cada suscriptor de forma aislada.
+        /// </summary>
+        internal void NotificarCapturaDescartada(string motivo)
+        {
+            if (_modoActual != Modo.Verificacion) return;
+
+            var handlers = CapturaDescartada;
+            if (handlers == null) return;
+
+            foreach (EventHandler<string> handler in handlers.GetInvocationList())
+            {
+                try
+                {
+                    handler?.Invoke(this, motivo);
+                }
+                catch (Exception ex)
+                {
+                    System.Diagnostics.Debug.WriteLine("Excepción en suscriptor de CapturaDescartada: " + ex.Message);
                 }
             }
         }
@@ -503,6 +539,29 @@ namespace BiometricApp
             else
             {
                 ProcesarVerificacion(fmd);
+            }
+        }
+
+        /// <summary>
+        /// Simula una captura descartada (incompleta o sin características) en modo verificación, por el mismo
+        /// camino que OnCaptured: notifica la lectura y vuelve a armar la captura.
+        /// </summary>
+        public void SimularCapturaDescartada(string motivo)
+        {
+            Modo previo = _modoActual;
+            if (_modoActual == Modo.Ninguno)
+            {
+                _modoActual = Modo.Verificacion;
+            }
+
+            try
+            {
+                NotificarCapturaDescartada(motivo);
+                IniciarCaptura();
+            }
+            finally
+            {
+                _modoActual = previo;
             }
         }
 

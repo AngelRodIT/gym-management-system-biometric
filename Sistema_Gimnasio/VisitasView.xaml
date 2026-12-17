@@ -3,171 +3,125 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
              xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
-             xmlns:local="clr-namespace:Sistema_Gimnasio"
-             xmlns:Icon="http://metro.mahapps.com/winfx/xaml/iconpacks"
-             xml:lang="es-MX"
-             mc:Ignorable="d"
-             d:DesignHeight="450" d:DesignWidth="800">
-    <Grid Background="White">
-        <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="Auto"/>
-            <ColumnDefinition Width="*"/>
-        </Grid.ColumnDefinitions>
+             xmlns:local="clr-namespace:Sistema_Gimnasio" xmlns:Icon="http://metro.mahapps.com/winfx/xaml/iconpacks"
+             mc:Ignorable="d" d:DesignHeight="600" d:DesignWidth="880"
+             FontSize="13" xml:lang="es-MX" UseLayoutRounding="True">
+    <Grid Margin="24,16,24,20">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
             <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
-
-        <!-- Titulo de la pagina -->
-        <TextBlock Text="Registrar Visita"
-                   Grid.Row="0"
-                   Grid.ColumnSpan="2"
-                   FontSize="32"
-                   FontWeight="Bold"
-                   HorizontalAlignment="Left"
-                   Foreground="Black"
-                   Margin="10,10,10,0" />
-
-        <!-- Formulario para registrar cobro de visita -->
-        <StackPanel Grid.Row="1"
-                    Grid.Column="0"
-                    Orientation="Vertical"
-                    Width="250"
-                    Margin="10,10,10,10"
-                    VerticalAlignment="Top">
-
-            <TextBlock Text="Nombre:"
-                       FontWeight="Bold"
-                       Margin="0,0,0,4"/>
-            <TextBox x:Name="txtNombre"
-                     MaxLength="100"
-                     Padding="4,3"
-                     TextChanged="txtNombre_TextChanged"/>
-            <TextBlock x:Name="txtErrorNombre"
-                       Foreground="#C62828"
-                       FontSize="11"
-                       TextWrapping="Wrap"
-                       Margin="0,2,0,8"
-                       Visibility="Collapsed"/>
-
-            <TextBlock Text="Precio ($ MXN):"
-                       FontWeight="Bold"
-                       Margin="0,4,0,4"/>
-            <TextBox x:Name="txtPrecio"
-                     Padding="4,3"
-                     TextChanged="txtPrecio_TextChanged"/>
-            <TextBlock Text="Formato MXN, ej. 50.00 o $1,250.00"
-                       Foreground="#5F6B7A"
-                       FontSize="11"
-                       Margin="0,2,0,0"/>
-            <TextBlock x:Name="txtErrorPrecio"
-                       Foreground="#C62828"
-                       FontSize="11"
-                       TextWrapping="Wrap"
-                       Margin="0,2,0,8"
-                       Visibility="Collapsed"/>
-
-            <TextBlock Text="Fecha de Pago:"
-                       FontWeight="Bold"
-                       Margin="0,4,0,4"/>
-            <DatePicker x:Name="datePickerPago"
-                        SelectedDateChanged="datePickerPago_SelectedDateChanged"
-                        DateValidationError="datePickerPago_DateValidationError"/>
-            <TextBlock x:Name="txtErrorFecha"
-                       Foreground="#C62828"
-                       FontSize="11"
-                       TextWrapping="Wrap"
-                       Margin="0,2,0,8"
-                       Visibility="Collapsed"/>
-
-            <Button x:Name="regPagoButton"
-                    Content="Registrar Pago"
-                    Click="regPagoButton_Click"
-                    Padding="8,6"
-                    Margin="0,8,0,0"/>
-
-            <Border x:Name="borderEstadoFormulario"
-                    CornerRadius="4"
-                    BorderThickness="1"
-                    Padding="8"
-                    Margin="0,10,0,0"
-                    Visibility="Collapsed">
-                <TextBlock x:Name="txtEstadoFormulario"
-                           FontSize="12"
-                           TextWrapping="Wrap"/>
-            </Border>
-        </StackPanel>
-
-        <DataGrid AutoGenerateColumns="False"
-                  Style="{DynamicResource DataGridStyle1}"
-                  CellStyle="{DynamicResource DataGridCellStyle1}"
-                  RowStyle="{DynamicResource DataGridRowStyle1}"
-                  Grid.Row="1"
-                  Grid.Column="1"
-                  MinHeight="350"
-                  x:Name="visitasDataGrid"
-                  SelectionChanged="visitasDataGrid_SelectionChanged"
-                  Margin="10,10"
-                  RenderTransformOrigin="0.5,0.5"
-                  ColumnWidth="*"
-                  HeadersVisibility="Column"
-                  HorizontalScrollBarVisibility="Auto"
-                  CanUserAddRows="False">
-            <DataGrid.RenderTransform>
-                <TransformGroup>
-                    <ScaleTransform/>
-                    <RotateTransform/>
-                </TransformGroup>
-            </DataGrid.RenderTransform>
-            <DataGrid.Columns>
-                <DataGridCheckBoxColumn CanUserResize="False" Width="Auto">
-                    <DataGridCheckBoxColumn.HeaderTemplate>
-                        <DataTemplate>
-                            <CheckBox/>
-                        </DataTemplate>
-                    </DataGridCheckBoxColumn.HeaderTemplate>
-                </DataGridCheckBoxColumn>
-
-                <DataGridTextColumn Header="Id"
-                                    IsReadOnly="True"
-                                    CanUserResize="False"
-                                    Width="Auto"
-                                    Binding="{Binding id}" />
-                <DataGridTemplateColumn Header="Nombre" IsReadOnly="True" Width="Auto">
-                    <DataGridTemplateColumn.CellTemplate>
-                        <DataTemplate>
-                            <StackPanel Orientation="Horizontal">
-                                <Border Width="25" Height="25" CornerRadius="50" Margin="0,0,10,0" Background="Red">
-                                    <TextBlock Text="..."
-                                               VerticalAlignment="Center"
-                                               HorizontalAlignment="Center"
-                                               Foreground="White"
-                                               Margin="0,0,0,1" />
-                                </Border>
-                                <TextBlock Text="{Binding nombre}" VerticalAlignment="Center"/>
-                            </StackPanel>
-                        </DataTemplate>
-                    </DataGridTemplateColumn.CellTemplate>
-                </DataGridTemplateColumn>
-                <DataGridTextColumn Header="Fecha"
-                                    IsReadOnly="True"
-                                    CanUserResize="False"
-                                    Width="Auto"
-                                    Binding="{Binding fecha, StringFormat=dd/MM/yyyy, ConverterCulture=es-MX}" />
-                <DataGridTextColumn Header="Precio (MXN)"
-                                    IsReadOnly="True"
-                                    CanUserResize="False"
-                                    Width="Auto"
-                                    Binding="{Binding precio, StringFormat=C2, ConverterCulture=es-MX}" />
-                <DataGridTemplateColumn Header="Opciones" IsReadOnly="True" Width="*">
-                    <DataGridTemplateColumn.CellTemplate>
-                        <DataTemplate>
-                            <StackPanel Orientation="Horizontal">
-                            </StackPanel>
-                        </DataTemplate>
-                    </DataGridTemplateColumn.CellTemplate>
-                </DataGridTemplateColumn>
-            </DataGrid.Columns>
-        </DataGrid>
+        <Grid>
+            <TextBlock Style="{StaticResource PageTitle}" Text="Visitas"/>
+        </Grid>
+        <Border Grid.Row="1" Margin="0,16,0,0" Background="#F5F8F2" CornerRadius="9" Padding="14">
+            <StackPanel>
+                <Grid>
+                    <Grid.Resources>
+                        <Style TargetType="TextBox">
+                            <Setter Property="Height" Value="34"/>
+                            <Setter Property="VerticalContentAlignment" Value="Center"/>
+                            <Setter Property="Padding" Value="7,0"/>
+                            <Setter Property="BorderBrush" Value="#BCCAB4"/>
+                        </Style>
+                    </Grid.Resources>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="180"/>
+                        <ColumnDefinition Width="122"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Grid.Column="0" Margin="0,0,12,0">
+                        <TextBlock Text="Nombre" Margin="0,0,0,5" FontWeight="SemiBold"/>
+                        <TextBox x:Name="txtNombre" MaxLength="100" TextChanged="txtNombre_TextChanged" AutomationProperties.Name="Nombre"/>
+                        <TextBlock x:Name="txtErrorNombre"
+                                   Foreground="#C62828"
+                                   FontSize="11"
+                                   TextWrapping="Wrap"
+                                   Margin="0,2,0,8"
+                                   Visibility="Collapsed"/>
+                    </StackPanel>
+                    <StackPanel Grid.Column="1" Margin="0,0,12,0">
+                        <TextBlock Text="Fecha de pago" Margin="0,0,0,5" FontWeight="SemiBold"/>
+                        <DatePicker x:Name="datePickerPago" AutomationProperties.Name="Fecha de pago" Height="34" SelectedDateChanged="datePickerPago_SelectedDateChanged" DateValidationError="datePickerPago_DateValidationError"/>
+                        <TextBlock x:Name="txtErrorFecha"
+                                   Foreground="#C62828"
+                                   FontSize="11"
+                                   TextWrapping="Wrap"
+                                   Margin="0,2,0,8"
+                                   Visibility="Collapsed"/>
+                    </StackPanel>
+                    <StackPanel Grid.Column="2" Margin="0,0,12,0">
+                        <TextBlock Text="Precio" Margin="0,0,0,5" FontWeight="SemiBold"/>
+                        <TextBox x:Name="txtPrecio" TextChanged="txtPrecio_TextChanged" AutomationProperties.Name="Precio"/>
+                        <TextBlock Text="Ej. 50.00 MXN" Foreground="#5F6B7A" FontSize="11" Margin="0,3,0,0"/>
+                        <TextBlock x:Name="txtErrorPrecio"
+                                   Foreground="#C62828"
+                                   FontSize="11"
+                                   TextWrapping="Wrap"
+                                   Margin="0,2,0,8"
+                                   Visibility="Collapsed"/>
+                    </StackPanel>
+                    <Button x:Name="regPagoButton" Grid.Column="3" Style="{StaticResource PrimaryAction}" Height="34" VerticalAlignment="Top" Margin="0,21,0,0"
+                            Content="Registrar pago" Click="regPagoButton_Click"/>
+                </Grid>
+                <Border x:Name="borderEstadoFormulario"
+                        CornerRadius="4"
+                        BorderThickness="1"
+                        Padding="8"
+                        Margin="0,10,0,0"
+                        Visibility="Collapsed">
+                    <TextBlock x:Name="txtEstadoFormulario"
+                               FontSize="12"
+                               TextWrapping="Wrap"/>
+                </Border>
+            </StackPanel>
+        </Border>
+        <Grid Grid.Row="2" Margin="0,18,0,14">
+            <TextBox x:Name="txtSearch" Style="{StaticResource SearchBox}" TextChanged="txtSearch_TextChanged"
+                     Tag="Buscar por nombre o ID"/>
+            <TextBlock HorizontalAlignment="Right" VerticalAlignment="Center" Text="Visitas del mes actual" Foreground="#48573F"/>
+        </Grid>
+        <Border Grid.Row="3" BorderBrush="#DFE5DB" BorderThickness="1" CornerRadius="10" Padding="3">
+            <Grid>
+                <DataGrid x:Name="visitasDataGrid" Style="{StaticResource RecordsTable}">
+                    <DataGrid.Columns>
+                        <DataGridTextColumn Header="ID" Binding="{Binding id}" Width="Auto" MinWidth="54"
+                                            ElementStyle="{StaticResource TableText}" SortDirection="Descending"/>
+                        <DataGridTextColumn Header="Nombre" Binding="{Binding nombre}" Width="*" MinWidth="145"
+                                            ElementStyle="{StaticResource NameText}"/>
+                        <DataGridTextColumn Header="Fecha" Binding="{Binding fecha, StringFormat=dd/MM/yyyy, ConverterCulture=es-MX}"
+                                            Width="160" ElementStyle="{StaticResource TableText}"/>
+                        <DataGridTextColumn Header="Precio" Binding="{Binding precio, StringFormat=C2, ConverterCulture=es-MX}"
+                                            Width="Auto" MinWidth="120" HeaderStyle="{StaticResource PriceHeader}"
+                                            ElementStyle="{StaticResource PriceText}"/>
+                    </DataGrid.Columns>
+                </DataGrid>
+                <TextBlock HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="#63715D"
+                           Text="Sin registros. Revisa la búsqueda o agrega un registro.">
+                    <TextBlock.Style>
+                        <Style TargetType="TextBlock">
+                            <Setter Property="Visibility" Value="Collapsed"/>
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding HasItems, ElementName=visitasDataGrid}" Value="False">
+                                    <Setter Property="Visibility" Value="Visible"/>
+                                </DataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </TextBlock.Style>
+                </TextBlock>
+            </Grid>
+        </Border>
+        <TextBlock Grid.Row="4" Margin="0,12,0,0" Foreground="#63715D">
+            <TextBlock.Text>
+                <MultiBinding StringFormat="{}{0} de {1} registros" FallbackValue="Sin registros">
+                    <Binding ElementName="visitasDataGrid" Path="Items.Count"/>
+                    <Binding ElementName="visitasDataGrid" Path="ItemsSource.Table.Rows.Count"/>
+                </MultiBinding>
+            </TextBlock.Text>
+        </TextBlock>
     </Grid>
 </UserControl>

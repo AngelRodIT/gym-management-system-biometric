@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="es">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Zona Fitness · Inicio y Pagos</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font:14px "Segoe UI",Arial,sans-serif;color:#20291f;font-variant-numeric:tabular-nums}
+button,input{font:inherit;color:inherit}
+button{cursor:pointer;background:none;border:0;border-radius:7px;font-weight:600;padding:9px 12px}
+button:hover{background:#eef3e9}
+button:focus-visible,input:focus-visible{outline:3px solid #99af7e;outline-offset:2px}
+.app{display:grid;grid-template-columns:190px minmax(0,1fr);max-width:1400px;margin:auto;background:white;overflow:hidden;border-radius:20px}
+aside{background:#465c2e;color:white;border-radius:0 45px 0 0;display:flex;flex-direction:column;padding:20px 13px;gap:4px}
+aside img{width:68px;border-radius:50%;align-self:center;background:white;border:3px solid white}
+strong{text-align:center;margin:5px 0 24px}
+aside span,aside button{display:flex;align-items:center;gap:12px;padding:13px;font-size:13px}
+aside button:hover{background:#ffffff20}
+aside button[aria-pressed=true]{background:white;color:#465c2e}
+svg{width:17px;height:17px}
+main{min-width:0;padding:24px}
+header,.flex,.row,footer,.tools,.label{display:flex;align-items:center;justify-content:space-between;gap:10px}
+h1,h2,p{margin:0}
+h1{font-size:29px;letter-spacing:-.9px}
+h2{font-size:16px;letter-spacing:-.25px}
+small,footer,.label,time,.hint{font-size:12px;color:#636e61}
+header{margin-bottom:19px}
+header time{font-size:13px}
+.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:18px}
+.stat,article,.panel{border:1px solid #dfe5dc;border-radius:13px;min-width:0;background:white}
+.stat{padding:15px;background:#f5f7f2;border-color:#edf0e9}
+.stat b{display:block;font-size:clamp(18px,2.1vw,26px);letter-spacing:-.65px;margin-top:8px}
+.label{font-size:13px;font-weight:600;gap:2px}
+.stat:first-child,.primary{background:#465c2e;color:white;border-color:#465c2e}
+.stat:first-child .label{color:#eff6e9}
+.primary:hover{background:#32461f}
+.dashboard{display:grid;grid-template-columns:1.23fr 1fr;gap:16px}
+.charts{display:grid;gap:14px;min-width:0}
+article,.panel{padding:17px}
+article small{display:block;margin-top:4px}
+.chart{display:grid;grid-template-columns:42px 1fr;margin:16px 0 23px;font-size:11px;color:#677462}
+.axis,.bars{height:115px;position:relative}
+.axis{display:flex;flex-direction:column;justify-content:space-between;align-items:end;padding-right:8px}
+.axis span{line-height:0}
+.bars{display:flex;background:repeating-linear-gradient(to top,#e2e8de 0 1px,transparent 1px 33.333%);border-top:1px solid #e2e8de}
+.bar{flex:1;position:relative;display:flex;align-items:end;justify-content:center}
+.bar i{background:#89a374;width:52%;max-width:42px;border-radius:5px 5px 0 0}
+.bar.current i,.bar:hover i,.bar:focus i{background:#465c2e}
+.bar span{position:absolute;top:calc(100% + 7px);white-space:nowrap}
+.bar.current span{color:#364c28;font-weight:bold}
+.bar em{display:none;position:absolute;z-index:2;top:3px;white-space:nowrap;color:white;background:#26331e;border-radius:5px;font-style:normal;padding:5px}
+.bar:hover em,.bar:focus em{display:block}
+.link{color:#465c2e;font-size:12px;padding:6px}
+.row{padding:12px 0;border-bottom:1px solid #ecf0e9;font-size:13px}
+.row:last-child{border:0}
+.row b{font-weight:600}
+.row div{flex:1}
+.dot{width:8px;height:8px;border-radius:50%;background:#7e9c65}
+footer{margin-top:15px;flex-wrap:wrap}
+.tools{flex-wrap:wrap;margin-bottom:17px}
+.dates,.pills{display:flex;align-items:end;gap:8px;flex-wrap:wrap}
+.pills{border-radius:8px;background:#f2f5ee;padding:3px;gap:2px}
+.pills button{font-size:12px;color:#52604b;padding:8px 10px}
+.pills button[aria-pressed=true]{background:white;color:#364c28;box-shadow:0 1px 4px #20361321}
+label{font-size:12px;color:#525e4d}
+input{display:block;margin-top:4px;padding:7px;border:1px solid #cdd6c6;border-radius:6px;background:white;height:35px;color:#20291f}
+.primary{font-size:13px;height:35px}
+table{border-collapse:collapse;width:100%;font-size:13px;text-align:right}
+th,td{padding:12px 13px;border-bottom:1px solid #e5ebe0}
+th{font-weight:600;background:#f3f6f0;color:#53654a;font-size:12px}
+th:first-child,td:first-child{text-align:left}
+td:first-child,tfoot{font-weight:600}
+tfoot td{background:#fafbf9;border:0}
+.panel{padding:0;overflow:auto}
+.panel .flex{padding:15px 13px}
+.track{height:6px;width:80px;background:#eef2eb;border-radius:5px;display:inline-block;margin-right:9px;vertical-align:middle;overflow:hidden}
+.track i{display:block;height:100%;background:#78955c}
+.share{display:flex;align-items:center;justify-content:end;gap:4px}
+.share span{width:46px}
+.mix{display:flex;height:9px;border-radius:6px;overflow:hidden;background:#e6ebdf;margin:8px 0 11px}
+.mix i:first-child{background:#465c2e}
+.mix i:last-child{background:#c29349}
+.key{font-size:12px;display:flex;gap:16px;flex-wrap:wrap}
+.key span:before{content:"";display:inline-block;width:8px;height:8px;margin-right:6px;background:#465c2e;border-radius:50%}
+.key span+span:before{background:#c29349}
+#mix{margin-bottom:19px}
+#err{color:#a83724;margin-bottom:8px}
+#err:empty{display:none}
+@media(max-width:1000px){
+.app{grid-template-columns:1fr}
+aside{flex-direction:row;align-items:center;padding:8px 14px;border-radius:0}
+aside span{display:none}
+aside img{width:42px}
+strong{margin:0 auto 0 6px}
+aside button{padding:10px 14px;gap:7px}
+main{padding:18px}
+.stat{padding:13px}
+.dashboard{gap:12px}
+article{padding:14px}
+}
+@media(max-width:700px){
+.stats{grid-template-columns:repeat(2,1fr);gap:8px}
+.dashboard{grid-template-columns:1fr}
+main{padding:13px}
+aside button{padding:9px}
+aside svg,.track{display:none}
+aside strong{font-size:12px}
+header{flex-wrap:wrap;margin-bottom:13px}
+h1{font-size:24px}
+th,td{padding:10px 7px;font-size:12px}
+.panel .flex{align-items:start;flex-direction:column}
+.dates{gap:5px}
+input{width:130px}
+}
+</style>
+<div class="app">
+<aside>
+<img src="../Sistema_Gimnasio/Images/Logo_zonafitness-modified.png" alt="">
+<strong>Gimnasio Zona Fitness</strong>
+<button data-icon="home" onclick="home()">Inicio</button>
+<span data-icon="users">Miembros</span>
+<button data-icon="pay" onclick="payments()">Pagos</button>
+<span data-icon="card">Membresías</span>
+<span data-icon="user">Visitas</span>
+<span data-icon="screen">Sistema de acceso</span>
+<span data-icon="users">Usuarios</span>
+<span data-icon="card">Auditoría</span>
+</aside>
+<main></main>
+</div>
+<script>
+
+const paths={
+ home:'M3 10 12 3 21 10V21H15V14H9V21H3Z',
+ user:'M16 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M4 21v-2a8 5 0 0 1 16 0v2',
+ users:'M13 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M2 20a7 5 0 0 1 14 0M16 4q7 4 0 8M18 15q4 1 4 5',
+ pay:'M2 5H22V19H2ZM15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0M5 12h.2M19 12h-.2',
+ card:'M2 5H22V19H2ZM2 10H22M6 15H10',
+ screen:'M2 4H22V17H2ZM12 17V21M7 21H17',
+ search:'M18 10a8 8 0 1 1-16 0 8 8 0 1 1 16 0M16 16l6 6',
+ refresh:'M20 10a8 8 0 1 0-1 7M20 4v6h-6',
+ add:'M12 4v16M4 12h16',
+ edit:'M4 16 17 3 21 7 8 20 3 21ZM14 6l4 4',
+ delete:'M3 6H21M9 6V3H15V6M6 6l1 15H17L18 6M10 10v7M14 10v7'
+}
+const icon=k=>'<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="'+paths[k]+'"/></svg>'
+const $=s=>document.querySelector(s)
+document.querySelectorAll('[data-icon]').forEach(el=>el.insertAdjacentHTML('afterbegin',icon(el.dataset.icon)))
+
+const money=n=>n.toLocaleString('es-MX',{style:'currency',currency:'MXN'})
+const pct=n=>(100*n).toLocaleString('es-MX',{maximumFractionDigits:1})+' %'
+const plans=[['Anual',1,4200],['Mensual',4,1920],['Semanal',1,180],['Trimestral',2,2500]]
+const date=d=>'2026-12-'+String(d).padStart(2,'0')
+const entries=[[1,0,4200,'2026-10-01'],[2,3,1250,'2026-11-02'],[5,1,480,'2026-11-05'],[7,1,480,'2026-11-07'],[8,2,180,'2026-11-08'],[9,-1,180,'2026-11-09'],[1,-1,80],[2,-1,80],[3,-1,90],[4,2,180],[5,3,1250],[6,1,480],[8,-1,90],[12,2,180],[14,1,480],[14,-1,110],[15,-1,70],[16,1,480],[16,-1,80],[16,-1,90],[16,-1,90],[16,-1,90]].map(([d,id,n,t])=>({d,id,n,t:t||date(d)}))
+const total=a=>a.reduce((v,r)=>v+r.n,0)
+const between=(a,b)=>entries.filter(r=>r.t>=a&&r.t<=b)
+const range=(a,b)=>between(date(a),date(b))
+const fmt=t=>t.split('-').reverse().join('/')
+const main=$('main')
+function select(k){
+ document.querySelectorAll('aside button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.icon===k))
+}
+const stats=items=>'<div class="stats">'+items.map(([label,n,k])=>'<div class="stat"><div class="label">'+label+icon(k)+'</div><b>'+n+'</b></div>').join('')+'</div>'
+const footer='<footer><span>Zona Fitness · Datos de ejemplo en MXN</span><span>16 de diciembre de 2026</span></footer>'
+function chart(title,subtitle,parts,limit,current){
+ return '<article><h2>'+title+'</h2><small>'+subtitle+'</small><div class="chart"><div class="axis">'+[3,2,1,0].map(i=>'<span>'+((limit*i)/3).toLocaleString('es-MX')+'</span>').join('')+'</div><div class="bars">'+parts.map(([label,a,b],i)=>{
+ const value=total(range(a,b))
+ return '<div tabindex="0" class="bar '+(i===current?'current':'')+'" aria-label="'+label+' '+money(value)+'"><i style="height:'+value/limit*100+'%"></i><span>'+label+'</span><em>'+money(value)+'</em></div>'
+ }).join('')+'</div></div></article>'
+}
+function home(){
+ select('home')
+ main.innerHTML='<header><h1>Inicio</h1><time>Miércoles, 16 de diciembre</time></header>'+
+ stats([['Total histórico',money(total(entries)),'pay'],['Hoy',money(total(range(16,16))),'card'],['Esta semana',money(total(range(14,20))),'refresh'],['Este mes',money(total(range(1,31))),'screen']])+
+ '<div class="dashboard"><div class="charts">'+chart('Ingresos de la semana','14 al 20 de diciembre · Por día',['Lun','Mar','Mié','Jue','Vie','Sáb','Dom'].map((l,j)=>[l,14+j,14+j]),900,2)+chart('Ingresos del mes','Diciembre de 2026 · Por semana',[['1–6',1,6],['7–13',7,13],['14–20',14,20],['21–27',21,27],['28–31',28,31]],2400,2)+'</div><article><div class="flex"><h2>Pagos recientes</h2><button class="link" onclick="payments()">Ver pagos →</button></div>'+
+ entries.filter(r=>r.id>=0).reverse().slice(0,7).map(r=>'<div class="row"><i class="dot"></i><div><b>'+plans[r.id][0]+'</b><small>'+(r.t===date(16)?'Hoy':fmt(r.t))+'</small></div><b>'+money(r.n)+'</b></div>').join('')+'</article></div>'+footer
+}
+function payments(){
+ select('pay')
+ main.innerHTML='<header><h1>Pagos</h1><div class="pills">'+['Hoy','Esta semana','Este mes'].map((l,i)=>'<button onclick="preset('+i+')">'+l+'</button>').join('')+'</div></header><form class="tools"><div class="dates"><label>Desde<input type="date" id="start" required></label><label>Hasta<input type="date" id="end" required></label><button class="primary">Cargar datos</button></div><small id="applied"></small></form><p id="err" role="alert"></p><div id="results" aria-live="polite"></div>'+footer
+ $('form').onsubmit=e=>{e.preventDefault();report()}
+ $('form').oninput=()=>{$('#err').textContent='';for(const b of document.querySelectorAll('.pills button'))b.setAttribute('aria-pressed',false)}
+ preset(2)
+}
+function preset(i){
+ $('#start').value=date([16,14,1][i]);$('#end').value=date([16,20,31][i]);report()
+}
+function report(){
+ const a=$('#start').value,b=$('#end').value
+ if(a>b){$('#err').textContent='La fecha de inicio debe ser anterior o igual a la fecha final.';return}
+ $('#err').textContent=''
+ document.querySelectorAll('.pills button').forEach((btn,i)=>btn.setAttribute('aria-pressed',a===date([16,14,1][i])&&b===date([16,20,31][i])))
+ $('#applied').textContent='Periodo aplicado · '+fmt(a)+' – '+fmt(b)
+ const rows=between(a,b),visits=rows.filter(r=>r.id<0),v=total(visits),t=total(rows),m=t-v
+ $('#results').innerHTML=stats([['Total cobrado',money(t),'pay'],['Membresías',money(m),'card'],['Visitas',money(v),'user'],['N.º de visitas',visits.length,'users']])+
+ '<div id="mix">'+(t?'<div class="mix"><i style="width:'+100*m/t+'%"></i><i style="width:'+100*v/t+'%"></i></div><div class="key"><span>Membresías '+pct(m/t)+'</span><span>Visitas '+pct(v/t)+'</span></div>':'Sin cobros en el periodo seleccionado.')+'</div>'+
+ '<section class="panel"><div class="flex"><h2>Desglose por membresía</h2><small>Socios y esperado al día de hoy</small></div><table><thead><tr><th>Plan</th><th>Socios activos</th><th>Esperado actual</th><th>Cobrado en el periodo</th><th>% del cobro de planes</th></tr></thead><tbody>'+
+ plans.map(([name,count,expected],i)=>{
+ const n=total(rows.filter(r=>r.id===i)),share=m?n/m:0
+ return '<tr><td>'+name+'</td><td>'+count+'</td><td>'+money(expected)+'</td><td>'+money(n)+'</td><td><div class="share"><div class="track"><i style="width:'+100*share+'%"></i></div><span>'+(m?pct(share):'—')+'</span></div></td></tr>'
+ }).join('')+'</tbody><tfoot><tr><td>Total</td><td>8</td><td>'+money(8800)+'</td><td>'+money(m)+'</td><td>'+(m?'100 %':'—')+'</td></tr></tfoot></table></section>'
+}
+home()
+</script>
+</html>

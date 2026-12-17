@@ -30,38 +30,44 @@
             // 
             // cboReaders
             // 
-            this.cboReaders.Font = new System.Drawing.Font("Tahoma", 8F);
+            this.cboReaders.Anchor = System.Windows.Forms.AnchorStyles.Bottom | System.Windows.Forms.AnchorStyles.Left | System.Windows.Forms.AnchorStyles.Right;
+            this.cboReaders.Font = new System.Drawing.Font("Segoe UI", 9F);
             this.cboReaders.Location = new System.Drawing.Point(16, 284);
             this.cboReaders.Margin = new System.Windows.Forms.Padding(4);
             this.cboReaders.Name = "cboReaders";
-            this.cboReaders.Size = new System.Drawing.Size(211, 24);
+            this.cboReaders.Size = new System.Drawing.Size(225, 24);
             this.cboReaders.TabIndex = 21;
             // 
             // lblSelectReader
             // 
+            this.lblSelectReader.Anchor = System.Windows.Forms.AnchorStyles.Bottom | System.Windows.Forms.AnchorStyles.Left;
             this.lblSelectReader.Location = new System.Drawing.Point(12, 265);
             this.lblSelectReader.Margin = new System.Windows.Forms.Padding(4, 0, 4, 0);
             this.lblSelectReader.Name = "lblSelectReader";
             this.lblSelectReader.Size = new System.Drawing.Size(161, 16);
             this.lblSelectReader.TabIndex = 20;
-            this.lblSelectReader.Text = "Select Reader:";
+            this.lblSelectReader.Text = "Lector de huellas";
             // 
             // lblPlaceFinger
             // 
+            this.lblPlaceFinger.Anchor = System.Windows.Forms.AnchorStyles.Bottom | System.Windows.Forms.AnchorStyles.Left | System.Windows.Forms.AnchorStyles.Right;
+            this.lblPlaceFinger.TextAlign = System.Drawing.ContentAlignment.MiddleCenter;
             this.lblPlaceFinger.Location = new System.Drawing.Point(13, 226);
             this.lblPlaceFinger.Margin = new System.Windows.Forms.Padding(4, 0, 4, 0);
             this.lblPlaceFinger.Name = "lblPlaceFinger";
-            this.lblPlaceFinger.Size = new System.Drawing.Size(195, 23);
+            this.lblPlaceFinger.Size = new System.Drawing.Size(231, 36);
             this.lblPlaceFinger.TabIndex = 18;
-            this.lblPlaceFinger.Text = "Place a finger on the reader";
+            this.lblPlaceFinger.Text = "Coloque su dedo en el lector.";
             //this.lblPlaceFinger.Click += new System.EventHandler(this.lblPlaceFinger_Click);
             // 
             // pbFingerprint
             // 
+            this.pbFingerprint.Anchor = System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Bottom | System.Windows.Forms.AnchorStyles.Left | System.Windows.Forms.AnchorStyles.Right;
+            this.pbFingerprint.BackColor = System.Drawing.Color.FromArgb(243, 246, 244);
             this.pbFingerprint.Location = new System.Drawing.Point(16, 15);
             this.pbFingerprint.Margin = new System.Windows.Forms.Padding(4);
             this.pbFingerprint.Name = "pbFingerprint";
-            this.pbFingerprint.Size = new System.Drawing.Size(212, 208);
+            this.pbFingerprint.Size = new System.Drawing.Size(225, 208);
             this.pbFingerprint.SizeMode = System.Windows.Forms.PictureBoxSizeMode.Zoom;
             this.pbFingerprint.TabIndex = 19;
             this.pbFingerprint.TabStop = false;

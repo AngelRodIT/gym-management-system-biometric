@@ -1,19 +1,56 @@
 using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Security.Cryptography;
+using System.Threading.Tasks;
 
 namespace Gym_System.Core
 {
     /// <summary>
     /// Mantiene el contexto de sesión del operador autenticado y el reloj de inactividad (10 minutos por defecto).
     /// Iniciar sesión es internal para que únicamente ServicioOperadores tras verificar credenciales establezca sesión.
+    /// Al cerrar sesión, bloquear o salir de la aplicación, revoca de forma síncrona (con tiempo límite corto) la sesión
+    /// en SQL Server; si la revocación falla, persiste solo el SHA-256 del token pendiente y reintenta al siguiente inicio
+    /// o conexión. Al registrar actividad, renueva periódicamente la expiración deslizante de 10 minutos en el servidor.
     /// </summary>
     public static class SesionOperador
     {
         public static readonly TimeSpan TiempoInactividadPorDefecto = TimeSpan.FromMinutes(10);
+        public static readonly TimeSpan TimeoutRevocacionPorDefecto = TimeSpan.FromSeconds(3);
+        public static readonly TimeSpan IntervaloRenovacionPorDefecto = TimeSpan.FromMinutes(2);
+
+        /// <summary>
+        /// Ventana deslizante de la sesión en SQL Server (procedimientos de la migración 006): debe ser al menos el
+        /// bloqueo local por inactividad más el intervalo de renovación, para que el servidor nunca caduque antes
+        /// que el bloqueo local mientras el operador está activo.
+        /// </summary>
+        public static readonly TimeSpan VentanaDeslizanteServidor = TimeSpan.FromMinutes(12);
+
+        /// <summary>Tope absoluto de una sesión (igual que ExpiracionAbsolutaUtc en el servidor).</summary>
+        public static readonly TimeSpan DuracionMaximaSesion = TimeSpan.FromHours(12);
+
+        public const string MotivoFinInactividad = "La sesión se bloqueó automáticamente tras 10 minutos de inactividad.";
+        public const string MotivoFinServidor = "La sesión ya no es válida en el servidor (cerrada, caducada o la cuenta cambió). Inicia sesión nuevamente.";
+        public const string MotivoFinTopeAbsoluto = "La sesión alcanzó el máximo de 12 horas. Inicia sesión nuevamente.";
+
+        private const int MaxPendientesRevocacion = 100;
+        private static readonly TimeSpan AntiguedadMaximaPendiente = TimeSpan.FromHours(12);
 
         private static readonly object _sync = new object();
+        private static readonly object _syncPendientes = new object();
         private static OperadorAutenticado _actual;
         private static DateTime _ultimaActividadUtc = DateTime.MinValue;
+        private static DateTime _ultimaRenovacionServidorUtc = DateTime.MinValue;
+        private static DateTime _inicioSesionUtc = DateTime.MinValue;
+        private static string _motivoFinSesion;
         private static Func<DateTime> _proveedorRelojUtc = () => DateTime.UtcNow;
+
+        private static TimeSpan _timeoutRevocacion = TimeoutRevocacionPorDefecto;
+        private static TimeSpan _intervaloRenovacion = IntervaloRenovacionPorDefecto;
+        private static string _rutaArchivoPendientesPersonalizada;
+        private static readonly Dictionary<string, DateTime> _pendientesMemoria =
+            new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
 
         public static event EventHandler<OperadorAutenticado> SesionCambiada;
 
@@ -41,6 +78,61 @@ namespace Gym_System.Core
             lock (_sync)
             {
                 _proveedorRelojUtc = () => DateTime.UtcNow;
+            }
+        }
+
+        internal static TimeSpan TimeoutRevocacionServidor
+        {
+            get
+            {
+                lock (_sync)
+                {
+                    return _timeoutRevocacion;
+                }
+            }
+            set
+            {
+                lock (_sync)
+                {
+                    _timeoutRevocacion = value > TimeSpan.Zero ? value : TimeoutRevocacionPorDefecto;
+                }
+            }
+        }
+
+        internal static TimeSpan IntervaloRenovacionServidor
+        {
+            get
+            {
+                lock (_sync)
+                {
+                    return _intervaloRenovacion;
+                }
+            }
+            set
+            {
+                lock (_sync)
+                {
+                    _intervaloRenovacion = value >= TimeSpan.Zero ? value : IntervaloRenovacionPorDefecto;
+                }
+            }
+        }
+
+        /// <summary>Seam de pruebas para aislar el archivo en disco de tokens pendientes de revocación.</summary>
+        internal static string RutaArchivoPendientesRevocacion
+        {
+            get
+            {
+                lock (_syncPendientes)
+                {
+                    return _rutaArchivoPendientesPersonalizada;
+                }
+            }
+            set
+            {
+                lock (_syncPendientes)
+                {
+                    _rutaArchivoPendientesPersonalizada = string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+                }
             }
         }
 
@@ -77,7 +169,7 @@ namespace Gym_System.Core
             }
         }
 
-        internal static void Iniciar(OperadorAutenticado operador, DateTime? ahoraUtc = null)
+        internal static void Iniciar(OperadorAutenticado operador, DateTime? ahoraUtc = null, bool conservarInicioSesion = false)
         {
             if (operador == null)
             {
@@ -87,8 +179,18 @@ namespace Gym_System.Core
             DateTime marca = ahoraUtc ?? ObtenerAhoraUtc();
             lock (_sync)
             {
+                // Solo una reemisión de la MISMA sesión (p. ej. tras cambiar la clave propia) conserva el tope absoluto;
+                // un inicio de sesión nuevo siempre lo reinicia.
+                bool mismaSesion = conservarInicioSesion && _actual != null && _actual.Id == operador.Id && _inicioSesionUtc != DateTime.MinValue && _motivoFinSesion == null;
                 _actual = operador;
                 _ultimaActividadUtc = marca;
+                _ultimaRenovacionServidorUtc = marca;
+                if (!mismaSesion)
+                {
+                    _inicioSesionUtc = marca;
+                }
+
+                _motivoFinSesion = null;
             }
 
             NotificarCambio(operador);
@@ -110,7 +212,8 @@ namespace Gym_System.Core
                     _actual.NombreCompleto,
                     nuevoRol,
                     _actual.InicioSesionUtc,
-                    _actual.RequiereCambioClave);
+                    _actual.RequiereCambioClave,
+                    _actual.TokenSesionServidor);
                 _actual = actualizado;
             }
 
@@ -118,20 +221,159 @@ namespace Gym_System.Core
             return actualizado;
         }
 
+        /// <summary>
+        /// Cierra en el servidor la sesión asociada al token de 32 bytes. Lo configura
+        /// <see cref="ServicioOperadores"/> al abrir una sesión de servidor.
+        /// </summary>
+        internal static Action<byte[]> CerradorSesionServidor { get; set; }
+
+        /// <summary>
+        /// Cierra en el servidor una sesión pendiente mediante su SHA-256 (32 bytes), sin exponer el token en disco.
+        /// </summary>
+        internal static Action<byte[]> CerradorHashSesionServidor { get; set; }
+
+        /// <summary>
+        /// Renueva en el servidor la ventana deslizante (12 minutos) del token activo; devuelve false si el servidor ya no la reconoce.
+        /// </summary>
+        internal static Func<byte[], bool> RenovadorSesionServidor { get; set; }
+
+        /// <summary>
+        /// Motivo por el que la sesión dejó de ser válida (inactividad, rechazo del servidor o tope de 12 h);
+        /// null mientras siga vigente. La app lo muestra al bloquear con el mismo flujo que la inactividad.
+        /// </summary>
+        public static string MotivoFinSesion
+        {
+            get
+            {
+                lock (_sync)
+                {
+                    return _motivoFinSesion;
+                }
+            }
+        }
+
         public static void Cerrar()
         {
+            byte[] tokenServidor = null;
+            TimeSpan timeout;
             lock (_sync)
             {
+                tokenServidor = _actual != null ? _actual.TokenSesionServidor : null;
                 _actual = null;
                 _ultimaActividadUtc = DateTime.MinValue;
+                _ultimaRenovacionServidorUtc = DateTime.MinValue;
+                _inicioSesionUtc = DateTime.MinValue;
+                _motivoFinSesion = null;
+                timeout = _timeoutRevocacion;
+            }
+
+            Action<byte[]> cerrador = CerradorSesionServidor;
+            if (tokenServidor != null && cerrador != null)
+            {
+                bool revocado = IntentarEjecutarConTimeout(() => cerrador(tokenServidor), timeout);
+                if (!revocado)
+                {
+                    RegistrarPendienteRevocacion(tokenServidor);
+                }
+            }
+
+            if (tokenServidor != null)
+            {
+                Array.Clear(tokenServidor, 0, tokenServidor.Length);
             }
 
             NotificarCambio(null);
         }
 
         /// <summary>
+        /// Reintenta revocar en el servidor cualquier sesión cuyo cierre previo falló o agotó el tiempo de espera.
+        /// Devuelve el número de tokens revocados en este intento.
+        /// </summary>
+        internal static int ReintentarRevocacionesPendientes(Action<byte[]> cerradorHash = null)
+        {
+            Action<byte[]> ejecutor = cerradorHash ?? CerradorHashSesionServidor;
+            if (ejecutor == null)
+            {
+                return 0;
+            }
+
+            TimeSpan timeout = TimeoutRevocacionServidor;
+            DateTime ahoraUtc = ObtenerAhoraUtc();
+            int revocados = 0;
+
+            List<KeyValuePair<string, byte[]>> pendientes = ObtenerPendientesSnapshot(ahoraUtc);
+            if (pendientes.Count == 0)
+            {
+                return 0;
+            }
+
+            List<string> exitosos = new List<string>();
+            for (int i = 0; i < pendientes.Count; i++)
+            {
+                KeyValuePair<string, byte[]> entrada = pendientes[i];
+                if (IntentarEjecutarConTimeout(() => ejecutor(entrada.Value), timeout))
+                {
+                    exitosos.Add(entrada.Key);
+                    revocados++;
+                }
+                else
+                {
+                    // Si SQL sigue caído o agotó tiempo, detener esta pasada y conservar el resto para el siguiente inicio/conexión.
+                    break;
+                }
+            }
+
+            if (exitosos.Count > 0)
+            {
+                EliminarPendientes(exitosos, ahoraUtc);
+            }
+
+            return revocados;
+        }
+
+        internal static int ContarPendientesRevocacion()
+        {
+            return ObtenerPendientesSnapshot(ObtenerAhoraUtc()).Count;
+        }
+
+        internal static void LimpiarPendientesRevocacionEnMemoriaYDisco(bool borrarArchivo = true)
+        {
+            lock (_syncPendientes)
+            {
+                _pendientesMemoria.Clear();
+                if (borrarArchivo)
+                {
+                    string ruta = ObtenerRutaArchivoPendientes();
+                    try
+                    {
+                        if (!string.IsNullOrWhiteSpace(ruta) && File.Exists(ruta))
+                        {
+                            File.Delete(ruta);
+                        }
+                    }
+                    catch
+                    {
+                        // Ignorar errores de limpieza de archivo temporal/local.
+                    }
+                }
+            }
+        }
+
+        /// <summary>
+        /// Limpia únicamente la caché en memoria (conservando el archivo en disco) para simular un reinicio de la app en pruebas.
+        /// </summary>
+        internal static void LimpiarSoloMemoriaPendientesParaPruebas()
+        {
+            lock (_syncPendientes)
+            {
+                _pendientesMemoria.Clear();
+            }
+        }
+
+        /// <summary>
         /// Renueva la marca de última actividad ÚNICAMENTE si la sesión sigue vigente.
         /// Si la sesión ya venció por inactividad, NO renueva el reloj y devuelve false.
+        /// Periódicamente extiende también la expiración deslizante de 10 minutos en SQL Server.
         /// </summary>
         public static bool RegistrarActividad(DateTime? ahoraUtc = null, TimeSpan? limite = null)
         {
@@ -142,6 +384,8 @@ namespace Gym_System.Core
             }
 
             DateTime marca = ahoraUtc ?? ObtenerAhoraUtc();
+            byte[] tokenARenovar = null;
+            TimeSpan timeout;
             lock (_sync)
             {
                 if (_actual == null)
@@ -149,14 +393,53 @@ namespace Gym_System.Core
                     return false;
                 }
 
-                if ((marca - _ultimaActividadUtc) >= umbral)
+                if (SesionFinalizadaEnBloqueo(marca, umbral))
                 {
                     return false;
                 }
 
                 _ultimaActividadUtc = marca;
-                return true;
+                timeout = _timeoutRevocacion;
+
+                if (_actual.TieneSesionServidor &&
+                    (_ultimaRenovacionServidorUtc == DateTime.MinValue || (marca - _ultimaRenovacionServidorUtc) >= _intervaloRenovacion))
+                {
+                    tokenARenovar = _actual.TokenSesionServidor;
+                    _ultimaRenovacionServidorUtc = marca;
+                }
             }
+
+            Func<byte[], bool> renovador = RenovadorSesionServidor;
+            if (tokenARenovar != null && renovador != null)
+            {
+                bool? vigenteEnServidor;
+                try
+                {
+                    vigenteEnServidor = IntentarRenovarConTimeout(renovador, tokenARenovar, timeout);
+                }
+                finally
+                {
+                    Array.Clear(tokenARenovar, 0, tokenARenovar.Length);
+                }
+
+                // false definitivo del servidor (sesión cerrada, caducada, cuenta inactiva o tope de 12 h): la sesión
+                // termina de inmediato y la app la bloquea con el mismo flujo que la inactividad. Un fallo transitorio
+                // (timeout o SQL caído) no la invalida: el servidor seguirá decidiendo en cada operación sensible.
+                if (vigenteEnServidor == false)
+                {
+                    lock (_sync)
+                    {
+                        if (_actual != null && _motivoFinSesion == null)
+                        {
+                            _motivoFinSesion = MotivoFinServidor;
+                        }
+                    }
+
+                    return false;
+                }
+            }
+
+            return true;
         }
 
         public static bool EstaInactiva(TimeSpan? limite = null, DateTime? ahoraUtc = null)
@@ -175,7 +458,7 @@ namespace Gym_System.Core
                     return false;
                 }
 
-                return (referencia - _ultimaActividadUtc) >= umbral;
+                return SesionFinalizadaEnBloqueo(referencia, umbral);
             }
         }
 
@@ -186,17 +469,350 @@ namespace Gym_System.Core
         {
             OperadorAutenticado previo;
             DateTime actividadPrevia;
+            DateTime renovacionPrevia;
+            DateTime inicioPrevio;
+            string motivoPrevio;
             DateTime marca = ahoraUtc ?? ObtenerAhoraUtc();
 
             lock (_sync)
             {
                 previo = _actual;
                 actividadPrevia = _ultimaActividadUtc;
+                renovacionPrevia = _ultimaRenovacionServidorUtc;
+                inicioPrevio = _inicioSesionUtc;
+                motivoPrevio = _motivoFinSesion;
                 _actual = operador;
                 _ultimaActividadUtc = operador != null ? marca : DateTime.MinValue;
+                _ultimaRenovacionServidorUtc = operador != null ? marca : DateTime.MinValue;
+                _inicioSesionUtc = operador != null ? marca : DateTime.MinValue;
+                _motivoFinSesion = null;
             }
 
-            return new AlcanceSesionTemporal(previo, actividadPrevia);
+            return new AlcanceSesionTemporal(previo, actividadPrevia, renovacionPrevia, inicioPrevio, motivoPrevio);
+        }
+
+        /// <summary>
+        /// Debe invocarse con <c>_sync</c> tomado. Devuelve true si la sesión ya no es válida: rechazo del servidor,
+        /// tope absoluto de 12 h o inactividad, y fija el motivo correspondiente.
+        /// </summary>
+        private static bool SesionFinalizadaEnBloqueo(DateTime referencia, TimeSpan umbral)
+        {
+            if (_motivoFinSesion != null)
+            {
+                return true;
+            }
+
+            if (_inicioSesionUtc != DateTime.MinValue && (referencia - _inicioSesionUtc) >= DuracionMaximaSesion)
+            {
+                _motivoFinSesion = MotivoFinTopeAbsoluto;
+                return true;
+            }
+
+            if ((referencia - _ultimaActividadUtc) >= umbral)
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        private static bool? IntentarRenovarConTimeout(Func<byte[], bool> renovador, byte[] token, TimeSpan timeout)
+        {
+            byte[] copia = (byte[])token.Clone();
+            try
+            {
+                Task<bool> tarea = Task.Run(() => renovador(copia));
+                if (!tarea.Wait(timeout))
+                {
+                    return null;
+                }
+
+                return tarea.Result;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static bool IntentarEjecutarConTimeout(Action accion, TimeSpan timeout)
+        {
+            try
+            {
+                Task tarea = Task.Run(accion);
+                if (!tarea.Wait(timeout))
+                {
+                    return false;
+                }
+
+                return !tarea.IsFaulted && !tarea.IsCanceled;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static void RegistrarPendienteRevocacion(byte[] tokenServidor)
+        {
+            if (tokenServidor == null || tokenServidor.Length != 32)
+            {
+                return;
+            }
+
+            string hashHex;
+            using (SHA256 sha = SHA256.Create())
+            {
+                byte[] hash = sha.ComputeHash(tokenServidor);
+                hashHex = BytesAHex(hash);
+            }
+
+            DateTime ahoraUtc = ObtenerAhoraUtc();
+            lock (_syncPendientes)
+            {
+                CargarArchivoPendientesEnBloqueo(ahoraUtc);
+                PurgarPendientesExpiradosEnBloqueo(ahoraUtc);
+                if (_pendientesMemoria.Count >= MaxPendientesRevocacion && !_pendientesMemoria.ContainsKey(hashHex))
+                {
+                    string masAntiguo = null;
+                    DateTime minFecha = DateTime.MaxValue;
+                    foreach (KeyValuePair<string, DateTime> kv in _pendientesMemoria)
+                    {
+                        if (kv.Value < minFecha)
+                        {
+                            minFecha = kv.Value;
+                            masAntiguo = kv.Key;
+                        }
+                    }
+
+                    if (masAntiguo != null)
+                    {
+                        _pendientesMemoria.Remove(masAntiguo);
+                    }
+                }
+
+                _pendientesMemoria[hashHex] = ahoraUtc;
+                GuardarArchivoPendientesEnBloqueo();
+            }
+        }
+
+        private static List<KeyValuePair<string, byte[]>> ObtenerPendientesSnapshot(DateTime ahoraUtc)
+        {
+            List<KeyValuePair<string, byte[]>> lista = new List<KeyValuePair<string, byte[]>>();
+            lock (_syncPendientes)
+            {
+                CargarArchivoPendientesEnBloqueo(ahoraUtc);
+                if (PurgarPendientesExpiradosEnBloqueo(ahoraUtc))
+                {
+                    GuardarArchivoPendientesEnBloqueo();
+                }
+
+                foreach (KeyValuePair<string, DateTime> kv in _pendientesMemoria)
+                {
+                    byte[] bytes;
+                    if (TryHexABytes(kv.Key, out bytes) && bytes.Length == 32)
+                    {
+                        lista.Add(new KeyValuePair<string, byte[]>(kv.Key, bytes));
+                    }
+                }
+            }
+
+            return lista;
+        }
+
+        private static void EliminarPendientes(List<string> hashesHex, DateTime ahoraUtc)
+        {
+            lock (_syncPendientes)
+            {
+                CargarArchivoPendientesEnBloqueo(ahoraUtc);
+                for (int i = 0; i < hashesHex.Count; i++)
+                {
+                    _pendientesMemoria.Remove(hashesHex[i]);
+                }
+
+                PurgarPendientesExpiradosEnBloqueo(ahoraUtc);
+                GuardarArchivoPendientesEnBloqueo();
+            }
+        }
+
+        private static string ObtenerRutaArchivoPendientes()
+        {
+            if (!string.IsNullOrWhiteSpace(_rutaArchivoPendientesPersonalizada))
+            {
+                return _rutaArchivoPendientesPersonalizada;
+            }
+
+            try
+            {
+                string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                if (string.IsNullOrWhiteSpace(localAppData))
+                {
+                    return null;
+                }
+
+                return Path.Combine(localAppData, "SistemaGimnasio", "sesiones_pendientes_revocar.txt");
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static void CargarArchivoPendientesEnBloqueo(DateTime ahoraUtc)
+        {
+            string ruta = ObtenerRutaArchivoPendientes();
+            if (string.IsNullOrWhiteSpace(ruta) || !File.Exists(ruta))
+            {
+                return;
+            }
+
+            try
+            {
+                string[] lineas = File.ReadAllLines(ruta);
+                for (int i = 0; i < lineas.Length; i++)
+                {
+                    string linea = (lineas[i] ?? string.Empty).Trim();
+                    if (linea.Length == 0) continue;
+
+                    string[] partes = linea.Split('|');
+                    string hex = partes[0].Trim();
+                    byte[] bytes;
+                    if (!TryHexABytes(hex, out bytes) || bytes.Length != 32)
+                    {
+                        continue;
+                    }
+
+                    DateTime marca = ahoraUtc;
+                    if (partes.Length >= 2)
+                    {
+                        DateTime parsed;
+                        if (DateTime.TryParseExact(
+                            partes[1].Trim(),
+                            "O",
+                            CultureInfo.InvariantCulture,
+                            DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal,
+                            out parsed))
+                        {
+                            marca = DateTime.SpecifyKind(parsed, DateTimeKind.Utc);
+                        }
+                    }
+
+                    if ((ahoraUtc - marca) <= AntiguedadMaximaPendiente && !_pendientesMemoria.ContainsKey(hex))
+                    {
+                        _pendientesMemoria[hex] = marca;
+                    }
+                }
+            }
+            catch
+            {
+                // Nunca interrumpir operación por errores de E/S en el almacén auxiliar.
+            }
+        }
+
+        private static bool PurgarPendientesExpiradosEnBloqueo(DateTime ahoraUtc)
+        {
+            List<string> expirados = new List<string>();
+            foreach (KeyValuePair<string, DateTime> kv in _pendientesMemoria)
+            {
+                if ((ahoraUtc - kv.Value) > AntiguedadMaximaPendiente)
+                {
+                    expirados.Add(kv.Key);
+                }
+            }
+
+            for (int i = 0; i < expirados.Count; i++)
+            {
+                _pendientesMemoria.Remove(expirados[i]);
+            }
+
+            return expirados.Count > 0;
+        }
+
+        private static void GuardarArchivoPendientesEnBloqueo()
+        {
+            string ruta = ObtenerRutaArchivoPendientes();
+            if (string.IsNullOrWhiteSpace(ruta))
+            {
+                return;
+            }
+
+            try
+            {
+                if (_pendientesMemoria.Count == 0)
+                {
+                    if (File.Exists(ruta))
+                    {
+                        File.Delete(ruta);
+                    }
+
+                    return;
+                }
+
+                string dir = Path.GetDirectoryName(ruta);
+                if (!string.IsNullOrWhiteSpace(dir) && !Directory.Exists(dir))
+                {
+                    Directory.CreateDirectory(dir);
+                }
+
+                List<string> lineas = new List<string>(_pendientesMemoria.Count);
+                foreach (KeyValuePair<string, DateTime> kv in _pendientesMemoria)
+                {
+                    lineas.Add(kv.Key + "|" + kv.Value.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
+                }
+
+                File.WriteAllLines(ruta, lineas.ToArray());
+            }
+            catch
+            {
+                // Si el disco no permite escribir, las entradas siguen en memoria hasta el próximo intento.
+            }
+        }
+
+        private static string BytesAHex(byte[] data)
+        {
+            char[] c = new char[data.Length * 2];
+            const string hexChars = "0123456789ABCDEF";
+            for (int i = 0; i < data.Length; i++)
+            {
+                int b = data[i];
+                c[i * 2] = hexChars[b >> 4];
+                c[i * 2 + 1] = hexChars[b & 0xF];
+            }
+
+            return new string(c);
+        }
+
+        private static bool TryHexABytes(string hex, out byte[] bytes)
+        {
+            bytes = null;
+            if (string.IsNullOrEmpty(hex) || (hex.Length % 2) != 0)
+            {
+                return false;
+            }
+
+            byte[] result = new byte[hex.Length / 2];
+            for (int i = 0; i < result.Length; i++)
+            {
+                int hi = ValorHex(hex[i * 2]);
+                int lo = ValorHex(hex[i * 2 + 1]);
+                if (hi < 0 || lo < 0)
+                {
+                    return false;
+                }
+
+                result[i] = (byte)((hi << 4) | lo);
+            }
+
+            bytes = result;
+            return true;
+        }
+
+        private static int ValorHex(char ch)
+        {
+            if (ch >= '0' && ch <= '9') return ch - '0';
+            if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+            if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+            return -1;
         }
 
         private static void NotificarCambio(OperadorAutenticado operador)
@@ -224,12 +840,18 @@ namespace Gym_System.Core
         {
             private readonly OperadorAutenticado _previo;
             private readonly DateTime _actividadPrevia;
+            private readonly DateTime _renovacionPrevia;
+            private readonly DateTime _inicioPrevio;
+            private readonly string _motivoPrevio;
             private bool _dispuesto;
 
-            public AlcanceSesionTemporal(OperadorAutenticado previo, DateTime actividadPrevia)
+            public AlcanceSesionTemporal(OperadorAutenticado previo, DateTime actividadPrevia, DateTime renovacionPrevia, DateTime inicioPrevio, string motivoPrevio)
             {
                 _previo = previo;
                 _actividadPrevia = actividadPrevia;
+                _renovacionPrevia = renovacionPrevia;
+                _inicioPrevio = inicioPrevio;
+                _motivoPrevio = motivoPrevio;
             }
 
             public void Dispose()
@@ -244,6 +866,9 @@ namespace Gym_System.Core
                 {
                     _actual = _previo;
                     _ultimaActividadUtc = _actividadPrevia;
+                    _ultimaRenovacionServidorUtc = _renovacionPrevia;
+                    _inicioSesionUtc = _inicioPrevio;
+                    _motivoFinSesion = _motivoPrevio;
                 }
             }
         }

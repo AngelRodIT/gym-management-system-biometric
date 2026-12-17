@@ -145,6 +145,7 @@ namespace Gym_System.Core
                 throw new InvalidOperationException("No se encontró la cadena de conexión 'GymDbConnection' en la configuración.");
             }
 
+            ValidadorConexionSql.ExigirCifradoSiEsRed(settings.ConnectionString);
             connectionString = settings.ConnectionString;
         }
 
@@ -158,6 +159,7 @@ namespace Gym_System.Core
                 throw new ArgumentException("La cadena de conexión no puede estar vacía.", nameof(customConnectionString));
             }
 
+            ValidadorConexionSql.ExigirCifradoSiEsRed(customConnectionString);
             connectionString = customConnectionString;
         }
 
@@ -193,6 +195,7 @@ namespace Gym_System.Core
                     {
                         lista.Add(new Pagos_agregar
                         {
+                            IdMembresia = Convert.ToInt64(reader["IdMembresia"]),
                             NombreMembresia = reader["NombreMembresia"].ToString(),
                             Precio = Convert.ToDecimal(reader["Precio"]),
                             TotalUsuarios = Convert.ToInt32(reader["TotalUsuarios"]),
@@ -283,6 +286,7 @@ namespace Gym_System.Core
 
                             lista.Add(new Pagos_agregar
                             {
+                                IdMembresia = reader.IsDBNull(0) ? (long?)null : Convert.ToInt64(reader["IdMembresia"]),
                                 NombreMembresia = nombre,
                                 NombreMembresia2 = nombre,
                                 Monto = monto,

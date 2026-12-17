@@ -3,40 +3,96 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
-        xmlns:wf="clr-namespace:System.Windows.Forms;assembly=System.Windows.Forms"
         xmlns:wfi="clr-namespace:System.Windows.Forms.Integration;assembly=WindowsFormsIntegration"
-        xmlns:local="clr-namespace:Sistema_Gimnasio"
         mc:Ignorable="d"
         Title="Sistema de Acceso"
-        Height="840"
-        Width="580"
+        Width="1020" Height="712" MinWidth="800" MinHeight="590"
+        Background="#F3F6F4" Foreground="#1F302B" FontFamily="Segoe UI" FontSize="14"
         WindowStartupLocation="CenterScreen">
-    <ScrollViewer VerticalScrollBarVisibility="Auto">
-        <StackPanel Margin="20,20,20,20">
-            <TextBlock Text="Escanee su huella digital" FontSize="20" FontWeight="Bold" Margin="0,0,0,14"/>
-            <Grid MinHeight="220">
-                <wfi:WindowsFormsHost Name="winFormsHost" />
-            </Grid>
-            <TextBlock x:Name="txtNombre" Text="Nombre: " FontSize="18" Margin="0,8,0,0"/>
-            <TextBlock x:Name="txtMembresia" Text="Membresía: " FontSize="14"/>
-            <TextBlock x:Name="txtFechaFin" Text="Vigencia: " FontSize="14"/>
-
-            <!-- Decisión de acceso: qué hacer, por qué y siguiente paso (datos vigentes de SQL, sin caché) -->
-            <Border x:Name="bdDecision" Background="#F3F4F6" BorderBrush="#D1D5DB" BorderThickness="1" CornerRadius="8" Padding="12" Margin="0,10,0,0">
-                <StackPanel>
-                    <TextBlock x:Name="txtDecision" Text="Esperando lectura de huella…" FontSize="20" FontWeight="Bold" Foreground="#374151" TextWrapping="Wrap"/>
-                    <TextBlock x:Name="txtMotivoDecision" FontSize="14" TextWrapping="Wrap" Margin="0,4,0,0"/>
-                    <TextBlock x:Name="txtAccionDecision" FontSize="14" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,4,0,0"/>
-                    <TextBlock x:Name="txtAsistencia" FontSize="12" Foreground="#4B5563" TextWrapping="Wrap" Margin="0,4,0,0"/>
-                </StackPanel>
+    <Window.Resources>
+        <Style x:Key="Tarjeta" TargetType="Border">
+            <Setter Property="Background" Value="White"/>
+            <Setter Property="BorderBrush" Value="#D7E1DC"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="CornerRadius" Value="10"/>
+        </Style>
+        <Style x:Key="Etiqueta" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="#52665E"/>
+            <Setter Property="FontSize" Value="13"/>
+            <Setter Property="Margin" Value="0,0,0,3"/>
+        </Style>
+        <Style TargetType="Expander">
+            <Setter Property="IsExpanded" Value="False"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Foreground" Value="#31543E"/>
+            <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+            <Setter Property="Padding" Value="10,6"/>
+            <EventSetter Event="Expanded" Handler="MostrarFormulario"/>
+        </Style>
+        <Style TargetType="TextBox">
+            <Setter Property="BorderBrush" Value="#9CABAA"/>
+            <Setter Property="VerticalContentAlignment" Value="Center"/>
+            <Setter Property="FontSize" Value="13"/>
+        </Style>
+    </Window.Resources>
+    <Grid Margin="22,16">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="376"/>
+            <RowDefinition Height="*"/>
+        </Grid.RowDefinitions>
+        <TextBlock Text="Control de acceso" FontWeight="Bold" FontSize="25" Margin="0,0,0,12"/>
+        <Grid Grid.Row="1">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="300"/>
+                <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+            <Border Style="{StaticResource Tarjeta}" Padding="16,12,16,8">
+                <DockPanel>
+                    <TextBlock DockPanel.Dock="Top" Text="Huella digital" FontSize="18" FontWeight="SemiBold"/>
+                    <wfi:WindowsFormsHost Name="winFormsHost" Background="White"/>
+                </DockPanel>
             </Border>
-
-            <Separator Margin="0,16,0,14"/>
+            <Border Grid.Column="1" Style="{StaticResource Tarjeta}" Padding="20,14" Margin="16,0,0,0">
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel>
+                        <TextBlock Text="Datos del socio" FontSize="18" FontWeight="SemiBold"/>
+                        <TextBlock Text="Nombre" Style="{StaticResource Etiqueta}" Margin="0,14,0,3"/>
+                        <TextBlock x:Name="txtNombre" Text="—" FontSize="22" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                        <Grid Margin="0,12,0,18">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="2*"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Margin="0,0,12,0">
+                                <TextBlock Text="Membresía" Style="{StaticResource Etiqueta}"/>
+                                <TextBlock x:Name="txtMembresia" Text="—" FontSize="16" TextWrapping="Wrap"/>
+                            </StackPanel>
+                            <StackPanel Grid.Column="1">
+                                <TextBlock Text="Vigencia" Style="{StaticResource Etiqueta}"/>
+                                <TextBlock x:Name="txtFechaFin" Text="—" FontSize="16"/>
+                            </StackPanel>
+                        </Grid>
+                        <Border x:Name="bdDecision" Background="#F3F4F6" BorderBrush="#D1D5DB" BorderThickness="1" CornerRadius="8" Padding="16,12">
+                            <StackPanel>
+                                <TextBlock x:Name="txtDecision" Text="Esperando lectura de huella…" FontSize="21" FontWeight="Bold" Foreground="#374151" TextWrapping="Wrap"/>
+                                <TextBlock x:Name="txtMotivoDecision" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                                <TextBlock x:Name="txtAccionDecision" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                                <TextBlock x:Name="txtAsistencia" FontSize="13" Foreground="#4B5563" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </ScrollViewer>
+            </Border>
+        </Grid>
+        <!-- Solo se desplazan los formularios, nunca el lector WinForms. -->
+        <ScrollViewer x:Name="scrollFormularios" Grid.Row="2" VerticalScrollBarVisibility="Auto" Margin="0,8,0,0">
+        <StackPanel>
 
             <!-- Entrada manual sin lector: misma decisión, operador autenticado, motivo obligatorio y auditoría -->
-            <Border Background="#F4F6F4" BorderBrush="#D1D5DB" BorderThickness="1" CornerRadius="8" Padding="14">
-                <StackPanel>
-                    <TextBlock Text="Entrada manual (sin lector)" FontSize="15" FontWeight="SemiBold" Foreground="#1F2937" Margin="0,0,0,6"/>
+            <Border Style="{StaticResource Tarjeta}" Margin="0,8,0,0">
+                <Expander Header="Entrada manual">
+                <StackPanel TextElement.FontWeight="Normal" Margin="14,4,14,14">
                     <TextBlock Text="Aplica la misma regla de acceso. Si se admite, registra la asistencia a nombre del operador actual y queda auditada."
                                FontSize="12" Foreground="#4B5563" TextWrapping="Wrap" Margin="0,0,0,10"/>
                     <Grid Margin="0,0,0,8">
@@ -64,13 +120,13 @@
                                 Click="btnRegistrarManual_Click"/>
                     </StackPanel>
                 </StackPanel>
+                </Expander>
             </Border>
 
-            <!-- Carga posterior de la hoja de contingencia (solo administración): hora real declarada y periodo de caída -->
-            <Border x:Name="bdContingencia" Background="#FFFBEB" BorderBrush="#F59E0B" BorderThickness="1" CornerRadius="8" Padding="14" Margin="0,12,0,0" Visibility="Collapsed">
-                <StackPanel>
-                    <TextBlock Text="Carga de hoja de contingencia (SQL estuvo caído)" FontSize="15" FontWeight="SemiBold" Foreground="#1F2937" Margin="0,0,0,6"/>
-                    <TextBlock Text="Una línea por entrada, con la hora anotada en papel (dd/MM/aaaa HH:mm). Debe estar dentro del periodo de caída. Queda auditada. Ver Docs/OPERATIONS.md §6."
+            <Border x:Name="bdContingencia" Style="{StaticResource Tarjeta}" Margin="0,8,0,0" Visibility="Collapsed">
+                <Expander Header="Carga de hoja de contingencia">
+                <StackPanel TextElement.FontWeight="Normal" Margin="14,4,14,14">
+                    <TextBlock Text="Registra cada entrada con la fecha y hora de la hoja (dd/MM/aaaa HH:mm). Debe estar dentro del periodo de caída. La carga queda auditada."
                                FontSize="12" Foreground="#4B5563" TextWrapping="Wrap" Margin="0,0,0,10"/>
                     <Grid Margin="0,0,0,8">
                         <Grid.ColumnDefinitions>
@@ -105,14 +161,28 @@
                             <TextBox x:Name="txtContMotivo" Height="28" Padding="6,4" MaxLength="300" Margin="0,3,0,0"/>
                         </StackPanel>
                     </Grid>
-                    <StackPanel Margin="0,0,0,8">
-                        <TextBlock Text="Si la hora se repite por el atraso del reloj (fin del horario de verano)" FontSize="12" Foreground="#374151"/>
-                        <ComboBox x:Name="cmbContDesambiguacion" Height="28" Margin="0,3,0,0" SelectedIndex="0">
-                            <ComboBoxItem Content="La hora no se repite"/>
-                            <ComboBoxItem Content="Primera vez (antes de atrasar el reloj)"/>
-                            <ComboBoxItem Content="Segunda vez (después de atrasar el reloj)"/>
-                        </ComboBox>
-                    </StackPanel>
+                    <Grid Margin="0,0,0,8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0" Margin="0,0,8,0">
+                            <TextBlock Text="Si la hora en la hoja se repite (atraso del reloj)" FontSize="12" Foreground="#374151" TextWrapping="Wrap"/>
+                            <ComboBox x:Name="cmbContDesambiguacion" Height="28" Margin="0,3,0,0" SelectedIndex="0">
+                                <ComboBoxItem Content="La hora no se repite"/>
+                                <ComboBoxItem Content="Primera vez (antes de atrasar el reloj)"/>
+                                <ComboBoxItem Content="Segunda vez (después de atrasar el reloj)"/>
+                            </ComboBox>
+                        </StackPanel>
+                        <StackPanel Grid.Column="1">
+                            <TextBlock Text="Si el fin de la caída se repite (atraso del reloj)" FontSize="12" Foreground="#374151" TextWrapping="Wrap"/>
+                            <ComboBox x:Name="cmbContDesambiguacionFin" Height="28" Margin="0,3,0,0" SelectedIndex="0">
+                                <ComboBoxItem Content="Automático / 2.ª vez (tras atrasar)"/>
+                                <ComboBoxItem Content="Primera vez (antes de atrasar el reloj)"/>
+                                <ComboBoxItem Content="Segunda vez (después de atrasar el reloj)"/>
+                            </ComboBox>
+                        </StackPanel>
+                    </Grid>
                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,4,0,0">
                         <Button x:Name="btnCargarContingencia"
                                 Content="Cargar entrada de la hoja"
@@ -126,18 +196,12 @@
                     <!-- Resultado de la carga histórica: neutro y separado del panel de decisión (no es una orden de admisión) -->
                     <TextBlock x:Name="txtResultadoContingencia" FontSize="12" TextWrapping="Wrap" Margin="0,8,0,0" Visibility="Collapsed"/>
                 </StackPanel>
+                </Expander>
             </Border>
 
-            <Separator Margin="0,16,0,14"/>
-
-            <!-- Registro de excepción de acceso con motivo obligatorio -->
-            <Border Background="#F4F6F4" BorderBrush="#D1D5DB" BorderThickness="1" CornerRadius="8" Padding="14">
-                <StackPanel>
-                    <TextBlock Text="Excepción de acceso (motivo obligatorio)"
-                               FontSize="15"
-                               FontWeight="SemiBold"
-                               Foreground="#1F2937"
-                               Margin="0,0,0,6"/>
+            <Border Style="{StaticResource Tarjeta}" Margin="0,8,0,0">
+                <Expander Header="Excepción de acceso">
+                <StackPanel TextElement.FontWeight="Normal" Margin="14,4,14,14">
                     <TextBlock Text="Registra pases manuales o denegaciones excepcionales atribuidos al operador actual. Nunca se almacenan huellas en auditoría."
                                FontSize="12"
                                Foreground="#4B5563"
@@ -194,7 +258,9 @@
                                Margin="0,8,0,0"
                                Visibility="Collapsed"/>
                 </StackPanel>
+                </Expander>
             </Border>
         </StackPanel>
-    </ScrollViewer>
+        </ScrollViewer>
+    </Grid>
 </Window>
