@@ -200,7 +200,7 @@ try {
         ($pagosConnText -match 'UltimoNombreHistorico') -and
         ($pagosConnText -match 'COALESCE\s*\(\s*m\.Nombre\s*,\s*u\.NombrePlanHistorico') -and
         ($pagosConnText -match 'COALESCE\s*\(\s*mi\.nombre\s*,\s*p\.NombreSocioHistorico\s*,\s*N''Socio desconocido''\s*\)') -and
-        ($pagosConnText -match 'COALESCE\s*\(\s*NULLIF\s*\(\s*LTRIM\s*\(\s*RTRIM\s*\(\s*p\.NombreSocioHistorico\s*\)\s*\)\s*,\s*N''\s*\)\s*,\s*NULLIF\s*\(\s*LTRIM\s*\(\s*RTRIM\s*\(\s*mi\.nombre\s*\)\s*\)\s*,\s*N''\s*\)\s*,\s*N''Socio desconocido''\s*\)') -and
+        ($pagosConnText -match 'COALESCE\s*\(\s*NULLIF\s*\(\s*LTRIM\s*\(\s*RTRIM\s*\(\s*p\.NombreSocioHistorico\s*\)\s*\)\s*,\s*N''''\s*\)\s*,\s*NULLIF\s*\(\s*LTRIM\s*\(\s*RTRIM\s*\(\s*mi\.nombre\s*\)\s*\)\s*,\s*N''''\s*\)\s*,\s*N''Socio desconocido''\s*\)') -and
         ($pagosConnText -match 'LEFT\s+JOIN\s+Miembros\s+mi\s+ON\s+p\.IdMiembro\s*=\s*mi\.id') -and
         (-not ($pagosConnText -match 'p\.ID\s*=\s*m\.id'))
     ) "Pagos_conexion.cs consolida por IdMembresia sin partir subtotales al renombrar y usa NombreSocioHistorico cuando IdMiembro es NULL"
