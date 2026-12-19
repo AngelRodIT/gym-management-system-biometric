@@ -205,6 +205,12 @@ try {
         (-not ($pagosConnText -match 'p\.ID\s*=\s*m\.id'))
     ) "Pagos_conexion.cs consolida por IdMembresia sin partir subtotales al renombrar y usa NombreSocioHistorico cuando IdMiembro es NULL"
 
+    Assert-Check "Pagos del periodo y Pagos recientes muestran el mismo nombre histórico del socio (NombreSocioHistorico primero)" (
+        ([regex]::Matches($pagosConnText, "COALESCE\s*\(\s*NULLIF\s*\(\s*LTRIM\s*\(\s*RTRIM\s*\(\s*p\.NombreSocioHistorico\s*\)\s*\)\s*,\s*N''\s*\)").Count -ge 2) -and
+        ($pagosConnText -match "AS\s+NombreSocio,") -and
+        ($pagosConnText -match "AS\s+Titulo,")
+    ) "ObtenerPagosDelPeriodo y ObtenerActividadReciente usan la misma expresión de nombre"
+
     Assert-Check "PagoButWindow reutiliza referencia pendiente de app, consulta ObtenerPagoPorReferencia y permite descarte explícito" (
         ($pagoButText -match 'ControlReintentoCobro') -and
         ($pagoButText -match 'ObtenerOReutilizarReferenciaUnicaPorSocio\s*\(\s*_idMiembro\s*,\s*idMembresia\s*,\s*fechaPago\s*,\s*monto\s*,\s*out\s+eraPendiente\s*\)') -and
