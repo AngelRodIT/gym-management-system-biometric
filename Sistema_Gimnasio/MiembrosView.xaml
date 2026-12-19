@@ -322,7 +322,7 @@
                         </StackPanel>
                     </Border>
 
-                    <Button Style="{StaticResource GhostAction}" HorizontalAlignment="Stretch" Margin="0,12,0,0" Click="receiptButton_Click">
+                    <Button x:Name="receiptButton" Style="{StaticResource GhostAction}" HorizontalAlignment="Stretch" Margin="0,12,0,0" Click="receiptButton_Click">
                         <TextBlock Text="Historial y comprobantes"/>
                     </Button>
                     <Button x:Name="btnEliminarFicha" Style="{StaticResource GhostAction}" HorizontalAlignment="Stretch" Margin="0,4,0,0"
