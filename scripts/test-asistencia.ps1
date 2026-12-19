@@ -140,6 +140,7 @@ try {
     $mig004Path = Join-Path $RepoRoot "database\migrations\004_asistencia.sql"
     $mig005Path = Join-Path $RepoRoot "database\migrations\005_comprobantes.sql"
     $mig006Path = Join-Path $RepoRoot "database\migrations\006_asistencia_endurecida.sql"
+    $mig009Path = Join-Path $RepoRoot "database\migrations\009_auditoria_rechazo_huella.sql"
     $fingerprintMgrPath = Join-Path $RepoRoot "BiometricApp\BiometricApp\BiometricApp\FingerprintManager.cs"
     $leastPrivPath = Join-Path $RepoRoot "scripts\Configure-SqlLeastPrivilege.sql"
     $asistenciaPath = Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core\Asistencia.cs"
@@ -162,6 +163,7 @@ try {
     foreach ($fileInfo in @(
         @{ Label = "database/migrations/004_asistencia.sql"; Path = $mig004Path },
         @{ Label = "database/migrations/006_asistencia_endurecida.sql"; Path = $mig006Path },
+        @{ Label = "database/migrations/009_auditoria_rechazo_huella.sql"; Path = $mig009Path },
         @{ Label = "database/SistemaGimnasio.sql"; Path = $schemaPath },
         @{ Label = "scripts/Configure-SqlLeastPrivilege.sql"; Path = $leastPrivPath },
         @{ Label = "Gym_System.Core/Asistencia.cs"; Path = $asistenciaPath },
@@ -189,7 +191,6 @@ try {
     $mig004Text = Get-Content -LiteralPath $mig004Path -Raw -Encoding UTF8
     $mig005Text = Get-Content -LiteralPath $mig005Path -Raw -Encoding UTF8
     $mig006Text = Get-Content -LiteralPath $mig006Path -Raw -Encoding UTF8
-    $mig009Path = Join-Path $RepoRoot "database\migrations\009_auditoria_rechazo_huella.sql"
     $mig009Text = if (Test-Path -LiteralPath $mig009Path) { Get-Content -LiteralPath $mig009Path -Raw -Encoding UTF8 } else { "" }
     $fingerprintMgrText = Get-Content -LiteralPath $fingerprintMgrPath -Raw -Encoding UTF8
     $leastPrivText = Get-Content -LiteralPath $leastPrivPath -Raw -Encoding UTF8
@@ -1554,6 +1555,8 @@ namespace Gym_System.Tests
                         string filtro = "operacion = N'ACCESO_RECHAZO_HUELLA' AND entidadId = " + id + " AND motivo = N'Vencido'";
                         if (Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE " + filtro + ";") != 0)
                             throw new Exception("El socio de la prueba no debía tener rechazos previos.");
+                        if (Escalar(adminCs, "SELECT COUNT_BIG(*) FROM sys.indexes WHERE object_id = OBJECT_ID(N'dbo.AuditoriaOperaciones') AND name = N'IX_AuditoriaOperaciones_RechazoHuella' AND has_filter = 1;") != 1)
+                            throw new Exception("Falta el índice filtrado IX_AuditoriaOperaciones_RechazoHuella (la migración 009 no se aplicó a la base de la prueba).");
                         for (int i = 0; i < 3; i++)
                         {
                             ResultadoAcceso r = puestoA.RegistrarPorHuella(id);
@@ -1660,6 +1663,8 @@ namespace Gym_System.Tests
                     Ejecutar(resultados, "SQL: 8 lecturas concurrentes por huella del mismo socio vencido, desde conexiones distintas, guardan exactamente 1 rechazo (#59)", () =>
                     {
                         long id = IdSocio(adminCs, "Socio Rechazo Concurrente");
+                        if (Escalar(adminCs, "SELECT COUNT_BIG(*) FROM sys.indexes WHERE object_id = OBJECT_ID(N'dbo.AuditoriaOperaciones') AND name = N'IX_AuditoriaOperaciones_RechazoHuella' AND has_filter = 1;") != 1)
+                            throw new Exception("Falta el índice filtrado IX_AuditoriaOperaciones_RechazoHuella (la migración 009 no se aplicó a la base de la prueba).");
                         const int hilos = 8;
                         ResultadoAcceso[] res = new ResultadoAcceso[hilos];
                         Exception[] errores = new Exception[hilos];
@@ -3234,6 +3239,11 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Sintetico', 
                 Invoke-SqlBatches -Connection $adminConn -SqlScript $mig005Text
                 Invoke-SqlBatches -Connection $adminConn -SqlScript $mig006Text
                 Invoke-SqlBatches -Connection $adminConn -SqlScript $mig006Text
+                # 009 (#59): índice filtrado de rechazos por huella; idempotente. Las pruebas SQL de #59 corren con él aplicado.
+                Invoke-SqlBatches -Connection $adminConn -SqlScript $mig009Text
+                Invoke-SqlBatches -Connection $adminConn -SqlScript $mig009Text
+                $mig009Ok = ([int](Invoke-SqlScalar -Connection $adminConn -Sql "SELECT COUNT(*) FROM sys.indexes WHERE object_id = OBJECT_ID(N'dbo.AuditoriaOperaciones') AND name = N'IX_AuditoriaOperaciones_RechazoHuella' AND has_filter = 1;") -eq 1)
+                Assert-Check "SQL (#59): la 009 aplicada dos veces deja un único índice filtrado IX_AuditoriaOperaciones_RechazoHuella" $mig009Ok "sys.indexes: una fila con has_filter = 1"
                 # Reejecutar la 004 después de la 006 no debe devolver el procedimiento a la versión vulnerable.
                 Invoke-SqlBatches -Connection $adminConn -SqlScript $mig004Text
                 $mig006Ok = ([int](Invoke-SqlScalar -Connection $adminConn -Sql @"
