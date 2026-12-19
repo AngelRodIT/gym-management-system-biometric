@@ -79,9 +79,12 @@ namespace Sistema_Gimnasio.Views
                     dt.DefaultView.Sort = (membersDataGrid.ItemsSource as DataView)?.Sort ?? "id DESC";
                     FiltroTabla.Aplicar(dt.DefaultView, txtSearch.Text, ExpresionFiltroEstado());
 
+                    // Al reemplazar ItemsSource la selección se limpia y SelectionChanged anula _idSeleccionado:
+                    // se captura antes para mantener abierta la ficha si el socio sigue en el filtro.
+                    long? idPrevio = _idSeleccionado;
                     membersDataGrid.ItemsSource = dt.DefaultView;
                     ActualizarConteos(dt);
-                    RestaurarSeleccion(dt.DefaultView);
+                    RestaurarSeleccion(dt.DefaultView, idPrevio);
                 }
                 else
                 {
@@ -365,7 +368,7 @@ namespace Sistema_Gimnasio.Views
             {
                 case "activos": return "EstadoClave IN ('ok', 'warn')";
                 case "vencen": return "EstadoClave = 'warn'";
-                case "inactivos": return "EstadoClave IN ('bad', 'gray')";
+                case "inactivos": return "EstadoClave IN ('bad', 'gray', 'pend')";
                 case "sinhuella": return "TieneHuella = false";
                 default: return null;
             }
@@ -391,7 +394,32 @@ namespace Sistema_Gimnasio.Views
             Dictionary<long, Membresias_agregar> planes = new Dictionary<long, Membresias_agregar>();
             try
             {
-                DataTable catalogo = new Membresias_conexion().ObtenerMembresia(true);
+                // Recepción solo puede consultar los planes activos (permiso VerPlanesActivos); el catálogo completo
+                // (incluye retirados) se reserva al rol con VerCatalogoPlanes. Así no se pide un permiso que sería denegado y auditado.
+                Membresias_conexion membresias = new Membresias_conexion();
+                DataTable catalogo;
+                if (Autorizacion.TienePermisoActual(PermisoOperacion.VerCatalogoPlanes))
+                {
+                    catalogo = membresias.ObtenerMembresia(true);
+                }
+                else if (Autorizacion.TienePermisoActual(PermisoOperacion.VerPlanesActivos))
+                {
+                    catalogo = new DataTable();
+                    foreach (string col in new[] { "id", "Nombre", "Duracion", "Precio", "UnidadDuracion" })
+                    {
+                        catalogo.Columns.Add(col, typeof(object));
+                    }
+
+                    foreach (Membresias_agregar activo in membresias.ObtenerMembresiasActivas())
+                    {
+                        catalogo.Rows.Add(activo.id, activo.Nombre, activo.Duracion, activo.Precio, activo.UnidadDuracion);
+                    }
+                }
+                else
+                {
+                    return planes;
+                }
+
                 foreach (DataRow fila in catalogo.Rows)
                 {
                     long id = Convert.ToInt64(fila["id"]);
@@ -464,7 +492,7 @@ namespace Sistema_Gimnasio.Views
 
                 DateTime? inicio = fila["fechaInicio"] == DBNull.Value ? (DateTime?)null : Convert.ToDateTime(fila["fechaInicio"]);
                 DateTime? fin = fila["fechaFin"] == DBNull.Value ? (DateTime?)null : Convert.ToDateTime(fila["fechaFin"]);
-                EstadoVigencia estado = VigenciaVista.Evaluar(inicio, fin, hoy);
+                EstadoVigencia estado = VigenciaVista.Evaluar(inicio, fin, hoy, fila["idMembresia"] != DBNull.Value);
 
                 fila["EstadoClave"] = estado.Clave;
                 fila["EstadoEtiqueta"] = estado.Etiqueta;
@@ -511,6 +539,11 @@ namespace Sistema_Gimnasio.Views
                 return estado.Texto + ". Al pagar, la vigencia empieza hoy.";
             }
 
+            if (estado.Clave == "pend")
+            {
+                return estado.Texto + ". No puede entrar hasta esa fecha.";
+            }
+
             if (plan == null || plan.Duracion <= 0)
             {
                 return string.Empty;
@@ -529,7 +562,7 @@ namespace Sistema_Gimnasio.Views
                 string clave = fila["EstadoClave"] as string;
                 if (clave == "ok" || clave == "warn") activos++;
                 if (clave == "warn") vencen++;
-                if (clave == "bad" || clave == "gray") inactivos++;
+                if (clave == "bad" || clave == "gray" || clave == "pend") inactivos++;
                 if (!(bool)fila["TieneHuella"]) sinHuella++;
             }
 
@@ -541,16 +574,16 @@ namespace Sistema_Gimnasio.Views
             txtResumenMiembros.Text = activos + " activos de " + total;
         }
 
-        private void RestaurarSeleccion(DataView vista)
+        private void RestaurarSeleccion(DataView vista, long? idPrevio)
         {
-            if (!_idSeleccionado.HasValue)
+            if (!idPrevio.HasValue)
             {
                 return;
             }
 
             foreach (DataRowView fila in vista)
             {
-                if ((long)fila.Row["id"] == _idSeleccionado.Value)
+                if ((long)fila.Row["id"] == idPrevio.Value)
                 {
                     membersDataGrid.SelectedItem = fila;
                     return;
