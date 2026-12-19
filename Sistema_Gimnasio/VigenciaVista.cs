@@ -23,11 +23,27 @@ namespace Sistema_Gimnasio
         /// <summary>Días restantes a partir de los cuales el socio se considera "Vence pronto".</summary>
         public const int DiasVencePronto = 5;
 
-        public static EstadoVigencia Evaluar(DateTime? inicio, DateTime? fin, DateTime hoy)
+        /// <summary>
+        /// Misma regla que Asistencia.Evaluar: sin plan o sin fin = sin membresía; inicio futuro = pendiente de inicio
+        /// (clave "pend", no cuenta como activo ni como vence pronto); después se clasifica por la fecha de fin.
+        /// </summary>
+        public static EstadoVigencia Evaluar(DateTime? inicio, DateTime? fin, DateTime hoy, bool tienePlan = true)
         {
-            if (!fin.HasValue)
+            if (!tienePlan || !fin.HasValue)
             {
                 return new EstadoVigencia { Clave = "gray", Etiqueta = "Sin membresía", Texto = "Sin vigencia", Dias = null, Progreso = 0 };
+            }
+
+            if (inicio.HasValue && inicio.Value.Date > hoy.Date)
+            {
+                return new EstadoVigencia
+                {
+                    Clave = "pend",
+                    Etiqueta = "Inicia pronto",
+                    Texto = "Inicia el " + inicio.Value.ToString("dd/MM/yyyy", CultureInfo.InvariantCulture),
+                    Dias = null,
+                    Progreso = 0
+                };
             }
 
             int dias = (int)(fin.Value.Date - hoy.Date).TotalDays;
