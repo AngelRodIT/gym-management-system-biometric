@@ -580,7 +580,8 @@ namespace Sistema_Gimnasio
                 }
 
                 DateTime dia = Convert.ToDateTime(fila["fecha"]).Date;
-                decimal precio = Convert.ToDecimal(fila["precio"]);
+                // La columna SQL "precio" es DECIMAL(10,2): se lee con su tipo, sin convertir.
+                decimal precio = (decimal)fila["precio"];
                 decimal acumulado;
                 totalesPorDia.TryGetValue(dia, out acumulado);
                 totalesPorDia[dia] = acumulado + precio;
