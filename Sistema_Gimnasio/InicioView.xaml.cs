@@ -53,11 +53,20 @@ namespace Sistema_Gimnasio
                 PagoButWindow pagoWindow = new PagoButWindow(socio.Id);
                 pagoWindow.ShowDialog();
 
-                CargarTablero(DateTime.Today);
+                // Si la sesión se cerró durante el cobro, el bloqueo ya llevó al login: no se recarga sin sesión.
+                if (SesionOperador.EstaAutenticado)
+                {
+                    CargarTablero(DateTime.Today);
+                }
             }
             catch (AutorizacionException ex)
             {
                 MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+            catch (Exception ex)
+            {
+                // Revalidar al operador consulta SQL: un fallo de datos no debe cerrar la aplicación.
+                MessageBox.Show("No se pudo abrir el cobro: " + ex.Message, "Datos no disponibles", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
         }
 
@@ -315,7 +324,14 @@ namespace Sistema_Gimnasio
                 foreach (DataRow fila in tabla.Rows)
                 {
                     DateTime fin = Convert.ToDateTime(fila["fechaFin"]);
-                    EstadoVigencia estado = VigenciaVista.Evaluar(null, fin, referencia);
+                    DateTime? inicio = fila["fechaInicio"] == DBNull.Value ? (DateTime?)null : Convert.ToDateTime(fila["fechaInicio"]);
+                    // Misma regla que acceso y Miembros (inicio, fin y plan): sin plan o con inicio futuro no "vence".
+                    EstadoVigencia estado = VigenciaVista.Evaluar(inicio, fin, referencia, fila["idMembresia"] != DBNull.Value);
+                    if (estado.Clave == "gray" || estado.Clave == "pend")
+                    {
+                        continue;
+                    }
+
                     string nombre = fila["nombre"].ToString();
                     string plan = fila["NombreMembresia"] == DBNull.Value ? "Sin plan" : fila["NombreMembresia"].ToString();
                     if (fila["PrecioMembresia"] != DBNull.Value)

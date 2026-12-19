@@ -2121,7 +2121,9 @@ namespace Gym_System.Core
                     SELECT
                         m.id,
                         m.nombre,
+                        m.fechaInicio,
                         m.fechaFin,
+                        m.idMembresia,
                         me.nombre AS NombreMembresia,
                         me.precio AS PrecioMembresia
                     FROM Miembros m

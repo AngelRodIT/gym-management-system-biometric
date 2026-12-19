@@ -764,7 +764,7 @@ namespace Gym_System.Core
                     SELECT
                         p.id AS IdPago,
                         p.IdMembresia,
-                        COALESCE(mi.nombre, p.NombreSocioHistorico, N'Socio desconocido') AS NombreSocio,
+                        COALESCE(NULLIF(LTRIM(RTRIM(p.NombreSocioHistorico)), N''), NULLIF(LTRIM(RTRIM(mi.nombre)), N''), N'Socio desconocido') AS NombreSocio,
                         COALESCE(p.NombrePlanHistorico, me.nombre, N'Sin Membresía') AS NombreMembresia,
                         p.Monto,
                         p.Fecha
