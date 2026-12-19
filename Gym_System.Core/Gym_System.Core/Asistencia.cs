@@ -660,6 +660,9 @@ namespace Gym_System.Core
                 conn.Open();
                 alAbrirConexion?.Invoke(conn);
 
+                ResultadoAcceso resultadoConfirmado = null;
+                DateTime ahoraUtcConfirmado = DateTime.UtcNow;
+
                 using (SqlTransaction tx = conn.BeginTransaction(IsolationLevel.ReadCommitted))
                 {
                     try
@@ -673,8 +676,8 @@ namespace Gym_System.Core
                             : RegistrarEnVivo(conn, tx, solicitud, datos, ahoraServidorLocal, ahoraUtc);
 
                         tx.Commit();
-                        RegistrarRechazoHuellaSeguro(solicitud, resultado, ahoraUtc);
-                        return resultado;
+                        resultadoConfirmado = resultado;
+                        ahoraUtcConfirmado = ahoraUtc;
                     }
                     catch (SqlException ex) when (ex.Number == 50097 || ex.Number == 50078)
                     {
@@ -698,16 +701,21 @@ namespace Gym_System.Core
                         throw;
                     }
                 }
+
+                // Fuera de la transacción confirmada (y de su catch/Rollback): reutiliza la misma conexión ya abierta y
+                // con la misma identidad, sin segunda apertura. Añade como máximo CommandTimeout (3 s) si SQL se atasca.
+                RegistrarRechazoHuellaSeguro(conn, solicitud, resultadoConfirmado, ahoraUtcConfirmado);
+                return resultadoConfirmado;
             }
         }
 
         /// <summary>
-        /// Guarda el rechazo de un socio IDENTIFICADO por huella (Vencido, SinPlan o PendienteInicio). Va después del commit,
-        /// en su propia conexión y con tiempo límite corto: nunca altera ni bloquea la decisión; cualquier fallo se ignora
-        /// (mismo criterio que los helpers *Seguro de Auditoria). No guarda NoIdentificado, NoEncontrado ni fallos del lector,
-        /// que no llegan aquí con un socio identificado.
+        /// Guarda el rechazo de un socio IDENTIFICADO por huella (Vencido, SinPlan o PendienteInicio). Se llama después del
+        /// commit y de cerrar la transacción, sobre la misma conexión, con CommandTimeout de 3 s. La decisión ya está tomada
+        /// y no depende de este paso; cualquier fallo se ignora (mismo criterio que los helpers *Seguro de Auditoria).
+        /// No guarda NoIdentificado, NoEncontrado ni fallos del lector: no llegan aquí con un socio identificado y rechazado.
         /// </summary>
-        private void RegistrarRechazoHuellaSeguro(SolicitudAsistencia solicitud, ResultadoAcceso resultado, DateTime ahoraUtc)
+        private void RegistrarRechazoHuellaSeguro(SqlConnection conn, SolicitudAsistencia solicitud, ResultadoAcceso resultado, DateTime ahoraUtc)
         {
             try
             {
@@ -740,16 +748,11 @@ namespace Gym_System.Core
                     fechaUtc: DateTime.SpecifyKind(ahoraUtc, DateTimeKind.Utc),
                     operadorExplicito: solicitud.Operador);
 
-                using (SqlConnection conn = new SqlConnection(connectionString))
-                {
-                    conn.Open();
-                    alAbrirConexion?.Invoke(conn);
-                    Auditoria_conexion.InsertarSiNoHayReciente(conn, evento, VentanaRechazoHuellaSegundos);
-                }
+                Auditoria_conexion.InsertarRechazoHuellaSiNoHayReciente(conn, evento, VentanaRechazoHuellaSegundos);
             }
             catch
             {
-                // El rechazo ya se decidió y se mostró; un fallo al guardarlo no debe cambiar la decisión.
+                // La decisión de acceso ya está tomada y no depende de este registro: un fallo al guardarlo se ignora.
             }
         }
 
