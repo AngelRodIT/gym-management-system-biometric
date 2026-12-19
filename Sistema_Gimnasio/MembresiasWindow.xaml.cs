@@ -166,6 +166,8 @@ namespace Sistema_Gimnasio.Views
 
                 _idPlanEnEdicion = idPlan;
                 addButton.Content = "Guardar cambios";
+                txtTituloFormularioPlan.Text = "Editar plan";
+                btnCancelarEdicion.Visibility = Visibility.Visible;
                 txtNombre.Text = selectedRow.Row["Nombre"]?.ToString() ?? string.Empty;
                 txtDuracion.Text = selectedRow.Row["Duracion"]?.ToString() ?? string.Empty;
                 txtPrecio.Text = selectedRow.Row["Precio"] != DBNull.Value
@@ -184,7 +186,7 @@ namespace Sistema_Gimnasio.Views
                 }
 
                 MessageBox.Show(
-                    "Plan cargado en el formulario lateral para edición. Modifica los campos y pulsa 'Agregar Membresia' para guardar los cambios.",
+                    "Plan cargado en el formulario lateral para edición. Modifica los campos y pulsa 'Guardar cambios' (o 'Cancelar edición' para descartarlos).",
                     "Modo edición de plan",
                     MessageBoxButton.OK,
                     MessageBoxImage.Information);
@@ -260,10 +262,17 @@ namespace Sistema_Gimnasio.Views
             }
         }
 
+        private void btnCancelarEdicion_Click(object sender, RoutedEventArgs e)
+        {
+            LimpiarFormularioEdicion();
+        }
+
         private void LimpiarFormularioEdicion()
         {
             _idPlanEnEdicion = null;
             addButton.Content = "Agregar membresía";
+            txtTituloFormularioPlan.Text = "Nuevo plan";
+            btnCancelarEdicion.Visibility = Visibility.Collapsed;
             txtNombre.Text = string.Empty;
             txtDuracion.Text = string.Empty;
             txtPrecio.Text = string.Empty;

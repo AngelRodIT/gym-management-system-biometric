@@ -128,7 +128,7 @@
                 <DockPanel>
                     <Grid DockPanel.Dock="Top" Margin="10,10,10,10">
                         <TextBlock x:Name="TituloPagos" Text="Pagos del periodo" Style="{StaticResource ReportHeading}"/>
-                        <Button x:Name="QuitarFiltroPlan" Content="Ver todos" Style="{StaticResource RowAction}" HorizontalAlignment="Right"
+                        <Button x:Name="QuitarFiltroPlan" Content="Ver todos" Style="{StaticResource GhostAction}" Height="30" Padding="10,0" HorizontalAlignment="Right"
                                 Visibility="Collapsed" Click="QuitarFiltroPlan_Click"/>
                     </Grid>
                     <Grid>

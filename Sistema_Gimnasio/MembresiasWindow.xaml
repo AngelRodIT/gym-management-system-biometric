@@ -136,7 +136,7 @@
                         <Setter Property="BorderBrush" Value="{DynamicResource Line}"/>
                     </Style>
                 </StackPanel.Resources>
-                <TextBlock Text="Nuevo plan" Style="{StaticResource ReportHeading}"/>
+                <TextBlock x:Name="txtTituloFormularioPlan" Text="Nuevo plan" Style="{StaticResource ReportHeading}"/>
                 <TextBlock Text="Nombre" Margin="0,12,0,5" FontWeight="SemiBold"/>
                 <TextBox x:Name="txtNombre" AutomationProperties.Name="Nombre"/>
                 <Grid Margin="0,12,0,0">
@@ -161,6 +161,8 @@
                 <TextBox x:Name="txtPrecio" AutomationProperties.Name="Precio"/>
                 <Button x:Name="addButton" Style="{StaticResource PrimaryAction}" Height="34" Margin="0,16,0,0"
                         HorizontalAlignment="Stretch" Content="Agregar membresía" Click="addButton_Click"/>
+                <Button x:Name="btnCancelarEdicion" Style="{StaticResource GhostAction}" Height="34" Margin="0,8,0,0"
+                        HorizontalAlignment="Stretch" Content="Cancelar edición" Visibility="Collapsed" Click="btnCancelarEdicion_Click"/>
             </StackPanel>
         </Border>
 

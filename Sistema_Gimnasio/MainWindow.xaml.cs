@@ -51,6 +51,7 @@ namespace Sistema_Gimnasio
             membresiasButton.Visibility = puedeGestionarPlanes ? Visibility.Visible : Visibility.Collapsed;
             usuariosButton.Visibility = puedeGestionarUsuarios ? Visibility.Visible : Visibility.Collapsed;
             auditoriaButton.Visibility = puedeVerAuditoria ? Visibility.Visible : Visibility.Collapsed;
+            accesoButton.Visibility = Autorizacion.TienePermisoActual(PermisoOperacion.OperarAcceso) ? Visibility.Visible : Visibility.Collapsed;
         }
 
         private void MostrarVista(Button boton, UserControl vista)
@@ -332,7 +333,7 @@ namespace Sistema_Gimnasio
             switch (e.Key)
             {
                 case Key.K:
-                    hamburguerMenu.IsChecked = true;
+                    // La búsqueda vive en la barra superior: no hace falta expandir el menú lateral.
                     txtBusquedaGlobal.Focus();
                     txtBusquedaGlobal.SelectAll();
                     break;

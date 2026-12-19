@@ -605,7 +605,9 @@ namespace Sistema_Gimnasio
                 else if (dia == hoy.AddDays(-1)) etiqueta = "Ayer · " + etiqueta;
 
                 fila["diaGrupo"] = etiqueta;
-                fila["totalDia"] = totalesPorDia[dia].ToString("C2", mexico);
+                decimal totalDelDia;
+                totalesPorDia.TryGetValue(dia, out totalDelDia);
+                fila["totalDia"] = totalDelDia.ToString("C2", mexico);
             }
 
             decimal totalHoy;

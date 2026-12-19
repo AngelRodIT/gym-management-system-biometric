@@ -714,10 +714,34 @@
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="ProgressBar">
-                    <Grid>
+                    <Grid ClipToBounds="True">
                         <Border x:Name="PART_Track" CornerRadius="3" Background="{TemplateBinding Background}"/>
                         <Border x:Name="PART_Indicator" CornerRadius="3" HorizontalAlignment="Left" Background="{TemplateBinding Foreground}"/>
+                        <!-- Barra indeterminada: un tramo que recorre la pista en bucle -->
+                        <Border x:Name="Indeterminado" Visibility="Collapsed" Width="90" CornerRadius="3" HorizontalAlignment="Left"
+                                Background="{TemplateBinding Foreground}">
+                            <Border.RenderTransform>
+                                <TranslateTransform x:Name="Movimiento" X="-90"/>
+                            </Border.RenderTransform>
+                        </Border>
                     </Grid>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsIndeterminate" Value="True">
+                            <Setter TargetName="PART_Indicator" Property="Visibility" Value="Collapsed"/>
+                            <Setter TargetName="Indeterminado" Property="Visibility" Value="Visible"/>
+                            <Trigger.EnterActions>
+                                <BeginStoryboard x:Name="AnimacionIndeterminada">
+                                    <Storyboard RepeatBehavior="Forever">
+                                        <DoubleAnimation Storyboard.TargetName="Movimiento" Storyboard.TargetProperty="X"
+                                                         From="-90" To="720" Duration="0:0:1.4"/>
+                                    </Storyboard>
+                                </BeginStoryboard>
+                            </Trigger.EnterActions>
+                            <Trigger.ExitActions>
+                                <StopStoryboard BeginStoryboardName="AnimacionIndeterminada"/>
+                            </Trigger.ExitActions>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
                 </ControlTemplate>
             </Setter.Value>
         </Setter>
