@@ -814,7 +814,7 @@ namespace Gym_System.Core
                     FROM (
                         SELECT
                             CAST(0 AS BIT) AS EsVisita,
-                            COALESCE(mi.nombre, p.NombreSocioHistorico, N'Socio desconocido') AS Titulo,
+                            COALESCE(NULLIF(LTRIM(RTRIM(p.NombreSocioHistorico)), N''), NULLIF(LTRIM(RTRIM(mi.nombre)), N''), N'Socio desconocido') AS Titulo,
                             COALESCE(p.NombrePlanHistorico, me.nombre, N'Sin Membresía') AS Detalle,
                             p.Monto AS Monto,
                             p.Fecha AS Fecha,
