@@ -52,6 +52,66 @@ namespace Gym_System.Core
             }
         }
 
+        /// <summary>
+        /// Inserta el evento solo si no existe ya otro de la misma categoría, operación, entidadId y motivo dentro de los
+        /// últimos <paramref name="ventanaSegundos"/> (contados hasta evento.FechaUtc). Un solo INSERT ... WHERE NOT EXISTS con
+        /// UPDLOCK/HOLDLOCK: dos puestos que leen a la vez al mismo socio no duplican el registro. Devuelve true si insertó.
+        /// Append-only: no ejecuta UPDATE ni DELETE.
+        /// </summary>
+        internal static bool InsertarSiNoHayReciente(SqlConnection conn, EventoAuditoria evento, int ventanaSegundos)
+        {
+            if (conn == null)
+            {
+                throw new ArgumentNullException(nameof(conn));
+            }
+
+            if (evento == null)
+            {
+                throw new ArgumentNullException(nameof(evento));
+            }
+
+            const string query = @"
+                INSERT INTO dbo.AuditoriaOperaciones
+                    (fechaUtc, operadorId, operadorUsuario, operadorRol, categoria, operacion, entidad, entidadId, motivo, detalle, resultado, trimestre)
+                SELECT @FechaUtc, @OperadorId, @OperadorUsuario, @OperadorRol, @Categoria, @Operacion, @Entidad, @EntidadId, @Motivo, @Detalle, @Resultado, @Trimestre
+                WHERE NOT EXISTS
+                (
+                    SELECT 1
+                    FROM dbo.AuditoriaOperaciones WITH (UPDLOCK, HOLDLOCK)
+                    WHERE fechaUtc > DATEADD(SECOND, -@VentanaSegundos, @FechaUtc)
+                      AND categoria = @Categoria
+                      AND operacion = @Operacion
+                      AND entidadId = @EntidadId
+                      AND motivo = @Motivo
+                )";
+
+            using (SqlCommand cmd = new SqlCommand(query, conn))
+            {
+                cmd.CommandTimeout = 3;
+                cmd.Parameters.Add("@FechaUtc", SqlDbType.DateTime2).Value = evento.FechaUtc;
+                cmd.Parameters.Add("@OperadorId", SqlDbType.BigInt).Value =
+                    evento.OperadorId.HasValue ? (object)evento.OperadorId.Value : DBNull.Value;
+                cmd.Parameters.Add("@OperadorUsuario", SqlDbType.NVarChar, 50).Value = evento.OperadorUsuario ?? "sistema";
+                cmd.Parameters.Add("@OperadorRol", SqlDbType.NVarChar, 20).Value = evento.OperadorRol ?? RolOperador.Sistema;
+                cmd.Parameters.Add("@Categoria", SqlDbType.NVarChar, 30).Value = evento.Categoria;
+                cmd.Parameters.Add("@Operacion", SqlDbType.NVarChar, 60).Value = evento.Operacion;
+                cmd.Parameters.Add("@Entidad", SqlDbType.NVarChar, 40).Value =
+                    string.IsNullOrWhiteSpace(evento.Entidad) ? (object)DBNull.Value : evento.Entidad;
+                cmd.Parameters.Add("@EntidadId", SqlDbType.BigInt).Value =
+                    evento.EntidadId.HasValue ? (object)evento.EntidadId.Value : DBNull.Value;
+                cmd.Parameters.Add("@Motivo", SqlDbType.NVarChar, AuditoriaSanitizador.MaxLongitudMotivo).Value =
+                    string.IsNullOrWhiteSpace(evento.Motivo) ? (object)DBNull.Value : evento.Motivo;
+                cmd.Parameters.Add("@Detalle", SqlDbType.NVarChar, AuditoriaSanitizador.MaxLongitudDetalle).Value =
+                    string.IsNullOrWhiteSpace(evento.Detalle) ? (object)DBNull.Value : evento.Detalle;
+                cmd.Parameters.Add("@Resultado", SqlDbType.NVarChar, 20).Value = evento.Resultado ?? ResultadoAuditoria.Exitoso;
+                cmd.Parameters.Add("@Trimestre", SqlDbType.Char, 7).Value =
+                    string.IsNullOrWhiteSpace(evento.Trimestre) ? Auditoria.CalcularTrimestre(evento.FechaUtc) : evento.Trimestre;
+                cmd.Parameters.Add("@VentanaSegundos", SqlDbType.Int).Value = ventanaSegundos;
+
+                return cmd.ExecuteNonQuery() > 0;
+            }
+        }
+
         internal static long InsertarEnTransaccion(SqlConnection conn, SqlTransaction tx, EventoAuditoria evento)
         {
             if (conn == null)

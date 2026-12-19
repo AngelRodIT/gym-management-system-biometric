@@ -584,6 +584,12 @@ namespace Gym_System.Core
     /// </summary>
     internal sealed class Asistencia_conexion : IRepositorioAsistencia
     {
+        /// <summary>
+        /// Ventana de deduplicación de rechazos por huella: el mismo socio con el mismo motivo (EstadoDecisionAcceso)
+        /// dentro de estos segundos deja un solo registro en dbo.AuditoriaOperaciones.
+        /// </summary>
+        internal const int VentanaRechazoHuellaSegundos = 60;
+
         private const int MaxReintentosInterbloqueo = 3;
         private const int SqlErrorInterbloqueo = 1205;
 
@@ -667,6 +673,7 @@ namespace Gym_System.Core
                             : RegistrarEnVivo(conn, tx, solicitud, datos, ahoraServidorLocal, ahoraUtc);
 
                         tx.Commit();
+                        RegistrarRechazoHuellaSeguro(solicitud, resultado, ahoraUtc);
                         return resultado;
                     }
                     catch (SqlException ex) when (ex.Number == 50097 || ex.Number == 50078)
@@ -691,6 +698,58 @@ namespace Gym_System.Core
                         throw;
                     }
                 }
+            }
+        }
+
+        /// <summary>
+        /// Guarda el rechazo de un socio IDENTIFICADO por huella (Vencido, SinPlan o PendienteInicio). Va después del commit,
+        /// en su propia conexión y con tiempo límite corto: nunca altera ni bloquea la decisión; cualquier fallo se ignora
+        /// (mismo criterio que los helpers *Seguro de Auditoria). No guarda NoIdentificado, NoEncontrado ni fallos del lector,
+        /// que no llegan aquí con un socio identificado.
+        /// </summary>
+        private void RegistrarRechazoHuellaSeguro(SolicitudAsistencia solicitud, ResultadoAcceso resultado, DateTime ahoraUtc)
+        {
+            try
+            {
+                if (solicitud == null || resultado == null || resultado.Decision == null
+                    || !string.Equals(solicitud.Origen, OrigenAsistencia.Huella, StringComparison.Ordinal))
+                {
+                    return;
+                }
+
+                DecisionAcceso decision = resultado.Decision;
+                bool rechazoDeSocioIdentificado = !decision.PuedeAdmitir
+                    && (decision.Estado == EstadoDecisionAcceso.Vencido
+                        || decision.Estado == EstadoDecisionAcceso.SinPlan
+                        || decision.Estado == EstadoDecisionAcceso.PendienteInicio);
+                if (!rechazoDeSocioIdentificado)
+                {
+                    return;
+                }
+
+                EventoAuditoria evento = Auditoria.ConstruirEvento(
+                    CategoriaAuditoria.Acceso,
+                    OperacionAuditoria.AccesoRechazoHuella,
+                    entidad: "Socio",
+                    entidadId: solicitud.IdMiembro,
+                    motivo: decision.Estado.ToString(),
+                    detalle: "SocioId=" + solicitud.IdMiembro.ToString(CultureInfo.InvariantCulture) +
+                             "; Decision=" + decision.Estado +
+                             "; Resultado=NO_ADMITIDO",
+                    resultado: ResultadoAuditoria.Denegado,
+                    fechaUtc: DateTime.SpecifyKind(ahoraUtc, DateTimeKind.Utc),
+                    operadorExplicito: solicitud.Operador);
+
+                using (SqlConnection conn = new SqlConnection(connectionString))
+                {
+                    conn.Open();
+                    alAbrirConexion?.Invoke(conn);
+                    Auditoria_conexion.InsertarSiNoHayReciente(conn, evento, VentanaRechazoHuellaSegundos);
+                }
+            }
+            catch
+            {
+                // El rechazo ya se decidió y se mostró; un fallo al guardarlo no debe cambiar la decisión.
             }
         }
 

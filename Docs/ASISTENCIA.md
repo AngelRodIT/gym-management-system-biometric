@@ -70,7 +70,8 @@ Topología supuesta: uno o varios puestos de recepción contra la misma instanci
 - Usa la misma decisión que la huella. Si no admite, no registra asistencia.
 - Cada intento queda auditado en la misma transacción: `EXITOSO` con `Resultado=REGISTRADA` o `DUPLICADA_EN_VENTANA`, o `DENEGADO` con `Resultado=NO_ADMITIDO`. Si la auditoría falla, la entrada se revierte y la vista muestra `DatosNoDisponibles`.
 - Los permisos son: recepción y administración para la entrada manual; solo administración para la carga de contingencia (§6).
-- Las entradas por huella no generan auditoría: la fila de asistencia, con el operador de la sesión, es el registro.
+- Las entradas por huella admitidas no generan auditoría: la fila de asistencia, con el operador de la sesión, es el registro.
+- **Rechazos por huella de un socio identificado.** Si la huella identifica al socio y la decisión es `Vencido`, `SinPlan` o `PendienteInicio`, se guarda una fila en `dbo.AuditoriaOperaciones` (categoría `ACCESO`, operación `ACCESO_RECHAZO_HUELLA`, resultado `DENEGADO`, `entidadId` = socio, `motivo` = el estado, `detalle` con `SocioId=` y `Decision=`). Es un solo `INSERT ... WHERE NOT EXISTS` con `UPDLOCK, HOLDLOCK`: el mismo socio con el mismo motivo dentro de 60 s (`VentanaRechazoHuellaSegundos`) deja un solo registro, también con dos puestos a la vez. Se escribe después de decidir, en su propia conexión y con tiempo límite corto; si falla, la decisión no cambia. No se guardan las huellas sin identificar, los fallos del lector ni los socios inexistentes. No requiere migración ni permisos nuevos: el rol de la aplicación ya tiene `SELECT, INSERT` en esa tabla.
 
 ## 6. Carga posterior de la hoja de contingencia
 

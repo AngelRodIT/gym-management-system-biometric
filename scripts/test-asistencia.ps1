@@ -195,6 +195,8 @@ try {
     $coreCsprojText = Get-Content -LiteralPath $coreCsprojPath -Raw -Encoding UTF8
     $permisoText = Get-Content -LiteralPath $permisoPath -Raw -Encoding UTF8
     $autorizacionText = Get-Content -LiteralPath $autorizacionPath -Raw -Encoding UTF8
+    $auditoriaText = Get-Content -LiteralPath (Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core\Seguridad\Auditoria.cs") -Raw -Encoding UTF8
+    $auditoriaConexionText = Get-Content -LiteralPath (Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core\Seguridad\Auditoria_conexion.cs") -Raw -Encoding UTF8
     $accesoXamlText = Get-Content -LiteralPath $accesoXamlPath -Raw -Encoding UTF8
     $accesoCsText = Get-Content -LiteralPath $accesoCsPath -Raw -Encoding UTF8
     $appCsText = Get-Content -LiteralPath $appCsPath -Raw -Encoding UTF8
@@ -357,6 +359,18 @@ try {
         ($mainWindowText -match 'acessoButton_Click[\s\S]{0,900}catch\s*\(\s*Exception\s+ex\s*\)[\s\S]{0,120}MostrarDatosNoDisponibles') -and
         ($mainWindowText -match 'EjecutarConPermiso[\s\S]{0,700}catch\s*\(\s*System\.Data\.SqlClient\.SqlException')
     ) "Caché vacía/invalidada con SQL caído -> evento IdentificacionNoDisponible -> panel ámbar; SQL caído al abrir Acceso -> vista en contingencia / mensaje controlado"
+
+    Assert-Check "Core: el rechazo por huella de un socio identificado se guarda deduplicado y sin alterar la decisión (#59)" (
+        ($asistenciaText -match 'const\s+int\s+VentanaRechazoHuellaSegundos\s*=\s*60\s*;') -and
+        ($auditoriaText -match 'AccesoRechazoHuella\s*=\s*"ACCESO_RECHAZO_HUELLA"') -and
+        ($asistenciaText -match 'RegistrarRechazoHuellaSeguro\s*\(\s*solicitud\s*,\s*resultado\s*,\s*ahoraUtc\s*\)') -and
+        ($asistenciaText -match 'OperacionAuditoria\.AccesoRechazoHuella') -and
+        ($asistenciaText -match 'string\.Equals\(\s*solicitud\.Origen\s*,\s*OrigenAsistencia\.Huella') -and
+        ($asistenciaText -match 'EstadoDecisionAcceso\.Vencido[\s\S]{0,120}EstadoDecisionAcceso\.SinPlan[\s\S]{0,120}EstadoDecisionAcceso\.PendienteInicio') -and
+        (-not ($asistenciaText -match 'private\s+void\s+RegistrarRechazoHuellaSeguro[\s\S]{0,2500}EstadoDecisionAcceso\.NoIdentificado')) -and
+        ($auditoriaConexionText -match 'WHERE\s+NOT\s+EXISTS[\s\S]*?dbo\.AuditoriaOperaciones\s+WITH\s*\(\s*UPDLOCK,\s*HOLDLOCK\s*\)[\s\S]*?DATEADD\(SECOND,\s*-@VentanaSegundos,\s*@FechaUtc\)') -and
+        ($asistenciaText -match 'private\s+void\s+RegistrarRechazoHuellaSeguro[\s\S]*?catch\s*\{\s*//[^}]*\}')
+    ) "Asistencia.cs guarda ACCESO_RECHAZO_HUELLA (ventana de 60 s, INSERT ... WHERE NOT EXISTS) solo para Vencido/SinPlan/PendienteInicio de socios identificados por huella, tras el commit y con catch que no altera la decisión"
 
     Assert-Check "Core: sin caché de decisión (consulta SQL en cada acceso)" (
         -not ($asistenciaText -match 'static\s+(readonly\s+)?(Dictionary|ConcurrentDictionary|MemoryCache|List)<[^>]+>\s+_?\w+\s*(=|;)') -and
@@ -1526,6 +1540,70 @@ namespace Gym_System.Tests
                             throw new Exception("Manual de vencido: " + r.Decision.Estado + ", registrada=" + r.AsistenciaRegistrada);
                         long audit = Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'ASISTENCIA_MANUAL' AND resultado = N'DENEGADO' AND entidadId IS NULL AND detalle LIKE N'%SocioId=" + id + ";%Decision=Vencido%NO_ADMITIDO%';");
                         if (audit != 1) throw new Exception("No se auditó el intento manual denegado.");
+                    });
+
+                    Ejecutar(resultados, "SQL: rechazo por huella de socio identificado se guarda una sola vez por socio y motivo dentro de la ventana (#59)", () =>
+                    {
+                        long id = IdSocio(adminCs, "Socio Manual Vencido");
+                        // El rechazo manual previo de este socio (prueba anterior) no cuenta como rechazo por huella.
+                        if (Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'ACCESO_RECHAZO_HUELLA' AND entidadId = " + id + ";") != 0)
+                            throw new Exception("Un rechazo manual no debe guardarse como rechazo por huella.");
+                        for (int i = 0; i < 3; i++)
+                        {
+                            ResultadoAcceso r = puestoA.RegistrarPorHuella(id);
+                            if (r.Decision.Estado != EstadoDecisionAcceso.Vencido || r.AsistenciaRegistrada)
+                                throw new Exception("La decisión cambió al guardar el rechazo: " + r.Decision.Estado);
+                        }
+                        string filtro = "operacion = N'ACCESO_RECHAZO_HUELLA' AND categoria = N'ACCESO' AND resultado = N'DENEGADO' AND entidadId = " + id + " AND motivo = N'Vencido' AND detalle LIKE N'%SocioId=" + id + ";%Decision=Vencido%NO_ADMITIDO%'";
+                        if (Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE " + filtro + ";") != 1)
+                            throw new Exception("Tres lecturas seguidas del mismo socio vencido debían dejar un solo registro.");
+
+                        // Otro motivo del mismo socio sí es otro registro: se simula con otro socio sin plan.
+                        long sinPlan = IdSocio(adminCs, "Socio Sin Plan");
+                        puestoA.RegistrarPorHuella(sinPlan);
+                        puestoA.RegistrarPorHuella(sinPlan);
+                        if (Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'ACCESO_RECHAZO_HUELLA' AND entidadId = " + sinPlan + " AND motivo = N'SinPlan';") != 1)
+                            throw new Exception("El rechazo SinPlan no quedó guardado una sola vez.");
+
+                        // Fuera de la ventana vuelve a guardarse: se envejece el registro previo (solo en esta prueba, como admin).
+                        Ejecutar(adminCs, "UPDATE dbo.AuditoriaOperaciones SET fechaUtc = DATEADD(SECOND, -120, fechaUtc) WHERE " + filtro + ";");
+                        puestoA.RegistrarPorHuella(id);
+                        if (Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE " + filtro + ";") != 2)
+                            throw new Exception("Pasada la ventana debía guardarse un segundo rechazo.");
+
+                        // Un socio admitido o inexistente no genera este registro.
+                        long vigente = IdSocio(adminCs, "Socio Vigente");
+                        puestoA.RegistrarPorHuella(vigente);
+                        long inexistente = Escalar(adminCs, "SELECT ISNULL(MAX(id), 0) + 1000 FROM dbo.Miembros;");
+                        puestoA.RegistrarPorHuella(inexistente);
+                        if (Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'ACCESO_RECHAZO_HUELLA' AND entidadId IN (" + vigente + ", " + inexistente + ");") != 0)
+                            throw new Exception("Admitidos e inexistentes no deben guardarse como rechazo por huella.");
+                    });
+
+                    Ejecutar(resultados, "SQL: si guardar el rechazo por huella falla, la decisión de acceso se mantiene (#59)", () =>
+                    {
+                        long id = IdSocio(adminCs, "Socio Futuro");
+                        string principal = string.IsNullOrWhiteSpace(impersonarUsuario) ? null : impersonarUsuario;
+                        if (principal == null)
+                        {
+                            using (SqlConnection c = new SqlConnection(runtimeCs))
+                            {
+                                c.Open();
+                                using (SqlCommand cmd = new SqlCommand("SELECT USER_NAME();", c)) principal = (string)cmd.ExecuteScalar();
+                            }
+                        }
+                        string q = "[" + principal.Replace("]", "]]") + "]";
+                        Ejecutar(adminCs, "DENY INSERT ON dbo.AuditoriaOperaciones TO " + q + ";");
+                        try
+                        {
+                            ResultadoAcceso r = puestoA.RegistrarPorHuella(id);
+                            if (r.Decision.Estado != EstadoDecisionAcceso.PendienteInicio || r.AsistenciaRegistrada)
+                                throw new Exception("Con la auditoría bloqueada la decisión debía mantenerse: " + r.Decision.Estado);
+                        }
+                        finally
+                        {
+                            Ejecutar(adminCs, "REVOKE INSERT ON dbo.AuditoriaOperaciones TO " + q + ";");
+                        }
                     });
 
                     Ejecutar(resultados, "SQL: si la auditoría falla, la entrada manual se revierte completa y el resultado es DatosNoDisponibles", () =>
