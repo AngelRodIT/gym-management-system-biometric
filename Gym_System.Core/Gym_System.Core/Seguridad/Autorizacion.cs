@@ -226,7 +226,7 @@ namespace Gym_System.Core
             if (SesionOperador.EstaInactiva())
             {
                 string motivoFin = SesionOperador.MotivoFinSesion;
-                Auditoria.RegistrarBloqueoInactividadSeguro(actual);
+                Auditoria.RegistrarBloqueoInactividadSeguro(actual, motivoFin);
                 SesionOperador.Cerrar();
 
                 throw new AutorizacionException(
