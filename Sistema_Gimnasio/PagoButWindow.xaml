@@ -12,7 +12,8 @@
         Background="{DynamicResource WindowBg}" Foreground="{DynamicResource Ink}"
         Closing="Window_Closing">
 
-    <ScrollViewer VerticalScrollBarVisibility="Auto">
+    <Grid>
+    <ScrollViewer x:Name="vistaClasica" VerticalScrollBarVisibility="Auto">
         <StackPanel Margin="16">
             <!-- Encabezado del socio -->
             <Border Background="{DynamicResource CardBg}" BorderBrush="{DynamicResource CardBorder}" BorderThickness="1" CornerRadius="14" Padding="12" Margin="0,0,0,12">
@@ -263,4 +264,300 @@
             </Border>
         </StackPanel>
     </ScrollViewer>
+        <!-- Modo táctil: solo cambia la presentación. Cada botón invoca los mismos manejadores y el mismo coordinador de la vista clásica. -->
+        <Grid x:Name="panelTactil" Visibility="Collapsed" Background="{DynamicResource WindowBg}">
+            <Grid.Resources>
+                <Style x:Key="TarjetaTactil" TargetType="Button">
+                    <Setter Property="Margin" Value="0,0,14,14"/>
+                    <Setter Property="Cursor" Value="Hand"/>
+                    <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+                    <Setter Property="Template">
+                        <Setter.Value>
+                            <ControlTemplate TargetType="Button">
+                                <Border x:Name="Fondo" RenderTransformOrigin="0.5,0.5">
+                                    <ContentPresenter/>
+                                </Border>
+                                <ControlTemplate.Triggers>
+                                    <Trigger Property="IsPressed" Value="True">
+                                        <Setter TargetName="Fondo" Property="RenderTransform">
+                                            <Setter.Value>
+                                                <ScaleTransform ScaleX="0.98" ScaleY="0.98"/>
+                                            </Setter.Value>
+                                        </Setter>
+                                    </Trigger>
+                                    <Trigger Property="IsEnabled" Value="False">
+                                        <Setter Property="Opacity" Value="0.5"/>
+                                    </Trigger>
+                                </ControlTemplate.Triggers>
+                            </ControlTemplate>
+                        </Setter.Value>
+                    </Setter>
+                </Style>
+            </Grid.Resources>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="*"/>
+            </Grid.RowDefinitions>
+
+            <!-- Encabezado: socio, estado y Vence -> Nueva -->
+            <Border Background="{DynamicResource HeaderBg}" BorderBrush="{DynamicResource Line}" BorderThickness="0,0,0,1" Padding="22,14">
+                <DockPanel>
+                    <Border DockPanel.Dock="Right" Style="{StaticResource GlassCard}" Padding="18,8" VerticalAlignment="Center">
+                        <StackPanel Orientation="Horizontal">
+                            <StackPanel>
+                                <TextBlock Text="VENCE" Style="{StaticResource MutedText}" FontSize="11" FontWeight="SemiBold"/>
+                                <TextBlock x:Name="txtTactilVence" Text="—" FontSize="20" FontWeight="SemiBold"/>
+                            </StackPanel>
+                            <TextBlock Text="→" FontSize="20" Foreground="{DynamicResource Muted}" VerticalAlignment="Center" Margin="16,0"/>
+                            <StackPanel>
+                                <TextBlock Text="NUEVA" Style="{StaticResource MutedText}" FontSize="11" FontWeight="SemiBold"/>
+                                <TextBlock x:Name="txtTactilNueva" Text="—" FontSize="20" FontWeight="SemiBold"/>
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
+                    <Button x:Name="btnTactilVolver" DockPanel.Dock="Left" Style="{StaticResource TactilSecondary}" Width="64" Margin="0,0,16,0"
+                            Content="←" FontSize="24" Click="TactilVolver_Click" ToolTip="Volver sin cobrar" AutomationProperties.Name="Volver"/>
+                    <Border DockPanel.Dock="Left" Style="{StaticResource Avatar}" Width="56" Height="56" CornerRadius="28" Margin="0,0,14,0">
+                        <TextBlock x:Name="txtTactilIniciales" Text="?" FontSize="20" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Border>
+                    <StackPanel VerticalAlignment="Center">
+                        <TextBlock x:Name="txtTactilNombre" Text="Socio" FontSize="24" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                        <TextBlock x:Name="txtTactilEstadoSocio" Text="" Foreground="{DynamicResource Muted}" FontSize="14"/>
+                    </StackPanel>
+                </DockPanel>
+            </Border>
+
+            <Grid Grid.Row="1" Margin="24,20,24,20">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="*"/>
+                </Grid.RowDefinitions>
+
+                <!-- Aviso de plan modificado: visible en cualquier paso (selección, resumen o incierto) -->
+                <Border x:Name="tactilAviso" Style="{StaticResource GlassCard}" Background="{DynamicResource WarnBg}"
+                        Padding="16,12" Margin="0,0,0,14" Visibility="Collapsed">
+                    <TextBlock x:Name="txtTactilAviso" Foreground="{DynamicResource Warn}" TextWrapping="Wrap" FontSize="14"/>
+                </Border>
+
+                <!-- Paso 1 y 2: plan y pago -->
+                <Grid x:Name="tactilSeleccion" Grid.Row="1">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="24"/>
+                        <ColumnDefinition Width="460"/>
+                    </Grid.ColumnDefinitions>
+                    <DockPanel>
+                        <TextBlock DockPanel.Dock="Top" Text="1   Plan" FontSize="18" FontWeight="SemiBold" Margin="0,0,0,12"/>
+                        <ScrollViewer VerticalScrollBarVisibility="Auto">
+                            <ItemsControl x:Name="icTactilPlanes">
+                                <ItemsControl.ItemsPanel>
+                                    <ItemsPanelTemplate>
+                                        <UniformGrid Columns="2"/>
+                                    </ItemsPanelTemplate>
+                                </ItemsControl.ItemsPanel>
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Button Style="{StaticResource TarjetaTactil}" Tag="{Binding Plan}" Click="TactilPlan_Click">
+                                            <Border x:Name="Tarjeta" Style="{StaticResource GlassCard}" MinHeight="150" Padding="20,16">
+                                                <Grid>
+                                                    <StackPanel VerticalAlignment="Top">
+                                                        <StackPanel Orientation="Horizontal">
+                                                            <TextBlock x:Name="Nombre" Text="{Binding Nombre}" FontSize="22" FontWeight="SemiBold"/>
+                                                            <Border x:Name="Etiqueta" Visibility="{Binding VisibilidadSuPlan}" Background="{DynamicResource GrayBg}"
+                                                                    CornerRadius="6" Padding="8,2" Margin="10,4,0,0" VerticalAlignment="Center">
+                                                                <TextBlock x:Name="TextoEtiqueta" Text="Su plan" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource Ink}"/>
+                                                            </Border>
+                                                        </StackPanel>
+                                                        <TextBlock x:Name="Detalle" Text="{Binding Detalle}" Foreground="{DynamicResource Muted}" FontSize="14" Margin="0,2,0,0"/>
+                                                    </StackPanel>
+                                                    <TextBlock x:Name="Precio" Text="{Binding PrecioTexto}" FontSize="34" FontWeight="Bold"
+                                                               HorizontalAlignment="Right" VerticalAlignment="Bottom"/>
+                                                </Grid>
+                                            </Border>
+                                        </Button>
+                                        <DataTemplate.Triggers>
+                                            <DataTrigger Binding="{Binding Seleccionado}" Value="True">
+                                                <Setter TargetName="Tarjeta" Property="Background" Value="{DynamicResource Brand}"/>
+                                                <Setter TargetName="Nombre" Property="Foreground" Value="{DynamicResource OnBrand}"/>
+                                                <Setter TargetName="Precio" Property="Foreground" Value="{DynamicResource OnBrand}"/>
+                                                <Setter TargetName="Detalle" Property="Foreground" Value="{DynamicResource OnBrand}"/>
+                                                <!-- «Su plan» sobre la tarjeta elegida (fondo Brand): colores invertidos para que se lea -->
+                                                <Setter TargetName="Etiqueta" Property="Background" Value="{DynamicResource OnBrand}"/>
+                                                <Setter TargetName="TextoEtiqueta" Property="Foreground" Value="{DynamicResource Brand}"/>
+                                            </DataTrigger>
+                                        </DataTemplate.Triggers>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </ScrollViewer>
+                    </DockPanel>
+
+                    <Border Grid.Column="2" Style="{StaticResource FloatPanel}" Padding="18">
+                        <DockPanel>
+                            <TextBlock DockPanel.Dock="Top" Text="2   Pago" FontSize="18" FontWeight="SemiBold" Margin="0,0,0,12"/>
+                            <Button x:Name="btnTactilCobrar" DockPanel.Dock="Bottom" Style="{StaticResource TactilAction}" MinHeight="64" FontSize="20"
+                                    Margin="0,12,0,0" Content="Elige un plan" IsEnabled="False" Click="TactilCobrar_Click"/>
+                            <ItemsControl x:Name="icTactilMedios" DockPanel.Dock="Top" Margin="0,0,0,10">
+                                <ItemsControl.ItemsPanel>
+                                    <ItemsPanelTemplate>
+                                        <UniformGrid Rows="1"/>
+                                    </ItemsPanelTemplate>
+                                </ItemsControl.ItemsPanel>
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Button Content="{Binding Texto}" Tag="{Binding Texto}" Click="TactilMedio_Click" Margin="0,0,6,0" Padding="8,0" FontSize="15">
+                                            <Button.Style>
+                                                <Style TargetType="Button" BasedOn="{StaticResource TactilSecondary}">
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding Seleccionada}" Value="True">
+                                                            <Setter Property="Background" Value="{DynamicResource Brand}"/>
+                                                            <Setter Property="Foreground" Value="{DynamicResource OnBrand}"/>
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </Button.Style>
+                                        </Button>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                            <DockPanel DockPanel.Dock="Top" Margin="0,4,0,8">
+                                <TextBlock Text="TOTAL" Style="{StaticResource MutedText}" FontWeight="SemiBold" VerticalAlignment="Bottom" Margin="0,0,0,6"/>
+                                <TextBlock x:Name="txtTactilTotal" Text="$0" FontSize="40" FontWeight="Bold" HorizontalAlignment="Right"/>
+                            </DockPanel>
+                            <!-- En pantallas de 1366x768 o 1280x720 el efectivo + teclado no cabe: se desplaza (táctil) y las teclas son compactas -->
+                            <ScrollViewer VerticalScrollBarVisibility="Auto" PanningMode="VerticalOnly">
+                            <StackPanel x:Name="panelEfectivo" Visibility="Collapsed">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="10"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+                                    <Border Style="{StaticResource GlassCard}" Padding="14,8">
+                                        <StackPanel>
+                                            <TextBlock Text="RECIBIDO" Style="{StaticResource MutedText}" FontSize="11" FontWeight="SemiBold"/>
+                                            <TextBlock x:Name="txtTactilRecibido" Text="$0" FontSize="26" FontWeight="Bold"/>
+                                        </StackPanel>
+                                    </Border>
+                                    <Border x:Name="bdTactilDiferencia" Grid.Column="2" Style="{StaticResource GlassCard}" Padding="14,8">
+                                        <StackPanel>
+                                            <TextBlock x:Name="txtTactilDiferenciaEtiqueta" Text="FALTAN" Style="{StaticResource MutedText}" FontSize="11" FontWeight="SemiBold"/>
+                                            <TextBlock x:Name="txtTactilDiferencia" Text="$0" FontSize="26" FontWeight="Bold"/>
+                                        </StackPanel>
+                                    </Border>
+                                </Grid>
+                                <UniformGrid Rows="1" Margin="0,10,0,10">
+                                    <Button Content="Exacto" Tag="E" Style="{StaticResource TactilSecondary}" MinHeight="56" FontSize="15" Margin="0,0,6,0" Padding="0" Click="TactilBillete_Click"/>
+                                    <Button Content="$100" Tag="100" Style="{StaticResource TactilSecondary}" MinHeight="56" FontSize="15" Margin="0,0,6,0" Padding="0" Click="TactilBillete_Click"/>
+                                    <Button Content="$200" Tag="200" Style="{StaticResource TactilSecondary}" MinHeight="56" FontSize="15" Margin="0,0,6,0" Padding="0" Click="TactilBillete_Click"/>
+                                    <Button Content="$500" Tag="500" Style="{StaticResource TactilSecondary}" MinHeight="56" FontSize="15" Margin="0,0,6,0" Padding="0" Click="TactilBillete_Click"/>
+                                    <Button Content="$1,000" Tag="1000" Style="{StaticResource TactilSecondary}" MinHeight="56" FontSize="15" Padding="0" Click="TactilBillete_Click"/>
+                                </UniformGrid>
+                                <UniformGrid Columns="3">
+                                    <Button Content="1" Tag="1" Style="{StaticResource TactilKey}" MinHeight="56" Margin="0,0,8,8" Click="TactilTecla_Click"/>
+                                    <Button Content="2" Tag="2" Style="{StaticResource TactilKey}" MinHeight="56" Margin="0,0,8,8" Click="TactilTecla_Click"/>
+                                    <Button Content="3" Tag="3" Style="{StaticResource TactilKey}" MinHeight="56" Margin="0,0,0,8" Click="TactilTecla_Click"/>
+                                    <Button Content="4" Tag="4" Style="{StaticResource TactilKey}" MinHeight="56" Margin="0,0,8,8" Click="TactilTecla_Click"/>
+                                    <Button Content="5" Tag="5" Style="{StaticResource TactilKey}" MinHeight="56" Margin="0,0,8,8" Click="TactilTecla_Click"/>
+                                    <Button Content="6" Tag="6" Style="{StaticResource TactilKey}" MinHeight="56" Margin="0,0,0,8" Click="TactilTecla_Click"/>
+                                    <Button Content="7" Tag="7" Style="{StaticResource TactilKey}" MinHeight="56" Margin="0,0,8,8" Click="TactilTecla_Click"/>
+                                    <Button Content="8" Tag="8" Style="{StaticResource TactilKey}" MinHeight="56" Margin="0,0,8,8" Click="TactilTecla_Click"/>
+                                    <Button Content="9" Tag="9" Style="{StaticResource TactilKey}" MinHeight="56" Margin="0,0,0,8" Click="TactilTecla_Click"/>
+                                </UniformGrid>
+                                <!-- Última fila: limpiar, cero, punto decimal (máximo 2 decimales) y borrar -->
+                                <UniformGrid Columns="4">
+                                    <Button Content="C" Tag="C" Style="{StaticResource TactilKey}" MinHeight="56" Margin="0,0,8,0" Click="TactilTecla_Click" AutomationProperties.Name="Limpiar"/>
+                                    <Button Content="0" Tag="0" Style="{StaticResource TactilKey}" MinHeight="56" Margin="0,0,8,0" Click="TactilTecla_Click"/>
+                                    <Button Content="." Tag="." Style="{StaticResource TactilKey}" MinHeight="56" Margin="0,0,8,0" Click="TactilTecla_Click" AutomationProperties.Name="Punto decimal"/>
+                                    <Button Content="⌫" Tag="B" Style="{StaticResource TactilKey}" MinHeight="56" Click="TactilTecla_Click" AutomationProperties.Name="Borrar"/>
+                                </UniformGrid>
+                            </StackPanel>
+                            </ScrollViewer>
+                        </DockPanel>
+                    </Border>
+                </Grid>
+
+                <!-- Resumen previo (mismo resumen que la vista clásica) -->
+                <Border x:Name="tactilResumen" Grid.Row="1" Style="{StaticResource FloatPanel}" Padding="30" Width="720" HorizontalAlignment="Center"
+                        VerticalAlignment="Center" Visibility="Collapsed">
+                    <StackPanel>
+                        <TextBlock Text="Revisa y confirma el cobro" FontSize="24" FontWeight="SemiBold" Margin="0,0,0,16"/>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="170"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                            </Grid.RowDefinitions>
+                            <TextBlock Text="Plan" Foreground="{DynamicResource Muted}" Margin="0,5" FontSize="16"/>
+                            <TextBlock x:Name="txtTactilResPlan" Grid.Column="1" Margin="0,5" FontSize="16" TextWrapping="Wrap"/>
+                            <TextBlock Grid.Row="1" Text="Monto" Foreground="{DynamicResource Muted}" Margin="0,5" FontSize="16"/>
+                            <TextBlock x:Name="txtTactilResMonto" Grid.Row="1" Grid.Column="1" Margin="0,5" FontSize="26" FontWeight="Bold"/>
+                            <TextBlock Grid.Row="2" Text="Método de pago" Foreground="{DynamicResource Muted}" Margin="0,5" FontSize="16"/>
+                            <TextBlock x:Name="txtTactilResMedio" Grid.Row="2" Grid.Column="1" Margin="0,5" FontSize="16" FontWeight="SemiBold"/>
+                            <TextBlock Grid.Row="3" Text="Nueva vigencia" Foreground="{DynamicResource Muted}" Margin="0,5" FontSize="16"/>
+                            <TextBlock x:Name="txtTactilResVigencia" Grid.Row="3" Grid.Column="1" Margin="0,5" FontSize="16" FontWeight="SemiBold" Foreground="{DynamicResource Ok}" TextWrapping="Wrap"/>
+                            <TextBlock x:Name="txtTactilResEfectivoEtiqueta" Grid.Row="4" Text="Efectivo" Foreground="{DynamicResource Muted}" Margin="0,5" FontSize="16"/>
+                            <TextBlock x:Name="txtTactilResEfectivo" Grid.Row="4" Grid.Column="1" Margin="0,5" FontSize="16" FontWeight="SemiBold"/>
+                        </Grid>
+                        <ProgressBar x:Name="pbTactil" IsIndeterminate="True" Height="8" Margin="0,16,0,0" Visibility="Collapsed"/>
+                        <TextBlock x:Name="txtTactilResEstado" Foreground="{DynamicResource Ink2}" TextWrapping="Wrap" Margin="0,10,0,0"/>
+                        <Grid Margin="0,20,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="14"/>
+                                <ColumnDefinition Width="2*"/>
+                            </Grid.ColumnDefinitions>
+                            <Button x:Name="btnTactilModificar" Style="{StaticResource TactilSecondary}" Content="Modificar" Click="TactilModificar_Click"/>
+                            <Button x:Name="btnTactilConfirmar" Grid.Column="2" Style="{StaticResource TactilAction}" MinHeight="64" FontSize="20"
+                                    Content="Confirmar cobro" Click="TactilConfirmar_Click"/>
+                        </Grid>
+                    </StackPanel>
+                </Border>
+
+                <!-- Resultado incierto: mismas acciones que la vista clásica -->
+                <Border x:Name="tactilIncierto" Grid.Row="1" Style="{StaticResource FloatPanel}" Padding="30" Width="760" HorizontalAlignment="Center"
+                        VerticalAlignment="Center" Visibility="Collapsed" Background="{DynamicResource WarnBg}">
+                    <StackPanel>
+                        <TextBlock Text="Resultado incierto: no cobres de nuevo" FontSize="24" FontWeight="SemiBold" Foreground="{DynamicResource Warn}"/>
+                        <TextBlock x:Name="txtTactilInciertoDetalle" TextWrapping="Wrap" FontSize="15" Foreground="{DynamicResource Warn}" Margin="0,10,0,6"/>
+                        <TextBlock x:Name="txtTactilInciertoReferencia" FontFamily="Consolas" FontSize="12" Foreground="{DynamicResource Warn}" Margin="0,0,0,12"/>
+                        <!-- Verificar / reintentar en curso: el progreso y el estado se ven sobre este mismo panel -->
+                        <ProgressBar x:Name="pbTactilIncierto" IsIndeterminate="True" Height="8" Margin="0,0,0,18" Visibility="Collapsed"/>
+                        <Button x:Name="btnTactilVerificar" Style="{StaticResource TactilAction}" Content="Verificar estado del cobro" Click="TactilVerificar_Click" Margin="0,0,0,10"/>
+                        <Button x:Name="btnTactilReintentar" Style="{StaticResource TactilAction}" Content="Reintentar con la misma referencia" Click="TactilReintentar_Click" Margin="0,0,0,10"/>
+                        <Button x:Name="btnTactilAnular" Style="{StaticResource TactilSecondary}" Content="Anular cobro pendiente" Foreground="{DynamicResource Bad}" Click="TactilAnular_Click"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Cobro confirmado (el paso lo decide el acceso, no esta pantalla) -->
+                <Border x:Name="tactilConfirmado" Grid.Row="1" Style="{StaticResource FloatPanel}" Padding="36" Width="760" HorizontalAlignment="Center"
+                        VerticalAlignment="Center" Visibility="Collapsed" Background="{DynamicResource OkBg}">
+                    <StackPanel HorizontalAlignment="Stretch">
+                        <TextBlock x:Name="txtTactilPasa" Text="Cobro confirmado" FontSize="42" FontWeight="Bold" Foreground="{DynamicResource Ok}" TextWrapping="Wrap"/>
+                        <TextBlock x:Name="txtTactilConfirmadoDetalle" FontSize="18" Foreground="{DynamicResource Ink2}" Margin="0,8,0,0" TextWrapping="Wrap"/>
+                        <TextBlock x:Name="txtTactilCambio" FontSize="34" FontWeight="Bold" Margin="0,14,0,0" Visibility="Collapsed"/>
+                        <TextBlock x:Name="txtTactilFolio" FontSize="13" Foreground="{DynamicResource Muted}" Margin="0,14,0,0"/>
+                        <Grid Margin="0,24,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="12"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="12"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <Button Style="{StaticResource TactilSecondary}" Content="Ver comprobante" Click="btnVerComprobante_Click"/>
+                            <Button Grid.Column="2" Style="{StaticResource TactilSecondary}" Content="Imprimir" Click="btnImprimirComprobante_Click"/>
+                            <Button Grid.Column="4" Style="{StaticResource TactilAction}" Content="Listo" Click="btnCerrarConfirmado_Click"/>
+                        </Grid>
+                    </StackPanel>
+                </Border>
+            </Grid>
+        </Grid>
+    </Grid>
 </Window>

@@ -360,6 +360,9 @@
     <Compile Include="PagoButWindow.xaml.cs">
       <DependentUpon>PagoButWindow.xaml</DependentUpon>
     </Compile>
+    <Compile Include="PagoButWindow.Tactil.cs">
+      <DependentUpon>PagoButWindow.xaml</DependentUpon>
+    </Compile>
     <Compile Include="PagosView.xaml.cs">
       <DependentUpon>PagosView.xaml</DependentUpon>
     </Compile>
