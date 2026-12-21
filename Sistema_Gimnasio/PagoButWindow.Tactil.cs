@@ -253,7 +253,7 @@ namespace Sistema_Gimnasio
             decimal recibido = LeerRecibido();
             txtTactilTotal.Text = Dinero(total);
             panelEfectivo.Visibility = efectivo ? Visibility.Visible : Visibility.Collapsed;
-            txtTactilRecibido.Text = Dinero(recibido);
+            txtTactilRecibido.Text = TextoRecibidoTecleado(recibido);
 
             bool cubierto = !efectivo || recibido >= total;
             decimal diferencia = Math.Abs(total - recibido);
@@ -353,6 +353,32 @@ namespace Sistema_Gimnasio
             _digitosRecibidos = valor <= 0 ? string.Empty : Math.Round(valor, 2, MidpointRounding.AwayFromZero).ToString("0.##", CultureInfo.InvariantCulture);
         }
 
+        // Mientras se teclea se muestra lo escrito tal cual («$399.», «$399.0», «$399.05»); sin punto, el importe con formato.
+        private string TextoRecibidoTecleado(decimal recibido)
+        {
+            int punto = _digitosRecibidos.IndexOf('.');
+            if (punto < 0)
+            {
+                return Dinero(recibido);
+            }
+
+            decimal entero;
+            decimal.TryParse(_digitosRecibidos.Substring(0, punto), NumberStyles.None, CultureInfo.InvariantCulture, out entero);
+            return entero.ToString("C0", Mexico) + _digitosRecibidos.Substring(punto);
+        }
+
+        // Borra la última tecla; si solo queda «0» (p. ej. al borrar el punto de «0.») se vacía para no encadenar «05».
+        internal static string QuitarUltimaTecla(string actual)
+        {
+            if (string.IsNullOrEmpty(actual))
+            {
+                return string.Empty;
+            }
+
+            string resultado = actual.Substring(0, actual.Length - 1);
+            return resultado == "0" ? string.Empty : resultado;
+        }
+
         // Teclea un dígito o el punto sobre el texto actual; devuelve el texto resultante (sin cambios si la tecla no cabe).
         internal static string AplicarTecla(string actual, string tecla)
         {
@@ -375,6 +401,11 @@ namespace Sistema_Gimnasio
             }
 
             // Sin punto: hasta 7 dígitos enteros y sin ceros a la izquierda.
+            if (actual == "0")
+            {
+                return tecla == "0" ? actual : tecla;
+            }
+
             if (actual.Length >= 7 || (tecla == "0" && actual.Length == 0))
             {
                 return actual;
@@ -426,7 +457,7 @@ namespace Sistema_Gimnasio
             }
             else if (tecla == "B")
             {
-                _digitosRecibidos = _digitosRecibidos.Length > 0 ? _digitosRecibidos.Substring(0, _digitosRecibidos.Length - 1) : string.Empty;
+                _digitosRecibidos = QuitarUltimaTecla(_digitosRecibidos);
             }
             else
             {

@@ -241,7 +241,9 @@ try {
         (-not ($tactilCsText -match 'Math\.Ceiling')) -and
         ($tactilCsText -match 'NumberStyles\.AllowDecimalPoint') -and
         ($tactilCsText -match 'AplicarTecla') -and
-        ($pagoButXamlText -match 'Tag="\."')
+        ($pagoButXamlText -match 'Tag="\."') -and
+        ($tactilCsText -match 'TextoRecibidoTecleado\s*\(\s*recibido\s*\)') -and
+        ($tactilCsText -match 'QuitarUltimaTecla')
     ) "Un plan de 349.50 se cobra exacto, sin subir a 350"
 
     Assert-Check "PagoButWindow reutiliza referencia pendiente de app, consulta ObtenerPagoPorReferencia y permite descarte explícito" (
