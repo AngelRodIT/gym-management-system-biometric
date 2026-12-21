@@ -799,7 +799,7 @@ namespace Gym_System.Core
             try
             {
                 SqlConnectionStringBuilder builder = new SqlConnectionStringBuilder(connectionString);
-                if (builder.ConnectTimeout > connectTimeoutSegundos)
+                if (builder.ConnectTimeout == 0 || builder.ConnectTimeout > connectTimeoutSegundos)
                 {
                     builder.ConnectTimeout = connectTimeoutSegundos;
                     cs = builder.ConnectionString;

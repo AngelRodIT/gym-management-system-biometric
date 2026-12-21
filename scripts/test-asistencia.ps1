@@ -398,6 +398,9 @@ try {
         (-not ($mig009Text -match 'THROW\s+50109')) -and
         ($mig009Text -match 'CREATE\s+NONCLUSTERED\s+INDEX\s+IX_AuditoriaOperaciones_RechazoHuella')
     ) "009 solo crea el índice si falta (idempotente), sin COUNT_BIG antes/después"
+    Assert-Check "Rechazo por huella: AbrirConexionAcotada también acota ConnectTimeout = 0 (espera infinita) al tope de 3 s" (
+        ($asistenciaText -match 'builder\.ConnectTimeout\s*==\s*0\s*\|\|\s*builder\.ConnectTimeout\s*>\s*connectTimeoutSegundos')
+    ) "Una cadena con Connect Timeout=0 no deja la escritura en segundo plano esperando sin límite"
 
     Assert-Check "Core: sin caché de decisión (consulta SQL en cada acceso)" (
         -not ($asistenciaText -match 'static\s+(readonly\s+)?(Dictionary|ConcurrentDictionary|MemoryCache|List)<[^>]+>\s+_?\w+\s*(=|;)') -and
@@ -3326,11 +3329,16 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Sintetico', 
                 Invoke-SqlBatches -Connection $adminConn -SqlScript $mig009Text
                 $mig009Ok = ([int](Invoke-SqlScalar -Connection $adminConn -Sql "SELECT COUNT(*) FROM sys.indexes WHERE object_id = OBJECT_ID(N'dbo.AuditoriaOperaciones') AND name = N'IX_AuditoriaOperaciones_RechazoHuella' AND has_filter = 1;") -eq 1)
                 Assert-Check "SQL (#59): la 009 aplicada dos veces deja un único índice filtrado IX_AuditoriaOperaciones_RechazoHuella" $mig009Ok "sys.indexes: una fila con has_filter = 1"
-                # Preservación de datos con datos aislados (la 009 ya no cuenta filas globalmente): una fila marcada sobrevive a otra ejecución.
-                [void](Invoke-SqlScalar -Connection $adminConn -Sql "INSERT INTO dbo.AuditoriaOperaciones (fechaUtc, operadorUsuario, operadorRol, categoria, operacion, entidad, entidadId, motivo, detalle, resultado, trimestre) VALUES (SYSUTCDATETIME(), N'sistema', N'sistema', N'ACCESO', N'ACCESO_RECHAZO_HUELLA', N'Socio', -59, N'Marcador009', N'SocioId=-59; Decision=Marcador009', N'DENEGADO', N'2026-Q1'); SELECT 1;")
+                # Preservación de datos (la 009 ya no cuenta filas globalmente): se quita el índice filtrado (como administrador), se insertan
+                # filas marcadas SIN índice, se aplica la 009 y se comprueba que las filas siguen intactas y que el índice vuelve a existir.
+                [void](Invoke-SqlScalar -Connection $adminConn -Sql "IF EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'dbo.AuditoriaOperaciones') AND name = N'IX_AuditoriaOperaciones_RechazoHuella') DROP INDEX IX_AuditoriaOperaciones_RechazoHuella ON dbo.AuditoriaOperaciones; SELECT 1;")
+                $mig009SinIndice = ([int](Invoke-SqlScalar -Connection $adminConn -Sql "SELECT COUNT(*) FROM sys.indexes WHERE object_id = OBJECT_ID(N'dbo.AuditoriaOperaciones') AND name = N'IX_AuditoriaOperaciones_RechazoHuella';") -eq 0)
+                Assert-Check "SQL (#59): antes de reaplicar la 009 el índice filtrado no existe (la prueba parte de una base sin índice)" $mig009SinIndice "sys.indexes sin IX_AuditoriaOperaciones_RechazoHuella"
+                [void](Invoke-SqlScalar -Connection $adminConn -Sql "INSERT INTO dbo.AuditoriaOperaciones (fechaUtc, operadorUsuario, operadorRol, categoria, operacion, entidad, entidadId, motivo, detalle, resultado, trimestre) VALUES (SYSUTCDATETIME(), N'sistema', N'sistema', N'ACCESO', N'ACCESO_RECHAZO_HUELLA', N'Socio', -59, N'Marcador009', N'SocioId=-59; Decision=Marcador009', N'DENEGADO', N'2026-Q1'), (SYSUTCDATETIME(), N'sistema', N'sistema', N'ACCESO', N'ACCESO_RECHAZO_HUELLA', N'Socio', -58, N'Marcador009b', N'SocioId=-58; Decision=Marcador009b', N'DENEGADO', N'2026-Q1'); SELECT 1;")
                 Invoke-SqlBatches -Connection $adminConn -SqlScript $mig009Text
-                $mig009Datos = ([int](Invoke-SqlScalar -Connection $adminConn -Sql "SELECT COUNT(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'ACCESO_RECHAZO_HUELLA' AND entidadId = -59 AND motivo = N'Marcador009';") -eq 1)
-                Assert-Check "SQL (#59): reejecutar la 009 conserva una fila de auditoría aislada (sin conteo global)" $mig009Datos "la fila marcada con entidadId = -59 sigue siendo única tras reaplicar 009"
+                $mig009Datos = ([int](Invoke-SqlScalar -Connection $adminConn -Sql "SELECT COUNT(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'ACCESO_RECHAZO_HUELLA' AND ((entidadId = -59 AND motivo = N'Marcador009' AND detalle = N'SocioId=-59; Decision=Marcador009') OR (entidadId = -58 AND motivo = N'Marcador009b' AND detalle = N'SocioId=-58; Decision=Marcador009b'));") -eq 2)
+                $mig009IndiceVuelve = ([int](Invoke-SqlScalar -Connection $adminConn -Sql "SELECT COUNT(*) FROM sys.indexes WHERE object_id = OBJECT_ID(N'dbo.AuditoriaOperaciones') AND name = N'IX_AuditoriaOperaciones_RechazoHuella' AND has_filter = 1;") -eq 1)
+                Assert-Check "SQL (#59): aplicar la 009 sobre una tabla con filas y sin índice conserva las filas marcadas y crea el índice filtrado" ($mig009Datos -and $mig009IndiceVuelve) "dos filas marcadas intactas (entidadId -59 y -58) e índice con has_filter = 1"
                 # Reejecutar la 004 después de la 006 no debe devolver el procedimiento a la versión vulnerable.
                 Invoke-SqlBatches -Connection $adminConn -SqlScript $mig004Text
                 $mig006Ok = ([int](Invoke-SqlScalar -Connection $adminConn -Sql @"
