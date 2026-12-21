@@ -24,17 +24,20 @@ namespace Sistema_Gimnasio
                 throw new ArgumentNullException(nameof(comprobante));
             }
 
-            double pageWidth = anchoPagina.HasValue && anchoPagina.Value > 180 ? anchoPagina.Value : 420;
             FlowDocument doc = new FlowDocument
             {
                 Background = Brushes.White,
                 Foreground = Brushes.Black,
                 FontFamily = new FontFamily("Segoe UI"),
                 FontSize = 12,
-                PageWidth = pageWidth,
-                ColumnWidth = pageWidth,
                 PagePadding = new Thickness(24)
             };
+
+            if (anchoPagina.HasValue)
+            {
+                doc.PageWidth = anchoPagina.Value > 180 ? anchoPagina.Value : 420;
+                doc.ColumnWidth = doc.PageWidth;
+            }
 
             Paragraph titulo = new Paragraph(new Run("ZONA FITNESS"))
             {
@@ -85,8 +88,7 @@ namespace Sistema_Gimnasio
             // FlowDocumentScrollViewer la tabla con columna fija + 1* llegó a repartir casi
             // todo el ancho a la etiqueta y dejar el valor en una franja de un carácter por
             // línea. Cada campo ocupa ahora el ancho completo de la columna, así que folio,
-            // fecha y referencias largas siguen legibles tanto en la vista (430) como en el
-            // ancho imprimible de cualquier impresora, incluidas las térmicas angostas.
+            // fecha y referencias largas usan el ancho disponible en la vista o en la impresión.
             Section campos = new Section
             {
                 Margin = new Thickness(0, 4, 0, 10)
