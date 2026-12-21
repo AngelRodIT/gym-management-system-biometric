@@ -30,6 +30,7 @@ namespace Sistema_Gimnasio
             DecisionAcceso aperturaNoDisponible = ServicioAsistencia.ComprobarAperturaVistaAcceso();
             InitializeComponent();
             ConfigurarBloqueContingencia();
+            InicializarPanelRecepcion();
             InicializarServicioExcepciones();
             InicializarServicioAsistencia();
             IniciarVerificacion();
@@ -135,6 +136,7 @@ namespace Sistema_Gimnasio
 
         protected override void OnClosed(EventArgs e)
         {
+            DetenerPanelRecepcion();
             LimpiarVerificador();
             base.OnClosed(e);
         }
@@ -442,6 +444,7 @@ namespace Sistema_Gimnasio
             txtNombre.Text = decision?.NombreSocio ?? "—";
             txtMembresia.Text = decision?.NombrePlan ?? "—";
             txtFechaFin.Text = decision?.FechaFin?.ToString("dd/MM/yyyy") ?? "—";
+            txtIniciales.Text = Iniciales(decision?.NombreSocio);
         }
 
         private void MostrarConsultando(string mensaje)
@@ -454,6 +457,7 @@ namespace Sistema_Gimnasio
             txtMotivoDecision.Text = string.Empty;
             txtAccionDecision.Text = string.Empty;
             txtAsistencia.Text = string.Empty;
+            ActualizarTarjetaEspera(mensaje);
         }
 
         private void MostrarErrorEntrada(string mensaje)
@@ -468,6 +472,8 @@ namespace Sistema_Gimnasio
             txtMotivoDecision.Text = mensaje;
             txtAccionDecision.Text = string.Empty;
             txtAsistencia.Text = string.Empty;
+            PintarCabeceraLectura("No se pudo procesar", "!", "BadBg", "Bad");
+            OcultarAccionesTarjeta();
         }
 
         private void MostrarDecision(ResultadoAcceso resultado, bool mantener, long solicitud)
@@ -522,7 +528,11 @@ namespace Sistema_Gimnasio
                 txtAsistencia.Text = decision.PuedeAdmitir ? string.Empty : "No se registró entrada.";
             }
 
-            if (mantener)
+            ActualizarTarjetaDecision(resultado, solicitud);
+            RegistrarLecturaRecepcion(resultado);
+
+            // Un rechazo cobrable queda en pantalla hasta elegir «Cobrar y dejar pasar» o «No pasa».
+            if (mantener || RequiereDecisionManual(resultado))
             {
                 return;
             }

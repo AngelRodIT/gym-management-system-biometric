@@ -5,6 +5,7 @@ using System.Configuration;
 using System.Data;
 using System.Data.SqlClient;
 using System.Globalization;
+using System.Linq;
 using System.Text;
 
 namespace Gym_System.Core
@@ -2148,6 +2149,50 @@ namespace Gym_System.Core
                     {
                         adapter.Fill(dt);
                     }
+                }
+            }
+
+            return dt;
+        }
+
+        /// <summary>
+        /// Resumen ligero de vigencia (id, nombre, fechaInicio, fechaFin, idMembresia) de hasta 50 socios, sin plantillas
+        /// de huella (a diferencia de <see cref="ObtenerUsuarioPorId"/>, que hace SELECT *). Pensado para listas de recepción.
+        /// </summary>
+        public DataTable ObtenerResumenVigenciaPorIds(IEnumerable<long> ids, bool renovarSesion = true)
+        {
+            // Sin ids no hay nada que consultar: no se revalida al operador (ni se toca SQL) para nada.
+            List<long> lista = (ids ?? new long[0]).Distinct().Take(50).ToList();
+            DataTable dt = new DataTable();
+            if (lista.Count == 0)
+            {
+                return dt;
+            }
+
+            if (renovarSesion)
+            {
+                Autorizacion.Exigir(PermisoOperacion.VerSocios, "Consultar vigencia de socios");
+            }
+            else
+            {
+                Autorizacion.ValidarSinRenovar(PermisoOperacion.VerSocios, "Consultar vigencia de socios");
+            }
+
+            using (SqlConnection connection = new SqlConnection(connectionString))
+            using (SqlCommand cmd = new SqlCommand())
+            {
+                cmd.Connection = connection;
+                string[] parametros = new string[lista.Count];
+                for (int i = 0; i < lista.Count; i++)
+                {
+                    parametros[i] = "@Id" + i.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                    cmd.Parameters.Add(parametros[i], SqlDbType.BigInt).Value = lista[i];
+                }
+
+                cmd.CommandText = "SELECT id, nombre, fechaInicio, fechaFin, idMembresia FROM Miembros WHERE id IN (" + string.Join(", ", parametros) + ")";
+                using (SqlDataAdapter da = new SqlDataAdapter(cmd))
+                {
+                    da.Fill(dt);
                 }
             }
 

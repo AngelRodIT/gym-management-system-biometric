@@ -232,6 +232,16 @@
                             </StackPanel>
                         </Button>
                     </StackPanel>
+                    <!--Boton Bloquear · modo acceso (pantalla completa; salir pide la sesión de operador)-->
+                    <StackPanel DockPanel.Dock="Top">
+                        <Button x:Name="bloquearAccesoButton" ToolTip="Bloquear · modo acceso: pantalla completa de recepción; para salir se pide la sesión de operador"
+                                Style="{StaticResource menuButton}" Click="bloquearAccesoButton_Click">
+                            <StackPanel Orientation="Horizontal">
+                                <Icon:PackIconMaterial Kind="LockOutline" Style="{StaticResource menuButtonIcon}"/>
+                                <TextBlock Text="Bloquear · modo acceso" FontSize="12"/>
+                            </StackPanel>
+                        </Button>
+                    </StackPanel>
                     <!--Boton Usuarios (solo admin)-->
                     <StackPanel DockPanel.Dock="Top">
                         <Button x:Name="usuariosButton" ToolTip="Usuarios" Style="{StaticResource menuButton}" Click="usuariosButton_Click">

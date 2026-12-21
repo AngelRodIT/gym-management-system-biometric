@@ -6,7 +6,7 @@
         xmlns:wfi="clr-namespace:System.Windows.Forms.Integration;assembly=WindowsFormsIntegration"
         mc:Ignorable="d"
         Title="Sistema de Acceso"
-        Width="1020" Height="712" MinWidth="800" MinHeight="590"
+        Width="1280" Height="780" MinWidth="1100" MinHeight="680"
         Background="{DynamicResource WindowBg}" Foreground="{DynamicResource Ink}" FontFamily="Segoe UI" FontSize="14"
         WindowStartupLocation="CenterScreen">
     <Window.Resources>
@@ -34,59 +34,261 @@
             <Setter Property="FontSize" Value="13"/>
         </Style>
     </Window.Resources>
-    <Grid Margin="22,16">
+    <Grid>
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
-            <RowDefinition Height="376"/>
             <RowDefinition Height="*"/>
         </Grid.RowDefinitions>
-        <TextBlock Text="Control de acceso" FontWeight="Bold" FontSize="25" Margin="0,0,0,12"/>
+
+        <!-- Barra superior: búsqueda de socio, estado del lector y reloj -->
+        <Border Background="{DynamicResource HeaderBg}" BorderBrush="{DynamicResource Line}" BorderThickness="0,0,0,1" Padding="22,12">
+            <!-- Cuadrícula: la búsqueda ocupa el espacio sobrante (hasta 520) y el resto conserva su ancho, también a 1280 px -->
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <Border Grid.Column="0" Width="52" Height="52" CornerRadius="26" Background="{DynamicResource Brand}" Margin="0,0,16,0" ToolTip="Gimnasio Zona Fitness">
+                    <TextBlock Text="ZF" Foreground="{DynamicResource OnBrand}" FontWeight="Bold" FontSize="17" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                </Border>
+                <TextBox x:Name="txtBuscarSocio" Grid.Column="1" Style="{StaticResource SearchBox}" Width="NaN" MaxWidth="520" HorizontalAlignment="Stretch" Margin="0,0,16,0" MinWidth="220" Height="52" FontSize="16" MaxLength="100"
+                         Tag="Buscar socio por nombre o teléfono" TextChanged="txtBuscarSocio_TextChanged" PreviewKeyDown="txtBuscarSocio_PreviewKeyDown"/>
+                <Button x:Name="btnSalirModoAcceso" Grid.Column="5" Style="{StaticResource TactilSecondary}" Content="Salir del modo acceso"
+                        Margin="16,0,0,0" Visibility="Collapsed" Click="SalirModoAcceso_Click"
+                        ToolTip="Pide la sesión de operador para volver al panel"/>
+                <Button x:Name="btnMasOpciones" Grid.Column="4" Style="{StaticResource TactilSecondary}" Content="Más opciones"
+                        Margin="16,0,0,0" Click="MasOpciones_Click"
+                        ToolTip="Entrada manual, hoja de contingencia y excepciones de acceso"/>
+                <TextBlock x:Name="txtReloj" Grid.Column="3" Text="--:--" FontSize="34" FontWeight="Bold" VerticalAlignment="Center" Margin="22,0,0,0"/>
+                <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Ellipse x:Name="dotLector" Width="11" Height="11" Fill="{DynamicResource Muted}" Margin="0,0,8,0"/>
+                    <TextBlock x:Name="txtEstadoLector" Text="Lector" Foreground="{DynamicResource Ink2}" FontSize="15"/>
+                </StackPanel>
+            </Grid>
+        </Border>
+
         <Grid Grid.Row="1">
             <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="300"/>
                 <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
             </Grid.ColumnDefinitions>
-            <Border Style="{StaticResource Tarjeta}" Padding="16,12,16,8">
-                <DockPanel>
-                    <TextBlock DockPanel.Dock="Top" Text="Huella digital" FontSize="18" FontWeight="SemiBold"/>
-                    <wfi:WindowsFormsHost Name="winFormsHost" Background="White"/>
-                </DockPanel>
-            </Border>
-            <Border Grid.Column="1" Style="{StaticResource Tarjeta}" Padding="20,14" Margin="16,0,0,0">
-                <ScrollViewer VerticalScrollBarVisibility="Auto">
-                    <StackPanel>
-                        <TextBlock Text="Datos del socio" FontSize="18" FontWeight="SemiBold"/>
-                        <TextBlock Text="Nombre" Style="{StaticResource Etiqueta}" Margin="0,14,0,3"/>
-                        <TextBlock x:Name="txtNombre" Text="—" FontSize="22" FontWeight="SemiBold" TextWrapping="Wrap"/>
-                        <Grid Margin="0,12,0,18">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="2*"/>
-                                <ColumnDefinition Width="*"/>
-                            </Grid.ColumnDefinitions>
-                            <StackPanel Margin="0,0,12,0">
-                                <TextBlock Text="Membresía" Style="{StaticResource Etiqueta}"/>
-                                <TextBlock x:Name="txtMembresia" Text="—" FontSize="16" TextWrapping="Wrap"/>
-                            </StackPanel>
-                            <StackPanel Grid.Column="1">
-                                <TextBlock Text="Vigencia" Style="{StaticResource Etiqueta}"/>
-                                <TextBlock x:Name="txtFechaFin" Text="—" FontSize="16"/>
-                            </StackPanel>
-                        </Grid>
-                        <Border x:Name="bdDecision" Background="{DynamicResource Soft}" BorderBrush="{DynamicResource CardBorder}" BorderThickness="1" CornerRadius="14" Padding="16,12">
-                            <StackPanel>
-                                <TextBlock x:Name="txtDecision" Text="Esperando lectura de huella…" FontSize="21" FontWeight="Bold" Foreground="{DynamicResource Ink2}" TextWrapping="Wrap"/>
-                                <TextBlock x:Name="txtMotivoDecision" TextWrapping="Wrap" Margin="0,4,0,0"/>
-                                <TextBlock x:Name="txtAccionDecision" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,4,0,0"/>
-                                <TextBlock x:Name="txtAsistencia" FontSize="13" Foreground="{DynamicResource Ink2}" TextWrapping="Wrap" Margin="0,4,0,0"/>
-                            </StackPanel>
+
+            <Grid Margin="22,18,22,18">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="18"/>
+                    <ColumnDefinition Width="370"/>
+                </Grid.ColumnDefinitions>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="*"/>
+                    <RowDefinition Height="16"/>
+                    <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
+
+                <!-- Última lectura -->
+                <Border x:Name="bdDecision" Style="{StaticResource Tarjeta}" CornerRadius="20" Background="{DynamicResource CardBg}" BorderBrush="{DynamicResource CardBorder}" ClipToBounds="True">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="*"/>
+                            <RowDefinition Height="Auto"/>
+                        </Grid.RowDefinitions>
+                        <Border x:Name="bdCabeceraLectura" Background="{DynamicResource Soft}" Padding="24,14">
+                            <DockPanel>
+                                <TextBlock x:Name="txtHoraLectura" DockPanel.Dock="Right" FontSize="22" Foreground="{DynamicResource Ink2}"/>
+                                <TextBlock x:Name="txtIconoLectura" DockPanel.Dock="Left" Text="…" FontSize="24" FontWeight="Bold" Margin="0,0,12,0"/>
+                                <TextBlock x:Name="txtTituloLectura" Text="Esperando lectura" FontSize="24" FontWeight="SemiBold"/>
+                            </DockPanel>
                         </Border>
-                    </StackPanel>
-                </ScrollViewer>
-            </Border>
-        </Grid>
-        <!-- Solo se desplazan los formularios, nunca el lector WinForms. -->
-        <ScrollViewer x:Name="scrollFormularios" Grid.Row="2" VerticalScrollBarVisibility="Auto" Margin="0,8,0,0">
-        <StackPanel>
+                        <Grid Grid.Row="1" Margin="28,16">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <Border Style="{StaticResource Avatar}" Width="130" Height="130" CornerRadius="65" VerticalAlignment="Center" Margin="0,0,26,0">
+                                    <TextBlock x:Name="txtIniciales" Text="" FontSize="46" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                </Border>
+                                <StackPanel VerticalAlignment="Center" MaxWidth="460">
+                                    <TextBlock x:Name="txtNombre" Text="—" FontSize="40" FontWeight="Bold" TextWrapping="Wrap"/>
+                                    <TextBlock x:Name="txtDecision" Text="Esperando lectura de huella…" FontSize="21" FontWeight="SemiBold" Foreground="{DynamicResource Ink2}" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                                    <TextBlock x:Name="txtMotivoDecision" TextWrapping="Wrap" FontSize="16" Margin="0,6,0,0"/>
+                                    <TextBlock x:Name="txtAccionDecision" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                                    <TextBlock x:Name="txtAsistencia" FontSize="14" Foreground="{DynamicResource Ink2}" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                                    <StackPanel Orientation="Horizontal" Margin="0,14,0,0">
+                                        <StackPanel Margin="0,0,30,0">
+                                            <TextBlock Text="Membresía" Style="{StaticResource Etiqueta}"/>
+                                            <TextBlock x:Name="txtMembresia" Text="—" FontSize="17" TextWrapping="Wrap"/>
+                                        </StackPanel>
+                                        <StackPanel>
+                                            <TextBlock Text="Vigencia" Style="{StaticResource Etiqueta}"/>
+                                            <TextBlock x:Name="txtFechaFin" Text="—" FontSize="17"/>
+                                        </StackPanel>
+                                    </StackPanel>
+                                </StackPanel>
+                            </StackPanel>
+                            <!-- Lector de huella (WindowsFormsHost): ningún elemento WPF se superpone a este control -->
+                            <Border Grid.Column="1" Style="{StaticResource Tarjeta}" Padding="12,8" Width="290" VerticalAlignment="Center" Margin="20,0,0,0">
+                                <DockPanel>
+                                    <TextBlock DockPanel.Dock="Top" Text="Huella digital" FontSize="15" FontWeight="SemiBold" Margin="0,0,0,6"/>
+                                    <wfi:WindowsFormsHost Name="winFormsHost" Background="White" Height="300"/>
+                                </DockPanel>
+                            </Border>
+                        </Grid>
+                        <StackPanel Grid.Row="2" Margin="24,0,24,22">
+                            <Grid x:Name="panelAccionRechazo" Visibility="Collapsed">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="2*"/>
+                                    <ColumnDefinition Width="14"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <Button x:Name="btnCobrarYPasar" Style="{StaticResource TactilAction}" MinHeight="68" FontSize="20" Content="Cobrar y dejar pasar" Click="CobrarYPasar_Click"/>
+                                <Button x:Name="btnNoPasa" Grid.Column="2" Style="{StaticResource TactilSecondary}" MinHeight="68" FontSize="20" Content="No pasa" Click="NoPasa_Click"/>
+                            </Grid>
+                            <Button x:Name="btnCobrarRenovacion" Style="{StaticResource TactilSecondary}" MinHeight="62" FontSize="18" Content="Cobrar renovación"
+                                    Visibility="Collapsed" Click="CobrarRenovacion_Click"/>
+                        </StackPanel>
+                    </Grid>
+                </Border>
+
+                <!-- Por cobrar -->
+                <Border Grid.Column="2" Style="{StaticResource Tarjeta}" CornerRadius="20" Padding="18,16">
+                    <DockPanel>
+                        <TextBlock DockPanel.Dock="Top" Text="Por cobrar" FontSize="22" FontWeight="SemiBold" Margin="0,0,0,10"/>
+                        <ScrollViewer VerticalScrollBarVisibility="Auto">
+                            <StackPanel>
+                                <StackPanel.Resources>
+                                    <DataTemplate x:Key="FilaPorCobrar">
+                                        <Grid Margin="0,0,0,2" MinHeight="72">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="Auto"/>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <Border Style="{StaticResource Avatar}" Width="46" Height="46" CornerRadius="23" Margin="0,0,12,0">
+                                                <TextBlock Text="{Binding Iniciales}" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                            </Border>
+                                            <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                                <TextBlock Text="{Binding Nombre}" FontSize="17" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                                                <TextBlock x:Name="Subtitulo" Text="{Binding Subtitulo}" FontSize="13" Foreground="{DynamicResource Muted}" TextTrimming="CharacterEllipsis"/>
+                                            </StackPanel>
+                                            <Button x:Name="BotonCobrar" Grid.Column="2" Content="Cobrar" Width="104" Padding="0" FontSize="16"
+                                                    Style="{StaticResource TactilSecondary}" Tag="{Binding Id}" Click="CobrarLista_Click"/>
+                                        </Grid>
+                                        <DataTemplate.Triggers>
+                                            <DataTrigger Binding="{Binding Clave}" Value="bad">
+                                                <Setter TargetName="Subtitulo" Property="Foreground" Value="{DynamicResource Bad}"/>
+                                            </DataTrigger>
+                                            <DataTrigger Binding="{Binding Clave}" Value="warn">
+                                                <Setter TargetName="Subtitulo" Property="Foreground" Value="{DynamicResource Warn}"/>
+                                            </DataTrigger>
+                                            <DataTrigger Binding="{Binding Urgente}" Value="True">
+                                                <Setter TargetName="BotonCobrar" Property="Style" Value="{StaticResource TactilAction}"/>
+                                            </DataTrigger>
+                                        </DataTemplate.Triggers>
+                                    </DataTemplate>
+                                </StackPanel.Resources>
+
+                                <StackPanel x:Name="seccionIntentaron" Visibility="Collapsed">
+                                    <DockPanel Margin="0,4,0,6">
+                                        <Border Background="{DynamicResource BadBg}" CornerRadius="6" Padding="8,1" Margin="0,0,10,0">
+                                            <TextBlock x:Name="txtConteoIntentaron" Text="0" Foreground="{DynamicResource Bad}" FontWeight="SemiBold"/>
+                                        </Border>
+                                        <TextBlock Text="Intentaron entrar" FontSize="16" FontWeight="SemiBold"/>
+                                    </DockPanel>
+                                    <ItemsControl x:Name="icIntentaron" ItemTemplate="{StaticResource FilaPorCobrar}"/>
+                                </StackPanel>
+                                <StackPanel x:Name="seccionVencenHoy" Visibility="Collapsed">
+                                    <DockPanel Margin="0,10,0,6">
+                                        <Border Background="{DynamicResource WarnBg}" CornerRadius="6" Padding="8,1" Margin="0,0,10,0">
+                                            <TextBlock x:Name="txtConteoVencenHoy" Text="0" Foreground="{DynamicResource Warn}" FontWeight="SemiBold"/>
+                                        </Border>
+                                        <TextBlock Text="Vencen hoy" FontSize="16" FontWeight="SemiBold"/>
+                                    </DockPanel>
+                                    <ItemsControl x:Name="icVencenHoy" ItemTemplate="{StaticResource FilaPorCobrar}"/>
+                                </StackPanel>
+                                <StackPanel x:Name="seccionPorVencer" Visibility="Collapsed">
+                                    <DockPanel Margin="0,10,0,6">
+                                        <Border Background="{DynamicResource GrayBg}" CornerRadius="6" Padding="8,1" Margin="0,0,10,0">
+                                            <TextBlock x:Name="txtConteoPorVencer" Text="0" FontWeight="SemiBold"/>
+                                        </Border>
+                                        <TextBlock Text="Por vencer (3 días o menos)" FontSize="16" FontWeight="SemiBold"/>
+                                    </DockPanel>
+                                    <ItemsControl x:Name="icPorVencer" ItemTemplate="{StaticResource FilaPorCobrar}"/>
+                                </StackPanel>
+                                <TextBlock x:Name="txtSinPorCobrar" Text="Nadie por cobrar por ahora." Foreground="{DynamicResource Muted}" Margin="0,8,0,0" Visibility="Collapsed"/>
+                            </StackPanel>
+                        </ScrollViewer>
+                    </DockPanel>
+                </Border>
+
+                <!-- Entradas de hoy -->
+                <StackPanel Grid.Row="2">
+                    <TextBlock Text="ENTRADAS DE HOY" Foreground="{DynamicResource Muted}" FontSize="12" FontWeight="SemiBold" Margin="2,0,0,6"/>
+                    <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
+                        <ItemsControl x:Name="icEntradasHoy" Margin="0,0,0,4">
+                            <ItemsControl.ItemsPanel>
+                                <ItemsPanelTemplate>
+                                    <StackPanel Orientation="Horizontal"/>
+                                </ItemsPanelTemplate>
+                            </ItemsControl.ItemsPanel>
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate>
+                                    <Border x:Name="Tarjeta" Style="{StaticResource Tarjeta}" Width="230" Height="78" Padding="14,8" Margin="0,0,12,0">
+                                        <StackPanel VerticalAlignment="Center">
+                                            <StackPanel Orientation="Horizontal">
+                                                <Ellipse x:Name="Punto" Width="9" Height="9" Fill="{DynamicResource Ok}" Margin="0,0,7,0"/>
+                                                <TextBlock x:Name="Hora" Text="{Binding Hora}" FontWeight="SemiBold" Foreground="{DynamicResource Ok}"/>
+                                            </StackPanel>
+                                            <TextBlock Text="{Binding Nombre}" FontWeight="SemiBold" FontSize="15" TextTrimming="CharacterEllipsis"/>
+                                            <TextBlock Text="{Binding Detalle}" FontSize="12" Foreground="{DynamicResource Muted}" TextTrimming="CharacterEllipsis"/>
+                                        </StackPanel>
+                                    </Border>
+                                    <DataTemplate.Triggers>
+                                        <DataTrigger Binding="{Binding Clave}" Value="bad">
+                                            <Setter TargetName="Punto" Property="Fill" Value="{DynamicResource Bad}"/>
+                                            <Setter TargetName="Hora" Property="Foreground" Value="{DynamicResource Bad}"/>
+                                        </DataTrigger>
+                                        <DataTrigger Binding="{Binding Clave}" Value="warn">
+                                            <Setter TargetName="Punto" Property="Fill" Value="{DynamicResource Warn}"/>
+                                            <Setter TargetName="Hora" Property="Foreground" Value="{DynamicResource Warn}"/>
+                                        </DataTrigger>
+                                    </DataTemplate.Triggers>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                    </ScrollViewer>
+                    <TextBlock x:Name="txtSinEntradas" Text="Todavía no hay entradas ni rechazos hoy." Foreground="{DynamicResource Muted}" Visibility="Collapsed"/>
+                </StackPanel>
+
+                <!-- Botones fijos -->
+                <Grid Grid.Row="2" Grid.Column="2" VerticalAlignment="Bottom">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="12"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <Button x:Name="btnPaseDia" Style="{StaticResource TactilSecondary}" MinHeight="72" Content="Pase de día" Click="PaseDia_Click"/>
+                    <Button x:Name="btnNuevoSocio" Grid.Column="2" Style="{StaticResource TactilAction}" MinHeight="72" Content="+ Nuevo socio" Click="NuevoSocio_Click"/>
+                </Grid>
+            </Grid>
+
+            <!-- Más opciones: entrada manual, hoja de contingencia y excepciones (misma lógica y validaciones de siempre).
+                 Se superpone a la columna «Por cobrar» (a la derecha, sin tocar el lector): la tarjeta de decisión conserva su ancho. -->
+            <Border x:Name="panelMasOpciones" Grid.Column="0" HorizontalAlignment="Right" Panel.ZIndex="5" Width="400" Visibility="Collapsed" Background="{DynamicResource SheetBg}"
+                    BorderBrush="{DynamicResource Line}" BorderThickness="1,0,0,0" Padding="18,16,18,16">
+                <DockPanel>
+                    <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
+                        <Button Content="Cerrar" DockPanel.Dock="Right" Style="{StaticResource TactilSecondary}" Padding="18,0" Click="MasOpciones_Click"/>
+                        <TextBlock Text="Más opciones" FontSize="22" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                    </DockPanel>
+                    <!-- Solo se desplazan los formularios, nunca el lector WinForms. -->
+                    <ScrollViewer x:Name="scrollFormularios" VerticalScrollBarVisibility="Auto">
+                        <StackPanel>
 
             <!-- Entrada manual sin lector: misma decisión, operador autenticado, motivo obligatorio y auditoría -->
             <Border Style="{StaticResource Tarjeta}" Margin="0,8,0,0">
@@ -110,11 +312,12 @@
                     </Grid>
                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,4,0,0">
                         <Button x:Name="btnRegistrarManual"
+                                Style="{StaticResource TactilAction}"
+                                MinHeight="56"
+                                Padding="18,0"
                                 Content="Verificar y registrar entrada"
                                 Background="{DynamicResource Brand}"
                                 Foreground="{DynamicResource OnBrand}"
-                                Padding="14,6"
-                                BorderThickness="0"
                                 Cursor="Hand"
                                 Click="btnRegistrarManual_Click"/>
                     </StackPanel>
@@ -184,11 +387,12 @@
                     </Grid>
                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,4,0,0">
                         <Button x:Name="btnCargarContingencia"
+                                Style="{StaticResource TactilAction}"
+                                MinHeight="56"
+                                Padding="18,0"
                                 Content="Cargar entrada de la hoja"
                                 Background="{DynamicResource Warn}"
                                 Foreground="{DynamicResource OnBrand}"
-                                Padding="14,6"
-                                BorderThickness="0"
                                 Cursor="Hand"
                                 Click="btnCargarContingencia_Click"/>
                     </StackPanel>
@@ -242,11 +446,12 @@
 
                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,4,0,0">
                         <Button x:Name="btnRegistrarExcepcion"
+                                Style="{StaticResource TactilAction}"
+                                MinHeight="56"
+                                Padding="18,0"
                                 Content="Registrar excepción"
                                 Background="{DynamicResource Brand}"
                                 Foreground="{DynamicResource OnBrand}"
-                                Padding="14,6"
-                                BorderThickness="0"
                                 Cursor="Hand"
                                 Click="btnRegistrarExcepcion_Click"/>
                     </StackPanel>
@@ -259,7 +464,26 @@
                 </StackPanel>
                 </Expander>
             </Border>
-        </StackPanel>
-        </ScrollViewer>
+                        </StackPanel>
+                    </ScrollViewer>
+                </DockPanel>
+            </Border>
+        </Grid>
+
+        <!-- Resultados de la búsqueda de socio -->
+        <Popup x:Name="popBusqueda" PlacementTarget="{Binding ElementName=txtBuscarSocio}" Placement="Bottom" StaysOpen="False" AllowsTransparency="True" Width="{Binding ActualWidth, ElementName=txtBuscarSocio}">
+            <Border Background="{DynamicResource SheetBg}" BorderBrush="{DynamicResource Line}" BorderThickness="1" CornerRadius="14" Padding="6" Margin="0,6,0,0">
+                <ListBox x:Name="lbBusqueda" Background="Transparent" BorderThickness="0" MaxHeight="420" SelectionChanged="lbBusqueda_SelectionChanged">
+                    <ListBox.ItemTemplate>
+                        <DataTemplate>
+                            <StackPanel Margin="8,6" MinHeight="40">
+                                <TextBlock Text="{Binding Nombre}" FontSize="16" FontWeight="SemiBold"/>
+                                <TextBlock Text="{Binding Detalle}" FontSize="12" Foreground="{DynamicResource Muted}"/>
+                            </StackPanel>
+                        </DataTemplate>
+                    </ListBox.ItemTemplate>
+                </ListBox>
+            </Border>
+        </Popup>
     </Grid>
 </Window>
