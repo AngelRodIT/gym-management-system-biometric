@@ -49,14 +49,16 @@
                 <Border Style="{StaticResource KpiTarjeta}">
                     <StackPanel>
                         <TextBlock Text="TOTAL HISTÓRICO" Style="{StaticResource SectionLabel}"/>
-                        <TextBlock x:Name="txtTotalPagado" Text="—" Style="{StaticResource KpiValor}"/>
+                        <!-- Se reduce para caber (nunca recorta ni crece): importes grandes con centavos en tarjetas estrechas -->
+                        <Viewbox Stretch="Uniform" StretchDirection="DownOnly" HorizontalAlignment="Left"><TextBlock x:Name="txtTotalPagado" Text="—" Style="{StaticResource KpiValor}"/></Viewbox>
                         <TextBlock Text="Todos los cobros registrados" Style="{StaticResource MutedText}" TextTrimming="CharacterEllipsis"/>
                     </StackPanel>
                 </Border>
                 <Border Style="{StaticResource KpiTarjeta}">
                     <StackPanel>
                         <TextBlock Text="HOY" Style="{StaticResource SectionLabel}"/>
-                        <TextBlock x:Name="txtTotalPagadoDias" Text="—" Style="{StaticResource KpiValor}"/>
+                        <!-- Se reduce para caber (nunca recorta ni crece): importes grandes con centavos en tarjetas estrechas -->
+                        <Viewbox Stretch="Uniform" StretchDirection="DownOnly" HorizontalAlignment="Left"><TextBlock x:Name="txtTotalPagadoDias" Text="—" Style="{StaticResource KpiValor}"/></Viewbox>
                         <StackPanel Orientation="Horizontal">
                             <TextBlock x:Name="deltaHoy" FontWeight="SemiBold" Margin="0,0,6,0"/>
                             <TextBlock x:Name="notaHoy" Style="{StaticResource MutedText}"/>
@@ -66,7 +68,8 @@
                 <Border Style="{StaticResource KpiTarjeta}">
                     <StackPanel>
                         <TextBlock Text="ESTA SEMANA" Style="{StaticResource SectionLabel}"/>
-                        <TextBlock x:Name="txtTotalPagadoSemana" Text="—" Style="{StaticResource KpiValor}"/>
+                        <!-- Se reduce para caber (nunca recorta ni crece): importes grandes con centavos en tarjetas estrechas -->
+                        <Viewbox Stretch="Uniform" StretchDirection="DownOnly" HorizontalAlignment="Left"><TextBlock x:Name="txtTotalPagadoSemana" Text="—" Style="{StaticResource KpiValor}"/></Viewbox>
                         <StackPanel Orientation="Horizontal">
                             <TextBlock x:Name="deltaSemana" FontWeight="SemiBold" Margin="0,0,6,0"/>
                             <TextBlock x:Name="notaSemana" Style="{StaticResource MutedText}" TextTrimming="CharacterEllipsis"/>
@@ -76,7 +79,8 @@
                 <Border Style="{StaticResource KpiTarjeta}">
                     <StackPanel>
                         <TextBlock Text="ESTE MES" Style="{StaticResource SectionLabel}"/>
-                        <TextBlock x:Name="txtTotalPagadoMes" Text="—" Style="{StaticResource KpiValor}"/>
+                        <!-- Se reduce para caber (nunca recorta ni crece): importes grandes con centavos en tarjetas estrechas -->
+                        <Viewbox Stretch="Uniform" StretchDirection="DownOnly" HorizontalAlignment="Left"><TextBlock x:Name="txtTotalPagadoMes" Text="—" Style="{StaticResource KpiValor}"/></Viewbox>
                         <StackPanel Orientation="Horizontal">
                             <TextBlock x:Name="deltaMes" FontWeight="SemiBold" Margin="0,0,6,0"/>
                             <TextBlock x:Name="notaMes" Style="{StaticResource MutedText}" TextTrimming="CharacterEllipsis"/>
@@ -86,7 +90,8 @@
                 <Border Style="{StaticResource KpiTarjeta}">
                     <StackPanel>
                         <TextBlock Text="INGRESO ESPERADO" Style="{StaticResource SectionLabel}"/>
-                        <TextBlock x:Name="txtTotalEsperado" Text="—" Style="{StaticResource KpiValor}"/>
+                        <!-- Se reduce para caber (nunca recorta ni crece): importes grandes con centavos en tarjetas estrechas -->
+                        <Viewbox Stretch="Uniform" StretchDirection="DownOnly" HorizontalAlignment="Left"><TextBlock x:Name="txtTotalEsperado" Text="—" Style="{StaticResource KpiValor}"/></Viewbox>
                         <TextBlock x:Name="notaEsperado" Style="{StaticResource MutedText}" TextTrimming="CharacterEllipsis"/>
                     </StackPanel>
                 </Border>

@@ -228,6 +228,10 @@ try {
     Assert-Check "Miembros distingue fallo de la consulta de huellas de conjunto vacío" (
         ($miembrosCsText -match 'HuellaConocida') -and ($miembrosCsText -match 'chipSinHuella\.IsEnabled\s*=\s*!huellasDesconocidas')
     ) "Sin insignia ni filtro engañoso cuando no se pudo consultar"
+    Assert-Check "Miembros deduce huella desconocida del resultado de la consulta (también con 0 socios) e Inicio ajusta los importes al ancho" (
+        ($miembrosCsText -match 'ActualizarConteos\s*\(\s*dt\s*,\s*idsSinHuella\s*==\s*null\s*\)') -and
+        ([regex]::Matches($inicioXamlText, 'Viewbox\s+Stretch="Uniform"\s+StretchDirection="DownOnly"').Count -ge 5)
+    ) "El estado no depende de recorrer filas; los 5 importes se reducen en vez de recortarse"
 
     Assert-Check "PagoButWindow reutiliza referencia pendiente de app, consulta ObtenerPagoPorReferencia y permite descarte explícito" (
         ($pagoButText -match 'ControlReintentoCobro') -and

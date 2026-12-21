@@ -75,7 +75,9 @@ namespace Sistema_Gimnasio.Views
 
                 if (dt != null)
                 {
-                    PrepararColumnasVista(dt, ObtenerIdsSinHuella(conexion), ObtenerPlanes());
+                    // null = la consulta falló (huella desconocida); se conserva aparte de las filas para que también valga con 0 socios.
+                    HashSet<long> idsSinHuella = ObtenerIdsSinHuella(conexion);
+                    PrepararColumnasVista(dt, idsSinHuella, ObtenerPlanes());
                     dt.DefaultView.Sort = (membersDataGrid.ItemsSource as DataView)?.Sort ?? "id DESC";
                     FiltroTabla.Aplicar(dt.DefaultView, txtSearch.Text, ExpresionFiltroEstado());
 
@@ -83,7 +85,7 @@ namespace Sistema_Gimnasio.Views
                     // se captura antes para mantener abierta la ficha si el socio sigue en el filtro.
                     long? idPrevio = _idSeleccionado;
                     membersDataGrid.ItemsSource = dt.DefaultView;
-                    ActualizarConteos(dt);
+                    ActualizarConteos(dt, idsSinHuella == null);
                     RestaurarSeleccion(dt.DefaultView, idPrevio);
                 }
                 else
@@ -558,11 +560,10 @@ namespace Sistema_Gimnasio.Views
             return "Si paga hoy, los días se suman: terminaría el " + nuevoFin.ToString("dd/MM/yyyy") + ".";
         }
 
-        private void ActualizarConteos(DataTable dt)
+        private void ActualizarConteos(DataTable dt, bool huellasDesconocidas)
         {
             int total = dt.Rows.Count;
             int activos = 0, vencen = 0, inactivos = 0, sinHuella = 0;
-            bool huellasDesconocidas = false;
             foreach (DataRow fila in dt.Rows)
             {
                 string clave = fila["EstadoClave"] as string;
@@ -570,7 +571,6 @@ namespace Sistema_Gimnasio.Views
                 if (clave == "warn") vencen++;
                 if (clave == "bad" || clave == "gray" || clave == "pend") inactivos++;
                 if ((bool)fila["HuellaConocida"] && !(bool)fila["TieneHuella"]) sinHuella++;
-                if (!(bool)fila["HuellaConocida"]) huellasDesconocidas = true;
             }
 
             chipTodos.Content = "Todos  " + total;
