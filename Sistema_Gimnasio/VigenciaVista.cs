@@ -20,7 +20,10 @@ namespace Sistema_Gimnasio
 
     internal static class VigenciaVista
     {
-        /// <summary>Días restantes a partir de los cuales el socio se considera "Vence pronto".</summary>
+        /// <summary>
+        /// Ventana de «Vence pronto» (hoy más este número de días). Es la ventana única de Inicio («Vencen pronto» y «Ver todos»)
+        /// y del filtro «Vencen pronto» de Miembros.
+        /// </summary>
         public const int DiasVencePronto = 5;
 
         /// <summary>

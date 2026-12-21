@@ -211,6 +211,24 @@ try {
         ($pagosConnText -match "AS\s+Titulo,")
     ) "ObtenerPagosDelPeriodo y ObtenerActividadReciente usan la misma expresión de nombre"
 
+    # Inicio (rediseño): total histórico, centavos de caja y una sola ventana de vencimientos.
+    $inicioCsText = Get-Content -LiteralPath (Join-Path $RepoRoot "Sistema_Gimnasio\InicioView.xaml.cs") -Raw -Encoding UTF8
+    $inicioXamlText = Get-Content -LiteralPath (Join-Path $RepoRoot "Sistema_Gimnasio\InicioView.xaml") -Raw -Encoding UTF8
+    $miembrosCsText = Get-Content -LiteralPath (Join-Path $RepoRoot "Sistema_Gimnasio\MiembrosView.xaml.cs") -Raw -Encoding UTF8
+    Assert-Check "Inicio conserva el total histórico, muestra los importes con centavos (C2) y no usa C0 para dinero de caja" (
+        ($inicioXamlText -match 'x:Name="txtTotalPagado"') -and
+        ($inicioCsText -match 'txtTotalPagado\.Text\s*=\s*pagosConexion\.ObtenerTotal\(\)\.ToString\("C2"') -and
+        (-not ($inicioCsText -match 'txtTotalPagado\w*\.Text\s*=[^;]*"C0"'))
+    ) "Total histórico presente; hoy, semana y mes en C2"
+    Assert-Check "Inicio y el filtro Vencen pronto de Miembros comparten VigenciaVista.DiasVencePronto; un fallo de SQL ofrece Reintentar" (
+        ($inicioCsText -match 'ObtenerSociosPorVencer\([^;]*VigenciaVista\.DiasVencePronto\)') -and
+        ($miembrosCsText -match 'DiasRestantes\s*<=\s*"\s*\+\s*VigenciaVista\.DiasVencePronto') -and
+        ($inicioXamlText -match 'x:Name="panelErrorPorVencer"') -and ($inicioCsText -match 'ReintentarPorVencer_Click')
+    ) "Misma ventana en ambos lados y estado de error propio"
+    Assert-Check "Miembros distingue fallo de la consulta de huellas de conjunto vacío" (
+        ($miembrosCsText -match 'HuellaConocida') -and ($miembrosCsText -match 'chipSinHuella\.IsEnabled\s*=\s*!huellasDesconocidas')
+    ) "Sin insignia ni filtro engañoso cuando no se pudo consultar"
+
     Assert-Check "PagoButWindow reutiliza referencia pendiente de app, consulta ObtenerPagoPorReferencia y permite descarte explícito" (
         ($pagoButText -match 'ControlReintentoCobro') -and
         ($pagoButText -match 'ObtenerOReutilizarReferenciaUnicaPorSocio\s*\(\s*_idMiembro\s*,\s*idMembresia\s*,\s*fechaPago\s*,\s*monto\s*,\s*out\s+eraPendiente\s*\)') -and

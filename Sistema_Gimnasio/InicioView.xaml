@@ -11,7 +11,7 @@
             <Setter Property="Padding" Value="18,14"/>
         </Style>
         <Style x:Key="KpiValor" TargetType="TextBlock">
-            <Setter Property="FontSize" Value="28"/>
+            <Setter Property="FontSize" Value="24"/>
             <Setter Property="FontWeight" Value="SemiBold"/>
             <Setter Property="Margin" Value="0,6,0,4"/>
         </Style>
@@ -44,7 +44,15 @@
             </Grid>
 
             <!-- Indicadores con variación contra el periodo anterior -->
-            <UniformGrid Grid.Row="1" Rows="1" Columns="4" Margin="-5,16,-5,15">
+            <UniformGrid Grid.Row="1" Rows="1" Columns="5" Margin="-5,16,-5,15">
+                <!-- Acumulado de todos los cobros (el «Ingreso esperado» es otra métrica y se muestra además) -->
+                <Border Style="{StaticResource KpiTarjeta}">
+                    <StackPanel>
+                        <TextBlock Text="TOTAL HISTÓRICO" Style="{StaticResource SectionLabel}"/>
+                        <TextBlock x:Name="txtTotalPagado" Text="—" Style="{StaticResource KpiValor}"/>
+                        <TextBlock Text="Todos los cobros registrados" Style="{StaticResource MutedText}" TextTrimming="CharacterEllipsis"/>
+                    </StackPanel>
+                </Border>
                 <Border Style="{StaticResource KpiTarjeta}">
                     <StackPanel>
                         <TextBlock Text="HOY" Style="{StaticResource SectionLabel}"/>
@@ -148,7 +156,7 @@
                 <Border Grid.Column="0" Style="{StaticResource ReportPanel}" Padding="0,14,0,0">
                     <DockPanel>
                         <Grid DockPanel.Dock="Top" Margin="18,0,12,10">
-                            <TextBlock Text="Vencen esta semana" Style="{StaticResource ReportHeading}" VerticalAlignment="Center"/>
+                            <TextBlock x:Name="txtTituloPorVencer" Text="Vencen pronto" Style="{StaticResource ReportHeading}" VerticalAlignment="Center"/>
                             <Button Content="Ver todos →" Click="VerVencimientos_Click" Style="{StaticResource GhostAction}"
                                     Height="30" Padding="10,0" HorizontalAlignment="Right"/>
                         </Grid>
@@ -186,8 +194,14 @@
                                     </ItemsControl.ItemTemplate>
                                 </ItemsControl>
                             </ScrollViewer>
-                            <TextBlock x:Name="txtSinPorVencer" Text="Nadie vence esta semana." Foreground="{DynamicResource Muted}"
+                            <TextBlock x:Name="txtSinPorVencer" Text="Nadie vence en este periodo." Foreground="{DynamicResource Muted}"
                                        VerticalAlignment="Center" HorizontalAlignment="Center" Visibility="Collapsed"/>
+                            <!-- La consulta falló: no se afirma que nadie vence -->
+                            <StackPanel x:Name="panelErrorPorVencer" VerticalAlignment="Center" HorizontalAlignment="Center" Visibility="Collapsed">
+                                <TextBlock Text="No se pudo consultar los vencimientos." Foreground="{DynamicResource Warn}" HorizontalAlignment="Center"/>
+                                <Button Content="Reintentar" Click="ReintentarPorVencer_Click" Style="{StaticResource GhostAction}"
+                                        Height="32" Padding="14,0" Margin="0,8,0,0" HorizontalAlignment="Center"/>
+                            </StackPanel>
                         </Grid>
                     </DockPanel>
                 </Border>

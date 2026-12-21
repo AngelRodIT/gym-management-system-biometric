@@ -367,7 +367,8 @@ namespace Sistema_Gimnasio.Views
             switch (_filtroEstado)
             {
                 case "activos": return "EstadoClave IN ('ok', 'warn')";
-                case "vencen": return "EstadoClave = 'warn'";
+                // Misma ventana que «Vencen pronto» de Inicio: VigenciaVista.DiasVencePronto (clave "warn").
+                case "vencen": return "EstadoClave = 'warn' AND DiasRestantes <= " + VigenciaVista.DiasVencePronto.ToString(CultureInfo.InvariantCulture);
                 case "inactivos": return "EstadoClave IN ('bad', 'gray', 'pend')";
                 case "sinhuella": return "TieneHuella = false";
                 default: return null;
@@ -376,6 +377,7 @@ namespace Sistema_Gimnasio.Views
 
         // ---------- Datos derivados para la vista (solo presentación; no se escriben en la base) ----------
 
+        // null = la consulta falló (estado desconocido); un conjunto vacío significa "todos tienen huella".
         private static HashSet<long> ObtenerIdsSinHuella(Miembro_Conexion conexion)
         {
             try
@@ -384,8 +386,8 @@ namespace Sistema_Gimnasio.Views
             }
             catch (Exception)
             {
-                // Sin permiso o sin conexión: el filtro "Sin huella" queda vacío, el resto sigue funcionando.
-                return new HashSet<long>();
+                // Sin permiso o sin conexión: no se afirma nada sobre las huellas (ver HuellaConocida); el resto sigue funcionando.
+                return null;
             }
         }
 
@@ -482,6 +484,8 @@ namespace Sistema_Gimnasio.Views
             AgregarColumna(dt, "Progreso", typeof(double));
             AgregarColumna(dt, "DiasRestantes", typeof(int));
             AgregarColumna(dt, "TieneHuella", typeof(bool));
+            AgregarColumna(dt, "HuellaConocida", typeof(bool));
+            bool huellaConocida = sinHuella != null;
 
             DateTime hoy = DateTime.Today;
 
@@ -507,9 +511,10 @@ namespace Sistema_Gimnasio.Views
                 fila["RestanTexto"] = estado.Dias.HasValue ? VigenciaVista.Plural(Math.Max(0, estado.Dias.Value)) : "—";
 
                 long id = Convert.ToInt64(fila["id"]);
-                bool tieneHuella = !sinHuella.Contains(id);
+                bool tieneHuella = !huellaConocida || !sinHuella.Contains(id);
+                fila["HuellaConocida"] = huellaConocida;
                 fila["TieneHuella"] = tieneHuella;
-                fila["HuellaTexto"] = tieneHuella ? "Registrada" : "Sin registrar";
+                fila["HuellaTexto"] = !huellaConocida ? "No disponible" : tieneHuella ? "Registrada" : "Sin registrar";
 
                 fila["TelefonoTexto"] = TextoOVacio(fila["telefono"], "Sin teléfono");
                 fila["DireccionTexto"] = TextoOVacio(fila["direccion"], "—");
@@ -557,20 +562,32 @@ namespace Sistema_Gimnasio.Views
         {
             int total = dt.Rows.Count;
             int activos = 0, vencen = 0, inactivos = 0, sinHuella = 0;
+            bool huellasDesconocidas = false;
             foreach (DataRow fila in dt.Rows)
             {
                 string clave = fila["EstadoClave"] as string;
                 if (clave == "ok" || clave == "warn") activos++;
                 if (clave == "warn") vencen++;
                 if (clave == "bad" || clave == "gray" || clave == "pend") inactivos++;
-                if (!(bool)fila["TieneHuella"]) sinHuella++;
+                if ((bool)fila["HuellaConocida"] && !(bool)fila["TieneHuella"]) sinHuella++;
+                if (!(bool)fila["HuellaConocida"]) huellasDesconocidas = true;
             }
 
             chipTodos.Content = "Todos  " + total;
             chipActivos.Content = "Activos  " + activos;
             chipVencen.Content = "Vencen pronto  " + vencen;
             chipInactivos.Content = "Inactivos  " + inactivos;
-            chipSinHuella.Content = "Sin huella  " + sinHuella;
+            chipSinHuella.Content = huellasDesconocidas ? "Sin huella  ?" : "Sin huella  " + sinHuella;
+            chipSinHuella.IsEnabled = !huellasDesconocidas;
+            chipSinHuella.ToolTip = huellasDesconocidas ? "No se pudo consultar las huellas registradas" : null;
+            txtAvisoHuellas.Visibility = huellasDesconocidas ? Visibility.Visible : Visibility.Collapsed;
+            if (huellasDesconocidas && _filtroEstado == "sinhuella")
+            {
+                // El filtro ya no es fiable: se vuelve a "Todos" en vez de mostrar una lista vacía engañosa.
+                _filtroEstado = "todos";
+                chipTodos.IsChecked = true;
+                FiltroTabla.Aplicar(dt.DefaultView, txtSearch.Text, ExpresionFiltroEstado());
+            }
             txtResumenMiembros.Text = activos + " activos de " + total;
         }
 
@@ -621,7 +638,8 @@ namespace Sistema_Gimnasio.Views
             FichaAviso.SetResourceReference(Border.BackgroundProperty, clave == "bad" ? "BadBg" : clave == "warn" ? "WarnBg" : "Soft");
             FichaAvisoTexto.SetResourceReference(TextBlock.ForegroundProperty, clave == "bad" ? "Bad" : clave == "warn" ? "Warn" : "Ink2");
 
-            FichaHuella.SetResourceReference(TextBlock.ForegroundProperty, (bool)fila.Row["TieneHuella"] ? "Ok" : "Warn");
+            FichaHuella.SetResourceReference(TextBlock.ForegroundProperty,
+                !(bool)fila.Row["HuellaConocida"] ? "Muted" : (bool)fila.Row["TieneHuella"] ? "Ok" : "Warn");
             fichaPanel.Visibility = Visibility.Visible;
         }
     }

@@ -32,6 +32,8 @@ namespace Sistema_Gimnasio
         private void AplicarContextoOperador()
         {
             OperadorAutenticado actual = SesionOperador.Actual;
+            // Se llama al iniciar sesión y al desbloquear: la búsqueda global nunca arrastra el texto del operador previo.
+            txtBusquedaGlobal.Clear();
             if (actual != null)
             {
                 txtOperadorActual.Text = string.Format("{0} ({1})", actual.NombreCompleto, actual.RolEtiqueta);
@@ -114,6 +116,8 @@ namespace Sistema_Gimnasio
             }
 
             MainContent.Content = null;
+            // Lo que el operador anterior buscó no debe verse al volver a entrar (otro operador, otro contexto).
+            txtBusquedaGlobal.Clear();
             this.Hide();
 
             // Diferir LoginWindow.ShowDialog() para permitir que cualquier bucle modal activo

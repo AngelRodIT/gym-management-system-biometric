@@ -188,12 +188,13 @@ namespace Sistema_Gimnasio
                 .Select(s => $"{s.InicioVisible.Day}–{s.FinVisible.Day}").ToArray();
             var valores = datos.Select(d => (double)d.Total).ToArray();
 
+            txtTotalPagado.Text = pagosConexion.ObtenerTotal().ToString("C2", Mexico);
             decimal totalFiltradoDias = pagosConexion.ObtenerTotalDias(fechaReferencia);
-            txtTotalPagadoDias.Text = totalFiltradoDias.ToString("C0", Mexico);
+            txtTotalPagadoDias.Text = totalFiltradoDias.ToString("C2", Mexico);
             decimal totalFiltradoSemana = pagosConexion.ObtenerTotalSemana(fechaReferencia);
-            txtTotalPagadoSemana.Text = totalFiltradoSemana.ToString("C0", Mexico);
+            txtTotalPagadoSemana.Text = totalFiltradoSemana.ToString("C2", Mexico);
             decimal totalFiltradoMeses = pagosConexion.ObtenerTotalMes(fechaReferencia);
-            txtTotalPagadoMes.Text = totalFiltradoMeses.ToString("C0", Mexico);
+            txtTotalPagadoMes.Text = totalFiltradoMeses.ToString("C2", Mexico);
             CargarComparativas(fechaReferencia, totalFiltradoDias, totalFiltradoSemana, totalFiltradoMeses);
 
             SeriesCollection = new SeriesCollection
@@ -295,7 +296,7 @@ namespace Sistema_Gimnasio
             decimal mesAnterior = pagosConexion.ObtenerTotalIngresosRango(inicioMesAnterior, inicioMesAnterior.AddDays(diaComparado - 1));
             MostrarVariacion(deltaMes, notaMes, mes, mesAnterior, "vs. " + inicioMesAnterior.ToString("MMMM", Mexico) + " a esta fecha");
 
-            txtTotalEsperado.Text = pagosConexion.ObtenerTotalEsperadoPagado().ToString("C0", Mexico);
+            txtTotalEsperado.Text = pagosConexion.ObtenerTotalEsperadoPagado().ToString("C2", Mexico);
             int sociosActivos = pagosConexion.ObtenerReporteMembresiasActivos().Sum(p => p.TotalUsuarios);
             notaEsperado.Text = sociosActivos.ToString("N0", Mexico) + " socios activos × precio de su plan";
         }
@@ -314,13 +315,24 @@ namespace Sistema_Gimnasio
             porcentaje.SetResourceReference(TextBlock.ForegroundProperty, variacion >= 0 ? "Ok" : "Bad");
         }
 
-        // Socios entre 3 días vencidos y 7 por vencer, con su botón Cobrar.
+        private DateTime _referenciaPorVencer = DateTime.Today;
+
+        private void ReintentarPorVencer_Click(object sender, RoutedEventArgs e)
+        {
+            CargarPorVencer(_referenciaPorVencer);
+        }
+
+        // Socios que vencen entre hoy y VigenciaVista.DiasVencePronto: la misma ventana que el filtro «Vencen pronto» de Miembros
+        // (el enlace «Ver todos»), con su botón Cobrar.
         private void CargarPorVencer(DateTime referencia)
         {
+            _referenciaPorVencer = referencia;
+            txtTituloPorVencer.Text = "Vencen en los próximos " + VigenciaVista.DiasVencePronto + " días";
             List<SocioPorVencer> lista = new List<SocioPorVencer>();
+            bool falloConsulta = false;
             try
             {
-                DataTable tabla = new Miembro_Conexion().ObtenerSociosPorVencer(referencia, 3, 7);
+                DataTable tabla = new Miembro_Conexion().ObtenerSociosPorVencer(referencia, 0, VigenciaVista.DiasVencePronto);
                 foreach (DataRow fila in tabla.Rows)
                 {
                     DateTime fin = Convert.ToDateTime(fila["fechaFin"]);
@@ -354,11 +366,14 @@ namespace Sistema_Gimnasio
             }
             catch (Exception)
             {
-                // Sin permiso de socios o sin conexión: la lista queda vacía y el resto del tablero sigue funcionando.
+                // Sin permiso de socios o sin conexión: se avisa con «Reintentar» (no se afirma que nadie vence) y el resto del tablero sigue.
+                falloConsulta = true;
+                lista.Clear();
             }
 
             icPorVencer.ItemsSource = lista;
-            txtSinPorVencer.Visibility = lista.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            panelErrorPorVencer.Visibility = falloConsulta ? Visibility.Visible : Visibility.Collapsed;
+            txtSinPorVencer.Visibility = lista.Count == 0 && !falloConsulta ? Visibility.Visible : Visibility.Collapsed;
         }
     }
 

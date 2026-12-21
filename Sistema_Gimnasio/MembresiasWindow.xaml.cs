@@ -353,12 +353,12 @@ namespace Sistema_Gimnasio.Views
                 if (activos.TryGetValue(id, out dato))
                 {
                     fila["SociosTexto"] = dato.TotalUsuarios.ToString("N0", mexico);
-                    fila["EsperadoTexto"] = dato.TotalEsperado.ToString("C0", mexico);
+                    fila["EsperadoTexto"] = dato.TotalEsperado.ToString("C2", mexico);
                 }
                 else if (activos.Count > 0)
                 {
                     fila["SociosTexto"] = "0";
-                    fila["EsperadoTexto"] = (0m).ToString("C0", mexico);
+                    fila["EsperadoTexto"] = (0m).ToString("C2", mexico);
                 }
                 else
                 {

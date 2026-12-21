@@ -71,6 +71,10 @@
                 <RadioButton x:Name="chipVencen" Style="{StaticResource FiltroChip}" Content="Vencen pronto" Click="Filtro_Click"/>
                 <RadioButton x:Name="chipInactivos" Style="{StaticResource FiltroChip}" Content="Inactivos" Click="Filtro_Click"/>
                 <RadioButton x:Name="chipSinHuella" Style="{StaticResource FiltroChip}" Content="Sin huella" Click="Filtro_Click"/>
+                <!-- Aviso no modal: la consulta de huellas falló; no se muestra ninguna huella como registrada ni el filtro «Sin huella» -->
+                <TextBlock x:Name="txtAvisoHuellas" Visibility="Collapsed" VerticalAlignment="Center" Margin="6,0,0,0"
+                           Foreground="{DynamicResource Warn}" TextWrapping="Wrap" MaxWidth="520"
+                           Text="No se pudo consultar las huellas registradas: el indicador y el filtro «Sin huella» no están disponibles. Se reintenta al recargar."/>
             </WrapPanel>
 
             <Border Grid.Row="2" Style="{StaticResource GlassCard}" Padding="3">
@@ -162,6 +166,10 @@
                                                                HorizontalAlignment="Left" VerticalAlignment="Center"
                                                                Foreground="{DynamicResource Ok}" ToolTip="Huella registrada"/>
                                         <DataTemplate.Triggers>
+                                            <!-- Estado desconocido (la consulta falló): sin insignia, para no afirmar nada falso -->
+                                            <DataTrigger Binding="{Binding HuellaConocida}" Value="False">
+                                                <Setter TargetName="IconoHuella" Property="Visibility" Value="Hidden"/>
+                                            </DataTrigger>
                                             <DataTrigger Binding="{Binding TieneHuella}" Value="False">
                                                 <Setter TargetName="IconoHuella" Property="Foreground" Value="{DynamicResource Warn}"/>
                                                 <Setter TargetName="IconoHuella" Property="ToolTip" Value="Sin huella registrada"/>
