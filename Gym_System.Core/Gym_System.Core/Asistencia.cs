@@ -258,12 +258,6 @@ namespace Gym_System.Core
             return Interlocked.Increment(ref _ultima);
         }
 
-        /// <summary>Número de la última solicitud registrada (para que una tarea asíncrona sepa si algo la superó).</summary>
-        public long Actual
-        {
-            get { return Interlocked.Read(ref _ultima); }
-        }
-
         public bool EsVigente(long solicitud)
         {
             return Interlocked.Read(ref _ultima) == solicitud;

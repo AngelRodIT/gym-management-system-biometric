@@ -46,6 +46,16 @@ namespace Sistema_Gimnasio
         private List<SocioBusqueda> _catalogoSocios;
         private bool _cargandoCatalogo;
 
+        // Vigilancia del lector: ticks seguidos en modo verificación sin captura activa, espera (con retroceso) entre reintentos
+        // y marca del alta de socio en curso (el lector es entonces del enrolamiento y no se toca).
+        private int _ticsLectorSinCaptura;
+        private int _esperaReintentoLector = 2;
+        private int _ticsHastaReintentoLector;
+        private bool _altaSocioAbierto;
+        // Un hueco breve entre capturas es normal; a partir de este número de ticks se considera que el lector no está capturando.
+        private const int TicsLectorSinCapturaTolerados = 2;
+        private const int EsperaMaximaReintentoLector = 30;
+
         private sealed class RechazoSesion
         {
             public long? IdMiembro { get; set; }
@@ -135,12 +145,57 @@ namespace Sistema_Gimnasio
 
         private void RelojTimer_Tick(object sender, EventArgs e)
         {
+            VigilarLector();
             ActualizarReloj();
             _ticsReloj++;
             // Sin sesión de operador (bloqueo, cierre o expiración) no se consulta nada: ver RefrescarActividad.
             if (_ticsReloj % 60 == 0 && IsVisible && SesionOperador.EstaAutenticado)
             {
                 RefrescarActividad();
+            }
+        }
+
+        // Si el lector está abierto pero no verifica (modo detenido tras un alta cancelada o captura fallida), reintenta
+        // IniciarVerificacion en cada tick con retroceso (2, 4, 8... hasta 30 s) para recuperarse sin reabrir la recepción.
+        private void VigilarLector()
+        {
+            bool parado;
+            try
+            {
+                FingerprintManager lector = FingerprintManager.Instance;
+                bool verificacion = lector.IsOpen && lector.ModoActual == FingerprintManager.Modo.Verificacion;
+                _ticsLectorSinCaptura = verificacion && !lector.EstaCapturando ? _ticsLectorSinCaptura + 1 : 0;
+                parado = lector.IsOpen && verificador != null && !_altaSocioAbierto
+                    && (lector.ModoActual == FingerprintManager.Modo.Ninguno
+                        || (verificacion && _ticsLectorSinCaptura >= TicsLectorSinCapturaTolerados));
+            }
+            catch (Exception)
+            {
+                return;
+            }
+
+            if (!parado)
+            {
+                _esperaReintentoLector = 2;
+                _ticsHastaReintentoLector = 0;
+                return;
+            }
+
+            _ticsHastaReintentoLector++;
+            if (_ticsHastaReintentoLector < _esperaReintentoLector)
+            {
+                return;
+            }
+
+            _ticsHastaReintentoLector = 0;
+            _esperaReintentoLector = Math.Min(_esperaReintentoLector * 2, EsperaMaximaReintentoLector);
+            try
+            {
+                FingerprintManager.Instance.IniciarVerificacion();
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine("No se pudo reintentar la verificación de huellas: " + ex.Message);
             }
         }
 
@@ -155,7 +210,10 @@ namespace Sistema_Gimnasio
             try
             {
                 lectorAbierto = FingerprintManager.Instance.IsOpen;
-                verificando = lectorAbierto && FingerprintManager.Instance.ModoActual == FingerprintManager.Modo.Verificacion;
+                // En modo verificación debe haber una captura activa (si CaptureAsync falló, p. ej. DP_DEVICE_BUSY, no la hay).
+                verificando = lectorAbierto
+                    && FingerprintManager.Instance.ModoActual == FingerprintManager.Modo.Verificacion
+                    && (FingerprintManager.Instance.EstaCapturando || _ticsLectorSinCaptura < TicsLectorSinCapturaTolerados);
             }
             catch (Exception)
             {
@@ -759,9 +817,6 @@ namespace Sistema_Gimnasio
             }
 
             _cargandoCatalogo = true;
-            // Solicitud vigente al lanzar la carga: si llega otra lectura (huella, búsqueda, cobro) mientras tanto, un fallo
-            // del catálogo ya no debe pisar lo que se está mostrando.
-            long solicitudAlLanzar = _coordinadorSolicitudes.Actual;
             Task.Run(() =>
             {
                 DataTable dt = new Miembro_Conexion().ObtenerMiembros();
@@ -799,13 +854,11 @@ namespace Sistema_Gimnasio
 
                     if (t.IsFaulted)
                     {
-                        if (!_coordinadorSolicitudes.EsVigente(solicitudAlLanzar))
-                        {
-                            return;
-                        }
-
+                        // Un fallo del catálogo no es una lectura de acceso: se avisa solo en la búsqueda. No usa el error de
+                        // entrada de la tarjeta ni toca el coordinador de solicitudes, así que nunca invalida una huella en curso
+                        // ni cambia la tarjeta de última lectura.
                         Exception error = t.Exception != null ? t.Exception.GetBaseException() : null;
-                        MostrarErrorEntrada(error is AutorizacionException
+                        MostrarErrorBusqueda(error is AutorizacionException
                             ? error.Message
                             : "No se pudo consultar la lista de socios. " + (error != null ? error.Message : string.Empty));
                         return;
@@ -821,8 +874,24 @@ namespace Sistema_Gimnasio
             });
         }
 
+        private void MostrarErrorBusqueda(string mensaje)
+        {
+            if ((txtBuscarSocio.Text ?? string.Empty).Trim().Length < 2)
+            {
+                return;
+            }
+
+            lbBusqueda.SelectionChanged -= lbBusqueda_SelectionChanged;
+            lbBusqueda.ItemsSource = null;
+            lbBusqueda.SelectionChanged += lbBusqueda_SelectionChanged;
+            txtErrorBusqueda.Text = mensaje + " Sigue escribiendo para reintentar.";
+            txtErrorBusqueda.Visibility = Visibility.Visible;
+            popBusqueda.IsOpen = true;
+        }
+
         private void FiltrarBusqueda(string texto)
         {
+            txtErrorBusqueda.Visibility = Visibility.Collapsed;
             string minusculas = texto.ToLowerInvariant();
             List<SocioBusqueda> resultados = _catalogoSocios.Where(s => s.Texto.Contains(minusculas)).Take(8).ToList();
             lbBusqueda.SelectionChanged -= lbBusqueda_SelectionChanged;
@@ -984,6 +1053,7 @@ namespace Sistema_Gimnasio
             try
             {
                 Autorizacion.Exigir(PermisoOperacion.AltaSocio, "Registrar nuevo socio");
+                _altaSocioAbierto = true;
                 try
                 {
                     using (FormAgregar formAgregar = new FormAgregar())
@@ -996,6 +1066,7 @@ namespace Sistema_Gimnasio
                 {
                     // El alta toma el lector compartido (enrolamiento) y al cerrar lo deja detenido: tanto si se guardó, se canceló
                     // o falló, la recepción vuelve a verificar huellas.
+                    _altaSocioAbierto = false;
                     ReanudarVerificacionRecepcion();
                 }
 
@@ -1033,6 +1104,9 @@ namespace Sistema_Gimnasio
                 System.Diagnostics.Debug.WriteLine("No se pudo reanudar la verificación de huellas: " + ex.Message);
             }
 
+            _ticsLectorSinCaptura = 0;
+            _esperaReintentoLector = 2;
+            _ticsHastaReintentoLector = 0;
             ActualizarReloj();
         }
 

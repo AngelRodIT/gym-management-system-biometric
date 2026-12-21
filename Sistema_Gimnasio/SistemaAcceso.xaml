@@ -473,6 +473,8 @@
         <!-- Resultados de la búsqueda de socio -->
         <Popup x:Name="popBusqueda" PlacementTarget="{Binding ElementName=txtBuscarSocio}" Placement="Bottom" StaysOpen="False" AllowsTransparency="True" Width="{Binding ActualWidth, ElementName=txtBuscarSocio}">
             <Border Background="{DynamicResource SheetBg}" BorderBrush="{DynamicResource Line}" BorderThickness="1" CornerRadius="14" Padding="6" Margin="0,6,0,0">
+                <StackPanel>
+                <TextBlock x:Name="txtErrorBusqueda" Visibility="Collapsed" TextWrapping="Wrap" Margin="10,8" FontSize="14" Foreground="{DynamicResource Bad}"/>
                 <ListBox x:Name="lbBusqueda" Background="Transparent" BorderThickness="0" MaxHeight="420" SelectionChanged="lbBusqueda_SelectionChanged">
                     <ListBox.ItemTemplate>
                         <DataTemplate>
@@ -483,6 +485,7 @@
                         </DataTemplate>
                     </ListBox.ItemTemplate>
                 </ListBox>
+                </StackPanel>
             </Border>
         </Popup>
     </Grid>
