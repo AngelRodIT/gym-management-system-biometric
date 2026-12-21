@@ -5,6 +5,7 @@ using System.Data;
 using System.Data.SqlClient;
 using System.Globalization;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace Gym_System.Core
 {
@@ -590,11 +591,26 @@ namespace Gym_System.Core
         /// </summary>
         internal const int VentanaRechazoHuellaSegundos = 60;
 
+        /// <summary>Tope de ConnectTimeout y de CommandTimeout (segundos) de la escritura en segundo plano del rechazo por huella.</summary>
+        internal const int TimeoutRechazoHuellaSegundos = 3;
+
         private const int MaxReintentosInterbloqueo = 3;
         private const int SqlErrorInterbloqueo = 1205;
 
         private readonly string connectionString;
         private readonly Action<SqlConnection> alAbrirConexion;
+        private Action<Action> planificadorRechazoHuella = tarea => Task.Run(tarea);
+
+        /// <summary>
+        /// Seam de pruebas: cómo se lanza la escritura del rechazo por huella. Por defecto va al grupo de hilos
+        /// (<c>Task.Run</c>) y <c>RegistrarPorHuella</c> no la espera. Una prueba puede retener la tarea para comprobar que
+        /// la decisión ya volvió sin fila, o ejecutarla en línea para esperar de forma determinista. Null restablece el valor por defecto.
+        /// </summary>
+        internal Action<Action> PlanificadorRechazoHuella
+        {
+            get { return planificadorRechazoHuella; }
+            set { planificadorRechazoHuella = value ?? (tarea => Task.Run(tarea)); }
+        }
 
         public Asistencia_conexion()
         {
@@ -702,20 +718,20 @@ namespace Gym_System.Core
                     }
                 }
 
-                // Fuera de la transacción confirmada (y de su catch/Rollback): reutiliza la misma conexión ya abierta y
-                // con la misma identidad, sin segunda apertura. Añade como máximo CommandTimeout (3 s) si SQL se atasca.
-                RegistrarRechazoHuellaSeguro(conn, solicitud, resultadoConfirmado, ahoraUtcConfirmado);
+                // La decisión ya está confirmada: el rechazo se lanza en segundo plano y no se espera, así que el panel
+                // recibe el resultado sin depender de SQL. La escritura abre su propia conexión (la actual se cierra al salir).
+                RegistrarRechazoHuellaSeguro(solicitud, resultadoConfirmado, ahoraUtcConfirmado);
                 return resultadoConfirmado;
             }
         }
 
         /// <summary>
-        /// Guarda el rechazo de un socio IDENTIFICADO por huella (Vencido, SinPlan o PendienteInicio). Se llama después del
-        /// commit y de cerrar la transacción, sobre la misma conexión, con CommandTimeout de 3 s. La decisión ya está tomada
-        /// y no depende de este paso; cualquier fallo se ignora (mismo criterio que los helpers *Seguro de Auditoria).
-        /// No guarda NoIdentificado, NoEncontrado ni fallos del lector: no llegan aquí con un socio identificado y rechazado.
+        /// Lanza en segundo plano el guardado del rechazo de un socio IDENTIFICADO por huella (Vencido, SinPlan o
+        /// PendienteInicio). Se llama después del commit y no espera la escritura: la decisión ya está tomada y no depende
+        /// de este paso; cualquier fallo se ignora (mismo criterio que los helpers *Seguro de Auditoria).
+        /// No guarda los NoIdentificado, NoEncontrado ni fallos del lector: no llegan aquí con un socio identificado y rechazado.
         /// </summary>
-        private void RegistrarRechazoHuellaSeguro(SqlConnection conn, SolicitudAsistencia solicitud, ResultadoAcceso resultado, DateTime ahoraUtc)
+        private void RegistrarRechazoHuellaSeguro(SolicitudAsistencia solicitud, ResultadoAcceso resultado, DateTime ahoraUtc)
         {
             try
             {
@@ -748,11 +764,63 @@ namespace Gym_System.Core
                     fechaUtc: DateTime.SpecifyKind(ahoraUtc, DateTimeKind.Utc),
                     operadorExplicito: solicitud.Operador);
 
-                Auditoria_conexion.InsertarRechazoHuellaSiNoHayReciente(conn, evento, VentanaRechazoHuellaSegundos);
+                // El evento se construye aquí, en el hilo de la solicitud (operador de la sesión); la escritura no toca la UI.
+                PlanificadorRechazoHuella(() => GuardarRechazoHuellaEnSegundoPlano(evento));
             }
             catch
             {
-                // La decisión de acceso ya está tomada y no depende de este registro: un fallo al guardarlo se ignora.
+                // La decisión de acceso ya está tomada y no depende de este registro: un fallo al lanzarlo se ignora.
+            }
+        }
+
+        /// <summary>
+        /// Escritura del rechazo con conexión propia (ConnectTimeout y CommandTimeout acotados a 3 s) y la misma identidad
+        /// (alAbrirConexion). Conserva la deduplicación entre puestos: un solo INSERT ... WHERE NOT EXISTS con UPDLOCK/HOLDLOCK.
+        /// Nunca lanza ni toca la UI: un fallo solo se registra en el rastro de depuración.
+        /// </summary>
+        private void GuardarRechazoHuellaEnSegundoPlano(EventoAuditoria evento)
+        {
+            try
+            {
+                using (SqlConnection conn = AbrirConexionAcotada(TimeoutRechazoHuellaSegundos))
+                {
+                    Auditoria_conexion.InsertarRechazoHuellaSiNoHayReciente(conn, evento, VentanaRechazoHuellaSegundos);
+                }
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine("Rechazo por huella no guardado: " + ex.GetType().Name);
+            }
+        }
+
+        private SqlConnection AbrirConexionAcotada(int connectTimeoutSegundos)
+        {
+            string cs = connectionString;
+            try
+            {
+                SqlConnectionStringBuilder builder = new SqlConnectionStringBuilder(connectionString);
+                if (builder.ConnectTimeout > connectTimeoutSegundos)
+                {
+                    builder.ConnectTimeout = connectTimeoutSegundos;
+                    cs = builder.ConnectionString;
+                }
+            }
+            catch
+            {
+                cs = connectionString;
+            }
+
+            SqlConnection conn = new SqlConnection(cs);
+            try
+            {
+                conn.Open();
+                alAbrirConexion?.Invoke(conn);
+                return conn;
+            }
+            catch
+            {
+                conn.Dispose();
+                throw;
             }
         }
 
