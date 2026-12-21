@@ -3526,6 +3526,11 @@ SELECT @ok;
             }
         }
     }
+
+    # Sesión de operador en las lecturas automáticas: vigencia en el servidor sin renovar el reloj y motivo real de cierre.
+    $cuerpoValidarSinRenovar = [regex]::Match($autorizacionText, 'public\s+static\s+OperadorAutenticado\s+ValidarSinRenovar\s*\([\s\S]*?\n        \}\r?\n').Value
+    Assert-Check "Sesión: ValidarSinRenovar verifica la vigencia en el servidor y no cuenta como actividad" (($cuerpoValidarSinRenovar.Length -gt 0) -and ($cuerpoValidarSinRenovar -match 'SesionOperador\.VerificarVigenciaServidor\s*\(\s*\)') -and (-not ($cuerpoValidarSinRenovar -match 'RegistrarActividad'))) "Huella y refrescos detectan la revocación del servidor sin renovar el reloj de inactividad"
+    Assert-Check "Sesión: la revocación detectada sin renovar se audita con el motivo real, no como inactividad de 10 minutos" ($autorizacionText -match 'RegistrarBloqueoInactividadSeguro\s*\(\s*actual\s*,\s*motivo\s*\)') "CerrarSesionRevocadaEnServidor pasa SesionOperador.MotivoFinSesion a la auditoría"
 } catch {
     $errPos = if ($_.InvocationInfo) { $_.InvocationInfo.PositionMessage } else { "" }
     $inner = $_.Exception

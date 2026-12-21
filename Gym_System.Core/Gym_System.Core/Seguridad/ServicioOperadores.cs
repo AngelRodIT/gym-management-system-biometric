@@ -693,6 +693,7 @@ namespace Gym_System.Core
             {
                 if (!activo)
                 {
+                    SesionOperador.MarcarMotivoFin(SesionOperador.MotivoFinCuentaDesactivada);
                     SesionOperador.Cerrar();
                 }
                 else if (!string.Equals(sesionActual.Rol, rolNorm, StringComparison.Ordinal))

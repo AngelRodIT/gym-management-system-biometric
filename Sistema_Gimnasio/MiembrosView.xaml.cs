@@ -123,7 +123,11 @@ namespace Sistema_Gimnasio.Views
             }
             catch (AutorizacionException ex)
             {
-                System.Windows.MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+                // Sin sesión el bloqueo ya está en marcha (inicio de sesión): no se apila un aviso modal encima.
+                if (SesionOperador.EstaAutenticado)
+                {
+                    System.Windows.MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
             }
         }
 
@@ -176,7 +180,11 @@ namespace Sistema_Gimnasio.Views
             }
             catch (AutorizacionException ex)
             {
-                System.Windows.MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+                // Sin sesión el bloqueo ya está en marcha (inicio de sesión): no se apila un aviso modal encima.
+                if (SesionOperador.EstaAutenticado)
+                {
+                    System.Windows.MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
             }
         }
         private void trashButton_Loaded(object sender, RoutedEventArgs e)
@@ -198,7 +206,11 @@ namespace Sistema_Gimnasio.Views
             }
             catch (AutorizacionException ex)
             {
-                System.Windows.MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+                // Sin sesión el bloqueo ya está en marcha (inicio de sesión): no se apila un aviso modal encima.
+                if (SesionOperador.EstaAutenticado)
+                {
+                    System.Windows.MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
                 return;
             }
 
@@ -234,7 +246,11 @@ namespace Sistema_Gimnasio.Views
                     }
                     catch (AutorizacionException ex)
                     {
-                        System.Windows.MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+                        // Sin sesión el bloqueo ya está en marcha (inicio de sesión): no se apila un aviso modal encima.
+                        if (SesionOperador.EstaAutenticado)
+                        {
+                            System.Windows.MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+                        }
                     }
                     catch (Exception ex)
                     {
@@ -272,7 +288,11 @@ namespace Sistema_Gimnasio.Views
             }
             catch (AutorizacionException ex)
             {
-                System.Windows.MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+                // Sin sesión el bloqueo ya está en marcha (inicio de sesión): no se apila un aviso modal encima.
+                if (SesionOperador.EstaAutenticado)
+                {
+                    System.Windows.MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
             }
         }
 
@@ -299,7 +319,11 @@ namespace Sistema_Gimnasio.Views
             }
             catch (AutorizacionException ex)
             {
-                System.Windows.MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+                // Sin sesión el bloqueo ya está en marcha (inicio de sesión): no se apila un aviso modal encima.
+                if (SesionOperador.EstaAutenticado)
+                {
+                    System.Windows.MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
             }
         }
 
@@ -319,7 +343,11 @@ namespace Sistema_Gimnasio.Views
             }
             catch (AutorizacionException ex)
             {
-                System.Windows.MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+                // Sin sesión el bloqueo ya está en marcha (inicio de sesión): no se apila un aviso modal encima.
+                if (SesionOperador.EstaAutenticado)
+                {
+                    System.Windows.MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
             }
             catch (Exception ex)
             {

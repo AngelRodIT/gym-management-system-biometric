@@ -30,7 +30,11 @@ namespace Sistema_Gimnasio
             }
             catch (AutorizacionException ex)
             {
-                MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+                // Sin sesión el bloqueo ya está en marcha (inicio de sesión): no se apila un aviso modal encima.
+                if (SesionOperador.EstaAutenticado)
+                {
+                    MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
                 Close();
             }
             catch (Exception ex)
@@ -147,7 +151,11 @@ namespace Sistema_Gimnasio
             }
             catch (AutorizacionException ex)
             {
-                MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+                // Sin sesión el bloqueo ya está en marcha (inicio de sesión): no se apila un aviso modal encima.
+                if (SesionOperador.EstaAutenticado)
+                {
+                    MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
             }
             catch (Exception ex)
             {
@@ -194,7 +202,11 @@ namespace Sistema_Gimnasio
             }
             catch (AutorizacionException ex)
             {
-                MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+                // Sin sesión el bloqueo ya está en marcha (inicio de sesión): no se apila un aviso modal encima.
+                if (SesionOperador.EstaAutenticado)
+                {
+                    MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
             }
             catch (Exception ex)
             {

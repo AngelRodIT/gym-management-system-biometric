@@ -2105,9 +2105,17 @@ namespace Gym_System.Core
         /// Socios cuyo vencimiento cae entre (hoy - diasPasados) y (hoy + diasFuturos), ambos inclusivos.
         /// Solo lectura y parametrizada; la usa el tablero de inicio ("Vencen esta semana").
         /// </summary>
-        public DataTable ObtenerSociosPorVencer(DateTime hoy, int diasPasados, int diasFuturos)
+        public DataTable ObtenerSociosPorVencer(DateTime hoy, int diasPasados, int diasFuturos, bool renovarSesion = true)
         {
-            Autorizacion.Exigir(PermisoOperacion.VerSocios, "Consultar socios por vencer");
+            // Los refrescos automáticos (renovarSesion = false) validan sesión y permiso sin contar como actividad del operador.
+            if (renovarSesion)
+            {
+                Autorizacion.Exigir(PermisoOperacion.VerSocios, "Consultar socios por vencer");
+            }
+            else
+            {
+                Autorizacion.ValidarSinRenovar(PermisoOperacion.VerSocios, "Consultar socios por vencer");
+            }
 
             DataTable dt = new DataTable();
             DateTime desde = hoy.Date.AddDays(-Math.Abs(diasPasados));
@@ -2146,9 +2154,17 @@ namespace Gym_System.Core
             return dt;
         }
 
-        public DataTable ObtenerUsuarioPorId(long idUsuario)
+        public DataTable ObtenerUsuarioPorId(long idUsuario, bool renovarSesion = true)
         {
-            Autorizacion.Exigir(PermisoOperacion.VerSocios, "Consultar detalle de socio");
+            // Las consultas automáticas (renovarSesion = false) validan sesión y permiso sin contar como actividad del operador.
+            if (renovarSesion)
+            {
+                Autorizacion.Exigir(PermisoOperacion.VerSocios, "Consultar detalle de socio");
+            }
+            else
+            {
+                Autorizacion.ValidarSinRenovar(PermisoOperacion.VerSocios, "Consultar detalle de socio");
+            }
 
             using (SqlConnection connection = new SqlConnection(connectionString))
             {
