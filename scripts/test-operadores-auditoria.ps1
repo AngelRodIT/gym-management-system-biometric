@@ -1633,7 +1633,7 @@ VALUES (N'admin.mig.test', N'Admin Migracion', N'admin', N'HASH_MIG', N'SAL_MIG'
 
 CREATE TABLE dbo.AuditoriaOperaciones (
     id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY,
-    fechaUtc DATETIME2(0) NOT NULL,
+    fechaUtc DATETIME2(0) NOT NULL DEFAULT (SYSUTCDATETIME()),
     operadorId BIGINT NULL,
     operadorUsuario NVARCHAR(50) NOT NULL,
     operadorRol NVARCHAR(20) NOT NULL,
@@ -1655,7 +1655,7 @@ VALUES
 CREATE TABLE dbo.AuditoriaArchivoTrimestral (
     id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY,
     trimestre CHAR(7) NOT NULL,
-    archivadoUtc DATETIME2(0) NOT NULL,
+    archivadoUtc DATETIME2(0) NOT NULL DEFAULT (SYSUTCDATETIME()),
     archivadoPorOperadorId BIGINT NOT NULL,
     totalEventosAlArchivar BIGINT NOT NULL,
     observacion NVARCHAR(300) NULL,
