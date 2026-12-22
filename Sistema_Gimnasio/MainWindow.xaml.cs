@@ -14,6 +14,8 @@ namespace Sistema_Gimnasio
         private readonly MonitorInactividad _monitorInactividad;
         private SistemaAcceso _ventanaAcceso;
         private bool _bloqueoEnCurso;
+        private bool _cerrandoVentana;
+        private string _ultimoUsuarioSesion;
         private Button _botonActivo;
 
         public MainWindow()
@@ -24,6 +26,11 @@ namespace Sistema_Gimnasio
             _monitorInactividad = new MonitorInactividad(SesionOperador.TiempoInactividadPorDefecto);
             _monitorInactividad.InactividadDetectada += MonitorInactividad_InactividadDetectada;
             _monitorInactividad.Iniciar();
+
+            // Cualquier cierre de sesión que no venga de la interfaz (caducidad detectada por una consulta automática del
+            // modo acceso, revocación en el servidor) debe acabar en el login: el monitor de inactividad no actúa sin sesión.
+            _ultimoUsuarioSesion = SesionOperador.Actual != null ? SesionOperador.Actual.Usuario : null;
+            SesionOperador.SesionCambiada += SesionOperador_SesionCambiada;
 
             AplicarContextoOperador();
             CargarVistaInicial();
@@ -81,8 +88,42 @@ namespace Sistema_Gimnasio
             }
             catch (AutorizacionException ex)
             {
-                MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+                if (SesionOperador.EstaAutenticado) { MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning); }
             }
+        }
+
+        private void SesionOperador_SesionCambiada(object sender, OperadorAutenticado operador)
+        {
+            if (operador != null)
+            {
+                _ultimoUsuarioSesion = operador.Usuario;
+                return;
+            }
+
+            if (_cerrandoVentana)
+            {
+                return;
+            }
+
+            // Cerrar() borra MotivoFinSesion antes de avisar: el motivo real (servidor, tope de 12 h, cuenta desactivada)
+            // se toma de UltimoMotivoCierre ahora, antes de que otra sesión lo reemplace.
+            string motivoCierre = SesionOperador.UltimoMotivoCierre ?? SesionOperador.MotivoFinInactividad;
+
+            // Puede llegar desde un hilo de fondo (consultas del modo acceso): se pasa al hilo de la interfaz.
+            Dispatcher.BeginInvoke(DispatcherPriority.Normal, new Action(() =>
+            {
+                // Un solo bloqueo a la vez: el guard _bloqueoEnCurso también cubre el aviso del MonitorInactividad
+                // y el bloqueo ya iniciado por el propio menú; si ya se volvió a iniciar sesión, no hay nada que hacer.
+                if (_cerrandoVentana || _bloqueoEnCurso || SesionOperador.EstaAutenticado
+                    || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
+                {
+                    return;
+                }
+
+                BloquearPorInactividadOCambio(
+                    porInactividad: true,
+                    mensajeBloqueo: motivoCierre);
+            }));
         }
 
         private void MonitorInactividad_InactividadDetectada(object sender, EventArgs e)
@@ -90,7 +131,7 @@ namespace Sistema_Gimnasio
             // Mismo flujo para inactividad, rechazo de la renovación en el servidor o tope de 12 h (#31/#39).
             BloquearPorInactividadOCambio(
                 porInactividad: true,
-                mensajeBloqueo: SesionOperador.MotivoFinSesion ?? SesionOperador.MotivoFinInactividad);
+                mensajeBloqueo: SesionOperador.MotivoFinSesion ?? SesionOperador.UltimoMotivoCierre ?? SesionOperador.MotivoFinInactividad);
         }
 
         private void BloquearPorInactividadOCambio(bool porInactividad, string mensajeBloqueo)
@@ -101,7 +142,7 @@ namespace Sistema_Gimnasio
             }
 
             _bloqueoEnCurso = true;
-            string usuarioPrevio = SesionOperador.Actual != null ? SesionOperador.Actual.Usuario : null;
+            string usuarioPrevio = SesionOperador.Actual != null ? SesionOperador.Actual.Usuario : _ultimoUsuarioSesion;
 
             _monitorInactividad.Detener();
             CerrarVentanasSecundariasAbiertas();
@@ -216,6 +257,8 @@ namespace Sistema_Gimnasio
 
         protected override void OnClosed(EventArgs e)
         {
+            _cerrandoVentana = true;
+            SesionOperador.SesionCambiada -= SesionOperador_SesionCambiada;
             _monitorInactividad.InactividadDetectada -= MonitorInactividad_InactividadDetectada;
             _monitorInactividad.Dispose();
             CerrarVentanaAccesoSiAbierta();
@@ -422,7 +465,7 @@ namespace Sistema_Gimnasio
             }
             catch (AutorizacionException ex)
             {
-                MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+                if (SesionOperador.EstaAutenticado) { MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning); }
             }
             catch (Exception ex)
             {
@@ -468,7 +511,7 @@ namespace Sistema_Gimnasio
             }
             catch (AutorizacionException ex)
             {
-                MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+                if (SesionOperador.EstaAutenticado) { MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning); }
             }
         }
 
@@ -495,7 +538,7 @@ namespace Sistema_Gimnasio
             }
             catch (AutorizacionException ex)
             {
-                MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+                if (SesionOperador.EstaAutenticado) { MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning); }
             }
             catch (System.Data.SqlClient.SqlException ex)
             {
