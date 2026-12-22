@@ -5,8 +5,9 @@
     La tarea se ejecuta con privilegios (SYSTEM o una gMSA), por lo que NUNCA ejecuta los scripts del checkout:
       0. Si se indica -AlertConfigPath, verifica ANTES de leerlo que el JSON de origen no sea un enlace y que ni el archivo,
          ni su carpeta, ni sus carpetas superiores sean modificables o propiedad de cuentas no administradoras
-         (CONFIG_NO_CONFIABLE). Lo lee una sola vez (detectando BOM/codificacion, incluido UTF-16LE de Out-File en PS 5.1)
-         e instala exactamente ese contenido. OutboxDirectory debe ser una ruta absoluta valida (RUTA_INVALIDA).
+         (CONFIG_NO_CONFIABLE). Lo lee una sola vez (detectando BOM/codificacion, incluido UTF-16LE con o sin BOM y
+         Out-File en PS 5.1) e instala el contenido verificado en UTF-8 con BOM para garantizar lectura identica con
+         Get-Content en PowerShell 5.1. OutboxDirectory debe ser una ruta absoluta valida (RUTA_INVALIDA).
       1. Valida que -InstallDirectory no se solape (ni coincida ni sea padre/subcarpeta) con -BackupDirectory,
          -LogDirectory ni con ninguna bandeja de alertas (configurada o de reserva), y que ninguna bandeja se solape con
          -BackupDirectory ni -LogDirectory. Rechaza componentes inexistentes con forma de nombre corto 8.3 (p. ej. GYMBAC~1),
@@ -386,11 +387,32 @@ function Test-NormalizedOverlap {
 }
 
 # ---------------- Validacion de solapamiento de rutas ----------------
+function Get-ExistingPathIdentities {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $ids = New-Object System.Collections.Generic.List[string]
+    $probe = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
+    while (-not [string]::IsNullOrEmpty($probe)) {
+        $openPath = if ($probe.EndsWith(':')) { $probe + '\' } else { $probe }
+        if (Test-Path -LiteralPath $openPath) {
+            try {
+                $id = [GymBackup.FinalPath]::GetIdentity($openPath)
+                if (-not [string]::IsNullOrWhiteSpace($id)) { $ids.Add($id) }
+            } catch {
+                # Si el volumen o raiz no expone identidad de archivo, continuar con el resto
+            }
+        }
+        $parentDir = [System.IO.Path]::GetDirectoryName($probe)
+        if ([string]::IsNullOrEmpty($parentDir) -or $parentDir -eq $probe) { break }
+        $probe = $parentDir.TrimEnd('\')
+    }
+    return @($ids)
+}
+
 function Test-PathOverlap {
     # Compara la ruta escrita, la ruta final resuelta (volumen GUID y DOS) y, si ambas rutas existen,
-    # la identidad de volumen + indice de archivo (GetFileInformationByHandle): dos rutas distintas que
-    # llegan al mismo directorio por junction, enlace simbolico, punto de montaje, subst o nombre corto 8.3
-    # cuentan como solapadas.
+    # la identidad de volumen + indice de archivo (GetFileInformationByHandle) propia y de sus ancestros:
+    # dos rutas distintas que llegan al mismo directorio o a una subcarpeta por junction, enlace simbolico,
+    # punto de montaje, recurso compartido loopback, subst o nombre corto 8.3 cuentan como solapadas.
     param([string]$PathA, [string]$PathB)
     if (Test-NormalizedOverlap -A ([System.IO.Path]::GetFullPath($PathA)) -B ([System.IO.Path]::GetFullPath($PathB))) { return $true }
     $fa = Get-FinalPathForms -Path $PathA
@@ -401,7 +423,11 @@ function Test-PathOverlap {
         try {
             $idA = [GymBackup.FinalPath]::GetIdentity($PathA)
             $idB = [GymBackup.FinalPath]::GetIdentity($PathB)
-            if (-not [string]::IsNullOrWhiteSpace($idA) -and $idA -eq $idB) { return $true }
+            if (-not [string]::IsNullOrWhiteSpace($idA) -and -not [string]::IsNullOrWhiteSpace($idB)) {
+                if ($idA -eq $idB) { return $true }
+                if ((Get-ExistingPathIdentities -Path $PathB) -contains $idA) { return $true }
+                if ((Get-ExistingPathIdentities -Path $PathA) -contains $idB) { return $true }
+            }
         } catch {
             # Si algun volumen no expone identidad de archivo, prevalece la comparacion por ruta final anterior
         }
@@ -480,6 +506,15 @@ if (-not [string]::IsNullOrWhiteSpace($AlertConfigPath)) {
     } catch {
         throw "El archivo -AlertConfigPath '$AlertConfigPath' no es un JSON valido: $($_.Exception.Message)"
     }
+    # Normalizar la copia instalada a UTF-8 con BOM: si el origen era UTF-16LE/BE sin BOM o UTF-8 sin BOM,
+    # Get-Content en PowerShell 5.1 lo leeria como ANSI al ejecutarse la alerta; con BOM la lectura es determinista.
+    $utf8Bom = New-Object System.Text.UTF8Encoding($true)
+    $utf8Preamble = $utf8Bom.GetPreamble()
+    $utf8Body = $utf8Bom.GetBytes($cfgText)
+    $installedAlertConfigBytes = New-Object byte[] ($utf8Preamble.Length + $utf8Body.Length)
+    [System.Buffer]::BlockCopy($utf8Preamble, 0, $installedAlertConfigBytes, 0, $utf8Preamble.Length)
+    [System.Buffer]::BlockCopy($utf8Body, 0, $installedAlertConfigBytes, $utf8Preamble.Length, $utf8Body.Length)
+    $alertConfigBytes = $installedAlertConfigBytes
     if (-not [string]::IsNullOrWhiteSpace([string]$parsedAlertCfg.OutboxDirectory)) {
         $configuredAlertOutbox = ConvertTo-AbsoluteDirectoryPath -Value ([string]$parsedAlertCfg.OutboxDirectory) -Label "OutboxDirectory de -AlertConfigPath"
     }
@@ -710,7 +745,7 @@ if ($PSCmdlet.ShouldProcess($InstallDirectory, "Instalar codigo de respaldo en d
     if ($installedConfig) { $copies += @{ From = $AlertConfigPath; To = $installedConfig } }
     foreach ($c in $copies) {
         if ($installedConfig -and $c.To -eq $installedConfig) {
-            # Se instala exactamente el contenido verificado y leido una sola vez (no se vuelve a leer el origen)
+            # Se instala el contenido verificado y leido una sola vez, normalizado a UTF-8 con BOM (no se vuelve a leer el origen)
             [System.IO.File]::WriteAllBytes($c.To, $alertConfigBytes)
         } elseif (-not [System.IO.Path]::GetFullPath($c.From).Equals([System.IO.Path]::GetFullPath($c.To), [System.StringComparison]::OrdinalIgnoreCase)) {
             Copy-Item -LiteralPath $c.From -Destination $c.To -Force
