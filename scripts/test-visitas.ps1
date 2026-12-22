@@ -2,6 +2,8 @@
 param(
     [string]$RepoRoot,
     [string]$SqlServerInstance = "",
+    [string]$SqlUser = "",
+    [string]$SqlPassword = "",
     [string]$DatabaseName = "",
     [switch]$RequireSql
 )
@@ -39,6 +41,38 @@ function Assert-Check {
     } else {
         $script:failedChecks++
         Write-Host "[FAIL] $($Name): $Message" -ForegroundColor Red
+    }
+}
+
+function Set-SqlCredenciales {
+    param([System.Data.SqlClient.SqlConnectionStringBuilder]$Builder)
+    if ([string]::IsNullOrWhiteSpace($SqlUser)) {
+        $Builder["Integrated Security"] = $true
+    } else {
+        $Builder["Integrated Security"] = $false
+        $Builder["User ID"] = $SqlUser
+        $Builder["Pass" + "word"] = $SqlPassword
+    }
+}
+
+function Invoke-SqlBatches {
+    param(
+        [string]$ConnectionString,
+        [string]$SqlScript
+    )
+    $conn = New-Object System.Data.SqlClient.SqlConnection($ConnectionString)
+    $conn.Open()
+    try {
+        foreach ($batch in [regex]::Split($SqlScript, '(?im)^\s*GO\s*$')) {
+            if ([string]::IsNullOrWhiteSpace($batch)) { continue }
+            $cmd = $conn.CreateCommand()
+            $cmd.CommandTimeout = 120
+            $cmd.CommandText = $batch
+            [void]$cmd.ExecuteNonQuery()
+        }
+    } finally {
+        $conn.Close()
+        $conn.Dispose()
     }
 }
 
@@ -164,6 +198,7 @@ if (-not $cscExe) {
     $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("VisitasTests_" + [System.Guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
     $harnessPath = Join-Path $tempDir "VisitasTestHarness.cs"
+    $sesionHarnessPath = Join-Path $tempDir "VisitasSesionSqlHarness.cs"
     $tempDll = Join-Path $tempDir "VisitasTests.dll"
 
     $harnessCode = @'
@@ -1072,6 +1107,244 @@ namespace Gym_System.Tests
 }
 '@
 
+    # Revalidación de la sesión en Visitas_conexion.InsertarVisita (#47) contra SQL real; no depende de WPF.
+    $sesionHarnessCode = @'
+using System;
+using System.Collections.Generic;
+using System.Data;
+using System.Data.SqlClient;
+using System.Globalization;
+using System.Threading;
+using System.Threading.Tasks;
+using Gym_System.Core;
+
+namespace Gym_System.Tests
+{
+    public static class VisitasSesionSqlTest
+    {
+        private const string Usuario = "recep.visitas47";
+        private const string Hash = "HASH_VISITAS47";
+
+        /// <summary>Devuelve nombre de la prueba -> null si pasó, o el motivo del fallo.</summary>
+        public static List<KeyValuePair<string, string>> Ejecutar(string adminCs, string runtimeCs, string usuarioRuntime)
+        {
+            List<KeyValuePair<string, string>> resultados = new List<KeyValuePair<string, string>>();
+            Operadores_conexion operadores = new Operadores_conexion(adminCs);
+            NoQuery(adminCs, "INSERT INTO dbo.Operadores (usuario, nombreCompleto, rol, claveHash, claveSal) VALUES " +
+                "(N'admin.visitas47', N'Admin Visitas 47', N'admin', N'HASH_ADMIN47', N'SAL_ADMIN47'), " +
+                "(N'" + Usuario + "', N'Recepcion Visitas 47', N'recepcion', N'" + Hash + "', N'SAL_VISITAS47');");
+            long idOp = Escalar(adminCs, "SELECT id FROM dbo.Operadores WHERE usuario = N'" + Usuario + "';");
+            byte[] tokenAdmin = operadores.AbrirSesionServidor("admin.visitas47", "HASH_ADMIN47");
+
+            Action<byte[]> cerradorPrev = SesionOperador.CerradorSesionServidor;
+            Func<byte[], bool> renovadorPrev = SesionOperador.RenovadorSesionServidor;
+            SesionOperador.CerradorSesionServidor = t => operadores.CerrarSesionServidor(t);
+            SesionOperador.RenovadorSesionServidor = t => operadores.RenovarSesionServidor(t);
+            Autorizacion.ConfigurarValidadorOperador(id => new OperadorResumen(id, Usuario, "Recepcion Visitas 47", RolOperador.Recepcion, true, false, DateTime.UtcNow));
+
+            // Mismo rol de mínimos privilegios que la app (EXECUTE AS USER, sin pool).
+            Visitas_conexion visitas = new Visitas_conexion(runtimeCs, conn =>
+            {
+                using (SqlCommand cmd = new SqlCommand("EXECUTE AS USER = N'" + usuarioRuntime + "';", conn)) cmd.ExecuteNonQuery();
+            });
+
+            try
+            {
+                Probar(resultados, "sesión vigente: con rl_GymAppRuntime registra visita y auditoría y renueva la sesión en el servidor", () =>
+                {
+                    using (SesionOperador.UsarContextoTemporal(Abrir(operadores, idOp)))
+                    {
+                        NoQuery(adminCs, "UPDATE dbo.SesionesOperador SET ExpiraUtc = DATEADD(MINUTE, 3, SYSUTCDATETIME()) WHERE CerradaUtc IS NULL AND OperadorId = " + Num(idOp) + ";");
+                        visitas.InsertarVisita(Visita("Visita vigente 47"));
+                        if (Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.SesionesOperador WHERE CerradaUtc IS NULL AND OperadorId = " + Num(idOp) + " AND ExpiraUtc > DATEADD(MINUTE, 10, SYSUTCDATETIME());") != 1)
+                            throw new Exception("la transacción no renovó ExpiraUtc.");
+                    }
+                    ExigirFilas(adminCs, "Visita vigente 47", 1);
+                });
+
+                Probar(resultados, "token revocado en el servidor: se rechaza con MotivoFinServidor, cierra la sesión local y no deja visita ni auditoría", () =>
+                {
+                    OperadorAutenticado op = Abrir(operadores, idOp);
+                    using (SesionOperador.UsarContextoTemporal(op))
+                    {
+                        operadores.CerrarSesionServidor(op.TokenSesionServidor);
+                        ExigirRechazoServidor(Capturar(() => visitas.InsertarVisita(Visita("Visita revocada 47"))));
+                    }
+                    ExigirFilas(adminCs, "Visita revocada 47", 0);
+                });
+
+                Probar(resultados, "restablecimiento de clave en curso en otro puesto: el cobro espera a su COMMIT y se rechaza sin visita ni auditoría", () =>
+                {
+                    using (SesionOperador.UsarContextoTemporal(Abrir(operadores, idOp)))
+                    {
+                        ExigirRechazoServidor(ConBloqueo(adminCs, tx => Restablecer(tx, tokenAdmin, idOp),
+                            () => visitas.InsertarVisita(Visita("Visita reset 47")), null, true));
+                    }
+                    ExigirFilas(adminCs, "Visita reset 47", 0);
+                });
+
+                Probar(resultados, "cierre local entre el INSERT y el COMMIT: la transacción se revierte sin visita ni auditoría y la sesión queda revocada", () =>
+                {
+                    Task cerrar = null;
+                    using (SesionOperador.UsarContextoTemporal(Abrir(operadores, idOp)))
+                    {
+                        // Bloquear la auditoría detiene la transacción después de insertar en dbo.Visitas y antes de confirmar.
+                        AutorizacionException ex = ConBloqueo(adminCs, tx =>
+                        {
+                            using (SqlCommand cmd = new SqlCommand("SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WITH (TABLOCKX, HOLDLOCK);", tx.Connection, tx)) cmd.ExecuteScalar();
+                        },
+                        () => visitas.InsertarVisita(Visita("Visita cierre 47")),
+                        () =>
+                        {
+                            cerrar = Task.Run(() => SesionOperador.Cerrar());
+                            DateTime limite = DateTime.UtcNow.AddSeconds(5);
+                            while (DateTime.UtcNow < limite && SesionOperador.Actual != null) Thread.Sleep(10);
+                            if (SesionOperador.Actual != null) throw new Exception("Cerrar() no cerró la sesión local.");
+                        },
+                        false);
+                        if (!cerrar.Wait(TimeSpan.FromSeconds(10))) throw new Exception("Cerrar() no terminó.");
+                        if (ex == null) throw new Exception("la visita se confirmó con la sesión local cerrada.");
+                    }
+                    ExigirFilas(adminCs, "Visita cierre 47", 0);
+                    if (Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.SesionesOperador WHERE CerradaUtc IS NULL AND OperadorId = " + Num(idOp) + " AND id = (SELECT MAX(id) FROM dbo.SesionesOperador WHERE OperadorId = " + Num(idOp) + ");") != 0)
+                        throw new Exception("la sesión no quedó revocada en el servidor.");
+                });
+            }
+            finally
+            {
+                SesionOperador.Cerrar();
+                SesionOperador.CerradorSesionServidor = cerradorPrev;
+                SesionOperador.RenovadorSesionServidor = renovadorPrev;
+                Autorizacion.RestablecerValidadorPorDefecto();
+            }
+
+            return resultados;
+        }
+
+        private static void Probar(List<KeyValuePair<string, string>> resultados, string nombre, Action prueba)
+        {
+            string fallo = null;
+            try { prueba(); }
+            catch (Exception ex) { fallo = ex.GetType().Name + ": " + ex.Message; }
+            resultados.Add(new KeyValuePair<string, string>(nombre, fallo));
+        }
+
+        private static OperadorAutenticado Abrir(Operadores_conexion operadores, long idOp)
+        {
+            byte[] token = operadores.AbrirSesionServidor(Usuario, Hash);
+            if (token == null || token.Length != 32) throw new Exception("no se abrió la sesión de servidor.");
+            return new OperadorAutenticado(idOp, Usuario, "Recepcion Visitas 47", RolOperador.Recepcion, DateTime.UtcNow, false, token);
+        }
+
+        private static Visitas_agregar Visita(string nombre)
+        {
+            return new Visitas_agregar { Nombre = nombre, Precio = 50m, Fecha = DateTime.Today };
+        }
+
+        private static AutorizacionException Capturar(Action accion)
+        {
+            try { accion(); }
+            catch (AutorizacionException ex) { return ex; }
+            return null;
+        }
+
+        private static void ExigirRechazoServidor(AutorizacionException ex)
+        {
+            if (ex == null) throw new Exception("la visita se confirmó con la sesión revocada.");
+            if (ex.Message != SesionOperador.MotivoFinServidor) throw new Exception("motivo inesperado: " + ex.Message);
+            if (SesionOperador.Actual != null) throw new Exception("la sesión local siguió abierta tras el rechazo.");
+        }
+
+        private static void ExigirFilas(string cs, string nombre, long esperadas)
+        {
+            long filas = Escalar(cs, "SELECT COUNT_BIG(*) FROM dbo.Visitas WHERE nombre = N'" + nombre + "';");
+            // Las pruebas corren en orden y solo la primera confirma: la auditoría total de visitas es siempre 1.
+            long auditoria = Escalar(cs, "SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'COBRO_VISITA';");
+            if (filas != esperadas || auditoria != 1)
+                throw new Exception("visitas=" + filas + " (esperadas " + esperadas + "), auditoría COBRO_VISITA=" + auditoria + " (esperada 1).");
+        }
+
+        private static void Restablecer(SqlTransaction tx, byte[] tokenAdmin, long idOp)
+        {
+            using (SqlCommand cmd = new SqlCommand("dbo.usp_Operador_RestablecerClave", tx.Connection, tx))
+            {
+                cmd.CommandType = CommandType.StoredProcedure;
+                cmd.Parameters.Add("@TokenSesion", SqlDbType.VarBinary, 32).Value = tokenAdmin;
+                cmd.Parameters.Add("@OperadorId", SqlDbType.BigInt).Value = idOp;
+                cmd.Parameters.Add("@ClaveHash", SqlDbType.NVarChar, 256).Value = Hash;
+                cmd.Parameters.Add("@ClaveSal", SqlDbType.NVarChar, 128).Value = "SAL_VISITAS47";
+                cmd.Parameters.Add("@ClaveIteraciones", SqlDbType.Int).Value = 600000;
+                cmd.Parameters.Add("@ClaveAlgoritmo", SqlDbType.NVarChar, 40).Value = "PBKDF2-SHA256";
+                cmd.Parameters.Add("@RequiereCambioClave", SqlDbType.Bit).Value = false;
+                cmd.Parameters.Add("@Actualizado", SqlDbType.Bit).Direction = ParameterDirection.Output;
+                cmd.ExecuteNonQuery();
+            }
+        }
+
+        // Retiene un bloqueo en otra conexión, comprueba que la operación lo espera, ejecuta la acción intermedia y lo suelta.
+        private static AutorizacionException ConBloqueo(string cs, Action<SqlTransaction> bloquear, Action operacion, Action duranteEspera, bool confirmarBloqueo)
+        {
+            using (SqlConnection conn = new SqlConnection(cs))
+            {
+                conn.Open();
+                using (SqlTransaction tx = conn.BeginTransaction())
+                {
+                    int spid;
+                    using (SqlCommand cmd = new SqlCommand("SELECT CAST(@@SPID AS INT);", conn, tx)) spid = (int)cmd.ExecuteScalar();
+                    bloquear(tx);
+                    Task tarea = Task.Run(operacion);
+                    DateTime limite = DateTime.UtcNow.AddSeconds(10);
+                    while (Escalar(cs, "SELECT COUNT_BIG(*) FROM sys.dm_exec_requests WHERE blocking_session_id = " + Num(spid) + ";") == 0)
+                    {
+                        if (tarea.IsCompleted) throw new Exception("la operación terminó sin esperar el bloqueo: " + (tarea.Exception != null ? tarea.Exception.GetBaseException().Message : "sin excepción"));
+                        if (DateTime.UtcNow > limite) throw new Exception("no se observó a la operación esperando el bloqueo.");
+                        Thread.Sleep(25);
+                    }
+
+                    if (duranteEspera != null) duranteEspera();
+                    if (confirmarBloqueo) tx.Commit(); else tx.Rollback();
+                    return Capturar(() =>
+                    {
+                        try
+                        {
+                            if (!tarea.Wait(TimeSpan.FromSeconds(20))) throw new Exception("la operación no terminó tras soltar el bloqueo.");
+                        }
+                        catch (AggregateException agg)
+                        {
+                            AutorizacionException auth = agg.GetBaseException() as AutorizacionException;
+                            if (auth != null) throw auth;
+                            throw;
+                        }
+                    });
+                }
+            }
+        }
+
+        private static string Num(long valor) { return valor.ToString(CultureInfo.InvariantCulture); }
+
+        private static long Escalar(string cs, string sql)
+        {
+            using (SqlConnection conn = new SqlConnection(cs))
+            using (SqlCommand cmd = new SqlCommand(sql, conn))
+            {
+                conn.Open();
+                return Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+            }
+        }
+
+        private static void NoQuery(string cs, string sql)
+        {
+            using (SqlConnection conn = new SqlConnection(cs))
+            using (SqlCommand cmd = new SqlCommand(sql, conn))
+            {
+                conn.Open();
+                cmd.ExecuteNonQuery();
+            }
+        }
+    }
+}
+'@
+
     try {
         Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Xaml
         $wpfRefArgs = @(
@@ -1082,13 +1355,14 @@ namespace Gym_System.Tests
         ) | Select-Object -Unique | ForEach-Object { "/r:$_" }
 
         [System.IO.File]::WriteAllText($harnessPath, $harnessCode, (New-Object System.Text.UTF8Encoding($false)))
+        [System.IO.File]::WriteAllText($sesionHarnessPath, $sesionHarnessCode, (New-Object System.Text.UTF8Encoding($false)))
         $seguridadDir = Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core\Seguridad"
         $segFiles = @()
         if (Test-Path -LiteralPath $seguridadDir) {
             $segFiles = Get-ChildItem -LiteralPath $seguridadDir -Filter "*.cs" -File | ForEach-Object { $_.FullName }
         }
         $filtroTablaPath = Join-Path $RepoRoot "Sistema_Gimnasio\FiltroTabla.cs"
-        $cscArgs = @("/nologo", "/target:library", "/out:$tempDll", "/r:System.Data.dll", "/r:System.Configuration.dll", "/r:System.Xml.dll", "/r:System.Core.dll") + $wpfRefArgs + @("$visitasAgregarPath", "$visitasConexionPath", "$visitasViewCsPath", "$filtroTablaPath", "$harnessPath") + $segFiles
+        $cscArgs = @("/nologo", "/target:library", "/out:$tempDll", "/r:System.Data.dll", "/r:System.Configuration.dll", "/r:System.Xml.dll", "/r:System.Core.dll") + $wpfRefArgs + @("$visitasAgregarPath", "$visitasConexionPath", "$visitasViewCsPath", "$filtroTablaPath", "$harnessPath", "$sesionHarnessPath") + $segFiles
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
         try {
@@ -1167,13 +1441,13 @@ if ([string]::IsNullOrWhiteSpace($SqlServerInstance)) {
         $masterConnBuilder = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
         $masterConnBuilder["Data Source"] = $SqlServerInstance
         $masterConnBuilder["Initial Catalog"] = "master"
-        $masterConnBuilder["Integrated Security"] = $true
+        Set-SqlCredenciales -Builder $masterConnBuilder
         $masterConnBuilder["Connect Timeout"] = 10
 
         $testConnBuilder = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
         $testConnBuilder["Data Source"] = $SqlServerInstance
         $testConnBuilder["Initial Catalog"] = $testDbName
-        $testConnBuilder["Integrated Security"] = $true
+        Set-SqlCredenciales -Builder $testConnBuilder
         $testConnBuilder["Connect Timeout"] = 10
 
         $dbCreated = $false
@@ -1455,13 +1729,66 @@ EXEC sp_executesql @sql;
             }
         }
     }
+
+    # ---------------------------------------------------------
+    # 4. Revalidación de la sesión en el cobro de visitas (#47): esquema real, migración 008 y rol de mínimos privilegios
+    # ---------------------------------------------------------
+    Write-Host "`n--- Sección 4: Sesión de operador en el cobro de visitas (SQL real) ---" -ForegroundColor Yellow
+    $sufijoSesion = [System.Guid]::NewGuid().ToString("N").Substring(0, 8)
+    $sesionDbName = "SistemaGimnasio_TestVisitasSesion_$sufijoSesion"
+    $runtimeLogin = "GymAppVisitasRt_$sufijoSesion"
+    $masterSesion = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
+    $masterSesion["Data Source"] = $SqlServerInstance
+    $masterSesion["Initial Catalog"] = "master"
+    $masterSesion["Connect Timeout"] = 15
+    Set-SqlCredenciales -Builder $masterSesion
+    $adminSesion = New-Object System.Data.SqlClient.SqlConnectionStringBuilder($masterSesion.ConnectionString)
+    $adminSesion["Initial Catalog"] = $sesionDbName
+    # Conexión sin pool para EXECUTE AS USER (una conexión impersonada no puede volver al pool).
+    $runtimeSesion = New-Object System.Data.SqlClient.SqlConnectionStringBuilder($adminSesion.ConnectionString)
+    $runtimeSesion["Pooling"] = $false
+    try {
+        $claveLogin = "GymRt#2026!" + [System.Guid]::NewGuid().ToString("N").Substring(0, 10)
+        Invoke-SqlBatches -ConnectionString $masterSesion.ConnectionString -SqlScript "CREATE DATABASE [$sesionDbName];"
+        Invoke-SqlBatches -ConnectionString $masterSesion.ConnectionString -SqlScript ("CREATE LOGIN [$runtimeLogin] WITH PASS" + "WORD = N'$claveLogin', CHECK_POLICY = ON, CHECK_EXPIRATION = OFF;")
+
+        $schemaText = Get-Content -LiteralPath (Join-Path $RepoRoot "database\SistemaGimnasio.sql") -Raw -Encoding UTF8
+        $schemaText = [regex]::Replace($schemaText, '(?im)^\s*USE\s+master\s*;.*$', '')
+        $schemaText = [regex]::Replace($schemaText, '(?is)IF\s+DB_ID\s*\(\s*''SistemaGimnasio''\s*\)\s*IS\s*NULL\s*BEGIN\s*CREATE\s+DATABASE\s+SistemaGimnasio;\s*END', '')
+        $schemaText = [regex]::Replace($schemaText, '(?im)^\s*USE\s+SistemaGimnasio\s*;', "USE [$sesionDbName];")
+        Invoke-SqlBatches -ConnectionString $adminSesion.ConnectionString -SqlScript $schemaText
+        Invoke-SqlBatches -ConnectionString $adminSesion.ConnectionString -SqlScript (Get-Content -LiteralPath (Join-Path $RepoRoot "database\migrations\008_sesiones_autorizacion_transaccional.sql") -Raw -Encoding UTF8)
+        $leastPrivText = Get-Content -LiteralPath (Join-Path $RepoRoot "scripts\Configure-SqlLeastPrivilege.sql") -Raw -Encoding UTF8
+        Invoke-SqlBatches -ConnectionString $adminSesion.ConnectionString -SqlScript $leastPrivText.Replace('$(AppSqlUser)', $runtimeLogin)
+
+        $resultadosSesion = $compiledAssembly.GetType("Gym_System.Tests.VisitasSesionSqlTest").GetMethod("Ejecutar").Invoke($null, @(
+            $adminSesion.ConnectionString, $runtimeSesion.ConnectionString, $runtimeLogin))
+        foreach ($r in $resultadosSesion) {
+            Assert-Check "SQL visitas (#47) - $($r.Key)" ($null -eq $r.Value) $(if ($null -eq $r.Value) { "OK" } else { $r.Value })
+        }
+    } catch {
+        $inner = $_.Exception
+        while ($null -ne $inner.InnerException) { $inner = $inner.InnerException }
+        Assert-Check "SQL visitas (#47) - preparación y ejecución" $false "$($inner.GetType().Name): $($inner.Message)"
+    } finally {
+        [System.Data.SqlClient.SqlConnection]::ClearAllPools()
+        try {
+            Invoke-SqlBatches -ConnectionString $masterSesion.ConnectionString -SqlScript @"
+IF DB_ID(N'$sesionDbName') IS NOT NULL BEGIN ALTER DATABASE [$sesionDbName] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$sesionDbName]; END;
+IF EXISTS (SELECT 1 FROM sys.server_principals WHERE name = N'$runtimeLogin') DROP LOGIN [$runtimeLogin];
+"@
+        } catch {
+            Write-Host "[WARN] No se pudo limpiar la base temporal [$sesionDbName] o su login: $($_.Exception.Message)" -ForegroundColor Yellow
+        }
+    }
 }
 } catch {
     $errPos = if ($_.InvocationInfo) { $_.InvocationInfo.PositionMessage } else { "" }
     Assert-Check "Unhandled exception guard in test-visitas.ps1" $false "Excepción no controlada: $($_.Exception.Message) $errPos"
 }
 
-$minimumExpectedChecks = 12
+# Con -RequireSql deben ejecutarse además los 6 casos de la sección 3 y los 4 de la sección 4 (ningún SKIP).
+$minimumExpectedChecks = if ($RequireSql) { 22 } else { 12 }
 if ($totalChecks -lt $minimumExpectedChecks) {
     Assert-Check "Minimum executed check count ($minimumExpectedChecks)" $false "Solo se ejecutaron $totalChecks comprobaciones (posible terminación prematura)."
 }

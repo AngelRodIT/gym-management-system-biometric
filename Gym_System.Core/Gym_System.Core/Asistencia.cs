@@ -568,6 +568,10 @@ namespace Gym_System.Core
         public DateTime? FechaUtcDeclarada { get; set; }
         public DateTime? InicioCaidaUtc { get; set; }
         public DateTime? FinCaidaUtc { get; set; }
+
+        /// <summary>Generación de la sesión que autorizó la solicitud, para revalidar antes de escribir/confirmar (#68).</summary>
+        public long GeneracionSesion { get; set; }
+        public bool VerificarSesionContinua { get; set; }
     }
 
     internal interface IRepositorioAsistencia
@@ -611,6 +615,15 @@ namespace Gym_System.Core
             get { return planificadorRechazoHuella; }
             set { planificadorRechazoHuella = value ?? (tarea => Task.Run(tarea)); }
         }
+
+        /// <summary>Seam de pruebas: se invoca justo después de escribir en la transacción y antes de entrar al bloqueo de confirmación.</summary>
+        internal Action AntesDeValidacionFinal { get; set; }
+
+        /// <summary>Seam de pruebas: se invoca dentro del bloqueo de confirmación de sesión justo antes de <c>tx.Commit()</c>.</summary>
+        internal Action AntesDeConfirmarEnBloqueo { get; set; }
+
+        /// <summary>Seam de pruebas: notifica cada interbloqueo SQL (1205) antes del reintento.</summary>
+        internal Action<SqlException> AlDetectarInterbloqueo { get; set; }
 
         public Asistencia_conexion()
         {
@@ -663,6 +676,7 @@ namespace Gym_System.Core
                 catch (SqlException ex) when (ex.Number == SqlErrorInterbloqueo && intento < MaxReintentosInterbloqueo)
                 {
                     // Víctima de interbloqueo: la transacción ya se revirtió; se reintenta completa.
+                    AlDetectarInterbloqueo?.Invoke(ex);
                 }
             }
         }
@@ -670,6 +684,10 @@ namespace Gym_System.Core
         private ResultadoAcceso EvaluarYRegistrarUnaVez(SolicitudAsistencia solicitud)
         {
             bool esContingencia = string.Equals(solicitud.Origen, OrigenAsistencia.Contingencia, StringComparison.Ordinal);
+            bool esManual = string.Equals(solicitud.Origen, OrigenAsistencia.Manual, StringComparison.Ordinal);
+            PermisoOperacion permiso = esContingencia
+                ? PermisoOperacion.CargarAsistenciaContingencia
+                : (esManual ? PermisoOperacion.RegistrarAsistenciaManual : PermisoOperacion.OperarAcceso);
 
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
@@ -681,8 +699,42 @@ namespace Gym_System.Core
 
                 using (SqlTransaction tx = conn.BeginTransaction(IsolationLevel.ReadCommitted))
                 {
+                    Action revertirSeguro = () => { try { tx.Rollback(); } catch { } };
                     try
                     {
+                        // Orden canónico de bloqueo en todo el sistema: Operadores -> SesionesOperador -> Miembros -> Asistencias.
+                        // Así asistencia en vivo, contingencia (Core o SQL directo), cobros y administración de operadores
+                        // bloquean siempre en el mismo orden sin producir interbloqueo (1205).
+                        if (solicitud.VerificarSesionContinua)
+                        {
+                            Autorizacion.ExigirSesionContinuaVigente(solicitud.Operador, solicitud.GeneracionSesion, permiso, revertirSeguro);
+                        }
+
+                        if (!esContingencia && solicitud.VerificarSesionContinua)
+                        {
+                            Autorizacion.VerificarSesionServidorEnTransaccion(
+                                conn,
+                                tx,
+                                solicitud.Operador,
+                                permiso,
+                                solicitud.GeneracionSesion,
+                                renovarEnServidor: esManual,
+                                alRevertirAntesDeCerrar: revertirSeguro);
+                        }
+                        else if (esContingencia && solicitud.Operador != null && solicitud.Operador.TieneSesionServidor)
+                        {
+                            Autorizacion.VerificarSesionServidorEnTransaccion(
+                                conn,
+                                tx,
+                                solicitud.Operador,
+                                permiso,
+                                solicitud.GeneracionSesion,
+                                renovarEnServidor: false,
+                                alRevertirAntesDeCerrar: revertirSeguro,
+                                cerrarSesionSiRechazada: false,
+                                mensajeContingencia: true);
+                        }
+
                         DateTime ahoraServidorLocal;
                         DateTime ahoraUtc;
                         DatosSocioAcceso datos = LeerSocioBloqueado(conn, tx, solicitud.IdMiembro, out ahoraServidorLocal, out ahoraUtc);
@@ -691,17 +743,42 @@ namespace Gym_System.Core
                             ? RegistrarContingencia(conn, tx, solicitud, datos, ahoraUtc)
                             : RegistrarEnVivo(conn, tx, solicitud, datos, ahoraServidorLocal, ahoraUtc);
 
-                        tx.Commit();
+                        if (solicitud.VerificarSesionContinua)
+                        {
+                            AntesDeValidacionFinal?.Invoke();
+                            Autorizacion.ConfirmarConSesionContinuaVigente(
+                                solicitud.Operador,
+                                solicitud.GeneracionSesion,
+                                permiso,
+                                () =>
+                                {
+                                    AntesDeConfirmarEnBloqueo?.Invoke();
+                                    tx.Commit();
+                                },
+                                revertirSeguro);
+                        }
+                        else
+                        {
+                            tx.Commit();
+                        }
+
                         resultadoConfirmado = resultado;
                         ahoraUtcConfirmado = ahoraUtc;
                     }
                     catch (SqlException ex) when (ex.Number == 50097 || ex.Number == 50078)
                     {
-                        // El servidor no reconoce una sesión de administrador vigente para este puesto.
+                        // El servidor no reconoce una sesión vigente (cerrada, revocada, cuenta inactiva o cambio de clave pendiente).
                         try { tx.Rollback(); } catch { }
+                        if (!esContingencia && ex.Number == 50097 && solicitud.VerificarSesionContinua)
+                        {
+                            Autorizacion.CerrarSiSigueMismaSesion(solicitud.Operador, solicitud.GeneracionSesion, SesionOperador.MotivoFinServidor);
+                        }
+
                         throw new AutorizacionException(
-                            ex.Message + " Cierra sesión y vuelve a entrar con una cuenta de administración.",
-                            PermisoOperacion.CargarAsistenciaContingencia,
+                            esContingencia
+                                ? ex.Message + " Cierra sesión y vuelve a entrar con una cuenta de administración."
+                                : (ex.Number == 50097 ? SesionOperador.MotivoFinServidor : ex.Message),
+                            permiso,
                             solicitud.Operador != null ? solicitud.Operador.Rol : string.Empty,
                             solicitud.Operador != null ? solicitud.Operador.Usuario : string.Empty);
                     }
@@ -1421,8 +1498,9 @@ namespace Gym_System.Core
             ValidarIdMiembro(idMiembro);
 
             OperadorAutenticado operador;
+            long generacionSesion;
             ResultadoAcceso noDisponible;
-            if (!TryExigir(PermisoOperacion.OperarAcceso, "Registrar acceso por huella", idMiembro, OrigenAsistencia.Huella, out operador, out noDisponible, false))
+            if (!TryExigir(PermisoOperacion.OperarAcceso, "Registrar acceso por huella", idMiembro, OrigenAsistencia.Huella, out operador, out generacionSesion, out noDisponible, false))
             {
                 return noDisponible;
             }
@@ -1434,7 +1512,9 @@ namespace Gym_System.Core
                 Operador = operador,
                 Motivo = null,
                 VentanaSegundos = (int)_ventana.TotalSeconds,
-                ZonaHoraria = _zonaHoraria
+                ZonaHoraria = _zonaHoraria,
+                GeneracionSesion = generacionSesion,
+                VerificarSesionContinua = true
             });
         }
 
@@ -1447,8 +1527,9 @@ namespace Gym_System.Core
             ValidarIdMiembro(idMiembro);
 
             OperadorAutenticado operador;
+            long generacionSesion;
             ResultadoAcceso noDisponible;
-            if (!TryExigir(PermisoOperacion.RegistrarAsistenciaManual, "Registrar entrada manual", idMiembro, OrigenAsistencia.Manual, out operador, out noDisponible))
+            if (!TryExigir(PermisoOperacion.RegistrarAsistenciaManual, "Registrar entrada manual", idMiembro, OrigenAsistencia.Manual, out operador, out generacionSesion, out noDisponible))
             {
                 return noDisponible;
             }
@@ -1462,7 +1543,9 @@ namespace Gym_System.Core
                 Operador = operador,
                 Motivo = motivoLimpio,
                 VentanaSegundos = (int)_ventana.TotalSeconds,
-                ZonaHoraria = _zonaHoraria
+                ZonaHoraria = _zonaHoraria,
+                GeneracionSesion = generacionSesion,
+                VerificarSesionContinua = true
             });
         }
 
@@ -1492,8 +1575,9 @@ namespace Gym_System.Core
             ValidarIdMiembro(idMiembro);
 
             OperadorAutenticado operador;
+            long generacionSesion;
             ResultadoAcceso noDisponible;
-            if (!TryExigir(PermisoOperacion.CargarAsistenciaContingencia, "Cargar hoja de contingencia de asistencia", idMiembro, OrigenAsistencia.Contingencia, out operador, out noDisponible))
+            if (!TryExigir(PermisoOperacion.CargarAsistenciaContingencia, "Cargar hoja de contingencia de asistencia", idMiembro, OrigenAsistencia.Contingencia, out operador, out generacionSesion, out noDisponible))
             {
                 return noDisponible;
             }
@@ -1529,7 +1613,9 @@ namespace Gym_System.Core
                 FinCaida = fin,
                 FechaUtcDeclarada = declaradaUtc,
                 InicioCaidaUtc = inicioUtc,
-                FinCaidaUtc = finUtc
+                FinCaidaUtc = finUtc,
+                GeneracionSesion = generacionSesion,
+                VerificarSesionContinua = true
             });
         }
 
@@ -1628,10 +1714,12 @@ namespace Gym_System.Core
             long idMiembro,
             string origen,
             out OperadorAutenticado operador,
+            out long generacionSesion,
             out ResultadoAcceso noDisponible,
             bool renovarSesion = true)
         {
             operador = null;
+            generacionSesion = 0;
             noDisponible = null;
             try
             {
@@ -1639,6 +1727,11 @@ namespace Gym_System.Core
                 operador = renovarSesion
                     ? Autorizacion.Exigir(permiso, contexto)
                     : Autorizacion.ValidarSinRenovar(permiso, contexto);
+                generacionSesion = SesionOperador.ObtenerGeneracionSiCoincide(operador);
+                if (generacionSesion <= 0)
+                {
+                    Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, permiso);
+                }
                 return true;
             }
             catch (AutorizacionException)

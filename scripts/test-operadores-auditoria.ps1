@@ -17,6 +17,7 @@ if ([string]::IsNullOrWhiteSpace($RepoRoot)) {
 $RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path
 
 $ErrorActionPreference = "Continue"
+$passedChecks = 0
 $failedChecks = 0
 
 Write-Host "=================================================================" -ForegroundColor Cyan
@@ -31,6 +32,7 @@ function Assert-Check {
         [string]$Message
     )
     if ($Success) {
+        $script:passedChecks++
         Write-Host "[PASS] $($Name): $Message" -ForegroundColor Green
     } else {
         Write-Host "[FAIL] $($Name): $Message" -ForegroundColor Red
@@ -41,6 +43,7 @@ function Assert-Check {
 # ---------------------------------------------------------
 # 1. Validación estática de SQL, migración 002, privilegios mínimos y guardrails
 # ---------------------------------------------------------
+try {
 Write-Host "`n--- Sección 1: Migración 002, Esquema SQL, Mínimos Privilegios y Guardrails ---" -ForegroundColor Yellow
 
 $schemaPath = Join-Path $RepoRoot "database\SistemaGimnasio.sql"
@@ -1544,12 +1547,17 @@ if ([string]::IsNullOrWhiteSpace($SqlServerInstance)) {
         $masterConnBuilder["Initial Catalog"] = "master"
         $masterConnBuilder["Integrated Security"] = $true
         $masterConnBuilder["Connect Timeout"] = 10
+        $masterConnBuilder["TrustServerCertificate"] = $true
 
         $testConnBuilder = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
         $testConnBuilder["Data Source"] = $SqlServerInstance
         $testConnBuilder["Initial Catalog"] = $testDbName
         $testConnBuilder["Integrated Security"] = $true
         $testConnBuilder["Connect Timeout"] = 10
+        $testConnBuilder["TrustServerCertificate"] = $true
+
+        $impersonatedConnBuilder = New-Object System.Data.SqlClient.SqlConnectionStringBuilder($testConnBuilder.ConnectionString)
+        $impersonatedConnBuilder["Pooling"] = $false
 
         $runtimeConnBuilder = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
         $runtimeConnBuilder["Data Source"] = $SqlServerInstance
@@ -1558,14 +1566,21 @@ if ([string]::IsNullOrWhiteSpace($SqlServerInstance)) {
         $runtimeConnBuilder["User ID"] = $runtimeLogin
         $runtimeConnBuilder["Password"] = $runtimePassword
         $runtimeConnBuilder["Connect Timeout"] = 10
+        $runtimeConnBuilder["TrustServerCertificate"] = $true
 
         $dbCreated = $false
         $loginCreated = $false
+        $isIntegratedOnly = $false
+        $seededOpId = 0L
 
         try {
             $masterConn = New-Object System.Data.SqlClient.SqlConnection($masterConnBuilder.ConnectionString)
             $masterConn.Open()
             try {
+                $cmdIntOnly = $masterConn.CreateCommand()
+                $cmdIntOnly.CommandText = "SELECT CAST(SERVERPROPERTY('IsIntegratedSecurityOnly') AS INT);"
+                $isIntegratedOnly = ([int]$cmdIntOnly.ExecuteScalar() -eq 1)
+
                 $cmdCreateDb = $masterConn.CreateCommand()
                 $cmdCreateDb.CommandText = "CREATE DATABASE [$testDbName];"
                 [void]$cmdCreateDb.ExecuteNonQuery()
@@ -1618,7 +1633,7 @@ VALUES (N'admin.mig.test', N'Admin Migracion', N'admin', N'HASH_MIG', N'SAL_MIG'
 
 CREATE TABLE dbo.AuditoriaOperaciones (
     id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY,
-    fechaUtc DATETIME2(0) NOT NULL,
+    fechaUtc DATETIME2(0) NOT NULL DEFAULT (SYSUTCDATETIME()),
     operadorId BIGINT NULL,
     operadorUsuario NVARCHAR(50) NOT NULL,
     operadorRol NVARCHAR(20) NOT NULL,
@@ -1640,7 +1655,7 @@ VALUES
 CREATE TABLE dbo.AuditoriaArchivoTrimestral (
     id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY,
     trimestre CHAR(7) NOT NULL,
-    archivadoUtc DATETIME2(0) NOT NULL,
+    archivadoUtc DATETIME2(0) NOT NULL DEFAULT (SYSUTCDATETIME()),
     archivadoPorOperadorId BIGINT NOT NULL,
     totalEventosAlArchivar BIGINT NOT NULL,
     observacion NVARCHAR(300) NULL,
@@ -1670,6 +1685,14 @@ VALUES ('2026-Q2', '2026-06-30 23:00:00', 1, 2, N'Revision previa');
                 Assert-Check "SQL aislado (Issue #30 #3): Migración 002 sin Msg 207 e idempotente rellena hastaAuditoriaId previo" ($backfilledHastaId -eq 2) `
                     $(if ($backfilledHastaId -eq 2) { "hastaAuditoriaId rellenado correctamente a 2 (MAX id con fechaUtc <= archivadoUtc) sin desmarcar revisiones previas" } else { "Se esperaba hastaAuditoriaId=2 y se obtuvo $backfilledHastaId" })
 
+                $cmdSeedOp = $setupConn.CreateCommand()
+                $cmdSeedOp.CommandText = @"
+INSERT INTO dbo.Operadores (usuario, nombreCompleto, rol, claveHash, claveSal, claveIteraciones, claveAlgoritmo)
+OUTPUT INSERTED.id
+VALUES (N'admin.sql.test', N'Admin SQL Test', N'admin', N'HASH_TEST', N'SAL_TEST', 600000, N'PBKDF2-SHA256');
+"@
+                $seededOpId = [long]$cmdSeedOp.ExecuteScalar()
+
                 $leastPrivRendered = $leastPrivText.Replace('$(AppSqlUser)', $runtimeLogin)
                 $lpBatches = [System.Text.RegularExpressions.Regex]::Split($leastPrivRendered, '(?im)^\s*GO\s*$')
                 foreach ($batch in $lpBatches) {
@@ -1684,23 +1707,41 @@ VALUES ('2026-Q2', '2026-06-30 23:00:00', 1, 2, N'Revision previa');
                 $setupConn.Dispose()
             }
 
-            # Conectar con el login dedicado (rl_GymAppRuntime) y comprobar SELECT/INSERT/UPDATE y DENYs
-            $rtConn = New-Object System.Data.SqlClient.SqlConnection($runtimeConnBuilder.ConnectionString)
-            $rtConn.Open()
-            try {
-                $cmdCheck = $rtConn.CreateCommand()
-                $cmdCheck.CommandText = @"
+            # Conectar con el login dedicado (rl_GymAppRuntime) o EXECUTE AS USER en LocalDB (Windows-only)
+            $modoAuthRt = if ($isIntegratedOnly) { "EXECUTE AS USER [$runtimeLogin] (LocalDB)" } else { "login SQL [$runtimeLogin]" }
+            $invokeRuntimeScalar = {
+                param([string]$sqlRt)
+                if (-not $isIntegratedOnly) {
+                    $c = New-Object System.Data.SqlClient.SqlConnection($runtimeConnBuilder.ConnectionString)
+                    $c.Open()
+                    try {
+                        $cmd = $c.CreateCommand()
+                        $cmd.CommandText = $sqlRt
+                        return $cmd.ExecuteScalar()
+                    } finally {
+                        $c.Close()
+                        $c.Dispose()
+                    }
+                } else {
+                    $c = New-Object System.Data.SqlClient.SqlConnection($impersonatedConnBuilder.ConnectionString)
+                    $c.Open()
+                    try {
+                        $cmd = $c.CreateCommand()
+                        $cmd.CommandText = "EXECUTE AS USER = N'$runtimeLogin';`n$sqlRt`nREVERT;"
+                        return $cmd.ExecuteScalar()
+                    } finally {
+                        $c.Close()
+                        $c.Dispose()
+                    }
+                }
+            }
+
+            $allowedSql = @"
 SET NOCOUNT ON;
-IF OBJECT_ID(N'dbo.Operadores', N'U') IS NULL
-    OR OBJECT_ID(N'dbo.AuditoriaOperaciones', N'U') IS NULL
+IF OBJECT_ID(N'dbo.AuditoriaOperaciones', N'U') IS NULL
     OR OBJECT_ID(N'dbo.AuditoriaArchivoTrimestral', N'U') IS NULL
     OR OBJECT_ID(N'dbo.ExcepcionesAcceso', N'U') IS NULL
     THROW 50001, N'OBJECT_ID devolvió NULL para el login de runtime.', 1;
-
-INSERT INTO dbo.Operadores (usuario, nombreCompleto, rol, claveHash, claveSal, claveIteraciones, claveAlgoritmo)
-VALUES (N'admin.sql.test', N'Admin SQL Test', N'admin', N'HASH_TEST', N'SAL_TEST', 600000, N'PBKDF2-SHA256');
-DECLARE @OpId BIGINT = SCOPE_IDENTITY();
-UPDATE dbo.Operadores SET ultimoAccesoUtc = SYSUTCDATETIME() WHERE id = @OpId;
 
 INSERT INTO dbo.Membresias (nombre, duracion, precio, unidadDuracion)
 VALUES (N'Plan Runtime', 1, 500.00, N'Meses');
@@ -1715,42 +1756,43 @@ UPDATE dbo.Miembros SET edad = 31 WHERE id = @MiemId;
 INSERT INTO dbo.Pagos (IdMembresia, Fecha, Monto) VALUES (@MemId, GETDATE(), 550.00);
 INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visita Runtime', GETDATE(), 60.00);
 INSERT INTO dbo.ExcepcionesAcceso (miembroId, socioReferencia, decision, motivo, operadorId, operadorUsuario)
-VALUES (@MiemId, N'Ref', N'PERMITIDO', N'Motivo valido prueba', @OpId, N'admin.sql.test');
+VALUES (@MiemId, N'Ref', N'PERMITIDO', N'Motivo valido prueba', $seededOpId, N'admin.sql.test');
 INSERT INTO dbo.AuditoriaOperaciones (operadorId, operadorUsuario, operadorRol, categoria, operacion, resultado, trimestre)
-VALUES (@OpId, N'admin.sql.test', N'admin', N'COBRO', N'COBRO_PLAN', N'EXITOSO', '2026-Q3');
+VALUES ($seededOpId, N'admin.sql.test', N'admin', N'COBRO', N'COBRO_PLAN', N'EXITOSO', '2026-Q3');
 DECLARE @AudId BIGINT = SCOPE_IDENTITY();
 INSERT INTO dbo.AuditoriaArchivoTrimestral (trimestre, archivadoPorOperadorId, hastaAuditoriaId, totalEventosAlArchivar)
-VALUES ('2026-Q3', @OpId, @AudId, 1);
+VALUES ('2026-Q3', $seededOpId, @AudId, 1);
 
 DELETE FROM dbo.Miembros WHERE id = @MiemId;
-SELECT COUNT(*) FROM dbo.Operadores WHERE usuario = N'admin.sql.test';
+SELECT COUNT(*) FROM dbo.AuditoriaOperaciones WHERE id = @AudId;
 "@
-                $opsCount = [int]$cmdCheck.ExecuteScalar()
-                Assert-Check "SQL aislado (Issue #30 #1): login rl_GymAppRuntime conecta y ejecuta SELECT/INSERT/UPDATE permitidos" ($opsCount -eq 1) `
-                    $(if ($opsCount -eq 1) { "Conexión con [$runtimeLogin] exitosa; SELECT/INSERT/UPDATE/DELETE permitidos funcionan" } else { "Conteo inesperado en dbo.Operadores: $opsCount" })
+            $audInsertedCount = [int](& $invokeRuntimeScalar $allowedSql)
+            Assert-Check "SQL aislado (Issue #30 #1): login rl_GymAppRuntime conecta y ejecuta SELECT/INSERT/UPDATE permitidos" ($audInsertedCount -eq 1) `
+                $(if ($audInsertedCount -eq 1) { "Verificado con $modoAuthRt; SELECT/INSERT/UPDATE/DELETE permitidos funcionan" } else { "Conteo inesperado en dbo.AuditoriaOperaciones: $audInsertedCount" })
 
-                $cmdDenies = $rtConn.CreateCommand()
-                $cmdDenies.CommandText = @"
+            $deniesSql = @"
 SET NOCOUNT ON;
 DECLARE @Denegados INT = 0;
 BEGIN TRY UPDATE dbo.AuditoriaOperaciones SET detalle = N'x'; END TRY BEGIN CATCH IF ERROR_NUMBER() = 229 SET @Denegados += 1; END CATCH;
 BEGIN TRY DELETE FROM dbo.AuditoriaOperaciones; END TRY BEGIN CATCH IF ERROR_NUMBER() = 229 SET @Denegados += 1; END CATCH;
 BEGIN TRY UPDATE dbo.AuditoriaArchivoTrimestral SET observacion = N'x'; END TRY BEGIN CATCH IF ERROR_NUMBER() = 229 SET @Denegados += 1; END CATCH;
 BEGIN TRY DELETE FROM dbo.AuditoriaArchivoTrimestral; END TRY BEGIN CATCH IF ERROR_NUMBER() = 229 SET @Denegados += 1; END CATCH;
+BEGIN TRY DECLARE @nOp INT = (SELECT COUNT(*) FROM dbo.Operadores); END TRY BEGIN CATCH IF ERROR_NUMBER() IN (229, 230) SET @Denegados += 1; END CATCH;
+BEGIN TRY INSERT INTO dbo.Operadores (usuario, nombreCompleto, rol, claveHash, claveSal) VALUES (N'hack.op', N'Hack', N'admin', N'H', N'S'); END TRY BEGIN CATCH IF ERROR_NUMBER() = 229 SET @Denegados += 1; END CATCH;
+BEGIN TRY UPDATE dbo.Operadores SET ultimoAccesoUtc = SYSUTCDATETIME() WHERE id = $seededOpId; END TRY BEGIN CATCH IF ERROR_NUMBER() = 229 SET @Denegados += 1; END CATCH;
 BEGIN TRY DELETE FROM dbo.Operadores; END TRY BEGIN CATCH IF ERROR_NUMBER() = 229 SET @Denegados += 1; END CATCH;
 BEGIN TRY DELETE FROM dbo.Membresias; END TRY BEGIN CATCH IF ERROR_NUMBER() = 229 SET @Denegados += 1; END CATCH;
 BEGIN TRY CREATE TABLE dbo.TablaNoPermitida (id INT); END TRY BEGIN CATCH IF ERROR_NUMBER() = 262 SET @Denegados += 1; END CATCH;
 SELECT @Denegados;
 "@
-                $denegadosCount = [int]$cmdDenies.ExecuteScalar()
-                Assert-Check "SQL aislado (Issue #30 #1): rl_GymAppRuntime bloquea UPDATE/DELETE en auditoría, DELETE en Operadores/Membresias y DDL" ($denegadosCount -eq 7) `
-                    $(if ($denegadosCount -eq 7) { "Los 7 intentos prohibidos fueron denegados por SQL Server (Msg 229/262)" } else { "Solo se denegaron $denegadosCount de 7 operaciones prohibidas" })
+            $denegadosCount = [int](& $invokeRuntimeScalar $deniesSql)
+            Assert-Check "SQL aislado (Issue #30 #1 + #39): rl_GymAppRuntime bloquea UPDATE/DELETE en auditoría, SELECT/INSERT/UPDATE/DELETE directos en Operadores, DELETE en Membresias y DDL" ($denegadosCount -eq 10) `
+                $(if ($denegadosCount -eq 10) { "Verificado con $modoAuthRt; los 10 intentos prohibidos fueron denegados por SQL Server (Msg 229/230/262)" } else { "Solo se denegaron $denegadosCount de 10 operaciones prohibidas" })
 
-                # SQL Test adicional (Issue #30 #4): validar corte por id con fechas desordenadas y exclusión de AUDITORIA_ARCHIVAR_TRIMESTRE
-                $cmdAudSql = $rtConn.CreateCommand()
-                $cmdAudSql.CommandText = @"
+            # SQL Test adicional (Issue #30 #4): validar corte por id con fechas desordenadas y exclusión de AUDITORIA_ARCHIVAR_TRIMESTRE
+            $audCutSql = @"
 SET NOCOUNT ON;
-DECLARE @OpId BIGINT = (SELECT TOP 1 id FROM dbo.Operadores WHERE usuario = N'admin.sql.test');
+DECLARE @OpId BIGINT = $seededOpId;
 
 INSERT INTO dbo.AuditoriaOperaciones (fechaUtc, operadorId, operadorUsuario, operadorRol, categoria, operacion, trimestre)
 VALUES
@@ -1783,13 +1825,9 @@ WHERE o.operacion <> N'AUDITORIA_ARCHIVAR_TRIMESTRE'
 
 SELECT CASE WHEN @Total = 2 AND @PendientesDespues = 0 THEN 1 ELSE 0 END;
 "@
-                $audSqlOk = ([int]$cmdAudSql.ExecuteScalar() -eq 1)
-                Assert-Check "SQL aislado (Issue #30 #4): corte trimestral por id maneja relojes desfasados y excluye evento de archivo de pendientes" $audSqlOk `
-                    $(if ($audSqlOk) { "2 cobros con ids/fechas desordenados archivados y 0 pendientes tras insertar AUDITORIA_ARCHIVAR_TRIMESTRE" } else { "Inconsistencia en corte trimestral SQL por id" })
-            } finally {
-                $rtConn.Close()
-                $rtConn.Dispose()
-            }
+            $audSqlOk = ([int](& $invokeRuntimeScalar $audCutSql) -eq 1)
+            Assert-Check "SQL aislado (Issue #30 #4): corte trimestral por id maneja relojes desfasados y excluye evento de archivo de pendientes" $audSqlOk `
+                $(if ($audSqlOk) { "Verificado con $modoAuthRt; 2 cobros con ids/fechas desordenados archivados y 0 pendientes tras insertar AUDITORIA_ARCHIVAR_TRIMESTRE" } else { "Inconsistencia en corte trimestral SQL por id" })
         } catch {
             Assert-Check "SQL aislado (Issue #30 #1): ejecución contra '$SqlServerInstance'" $false "Error: $($_.Exception.Message)"
         } finally {
@@ -1830,13 +1868,20 @@ SELECT CASE WHEN @Total = 2 AND @PendientesDespues = 0 THEN 1 ELSE 0 END;
     }
 }
 
+} catch {
+    $inner = $_.Exception
+    while ($null -ne $inner.InnerException) { $inner = $inner.InnerException }
+    Assert-Check "Excepción no controlada en test-operadores-auditoria.ps1" $false "$($inner.GetType().FullName): $($inner.Message)"
+}
+
+$totalChecks = $passedChecks + $failedChecks
 Write-Host "`n=================================================================" -ForegroundColor Cyan
-if ($failedChecks -eq 0) {
-    Write-Host " Validación Issue #10: TODAS LAS PRUEBAS PASARON (0 fallos)" -ForegroundColor Green
+if ($failedChecks -eq 0 -and $totalChecks -gt 0) {
+    Write-Host " Validación Issue #10: TODAS LAS PRUEBAS PASARON ($passedChecks/$totalChecks checks, 0 fallos)" -ForegroundColor Green
     Write-Host "=================================================================" -ForegroundColor Cyan
     exit 0
 } else {
-    Write-Host " Validación Issue #10: $failedChecks PRUEBA(S) FALLARON" -ForegroundColor Red
+    Write-Host " Validación Issue #10: $failedChecks PRUEBA(S) FALLARON ($passedChecks/$totalChecks checks)" -ForegroundColor Red
     Write-Host "=================================================================" -ForegroundColor Cyan
     exit 1
 }

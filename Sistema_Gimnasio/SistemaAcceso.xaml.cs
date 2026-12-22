@@ -1,5 +1,6 @@
 using BiometricApp;
 using Gym_System.Core;
+using Sistema_Gimnasio.Seguridad;
 using System;
 using System.Globalization;
 using System.Threading;
@@ -22,12 +23,25 @@ namespace Sistema_Gimnasio
 
         // Cada lectura (huella, manual o fallo de identificación) recibe un número; solo la última se publica.
         private readonly CoordinadorSolicitudesAcceso _coordinadorSolicitudes = new CoordinadorSolicitudesAcceso();
+        private readonly DespachadorLecturasAcceso _despachadorLecturas;
 
         public SistemaAcceso()
         {
             // Lanza AutorizacionException sin permiso; si SQL no responde al revalidar al operador,
             // la vista se abre en modo contingencia (DatosNoDisponibles) en lugar de propagar la excepción.
             DecisionAcceso aperturaNoDisponible = ServicioAsistencia.ComprobarAperturaVistaAcceso();
+            _despachadorLecturas = new DespachadorLecturasAcceso(
+                _coordinadorSolicitudes,
+                () => Dispatcher,
+                () => this.IsLoaded,
+                (solicitud, idMiembro) =>
+                {
+                    // La huella solo identifica al socio. Nombre, plan y vigencia de la caché biométrica pueden estar
+                    // desfasados: la decisión se toma con los datos vigentes de SQL en ServicioAsistencia.
+                    MostrarConsultando("Huella reconocida. Verificando vigencia…");
+                    EjecutarAccesoConSolicitud(solicitud, () => ObtenerServicioAsistencia().RegistrarPorHuella(idMiembro), idMiembro, OrigenAsistencia.Huella, null);
+                },
+                (solicitud, resultado) => MostrarDecision(resultado, mantener: false, solicitud: solicitud));
             InitializeComponent();
             ConfigurarBloqueContingencia();
             InicializarPanelRecepcion();
@@ -208,59 +222,17 @@ namespace Sistema_Gimnasio
 
         private void Verificador_HuellaVerificada(object sender, HuellaVerificadaEventArgs e)
         {
-            // Incremento atómico (Interlocked) en el hilo de captura ANTES de encolar en Dispatcher:
-            // cualquier resultado ya encolado de una persona anterior queda invalidado de inmediato.
-            long solicitud = _coordinadorSolicitudes.Iniciar();
-            if (Dispatcher == null || Dispatcher.HasShutdownStarted) return;
-
-            // La huella solo identifica al socio. Nombre, plan y vigencia de la caché biométrica pueden estar
-            // desfasados: la decisión se toma con los datos vigentes de SQL en ServicioAsistencia.
-            long idMiembro = e.IdMiembro;
-            Dispatcher.BeginInvoke((Action)(() =>
-            {
-                if (!this.IsLoaded) return;
-                _coordinadorSolicitudes.PublicarSiVigente(solicitud, () =>
-                {
-                    MostrarConsultando("Huella reconocida. Verificando vigencia…");
-                    EjecutarAccesoConSolicitud(solicitud, () => ObtenerServicioAsistencia().RegistrarPorHuella(idMiembro), idMiembro, OrigenAsistencia.Huella, null);
-                });
-            }));
+            _despachadorLecturas.Verificador_HuellaVerificada(sender, e);
         }
 
         private void Verificador_IdentificacionNoDisponible(object sender, string detalle)
         {
-            // Incremento atómico (Interlocked) en el hilo de captura ANTES de encolar en Dispatcher.
-            long solicitud = _coordinadorSolicitudes.Iniciar();
-            if (Dispatcher == null || Dispatcher.HasShutdownStarted) return;
-
-            // Caché biométrica vacía o invalidada y SQL caído: no se pudo ni identificar. Contingencia visible.
-            Dispatcher.BeginInvoke((Action)(() =>
-            {
-                if (!this.IsLoaded) return;
-                _coordinadorSolicitudes.PublicarSiVigente(solicitud, () =>
-                    MostrarDecision(
-                        ResultadoAcceso.NoDisponible(null, OrigenAsistencia.Huella, new InvalidOperationException(detalle ?? "Base de datos no disponible")),
-                        mantener: false,
-                        solicitud: solicitud));
-            }));
+            _despachadorLecturas.Verificador_IdentificacionNoDisponible(sender, detalle);
         }
 
         private void Verificador_LecturaNoIdentificada(object sender, string motivo)
         {
-            // Incremento atómico (Interlocked) en el hilo de captura ANTES de encolar nada en Dispatcher:
-            // un resultado de otra persona ya encolado en la UI se descarta al ejecutarse antes que esta invalidación.
-            long solicitud = _coordinadorSolicitudes.Iniciar();
-            if (Dispatcher == null || Dispatcher.HasShutdownStarted) return;
-
-            Dispatcher.BeginInvoke((Action)(() =>
-            {
-                if (!this.IsLoaded) return;
-                _coordinadorSolicitudes.PublicarSiVigente(solicitud, () =>
-                    MostrarDecision(
-                        new ResultadoAcceso { Decision = DecisionAcceso.CrearNoIdentificado(motivo), Origen = OrigenAsistencia.Huella },
-                        mantener: false,
-                        solicitud: solicitud));
-            }));
+            _despachadorLecturas.Verificador_LecturaNoIdentificada(sender, motivo);
         }
 
         private void btnRegistrarManual_Click(object sender, RoutedEventArgs e)

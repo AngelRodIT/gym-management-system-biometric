@@ -2509,6 +2509,11 @@ namespace Gym_System.Core
             OperadorAutenticado operador = Autorizacion.Exigir(
                 PermisoOperacion.CobrarPlan,
                 "Cobrar plan de membresía");
+            long generacionSesion = SesionOperador.ObtenerGeneracionSiCoincide(operador);
+            if (generacionSesion <= 0)
+            {
+                Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, PermisoOperacion.CobrarPlan);
+            }
 
             string referenciaEfectiva = referenciaOperacion == null
                 ? CobroReferencia.GenerarNueva()
@@ -2523,7 +2528,7 @@ namespace Gym_System.Core
                 medioPago,
                 planMostrado);
 
-            ResultadoRegistroPago resultado = RegistrarPagoIdempotenteInterno(solicitud, operador);
+            ResultadoRegistroPago resultado = RegistrarPagoIdempotenteInterno(solicitud, operador, generacionSesion);
             UltimoResultadoPago = resultado;
             return resultado.Exitoso;
         }
@@ -2536,22 +2541,28 @@ namespace Gym_System.Core
             OperadorAutenticado operador = Autorizacion.Exigir(
                 PermisoOperacion.CobrarPlan,
                 "Cobrar plan de membresía");
+            long generacionSesion = SesionOperador.ObtenerGeneracionSiCoincide(operador);
+            if (generacionSesion <= 0)
+            {
+                Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, PermisoOperacion.CobrarPlan);
+            }
 
             if (solicitud == null)
             {
                 throw new ArgumentNullException(nameof(solicitud));
             }
 
-            ResultadoRegistroPago resultado = RegistrarPagoIdempotenteInterno(solicitud, operador);
+            ResultadoRegistroPago resultado = RegistrarPagoIdempotenteInterno(solicitud, operador, generacionSesion);
             UltimoResultadoPago = resultado;
             return resultado;
         }
 
-        private ResultadoRegistroPago RegistrarPagoIdempotenteInterno(SolicitudCobro solicitud, OperadorAutenticado operador)
+        private ResultadoRegistroPago RegistrarPagoIdempotenteInterno(SolicitudCobro solicitud, OperadorAutenticado operador, long generacionSesion)
         {
             // Vincular la referencia al socio fuera de la transacción de pago (migración 007) para
             // que sobreviva a cualquier reversión/timeout e impida anulaciones cruzadas por otro socio.
-            AsegurarReferenciaEmitidaInterno(solicitud.IdMiembro, solicitud.ReferenciaOperacion, operador, exigirSocioExistente: false);
+            // La emisión valida la sesión en su propia transacción antes de insertar (#47).
+            AsegurarReferenciaEmitidaInterno(solicitud.IdMiembro, solicitud.ReferenciaOperacion, operador, generacionSesion, exigirSocioExistente: false);
 
             bool violacionUnicidad = false;
             SqlException excepcionUnicidad = null;
@@ -2561,8 +2572,20 @@ namespace Gym_System.Core
                 conn.Open();
                 using (SqlTransaction transaccion = conn.BeginTransaction())
                 {
+                    Action revertirSeguro = () => { try { transaccion.Rollback(); } catch { } };
                     try
                     {
+                        // 0. Revalidar la sesión dentro de la transacción en el orden canónico (Operadores -> SesionesOperador -> Miembros)
+                        Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, PermisoOperacion.CobrarPlan, revertirSeguro);
+                        Autorizacion.VerificarSesionServidorEnTransaccion(
+                            conn,
+                            transaccion,
+                            operador,
+                            PermisoOperacion.CobrarPlan,
+                            generacionSesion,
+                            renovarEnServidor: true,
+                            alRevertirAntesDeCerrar: revertirSeguro);
+
                         DateTime fechaOperacion = solicitud.FechaPago;
                         bool tieneEsquema005 = TieneEsquemaComprobantes(conn, transaccion);
 
@@ -2937,7 +2960,12 @@ namespace Gym_System.Core
 
                         Auditoria.RegistrarEnTransaccion(conn, transaccion, evento);
 
-                        transaccion.Commit();
+                        Autorizacion.ConfirmarConSesionContinuaVigente(
+                            operador,
+                            generacionSesion,
+                            PermisoOperacion.CobrarPlan,
+                            () => transaccion.Commit(),
+                            revertirSeguro);
 
                         PagoRegistrado pagoRegistrado = new PagoRegistrado
                         {
@@ -3064,6 +3092,11 @@ namespace Gym_System.Core
             OperadorAutenticado operador = Autorizacion.Exigir(
                 PermisoOperacion.CobrarPlan,
                 "Registrar referencia pendiente de cobro");
+            long generacionSesion = SesionOperador.ObtenerGeneracionSiCoincide(operador);
+            if (generacionSesion <= 0)
+            {
+                Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, PermisoOperacion.CobrarPlan);
+            }
 
             if (idMiembro <= 0)
             {
@@ -3076,14 +3109,20 @@ namespace Gym_System.Core
                 throw new InvalidOperationException("El registro de referencia requiere un operador autenticado válido.");
             }
 
-            AsegurarReferenciaEmitidaInterno(idMiembro, referencia, operador, exigirSocioExistente: true);
+            AsegurarReferenciaEmitidaInterno(idMiembro, referencia, operador, generacionSesion, exigirSocioExistente: true);
             return referencia;
         }
 
+        /// <summary>
+        /// Emite la referencia en una transacción propia (independiente de la del cobro) que revalida la sesión en el servidor
+        /// antes de insertar y confirma con la misma comprobación final que los cobros: una sesión revocada o cerrada no deja
+        /// filas en dbo.ReferenciasCobroEmitidas (#47). Si la referencia ya estaba emitida para el socio, no escribe nada.
+        /// </summary>
         private void AsegurarReferenciaEmitidaInterno(
             long idMiembro,
             string referencia,
             OperadorAutenticado operador,
+            long generacionSesion,
             bool exigirSocioExistente)
         {
             if (idMiembro <= 0 || string.IsNullOrWhiteSpace(referencia))
@@ -3107,41 +3146,71 @@ namespace Gym_System.Core
                 // Delegar siempre al procedimiento en servidor para comprobar dbo.Pagos ANTES que
                 // dbo.ReferenciasCobroEmitidas (#69 punto 2): así una emisión histórica contradictoria
                 // nunca bloquea el reintento legítimo del socio que realmente pagó.
-                try
+                using (SqlTransaction transaccion = conn.BeginTransaction())
                 {
-                    using (SqlCommand cmdProc = new SqlCommand("dbo.usp_ReferenciaCobro_Emitir", conn))
+                    Action revertirSeguro = () => { try { transaccion.Rollback(); } catch { } };
+                    try
                     {
-                        cmdProc.CommandType = CommandType.StoredProcedure;
-                        cmdProc.Parameters.Add("@ReferenciaOperacion", SqlDbType.NVarChar, 64).Value = referencia;
-                        cmdProc.Parameters.Add("@IdMiembro", SqlDbType.BigInt).Value = idMiembro;
-                        cmdProc.Parameters.Add("@OperadorId", SqlDbType.BigInt).Value = operador.Id;
-                        cmdProc.Parameters.Add("@OperadorUsuario", SqlDbType.NVarChar, 50).Value = operador.Usuario;
-                        cmdProc.Parameters.Add("@ExigirSocioExistente", SqlDbType.Bit).Value = exigirSocioExistente;
-                        SqlParameter pEstado = cmdProc.Parameters.Add("@Estado", SqlDbType.NVarChar, 30);
-                        pEstado.Direction = ParameterDirection.Output;
-                        cmdProc.ExecuteNonQuery();
+                        Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, PermisoOperacion.CobrarPlan, revertirSeguro);
+                        Autorizacion.VerificarSesionServidorEnTransaccion(
+                            conn,
+                            transaccion,
+                            operador,
+                            PermisoOperacion.CobrarPlan,
+                            generacionSesion,
+                            renovarEnServidor: true,
+                            alRevertirAntesDeCerrar: revertirSeguro);
+
+                        using (SqlCommand cmdProc = new SqlCommand("dbo.usp_ReferenciaCobro_Emitir", conn, transaccion))
+                        {
+                            cmdProc.CommandType = CommandType.StoredProcedure;
+                            cmdProc.Parameters.Add("@ReferenciaOperacion", SqlDbType.NVarChar, 64).Value = referencia;
+                            cmdProc.Parameters.Add("@IdMiembro", SqlDbType.BigInt).Value = idMiembro;
+                            cmdProc.Parameters.Add("@OperadorId", SqlDbType.BigInt).Value = operador.Id;
+                            cmdProc.Parameters.Add("@OperadorUsuario", SqlDbType.NVarChar, 50).Value = operador.Usuario;
+                            cmdProc.Parameters.Add("@ExigirSocioExistente", SqlDbType.Bit).Value = exigirSocioExistente;
+                            SqlParameter pEstado = cmdProc.Parameters.Add("@Estado", SqlDbType.NVarChar, 30);
+                            pEstado.Direction = ParameterDirection.Output;
+                            cmdProc.ExecuteNonQuery();
+                        }
+
+                        Autorizacion.ConfirmarConSesionContinuaVigente(
+                            operador,
+                            generacionSesion,
+                            PermisoOperacion.CobrarPlan,
+                            () => transaccion.Commit(),
+                            revertirSeguro);
                     }
-                }
-                catch (SqlException ex) when (ex.Number == 50075 || ex.Number == 50076)
-                {
-                    throw new ConflictoReferenciaOperacionException(referencia, ex.Message);
-                }
-                catch (SqlException ex) when (ex.Number == 50073 || ex.Number == 50074)
-                {
-                    throw new InvalidOperationException(ex.Message, ex);
-                }
-                catch (SqlException ex) when (ex.Number == 50072)
-                {
-                    throw new ArgumentException(ex.Message, ex);
-                }
-                catch (SqlException ex) when (EsErrorClaveDuplicada(ex))
-                {
-                    long? socioConcurrente = LeerSocioReferenciaEmitida(conn, null, referencia, conBloqueoActualizacion: false);
-                    if (socioConcurrente.HasValue && socioConcurrente.Value != idMiembro)
+                    catch (SqlException ex) when (ex.Number == 50075 || ex.Number == 50076)
                     {
-                        throw new ConflictoReferenciaOperacionException(
-                            referencia,
-                            "La referencia de operación pertenece a otro socio.");
+                        revertirSeguro();
+                        throw new ConflictoReferenciaOperacionException(referencia, ex.Message);
+                    }
+                    catch (SqlException ex) when (ex.Number == 50073 || ex.Number == 50074)
+                    {
+                        revertirSeguro();
+                        throw new InvalidOperationException(ex.Message, ex);
+                    }
+                    catch (SqlException ex) when (ex.Number == 50072)
+                    {
+                        revertirSeguro();
+                        throw new ArgumentException(ex.Message, ex);
+                    }
+                    catch (SqlException ex) when (EsErrorClaveDuplicada(ex))
+                    {
+                        revertirSeguro();
+                        long? socioConcurrente = LeerSocioReferenciaEmitida(conn, null, referencia, conBloqueoActualizacion: false);
+                        if (socioConcurrente.HasValue && socioConcurrente.Value != idMiembro)
+                        {
+                            throw new ConflictoReferenciaOperacionException(
+                                referencia,
+                                "La referencia de operación pertenece a otro socio.");
+                        }
+                    }
+                    catch
+                    {
+                        revertirSeguro();
+                        throw;
                     }
                 }
             }
@@ -3182,18 +3251,24 @@ namespace Gym_System.Core
         /// <summary>
         /// Anula definitivamente en el servidor la referencia de un cobro pendiente sin resolver
         /// (por ejemplo, el intento en efectivo se revirtió y el socio decide pagar con tarjeta o cancelar).
-        /// En una sola transacción: bloquea al socio (UPDLOCK, igual que RegistrarPago), busca el pago con
+        /// En una sola transacción: revalida la sesión en el servidor, bloquea al socio (UPDLOCK, igual que RegistrarPago), busca el pago con
         /// UPDLOCK + HOLDLOCK (lectura bloqueante también bajo READ_COMMITTED_SNAPSHOT, que espera a un cobro
         /// en curso con esa referencia e impide que se inserte después), valida titularidad (auditoría
         /// COBRO_PLAN si IdMiembro es NULL y dbo.ReferenciasCobroEmitidas si no hay pago), y solo si corresponde
         /// al socio inserta la fila en dbo.ReferenciasCobroAnuladas y la auditoría COBRO_ANULAR_REFERENCIA.
         /// Si el pago ya existe, no anula y devuelve el pago para mostrar su comprobante.
+        /// Como los cobros, solo confirma si la misma sesión sigue abierta y vigente al hacer COMMIT (#47).
         /// </summary>
         public ResultadoAnulacionReferencia AnularReferenciaPendiente(long idMiembro, string referenciaOperacion, string motivo)
         {
             OperadorAutenticado operador = Autorizacion.Exigir(
                 PermisoOperacion.CobrarPlan,
                 "Anular cobro pendiente");
+            long generacionSesion = SesionOperador.ObtenerGeneracionSiCoincide(operador);
+            if (generacionSesion <= 0)
+            {
+                Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, PermisoOperacion.CobrarPlan);
+            }
 
             if (idMiembro <= 0)
             {
@@ -3217,8 +3292,20 @@ namespace Gym_System.Core
                 conn.Open();
                 using (SqlTransaction transaccion = conn.BeginTransaction())
                 {
+                    Action revertirSeguro = () => { try { transaccion.Rollback(); } catch { } };
                     try
                     {
+                        // 0. Revalidar la sesión dentro de la transacción en el orden canónico (Operadores -> SesionesOperador -> Miembros)
+                        Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, PermisoOperacion.CobrarPlan, revertirSeguro);
+                        Autorizacion.VerificarSesionServidorEnTransaccion(
+                            conn,
+                            transaccion,
+                            operador,
+                            PermisoOperacion.CobrarPlan,
+                            generacionSesion,
+                            renovarEnServidor: true,
+                            alRevertirAntesDeCerrar: revertirSeguro);
+
                         if (!TieneEsquemaAnulaciones(conn, transaccion))
                         {
                             throw new InvalidOperationException(
@@ -3335,7 +3422,12 @@ namespace Gym_System.Core
                             return ResultadoAnulacionReferencia.Crear(EstadoAnulacionReferencia.YaRegistrado, referencia, null, pago);
                         }
 
-                        transaccion.Commit();
+                        Autorizacion.ConfirmarConSesionContinuaVigente(
+                            operador,
+                            generacionSesion,
+                            PermisoOperacion.CobrarPlan,
+                            () => transaccion.Commit(),
+                            revertirSeguro);
                         return ResultadoAnulacionReferencia.Crear(EstadoAnulacionReferencia.Anulada, referencia, idAnulacion, null);
                     }
                     catch (Exception)
@@ -3609,6 +3701,11 @@ namespace Gym_System.Core
                         }
                     }
                 }
+
+                for (int i = 0; i < lista.Count; i++)
+                {
+                    CompletarNombreOperadorComprobante(conn, lista[i]);
+                }
             }
 
             return lista;
@@ -3641,6 +3738,7 @@ namespace Gym_System.Core
                 string query = ConstruirSelectComprobante(true)
                     + " WHERE p.id = @IdPago AND p.MedioPago IS NOT NULL AND p.FolioComprobante IS NOT NULL";
 
+                ComprobanteInterno comprobante = null;
                 using (SqlCommand cmd = new SqlCommand(query, conn))
                 {
                     cmd.Parameters.Add("@IdPago", SqlDbType.BigInt).Value = idPago;
@@ -3648,13 +3746,14 @@ namespace Gym_System.Core
                     {
                         if (reader.Read())
                         {
-                            return MapearComprobanteInterno(reader, true);
+                            comprobante = MapearComprobanteInterno(reader, true);
                         }
                     }
                 }
-            }
 
-            return null;
+                CompletarNombreOperadorComprobante(conn, comprobante);
+                return comprobante;
+            }
         }
 
         /// <summary>
@@ -3681,6 +3780,7 @@ namespace Gym_System.Core
                 string query = ConstruirSelectComprobante(true)
                     + " WHERE p.ReferenciaOperacion = @ReferenciaOperacion AND p.MedioPago IS NOT NULL AND p.FolioComprobante IS NOT NULL";
 
+                ComprobanteInterno comprobante = null;
                 using (SqlCommand cmd = new SqlCommand(query, conn))
                 {
                     cmd.Parameters.Add("@ReferenciaOperacion", SqlDbType.NVarChar, CobroReferencia.LongitudMaxima).Value = referenciaNormalizada;
@@ -3688,13 +3788,14 @@ namespace Gym_System.Core
                     {
                         if (reader.Read())
                         {
-                            return MapearComprobanteInterno(reader, true);
+                            comprobante = MapearComprobanteInterno(reader, true);
                         }
                     }
                 }
-            }
 
-            return null;
+                CompletarNombreOperadorComprobante(conn, comprobante);
+                return comprobante;
+            }
         }
 
         /// <summary>
@@ -3724,6 +3825,7 @@ namespace Gym_System.Core
 
                 string query = ConstruirSelectComprobante(true)
                     + " WHERE p.FolioComprobante = @Folio AND p.MedioPago IS NOT NULL";
+                ComprobanteInterno comprobante = null;
                 using (SqlCommand cmd = new SqlCommand(query, conn))
                 {
                     cmd.Parameters.Add("@Folio", SqlDbType.NVarChar, 32).Value = folioLimpio;
@@ -3731,13 +3833,63 @@ namespace Gym_System.Core
                     {
                         if (reader.Read())
                         {
-                            return MapearComprobanteInterno(reader, true);
+                            comprobante = MapearComprobanteInterno(reader, true);
                         }
                     }
                 }
+
+                CompletarNombreOperadorComprobante(conn, comprobante);
+                return comprobante;
+            }
+        }
+
+        private static void CompletarNombreOperadorComprobante(SqlConnection conn, ComprobanteInterno comprobante)
+        {
+            if (conn == null || comprobante == null || !string.IsNullOrWhiteSpace(comprobante.OperadorNombre) || !comprobante.OperadorId.HasValue)
+            {
+                return;
             }
 
-            return null;
+            OperadorAutenticado actual = SesionOperador.Actual;
+            if (actual == null || !actual.TieneSesionServidor)
+            {
+                return;
+            }
+
+            byte[] token = actual.TokenSesionServidor;
+            if (token == null || token.Length != 32)
+            {
+                return;
+            }
+
+            try
+            {
+                using (SqlCommand cmd = new SqlCommand("dbo.usp_Pago_ObtenerNombreOperador", conn))
+                {
+                    cmd.CommandType = CommandType.StoredProcedure;
+                    cmd.Parameters.Add("@TokenSesion", SqlDbType.VarBinary, 32).Value = token;
+                    cmd.Parameters.Add("@PagoId", SqlDbType.BigInt).Value = comprobante.IdPago;
+                    SqlParameter pNombre = cmd.Parameters.Add("@NombreCompleto", SqlDbType.NVarChar, 120);
+                    pNombre.Direction = ParameterDirection.Output;
+                    cmd.ExecuteNonQuery();
+
+                    string nombre = pNombre.Value != null && pNombre.Value != DBNull.Value
+                        ? Convert.ToString(pNombre.Value, CultureInfo.InvariantCulture)
+                        : null;
+                    if (!string.IsNullOrWhiteSpace(nombre))
+                    {
+                        comprobante.OperadorNombre = nombre.Trim();
+                    }
+                }
+            }
+            catch (SqlException ex) when (ex.Number == 2812 || ex.Number == 229)
+            {
+                // Base sin migración 008 o sin EXECUTE: OperadorVisible conserva el respaldo con OperadorUsuario.
+            }
+            finally
+            {
+                Array.Clear(token, 0, token.Length);
+            }
         }
 
         private static string ConstruirSelectComprobante(bool tieneEsquema005)
@@ -3759,14 +3911,15 @@ namespace Gym_System.Core
                         p.MedioPago,
                         p.OperadorId,
                         p.OperadorUsuario AS OperadorUsuario,
-                        COALESCE(p.OperadorNombreHistorico, p.OperadorUsuario) AS OperadorNombre,
+                        p.OperadorNombreHistorico AS OperadorNombre,
                         p.VigenciaInicioHistorico,
                         p.VigenciaFinHistorico,
                         p.FolioComprobante
                     FROM dbo.Pagos AS p
                     LEFT JOIN dbo.Miembros AS mi ON p.IdMiembro = mi.id
                     LEFT JOIN dbo.Membresias AS me ON p.IdMembresia = me.id";
-                // Sin JOIN a dbo.Operadores: el rol de la app no puede leer cuentas (#39); el comprobante usa la instantánea histórica del pago.
+                // Sin JOIN a dbo.Operadores: el rol de la app no puede leer cuentas (#39); si OperadorNombreHistorico es NULL,
+                // CompletarNombreOperadorComprobante resuelve el nombre vía dbo.usp_Pago_ObtenerNombreOperador (migración 008).
             }
 
             return @"
@@ -4208,6 +4361,11 @@ namespace Gym_System.Core
             OperadorAutenticado operador = Autorizacion.Exigir(
                 PermisoOperacion.CobrarPlan,
                 "Registrar historial de cobro de plan");
+            long generacionSesion = SesionOperador.ObtenerGeneracionSiCoincide(operador);
+            if (generacionSesion <= 0)
+            {
+                Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, PermisoOperacion.CobrarPlan);
+            }
 
             if (!idMiembro.HasValue || idMiembro.Value <= 0)
             {
@@ -4230,7 +4388,8 @@ namespace Gym_System.Core
 
             // Vincular la referencia al socio fuera de la transacción de pago (migración 007) para
             // que sobreviva a cualquier reversión/timeout e impida anulaciones cruzadas por otro socio.
-            AsegurarReferenciaEmitidaInterno(solicitud.IdMiembro, solicitud.ReferenciaOperacion, operador, exigirSocioExistente: false);
+            // La emisión valida la sesión en su propia transacción antes de insertar (#47).
+            AsegurarReferenciaEmitidaInterno(solicitud.IdMiembro, solicitud.ReferenciaOperacion, operador, generacionSesion, exigirSocioExistente: false);
 
             bool violacionUnicidad = false;
             SqlException excepcionUnicidad = null;
@@ -4240,8 +4399,20 @@ namespace Gym_System.Core
                 connection.Open();
                 using (SqlTransaction transaccion = connection.BeginTransaction())
                 {
+                    Action revertirSeguro = () => { try { transaccion.Rollback(); } catch { } };
                     try
                     {
+                        // Revalidar la sesión dentro de la transacción en el orden canónico (Operadores -> SesionesOperador -> Miembros)
+                        Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, PermisoOperacion.CobrarPlan, revertirSeguro);
+                        Autorizacion.VerificarSesionServidorEnTransaccion(
+                            connection,
+                            transaccion,
+                            operador,
+                            PermisoOperacion.CobrarPlan,
+                            generacionSesion,
+                            renovarEnServidor: true,
+                            alRevertirAntesDeCerrar: revertirSeguro);
+
                         bool tieneEsquema005 = TieneEsquemaComprobantes(connection, transaccion);
 
                         bool miembroExiste = false;
@@ -4506,7 +4677,12 @@ namespace Gym_System.Core
                             operadorExplicito: operador);
 
                         Auditoria.RegistrarEnTransaccion(connection, transaccion, evento);
-                        transaccion.Commit();
+                        Autorizacion.ConfirmarConSesionContinuaVigente(
+                            operador,
+                            generacionSesion,
+                            PermisoOperacion.CobrarPlan,
+                            () => transaccion.Commit(),
+                            revertirSeguro);
 
                         UltimoResultadoPago = ResultadoRegistroPago.CrearNuevo(
                             new PagoRegistrado
