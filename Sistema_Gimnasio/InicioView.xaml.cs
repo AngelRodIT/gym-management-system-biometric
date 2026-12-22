@@ -155,7 +155,7 @@ namespace Sistema_Gimnasio
                 {
                     Title = "Ingresos",
                     Values = new ChartValues<double>(valores),
-                    Fill = new SolidColorBrush(Color.FromRgb(111, 143, 89)),
+                    Fill = TryFindResource("Ink2") as Brush ?? Brushes.Gray, // pincel del tema
                     StrokeThickness = 0,
                     MaxColumnWidth = 42,
                     LabelPoint = p => p.Y.ToString("C2", Mexico)
@@ -183,7 +183,7 @@ namespace Sistema_Gimnasio
                 {
                     Title = "Ingresos",
                     Values = new ChartValues<double>(valores),
-                    Fill = new SolidColorBrush(Color.FromRgb(111, 143, 89)),
+                    Fill = TryFindResource("Ink2") as Brush ?? Brushes.Gray, // pincel del tema
                     StrokeThickness = 0,
                     MaxColumnWidth = 42,
                     LabelPoint = p => p.Y.ToString("C2", Mexico)

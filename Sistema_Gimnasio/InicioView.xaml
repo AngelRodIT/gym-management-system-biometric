@@ -2,7 +2,7 @@
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:Wpf="clr-namespace:LiveCharts.Wpf;assembly=LiveCharts.Wpf"
-             xml:lang="es-MX" FontSize="13" Foreground="#20291F" UseLayoutRounding="True">
+             xml:lang="es-MX" FontSize="13" Foreground="{DynamicResource Ink}" UseLayoutRounding="True">
     <Grid Margin="22,12,22,20">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
@@ -11,10 +11,10 @@
         </Grid.RowDefinitions>
         <Grid>
             <TextBlock Text="Inicio" Style="{StaticResource PageTitle}"/>
-            <TextBlock x:Name="FechaTablero" HorizontalAlignment="Right" VerticalAlignment="Center" Foreground="#53634E"/>
+            <TextBlock x:Name="FechaTablero" HorizontalAlignment="Right" VerticalAlignment="Center" Foreground="{DynamicResource Muted}"/>
         </Grid>
         <UniformGrid Grid.Row="1" Rows="1" Columns="4" Margin="-5,14,-5,15">
-            <ContentControl Style="{StaticResource ReportMetric}" x:Name="txtTotalPagado" Tag="Total histórico" Background="#465C2E" Foreground="White"/>
+            <ContentControl Style="{StaticResource ReportMetric}" x:Name="txtTotalPagado" Tag="Total histórico" Background="{DynamicResource Brand}" Foreground="{DynamicResource OnBrand}"/>
             <ContentControl Style="{StaticResource ReportMetric}" x:Name="txtTotalPagadoDias" Tag="Hoy"/>
             <ContentControl Style="{StaticResource ReportMetric}" x:Name="txtTotalPagadoSemana" Tag="Esta semana"/>
             <ContentControl Style="{StaticResource ReportMetric}" x:Name="txtTotalPagadoMes" Tag="Este mes"/>
@@ -34,19 +34,19 @@
                 <Border Grid.Row="0" Style="{StaticResource ReportPanel}">
                     <DockPanel>
                         <TextBlock DockPanel.Dock="Top" Text="Ingresos de la semana" Style="{StaticResource ReportHeading}"/>
-                        <TextBlock DockPanel.Dock="Top" x:Name="SemanaTablero" Foreground="#636E61" FontSize="12" Margin="0,3,0,8"/>
+                        <TextBlock DockPanel.Dock="Top" x:Name="SemanaTablero" Foreground="{DynamicResource Muted}" FontSize="12" Margin="0,3,0,8"/>
                         <Wpf:CartesianChart Series="{Binding SeriesCollection1}" DisableAnimations="True" LegendLocation="None">
                             <Wpf:CartesianChart.AxisX>
-                                <Wpf:Axis Labels="{Binding LabelsSemanasMes}" ShowLabels="True" FontSize="11" Foreground="#53634E">
+                                <Wpf:Axis Labels="{Binding LabelsSemanasMes}" ShowLabels="True" FontSize="11" Foreground="{DynamicResource Muted}">
                                     <Wpf:Axis.Separator>
                                         <Wpf:Separator Step="1" IsEnabled="False"/>
                                     </Wpf:Axis.Separator>
                                 </Wpf:Axis>
                             </Wpf:CartesianChart.AxisX>
                             <Wpf:CartesianChart.AxisY>
-                                <Wpf:Axis MinValue="0" LabelFormatter="{Binding FormatoEje}" Foreground="#63715D" FontSize="11">
+                                <Wpf:Axis MinValue="0" LabelFormatter="{Binding FormatoEje}" Foreground="{DynamicResource Muted}" FontSize="11">
                                     <Wpf:Axis.Separator>
-                                        <Wpf:Separator Stroke="#E4EAE0" StrokeThickness="1"/>
+                                        <Wpf:Separator Stroke="{DynamicResource Line}" StrokeThickness="1"/>
                                     </Wpf:Axis.Separator>
                                 </Wpf:Axis>
                             </Wpf:CartesianChart.AxisY>
@@ -56,19 +56,19 @@
                 <Border Grid.Row="2" Style="{StaticResource ReportPanel}">
                     <DockPanel>
                         <TextBlock DockPanel.Dock="Top" Text="Ingresos del mes" Style="{StaticResource ReportHeading}"/>
-                        <TextBlock DockPanel.Dock="Top" x:Name="MesTablero" Foreground="#636E61" FontSize="12" Margin="0,3,0,8"/>
+                        <TextBlock DockPanel.Dock="Top" x:Name="MesTablero" Foreground="{DynamicResource Muted}" FontSize="12" Margin="0,3,0,8"/>
                         <Wpf:CartesianChart Series="{Binding SeriesCollection}" DisableAnimations="True" LegendLocation="None">
                             <Wpf:CartesianChart.AxisX>
-                                <Wpf:Axis Labels="{Binding LabelsSemanaActual}" ShowLabels="True" FontSize="11" Foreground="#53634E">
+                                <Wpf:Axis Labels="{Binding LabelsSemanaActual}" ShowLabels="True" FontSize="11" Foreground="{DynamicResource Muted}">
                                     <Wpf:Axis.Separator>
                                         <Wpf:Separator Step="1" IsEnabled="False"/>
                                     </Wpf:Axis.Separator>
                                 </Wpf:Axis>
                             </Wpf:CartesianChart.AxisX>
                             <Wpf:CartesianChart.AxisY>
-                                <Wpf:Axis MinValue="0" LabelFormatter="{Binding FormatoEje}" Foreground="#63715D" FontSize="11">
+                                <Wpf:Axis MinValue="0" LabelFormatter="{Binding FormatoEje}" Foreground="{DynamicResource Muted}" FontSize="11">
                                     <Wpf:Axis.Separator>
-                                        <Wpf:Separator Stroke="#E4EAE0" StrokeThickness="1"/>
+                                        <Wpf:Separator Stroke="{DynamicResource Line}" StrokeThickness="1"/>
                                     </Wpf:Axis.Separator>
                                 </Wpf:Axis>
                             </Wpf:CartesianChart.AxisY>
@@ -80,7 +80,7 @@
                 <DockPanel>
                     <Grid DockPanel.Dock="Top" Margin="0,0,0,7">
                         <TextBlock Text="Pagos recientes" Style="{StaticResource ReportHeading}" VerticalAlignment="Center"/>
-                        <Button Content="Ver pagos →" Click="VerPagos_Click" Foreground="#465C2E" Background="Transparent"
+                        <Button Content="Ver pagos →" Click="VerPagos_Click" Foreground="{DynamicResource Ink}" Background="Transparent"
                                 BorderThickness="0" Padding="7,5" HorizontalAlignment="Right" FontWeight="SemiBold"/>
                     </Grid>
                     <Grid>
@@ -88,15 +88,15 @@
                             <ItemsControl x:Name="icPagosRecientes">
                                 <ItemsControl.ItemTemplate>
                                     <DataTemplate>
-                                        <Border BorderThickness="0,0,0,1" BorderBrush="#E7ECE4" Padding="0,10,6,10">
+                                        <Border BorderThickness="0,0,0,1" BorderBrush="{DynamicResource CardBorder}" Padding="0,10,6,10">
                                             <DockPanel>
-                                                <Ellipse Fill="#7E9C65" Width="8" Height="8" Margin="0,0,10,0"/>
+                                                <Ellipse Fill="{DynamicResource Ink2}" Width="8" Height="8" Margin="0,0,10,0"/>
                                                 <TextBlock DockPanel.Dock="Right" VerticalAlignment="Center" FontWeight="SemiBold"
                                                            Text="{Binding Monto, StringFormat=C2}" Margin="8,0,0,0"/>
                                                 <StackPanel>
                                                     <TextBlock Text="{Binding NombreMembresia}" ToolTip="{Binding NombreMembresia}"
                                                                FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
-                                                    <TextBlock Text="{Binding TiempoRelativo}" Foreground="#63715D" FontSize="12"/>
+                                                    <TextBlock Text="{Binding TiempoRelativo}" Foreground="{DynamicResource Muted}" FontSize="12"/>
                                                 </StackPanel>
                                             </DockPanel>
                                         </Border>

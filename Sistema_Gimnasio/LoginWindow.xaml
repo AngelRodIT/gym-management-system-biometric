@@ -6,8 +6,8 @@
         Width="440"
         ResizeMode="NoResize"
         WindowStartupLocation="CenterScreen"
-        Background="#F3F4F6">
-    <Border Margin="18" Background="White" CornerRadius="14" BorderBrush="#D1D5DB" BorderThickness="1" Padding="24">
+        Background="{DynamicResource WindowBg}" Foreground="{DynamicResource Ink}">
+    <Border Margin="18" Style="{StaticResource FloatPanel}" Padding="24">
         <Grid>
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto"/>
@@ -19,16 +19,16 @@
                 <RowDefinition Height="Auto"/>
             </Grid.RowDefinitions>
 
-            <Border Grid.Row="0" Background="#465C2E" CornerRadius="8" Padding="14,12" Margin="0,0,0,16">
+            <Border Grid.Row="0" Background="{DynamicResource CardBg}" BorderBrush="{DynamicResource CardBorder}" BorderThickness="1" CornerRadius="14" Padding="14,12" Margin="0,0,0,16">
                 <StackPanel>
                     <TextBlock x:Name="txtTitulo"
                                Text="Gimnasio Zona Fitness"
-                               Foreground="White"
+                               Foreground="{DynamicResource Ink}"
                                FontSize="19"
                                FontWeight="Bold"/>
                     <TextBlock x:Name="txtSubtitulo"
                                Text="Inicia sesión con tu cuenta de operador"
-                               Foreground="#E5E7EB"
+                               Foreground="{DynamicResource Muted}"
                                FontSize="12"
                                Margin="0,3,0,0"/>
                 </StackPanel>
@@ -36,21 +36,21 @@
 
             <Border x:Name="borderAviso"
                     Grid.Row="1"
-                    Background="#FEF3C7"
-                    BorderBrush="#F59E0B"
+                    Background="{DynamicResource WarnBg}"
+                    BorderBrush="{DynamicResource Warn}"
                     BorderThickness="1"
-                    CornerRadius="6"
+                    CornerRadius="14"
                     Padding="10,8"
                     Margin="0,0,0,12"
                     Visibility="Collapsed">
                 <TextBlock x:Name="txtAviso"
-                           Foreground="#92400E"
+                           Foreground="{DynamicResource Warn}"
                            FontSize="12"
                            TextWrapping="Wrap"/>
             </Border>
 
             <StackPanel Grid.Row="2" Margin="0,0,0,12">
-                <TextBlock Text="Usuario" FontWeight="SemiBold" Foreground="#1F2937" Margin="0,0,0,4"/>
+                <TextBlock Text="Usuario" FontWeight="SemiBold" Foreground="{DynamicResource Ink}" Margin="0,0,0,4"/>
                 <TextBox x:Name="txtUsuario"
                          Height="34"
                          Padding="10,6"
@@ -60,7 +60,7 @@
             </StackPanel>
 
             <StackPanel Grid.Row="3" Margin="0,0,0,10">
-                <TextBlock Text="Contraseña" FontWeight="SemiBold" Foreground="#1F2937" Margin="0,0,0,4"/>
+                <TextBlock Text="Contraseña" FontWeight="SemiBold" Foreground="{DynamicResource Ink}" Margin="0,0,0,4"/>
                 <PasswordBox x:Name="pwdClave"
                              Height="34"
                              Padding="10,6"
@@ -71,7 +71,7 @@
 
             <TextBlock x:Name="txtError"
                        Grid.Row="4"
-                       Foreground="#B91C1C"
+                       Foreground="{DynamicResource Bad}"
                        FontSize="12"
                        TextWrapping="Wrap"
                        Margin="0,2,0,8"
@@ -79,7 +79,7 @@
 
             <TextBlock Grid.Row="5"
                        Text="Si olvidaste tu contraseña, solicita el restablecimiento a un administrador. La sesión se bloquea tras 10 minutos de inactividad."
-                       Foreground="#6B7280"
+                       Foreground="{DynamicResource Muted}"
                        FontSize="11"
                        TextWrapping="Wrap"
                        VerticalAlignment="Bottom"
@@ -91,8 +91,8 @@
                         Width="92"
                         Height="34"
                         Margin="0,0,8,0"
-                        Background="#E5E7EB"
-                        Foreground="#1F2937"
+                        Background="{DynamicResource Soft}"
+                        Foreground="{DynamicResource Ink}"
                         BorderThickness="0"
                         Cursor="Hand"
                         Click="btnCancelar_Click"/>
@@ -100,8 +100,8 @@
                         Content="Iniciar sesión"
                         Width="130"
                         Height="34"
-                        Background="#465C2E"
-                        Foreground="White"
+                        Background="{DynamicResource Brand}"
+                        Foreground="{DynamicResource OnBrand}"
                         FontWeight="SemiBold"
                         BorderThickness="0"
                         Cursor="Hand"

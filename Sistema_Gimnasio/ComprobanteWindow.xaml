@@ -7,7 +7,7 @@
         MinHeight="460"
         MinWidth="440"
         WindowStartupLocation="CenterScreen"
-        Background="#F3F4F6">
+        Background="{DynamicResource WindowBg}" Foreground="{DynamicResource Ink}">
 
     <Grid Margin="14">
         <Grid.RowDefinitions>
@@ -15,7 +15,7 @@
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
-        <Border Grid.Row="0" Background="White" BorderBrush="#D1D5DB" BorderThickness="1" CornerRadius="6" Padding="4">
+        <Border Grid.Row="0" Background="{DynamicResource CardBg}" BorderBrush="{DynamicResource CardBorder}" BorderThickness="1" CornerRadius="14" Padding="4">
             <FlowDocumentScrollViewer x:Name="docViewerComprobante"
                                       VerticalScrollBarVisibility="Auto"
                                       IsToolBarVisible="False"/>
@@ -27,16 +27,16 @@
                     Click="btnImprimir_Click"
                     Padding="16,8"
                     Margin="0,0,8,0"
-                    Background="#465C2E"
-                    Foreground="White"
+                    Background="{DynamicResource Brand}"
+                    Foreground="{DynamicResource OnBrand}"
                     FontWeight="SemiBold"
                     BorderThickness="0"/>
             <Button x:Name="btnCerrar"
                     Content="Cerrar"
                     Click="btnCerrar_Click"
                     Padding="16,8"
-                    Background="#E5E7EB"
-                    Foreground="#111827"
+                    Background="{DynamicResource Soft}"
+                    Foreground="{DynamicResource Ink}"
                     BorderThickness="0"/>
         </StackPanel>
     </Grid>
