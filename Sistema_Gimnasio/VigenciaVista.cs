@@ -1,4 +1,5 @@
 using System;
+using System.Configuration;
 using System.Globalization;
 
 namespace Sistema_Gimnasio
@@ -20,11 +21,30 @@ namespace Sistema_Gimnasio
 
     internal static class VigenciaVista
     {
+        /// <summary>Clave de appSettings con el intervalo acordado con el gimnasio. Ver Docs/VENCIMIENTOS.md.</summary>
+        public const string ClaveConfigDiasVencePronto = "DiasVencePronto";
+        public const int DiasVenceProntoPorDefecto = 5;
+        public const int DiasVenceProntoMinimo = 1;
+        public const int DiasVenceProntoMaximo = 60;
+
         /// <summary>
         /// Ventana de «Vence pronto» (hoy más este número de días). Es la ventana única de Inicio («Vencen pronto» y «Ver todos»)
         /// y del filtro «Vencen pronto» de Miembros.
         /// </summary>
-        public const int DiasVencePronto = 5;
+        public static int DiasVencePronto
+        {
+            get { return LeerDiasVencePronto(ConfigurationManager.AppSettings[ClaveConfigDiasVencePronto]); }
+        }
+
+        /// <summary>Entero de 1 a 60; un valor ausente o inválido usa 5.</summary>
+        internal static int LeerDiasVencePronto(string valorConfigurado)
+        {
+            int dias;
+            return int.TryParse(valorConfigurado, NumberStyles.Integer, CultureInfo.InvariantCulture, out dias)
+                && dias >= DiasVenceProntoMinimo && dias <= DiasVenceProntoMaximo
+                ? dias
+                : DiasVenceProntoPorDefecto;
+        }
 
         /// <summary>
         /// Misma regla que Asistencia.Evaluar: sin plan o sin fin = sin membresía; inicio futuro = pendiente de inicio

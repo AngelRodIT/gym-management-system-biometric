@@ -4,7 +4,9 @@ using System.Data;
 using System.ComponentModel;
 using System.Linq;
 using System.Globalization;
+using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Threading;
 using System.Windows.Media;
 using System.Runtime.CompilerServices;
 using System.Windows.Controls;
@@ -91,6 +93,10 @@ namespace Sistema_Gimnasio
             InitializeComponent();
             CargarTablero(DateTime.Today);
             DataContext = this;
+
+            _refrescoPorVencer.Tick += (s, e) => RefrescarPorVencer();
+            Loaded += (s, e) => _refrescoPorVencer.Start();
+            Unloaded += (s, e) => _refrescoPorVencer.Stop();
         }
 
         public SeriesCollection SeriesCollection
@@ -321,6 +327,12 @@ namespace Sistema_Gimnasio
 
         private DateTime _referenciaPorVencer = DateTime.Today;
 
+        // Refresco automático de la lista: recoge renovaciones cobradas en otro puesto con Inicio abierto.
+        private readonly DispatcherTimer _refrescoPorVencer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(60) };
+        private bool _refrescandoPorVencer;
+        // Cambia con cada lista mostrada: una consulta de fondo iniciada antes de un cobro no debe pisar la lista posterior.
+        private int _versionPorVencer;
+
         private void ReintentarPorVencer_Click(object sender, RoutedEventArgs e)
         {
             CargarPorVencer(_referenciaPorVencer);
@@ -330,65 +342,70 @@ namespace Sistema_Gimnasio
         // (el enlace «Ver todos»), con su botón Cobrar.
         private void CargarPorVencer(DateTime referencia)
         {
-            _referenciaPorVencer = referencia;
-            txtTituloPorVencer.Text = "Vencen en los próximos " + VigenciaVista.DiasVencePronto + " días";
-            List<SocioPorVencer> lista = new List<SocioPorVencer>();
-            bool falloConsulta = false;
+            List<SocioPorVencer> lista = null;
             try
             {
                 DataTable tabla = new Miembro_Conexion().ObtenerSociosPorVencer(referencia, 0, VigenciaVista.DiasVencePronto);
-                foreach (DataRow fila in tabla.Rows)
-                {
-                    DateTime fin = Convert.ToDateTime(fila["fechaFin"]);
-                    DateTime? inicio = fila["fechaInicio"] == DBNull.Value ? (DateTime?)null : Convert.ToDateTime(fila["fechaInicio"]);
-                    // Misma regla que acceso y Miembros (inicio, fin y plan): sin plan o con inicio futuro no "vence".
-                    EstadoVigencia estado = VigenciaVista.Evaluar(inicio, fin, referencia, fila["idMembresia"] != DBNull.Value);
-                    if (estado.Clave == "gray" || estado.Clave == "pend")
-                    {
-                        continue;
-                    }
-
-                    string nombre = fila["nombre"].ToString();
-                    string plan = fila["NombreMembresia"] == DBNull.Value ? "Sin plan" : fila["NombreMembresia"].ToString();
-                    if (fila["PrecioMembresia"] != DBNull.Value)
-                    {
-                        decimal precio = Convert.ToDecimal(fila["PrecioMembresia"]);
-                        plan += " · " + precio.ToString(precio % 1 == 0 ? "C0" : "C2", Mexico);
-                    }
-
-                    var palabras = nombre.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
-                    lista.Add(new SocioPorVencer
-                    {
-                        Id = Convert.ToInt64(fila["id"]),
-                        Nombre = nombre,
-                        Iniciales = string.Concat(palabras.Take(2).Select(p => StringInfo.GetNextTextElement(p))).ToUpperInvariant(),
-                        PlanTexto = plan,
-                        EstadoClave = estado.Clave,
-                        EstadoTexto = estado.Texto
-                    });
-                }
+                lista = ListaPorVencer.Construir(tabla, referencia);
             }
             catch (Exception)
             {
                 // Sin permiso de socios o sin conexión: se avisa con «Reintentar» (no se afirma que nadie vence) y el resto del tablero sigue.
-                falloConsulta = true;
-                lista.Clear();
             }
 
-            icPorVencer.ItemsSource = lista;
-            panelErrorPorVencer.Visibility = falloConsulta ? Visibility.Visible : Visibility.Collapsed;
-            txtSinPorVencer.Visibility = lista.Count == 0 && !falloConsulta ? Visibility.Visible : Visibility.Collapsed;
+            MostrarPorVencer(lista, referencia);
         }
-    }
 
-    /// <summary>Fila de "Vencen esta semana" en el tablero de inicio.</summary>
-    internal sealed class SocioPorVencer
-    {
-        public long Id { get; set; }
-        public string Nombre { get; set; }
-        public string Iniciales { get; set; }
-        public string PlanTexto { get; set; }
-        public string EstadoClave { get; set; }
-        public string EstadoTexto { get; set; }
+        // Consulta en segundo plano y sin contar como actividad del operador (no alarga la sesión por inactividad).
+        private void RefrescarPorVencer()
+        {
+            // Sin permiso no se consulta: cada intento denegado quedaría auditado.
+            if (_refrescandoPorVencer || !IsLoaded || !Autorizacion.TienePermisoActual(PermisoOperacion.VerSocios))
+            {
+                return;
+            }
+
+            _refrescandoPorVencer = true;
+            int version = _versionPorVencer;
+            DateTime hoy = DateTime.Today;
+            Task.Run(() => ListaPorVencer.Construir(
+                new Miembro_Conexion().ObtenerSociosPorVencer(hoy, 0, VigenciaVista.DiasVencePronto, false), hoy)).ContinueWith(t =>
+            {
+                // Leer la excepción la marca como observada; el fallo se muestra con «Reintentar».
+                List<SocioPorVencer> lista = t.Exception == null ? t.Result : null;
+                if (Dispatcher.HasShutdownStarted)
+                {
+                    return;
+                }
+
+                Dispatcher.BeginInvoke((Action)(() =>
+                {
+                    _refrescandoPorVencer = false;
+                    if (IsLoaded && SesionOperador.EstaAutenticado && version == _versionPorVencer)
+                    {
+                        MostrarPorVencer(lista, hoy);
+                    }
+                }));
+            });
+        }
+
+        // lista = null: la consulta falló.
+        private void MostrarPorVencer(List<SocioPorVencer> lista, DateTime referencia)
+        {
+            _versionPorVencer++;
+            _referenciaPorVencer = referencia;
+            txtTituloPorVencer.Text = VigenciaVista.DiasVencePronto == 1
+                ? "Vencen hoy o mañana"
+                : "Vencen en los próximos " + VigenciaVista.DiasVencePronto + " días";
+
+            // Sin cambios no se reemplazan las filas: el refresco no quita el foco del teclado ni corta un clic en «Cobrar».
+            if (lista == null || !ListaPorVencer.SonIguales(icPorVencer.ItemsSource as List<SocioPorVencer>, lista))
+            {
+                icPorVencer.ItemsSource = lista;
+            }
+
+            panelErrorPorVencer.Visibility = lista == null ? Visibility.Visible : Visibility.Collapsed;
+            txtSinPorVencer.Visibility = lista != null && lista.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        }
     }
 }
