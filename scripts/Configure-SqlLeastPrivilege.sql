@@ -20,7 +20,10 @@
    como DBA mediante scripts/Initialize-FirstAdmin.ps1.
  - dbo.Asistencias (migración 004) es append-only: SELECT/INSERT y DENY UPDATE, DELETE.
  - dbo.Pagos (incluye medio de pago y comprobante interno de migración 005) es append-only: SELECT/INSERT y DENY UPDATE, DELETE.
- - dbo.ReferenciasCobroAnuladas (migración 005) es append-only: SELECT/INSERT y DENY UPDATE, DELETE.
+ - dbo.ReferenciasCobroAnuladas (migración 005/007): solo SELECT directo y DENY INSERT, UPDATE, DELETE;
+   las altas pasan únicamente por dbo.usp_ReferenciaCobro_Anular (WITH EXECUTE AS OWNER), acotadas también por FK_ReferenciaAnulada_Emision.
+ - dbo.ReferenciasCobroEmitidas (migración 007): solo SELECT directo y DENY INSERT, UPDATE, DELETE;
+   las altas pasan únicamente por dbo.usp_ReferenciaCobro_Emitir (WITH EXECUTE AS OWNER).
  - dbo.SesionesOperador (migración 006): sin acceso directo; solo EXECUTE de los procedimientos de sesión y operadores.
    dbo.ConfiguracionGimnasio: solo SELECT (la zona horaria y la reparación de 004 son solo DBA).
  - Retira db_owner / db_datawriter genéricos si el usuario los tenía y deniega DDL.
@@ -109,11 +112,30 @@ BEGIN TRY
     GRANT SELECT, INSERT ON dbo.Pagos TO [rl_GymAppRuntime];
     DENY UPDATE, DELETE ON dbo.Pagos TO [rl_GymAppRuntime];
 
-    -- Referencias de cobro anuladas (migración 005): append-only
+    -- Referencias de cobro anuladas (migración 005/007): solo lectura directa; altas por procedimiento validado
     IF OBJECT_ID(N'dbo.ReferenciasCobroAnuladas', N'U') IS NOT NULL
     BEGIN
-        EXEC sp_executesql N'GRANT SELECT, INSERT ON dbo.ReferenciasCobroAnuladas TO [rl_GymAppRuntime];
-            DENY UPDATE, DELETE ON dbo.ReferenciasCobroAnuladas TO [rl_GymAppRuntime];';
+        EXEC sp_executesql N'GRANT SELECT ON dbo.ReferenciasCobroAnuladas TO [rl_GymAppRuntime];
+            REVOKE INSERT ON dbo.ReferenciasCobroAnuladas FROM [rl_GymAppRuntime];
+            DENY INSERT, UPDATE, DELETE ON dbo.ReferenciasCobroAnuladas TO [rl_GymAppRuntime];';
+    END;
+
+    -- Referencias de cobro emitidas / titularidad (migración 007): solo lectura directa; altas por procedimiento validado
+    IF OBJECT_ID(N'dbo.ReferenciasCobroEmitidas', N'U') IS NOT NULL
+    BEGIN
+        EXEC sp_executesql N'GRANT SELECT ON dbo.ReferenciasCobroEmitidas TO [rl_GymAppRuntime];
+            REVOKE INSERT ON dbo.ReferenciasCobroEmitidas FROM [rl_GymAppRuntime];
+            DENY INSERT, UPDATE, DELETE ON dbo.ReferenciasCobroEmitidas TO [rl_GymAppRuntime];';
+    END;
+
+    IF OBJECT_ID(N'dbo.usp_ReferenciaCobro_Emitir', N'P') IS NOT NULL
+    BEGIN
+        EXEC sp_executesql N'GRANT EXECUTE ON dbo.usp_ReferenciaCobro_Emitir TO [rl_GymAppRuntime];';
+    END;
+
+    IF OBJECT_ID(N'dbo.usp_ReferenciaCobro_Anular', N'P') IS NOT NULL
+    BEGIN
+        EXEC sp_executesql N'GRANT EXECUTE ON dbo.usp_ReferenciaCobro_Anular TO [rl_GymAppRuntime];';
     END;
 
     GRANT SELECT, INSERT ON dbo.Visitas TO [rl_GymAppRuntime];

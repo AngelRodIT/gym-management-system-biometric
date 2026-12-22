@@ -57,13 +57,15 @@ Columnas añadidas a `dbo.Pagos`:
 
 La migración crea además `dbo.ReferenciasCobroAnuladas` (append-only, `UX_ReferenciasCobroAnuladas_Referencia` única y `FK_ReferenciaAnulada_Operador`) para la anulación definitiva de referencias pendientes.
 
+- **Titularidad de referencias pendientes (migración 007):** ejecutar [database/migrations/007_anulacion_titularidad.sql](../database/migrations/007_anulacion_titularidad.sql) tras la migración 005. Crea `dbo.ReferenciasCobroEmitidas` (`UX_ReferenciasCobroEmitidas_Referencia` única, `UX_ReferenciasCobroEmitidas_ReferenciaMiembro` e `IdMiembro > 0`), las restricciones `FK_ReferenciaAnulada_Emision` y `CK_ReferenciasCobroAnuladas_IdMiembroAlta` en `dbo.ReferenciasCobroAnuladas`, y los procedimientos validados `dbo.usp_ReferenciaCobro_Emitir` y `dbo.usp_ReferenciaCobro_Anular` (`WITH EXECUTE AS OWNER`). Para `rl_GymAppRuntime` se aplica `DENY INSERT, UPDATE, DELETE` directo sobre ambas tablas: toda emisión y anulación pasa por procedimiento en el servidor (valida socio, operador activo/autorizado, inexistencia de pago previo, titularidad y auditoría atómica `COBRO_ANULAR_REFERENCIA`). El backfill de anulaciones previas a la 007 omite referencias ya pagadas en `dbo.Pagos` (para no atribuir a otro socio una referencia ya cobrada) y las filas históricas no vinculables quedan exentas con `WITH NOCHECK`, mientras que todo alta nueva se valida siempre. Con la 005 sin la 007 (actualización parcial), si el pago ya existe en `dbo.Pagos` se devuelve primero el comprobante del titular; si no existe pago, anular falla con `EsquemaIncompletoException` sin escribir nada.
+
 ---
 
 ## 3. Permisos SQL y de Operadores
 
-- **Rol SQL `rl_GymAppRuntime`** ([scripts/Configure-SqlLeastPrivilege.sql](../scripts/Configure-SqlLeastPrivilege.sql)): mantiene `GRANT SELECT, INSERT ON dbo.Pagos` y `DENY UPDATE, DELETE ON dbo.Pagos`. Los comprobantes no pueden editarse ni borrarse desde la aplicación. `dbo.ReferenciasCobroAnuladas` es igualmente append-only (`GRANT SELECT, INSERT`, `DENY UPDATE, DELETE`).
+- **Rol SQL `rl_GymAppRuntime`** ([scripts/Configure-SqlLeastPrivilege.sql](../scripts/Configure-SqlLeastPrivilege.sql)): mantiene `GRANT SELECT, INSERT ON dbo.Pagos` y `DENY UPDATE, DELETE ON dbo.Pagos`. Los comprobantes no pueden editarse ni borrarse desde la aplicación. En `dbo.ReferenciasCobroAnuladas` y `dbo.ReferenciasCobroEmitidas` tiene solo `SELECT` directo y `DENY INSERT, UPDATE, DELETE`, con `GRANT EXECUTE` únicamente sobre `dbo.usp_ReferenciaCobro_Emitir` y `dbo.usp_ReferenciaCobro_Anular`.
 - **Permisos Core:**
-  - `PrepararResumenCobro`, `RegistrarPago`, `RegistrarPagoIdempotente`, `ObtenerPagoPorReferencia`, `ObtenerComprobantesPorMiembro`, `ObtenerComprobantePorPagoId`, `ObtenerComprobantePorReferencia`, `ObtenerComprobantePorFolio` y `AnularReferenciaPendiente` exigen `PermisoOperacion.CobrarPlan` (`recepcion` y `admin`).
+  - `PrepararResumenCobro`, `RegistrarReferenciaPendiente`, `RegistrarPago`, `RegistrarPagoIdempotente`, `ObtenerPagoPorReferencia`, `ObtenerComprobantesPorMiembro`, `ObtenerComprobantePorPagoId`, `ObtenerComprobantePorReferencia`, `ObtenerComprobantePorFolio` y `AnularReferenciaPendiente` exigen `PermisoOperacion.CobrarPlan` (`recepcion` y `admin`).
   - `ObtenerPagosPorMiembro` (historial financiero general) permanece reservado a `admin` (`PermisoOperacion.VerReportesIngresos`).
 
 ---
