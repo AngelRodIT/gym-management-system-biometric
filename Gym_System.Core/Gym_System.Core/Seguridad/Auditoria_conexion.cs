@@ -54,7 +54,8 @@ namespace Gym_System.Core
 
         /// <summary>
         /// Guarda un rechazo de acceso por huella (operación ACCESO_RECHAZO_HUELLA) solo si no existe ya otro del mismo socio
-        /// (entidadId) y motivo dentro de los últimos <paramref name="ventanaSegundos"/> (contados hasta evento.FechaUtc).
+        /// (entidadId) y motivo a menos de <paramref name="ventanaSegundos"/> de evento.FechaUtc, antes o después: las escrituras
+        /// en segundo plano pueden terminar fuera de orden y un rechazo posterior ya guardado no debe descartar otro anterior lejano.
         /// Un solo INSERT ... WHERE NOT EXISTS con UPDLOCK/HOLDLOCK: dos puestos que leen a la vez al mismo socio no duplican.
         /// La operación y la categoría van como literales para que el optimizador use el índice filtrado
         /// IX_AuditoriaOperaciones_RechazoHuella (migración 009) y el bloqueo quede en el rango de ese socio, no en la cola
@@ -106,6 +107,7 @@ namespace Gym_System.Core
                       AND entidadId = @EntidadId
                       AND motivo = @Motivo
                       AND fechaUtc > DATEADD(SECOND, -@VentanaSegundos, @FechaUtc)
+                      AND fechaUtc < DATEADD(SECOND, @VentanaSegundos, @FechaUtc)
                 )";
 
             using (SqlCommand cmd = new SqlCommand(query, conn))

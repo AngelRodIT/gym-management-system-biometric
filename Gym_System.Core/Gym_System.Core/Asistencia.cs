@@ -774,23 +774,34 @@ namespace Gym_System.Core
         }
 
         /// <summary>
+        /// Seam de pruebas: avisa al terminar cada escritura del rechazo por huella con (insertado, error). Permite distinguir
+        /// un duplicado descartado (false, null) de un fallo absorbido (false, excepción). En producción queda en null.
+        /// </summary>
+        internal Action<bool, Exception> AlTerminarRechazoHuella { get; set; }
+
+        /// <summary>
         /// Escritura del rechazo con conexión propia (ConnectTimeout y CommandTimeout acotados a 3 s) y la misma identidad
         /// (alAbrirConexion). Conserva la deduplicación entre puestos: un solo INSERT ... WHERE NOT EXISTS con UPDLOCK/HOLDLOCK.
         /// Nunca lanza ni toca la UI: un fallo solo se registra en el rastro de depuración.
         /// </summary>
         private void GuardarRechazoHuellaEnSegundoPlano(EventoAuditoria evento)
         {
+            bool insertado = false;
+            Exception error = null;
             try
             {
                 using (SqlConnection conn = AbrirConexionAcotada(TimeoutRechazoHuellaSegundos))
                 {
-                    Auditoria_conexion.InsertarRechazoHuellaSiNoHayReciente(conn, evento, VentanaRechazoHuellaSegundos);
+                    insertado = Auditoria_conexion.InsertarRechazoHuellaSiNoHayReciente(conn, evento, VentanaRechazoHuellaSegundos);
                 }
             }
             catch (Exception ex)
             {
+                error = ex;
                 System.Diagnostics.Debug.WriteLine("Rechazo por huella no guardado: " + ex.GetType().Name);
             }
+
+            AlTerminarRechazoHuella?.Invoke(insertado, error);
         }
 
         private SqlConnection AbrirConexionAcotada(int connectTimeoutSegundos)

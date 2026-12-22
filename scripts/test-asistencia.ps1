@@ -371,7 +371,7 @@ try {
         ($asistenciaText -match 'string\.Equals\(\s*solicitud\.Origen\s*,\s*OrigenAsistencia\.Huella') -and
         ($asistenciaText -match 'EstadoDecisionAcceso\.Vencido[\s\S]{0,120}EstadoDecisionAcceso\.SinPlan[\s\S]{0,120}EstadoDecisionAcceso\.PendienteInicio') -and
         (-not ($asistenciaText -match 'private\s+void\s+RegistrarRechazoHuellaSeguro[\s\S]{0,2500}EstadoDecisionAcceso\.NoIdentificado')) -and
-        ($auditoriaConexionText -match "WHERE\s+NOT\s+EXISTS[\s\S]*?dbo\.AuditoriaOperaciones\s+WITH\s*\(\s*UPDLOCK,\s*HOLDLOCK\s*\)\s+WHERE\s+operacion\s*=\s*N'ACCESO_RECHAZO_HUELLA'[\s\S]*?DATEADD\(SECOND,\s*-@VentanaSegundos,\s*@FechaUtc\)") -and
+        ($auditoriaConexionText -match "WHERE\s+NOT\s+EXISTS[\s\S]*?dbo\.AuditoriaOperaciones\s+WITH\s*\(\s*UPDLOCK,\s*HOLDLOCK\s*\)\s+WHERE\s+operacion\s*=\s*N'ACCESO_RECHAZO_HUELLA'[\s\S]*?fechaUtc\s*>\s*DATEADD\(SECOND,\s*-@VentanaSegundos,\s*@FechaUtc\)\s+AND\s+fechaUtc\s*<\s*DATEADD\(SECOND,\s*@VentanaSegundos,\s*@FechaUtc\)") -and
         ($auditoriaConexionText -match 'ventanaSegundos\s*<=\s*0[\s\S]*?ArgumentOutOfRangeException') -and
         ($mig009Text -match "CREATE\s+(UNIQUE\s+)?NONCLUSTERED\s+INDEX\s+IX_AuditoriaOperaciones_RechazoHuella[\s\S]*?\(\s*entidadId\s*,\s*motivo\s*,\s*fechaUtc\s+DESC\s*\)[\s\S]*?WHERE\s+operacion\s*=\s*N'{1,2}ACCESO_RECHAZO_HUELLA'{1,2}") -and
         ($mig009Text -match "IF\s+NOT\s+EXISTS[\s\S]*?IX_AuditoriaOperaciones_RechazoHuella") -and
@@ -1240,6 +1240,57 @@ namespace Gym_System.Tests
                     }
                 });
 
+                Ejecutar(resultados, "Inactividad: lecturas sucesivas por huella no alargan los 10 minutos de sesión; una entrada manual sí (#68)", () =>
+                {
+                    DateTime inicio = reloj;
+                    DateTime ahora = inicio;
+                    SesionOperador.ConfigurarRelojUtc(() => ahora);
+                    try
+                    {
+                        RepositorioFalso repo = new RepositorioFalso
+                        {
+                            Comportamiento = s => new ResultadoAcceso { Decision = DecisionAcceso.Evaluar(Socio(null, new DateTime(2026, 8, 1)), new DateTime(2026, 7, 5)), Origen = s.Origen, AsistenciaRegistrada = true }
+                        };
+                        ServicioAsistencia svc = new ServicioAsistencia(repo, TimeSpan.FromMinutes(5));
+
+                        // Solo lecturas del lector: la sesión caduca a los 10 minutos de la última acción del operador.
+                        using (SesionOperador.UsarContextoTemporal(opRecep, inicio))
+                        {
+                            foreach (int minuto in new[] { 3, 6, 9 })
+                            {
+                                ahora = inicio.AddMinutes(minuto);
+                                svc.RegistrarPorHuella(10);
+                                if (SesionOperador.UltimaActividadUtc != inicio)
+                                    throw new Exception("La lectura del minuto " + minuto + " contó como actividad del operador.");
+                            }
+                            ahora = inicio.AddMinutes(10);
+                            AssertLanza<AutorizacionException>(() => svc.RegistrarPorHuella(10));
+                            if (repo.Llamadas != 3 || SesionOperador.Actual != null)
+                                throw new Exception("A los 10 minutos la lectura debía rechazarse y cerrar la sesión (llamadas=" + repo.Llamadas + ").");
+                        }
+
+                        // La entrada manual del minuto 9 sí es actividad: la sesión llega hasta el minuto 19.
+                        ahora = inicio;
+                        using (SesionOperador.UsarContextoTemporal(opRecep, inicio))
+                        {
+                            ahora = inicio.AddMinutes(9);
+                            svc.RegistrarManual(10, "Lector sin respuesta");
+                            if (SesionOperador.UltimaActividadUtc != ahora)
+                                throw new Exception("La entrada manual no contó como actividad del operador.");
+                            ahora = inicio.AddMinutes(18);
+                            svc.RegistrarPorHuella(10);
+                            ahora = inicio.AddMinutes(19);
+                            AssertLanza<AutorizacionException>(() => svc.RegistrarPorHuella(10));
+                            if (repo.Llamadas != 5)
+                                throw new Exception("Se esperaban 5 llamadas al repositorio, hay " + repo.Llamadas);
+                        }
+                    }
+                    finally
+                    {
+                        SesionOperador.ConfigurarRelojUtc(() => reloj);
+                    }
+                });
+
                 Ejecutar(resultados, "SQL caído (repositorio lanza): huella y manual devuelven DatosNoDisponibles sin excepción", () =>
                 {
                     RepositorioFalso repo = new RepositorioFalso { Comportamiento = s => { throw new InvalidOperationException("Timeout expired. The timeout period elapsed prior to obtaining a connection."); } };
@@ -1720,6 +1771,74 @@ namespace Gym_System.Tests
                             throw new Exception("Al soltar las dos escrituras la deduplicación debía dejar 1 fila, hay " + filas);
                     });
 
+                    Ejecutar(resultados, "SQL: escrituras de rechazos liberadas en orden inverso: a más de 60 s se guardan ambos y a menos de 60 s solo uno (#68)", () =>
+                    {
+                        long id = IdSocio(adminCs, "Socio Rechazo Orden");
+                        string filtro = "operacion = N'ACCESO_RECHAZO_HUELLA' AND entidadId = " + id + " AND motivo = N'Vencido'";
+                        string cuenta = "SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE " + filtro + ";";
+                        List<Action> retenidas = new List<Action>();
+                        List<Exception> fallos = new List<Exception>();
+                        Asistencia_conexion repo = CrearRepoRuntime(runtimeCs, impersonarUsuario);
+                        repo.PlanificadorRechazoHuella = tarea => retenidas.Add(tarea);
+                        repo.AlTerminarRechazoHuella = (insertado, error) => { if (error != null) fallos.Add(error); };
+                        ServicioAsistencia puesto = new ServicioAsistencia(repo, TimeSpan.FromMinutes(5));
+
+                        // Dos lecturas con la escritura retenida; se libera primero la segunda. La separación entre eventos se
+                        // simula moviendo la fila ya guardada (solo en esta prueba, como admin), para no esperar más de un minuto.
+                        puesto.RegistrarPorHuella(id);
+                        puesto.RegistrarPorHuella(id);
+                        if (retenidas.Count != 2 || Escalar(adminCs, cuenta) != 0)
+                            throw new Exception("Se esperaban 2 escrituras retenidas sin filas (retenidas=" + retenidas.Count + ").");
+                        retenidas[1]();
+                        if (Escalar(adminCs, cuenta) != 1)
+                            throw new Exception("La segunda lectura, liberada primero, debía guardarse.");
+
+                        // Segundo evento 30 s posterior: misma ventana, el primero sigue siendo duplicado.
+                        Ejecutar(adminCs, "UPDATE dbo.AuditoriaOperaciones SET fechaUtc = DATEADD(SECOND, 30, fechaUtc) WHERE " + filtro + ";");
+                        retenidas[0]();
+                        if (fallos.Count != 0 || Escalar(adminCs, cuenta) != 1)
+                            throw new Exception("A 30 s debía quedar 1 fila (filas=" + Escalar(adminCs, cuenta) + ", fallos=" + fallos.Count + ").");
+
+                        // Segundo evento 70 s posterior: fuera de la ventana, el primero no puede perderse.
+                        Ejecutar(adminCs, "UPDATE dbo.AuditoriaOperaciones SET fechaUtc = DATEADD(SECOND, 40, fechaUtc) WHERE " + filtro + ";");
+                        retenidas[0]();
+                        if (fallos.Count != 0 || Escalar(adminCs, cuenta) != 2)
+                            throw new Exception("A 70 s debían quedar los 2 rechazos (filas=" + Escalar(adminCs, cuenta) + ", fallos=" + fallos.Count + ").");
+                    });
+
+                    Ejecutar(resultados, "SQL: un timeout absorbido al guardar el rechazo se distingue de un duplicado aunque el número de filas sea el mismo (#68)", () =>
+                    {
+                        long id = IdSocio(adminCs, "Socio Rechazo Timeout");
+                        List<bool> insertados = new List<bool>();
+                        List<Exception> errores = new List<Exception>();
+                        Asistencia_conexion repo = CrearRepoRuntime(runtimeCs, impersonarUsuario);
+                        repo.AlTerminarRechazoHuella = (insertado, error) => { insertados.Add(insertado); errores.Add(error); };
+                        ServicioAsistencia puesto = new ServicioAsistencia(repo, TimeSpan.FromMinutes(5));
+
+                        puesto.RegistrarPorHuella(id);   // se guarda
+                        puesto.RegistrarPorHuella(id);   // duplicado
+                        using (SqlConnection bloqueo = new SqlConnection(adminCs))
+                        {
+                            bloqueo.Open();
+                            using (SqlTransaction tx = bloqueo.BeginTransaction())
+                            {
+                                using (SqlCommand cmd = new SqlCommand("SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WITH (TABLOCKX, HOLDLOCK);", bloqueo, tx))
+                                    cmd.ExecuteScalar();
+                                ResultadoAcceso r = puesto.RegistrarPorHuella(id);   // agota los 3 s de la escritura
+                                if (r.Decision.Estado != EstadoDecisionAcceso.Vencido)
+                                    throw new Exception("El timeout de la auditoría alteró la decisión: " + r.Decision.Estado);
+                                tx.Rollback();
+                            }
+                        }
+                        if (insertados.Count != 3 || !insertados[0] || insertados[1] || insertados[2])
+                            throw new Exception("Se esperaba guardado, duplicado y fallo: " + string.Join(", ", insertados));
+                        SqlException timeout = errores[2] as SqlException;
+                        if (errores[0] != null || errores[1] != null || timeout == null || timeout.Number != -2)
+                            throw new Exception("Solo la tercera escritura debía fallar, por timeout: " + (errores[2] == null ? "(sin error)" : errores[2].Message));
+                        if (Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'ACCESO_RECHAZO_HUELLA' AND entidadId = " + id + ";") != 1)
+                            throw new Exception("Debía quedar 1 fila.");
+                    });
+
                     Ejecutar(resultados, "SQL: con el planificador por defecto (Task.Run) la escritura se completa en segundo plano y un planificador que falla no altera la decisión (#59)", () =>
                     {
                         long id = IdSocio(adminCs, "Socio Rechazo Planificador");
@@ -1753,6 +1872,8 @@ namespace Gym_System.Tests
                         const int hilos = 8;
                         ResultadoAcceso[] res = new ResultadoAcceso[hilos];
                         Exception[] errores = new Exception[hilos];
+                        bool?[] insertados = new bool?[hilos];
+                        Exception[] fallosEscritura = new Exception[hilos];
                         using (Barrier barrera = new Barrier(hilos))
                         {
                             Thread[] ts = new Thread[hilos];
@@ -1763,7 +1884,9 @@ namespace Gym_System.Tests
                                 {
                                     try
                                     {
-                                        ServicioAsistencia puesto = CrearServicioRuntime(runtimeCs, impersonarUsuario, TimeSpan.FromMinutes(5));
+                                        Asistencia_conexion repo = CrearRepoRuntime(runtimeCs, impersonarUsuario);
+                                        repo.AlTerminarRechazoHuella = (insertado, error) => { insertados[k] = insertado; fallosEscritura[k] = error; };
+                                        ServicioAsistencia puesto = new ServicioAsistencia(repo, TimeSpan.FromMinutes(5));
                                         barrera.SignalAndWait();
                                         res[k] = puesto.RegistrarPorHuella(id);
                                     }
@@ -1777,6 +1900,12 @@ namespace Gym_System.Tests
                         if (err != null) throw new Exception("Excepción concurrente: " + err.GetType().Name + ": " + err.Message);
                         if (res.Any(x => x == null || x.Decision.Estado != EstadoDecisionAcceso.Vencido || x.AsistenciaRegistrada))
                             throw new Exception("Alguna lectura concurrente no devolvió Vencido sin entrada.");
+                        // Las 7 escrituras sin fila deben ser duplicados reales, no fallos absorbidos (timeout, interbloqueo) (#68).
+                        Exception fallo = fallosEscritura.FirstOrDefault(e => e != null);
+                        if (fallo != null)
+                            throw new Exception("Fallaron " + fallosEscritura.Count(e => e != null) + " escrituras concurrentes: " + fallo.GetType().Name + ": " + fallo.Message);
+                        if (insertados.Any(x => !x.HasValue) || insertados.Count(x => x == true) != 1)
+                            throw new Exception("Se esperaban 8 escrituras terminadas y 1 inserción: " + string.Join(", ", insertados));
                         long filas = Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'ACCESO_RECHAZO_HUELLA' AND entidadId = " + id + " AND motivo = N'Vencido';");
                         if (filas != 1) throw new Exception("Las lecturas concurrentes debían dejar 1 rechazo, hay " + filas);
                     });
@@ -3388,6 +3517,8 @@ INSERT INTO dbo.Miembros (nombre, estado, fechaRegistro, fechaInicio, fechaFin, 
     (N'Socio Rechazo Auditoria', N'Activo', '2026-01-01', DATEADD(DAY, -40, @Hoy), DATEADD(DAY, -10, @Hoy), @Plan),
     (N'Socio Rechazo Concurrente', N'Activo', '2026-01-01', DATEADD(DAY, -40, @Hoy), DATEADD(DAY, -10, @Hoy), @Plan),
     (N'Socio Rechazo Retenido', N'Activo', '2026-01-01', DATEADD(DAY, -40, @Hoy), DATEADD(DAY, -10, @Hoy), @Plan),
+    (N'Socio Rechazo Orden', N'Activo', '2026-01-01', DATEADD(DAY, -40, @Hoy), DATEADD(DAY, -10, @Hoy), @Plan),
+    (N'Socio Rechazo Timeout', N'Activo', '2026-01-01', DATEADD(DAY, -40, @Hoy), DATEADD(DAY, -10, @Hoy), @Plan),
     (N'Socio Rechazo Planificador', N'Activo', '2026-01-01', DATEADD(DAY, -40, @Hoy), DATEADD(DAY, -10, @Hoy), @Plan),
     (N'Socio Rechazo Planificador Falla', N'Activo', '2026-01-01', DATEADD(DAY, -40, @Hoy), DATEADD(DAY, -10, @Hoy), @Plan);
 SELECT 1;
