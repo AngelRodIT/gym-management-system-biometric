@@ -233,6 +233,19 @@ try {
         ([regex]::Matches($inicioXamlText, 'Viewbox\s+Stretch="Uniform"\s+StretchDirection="DownOnly"').Count -ge 5)
     ) "El estado no depende de recorrer filas; los 5 importes se reducen en vez de recortarse"
 
+    # Cobro táctil: efectivo en decimal exacto (el botón Exacto no redondea) con punto decimal y 2 decimales como máximo.
+    $tactilCsText = Get-Content -LiteralPath (Join-Path $RepoRoot "Sistema_Gimnasio\PagoButWindow.Tactil.cs") -Raw -Encoding UTF8
+    $pagoButXamlText = Get-Content -LiteralPath (Join-Path $RepoRoot "Sistema_Gimnasio\PagoButWindow.xaml") -Raw -Encoding UTF8
+    Assert-Check "Cobro táctil: Exacto usa el importe exacto, hay tecla de punto decimal y el efectivo se lee como decimal" (
+        ($tactilCsText -match 'GuardarRecibido\s*\(\s*plan\.Precio\s*\)') -and
+        (-not ($tactilCsText -match 'Math\.Ceiling')) -and
+        ($tactilCsText -match 'NumberStyles\.AllowDecimalPoint') -and
+        ($tactilCsText -match 'AplicarTecla') -and
+        ($pagoButXamlText -match 'Tag="\."') -and
+        ($tactilCsText -match 'TextoRecibidoTecleado\s*\(\s*recibido\s*\)') -and
+        ($tactilCsText -match 'QuitarUltimaTecla')
+    ) "Un plan de 349.50 se cobra exacto, sin subir a 350"
+
     Assert-Check "PagoButWindow reutiliza referencia pendiente de app, consulta ObtenerPagoPorReferencia y permite descarte explícito" (
         ($pagoButText -match 'ControlReintentoCobro') -and
         ($pagoButText -match 'ObtenerOReutilizarReferenciaUnicaPorSocio\s*\(\s*_idMiembro\s*,\s*idMembresia\s*,\s*fechaPago\s*,\s*monto\s*,\s*out\s+eraPendiente\s*\)') -and
