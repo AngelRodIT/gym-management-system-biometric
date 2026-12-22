@@ -85,6 +85,85 @@ namespace Gym_System.Core
     }
 
     /// <summary>
+    /// Evento COBRO_PLAN leído de dbo.AuditoriaOperaciones para un pago concreto.
+    /// </summary>
+    public sealed class EventoCobroPlanAuditado
+    {
+        public EventoCobroPlanAuditado(string resultado, string detalle)
+        {
+            Resultado = resultado;
+            Detalle = detalle;
+        }
+
+        public string Resultado { get; private set; }
+
+        public string Detalle { get; private set; }
+    }
+
+    /// <summary>
+    /// Regla pura (sin SQL) que decide si la auditoría COBRO_PLAN de un pago huérfano
+    /// (Pagos.IdMiembro NULL tras la baja del socio) demuestra que pertenecía al socio solicitado.
+    /// Falla cerrada (#35): la aplicación solo escribe un único evento COBRO_PLAN EXITOSO por pago,
+    /// dentro de la misma transacción que el pago. Cualquier otra cosa (ningún evento, varios, uno con
+    /// resultado ERROR o DENEGADO, otro socio u otra referencia) se trata como contradicción y no
+    /// otorga la titularidad, ni siquiera al socio que coincide.
+    /// </summary>
+    public static class CobroAuditoriaTitularidad
+    {
+        public static bool EsTitularVerificado(
+            IList<EventoCobroPlanAuditado> eventosDelPago,
+            long idMiembroSolicitado,
+            string referenciaPago)
+        {
+            if (eventosDelPago == null || eventosDelPago.Count != 1 || idMiembroSolicitado <= 0 || string.IsNullOrWhiteSpace(referenciaPago))
+            {
+                return false;
+            }
+
+            EventoCobroPlanAuditado evento = eventosDelPago[0];
+            if (evento == null ||
+                !string.Equals(evento.Resultado, ResultadoAuditoria.Exitoso, StringComparison.Ordinal) ||
+                string.IsNullOrEmpty(evento.Detalle))
+            {
+                return false;
+            }
+
+            string detalle = evento.Detalle;
+            string prefijoSocio = string.Format(CultureInfo.InvariantCulture, "SocioId={0};", idMiembroSolicitado);
+            if (!detalle.StartsWith(prefijoSocio, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            // El detalle se guarda con los espacios colapsados, mientras que dbo.Pagos conserva la referencia tal
+            // cual (CobroReferencia.Normalizar admite espacios internos repetidos). Se compara la forma canónica,
+            // la misma regla que dbo.fn_ReferenciaCobro_Canonica en usp_ReferenciaCobro_Emitir/Anular. Si la
+            // auditoría omitió parte de la referencia por parecer un secreto, no prueba nada: falla cerrado en ambos.
+            string referenciaCanonica = AuditoriaSanitizador.ColapsarEspacios(referenciaPago);
+            if (referenciaCanonica.Length == 0)
+            {
+                return false;
+            }
+
+            string segmentoReferencia = "; Ref=" + referenciaCanonica;
+
+            int indice = detalle.IndexOf(segmentoReferencia, StringComparison.Ordinal);
+            while (indice >= 0)
+            {
+                int fin = indice + segmentoReferencia.Length;
+                if (fin == detalle.Length || detalle[fin] == ';')
+                {
+                    return true;
+                }
+
+                indice = detalle.IndexOf(segmentoReferencia, indice + 1, StringComparison.Ordinal);
+            }
+
+            return false;
+        }
+    }
+
+    /// <summary>
     /// Excepción lanzada cuando se intenta reutilizar una ReferenciaOperacion existente
     /// con un socio, plan o importe distinto al pago ya persistido.
     /// </summary>
@@ -3020,24 +3099,14 @@ namespace Gym_System.Core
                     return;
                 }
 
-                long? socioExistente = LeerSocioReferenciaEmitida(conn, null, referencia, conBloqueoActualizacion: false);
-                if (socioExistente.HasValue)
-                {
-                    if (socioExistente.Value != idMiembro)
-                    {
-                        throw new ConflictoReferenciaOperacionException(
-                            referencia,
-                            "La referencia de operación pertenece a otro socio.");
-                    }
-
-                    return;
-                }
-
                 if (operador == null || operador.Id <= 0 || string.IsNullOrWhiteSpace(operador.Usuario))
                 {
                     return;
                 }
 
+                // Delegar siempre al procedimiento en servidor para comprobar dbo.Pagos ANTES que
+                // dbo.ReferenciasCobroEmitidas (#69 punto 2): así una emisión histórica contradictoria
+                // nunca bloquea el reintento legítimo del socio que realmente pagó.
                 try
                 {
                     using (SqlCommand cmdProc = new SqlCommand("dbo.usp_ReferenciaCobro_Emitir", conn))
@@ -3363,6 +3432,9 @@ namespace Gym_System.Core
         /// Adquiere UPDLOCK sobre la fila del socio (esperando a cualquier transacción de cobro en curso
         /// incluso antes de insertar en dbo.Pagos) y lee dbo.Pagos con WITH (READCOMMITTEDLOCK), evitando
         /// lecturas vacías prematuras bajo READ_COMMITTED_SNAPSHOT (RCSI).
+        /// Devuelve null si la referencia no tiene pago y lanza ConflictoReferenciaOperacionException si el pago
+        /// no es demostrablemente del socio (misma regla que el reintento y la anulación, #35), de modo que
+        /// nunca se muestre el comprobante de otro socio ni el de un pago con auditoría contradictoria.
         /// </summary>
         public PagoRegistrado VerificarPagoPendiente(long idMiembro, string referenciaOperacion)
         {
@@ -3387,14 +3459,24 @@ namespace Gym_System.Core
                         bool tieneEsquema005 = TieneEsquemaComprobantes(conn, transaccion);
 
                         // Espera a cualquier RegistrarPagoIdempotente en curso sobre este socio (incluso bajo RCSI).
+                        bool miembroExiste;
                         const string lockMiembro = "SELECT Id FROM dbo.Miembros WITH (UPDLOCK, ROWLOCK) WHERE Id = @IdMiembro";
                         using (SqlCommand cmdLock = new SqlCommand(lockMiembro, conn, transaccion))
                         {
                             cmdLock.Parameters.Add("@IdMiembro", SqlDbType.BigInt).Value = idMiembro;
-                            cmdLock.ExecuteScalar();
+                            object resMiembro = cmdLock.ExecuteScalar();
+                            miembroExiste = resMiembro != null && resMiembro != DBNull.Value;
                         }
 
                         PagoRegistrado pago = LeerPagoPorReferenciaInterno(conn, transaccion, referenciaNormalizada, tieneEsquema005);
+                        if (pago != null && !SocioCoincideConPago(conn, transaccion, pago, idMiembro, miembroExiste))
+                        {
+                            throw new ConflictoReferenciaOperacionException(
+                                referenciaNormalizada,
+                                "No se pudo demostrar que el cobro registrado con esta referencia pertenezca al socio; no se muestra su comprobante. " +
+                                "Pide a administración que revise la auditoría de ese pago.");
+                        }
+
                         transaccion.Commit();
                         return pago;
                     }
@@ -3913,7 +3995,7 @@ namespace Gym_System.Core
             // como propio el pago de otro socio dado de baja.
             return pago.IdMiembro.HasValue
                 ? pago.IdMiembro.Value == idMiembroSolicitado
-                : !miembroExiste && SocioOriginalVerificadoPorAuditoria(conn, transaccion, pago.Id, idMiembroSolicitado);
+                : !miembroExiste && SocioOriginalVerificadoPorAuditoria(conn, transaccion, pago.Id, idMiembroSolicitado, pago.ReferenciaOperacion);
         }
 
         private static void ValidarConsistenciaReintento(
@@ -3949,37 +4031,38 @@ namespace Gym_System.Core
             SqlConnection conn,
             SqlTransaction transaccion,
             long idPago,
-            long idMiembroSolicitado)
+            long idMiembroSolicitado,
+            string referenciaPago)
         {
+            // Se leen TODOS los eventos COBRO_PLAN del pago, sin filtrar por resultado: un evento ERROR o
+            // DENEGADO, o un segundo EXITOSO, sobre un pago confirmado es una contradicción y debe hacer
+            // fallar la verificación (#35). El socio y la referencia se comprueban en
+            // CobroAuditoriaTitularidad. El evento legítimo se inserta en la misma transacción que el
+            // pago, que ya se leyó confirmado, así que no hace falta una lectura bloqueante adicional.
+            // TOP (2) basta: dos eventos ya son una contradicción.
             const string query = @"
-                SELECT
-                    COUNT_BIG(*) AS TotalExitosos,
-                    ISNULL(SUM(CASE WHEN detalle LIKE @PatronSocio THEN CAST(1 AS BIGINT) ELSE CAST(0 AS BIGINT) END), 0) AS Coinciden
+                SELECT TOP (2) resultado, detalle
                 FROM dbo.AuditoriaOperaciones
                 WHERE operacion = N'COBRO_PLAN'
                   AND entidad = N'Pago'
-                  AND entidadId = @IdPago
-                  AND resultado = N'EXITOSO'";
+                  AND entidadId = @IdPago";
 
+            List<EventoCobroPlanAuditado> eventos = new List<EventoCobroPlanAuditado>();
             using (SqlCommand cmd = new SqlCommand(query, conn, transaccion))
             {
                 cmd.Parameters.Add("@IdPago", SqlDbType.BigInt).Value = idPago;
-                cmd.Parameters.Add("@PatronSocio", SqlDbType.NVarChar, 60).Value = string.Format(
-                    CultureInfo.InvariantCulture,
-                    "SocioId={0};%",
-                    idMiembroSolicitado);
                 using (SqlDataReader reader = cmd.ExecuteReader())
                 {
-                    if (reader.Read())
+                    while (reader.Read())
                     {
-                        long totalExitosos = reader.GetInt64(0);
-                        long coinciden = reader.GetInt64(1);
-                        return totalExitosos == 1 && coinciden == 1;
+                        eventos.Add(new EventoCobroPlanAuditado(
+                            reader.IsDBNull(0) ? null : reader.GetString(0),
+                            reader.IsDBNull(1) ? null : reader.GetString(1)));
                     }
                 }
-
-                return false;
             }
+
+            return CobroAuditoriaTitularidad.EsTitularVerificado(eventos, idMiembroSolicitado, referenciaPago);
         }
 
         private static bool EsErrorClaveDuplicada(SqlException ex)

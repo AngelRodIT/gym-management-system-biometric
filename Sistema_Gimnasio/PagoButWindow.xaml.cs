@@ -348,9 +348,9 @@ namespace Sistema_Gimnasio
 
                 // Verificación bloqueante (UPDLOCK en Miembros + READCOMMITTEDLOCK en Pagos) para
                 // esperar a cualquier transacción de cobro en curso incluso bajo READ_COMMITTED_SNAPSHOT.
+                // También valida la titularidad: un pago ajeno o con auditoría contradictoria lanza conflicto.
                 PagoRegistrado pagoPrevio = await Task.Run(() =>
-                    conexion.VerificarPagoPendiente(_idMiembro, referenciaPendiente)
-                    ?? conexion.ObtenerPagoPorReferencia(referenciaPendiente));
+                    conexion.VerificarPagoPendiente(_idMiembro, referenciaPendiente));
                 if (pagoPrevio != null)
                 {
                     _controlReintento.ConfirmarCompletado(
@@ -383,6 +383,19 @@ namespace Sistema_Gimnasio
 
                 _coordinador.RegistrarVerificacionNoEncontrado();
                 ActualizarInterfazEstado();
+            }
+            catch (ConflictoReferenciaOperacionException ex)
+            {
+                // La referencia ya está usada por un pago que no es demostrablemente de este socio: no se muestra
+                // su comprobante y la pendiente se libera, igual que en el conflicto al confirmar el cobro.
+                _controlReintento.DescartarPendiente(
+                    clavePendiente.IdMiembro,
+                    clavePendiente.IdMembresia,
+                    clavePendiente.FechaPago,
+                    clavePendiente.Monto);
+                _coordinador.RegistrarRechazoLimpio(ex.Message);
+                ActualizarInterfazEstado();
+                _mostrarMensaje(ex.Message, "Conflicto de operación", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
             catch (AutorizacionException ex)
             {
@@ -671,8 +684,7 @@ namespace Sistema_Gimnasio
                 if (tienePendienteSocio)
                 {
                     PagoRegistrado pagoPrevio = await Task.Run(() =>
-                        conexion.VerificarPagoPendiente(_idMiembro, referenciaPendiente)
-                        ?? conexion.ObtenerPagoPorReferencia(referenciaPendiente));
+                        conexion.VerificarPagoPendiente(_idMiembro, referenciaPendiente));
                     if (pagoPrevio != null)
                     {
                         _controlReintento.ConfirmarCompletado(
@@ -792,7 +804,8 @@ namespace Sistema_Gimnasio
             }
             catch (ConflictoReferenciaOperacionException ex)
             {
-                _controlReintento.DescartarPendiente();
+                // Con clave explícita: si el conflicto surge en la verificación previa, el control aún no tiene clave activa.
+                _controlReintento.DescartarPendiente(_idMiembro, idMembresia, fechaPago, monto);
                 _coordinador.RegistrarRechazoLimpio(ex.Message);
                 ActualizarInterfazEstado();
                 _mostrarMensaje(ex.Message, "Conflicto de operación", MessageBoxButton.OK, MessageBoxImage.Warning);
@@ -813,7 +826,7 @@ namespace Sistema_Gimnasio
             catch (Exception ex)
             {
                 // Timeout o conexión perdida: se conserva la referencia pendiente y se bloquea un nuevo cobro
-                // hasta verificar el estado con ObtenerPagoPorReferencia. Si falló antes de registrar/enviar
+                // hasta verificar el estado con VerificarPagoPendiente. Si falló antes de registrar/enviar
                 // un cobro nuevo al servidor, no hubo intento de cargo y se limpia la pendiente local.
                 string refIncierta = !string.IsNullOrWhiteSpace(referenciaOperacion)
                     ? referenciaOperacion
