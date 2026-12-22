@@ -5,6 +5,7 @@ using System.Configuration;
 using System.Data;
 using System.Data.SqlClient;
 using System.Globalization;
+using System.Linq;
 using System.Text;
 
 namespace Gym_System.Core
@@ -2091,9 +2092,142 @@ namespace Gym_System.Core
             return dt;
         }
 
-        public DataTable ObtenerUsuarioPorId(long idUsuario)
+        /// <summary>
+        /// Identificadores de socios sin plantilla de huella registrada (solo lectura; no transfiere la plantilla).
+        /// Alimenta el filtro "Sin huella" de la lista de miembros.
+        /// </summary>
+        public HashSet<long> ObtenerIdsSociosSinHuella()
         {
-            Autorizacion.Exigir(PermisoOperacion.VerSocios, "Consultar detalle de socio");
+            Autorizacion.Exigir(PermisoOperacion.VerSocios, "Consultar socios sin huella");
+
+            HashSet<long> ids = new HashSet<long>();
+
+            using (SqlConnection connection = new SqlConnection(connectionString))
+            {
+                connection.Open();
+
+                using (SqlCommand cmd = new SqlCommand(
+                    "SELECT id FROM Miembros WHERE huella IS NULL OR LEN(huella) = 0", connection))
+                using (SqlDataReader reader = cmd.ExecuteReader())
+                {
+                    while (reader.Read())
+                    {
+                        ids.Add(Convert.ToInt64(reader["id"]));
+                    }
+                }
+            }
+
+            return ids;
+        }
+
+        /// <summary>
+        /// Socios cuyo vencimiento cae entre (hoy - diasPasados) y (hoy + diasFuturos), ambos inclusivos.
+        /// Solo lectura y parametrizada; la usa el tablero de inicio ("Vencen esta semana").
+        /// </summary>
+        public DataTable ObtenerSociosPorVencer(DateTime hoy, int diasPasados, int diasFuturos, bool renovarSesion = true)
+        {
+            // Los refrescos automáticos (renovarSesion = false) validan sesión y permiso sin contar como actividad del operador.
+            if (renovarSesion)
+            {
+                Autorizacion.Exigir(PermisoOperacion.VerSocios, "Consultar socios por vencer");
+            }
+            else
+            {
+                Autorizacion.ValidarSinRenovar(PermisoOperacion.VerSocios, "Consultar socios por vencer");
+            }
+
+            DataTable dt = new DataTable();
+            DateTime desde = hoy.Date.AddDays(-Math.Abs(diasPasados));
+            DateTime hastaExclusivo = hoy.Date.AddDays(Math.Abs(diasFuturos) + 1);
+
+            using (SqlConnection connection = new SqlConnection(connectionString))
+            {
+                connection.Open();
+
+                const string query = @"
+                    SELECT
+                        m.id,
+                        m.nombre,
+                        m.fechaInicio,
+                        m.fechaFin,
+                        m.idMembresia,
+                        me.nombre AS NombreMembresia,
+                        me.precio AS PrecioMembresia
+                    FROM Miembros m
+                    LEFT JOIN Membresias me ON m.idMembresia = me.id
+                    WHERE m.fechaFin >= @Desde AND m.fechaFin < @HastaExclusivo
+                    ORDER BY m.fechaFin ASC, m.id ASC";
+
+                using (SqlCommand cmd = new SqlCommand(query, connection))
+                {
+                    cmd.Parameters.Add("@Desde", SqlDbType.DateTime).Value = desde;
+                    cmd.Parameters.Add("@HastaExclusivo", SqlDbType.DateTime).Value = hastaExclusivo;
+
+                    using (SqlDataAdapter adapter = new SqlDataAdapter(cmd))
+                    {
+                        adapter.Fill(dt);
+                    }
+                }
+            }
+
+            return dt;
+        }
+
+        /// <summary>
+        /// Resumen ligero de vigencia (id, nombre, fechaInicio, fechaFin, idMembresia) de hasta 50 socios, sin plantillas
+        /// de huella (a diferencia de <see cref="ObtenerUsuarioPorId"/>, que hace SELECT *). Pensado para listas de recepción.
+        /// </summary>
+        public DataTable ObtenerResumenVigenciaPorIds(IEnumerable<long> ids, bool renovarSesion = true)
+        {
+            // Sin ids no hay nada que consultar: no se revalida al operador (ni se toca SQL) para nada.
+            List<long> lista = (ids ?? new long[0]).Distinct().Take(50).ToList();
+            DataTable dt = new DataTable();
+            if (lista.Count == 0)
+            {
+                return dt;
+            }
+
+            if (renovarSesion)
+            {
+                Autorizacion.Exigir(PermisoOperacion.VerSocios, "Consultar vigencia de socios");
+            }
+            else
+            {
+                Autorizacion.ValidarSinRenovar(PermisoOperacion.VerSocios, "Consultar vigencia de socios");
+            }
+
+            using (SqlConnection connection = new SqlConnection(connectionString))
+            using (SqlCommand cmd = new SqlCommand())
+            {
+                cmd.Connection = connection;
+                string[] parametros = new string[lista.Count];
+                for (int i = 0; i < lista.Count; i++)
+                {
+                    parametros[i] = "@Id" + i.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                    cmd.Parameters.Add(parametros[i], SqlDbType.BigInt).Value = lista[i];
+                }
+
+                cmd.CommandText = "SELECT id, nombre, fechaInicio, fechaFin, idMembresia FROM Miembros WHERE id IN (" + string.Join(", ", parametros) + ")";
+                using (SqlDataAdapter da = new SqlDataAdapter(cmd))
+                {
+                    da.Fill(dt);
+                }
+            }
+
+            return dt;
+        }
+
+        public DataTable ObtenerUsuarioPorId(long idUsuario, bool renovarSesion = true)
+        {
+            // Las consultas automáticas (renovarSesion = false) validan sesión y permiso sin contar como actividad del operador.
+            if (renovarSesion)
+            {
+                Autorizacion.Exigir(PermisoOperacion.VerSocios, "Consultar detalle de socio");
+            }
+            else
+            {
+                Autorizacion.ValidarSinRenovar(PermisoOperacion.VerSocios, "Consultar detalle de socio");
+            }
 
             using (SqlConnection connection = new SqlConnection(connectionString))
             {
