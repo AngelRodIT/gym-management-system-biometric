@@ -1475,7 +1475,7 @@ GO
             # del journal y el estado de las bases de B ANTES de consultar el marcador (si no, solo se vería «Cannot open database»).
             if (($nbCrash.ExitCode -ne 99) -or -not $nbDbAfterCrash) {
                 Show-ChildOutput $nbCrash "Install-Gym (instalación nueva en B, corte base_migrada)"
-                $nbDbsB = @(Get-SqlRows $otherInstance "master" "SELECT name + ' state=' + state_desc + ' acceso=' + user_access_desc + ' auto_close=' + CAST(is_auto_close_on AS NVARCHAR(1)) FROM sys.databases WHERE database_id > 4 ORDER BY name;")
+                $nbDbsB = Get-SqlRows $otherInstance "master" "SELECT name, state_desc, user_access_desc, is_auto_close_on FROM sys.databases WHERE database_id > 4 ORDER BY name;"
                 Write-Host "      Diagnóstico B: código=$($nbCrash.ExitCode); fase=$($nbStCrash.operacionEnCurso.fase); creacionBase=$($nbStCrash.operacionEnCurso.creacionBase); bases=[$($nbDbsB -join '; ')]" -ForegroundColor DarkGray
             }
 
@@ -1488,7 +1488,7 @@ GO
                     $nbMarkerLive = [string](Invoke-SqlScalar $otherInstance $dbName "SELECT CAST(value AS NVARCHAR(200)) FROM sys.extended_properties WHERE class = 0 AND name = N'GymInstalacionOperacion';")
                 } catch {
                     Write-Host "      Diagnóstico B: la base [$dbName] figura en sys.databases pero no abre: $($_.Exception.Message)" -ForegroundColor DarkGray
-                    $nbDbsB = @(Get-SqlRows $otherInstance "master" "SELECT name + ' state=' + state_desc + ' acceso=' + user_access_desc + ' auto_close=' + CAST(is_auto_close_on AS NVARCHAR(1)) + ' owner=' + ISNULL(SUSER_SNAME(owner_sid), N'?') FROM sys.databases WHERE database_id > 4 ORDER BY name;")
+                    $nbDbsB = Get-SqlRows $otherInstance "master" "SELECT name, state_desc, user_access_desc, is_auto_close_on, ISNULL(SUSER_SNAME(owner_sid), N'?') FROM sys.databases WHERE database_id > 4 ORDER BY name;"
                     Write-Host "      Diagnóstico B: bases=[$($nbDbsB -join '; ')]" -ForegroundColor DarkGray
                     Show-ChildOutput $nbCrash "Install-Gym (instalación nueva en B, corte base_migrada)"
                 }

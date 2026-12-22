@@ -1268,15 +1268,14 @@ function Invoke-GymInstallMain {
     $stamp = (Get-Date).ToUniversalTime().ToString("yyyyMMdd_HHmmss")
     if (Test-Path -LiteralPath $logsDir -PathType Container) {
         $logFile = Join-Path $logsDir "install-$stamp-$PID.log"
+        [System.IO.File]::Open($logFile, [System.IO.FileMode]::CreateNew).Dispose()
+        Set-GymOwnerAdministrators -Path $logFile
         try {
             Start-Transcript -LiteralPath $logFile -Append | Out-Null
             $script:TranscriptStarted = $true
             $script:TranscriptPath = $logFile
         } catch {
             Write-Warning "No se pudo iniciar la transcripción en '$logFile': $($_.Exception.Message)"
-        }
-        if ($script:TranscriptStarted) {
-            Set-GymOwnerAdministrators -Path $logFile
         }
     }
 
