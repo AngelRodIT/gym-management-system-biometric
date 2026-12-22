@@ -39,6 +39,10 @@
 .PARAMETER AlertConfigPath
     Ruta opcional a la configuracion del notificador (JSON fuera del repositorio). Si se indica, se entrega al script
     de -AlertScriptPath como -ConfigPath.
+.PARAMETER TaskAccount
+    Cuenta (nombre o SID) con la que corre la tarea programada. Si se indica, se entrega al script de -AlertScriptPath
+    como -TaskAccount para que acepte la bandeja concedida a esa cuenta (necesario con S4U y cuentas sin '$').
+    Register-BackupTask.ps1 la fija automaticamente cuando -RunAsAccount no es SYSTEM.
 .PARAMETER SkipRetention
     Si se especifica, omite la fase de depuración por retención tras verificar el respaldo y conserva todas las copias
     anteriores intactas (útil para respaldos previos a migración o respaldos de seguridad en reversión).
@@ -63,6 +67,7 @@ param(
     [string[]]$AllowedAclPrincipals = @(),
     [string]$StatusPath = "",
     [string]$AlertConfigPath = "",
+    [string]$TaskAccount = "",
     [switch]$SkipRetention
 )
 
@@ -206,6 +211,13 @@ function Send-BackupFailureAlert {
             $alertCmdInfo = Get-Command -Name $AlertScriptPath -ErrorAction SilentlyContinue
             if ($null -ne $alertCmdInfo -and $null -ne $alertCmdInfo.Parameters -and $alertCmdInfo.Parameters.ContainsKey('RetentionState')) {
                 $alertArgs['RetentionState'] = $RetentionState
+            }
+            if (-not [string]::IsNullOrWhiteSpace($TaskAccount)) {
+                if ($null -ne $alertCmdInfo -and $null -ne $alertCmdInfo.Parameters -and $alertCmdInfo.Parameters.ContainsKey('TaskAccount')) {
+                    $alertArgs['TaskAccount'] = $TaskAccount
+                } else {
+                    Write-BackupLog -Level "WARN" -Message "El script de alerta '$AlertScriptPath' no admite -TaskAccount; se invoca sin la cuenta de la tarea."
+                }
             }
             $global:LASTEXITCODE = 0
             & $AlertScriptPath @alertArgs

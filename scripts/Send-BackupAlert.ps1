@@ -13,6 +13,7 @@
          alerta en la bandeja de reserva protegida, registra el problema en esa alerta y sale con codigo 3.
          Si no se indico -ConfigPath ni GYM_BACKUP_ALERT_CONFIG y el archivo opcional %ProgramData%\GymSystem\backup-alert.json
          no existe, opera en modo solo bandeja local (codigo 0).
+         Un OutboxDirectory invalido (caracteres no permitidos, ruta relativa o raiz) cuenta como configuracion danada.
       3. Si la bandeja configurada no es confiable, la ignora, entrega en la bandeja de reserva protegida, registra el
          problema y sale con codigo 3. Si la bandeja de reserva tampoco es confiable, falla cerrado con codigo 4.
       4. Si la configuracion confiable define un bloque Smtp, envia ademas un correo RESUMIDO (sin detalle tecnico, sin
@@ -265,6 +266,20 @@ function New-ProtectedAlertOutbox {
     [System.IO.Directory]::SetAccessControl($Path, $sec)
 }
 
+function ConvertTo-AlertOutboxPath {
+    param([Parameter(Mandatory = $true)][string]$Value)
+    $raw = $Value.Trim()
+    if ($raw -notmatch '^(?:[A-Za-z]:\\|\\\\[^\\/?*:]+\\[^\\/]+)') {
+        throw "OutboxDirectory ('$raw') debe ser una ruta absoluta con unidad (C:\...) o UNC (\\servidor\recurso\...)"
+    }
+    $full = [System.IO.Path]::GetFullPath($raw)
+    $root = [System.IO.Path]::GetPathRoot($full)
+    if ($full.TrimEnd('\').Equals($root.TrimEnd('\'), [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "OutboxDirectory ('$raw') no puede ser la raiz de una unidad o recurso compartido"
+    }
+    return $full.TrimEnd('\')
+}
+
 function Get-SummaryRetentionLine {
     param([string]$State, [string]$DetailMessage)
     $normalized = if (-not [string]::IsNullOrWhiteSpace($State)) { $State.Trim().ToUpperInvariant() } else { "" }
@@ -341,11 +356,22 @@ $currentIsSystem = ($currentUserSid -eq $SidSystem)
 $currentIdentitySids = @($currentUserSid) + @($currentIdentity.Groups | ForEach-Object { $_.Value })
 
 $taskSidToGrant = ""
+$taskAccountError = $null
+$resolvedTaskSid = $null
 if (-not [string]::IsNullOrWhiteSpace($TaskAccount)) {
-    $resolvedTaskSid = ConvertTo-AlertSid -Account $TaskAccount
-    if ($BroadNonAdminSids -contains $resolvedTaskSid) {
-        throw "La cuenta de tarea '$TaskAccount' ($resolvedTaskSid) es un grupo amplio no permitido."
+    # Un -TaskAccount ilegible o amplio no debe suprimir la alerta: se ignora, se usa la identidad del proceso y se
+    # registra el problema en la alerta (codigo 3).
+    try {
+        $resolvedTaskSid = ConvertTo-AlertSid -Account $TaskAccount
+        if ($BroadNonAdminSids -contains $resolvedTaskSid) {
+            throw "es un grupo amplio no permitido ($resolvedTaskSid)"
+        }
+    } catch {
+        $taskAccountError = "Cuenta de tarea '$TaskAccount' ignorada: $($_.Exception.Message)"
+        $resolvedTaskSid = $null
     }
+}
+if ($null -ne $resolvedTaskSid) {
     $taskCheckSids = @($resolvedTaskSid)
     $allowedOutboxWriters = @($TrustedAdminSids)
     if ($TrustedAdminSids -notcontains $resolvedTaskSid) {
@@ -403,7 +429,14 @@ try {
 
 $candidates = New-Object System.Collections.Generic.List[string]
 if ($null -ne $config -and -not [string]::IsNullOrWhiteSpace([string]$config.OutboxDirectory)) {
-    $candidates.Add([System.IO.Path]::GetFullPath([string]$config.OutboxDirectory).TrimEnd('\'))
+    # Una ruta invalida (caracteres no permitidos, relativa o raiz) en un JSON valido NO debe suprimir la alerta:
+    # se trata como configuracion danada y la alerta se entrega en la bandeja de reserva protegida (codigo 3).
+    try {
+        $candidates.Add((ConvertTo-AlertOutboxPath -Value ([string]$config.OutboxDirectory)))
+    } catch {
+        $configError = "OutboxDirectory invalido en la configuracion de alertas '$ConfigPath', configuracion ignorada: $($_.Exception.Message)"
+        $config = $null
+    }
 }
 if (-not $candidates.Contains($defaultOutbox)) {
     $candidates.Add($defaultOutbox)
@@ -453,6 +486,13 @@ if ($null -eq $alertFile) {
     exit 4
 }
 Write-Host "BACKUP_ALERT_FILE=$alertFile"
+
+if ($null -ne $taskAccountError) {
+    Add-Content -LiteralPath $alertFile -Value "`r`nCUENTA_TAREA=ERROR: $taskAccountError" -Encoding UTF8
+    Write-Warning $taskAccountError
+    Write-Host "BACKUP_ALERT_TASK_ACCOUNT=INVALID"
+    if ($null -eq $configError) { exit 3 }
+}
 
 if ($null -ne $configError) {
     Add-Content -LiteralPath $alertFile -Value "`r`nCONFIG_ALERTA=ERROR: $configError" -Encoding UTF8

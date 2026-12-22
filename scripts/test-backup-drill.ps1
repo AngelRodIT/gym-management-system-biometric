@@ -12,6 +12,12 @@
       A5. Un fallo de respaldo (sqlcmd ausente) produce alerta: codigo != 0, archivo de estado FAILED, alerta en bandeja,
           bitacora ERROR, evento 1001 en el Visor de eventos y copia previa conservada.
       A6. Send-BackupAlert.ps1 con SMTP configurado (sin secretos) registra el fallo de envio y sale con codigo 2.
+      A7. Deuda #41: una junction no elude RUTA_SOLAPADA; un JSON de alertas de origen modificable por no administradores
+          (directo, por junction o con permiso de reemplazo en un ancestro de la ruta fisica) se rechaza antes de leerlo;
+          un JSON valido en UTF-16LE (con BOM de Out-File o sin BOM, reescrito a UTF-8 con BOM al instalar) se acepta y
+          Send-BackupAlert lo lee; la bandeja no puede coincidir con el destino (ni por alias 8.3 inexistente como GYMBAC~1
+          ni en la comprobacion post-creacion previa a ACL via recurso loopback UNC); la tarea S4U sin '$' recibe -TaskAccount
+          y su bandeja se acepta; un OutboxDirectory o -TaskAccount invalido no suprime la alerta de reserva.
     Fase B (en vivo; obligatoria con -RequireLive, sin SKIP):
       B1. Crea dos instancias LocalDB privadas (origen y destino) y carga el esquema database/SistemaGimnasio.sql con
           datos sinteticos.
@@ -65,13 +71,26 @@ function Assert-Check {
 }
 
 function Invoke-PsFile {
-    param([string]$ScriptPath, [object[]]$Arguments = @())
+    param(
+        [string]$ScriptPath,
+        [object[]]$Arguments = @(),
+        [string]$ProgramDataOverride = ""
+    )
     $prev = $ErrorActionPreference
+    $effectiveProgramData = if (-not [string]::IsNullOrWhiteSpace($ProgramDataOverride)) { $ProgramDataOverride } else { $script:drillProgramData }
+    $hadPrevProgramData = Test-Path Env:\ProgramData
+    $prevProgramData = if ($hadPrevProgramData) { $env:ProgramData } else { $null }
     $ErrorActionPreference = "Continue"
     try {
+        if (-not [string]::IsNullOrWhiteSpace($effectiveProgramData)) {
+            $env:ProgramData = $effectiveProgramData
+        }
         $raw = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $ScriptPath @Arguments 2>&1
         $code = $LASTEXITCODE
     } finally {
+        if (-not [string]::IsNullOrWhiteSpace($effectiveProgramData)) {
+            if ($hadPrevProgramData) { $env:ProgramData = $prevProgramData } else { Remove-Item Env:\ProgramData -ErrorAction SilentlyContinue }
+        }
         $ErrorActionPreference = $prev
     }
     $lines = @($raw | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { [string]$_ } })
@@ -219,10 +238,19 @@ New-Item -ItemType Directory -Path $ResultDirectory -Force | Out-Null
 $currentSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $isAdmin = ([System.Security.Principal.WindowsPrincipal][System.Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
 
-$programDataDir = if ([string]::IsNullOrWhiteSpace($env:ProgramData)) { "C:\ProgramData" } else { $env:ProgramData }
-$defaultAlertParent = Join-Path $programDataDir "GymSystem"
-$defaultOutbox = Join-Path $defaultAlertParent "BackupAlerts"
-$defaultAlertJson = Join-Path $defaultAlertParent "backup-alert.json"
+$realProgramDataDir = if ([string]::IsNullOrWhiteSpace($env:ProgramData)) { "C:\ProgramData" } else { $env:ProgramData }
+$realDefaultAlertParent = Join-Path $realProgramDataDir "GymSystem"
+$realDefaultOutbox = Join-Path $realDefaultAlertParent "BackupAlerts"
+$realDefaultAlertJson = Join-Path $realDefaultAlertParent "backup-alert.json"
+$realOutboxExistedAtStart = Test-Path -LiteralPath $realDefaultOutbox
+$realOutboxEntriesAtStart = if ($realOutboxExistedAtStart) {
+    @(Get-ChildItem -LiteralPath $realDefaultOutbox -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+} else { @() }
+$realAlertJsonExistedAtStart = Test-Path -LiteralPath $realDefaultAlertJson
+$defaultAlertParent = $realDefaultAlertParent
+$defaultOutbox = $realDefaultOutbox
+$defaultAlertJson = $realDefaultAlertJson
+$script:drillProgramData = $null
 $secureRoot = $tempRoot
 $script:secureRootToRemove = $null
 $script:ownerTestDirToRemove = $null
@@ -248,6 +276,7 @@ $metrics = [ordered]@{
     tablesCompared      = $null
     scheduledTaskResult = $null
     scheduledTaskScope  = "Tarea de simulacro ejecutada como NT AUTHORITY\SYSTEM con fallo forzado de ACL; NO prueba permisos SQL de produccion (db_backupoperator + CREATE DATABASE ni NT SERVICE\MSSQL`$SQLEXPRESS01). Verificar con cuentas reales en el piloto (Docs/OPERATIONS.md)."
+    s4uCheckScope       = "El caso S4U (A7e) se ejecuta bajo el contexto elevado del administrador del simulacro con una cuenta local de prueba deshabilitada: valida el paso de -TaskAccount y la comprobacion de ACL, pero NO ejecuta el proceso con el token real de inicio de sesion S4U ni prueba permisos efectivos de escritura en disco de esa cuenta. Verificar con la cuenta dedicada real en el piloto (Docs/OPERATIONS.md)."
 }
 
 $sqllocaldb = $null
@@ -262,9 +291,16 @@ Write-Host "====================================================" -ForegroundCol
 
 try {
     if ($isAdmin) {
-        $secureRoot = Join-Path $programDataDir ("GymSystemCI_" + $runId)
+        $secureRoot = Join-Path $realProgramDataDir ("GymSystemCI_" + $runId)
         Set-ProtectedAdminDirectory -Path $secureRoot
         $script:secureRootToRemove = $secureRoot
+        # Aislar %ProgramData% para los subprocesos del simulacro: nunca mover, modificar ni borrar
+        # %ProgramData%\GymSystem\BackupAlerts ni backup-alert.json reales del equipo.
+        $script:drillProgramData = Join-Path $secureRoot "ProgramData"
+        Set-ProtectedAdminDirectory -Path $script:drillProgramData
+        $defaultAlertParent = Join-Path $script:drillProgramData "GymSystem"
+        $defaultOutbox = Join-Path $defaultAlertParent "BackupAlerts"
+        $defaultAlertJson = Join-Path $defaultAlertParent "backup-alert.json"
         Set-ProtectedAdminDirectory -Path $defaultAlertParent
         Set-ProtectedAdminDirectory -Path $defaultOutbox
 
@@ -671,6 +707,289 @@ try {
         }
     }
 
+    # =========================================================
+    # A7. Deuda #41: junctions, JSON de alertas no confiable, bandeja solapada con el destino, S4U y OutboxDirectory invalido
+    # =========================================================
+    Write-Host "`n--- A7: Deuda #41 (rutas equivalentes, origen de configuracion, bandeja, cuenta de tarea, ruta invalida) ---" -ForegroundColor Yellow
+    # A7a. Una junction hacia el destino no elude el rechazo de rutas solapadas (comparacion por ruta final)
+    $jReal = Join-Path $secureRoot "junction_real_backups"
+    $jAlias = Join-Path $secureRoot "junction_alias"
+    New-Item -ItemType Directory -Path $jReal -Force | Out-Null
+    $null = New-Item -ItemType Junction -Path $jAlias -Target $jReal -ErrorAction Stop
+    $jInstall = Join-Path $jAlias "InstalledCode"
+    $jv = Invoke-PsFile -ScriptPath $registerPs1 -Arguments @("-BackupDirectory", $jReal, "-InstallDirectory", $jInstall,
+        "-TaskName", $whatIfTaskName, "-TaskPath", "\GymSystemCI\", "-WhatIf")
+    Assert-Check "Register-BackupTask refuses InstallDirectory reaching BackupDirectory through a junction (RUTA_SOLAPADA)" `
+        (($jv.ExitCode -ne 0) -and ($jv.Text -match 'RUTA_SOLAPADA') -and (-not (Test-Path -LiteralPath (Join-Path $jReal "InstalledCode")))) "exit=$($jv.ExitCode) out=$($jv.Text)"
+    $jv2 = Invoke-PsFile -ScriptPath $registerPs1 -Arguments @("-BackupDirectory", $jAlias, "-InstallDirectory", $jReal,
+        "-TaskName", $whatIfTaskName, "-TaskPath", "\GymSystemCI\", "-WhatIf")
+    Assert-Check "Register-BackupTask refuses InstallDirectory equal to BackupDirectory under another name (junction)" `
+        (($jv2.ExitCode -ne 0) -and ($jv2.Text -match 'RUTA_SOLAPADA')) "exit=$($jv2.ExitCode) out=$($jv2.Text)"
+
+    # A7b. JSON de alertas de origen modificable por usuarios no administradores: rechazado ANTES de leerlo
+    $unsafeCfgDir = Join-Path $tempRoot "unsafe_cfg_dir"
+    New-Item -ItemType Directory -Path $unsafeCfgDir -Force | Out-Null
+    Grant-TestAce -Path $unsafeCfgDir -Sid "S-1-5-32-545" -Rights Modify -Inherit
+    $unsafeCfg = Join-Path $unsafeCfgDir "backup-alert.json"
+    Write-AlertConfig -Path $unsafeCfg -Outbox (Join-Path $tempRoot "redirigida_no_debe_existir")
+    $uc = Invoke-PsFile -ScriptPath $registerPs1 -Arguments @("-BackupDirectory", $whatIfDir, "-TaskName", $whatIfTaskName, "-TaskPath", "\GymSystemCI\",
+        "-AlertConfigPath", $unsafeCfg, "-WhatIf")
+    Assert-Check "Register-BackupTask refuses an alert config writable by non-admin users (CONFIG_NO_CONFIABLE)" `
+        (($uc.ExitCode -ne 0) -and ($uc.Text -match 'CONFIG_NO_CONFIABLE') -and ($uc.Text -notmatch 'TASK_PLAN_ARGUMENTS')) "exit=$($uc.ExitCode) out=$($uc.Text)"
+
+    if ($isAdmin) {
+        # A7b2. Ruta protegida que llega al JSON por una junction hacia una carpeta escribible: se verifica la ruta final
+        $cfgJunction = Join-Path $secureRoot "cfg_junction"
+        $null = New-Item -ItemType Junction -Path $cfgJunction -Target $unsafeCfgDir -ErrorAction Stop
+        $ucj = Invoke-PsFile -ScriptPath $registerPs1 -Arguments @("-BackupDirectory", $whatIfDir, "-TaskName", $whatIfTaskName, "-TaskPath", "\GymSystemCI\",
+            "-AlertConfigPath", (Join-Path $cfgJunction "backup-alert.json"), "-WhatIf")
+        Assert-Check "Register-BackupTask refuses an alert config reached through a junction to a user-writable folder" `
+            (($ucj.ExitCode -ne 0) -and ($ucj.Text -match 'CONFIG_NO_CONFIABLE')) "exit=$($ucj.ExitCode) out=$($ucj.Text)"
+
+        # A7b3. JSON y su carpeta directa estan protegidos (solo SYSTEM/Administradores) y la junction vive bajo una ruta
+        # protegida, pero un ANCESTRO de la ruta fisica permite reemplazarla: solo falla si se comprueba la ruta final.
+        $physUnsafeAncestor = Join-Path $tempRoot "phys_unsafe_ancestor"
+        New-Item -ItemType Directory -Path $physUnsafeAncestor -Force | Out-Null
+        Grant-TestAce -Path $physUnsafeAncestor -Sid "S-1-5-32-545" -Rights FullControl -Inherit
+        $physProtectedLeaf = Join-Path $physUnsafeAncestor "protected_cfg_leaf"
+        Set-ProtectedAdminDirectory -Path $physProtectedLeaf
+        $physProtectedJson = Join-Path $physProtectedLeaf "backup-alert.json"
+        Write-AlertConfig -Path $physProtectedJson -Outbox (Join-Path $secureRoot "phys_anc_outbox")
+        Set-TestOwner -Path $physProtectedJson -Account "*S-1-5-32-544"
+        $cfgAncJunction = Join-Path $secureRoot "cfg_ancestor_junction"
+        $null = New-Item -ItemType Junction -Path $cfgAncJunction -Target $physProtectedLeaf -ErrorAction Stop
+        $ucja = Invoke-PsFile -ScriptPath $registerPs1 -Arguments @("-BackupDirectory", $whatIfDir, "-TaskName", $whatIfTaskName, "-TaskPath", "\GymSystemCI\",
+            "-AlertConfigPath", (Join-Path $cfgAncJunction "backup-alert.json"), "-WhatIf")
+        Assert-Check "Register-BackupTask refuses a protected alert config whose physical path ancestor grants replace access (final-path check)" `
+            (($ucja.ExitCode -ne 0) -and ($ucja.Text -match 'CONFIG_NO_CONFIABLE') -and ($ucja.Text -match 'ruta final') -and ($ucja.Text -match 'phys_unsafe_ancestor')) `
+            "exit=$($ucja.ExitCode) out=$($ucja.Text)"
+
+        # A7b4. JSON valido guardado en UTF-16LE con BOM (como Out-File en PowerShell 5.1): aceptado, parseado y utilizable
+        $utf16Outbox = Join-Path $secureRoot "utf16_outbox"
+        $utf16Cfg = Join-Path $secureRoot "alert-config-utf16le.json"
+        ([ordered]@{ OutboxDirectory = $utf16Outbox } | ConvertTo-Json) | Out-File -FilePath $utf16Cfg -Encoding Unicode
+        Set-TestOwner -Path $utf16Cfg -Account "*S-1-5-32-544"
+        $utf16Bytes = [System.IO.File]::ReadAllBytes($utf16Cfg)
+        $hasUtf16LeBom = ($utf16Bytes.Length -ge 2) -and ($utf16Bytes[0] -eq 0xFF) -and ($utf16Bytes[1] -eq 0xFE)
+        $u16 = Invoke-PsFile -ScriptPath $registerPs1 -Arguments @("-BackupDirectory", $whatIfDir, "-TaskName", $whatIfTaskName, "-TaskPath", "\GymSystemCI\",
+            "-AlertConfigPath", $utf16Cfg, "-WhatIf")
+        $u16OutboxLine = ($u16.Lines | Where-Object { $_ -match '^TASK_PLAN_ALERT_OUTBOX=' } | Select-Object -First 1)
+        Assert-Check "Register-BackupTask accepts a valid UTF-16LE (Out-File) alert config and reads its OutboxDirectory" `
+            ($hasUtf16LeBom -and ($u16.ExitCode -eq 0) -and ($null -ne $u16OutboxLine) -and $u16OutboxLine.Contains($utf16Outbox)) `
+            "bom=$hasUtf16LeBom, exit=$($u16.ExitCode), outboxes=$u16OutboxLine, out=$($u16.Text)"
+
+        $utf16OverlapCfg = Join-Path $secureRoot "alert-config-utf16le-overlap.json"
+        ([ordered]@{ OutboxDirectory = $jReal } | ConvertTo-Json) | Out-File -FilePath $utf16OverlapCfg -Encoding Unicode
+        Set-TestOwner -Path $utf16OverlapCfg -Account "*S-1-5-32-544"
+        $u16Ov = Invoke-PsFile -ScriptPath $registerPs1 -Arguments @("-BackupDirectory", $jReal, "-InstallDirectory", (Join-Path $tempRoot "inst_u16"),
+            "-TaskName", $whatIfTaskName, "-TaskPath", "\GymSystemCI\", "-AlertConfigPath", $utf16OverlapCfg, "-WhatIf")
+        Assert-Check "Register-BackupTask rejects a UTF-16LE alert config whose OutboxDirectory overlaps BackupDirectory" `
+            (($u16Ov.ExitCode -ne 0) -and ($u16Ov.Text -match 'RUTA_SOLAPADA: -BackupDirectory')) "exit=$($u16Ov.ExitCode) out=$($u16Ov.Text)"
+
+        $u16Alert = Invoke-PsFile -ScriptPath $alertPs1 -Arguments @("-Subject", "[ALERTA RESPALDO] utf16le", "-Message", "fallo sintetico utf16le", "-ConfigPath", $utf16Cfg)
+        $u16AlertFiles = @(Get-ChildItem -LiteralPath $utf16Outbox -Filter "backup-alert_*.txt" -ErrorAction SilentlyContinue)
+        Assert-Check "Send-BackupAlert delivers local alert from a UTF-16LE (Out-File) config" `
+            (($u16Alert.ExitCode -eq 0) -and ($u16AlertFiles.Count -eq 1)) "exit=$($u16Alert.ExitCode), archivos=$($u16AlertFiles.Count)"
+
+        $a7SafeBin = Join-Path $secureRoot "a7_safe_bin"
+        Set-ProtectedAdminDirectory -Path $a7SafeBin
+        $a7SafeSqlcmd = Join-Path $a7SafeBin "sqlcmd.exe"
+        Copy-Item -LiteralPath (Join-Path $env:SystemRoot "System32\whoami.exe") -Destination $a7SafeSqlcmd
+        Set-TestOwner -Path $a7SafeSqlcmd -Account "*S-1-5-32-544"
+
+        # A7b5. JSON valido en UTF-16LE SIN BOM: Register-BackupTask lo decodifica e instala la copia en UTF-8 con BOM
+        # para que Get-Content en PowerShell 5.1 (Send-BackupAlert) lo lea siempre sin degradarlo a ANSI.
+        $utf16NoBomOutbox = Join-Path $secureRoot "utf16_nobom_outbox"
+        $utf16NoBomCfg = Join-Path $secureRoot "alert-config-utf16le-nobom.json"
+        $utf16NoBomJson = ([ordered]@{ OutboxDirectory = $utf16NoBomOutbox } | ConvertTo-Json)
+        $utf16NoBomRaw = (New-Object System.Text.UnicodeEncoding($false, $false)).GetBytes($utf16NoBomJson)
+        [System.IO.File]::WriteAllBytes($utf16NoBomCfg, $utf16NoBomRaw)
+        Set-TestOwner -Path $utf16NoBomCfg -Account "*S-1-5-32-544"
+        $hasNoBomUtf16Le = ($utf16NoBomRaw.Length -ge 2) -and ($utf16NoBomRaw[0] -ne 0xFF) -and ($utf16NoBomRaw[0] -ne 0x00) -and ($utf16NoBomRaw[1] -eq 0x00)
+        $u16NoBomTaskName = "GymDrillU16NoBom_$runId"
+        $u16NoBomInst = Join-Path $secureRoot "u16_nobom_inst"
+        $u16NoBomBk = Join-Path $tempRoot "u16_nobom_bk"
+        $u16NoBomLog = Join-Path $tempRoot "u16_nobom_log"
+        try {
+            $u16NoBomReg = Invoke-PsFile -ScriptPath $registerPs1 -Arguments @("-BackupDirectory", $u16NoBomBk, "-LogDirectory", $u16NoBomLog,
+                "-InstallDirectory", $u16NoBomInst, "-TaskName", $u16NoBomTaskName, "-TaskPath", "\GymSystemCI\",
+                "-NoSqlServiceAccount", "-SqlcmdPath", $a7SafeSqlcmd, "-AlertConfigPath", $utf16NoBomCfg)
+            $installedNoBomCfg = Join-Path $u16NoBomInst "backup-alert.json"
+            $installedNoBomBytes = if (Test-Path -LiteralPath $installedNoBomCfg -PathType Leaf) { [System.IO.File]::ReadAllBytes($installedNoBomCfg) } else { @() }
+            $installedHasUtf8Bom = ($installedNoBomBytes.Length -ge 3) -and ($installedNoBomBytes[0] -eq 0xEF) -and ($installedNoBomBytes[1] -eq 0xBB) -and ($installedNoBomBytes[2] -eq 0xBF)
+            Assert-Check "Register-BackupTask rewrites a BOM-less UTF-16LE alert config as UTF-8 with BOM on install" `
+                ($hasNoBomUtf16Le -and ($u16NoBomReg.ExitCode -eq 0) -and $installedHasUtf8Bom) `
+                "srcNoBomUtf16Le=$hasNoBomUtf16Le, exit=$($u16NoBomReg.ExitCode), installedUtf8Bom=$installedHasUtf8Bom out=$($u16NoBomReg.Text)"
+            $u16NoBomAlert = Invoke-PsFile -ScriptPath $alertPs1 -Arguments @("-Subject", "[ALERTA RESPALDO] utf16le-nobom", "-Message", "fallo sintetico utf16le sin BOM", "-ConfigPath", $installedNoBomCfg)
+            $u16NoBomAlertFiles = @(Get-ChildItem -LiteralPath $utf16NoBomOutbox -Filter "backup-alert_*.txt" -ErrorAction SilentlyContinue)
+            Assert-Check "Send-BackupAlert (PS 5.1 Get-Content) reads the installed copy from a BOM-less UTF-16LE config and delivers locally" `
+                (($u16NoBomAlert.ExitCode -eq 0) -and ($u16NoBomAlertFiles.Count -eq 1)) `
+                "exit=$($u16NoBomAlert.ExitCode), archivos=$($u16NoBomAlertFiles.Count) out=$($u16NoBomAlert.Text)"
+        } finally {
+            $u16TaskObj = Get-ScheduledTask -TaskName $u16NoBomTaskName -TaskPath "\GymSystemCI\" -ErrorAction SilentlyContinue
+            if ($u16TaskObj) {
+                try { Unregister-ScheduledTask -TaskName $u16NoBomTaskName -TaskPath "\GymSystemCI\" -Confirm:$false -ErrorAction SilentlyContinue } catch { }
+            }
+        }
+
+        # A7c. Bandeja configurada igual al destino (directo y por junction): rechazada, el servicio SQL no pierde la escritura
+        $sameCfg = Join-Path $secureRoot "alert-config-same.json"
+        Write-AlertConfig -Path $sameCfg -Outbox $jReal
+        $so = Invoke-PsFile -ScriptPath $registerPs1 -Arguments @("-BackupDirectory", $jReal, "-InstallDirectory", (Join-Path $tempRoot "inst_same"),
+            "-TaskName", $whatIfTaskName, "-TaskPath", "\GymSystemCI\", "-AlertConfigPath", $sameCfg, "-WhatIf")
+        Assert-Check "Register-BackupTask refuses an alert outbox equal to BackupDirectory (RUTA_SOLAPADA)" `
+            (($so.ExitCode -ne 0) -and ($so.Text -match 'RUTA_SOLAPADA: -BackupDirectory') -and ($so.Text -match 'bandeja')) "exit=$($so.ExitCode) out=$($so.Text)"
+        $aliasCfg = Join-Path $secureRoot "alert-config-alias.json"
+        Write-AlertConfig -Path $aliasCfg -Outbox (Join-Path $jAlias "alertas")
+        $sa = Invoke-PsFile -ScriptPath $registerPs1 -Arguments @("-BackupDirectory", $jReal, "-InstallDirectory", (Join-Path $tempRoot "inst_alias"),
+            "-TaskName", $whatIfTaskName, "-TaskPath", "\GymSystemCI\", "-AlertConfigPath", $aliasCfg, "-WhatIf")
+        Assert-Check "Register-BackupTask refuses an alert outbox inside BackupDirectory reached through a junction" `
+            (($sa.ExitCode -ne 0) -and ($sa.Text -match 'RUTA_SOLAPADA: -BackupDirectory')) "exit=$($sa.ExitCode) out=$($sa.Text)"
+
+        # A7c2. Ni el destino (GymBackups) ni la bandeja con forma de nombre corto 8.3 (GYMBAC~1) existen aun:
+        # si no se rechaza o re-verifica antes de aplicar ACL, NTFS puede asignar GYMBAC~1 al destino al crearlo y
+        # la ACL de alertas borraria el permiso del servicio SQL sobre el destino.
+        $s83Parent = Join-Path $secureRoot "s83_overlap"
+        Set-ProtectedAdminDirectory -Path $s83Parent
+        $s83Backup = Join-Path $s83Parent "GymBackups"
+        $s83ShortOutbox = Join-Path $s83Parent "GYMBAC~1"
+        $s83ShortNested = Join-Path $s83ShortOutbox "alertas"
+        $s83Cfg = Join-Path $secureRoot "alert-config-s83.json"
+        Write-AlertConfig -Path $s83Cfg -Outbox $s83ShortOutbox
+        $s83NestedCfg = Join-Path $secureRoot "alert-config-s83-nested.json"
+        Write-AlertConfig -Path $s83NestedCfg -Outbox $s83ShortNested
+        $s83Wi = Invoke-PsFile -ScriptPath $registerPs1 -Arguments @("-BackupDirectory", $s83Backup, "-InstallDirectory", (Join-Path $secureRoot "s83_inst_wi"),
+            "-TaskName", $whatIfTaskName, "-TaskPath", "\GymSystemCI\", "-AlertConfigPath", $s83Cfg, "-WhatIf")
+        Assert-Check "Register-BackupTask refuses non-existent 8.3 short-name outbox (GYMBAC~1) alongside non-existent GymBackups (-WhatIf)" `
+            (($s83Wi.ExitCode -ne 0) -and ($s83Wi.Text -match 'RUTA_INVALIDA|RUTA_SOLAPADA') -and (-not (Test-Path -LiteralPath $s83Backup)) -and (-not (Test-Path -LiteralPath $s83ShortOutbox))) `
+            "exit=$($s83Wi.ExitCode) out=$($s83Wi.Text)"
+        $s83NestedWi = Invoke-PsFile -ScriptPath $registerPs1 -Arguments @("-BackupDirectory", $s83Backup, "-InstallDirectory", (Join-Path $secureRoot "s83_inst_wi2"),
+            "-TaskName", $whatIfTaskName, "-TaskPath", "\GymSystemCI\", "-AlertConfigPath", $s83NestedCfg, "-WhatIf")
+        Assert-Check "Register-BackupTask refuses nested non-existent 8.3 short-name outbox (GYMBAC~1\alertas) (-WhatIf)" `
+            (($s83NestedWi.ExitCode -ne 0) -and ($s83NestedWi.Text -match 'RUTA_INVALIDA|RUTA_SOLAPADA')) "exit=$($s83NestedWi.ExitCode) out=$($s83NestedWi.Text)"
+
+        $s83TaskName = "GymDrillS83_$runId"
+        $s83InstReal = Join-Path $secureRoot "s83_inst_real"
+        $s83RealArgs = @("-BackupDirectory", $s83Backup, "-LogDirectory", (Join-Path $tempRoot "s83_logs"), "-InstallDirectory", $s83InstReal,
+            "-TaskName", $s83TaskName, "-TaskPath", "\GymSystemCI\", "-SqlcmdPath", $a7SafeSqlcmd, "-AlertConfigPath", $s83Cfg)
+        if ($stdUserName) { $s83RealArgs += @("-SqlServiceAccount", $stdUserName) } else { $s83RealArgs += "-NoSqlServiceAccount" }
+        $s83Real = Invoke-PsFile -ScriptPath $registerPs1 -Arguments $s83RealArgs
+        $s83Task = Get-ScheduledTask -TaskName $s83TaskName -TaskPath "\GymSystemCI\" -ErrorAction SilentlyContinue
+        if ($s83Task) {
+            try { Unregister-ScheduledTask -TaskName $s83TaskName -TaskPath "\GymSystemCI\" -Confirm:$false -ErrorAction SilentlyContinue } catch { }
+        }
+        Assert-Check "Real registration aborts (no task, no ACL overwrite) for non-existent GymBackups + GYMBAC~1" `
+            (($s83Real.ExitCode -ne 0) -and ($s83Real.Text -match 'RUTA_INVALIDA|RUTA_SOLAPADA') -and ($null -eq $s83Task) -and (-not (Test-Path -LiteralPath $s83Backup)) -and (-not (Test-Path -LiteralPath $s83InstReal))) `
+            "exit=$($s83Real.ExitCode), taskPresent=$($null -ne $s83Task), bkExists=$(Test-Path -LiteralPath $s83Backup) out=$($s83Real.Text)"
+
+        # A7c3. Caso que supera la validacion previa (sin alias 8.3 ni ruta textual/DOS equivalente) y solo se detecta
+        # en la segunda verificacion post-creacion previa a ACL (Register-BackupTask.ps1) por identidad de archivo:
+        # destino local inexistente (C:\...\GymBackupsPost) y bandeja por recurso loopback UNC (\\localhost\C$\...\GymBackupsPost).
+        $postParent = Join-Path $secureRoot "post_create_overlap"
+        Set-ProtectedAdminDirectory -Path $postParent
+        $postBackup = Join-Path $postParent "GymBackupsPost"
+        $postDrive = $postBackup.Substring(0, 1)
+        $postRel = $postBackup.Substring(3)
+        $postUncOutbox = ("\\localhost\{0}$\{1}" -f $postDrive, $postRel)
+        $postUncNested = "$postUncOutbox\alertas"
+        $postCfg = Join-Path $secureRoot "alert-config-postcreate.json"
+        Write-AlertConfig -Path $postCfg -Outbox $postUncOutbox
+        Set-TestOwner -Path $postCfg -Account "*S-1-5-32-544"
+        $postNestedCfg = Join-Path $secureRoot "alert-config-postcreate-nested.json"
+        Write-AlertConfig -Path $postNestedCfg -Outbox $postUncNested
+        Set-TestOwner -Path $postNestedCfg -Account "*S-1-5-32-544"
+        $postTaskName = "GymDrillPost_$runId"
+        $postInst = Join-Path $secureRoot "post_inst_real"
+        $postLog = Join-Path $tempRoot "post_logs"
+        $postArgs = @("-BackupDirectory", $postBackup, "-LogDirectory", $postLog, "-InstallDirectory", $postInst,
+            "-TaskName", $postTaskName, "-TaskPath", "\GymSystemCI\", "-SqlcmdPath", $a7SafeSqlcmd, "-AlertConfigPath", $postCfg)
+        if ($stdUserName) { $postArgs += @("-SqlServiceAccount", $stdUserName) } else { $postArgs += "-NoSqlServiceAccount" }
+        $postReal = Invoke-PsFile -ScriptPath $registerPs1 -Arguments $postArgs
+        $postTask = Get-ScheduledTask -TaskName $postTaskName -TaskPath "\GymSystemCI\" -ErrorAction SilentlyContinue
+        if ($postTask) {
+            try { Unregister-ScheduledTask -TaskName $postTaskName -TaskPath "\GymSystemCI\" -Confirm:$false -ErrorAction SilentlyContinue } catch { }
+        }
+        Assert-Check "Post-creation pre-ACL check catches local vs UNC loopback overlap (same folder) and rolls back empty dirs" `
+            (($postReal.ExitCode -ne 0) -and ($postReal.Text -match 'RUTA_SOLAPADA: -BackupDirectory') -and
+             ($postReal.Text -match 'verificacion post-creacion previa a ACL') -and ($null -eq $postTask) -and
+             (-not (Test-Path -LiteralPath $postBackup)) -and (-not (Test-Path -LiteralPath $postInst))) `
+            "exit=$($postReal.ExitCode), taskPresent=$($null -ne $postTask), bkExists=$(Test-Path -LiteralPath $postBackup), instExists=$(Test-Path -LiteralPath $postInst) out=$($postReal.Text)"
+
+        $postNestedInst = Join-Path $secureRoot "post_inst_nested"
+        $postNestedLog = Join-Path $tempRoot "post_logs_nested"
+        $postNestedArgs = @("-BackupDirectory", $postBackup, "-LogDirectory", $postNestedLog, "-InstallDirectory", $postNestedInst,
+            "-TaskName", $postTaskName, "-TaskPath", "\GymSystemCI\", "-SqlcmdPath", $a7SafeSqlcmd, "-AlertConfigPath", $postNestedCfg)
+        if ($stdUserName) { $postNestedArgs += @("-SqlServiceAccount", $stdUserName) } else { $postNestedArgs += "-NoSqlServiceAccount" }
+        $postNestedReal = Invoke-PsFile -ScriptPath $registerPs1 -Arguments $postNestedArgs
+        $postNestedTask = Get-ScheduledTask -TaskName $postTaskName -TaskPath "\GymSystemCI\" -ErrorAction SilentlyContinue
+        if ($postNestedTask) {
+            try { Unregister-ScheduledTask -TaskName $postTaskName -TaskPath "\GymSystemCI\" -Confirm:$false -ErrorAction SilentlyContinue } catch { }
+        }
+        Assert-Check "Post-creation pre-ACL check catches local vs UNC loopback nested outbox overlap and rolls back empty dirs" `
+            (($postNestedReal.ExitCode -ne 0) -and ($postNestedReal.Text -match 'RUTA_SOLAPADA: -BackupDirectory') -and
+             ($postNestedReal.Text -match 'verificacion post-creacion previa a ACL') -and ($null -eq $postNestedTask) -and
+             (-not (Test-Path -LiteralPath $postBackup)) -and (-not (Test-Path -LiteralPath $postNestedInst))) `
+            "exit=$($postNestedReal.ExitCode), taskPresent=$($null -ne $postNestedTask), bkExists=$(Test-Path -LiteralPath $postBackup), instExists=$(Test-Path -LiteralPath $postNestedInst) out=$($postNestedReal.Text)"
+
+        # A7d. OutboxDirectory invalido en un JSON valido: el notificador entrega igual en la reserva (exit 3) y el registro lo rechaza
+        foreach ($badOb in @('C:\bandeja|<invalida>', 'relativa\bandeja')) {
+            $markerBadPath = "MARCA_RUTA_INVALIDA_" + [Guid]::NewGuid().ToString("N")
+            $badPathCfg = Join-Path $secureRoot ("alert-config-badpath-" + [Guid]::NewGuid().ToString("N").Substring(0, 6) + ".json")
+            Write-AlertConfig -Path $badPathCfg -Outbox $badOb
+            $bp = Invoke-PsFile -ScriptPath $alertPs1 -Arguments @("-Subject", "[ALERTA RESPALDO] $markerBadPath", "-Message", "fallo sintetico $markerBadPath", "-ConfigPath", $badPathCfg)
+            $bpFiles = @(Get-ChildItem -LiteralPath $defaultOutbox -Filter "backup-alert_*.txt" -ErrorAction SilentlyContinue | Where-Object { (Get-Content -LiteralPath $_.FullName -Raw) -match $markerBadPath })
+            $bpText = if ($bpFiles.Count -gt 0) { Get-Content -LiteralPath $bpFiles[0].FullName -Raw } else { "" }
+            Assert-Check "Send-BackupAlert with invalid OutboxDirectory '$badOb' still delivers to the protected fallback outbox (exit 3)" `
+                (($bp.ExitCode -eq 3) -and ($bpFiles.Count -eq 1) -and ($bpText -match 'CONFIG_ALERTA=ERROR: OutboxDirectory invalido') -and ($bp.Text -match 'BACKUP_ALERT_CONFIG=INVALID')) `
+                "exit=$($bp.ExitCode), archivos=$($bpFiles.Count) out=$($bp.Text)"
+            foreach ($f in $bpFiles) { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue }
+            $bpr = Invoke-PsFile -ScriptPath $registerPs1 -Arguments @("-BackupDirectory", $whatIfDir, "-TaskName", $whatIfTaskName, "-TaskPath", "\GymSystemCI\",
+                "-AlertConfigPath", $badPathCfg, "-WhatIf")
+            Assert-Check "Register-BackupTask rejects invalid OutboxDirectory '$badOb' (RUTA_INVALIDA)" (($bpr.ExitCode -ne 0) -and ($bpr.Text -match 'RUTA_INVALIDA')) "exit=$($bpr.ExitCode) out=$($bpr.Text)"
+        }
+
+        # A7e. Cuenta de tarea sin '$' (S4U): el registro fija -TaskAccount y Backup-Database lo entrega al notificador.
+        # Limitacion documentada: el usuario de prueba esta deshabilitado y Backup-Database corre aqui con el token elevado
+        # del administrador del simulacro (no con un token S4U real); la escritura real bajo la cuenta S4U/gMSA se verifica en el piloto.
+        if ($stdUserName) {
+            $s4uPlan = Invoke-PsFile -ScriptPath $registerPs1 -Arguments @("-BackupDirectory", $whatIfDir, "-TaskName", $whatIfTaskName, "-TaskPath", "\GymSystemCI\",
+                "-RunAsAccount", $stdUserName, "-WhatIf")
+            $s4uArgs = ($s4uPlan.Lines | Where-Object { $_ -match '^TASK_PLAN_ARGUMENTS=' } | Select-Object -First 1)
+            $sysArgs = ($wi.Lines | Where-Object { $_ -match '^TASK_PLAN_ARGUMENTS=' } | Select-Object -First 1)
+            Assert-Check "Register-BackupTask passes -TaskAccount <SID> for a non-SYSTEM (S4U) account and not for SYSTEM" `
+                (($s4uPlan.ExitCode -eq 0) -and ($null -ne $s4uArgs) -and ($s4uArgs -match [regex]::Escape("-TaskAccount `"$stdUserSid`"")) -and ($null -ne $sysArgs) -and ($sysArgs -notmatch '-TaskAccount')) `
+                "exit=$($s4uPlan.ExitCode) args=$s4uArgs"
+
+            $s4uOutbox = Join-Path $secureRoot "s4u_outbox"
+            Set-ProtectedAdminDirectory -Path $s4uOutbox
+            Grant-TestAce -Path $s4uOutbox -Sid $stdUserSid -Rights Modify -Inherit
+            $s4uCfg = Join-Path $secureRoot "alert-config-s4u.json"
+            Write-AlertConfig -Path $s4uCfg -Outbox $s4uOutbox
+            $s4uDir = Join-Path $tempRoot "s4u_backups"
+            New-Item -ItemType Directory -Path $s4uDir -Force | Out-Null
+            $s4uOld = New-OldBak -Dir $s4uDir -Name "SistemaGimnasio_Full_20250101_000000_s4u00001.bak" -AgeDays 30
+            $s4uLegacy = Invoke-PsFile -ScriptPath $backupPs1 -Arguments @("-BackupDirectory", $s4uDir, "-SqlcmdPath", "C:\inexistente\sqlcmd.exe",
+                "-AlertScriptPath", $alertPs1, "-AlertConfigPath", $s4uCfg)
+            $legacyFiles = @(Get-ChildItem -LiteralPath $s4uOutbox -Filter "backup-alert_*.txt" -ErrorAction SilentlyContinue)
+            $s4uRun = Invoke-PsFile -ScriptPath $backupPs1 -Arguments @("-BackupDirectory", $s4uDir, "-SqlcmdPath", "C:\inexistente\sqlcmd.exe",
+                "-AlertScriptPath", $alertPs1, "-AlertConfigPath", $s4uCfg, "-TaskAccount", $stdUserSid)
+            $s4uFiles = @(Get-ChildItem -LiteralPath $s4uOutbox -Filter "backup-alert_*.txt" -ErrorAction SilentlyContinue)
+            Assert-Check "Backup-Database forwards -TaskAccount so the outbox granted to a non-'$' task account is used (without it, it is rejected)" `
+                (($s4uLegacy.ExitCode -ne 0) -and ($legacyFiles.Count -eq 0) -and ($s4uRun.ExitCode -ne 0) -and ($s4uFiles.Count -eq 1) -and (Test-Path -LiteralPath $s4uOld) -and
+                 ($s4uRun.Text -notmatch 'script de alerta .+ termin')) `
+                "sinTaskAccount=$($legacyFiles.Count), conTaskAccount=$($s4uFiles.Count), copiaPrevia=$(Test-Path -LiteralPath $s4uOld) out=$($s4uRun.Text)"
+            $legacyFb = @(Get-ChildItem -LiteralPath $defaultOutbox -Filter "backup-alert_*.txt" -ErrorAction SilentlyContinue | Where-Object { (Get-Content -LiteralPath $_.FullName -Raw) -match 's4u_backups' })
+            foreach ($f in $legacyFb) { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue }
+
+            # -TaskAccount ilegible: no suprime la alerta (reserva, exit 3)
+            $markerBadAcct = "MARCA_CUENTA_" + [Guid]::NewGuid().ToString("N")
+            $ba = Invoke-PsFile -ScriptPath $alertPs1 -Arguments @("-Subject", "[ALERTA RESPALDO] $markerBadAcct", "-Message", "fallo sintetico $markerBadAcct", "-ConfigPath", $failCfg, "-TaskAccount", "S-1-5-32-545")
+            $baFiles = @(Get-ChildItem -LiteralPath $failOutbox, $defaultOutbox -Filter "backup-alert_*.txt" -ErrorAction SilentlyContinue | Where-Object { (Get-Content -LiteralPath $_.FullName -Raw) -match $markerBadAcct })
+            Assert-Check "Send-BackupAlert with a broad -TaskAccount still delivers the alert and reports it (exit 3)" `
+                (($ba.ExitCode -eq 3) -and ($baFiles.Count -eq 1) -and ($ba.Text -match 'BACKUP_ALERT_TASK_ACCOUNT=INVALID')) "exit=$($ba.ExitCode), archivos=$($baFiles.Count)"
+        }
+    }
+
     # A6j. Inspeccion directa del SmtpClient configurado: limpia machine.config y exige EnableSsl ante cualquier credencial efectiva
     $parseErrors = $null
     $alertAst = [System.Management.Automation.Language.Parser]::ParseFile($alertPs1, [ref]$null, [ref]$parseErrors)
@@ -1018,9 +1337,16 @@ exit $code
             Assert-Check "Real registration aborts (no task, nothing installed) when InstallDirectory is inside BackupDirectory" `
                 ($regOverlap.ExitCode -ne 0 -and $regOverlap.Text -match 'RUTA_SOLAPADA' -and $null -eq $overlapTask -and -not (Test-Path -LiteralPath $realOverlapInst)) "exit=$($regOverlap.ExitCode)"
 
+            # Usar una raiz ProgramData aislada propia de B6 donde la bandeja de reserva NO existe aun:
+            # demuestra siempre que Register-BackupTask la crea y protege sin tocar, mover ni borrar jamas
+            # %ProgramData%\GymSystem\BackupAlerts real del equipo.
+            $b6ProgramData = Join-Path $secureRoot "B6ProgramData"
+            Set-ProtectedAdminDirectory -Path $b6ProgramData
+            $b6DefaultOutbox = Join-Path (Join-Path $b6ProgramData "GymSystem") "BackupAlerts"
+            $fbAbsentBeforeReg = -not (Test-Path -LiteralPath $b6DefaultOutbox)
             $reg = Invoke-PsFile -ScriptPath $registerPs1 -Arguments @("-BackupDirectory", $taskBkDir, "-LogDirectory", $taskLogDir, "-InstallDirectory", $taskInstall,
                 "-TaskName", $taskName, "-TaskPath", $taskPath, "-NoSqlServiceAccount", "-SqlcmdPath", $sqlcmdExe,
-                "-AlertConfigPath", $taskCfg, "-ServerInstance", $origInst)
+                "-AlertConfigPath", $taskCfg, "-ServerInstance", $origInst) -ProgramDataOverride $b6ProgramData
             $task = Get-ScheduledTask -TaskName $taskName -TaskPath $taskPath -ErrorAction SilentlyContinue
             if ($task) { $taskToRemove = @{ Name = $taskName; Path = $taskPath } }
             $taskArgs = if ($task) { [string]$task.Actions[0].Arguments } else { "" }
@@ -1038,18 +1364,47 @@ exit $code
                       (@($instFiles | Where-Object { -not (Test-Path -LiteralPath $_) }).Count -eq 0) -and ($reg.Text -match 'PATH_PROTECTED=OK \(sqlcmd\.exe\)')
             Assert-Check "Installed code directory is writable only by SYSTEM/Administrators" $instOk "SIDs=$($instSids -join ','), protegida=$(if ($instAcl) { $instAcl.AreAccessRulesProtected } else { 'n/a' })"
 
-            # Register-BackupTask creo y protegio las bandejas de alertas (configurada y reserva) con escritura para la cuenta de la tarea (SYSTEM)
+            # Register-BackupTask creo y protegio las bandejas de alertas (configurada y reserva aislada) con escritura para la cuenta de la tarea (SYSTEM)
             $obAcl = if (Test-Path -LiteralPath $taskOutbox -PathType Container) { Get-Acl -LiteralPath $taskOutbox } else { $null }
             $obOwner = if ($obAcl) { $obAcl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value } else { "" }
             $obSids = if ($obAcl) { @($obAcl.Access | Where-Object { $_.AccessControlType -eq 'Allow' } | ForEach-Object { $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } | Select-Object -Unique) } else { @() }
-            $fbAcl = if (Test-Path -LiteralPath $defaultOutbox -PathType Container) { Get-Acl -LiteralPath $defaultOutbox } else { $null }
+            $fbAcl = if (Test-Path -LiteralPath $b6DefaultOutbox -PathType Container) { Get-Acl -LiteralPath $b6DefaultOutbox } else { $null }
             $fbOwner = if ($fbAcl) { $fbAcl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value } else { "" }
             $obProtOk = ($null -ne $obAcl) -and $obAcl.AreAccessRulesProtected -and ($obOwner -eq 'S-1-5-32-544') -and
                         ($obSids -contains 'S-1-5-18') -and (@($obSids | Where-Object { @('S-1-5-18', 'S-1-5-32-544') -notcontains $_ }).Count -eq 0) -and
                         ($null -ne $fbAcl) -and $fbAcl.AreAccessRulesProtected -and ($fbOwner -eq 'S-1-5-32-544') -and
-                        ($reg.Text -match [regex]::Escape("TASK_ALERT_OUTBOX_PROTECTED=$taskOutbox"))
-            Assert-Check "Register-BackupTask creates and protects alert outboxes (configured + fallback) with task-account write access" $obProtOk `
-                "outboxOwner=$obOwner, outboxSIDs=$($obSids -join ','), fallbackOwner=$fbOwner"
+                        ($reg.Text -match [regex]::Escape("TASK_ALERT_OUTBOX_PROTECTED=$taskOutbox")) -and
+                        ($reg.Text -match [regex]::Escape("TASK_ALERT_OUTBOX_PROTECTED=$b6DefaultOutbox")) -and
+                        $fbAbsentBeforeReg
+            Assert-Check "Register-BackupTask creates and protects alert outboxes (configured + isolated fallback) with task-account write access" $obProtOk `
+                "outboxOwner=$obOwner, outboxSIDs=$($obSids -join ','), fallbackOwner=$fbOwner, reservaCreadaPorRegistro=$fbAbsentBeforeReg"
+
+            # Re-registro con alertas previas en la bandeja de reserva aislada: conserva los archivos existentes y mantiene la ACL protegida
+            $sentinelAlert = Join-Path $b6DefaultOutbox "backup-alert_preexistente_sentinel.txt"
+            Set-Content -LiteralPath $sentinelAlert -Value "alerta-preexistente-no-borrar" -Encoding UTF8
+            $regPreserve = Invoke-PsFile -ScriptPath $registerPs1 -Arguments @("-BackupDirectory", $taskBkDir, "-LogDirectory", $taskLogDir, "-InstallDirectory", $taskInstall,
+                "-TaskName", $taskName, "-TaskPath", $taskPath, "-NoSqlServiceAccount", "-SqlcmdPath", $sqlcmdExe,
+                "-AlertConfigPath", $taskCfg, "-ServerInstance", $origInst) -ProgramDataOverride $b6ProgramData
+            $sentinelKept = (Test-Path -LiteralPath $sentinelAlert -PathType Leaf) -and ((Get-Content -LiteralPath $sentinelAlert -Raw) -match 'alerta-preexistente-no-borrar')
+            $fbAclAfter = if (Test-Path -LiteralPath $b6DefaultOutbox -PathType Container) { Get-Acl -LiteralPath $b6DefaultOutbox } else { $null }
+            Assert-Check "Re-registering task preserves preexisting alerts in fallback outbox and keeps ACL protected" `
+                (($regPreserve.ExitCode -eq 0) -and $sentinelKept -and ($null -ne $fbAclAfter) -and $fbAclAfter.AreAccessRulesProtected) `
+                "exit=$($regPreserve.ExitCode), sentinelKept=$sentinelKept, aclProtected=$(if ($fbAclAfter) { $fbAclAfter.AreAccessRulesProtected } else { 'n/a' })"
+
+            # Confirmar que el simulacro nunca toco, movio ni borro %ProgramData%\GymSystem\BackupAlerts ni backup-alert.json reales
+            $realOutboxIntact = if ($realOutboxExistedAtStart) {
+                (Test-Path -LiteralPath $realDefaultOutbox -PathType Container) -and
+                (@($realOutboxEntriesAtStart | Where-Object { -not (Test-Path -LiteralPath (Join-Path $realDefaultOutbox $_)) }).Count -eq 0)
+            } else {
+                -not (Test-Path -LiteralPath $realDefaultOutbox)
+            }
+            $realJsonIntact = ($realAlertJsonExistedAtStart -eq (Test-Path -LiteralPath $realDefaultAlertJson))
+            Assert-Check "Backup drill never touches, moves or deletes real %ProgramData%\GymSystem\BackupAlerts or backup-alert.json" `
+                ($realOutboxIntact -and $realJsonIntact) `
+                "realOutboxExistedAtStart=$realOutboxExistedAtStart, realOutboxNow=$(Test-Path -LiteralPath $realDefaultOutbox), realJsonExistedAtStart=$realAlertJsonExistedAtStart, realJsonNow=$(Test-Path -LiteralPath $realDefaultAlertJson)"
+
+            Assert-Check "Register-BackupTask validates the alert config source before reading it" `
+                ($reg.Text -match 'PATH_PROTECTED=OK \(configuracion de alertas\)') "out=$($reg.Text)"
 
             $taskAcl = Invoke-PsFile -ScriptPath $aclPs1 -Arguments @("-Path", $taskBkDir, "-VerifyOnly")
             Assert-Check "Registered task destination is restricted (SYSTEM/Administrators only)" ($taskAcl.ExitCode -eq 0) "exit=$($taskAcl.ExitCode)"
@@ -1129,7 +1484,7 @@ exit $code
     }
 }
 
-$minimumChecks = if ($RequireLive) { 82 } else { 30 }
+$minimumChecks = if ($RequireLive) { 105 } else { 30 }
 if ($script:totalChecks -lt $minimumChecks) {
     Assert-Check "Minimum executed check count ($minimumChecks)" $false "Solo se ejecutaron $($script:totalChecks) comprobaciones (posible terminacion prematura)."
 }
@@ -1153,6 +1508,8 @@ $md = @(
     "| Tarea programada con fallo forzado (SYSTEM, sin SQL de produccion) | Alerta + LastTaskResult != 0 | LastTaskResult=$($metrics.scheduledTaskResult) | $(if ($null -ne $metrics.scheduledTaskResult -and $metrics.scheduledTaskResult -ne 0) { 'Alerta emitida' } else { 'No medido' }) |",
     "",
     "> **Alcance de la tarea programada en el simulacro:** $($metrics.scheduledTaskScope)",
+    ">",
+    "> **Alcance del caso S4U (``-TaskAccount``):** $($metrics.s4uCheckScope)",
     "",
     "Checks: **$($script:passedChecks)/$($script:totalChecks)** superados, $($script:failedChecks) fallidos."
 )
