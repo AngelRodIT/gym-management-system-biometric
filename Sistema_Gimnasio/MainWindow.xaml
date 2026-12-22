@@ -4,12 +4,14 @@
         xmlns:Icon="http://metro.mahapps.com/winfx/xaml/iconpacks"
         xmlns:av="http://schemas.microsoft.com/expression/blend/2008" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="av" x:Class="Sistema_Gimnasio.MainWindow"
         Height="720" Width="1080" WindowStartupLocation="CenterScreen" WindowStyle="None"
-        AllowsTransparency="True" Background="Transparent">
+        AllowsTransparency="True" Background="Transparent" Foreground="{DynamicResource Ink}"
+        PreviewKeyDown="Window_PreviewKeyDown">
     <Window.Resources>
         <BooleanToVisibilityConverter x:Key="BoolToVis"/>
     </Window.Resources>
     <!-- Design: C# WPF UI | How to Design Flat Data Table Dashboard in WPF (Customize Datagrid) -->
-    <Border Background="White" CornerRadius="30"
+    <Border Background="{DynamicResource WindowBg}" CornerRadius="18"
+            BorderBrush="{DynamicResource CardBorder}" BorderThickness="1"
             MouseDown="Border_MouseDown"
             MouseLeftButtonDown="Border_MouseLeftButtonDown" Margin="0,0,0,-6">
         <Grid>
@@ -24,9 +26,25 @@
                 <RowDefinition Height="*" />
             </Grid.RowDefinitions>
 
+            <!--Fondo del menú lateral: material más denso que el contenido; ocupa toda la altura-->
+            <Border Grid.RowSpan="2" Background="{DynamicResource SidebarBg}"
+                    BorderBrush="{DynamicResource Line}" BorderThickness="0,0,1,0">
+                <Border.Style>
+                    <Style TargetType="Border">
+                        <Setter Property="Width" Value="210"/>
+                        <Setter Property="CornerRadius" Value="17,0,0,17"/>
+                        <Style.Triggers>
+                            <DataTrigger Binding="{Binding IsChecked, ElementName=hamburguerMenu}" Value="False">
+                                <Setter Property="Width" Value="85"/>
+                            </DataTrigger>
+                        </Style.Triggers>
+                    </Style>
+                </Border.Style>
+            </Border>
+
             <!--Icono del menú-->
             <ToggleButton x:Name="hamburguerMenu" IsChecked="True" Width="40" Height="40"
-                          HorizontalAlignment="Left" Margin="22.5,20,0,33" Foreground="#465C2E"
+                          HorizontalAlignment="Left" Margin="22.5,20,0,33" Foreground="{DynamicResource Ink}"
                           AutomationProperties.Name="Menú lateral">
                 <ToggleButton.Style>
                     <Style TargetType="ToggleButton">
@@ -46,7 +64,7 @@
                                 <Setter Property="ToolTip" Value="Contraer menú"/>
                             </Trigger>
                             <Trigger Property="IsMouseOver" Value="True">
-                                <Setter Property="Background" Value="#EDF2EA"/>
+                                <Setter Property="Background" Value="{DynamicResource Soft}"/>
                             </Trigger>
                         </Style.Triggers>
                     </Style>
@@ -63,10 +81,10 @@
                 </Grid.ColumnDefinitions>
 
                 <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,14,0">
-                    <Border Background="#EDF2EA" BorderBrush="#465C2E" BorderThickness="1" CornerRadius="12" Padding="10,4" Margin="0,0,8,0">
+                    <Border Background="{DynamicResource Soft}" BorderBrush="{DynamicResource Line}" BorderThickness="1" CornerRadius="12" Padding="10,4" Margin="0,0,8,0">
                         <TextBlock x:Name="txtOperadorActual"
                                    Text="Operador"
-                                   Foreground="#282E26"
+                                   Foreground="{DynamicResource Ink}"
                                    FontSize="12"
                                    FontWeight="SemiBold"/>
                     </Border>
@@ -103,20 +121,26 @@
                 </Button>
             </Grid>
 
-            <Border Grid.Row="1" Background="#465C2E">
+            <!--Búsqueda global (Ctrl+K): abre Miembros ya filtrado-->
+            <TextBox x:Name="txtBusquedaGlobal" Grid.Column="1" Style="{StaticResource SearchBox}" Width="280" Height="34" MaxLength="100"
+                     HorizontalAlignment="Left" VerticalAlignment="Top" Margin="22,11,0,0"
+                     Tag="Buscar miembro  (Ctrl+K)" ToolTip="Buscar un miembro (Ctrl+K)" KeyDown="txtBusquedaGlobal_KeyDown"/>
+
+            <Border Grid.Row="1" Background="Transparent">
                 <Border.Style>
                     <Style TargetType="Border">
                         <Setter Property="Width" Value="210"/>
-                        <Setter Property="CornerRadius" Value="0,50,0,30"/>
+                        <Setter Property="CornerRadius" Value="0,0,0,17"/>
                         <Style.Triggers>
                             <DataTrigger Binding="{Binding IsChecked, ElementName=hamburguerMenu}" Value="False">
                                 <!-- 15 px de margen + 20 px de espacio a cada lado del icono de 15 px. -->
                                 <Setter Property="Width" Value="85"/>
-                                <Setter Property="CornerRadius" Value="0,24,0,30"/>
+                                <Setter Property="CornerRadius" Value="0,0,0,17"/>
                             </DataTrigger>
                         </Style.Triggers>
                     </Style>
                 </Border.Style>
+                <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                 <DockPanel LastChildFill="False">
                     <DockPanel.Resources>
                         <Style TargetType="TextBlock">
@@ -124,7 +148,7 @@
                         </Style>
                     </DockPanel.Resources>
                     <!--Menu logo-->
-                    <Border Padding="3" Background="White" CornerRadius="100" DockPanel.Dock="Top"
+                    <Border Padding="2" Background="{DynamicResource CardBg}" BorderBrush="{DynamicResource CardBorder}" BorderThickness="1" CornerRadius="100" DockPanel.Dock="Top"
                             HorizontalAlignment="Center" ToolTip="Gimnasio Zona Fitness">
                         <Border.Style>
                             <Style TargetType="Border">
@@ -148,10 +172,12 @@
                     </Border>
 
                     <!--Titulo del menú-->
-                    <TextBlock Text="Gimnasio Zona Fitness" Foreground="White" FontSize="18" FontWeight="SemiBold"
+                    <!-- Sin Style explícito: conserva el estilo implícito que oculta el texto en modo compacto -->
+                    <TextBlock Text="Zona Fitness" FontFamily="{StaticResource FuenteTitulo}" FontSize="22" Foreground="{DynamicResource Ink}"
                                DockPanel.Dock="Top" TextAlignment="Center" />
-                    <!--Separador del menú-->
-                    <Separator Margin="18" DockPanel.Dock="Top" Height="0.8" Background="#465C2E"/>
+                    <!--Etiqueta de sección (se oculta con el menú compacto, igual que los textos)-->
+                    <TextBlock Text="SECCIONES" Foreground="{DynamicResource Muted}" FontSize="11" FontWeight="SemiBold"
+                               DockPanel.Dock="Top" Margin="26,22,0,6"/>
                     <!--Botones del menú-->
                     <StackPanel DockPanel.Dock="Top">
                         <Button x:Name="InicioButton" ToolTip="Inicio" Style="{StaticResource menuButton}" Click="InicioButton_Click">
@@ -206,6 +232,16 @@
                             </StackPanel>
                         </Button>
                     </StackPanel>
+                    <!--Boton Bloquear · modo acceso (pantalla completa; salir pide la sesión de operador)-->
+                    <StackPanel DockPanel.Dock="Top">
+                        <Button x:Name="bloquearAccesoButton" ToolTip="Bloquear · modo acceso: pantalla completa de recepción; para salir se pide la sesión de operador"
+                                Style="{StaticResource menuButton}" Click="bloquearAccesoButton_Click">
+                            <StackPanel Orientation="Horizontal">
+                                <Icon:PackIconMaterial Kind="LockOutline" Style="{StaticResource menuButtonIcon}"/>
+                                <TextBlock Text="Bloquear · modo acceso" FontSize="12"/>
+                            </StackPanel>
+                        </Button>
+                    </StackPanel>
                     <!--Boton Usuarios (solo admin)-->
                     <StackPanel DockPanel.Dock="Top">
                         <Button x:Name="usuariosButton" ToolTip="Usuarios" Style="{StaticResource menuButton}" Click="usuariosButton_Click">
@@ -225,7 +261,36 @@
                         </Button>
                     </StackPanel>
 
+                    <!--Atajos-->
+                    <TextBlock Text="ATAJOS" Foreground="{DynamicResource Muted}" FontSize="11" FontWeight="SemiBold"
+                               DockPanel.Dock="Top" Margin="26,22,0,6"/>
+                    <StackPanel DockPanel.Dock="Top">
+                        <Button x:Name="atajoPagoButton" Height="34" Margin="15,1" ToolTip="Registrar pago (Ctrl+P)" Style="{StaticResource menuButton}" Click="atajoPago_Click">
+                            <StackPanel Orientation="Horizontal">
+                                <Icon:PackIconMaterial Kind="CashPlus" Style="{StaticResource menuButtonIcon}"/>
+                                <TextBlock Text="Registrar pago"/>
+                            </StackPanel>
+                        </Button>
+                    </StackPanel>
+                    <StackPanel DockPanel.Dock="Top">
+                        <Button x:Name="atajoMiembroButton" Height="34" Margin="15,1" ToolTip="Nuevo miembro (Ctrl+N)" Style="{StaticResource menuButton}" Click="atajoMiembro_Click">
+                            <StackPanel Orientation="Horizontal">
+                                <Icon:PackIconMaterial Kind="AccountPlusOutline" Style="{StaticResource menuButtonIcon}"/>
+                                <TextBlock Text="Nuevo miembro"/>
+                            </StackPanel>
+                        </Button>
+                    </StackPanel>
+                    <StackPanel DockPanel.Dock="Top">
+                        <Button x:Name="atajoVisitaButton" Height="34" Margin="15,1" ToolTip="Pase de día (Ctrl+D)" Style="{StaticResource menuButton}" Click="atajoVisita_Click">
+                            <StackPanel Orientation="Horizontal">
+                                <Icon:PackIconMaterial Kind="TicketOutline" Style="{StaticResource menuButtonIcon}"/>
+                                <TextBlock Text="Pase de día"/>
+                            </StackPanel>
+                        </Button>
+                    </StackPanel>
+
                 </DockPanel>
+                </ScrollViewer>
 
             </Border>
             <ContentControl x:Name="MainContent"

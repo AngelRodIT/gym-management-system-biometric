@@ -30,6 +30,7 @@ namespace Sistema_Gimnasio
             DecisionAcceso aperturaNoDisponible = ServicioAsistencia.ComprobarAperturaVistaAcceso();
             InitializeComponent();
             ConfigurarBloqueContingencia();
+            InicializarPanelRecepcion();
             InicializarServicioExcepciones();
             InicializarServicioAsistencia();
             IniciarVerificacion();
@@ -135,6 +136,7 @@ namespace Sistema_Gimnasio
 
         protected override void OnClosed(EventArgs e)
         {
+            DetenerPanelRecepcion();
             LimpiarVerificador();
             base.OnClosed(e);
         }
@@ -200,9 +202,7 @@ namespace Sistema_Gimnasio
             }
 
             txtEstadoExcepcion.Text = mensaje;
-            txtEstadoExcepcion.Foreground = esError
-                ? new SolidColorBrush(Color.FromRgb(185, 28, 28))
-                : new SolidColorBrush(Color.FromRgb(22, 101, 52));
+            txtEstadoExcepcion.SetResourceReference(TextBlock.ForegroundProperty, esError ? "Bad" : "Ok");
             txtEstadoExcepcion.Visibility = Visibility.Visible;
         }
 
@@ -353,9 +353,7 @@ namespace Sistema_Gimnasio
         {
             // Presentación neutra (sin verde/rojo de admisión): la persona de la hoja ya no está en recepción.
             txtResultadoContingencia.Text = string.IsNullOrEmpty(detalle) ? titulo : titulo + ". " + detalle;
-            txtResultadoContingencia.Foreground = requiereAccion
-                ? new SolidColorBrush(Color.FromRgb(146, 64, 14))
-                : new SolidColorBrush(Color.FromRgb(55, 65, 81));
+            txtResultadoContingencia.SetResourceReference(TextBlock.ForegroundProperty, requiereAccion ? "Warn" : "Ink2");
             txtResultadoContingencia.Visibility = Visibility.Visible;
         }
 
@@ -446,18 +444,20 @@ namespace Sistema_Gimnasio
             txtNombre.Text = decision?.NombreSocio ?? "—";
             txtMembresia.Text = decision?.NombrePlan ?? "—";
             txtFechaFin.Text = decision?.FechaFin?.ToString("dd/MM/yyyy") ?? "—";
+            txtIniciales.Text = Iniciales(decision?.NombreSocio);
         }
 
         private void MostrarConsultando(string mensaje)
         {
             MostrarSocio(null);
-            bdDecision.Background = new SolidColorBrush(Color.FromRgb(243, 244, 246));
-            bdDecision.BorderBrush = new SolidColorBrush(Color.FromRgb(209, 213, 219));
-            txtDecision.Foreground = new SolidColorBrush(Color.FromRgb(55, 65, 81));
+            bdDecision.SetResourceReference(Border.BackgroundProperty, "Soft");
+            bdDecision.SetResourceReference(Border.BorderBrushProperty, "Line");
+            txtDecision.SetResourceReference(TextBlock.ForegroundProperty, "Ink2");
             txtDecision.Text = mensaje;
             txtMotivoDecision.Text = string.Empty;
             txtAccionDecision.Text = string.Empty;
             txtAsistencia.Text = string.Empty;
+            ActualizarTarjetaEspera(mensaje);
         }
 
         private void MostrarErrorEntrada(string mensaje)
@@ -465,13 +465,15 @@ namespace Sistema_Gimnasio
             // Un error de entrada invalida cualquier resultado pendiente anterior.
             _coordinadorSolicitudes.Iniciar();
             MostrarSocio(null);
-            bdDecision.Background = new SolidColorBrush(Color.FromRgb(254, 242, 242));
-            bdDecision.BorderBrush = new SolidColorBrush(Color.FromRgb(185, 28, 28));
-            txtDecision.Foreground = new SolidColorBrush(Color.FromRgb(185, 28, 28));
+            bdDecision.SetResourceReference(Border.BackgroundProperty, "BadBg");
+            bdDecision.SetResourceReference(Border.BorderBrushProperty, "Bad");
+            txtDecision.SetResourceReference(TextBlock.ForegroundProperty, "Bad");
             txtDecision.Text = "No se pudo procesar";
             txtMotivoDecision.Text = mensaje;
             txtAccionDecision.Text = string.Empty;
             txtAsistencia.Text = string.Empty;
+            PintarCabeceraLectura("No se pudo procesar", "!", "BadBg", "Bad");
+            OcultarAccionesTarjeta();
         }
 
         private void MostrarDecision(ResultadoAcceso resultado, bool mantener, long solicitud)
@@ -483,27 +485,28 @@ namespace Sistema_Gimnasio
 
             DecisionAcceso decision = resultado.Decision;
 
-            Color fondo;
-            Color borde;
+            string claveFondo;
+            string claveBorde;
             if (decision.PuedeAdmitir)
             {
-                fondo = Color.FromRgb(220, 252, 231);
-                borde = Color.FromRgb(22, 101, 52);
+                claveFondo = "OkBg";
+                claveBorde = "Ok";
             }
             else if (decision.Estado == EstadoDecisionAcceso.DatosNoDisponibles)
             {
-                fondo = Color.FromRgb(254, 243, 199);
-                borde = Color.FromRgb(146, 64, 14);
+                claveFondo = "WarnBg";
+                claveBorde = "Warn";
             }
             else
             {
-                fondo = Color.FromRgb(254, 226, 226);
-                borde = Color.FromRgb(185, 28, 28);
+                claveFondo = "BadBg";
+                claveBorde = "Bad";
             }
 
-            bdDecision.Background = new SolidColorBrush(fondo);
-            bdDecision.BorderBrush = new SolidColorBrush(borde);
-            txtDecision.Foreground = new SolidColorBrush(borde);
+            // Pinceles del tema (SetResourceReference): siguen el cambio de tema Oscuro/Claro.
+            bdDecision.SetResourceReference(Border.BackgroundProperty, claveFondo);
+            bdDecision.SetResourceReference(Border.BorderBrushProperty, claveBorde);
+            txtDecision.SetResourceReference(TextBlock.ForegroundProperty, claveBorde);
             txtDecision.Text = decision.EtiquetaEstado;
             txtMotivoDecision.Text = "Motivo: " + decision.Motivo;
             txtAccionDecision.Text = "Siguiente paso: " + decision.AccionSugerida;
@@ -525,7 +528,11 @@ namespace Sistema_Gimnasio
                 txtAsistencia.Text = decision.PuedeAdmitir ? string.Empty : "No se registró entrada.";
             }
 
-            if (mantener)
+            ActualizarTarjetaDecision(resultado, solicitud);
+            RegistrarLecturaRecepcion(resultado);
+
+            // Un rechazo cobrable queda en pantalla hasta elegir «Cobrar y dejar pasar» o «No pasa».
+            if (mantener || RequiereDecisionManual(resultado))
             {
                 return;
             }
