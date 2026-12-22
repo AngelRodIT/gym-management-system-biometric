@@ -70,7 +70,8 @@ Topología supuesta: uno o varios puestos de recepción contra la misma instanci
 - Usa la misma decisión que la huella. Si no admite, no registra asistencia.
 - Cada intento queda auditado en la misma transacción: `EXITOSO` con `Resultado=REGISTRADA` o `DUPLICADA_EN_VENTANA`, o `DENEGADO` con `Resultado=NO_ADMITIDO`. Si la auditoría falla, la entrada se revierte y la vista muestra `DatosNoDisponibles`.
 - Los permisos son: recepción y administración para la entrada manual; solo administración para la carga de contingencia (§6).
-- Las entradas por huella no generan auditoría: la fila de asistencia, con el operador de la sesión, es el registro.
+- Las entradas por huella admitidas no generan auditoría: la fila de asistencia, con el operador de la sesión, es el registro.
+- **Rechazos por huella de un socio identificado.** Si la huella identifica al socio y la decisión es `Vencido`, `SinPlan` o `PendienteInicio`, se guarda una fila en `dbo.AuditoriaOperaciones` (categoría `ACCESO`, operación `ACCESO_RECHAZO_HUELLA`, resultado `DENEGADO`, `entidadId` = socio, `motivo` = el estado, `detalle` con `SocioId=` y `Decision=`). Es un solo `INSERT ... WHERE NOT EXISTS` con `UPDLOCK, HOLDLOCK`: el mismo socio con el mismo motivo dentro de 60 s (`VentanaRechazoHuellaSegundos`) deja un solo registro, también con dos puestos a la vez; otro motivo del mismo socio es otro registro. La comprobación usa el índice filtrado `IX_AuditoriaOperaciones_RechazoHuella` (migración `009_auditoria_rechazo_huella.sql`, también en `SistemaGimnasio.sql`), así el bloqueo queda en el rango de ese socio y no frena el resto de la auditoría. Se escribe después de confirmar la decisión y **en segundo plano**: `RegistrarPorHuella` devuelve el resultado al panel sin esperar la escritura, así que un SQL lento no retrasa la decisión visible. La escritura usa su propia conexión (con la misma identidad, `ConnectTimeout` acotado a 3 s) y `CommandTimeout` de 3 s; si falla o agota el tiempo, se descarta sin afectar la decisión ni la interfaz. Como no se espera, el rechazo puede quedar guardado unos instantes después de mostrarse el resultado (y, si la aplicación se cierra en ese momento o SQL no responde, puede no guardarse). No se guardan las huellas sin identificar, los fallos del lector ni los socios inexistentes. El rol de la aplicación ya tiene `SELECT, INSERT` en esa tabla: la migración solo crea el índice.
 
 ## 6. Carga posterior de la hoja de contingencia
 
@@ -98,6 +99,8 @@ Orden de despliegue en una base existente:
 ```powershell
 sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/004_asistencia.sql"
 sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/006_asistencia_endurecida.sql"
+# Índice de rechazos por huella (#59); las migraciones 007 y 008 son de otros cambios y no son requisito.
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/009_auditoria_rechazo_huella.sql"
 # Una vez, como DBA: la misma zona que ZonaHorariaGimnasio en App.config.
 sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -Q "EXEC dbo.usp_Configuracion_FijarZonaHoraria @Zona = N'Central Standard Time (Mexico)';"
 # Si el rol se configuró antes, 004 y 006 ya conceden los permisos; re-ejecutar el script de privilegios es idempotente:
@@ -129,6 +132,10 @@ Una versión previa de la 004 podía asignar una misma marca de tiempo de migrac
   - Una fila `CONTINGENCIA` sin esa auditoría **no es recuperable**: conserva el valor y debe revisarse a mano contra la hoja conciliada.
 - Las filas correctas (por ejemplo, una carga de contingencia que esperó más de 60 s por un bloqueo, o una entrada legítima registrada en el mismo instante de la marca, cuya `FechaUtc` no es anterior a ella) **nunca** se sobrescriben. Reejecutar la 006 es idempotente: las filas reparadas dejan de coincidir con la marca. La 006 elimina el estado `Migracion006_ReparacionFechaRegistroUtc` (incluido `SIN_MARCA_004`) de versiones previas para que no bloquee una reparación posterior.
 - El DBA también puede ejecutar manualmente `EXEC dbo.usp_Asistencia_RepararFechaRegistroUtc @MarcaMigracion004Utc = '<marca-utc-exacta>';`.
+
+**Refrescos automáticos de la pantalla de recepción y actividad del operador.** Los refrescos (actividad reciente, resúmenes de vigencia, vencimientos) usan `Autorizacion.ValidarSinRenovar`, que no toca ese reloj, pero sí llama a `SesionOperador.VerificarVigenciaServidor`: con el mismo intervalo de renovación (2 min) y el mismo motivo de fin (`MotivoFinServidor`) que `RegistrarActividad`, comprueba que el servidor sigue reconociendo la sesión. Esa comprobación usa el mismo procedimiento de renovación (`usp_SesionOperador_Renovar`), así que también desliza la caducidad **en el servidor**; el bloqueo local de 10 minutos no cambia y, al cumplirse, la app cierra y revoca el token. Si otro puesto restablece la clave o cierra la sesión, la recepción deja de admitir como máximo al terminar ese intervalo y la app muestra el inicio de sesión con el motivo real (`SesionOperador.UltimoMotivoCierre`).
+
+**Política de huella (decisión explícita).** `ServicioAsistencia.RegistrarPorHuella` valida con `Autorizacion.ValidarSinRenovar`: las entradas por huella **no** cuentan como actividad del operador. A los 10 minutos sin teclado ni ratón la recepción se bloquea aunque haya entradas continuas; sí se sigue comprobando la vigencia en el servidor. Las demás operaciones (`RegistrarManual`, cobros, etc.) siguen renovando con `Autorizacion.Exigir`.
 
 ## 8. Calendario común
 

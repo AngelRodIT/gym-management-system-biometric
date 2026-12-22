@@ -22,17 +22,33 @@ namespace Sistema_Gimnasio
         private readonly Func<Membresias_conexion> _crearMembresiasConexion;
         private readonly Func<string, string, MessageBoxButton, MessageBoxImage, MessageBoxResult> _mostrarMensaje;
         private bool _cobroEnCurso;
+        private bool _modoTactil;
+
+        // Presentación táctil (PagoButWindow.Tactil.cs). Son métodos parciales: si ese archivo no se compila
+        // (p. ej. una prueba que compila este archivo suelto) las llamadas desaparecen y la vista clásica no cambia.
+        partial void ConfigurarModoTactil();
+        partial void ActualizarVistaTactil();
 
         internal CoordinadorEstadoCobro Coordinador => _coordinador;
         internal bool CobroEnCurso => _cobroEnCurso;
 
         public PagoButWindow(long idMiembro)
+            : this(idMiembro, false)
+        {
+        }
+
+        /// <summary>
+        /// <paramref name="modoTactil"/>: misma ventana y misma secuencia de cobro, con presentación táctil a pantalla completa
+        /// (ver PagoButWindow.Tactil.cs).
+        /// </summary>
+        public PagoButWindow(long idMiembro, bool modoTactil)
             : this(
                 idMiembro,
                 new ControlReintentoCobro(),
                 () => new Miembro_Conexion(),
                 () => new Membresias_conexion(),
-                (mensaje, titulo, botones, icono) => MessageBox.Show(mensaje, titulo, botones, icono))
+                (mensaje, titulo, botones, icono) => MessageBox.Show(mensaje, titulo, botones, icono),
+                modoTactil)
         {
         }
 
@@ -41,7 +57,8 @@ namespace Sistema_Gimnasio
             ControlReintentoCobro controlReintento,
             Func<Miembro_Conexion> crearMiembroConexion,
             Func<Membresias_conexion> crearMembresiasConexion,
-            Func<string, string, MessageBoxButton, MessageBoxImage, MessageBoxResult> mostrarMensaje)
+            Func<string, string, MessageBoxButton, MessageBoxImage, MessageBoxResult> mostrarMensaje,
+            bool modoTactil = false)
         {
             Autorizacion.Exigir(PermisoOperacion.CobrarPlan, "Abrir cobro de plan");
             _controlReintento = controlReintento ?? throw new ArgumentNullException(nameof(controlReintento));
@@ -51,12 +68,18 @@ namespace Sistema_Gimnasio
 
             InitializeComponent();
             _idMiembro = idMiembro;
+            _modoTactil = modoTactil;
 
             CargarDatosSocio();
             CargarComboMembresias();
             CargarComboMediosPago();
             datePickerPago.SelectedDate = DateTime.Today;
             RestaurarOperacionPendiente();
+            if (_modoTactil)
+            {
+                ConfigurarModoTactil();
+            }
+
             ActualizarInterfazEstado();
         }
 
@@ -979,10 +1002,10 @@ namespace Sistema_Gimnasio
             switch (estado)
             {
                 case EstadoInterfazCobro.Seleccion:
-                    bannerEstado.Background = new SolidColorBrush(Color.FromRgb(239, 246, 255));
-                    bannerEstado.BorderBrush = new SolidColorBrush(Color.FromRgb(147, 197, 253));
-                    txtEstadoTitulo.Foreground = new SolidColorBrush(Color.FromRgb(30, 64, 175));
-                    txtEstadoDetalle.Foreground = new SolidColorBrush(Color.FromRgb(30, 58, 138));
+                    bannerEstado.SetResourceReference(Border.BackgroundProperty, "Soft");
+                    bannerEstado.SetResourceReference(Border.BorderBrushProperty, "Line");
+                    txtEstadoTitulo.SetResourceReference(TextBlock.ForegroundProperty, "Ink");
+                    txtEstadoDetalle.SetResourceReference(TextBlock.ForegroundProperty, "Ink2");
                     txtEstadoTitulo.Text = "Paso 1: Selecciona plan, medio de pago y fecha";
                     txtEstadoDetalle.Text = string.IsNullOrWhiteSpace(_coordinador.MensajeEstado)
                         ? "Antes de cobrar se mostrará el resumen completo con la nueva vigencia."
@@ -990,41 +1013,43 @@ namespace Sistema_Gimnasio
                     break;
 
                 case EstadoInterfazCobro.Resumen:
-                    bannerEstado.Background = new SolidColorBrush(Color.FromRgb(236, 253, 245));
-                    bannerEstado.BorderBrush = new SolidColorBrush(Color.FromRgb(110, 231, 183));
-                    txtEstadoTitulo.Foreground = new SolidColorBrush(Color.FromRgb(6, 95, 70));
-                    txtEstadoDetalle.Foreground = new SolidColorBrush(Color.FromRgb(4, 120, 87));
+                    bannerEstado.SetResourceReference(Border.BackgroundProperty, "OkBg");
+                    bannerEstado.SetResourceReference(Border.BorderBrushProperty, "Ok");
+                    txtEstadoTitulo.SetResourceReference(TextBlock.ForegroundProperty, "Ok");
+                    txtEstadoDetalle.SetResourceReference(TextBlock.ForegroundProperty, "Ok");
                     txtEstadoTitulo.Text = "Paso 2: Verifica el resumen antes de confirmar";
                     txtEstadoDetalle.Text = _coordinador.MensajeEstado ?? "Confirma el cobro si los datos coinciden.";
                     break;
 
                 case EstadoInterfazCobro.EnCurso:
-                    bannerEstado.Background = new SolidColorBrush(Color.FromRgb(239, 246, 255));
-                    bannerEstado.BorderBrush = new SolidColorBrush(Color.FromRgb(59, 130, 246));
-                    txtEstadoTitulo.Foreground = new SolidColorBrush(Color.FromRgb(29, 78, 216));
-                    txtEstadoDetalle.Foreground = new SolidColorBrush(Color.FromRgb(30, 64, 175));
+                    bannerEstado.SetResourceReference(Border.BackgroundProperty, "Soft");
+                    bannerEstado.SetResourceReference(Border.BorderBrushProperty, "Muted");
+                    txtEstadoTitulo.SetResourceReference(TextBlock.ForegroundProperty, "Ink");
+                    txtEstadoDetalle.SetResourceReference(TextBlock.ForegroundProperty, "Ink2");
                     txtEstadoTitulo.Text = "En curso...";
                     txtEstadoDetalle.Text = _coordinador.MensajeEstado ?? "Guardando cobro en el servidor. Controles bloqueados.";
                     break;
 
                 case EstadoInterfazCobro.ResultadoIncierto:
-                    bannerEstado.Background = new SolidColorBrush(Color.FromRgb(254, 243, 199));
-                    bannerEstado.BorderBrush = new SolidColorBrush(Color.FromRgb(245, 158, 11));
-                    txtEstadoTitulo.Foreground = new SolidColorBrush(Color.FromRgb(146, 64, 14));
-                    txtEstadoDetalle.Foreground = new SolidColorBrush(Color.FromRgb(120, 53, 15));
+                    bannerEstado.SetResourceReference(Border.BackgroundProperty, "WarnBg");
+                    bannerEstado.SetResourceReference(Border.BorderBrushProperty, "Warn");
+                    txtEstadoTitulo.SetResourceReference(TextBlock.ForegroundProperty, "Warn");
+                    txtEstadoDetalle.SetResourceReference(TextBlock.ForegroundProperty, "Warn");
                     txtEstadoTitulo.Text = "Resultado incierto — No cobrar de nuevo";
                     txtEstadoDetalle.Text = "Usa «Verificar estado del cobro» para consultar con la misma referencia, o «Anular cobro pendiente» si el socio paga con otro medio o cancela.";
                     break;
 
                 case EstadoInterfazCobro.Confirmado:
-                    bannerEstado.Background = new SolidColorBrush(Color.FromRgb(220, 252, 231));
-                    bannerEstado.BorderBrush = new SolidColorBrush(Color.FromRgb(22, 163, 74));
-                    txtEstadoTitulo.Foreground = new SolidColorBrush(Color.FromRgb(22, 101, 52));
-                    txtEstadoDetalle.Foreground = new SolidColorBrush(Color.FromRgb(21, 128, 61));
+                    bannerEstado.SetResourceReference(Border.BackgroundProperty, "OkBg");
+                    bannerEstado.SetResourceReference(Border.BorderBrushProperty, "Ok");
+                    txtEstadoTitulo.SetResourceReference(TextBlock.ForegroundProperty, "Ok");
+                    txtEstadoDetalle.SetResourceReference(TextBlock.ForegroundProperty, "Ok");
                     txtEstadoTitulo.Text = _coordinador.EsReintentoConfirmado ? "Confirmado (Cobro ya registrado)" : "Confirmado";
                     txtEstadoDetalle.Text = _coordinador.MensajeEstado ?? "Comprobante interno emitido.";
                     break;
             }
+
+            ActualizarVistaTactil();
         }
 
         private void btnVerComprobante_Click(object sender, RoutedEventArgs e)

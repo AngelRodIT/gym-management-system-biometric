@@ -5,6 +5,7 @@ using System.Configuration;
 using System.Data;
 using System.Data.SqlClient;
 using System.Globalization;
+using System.Linq;
 using System.Text;
 
 namespace Gym_System.Core
@@ -2167,9 +2168,142 @@ namespace Gym_System.Core
             return dt;
         }
 
-        public DataTable ObtenerUsuarioPorId(long idUsuario)
+        /// <summary>
+        /// Identificadores de socios sin plantilla de huella registrada (solo lectura; no transfiere la plantilla).
+        /// Alimenta el filtro "Sin huella" de la lista de miembros.
+        /// </summary>
+        public HashSet<long> ObtenerIdsSociosSinHuella()
         {
-            Autorizacion.Exigir(PermisoOperacion.VerSocios, "Consultar detalle de socio");
+            Autorizacion.Exigir(PermisoOperacion.VerSocios, "Consultar socios sin huella");
+
+            HashSet<long> ids = new HashSet<long>();
+
+            using (SqlConnection connection = new SqlConnection(connectionString))
+            {
+                connection.Open();
+
+                using (SqlCommand cmd = new SqlCommand(
+                    "SELECT id FROM Miembros WHERE huella IS NULL OR LEN(huella) = 0", connection))
+                using (SqlDataReader reader = cmd.ExecuteReader())
+                {
+                    while (reader.Read())
+                    {
+                        ids.Add(Convert.ToInt64(reader["id"]));
+                    }
+                }
+            }
+
+            return ids;
+        }
+
+        /// <summary>
+        /// Socios cuyo vencimiento cae entre (hoy - diasPasados) y (hoy + diasFuturos), ambos inclusivos.
+        /// Solo lectura y parametrizada; la usa el tablero de inicio ("Vencen esta semana").
+        /// </summary>
+        public DataTable ObtenerSociosPorVencer(DateTime hoy, int diasPasados, int diasFuturos, bool renovarSesion = true)
+        {
+            // Los refrescos automáticos (renovarSesion = false) validan sesión y permiso sin contar como actividad del operador.
+            if (renovarSesion)
+            {
+                Autorizacion.Exigir(PermisoOperacion.VerSocios, "Consultar socios por vencer");
+            }
+            else
+            {
+                Autorizacion.ValidarSinRenovar(PermisoOperacion.VerSocios, "Consultar socios por vencer");
+            }
+
+            DataTable dt = new DataTable();
+            DateTime desde = hoy.Date.AddDays(-Math.Abs(diasPasados));
+            DateTime hastaExclusivo = hoy.Date.AddDays(Math.Abs(diasFuturos) + 1);
+
+            using (SqlConnection connection = new SqlConnection(connectionString))
+            {
+                connection.Open();
+
+                const string query = @"
+                    SELECT
+                        m.id,
+                        m.nombre,
+                        m.fechaInicio,
+                        m.fechaFin,
+                        m.idMembresia,
+                        me.nombre AS NombreMembresia,
+                        me.precio AS PrecioMembresia
+                    FROM Miembros m
+                    LEFT JOIN Membresias me ON m.idMembresia = me.id
+                    WHERE m.fechaFin >= @Desde AND m.fechaFin < @HastaExclusivo
+                    ORDER BY m.fechaFin ASC, m.id ASC";
+
+                using (SqlCommand cmd = new SqlCommand(query, connection))
+                {
+                    cmd.Parameters.Add("@Desde", SqlDbType.DateTime).Value = desde;
+                    cmd.Parameters.Add("@HastaExclusivo", SqlDbType.DateTime).Value = hastaExclusivo;
+
+                    using (SqlDataAdapter adapter = new SqlDataAdapter(cmd))
+                    {
+                        adapter.Fill(dt);
+                    }
+                }
+            }
+
+            return dt;
+        }
+
+        /// <summary>
+        /// Resumen ligero de vigencia (id, nombre, fechaInicio, fechaFin, idMembresia) de hasta 50 socios, sin plantillas
+        /// de huella (a diferencia de <see cref="ObtenerUsuarioPorId"/>, que hace SELECT *). Pensado para listas de recepción.
+        /// </summary>
+        public DataTable ObtenerResumenVigenciaPorIds(IEnumerable<long> ids, bool renovarSesion = true)
+        {
+            // Sin ids no hay nada que consultar: no se revalida al operador (ni se toca SQL) para nada.
+            List<long> lista = (ids ?? new long[0]).Distinct().Take(50).ToList();
+            DataTable dt = new DataTable();
+            if (lista.Count == 0)
+            {
+                return dt;
+            }
+
+            if (renovarSesion)
+            {
+                Autorizacion.Exigir(PermisoOperacion.VerSocios, "Consultar vigencia de socios");
+            }
+            else
+            {
+                Autorizacion.ValidarSinRenovar(PermisoOperacion.VerSocios, "Consultar vigencia de socios");
+            }
+
+            using (SqlConnection connection = new SqlConnection(connectionString))
+            using (SqlCommand cmd = new SqlCommand())
+            {
+                cmd.Connection = connection;
+                string[] parametros = new string[lista.Count];
+                for (int i = 0; i < lista.Count; i++)
+                {
+                    parametros[i] = "@Id" + i.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                    cmd.Parameters.Add(parametros[i], SqlDbType.BigInt).Value = lista[i];
+                }
+
+                cmd.CommandText = "SELECT id, nombre, fechaInicio, fechaFin, idMembresia FROM Miembros WHERE id IN (" + string.Join(", ", parametros) + ")";
+                using (SqlDataAdapter da = new SqlDataAdapter(cmd))
+                {
+                    da.Fill(dt);
+                }
+            }
+
+            return dt;
+        }
+
+        public DataTable ObtenerUsuarioPorId(long idUsuario, bool renovarSesion = true)
+        {
+            // Las consultas automáticas (renovarSesion = false) validan sesión y permiso sin contar como actividad del operador.
+            if (renovarSesion)
+            {
+                Autorizacion.Exigir(PermisoOperacion.VerSocios, "Consultar detalle de socio");
+            }
+            else
+            {
+                Autorizacion.ValidarSinRenovar(PermisoOperacion.VerSocios, "Consultar detalle de socio");
+            }
 
             using (SqlConnection connection = new SqlConnection(connectionString))
             {
@@ -2962,146 +3096,42 @@ namespace Gym_System.Core
                     return;
                 }
 
-                long? socioExistente = LeerSocioReferenciaEmitida(conn, null, referencia, conBloqueoActualizacion: false);
-                if (socioExistente.HasValue)
+                if (operador == null || operador.Id <= 0 || string.IsNullOrWhiteSpace(operador.Usuario))
                 {
-                    if (socioExistente.Value != idMiembro)
-                    {
-                        throw new ConflictoReferenciaOperacionException(
-                            referencia,
-                            "La referencia de operación pertenece a otro socio.");
-                    }
-
                     return;
                 }
 
-                bool violacionUnicidad = false;
-                using (SqlTransaction transaccion = conn.BeginTransaction())
+                // Delegar siempre al procedimiento en servidor para comprobar dbo.Pagos ANTES que
+                // dbo.ReferenciasCobroEmitidas (#69 punto 2): así una emisión histórica contradictoria
+                // nunca bloquea el reintento legítimo del socio que realmente pagó.
+                try
                 {
-                    try
+                    using (SqlCommand cmdProc = new SqlCommand("dbo.usp_ReferenciaCobro_Emitir", conn))
                     {
-                        socioExistente = LeerSocioReferenciaEmitida(conn, transaccion, referencia, conBloqueoActualizacion: true);
-                        if (socioExistente.HasValue)
-                        {
-                            transaccion.Rollback();
-                            if (socioExistente.Value != idMiembro)
-                            {
-                                throw new ConflictoReferenciaOperacionException(
-                                    referencia,
-                                    "La referencia de operación pertenece a otro socio.");
-                            }
-
-                            return;
-                        }
-
-                        bool miembroExiste;
-                        using (SqlCommand cmdMiembro = new SqlCommand(
-                            "SELECT CASE WHEN EXISTS (SELECT 1 FROM dbo.Miembros WHERE id = @IdMiembro) THEN 1 ELSE 0 END;",
-                            conn,
-                            transaccion))
-                        {
-                            cmdMiembro.Parameters.Add("@IdMiembro", SqlDbType.BigInt).Value = idMiembro;
-                            miembroExiste = Convert.ToInt32(cmdMiembro.ExecuteScalar(), CultureInfo.InvariantCulture) == 1;
-                        }
-
-                        if (!miembroExiste)
-                        {
-                            transaccion.Rollback();
-                            if (exigirSocioExistente)
-                            {
-                                throw new InvalidOperationException("No se encontró el socio indicado para registrar la referencia de cobro.");
-                            }
-
-                            return;
-                        }
-
-                        // Si la referencia ya pertenece a un pago o anulación previa (p. ej. anterior a migración 007),
-                        // no crear un registro de emisión contradictorio y validar titularidad.
-                        bool tieneEsquema005 = TieneEsquemaComprobantes(conn, transaccion);
-                        PagoRegistrado pagoPrevio = LeerPagoPorReferenciaInterno(conn, transaccion, referencia, tieneEsquema005);
-                        if (pagoPrevio != null)
-                        {
-                            bool socioCoincide = SocioCoincideConPago(conn, transaccion, pagoPrevio, idMiembro, miembroExiste);
-                            transaccion.Rollback();
-                            if (!socioCoincide)
-                            {
-                                throw new ConflictoReferenciaOperacionException(
-                                    referencia,
-                                    "La referencia de operación pertenece al cobro de otro socio.");
-                            }
-
-                            return;
-                        }
-
-                        if (TieneEsquemaAnulaciones(conn, transaccion))
-                        {
-                            bool anulacionExiste = false;
-                            long? socioAnulacion = null;
-                            using (SqlCommand cmdAnul = new SqlCommand(
-                                "SELECT IdMiembro FROM dbo.ReferenciasCobroAnuladas WITH (READCOMMITTEDLOCK) WHERE ReferenciaOperacion = @Ref;",
-                                conn,
-                                transaccion))
-                            {
-                                cmdAnul.Parameters.Add("@Ref", SqlDbType.NVarChar, 64).Value = referencia;
-                                using (SqlDataReader reader = cmdAnul.ExecuteReader())
-                                {
-                                    if (reader.Read())
-                                    {
-                                        anulacionExiste = true;
-                                        socioAnulacion = reader.IsDBNull(0) ? (long?)null : reader.GetInt64(0);
-                                    }
-                                }
-                            }
-
-                            if (anulacionExiste)
-                            {
-                                transaccion.Rollback();
-                                if (!socioAnulacion.HasValue || socioAnulacion.Value != idMiembro)
-                                {
-                                    throw new ConflictoReferenciaOperacionException(
-                                        referencia,
-                                        "La referencia de operación fue anulada para otro socio.");
-                                }
-
-                                return;
-                            }
-                        }
-
-                        if (operador == null || operador.Id <= 0 || string.IsNullOrWhiteSpace(operador.Usuario))
-                        {
-                            transaccion.Rollback();
-                            return;
-                        }
-
-                        using (SqlCommand cmdIns = new SqlCommand(@"
-                            INSERT INTO dbo.ReferenciasCobroEmitidas (ReferenciaOperacion, IdMiembro, OperadorId, OperadorUsuario)
-                            VALUES (@Ref, @IdMiembro, @OperadorId, @OperadorUsuario);",
-                            conn,
-                            transaccion))
-                        {
-                            cmdIns.Parameters.Add("@Ref", SqlDbType.NVarChar, 64).Value = referencia;
-                            cmdIns.Parameters.Add("@IdMiembro", SqlDbType.BigInt).Value = idMiembro;
-                            cmdIns.Parameters.Add("@OperadorId", SqlDbType.BigInt).Value = operador.Id;
-                            cmdIns.Parameters.Add("@OperadorUsuario", SqlDbType.NVarChar, 50).Value = operador.Usuario;
-                            cmdIns.ExecuteNonQuery();
-                        }
-
-                        transaccion.Commit();
-                        return;
-                    }
-                    catch (SqlException ex) when (EsErrorClaveDuplicada(ex))
-                    {
-                        try { if (transaccion.Connection != null) transaccion.Rollback(); } catch { }
-                        violacionUnicidad = true;
-                    }
-                    catch
-                    {
-                        try { if (transaccion.Connection != null) transaccion.Rollback(); } catch { }
-                        throw;
+                        cmdProc.CommandType = CommandType.StoredProcedure;
+                        cmdProc.Parameters.Add("@ReferenciaOperacion", SqlDbType.NVarChar, 64).Value = referencia;
+                        cmdProc.Parameters.Add("@IdMiembro", SqlDbType.BigInt).Value = idMiembro;
+                        cmdProc.Parameters.Add("@OperadorId", SqlDbType.BigInt).Value = operador.Id;
+                        cmdProc.Parameters.Add("@OperadorUsuario", SqlDbType.NVarChar, 50).Value = operador.Usuario;
+                        cmdProc.Parameters.Add("@ExigirSocioExistente", SqlDbType.Bit).Value = exigirSocioExistente;
+                        SqlParameter pEstado = cmdProc.Parameters.Add("@Estado", SqlDbType.NVarChar, 30);
+                        pEstado.Direction = ParameterDirection.Output;
+                        cmdProc.ExecuteNonQuery();
                     }
                 }
-
-                if (violacionUnicidad)
+                catch (SqlException ex) when (ex.Number == 50075 || ex.Number == 50076)
+                {
+                    throw new ConflictoReferenciaOperacionException(referencia, ex.Message);
+                }
+                catch (SqlException ex) when (ex.Number == 50073 || ex.Number == 50074)
+                {
+                    throw new InvalidOperationException(ex.Message, ex);
+                }
+                catch (SqlException ex) when (ex.Number == 50072)
+                {
+                    throw new ArgumentException(ex.Message, ex);
+                }
+                catch (SqlException ex) when (EsErrorClaveDuplicada(ex))
                 {
                     long? socioConcurrente = LeerSocioReferenciaEmitida(conn, null, referencia, conBloqueoActualizacion: false);
                     if (socioConcurrente.HasValue && socioConcurrente.Value != idMiembro)
@@ -3117,7 +3147,10 @@ namespace Gym_System.Core
         private static bool TieneEsquemaTitularidadReferencias(SqlConnection conn, SqlTransaction transaccion)
         {
             using (SqlCommand cmd = new SqlCommand(
-                "SELECT CASE WHEN OBJECT_ID(N'dbo.ReferenciasCobroEmitidas', N'U') IS NOT NULL THEN 1 ELSE 0 END;",
+                "SELECT CASE WHEN OBJECT_ID(N'dbo.ReferenciasCobroEmitidas', N'U') IS NOT NULL " +
+                "AND OBJECT_ID(N'dbo.usp_ReferenciaCobro_Emitir', N'P') IS NOT NULL " +
+                "AND OBJECT_ID(N'dbo.usp_ReferenciaCobro_Anular', N'P') IS NOT NULL " +
+                "THEN 1 ELSE 0 END;",
                 conn,
                 transaccion))
             {
@@ -3165,15 +3198,10 @@ namespace Gym_System.Core
             }
 
             string referencia = CobroReferencia.Normalizar(referenciaOperacion);
-            string motivoLimpio = motivo == null ? string.Empty : motivo.Trim();
+            string motivoLimpio = AuditoriaSanitizador.Sanitizar(motivo, 250) ?? string.Empty;
             if (motivoLimpio.Length < 3)
             {
                 throw new ArgumentException("Indica el motivo de la anulación (mínimo 3 caracteres).", nameof(motivo));
-            }
-
-            if (motivoLimpio.Length > 250)
-            {
-                motivoLimpio = motivoLimpio.Substring(0, 250);
             }
 
             if (operador == null || operador.Id <= 0 || string.IsNullOrWhiteSpace(operador.Usuario))
@@ -3194,17 +3222,6 @@ namespace Gym_System.Core
                                 "La base de datos requiere aplicar database/migrations/005_comprobantes.sql (dbo.ReferenciasCobroAnuladas) para anular cobros pendientes.");
                         }
 
-                        // Sin el esquema de titularidad (migración 007) no hay forma de comprobar en el servidor que la
-                        // referencia pertenece a este socio: fallar cerrado en lugar de permitir anulaciones cruzadas
-                        // en una actualización parcial (005 aplicada sin 007).
-                        if (!TieneEsquemaTitularidadReferencias(conn, transaccion))
-                        {
-                            throw new EsquemaIncompletoException(
-                                "007_anulacion_titularidad.sql",
-                                "Esquema incompleto: la base de datos no tiene dbo.ReferenciasCobroEmitidas (titularidad de referencias de cobro). " +
-                                "Aplica database/migrations/007_anulacion_titularidad.sql antes de anular cobros pendientes; no se anuló nada.");
-                        }
-
                         // 1. Serializar con cualquier cobro del mismo socio (RegistrarPago toma el mismo UPDLOCK)
                         bool miembroExiste;
                         using (SqlCommand cmdLock = new SqlCommand("SELECT id FROM dbo.Miembros WITH (UPDLOCK, ROWLOCK) WHERE id = @IdMiembro;", conn, transaccion))
@@ -3215,7 +3232,9 @@ namespace Gym_System.Core
                         }
 
                         // 2. Lectura bloqueante del pago por referencia (espera a un INSERT no confirmado y
-                        //    mantiene el rango bloqueado hasta el COMMIT para que no se inserte después)
+                        //    mantiene el rango bloqueado hasta el COMMIT para que no se inserte después).
+                        //    Se evalúa ANTES de exigir la migración 007: en una base con 005 sin 007, si el pago
+                        //    ya existe se devuelve primero su comprobante al titular sin necesidad de anular nada.
                         bool pagoExiste;
                         using (SqlCommand cmdPago = new SqlCommand(
                             "SELECT CASE WHEN EXISTS (SELECT 1 FROM dbo.Pagos WITH (UPDLOCK, HOLDLOCK) WHERE ReferenciaOperacion = @Ref) THEN 1 ELSE 0 END;",
@@ -3241,84 +3260,77 @@ namespace Gym_System.Core
                             return ResultadoAnulacionReferencia.Crear(EstadoAnulacionReferencia.YaRegistrado, referencia, null, pago);
                         }
 
-                        // 3. ¿Ya anulada? (idempotente solo para el mismo socio)
-                        long? idAnulacionPrevia = null;
-                        long? socioAnulacionPrevia = null;
-                        using (SqlCommand cmdAnulada = new SqlCommand(
-                            "SELECT id, IdMiembro FROM dbo.ReferenciasCobroAnuladas WITH (UPDLOCK, HOLDLOCK) WHERE ReferenciaOperacion = @Ref;",
-                            conn,
-                            transaccion))
+                        // 3. Sin el esquema completo de titularidad (migración 007: tabla y procedimientos) no hay forma
+                        //    de comprobar en el servidor que la referencia pertenece a este socio: fallar cerrado en lugar
+                        //    de permitir anulaciones cruzadas en una actualización parcial (005 aplicada sin 007).
+                        if (!TieneEsquemaTitularidadReferencias(conn, transaccion))
                         {
-                            cmdAnulada.Parameters.Add("@Ref", SqlDbType.NVarChar, 64).Value = referencia;
-                            using (SqlDataReader reader = cmdAnulada.ExecuteReader())
+                            transaccion.Rollback();
+                            throw new EsquemaIncompletoException(
+                                "007_anulacion_titularidad.sql",
+                                "Esquema incompleto: la base de datos no tiene completa la migración 007 (dbo.ReferenciasCobroEmitidas y procedimientos de emisión/anulación). " +
+                                "Aplica database/migrations/007_anulacion_titularidad.sql antes de anular cobros pendientes; no se anuló nada.");
+                        }
+
+                        // 4. Registrar la anulación y su auditoría COBRO_ANULAR_REFERENCIA en servidor mediante el
+                        //    procedimiento validado (WITH EXECUTE AS OWNER), que también refuerza titularidad y bloqueos.
+                        long? idAnulacion = null;
+                        string estadoProc = null;
+                        try
+                        {
+                            using (SqlCommand cmdProc = new SqlCommand("dbo.usp_ReferenciaCobro_Anular", conn, transaccion))
                             {
-                                if (reader.Read())
+                                cmdProc.CommandType = CommandType.StoredProcedure;
+                                cmdProc.Parameters.Add("@ReferenciaOperacion", SqlDbType.NVarChar, 64).Value = referencia;
+                                cmdProc.Parameters.Add("@IdMiembro", SqlDbType.BigInt).Value = idMiembro;
+                                cmdProc.Parameters.Add("@Motivo", SqlDbType.NVarChar, 250).Value = motivoLimpio;
+                                cmdProc.Parameters.Add("@OperadorId", SqlDbType.BigInt).Value = operador.Id;
+                                cmdProc.Parameters.Add("@OperadorUsuario", SqlDbType.NVarChar, 50).Value = operador.Usuario;
+                                SqlParameter pIdAnul = cmdProc.Parameters.Add("@IdAnulacion", SqlDbType.BigInt);
+                                pIdAnul.Direction = ParameterDirection.Output;
+                                SqlParameter pEstado = cmdProc.Parameters.Add("@Estado", SqlDbType.NVarChar, 30);
+                                pEstado.Direction = ParameterDirection.Output;
+
+                                cmdProc.ExecuteNonQuery();
+
+                                if (pIdAnul.Value != null && pIdAnul.Value != DBNull.Value)
                                 {
-                                    idAnulacionPrevia = reader.GetInt64(0);
-                                    socioAnulacionPrevia = reader.IsDBNull(1) ? (long?)null : reader.GetInt64(1);
+                                    idAnulacion = Convert.ToInt64(pIdAnul.Value, CultureInfo.InvariantCulture);
                                 }
+
+                                estadoProc = pEstado.Value != null && pEstado.Value != DBNull.Value
+                                    ? Convert.ToString(pEstado.Value, CultureInfo.InvariantCulture)
+                                    : null;
                             }
                         }
-
-                        if (idAnulacionPrevia.HasValue)
+                        catch (SqlException ex) when (ex.Number == 50075 || ex.Number == 50076 || ex.Number == 50077)
                         {
                             transaccion.Rollback();
-                            if (!socioAnulacionPrevia.HasValue || socioAnulacionPrevia.Value != idMiembro)
-                            {
-                                throw new ConflictoReferenciaOperacionException(
-                                    referencia,
-                                    "La referencia de operación fue anulada para otro socio.");
-                            }
-
-                            return ResultadoAnulacionReferencia.Crear(EstadoAnulacionReferencia.YaAnulada, referencia, idAnulacionPrevia, null);
+                            throw new ConflictoReferenciaOperacionException(referencia, ex.Message);
                         }
-
-                        // 4. Titularidad en servidor (migración 007, obligatoria): rechazar anulaciones cruzadas o sin
-                        //    titularidad. El servidor lo refuerza con FK_ReferenciaAnulada_Emision (referencia + socio).
-                        long? socioEmitido = LeerSocioReferenciaEmitida(conn, transaccion, referencia, conBloqueoActualizacion: false);
-                        if (!socioEmitido.HasValue)
+                        catch (SqlException ex) when (ex.Number == 50073)
                         {
                             transaccion.Rollback();
-                            throw new ConflictoReferenciaOperacionException(
-                                referencia,
-                                "La referencia de operación no está vinculada a este socio en el servidor y no puede anularse.");
+                            throw new InvalidOperationException(ex.Message, ex);
                         }
-
-                        if (socioEmitido.Value != idMiembro)
+                        catch (SqlException ex) when (ex.Number == 50072)
                         {
                             transaccion.Rollback();
-                            throw new ConflictoReferenciaOperacionException(
-                                referencia,
-                                "La referencia de operación pertenece a otro socio; no se anuló.");
+                            throw new ArgumentException(ex.Message, ex);
                         }
 
-                        // 5. Registrar la anulación y su auditoría en la misma transacción
-                        long idAnulacion;
-                        using (SqlCommand cmdIns = new SqlCommand(@"
-                            INSERT INTO dbo.ReferenciasCobroAnuladas (ReferenciaOperacion, IdMiembro, Motivo, OperadorId, OperadorUsuario)
-                            OUTPUT INSERTED.id
-                            VALUES (@Ref, @IdMiembro, @Motivo, @OperadorId, @OperadorUsuario);",
-                            conn,
-                            transaccion))
+                        if (string.Equals(estadoProc, "YA_ANULADA", StringComparison.Ordinal))
                         {
-                            cmdIns.Parameters.Add("@Ref", SqlDbType.NVarChar, 64).Value = referencia;
-                            cmdIns.Parameters.Add("@IdMiembro", SqlDbType.BigInt).Value = idMiembro;
-                            cmdIns.Parameters.Add("@Motivo", SqlDbType.NVarChar, 250).Value = motivoLimpio;
-                            cmdIns.Parameters.Add("@OperadorId", SqlDbType.BigInt).Value = operador.Id;
-                            cmdIns.Parameters.Add("@OperadorUsuario", SqlDbType.NVarChar, 50).Value = operador.Usuario;
-                            idAnulacion = Convert.ToInt64(cmdIns.ExecuteScalar(), CultureInfo.InvariantCulture);
+                            transaccion.Rollback();
+                            return ResultadoAnulacionReferencia.Crear(EstadoAnulacionReferencia.YaAnulada, referencia, idAnulacion, null);
                         }
 
-                        EventoAuditoria evento = Auditoria.ConstruirEvento(
-                            CategoriaAuditoria.Cobro,
-                            OperacionAuditoria.CobroAnularReferencia,
-                            entidad: "ReferenciaCobro",
-                            entidadId: idAnulacion,
-                            motivo: motivoLimpio,
-                            detalle: string.Format(CultureInfo.InvariantCulture, "SocioId={0}; Ref={1}", idMiembro, referencia),
-                            resultado: ResultadoAuditoria.Exitoso,
-                            operadorExplicito: operador);
-                        Auditoria.RegistrarEnTransaccion(conn, transaccion, evento);
+                        if (string.Equals(estadoProc, "YA_REGISTRADO", StringComparison.Ordinal))
+                        {
+                            PagoRegistrado pago = LeerPagoPorReferenciaInterno(conn, transaccion, referencia, true);
+                            transaccion.Rollback();
+                            return ResultadoAnulacionReferencia.Crear(EstadoAnulacionReferencia.YaRegistrado, referencia, null, pago);
+                        }
 
                         transaccion.Commit();
                         return ResultadoAnulacionReferencia.Crear(EstadoAnulacionReferencia.Anulada, referencia, idAnulacion, null);

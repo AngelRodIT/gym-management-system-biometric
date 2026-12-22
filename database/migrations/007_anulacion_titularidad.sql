@@ -18,22 +18,24 @@
    UX_ReferenciasCobroEmitidas_ReferenciaMiembro (ReferenciaOperacion, IdMiembro) y
    FK_ReferenciaAnulada_Emision (ReferenciaOperacion, IdMiembro) en
    dbo.ReferenciasCobroAnuladas, más CK_ReferenciasCobroAnuladas_IdMiembroAlta
-   (IdMiembro obligatorio y > 0). Un INSERT directo de rl_GymAppRuntime que atribuya
-   a B una referencia emitida a A (o una referencia no emitida, o sin socio) falla
-   con el error 547.
+   (IdMiembro obligatorio y > 0).
+ - Altas únicamente por procedimiento almacenado WITH EXECUTE AS OWNER:
+   dbo.usp_ReferenciaCobro_Emitir y dbo.usp_ReferenciaCobro_Anular validan en el
+   servidor socio existente, operador activo y autorizado, inexistencia de pago
+   previo (o conflicto de titularidad), emisión del mismo socio y registro atómico
+   de auditoría COBRO_ANULAR_REFERENCIA. Para [rl_GymAppRuntime] se aplica
+   DENY INSERT, UPDATE, DELETE directo en ambas tablas y GRANT EXECUTE únicamente
+   sobre los procedimientos.
  - Anulaciones previas a la 007 (creadas por la 005): se completa su emisión con el
-   mismo socio y operador de la anulación (backfill). Es seguro porque la referencia
-   ya está anulada de forma definitiva (UNIQUE en ReferenciasCobroAnuladas): la
-   emisión sintética no habilita ninguna anulación ni cobro nuevo. Las filas legadas
-   con IdMiembro NULL o en conflicto con una emisión de otro socio no pueden
-   vincularse; en ese caso las restricciones se crean WITH NOCHECK (solo exentan esas
-   filas históricas: todo INSERT nuevo se valida igual) y se informa el número de filas.
- - Si el rol [rl_GymAppRuntime] ya existe, aplica automáticamente permisos
-   append-only (GRANT SELECT, INSERT; DENY UPDATE, DELETE) sin requerir
-   re-ejecutar Configure-SqlLeastPrivilege.sql.
- - Transaccional, idempotente (también sobre una 007 anterior sin estas restricciones)
-   y conserva intactos los pagos y anulaciones previas.
- (Nota: la migración 006 queda reservada para asistencia/sesiones.)
+   mismo socio y operador de la anulación (backfill) SOLO cuando la referencia no
+   existe ya pagada en dbo.Pagos, evitando atribuir a otro socio una referencia ya
+   cobrada. Las filas históricas que no pueden vincularse (sin socio, ya pagadas o
+   en conflicto con una emisión de otro socio) quedan exentas creando las
+   restricciones WITH NOCHECK (todo INSERT nuevo se valida igual) y se informa el
+   conteo.
+ - Transaccional, idempotente (también sobre una 007 anterior sin procedimientos ni
+   restricciones) y conserva intactos los pagos y anulaciones previas.
+ (Nota: la migración 006 corresponde a asistencia/sesiones.)
 ================================================================================
 */
 
@@ -50,6 +52,7 @@ IF OBJECT_ID(N'dbo.Membresias', N'U') IS NULL
     OR OBJECT_ID(N'dbo.Miembros', N'U') IS NULL
     OR OBJECT_ID(N'dbo.Pagos', N'U') IS NULL
     OR OBJECT_ID(N'dbo.Operadores', N'U') IS NULL
+    OR OBJECT_ID(N'dbo.AuditoriaOperaciones', N'U') IS NULL
     OR OBJECT_ID(N'dbo.ReferenciasCobroAnuladas', N'U') IS NULL
 BEGIN
     RAISERROR(N'ERROR: La base de datos [%s] no contiene las tablas requeridas (incluyendo dbo.ReferenciasCobroAnuladas de migración 005). Aplica primero las migraciones 001 a 005.', 16, 1, @DbName);
@@ -119,6 +122,7 @@ BEGIN TRY
 
     -- 3. Backfill: emisión de las anulaciones creadas por la 005 antes de la 007 (mismo socio y operador).
     --    La referencia ya está anulada definitivamente, así que esta emisión no abre ninguna anulación ni cobro nuevo.
+    --    Se excluyen referencias ya pagadas en dbo.Pagos para no atribuir jamás a otro socio una referencia ya cobrada.
     DECLARE @EmisionesCompletadas INT = 0;
     EXEC sp_executesql N'
         INSERT INTO dbo.ReferenciasCobroEmitidas (ReferenciaOperacion, IdMiembro, OperadorId, OperadorUsuario, FechaEmisionUtc)
@@ -129,18 +133,130 @@ BEGIN TRY
           AND NOT EXISTS (
               SELECT 1 FROM dbo.ReferenciasCobroEmitidas AS e WITH (UPDLOCK, HOLDLOCK)
               WHERE e.ReferenciaOperacion = a.ReferenciaOperacion
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM dbo.Pagos AS p WITH (UPDLOCK, HOLDLOCK)
+              WHERE p.ReferenciaOperacion = a.ReferenciaOperacion
           );
         SET @Filas = @@ROWCOUNT;',
         N'@Filas INT OUTPUT',
         @Filas = @EmisionesCompletadas OUTPUT;
 
+    -- 3b. Antes de cualquier reparación, fallar si alguien desactivó explícitamente las restricciones.
+    IF EXISTS (SELECT 1 FROM sys.foreign_keys WHERE name = N'FK_ReferenciaAnulada_Emision' AND is_disabled = 1)
+        OR EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = N'CK_ReferenciasCobroAnuladas_IdMiembroAlta' AND is_disabled = 1)
+    BEGIN
+        THROW 50071, N'ERROR: FK_ReferenciaAnulada_Emision o CK_ReferenciasCobroAnuladas_IdMiembroAlta está deshabilitada. Reactívala (ALTER TABLE dbo.ReferenciasCobroAnuladas CHECK CONSTRAINT ...) y reintenta.', 1;
+    END;
+
+    -- 3c. Reparación al reaplicar la 007 sobre una versión anterior (#69 punto 2):
+    --     si un backfill anterior creó emisiones en dbo.ReferenciasCobroEmitidas que contradicen un pago
+    --     ya existente en dbo.Pagos (otro IdMiembro, o pago huérfano con IdMiembro NULL cuya auditoría
+    --     COBRO_PLAN no verifica de forma única al socio y la referencia), retirarlas en esta transacción
+    --     para que no bloqueen ni contradigan la titularidad real del pago.
+    DECLARE @EmisionesReparadas INT = 0;
+    DECLARE @HayEmisionesContradictorias BIT = 0;
+    EXEC sp_executesql N'
+        IF EXISTS (
+            SELECT 1
+            FROM dbo.ReferenciasCobroEmitidas AS e WITH (UPDLOCK, HOLDLOCK)
+            INNER JOIN dbo.Pagos AS p WITH (UPDLOCK, HOLDLOCK)
+                ON p.ReferenciaOperacion = e.ReferenciaOperacion
+            WHERE (p.IdMiembro IS NOT NULL AND p.IdMiembro <> e.IdMiembro)
+               OR (
+                   p.IdMiembro IS NULL
+                   AND EXISTS (
+                       SELECT 1
+                       FROM dbo.ReferenciasCobroAnuladas AS a WITH (UPDLOCK, HOLDLOCK)
+                       WHERE a.ReferenciaOperacion = e.ReferenciaOperacion
+                         AND a.IdMiembro = e.IdMiembro
+                   )
+                   AND NOT (
+                       (SELECT COUNT_BIG(*)
+                        FROM dbo.AuditoriaOperaciones AS au
+                        WHERE au.operacion = N''COBRO_PLAN''
+                          AND au.entidad = N''Pago''
+                          AND au.entidadId = p.id) = 1
+                       AND EXISTS (
+                           SELECT 1
+                           FROM dbo.AuditoriaOperaciones AS au
+                           WHERE au.operacion = N''COBRO_PLAN''
+                             AND au.entidad = N''Pago''
+                             AND au.entidadId = p.id
+                             AND au.resultado = N''EXITOSO''
+                             AND au.detalle LIKE N''SocioId='' + CAST(e.IdMiembro AS NVARCHAR(20)) + N'';%''
+                             AND CHARINDEX(N''; Ref='' + LTRIM(RTRIM(p.ReferenciaOperacion)) + N'';'', au.detalle + N'';'') > 0
+                       )
+                   )
+               )
+        )
+            SET @Hay = 1;',
+        N'@Hay BIT OUTPUT',
+        @Hay = @HayEmisionesContradictorias OUTPUT;
+
+    IF @HayEmisionesContradictorias = 1
+    BEGIN
+        IF EXISTS (
+            SELECT 1
+            FROM sys.foreign_keys
+            WHERE name = N'FK_ReferenciaAnulada_Emision'
+              AND parent_object_id = OBJECT_ID(N'dbo.ReferenciasCobroAnuladas')
+        )
+        BEGIN
+            EXEC sp_executesql N'ALTER TABLE dbo.ReferenciasCobroAnuladas DROP CONSTRAINT FK_ReferenciaAnulada_Emision;';
+        END;
+
+        EXEC sp_executesql N'
+            DELETE e
+            FROM dbo.ReferenciasCobroEmitidas AS e
+            INNER JOIN dbo.Pagos AS p
+                ON p.ReferenciaOperacion = e.ReferenciaOperacion
+            WHERE (p.IdMiembro IS NOT NULL AND p.IdMiembro <> e.IdMiembro)
+               OR (
+                   p.IdMiembro IS NULL
+                   AND EXISTS (
+                       SELECT 1
+                       FROM dbo.ReferenciasCobroAnuladas AS a
+                       WHERE a.ReferenciaOperacion = e.ReferenciaOperacion
+                         AND a.IdMiembro = e.IdMiembro
+                   )
+                   AND NOT (
+                       (SELECT COUNT_BIG(*)
+                        FROM dbo.AuditoriaOperaciones AS au
+                        WHERE au.operacion = N''COBRO_PLAN''
+                          AND au.entidad = N''Pago''
+                          AND au.entidadId = p.id) = 1
+                       AND EXISTS (
+                           SELECT 1
+                           FROM dbo.AuditoriaOperaciones AS au
+                           WHERE au.operacion = N''COBRO_PLAN''
+                             AND au.entidad = N''Pago''
+                             AND au.entidadId = p.id
+                             AND au.resultado = N''EXITOSO''
+                             AND au.detalle LIKE N''SocioId='' + CAST(e.IdMiembro AS NVARCHAR(20)) + N'';%''
+                             AND CHARINDEX(N''; Ref='' + LTRIM(RTRIM(p.ReferenciaOperacion)) + N'';'', au.detalle + N'';'') > 0
+                       )
+                   )
+               );
+            SET @Filas = @@ROWCOUNT;',
+            N'@Filas INT OUTPUT',
+            @Filas = @EmisionesReparadas OUTPUT;
+    END;
+
     -- 4. Restricciones en servidor sobre dbo.ReferenciasCobroAnuladas: socio obligatorio y vínculo con su emisión.
-    --    Las filas históricas que no pueden vincularse (IdMiembro NULL o emisión de otro socio) quedan exentas
-    --    creando la restricción WITH NOCHECK; cualquier INSERT nuevo se valida igualmente (error 547).
+    --    Las filas históricas que no pueden vincularse (IdMiembro NULL, referencia ya pagada o emisión de otro socio)
+    --    quedan exentas creando la restricción WITH NOCHECK; cualquier INSERT nuevo se valida igualmente (error 547).
     DECLARE @AnuladasSinSocio INT;
     DECLARE @AnuladasSinEmision INT;
+    DECLARE @AnuladasYaPagadas INT;
     EXEC sp_executesql N'
         SELECT @SinSocio = COUNT(*) FROM dbo.ReferenciasCobroAnuladas WHERE IdMiembro IS NULL OR IdMiembro <= 0;
+        SELECT @YaPagadas = COUNT(*)
+        FROM dbo.ReferenciasCobroAnuladas AS a
+        WHERE EXISTS (
+            SELECT 1 FROM dbo.Pagos AS p
+            WHERE p.ReferenciaOperacion = a.ReferenciaOperacion
+        );
         SELECT @SinEmision = COUNT(*)
         FROM dbo.ReferenciasCobroAnuladas AS a
         WHERE a.IdMiembro IS NOT NULL
@@ -148,9 +264,10 @@ BEGIN TRY
               SELECT 1 FROM dbo.ReferenciasCobroEmitidas AS e
               WHERE e.ReferenciaOperacion = a.ReferenciaOperacion AND e.IdMiembro = a.IdMiembro
           );',
-        N'@SinSocio INT OUTPUT, @SinEmision INT OUTPUT',
+        N'@SinSocio INT OUTPUT, @SinEmision INT OUTPUT, @YaPagadas INT OUTPUT',
         @SinSocio = @AnuladasSinSocio OUTPUT,
-        @SinEmision = @AnuladasSinEmision OUTPUT;
+        @SinEmision = @AnuladasSinEmision OUTPUT,
+        @YaPagadas = @AnuladasYaPagadas OUTPUT;
 
     IF NOT EXISTS (
         SELECT 1
@@ -193,21 +310,395 @@ BEGIN TRY
         THROW 50071, N'ERROR: FK_ReferenciaAnulada_Emision o CK_ReferenciasCobroAnuladas_IdMiembroAlta está deshabilitada. Reactívala (ALTER TABLE dbo.ReferenciasCobroAnuladas CHECK CONSTRAINT ...) y reintenta.', 1;
     END;
 
-    -- 5. Si el rol de mínimos privilegios ya existe, conceder permisos append-only en dbo.ReferenciasCobroEmitidas
-    --    y reafirmarlos en dbo.ReferenciasCobroAnuladas y dbo.Pagos
+    -- 5. Procedimientos almacenados con validación en servidor (únicas vías de alta para rl_GymAppRuntime)
+    EXEC sp_executesql N'CREATE OR ALTER PROCEDURE dbo.usp_ReferenciaCobro_Emitir
+    @ReferenciaOperacion NVARCHAR(64),
+    @IdMiembro BIGINT,
+    @OperadorId BIGINT,
+    @OperadorUsuario NVARCHAR(50),
+    @ExigirSocioExistente BIT = 1,
+    @Estado NVARCHAR(30) = NULL OUTPUT
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    SET @Estado = NULL;
+
+    DECLARE @Ref NVARCHAR(64) = LTRIM(RTRIM(@ReferenciaOperacion));
+    IF @Ref IS NULL OR LEN(@Ref) = 0
+    BEGIN
+        THROW 50072, N''La referencia de operación es obligatoria.'', 1;
+    END;
+
+    IF @IdMiembro IS NULL OR @IdMiembro <= 0
+    BEGIN
+        THROW 50072, N''El identificador del socio debe ser mayor a cero.'', 1;
+    END;
+
+    DECLARE @OpUsuarioSolicitado NVARCHAR(50) = LOWER(LTRIM(RTRIM(@OperadorUsuario)));
+    DECLARE @OpUsuarioReal NVARCHAR(50) = NULL;
+    DECLARE @OpRol NVARCHAR(20) = NULL;
+    DECLARE @OpActivo BIT = NULL;
+
+    SELECT @OpUsuarioReal = usuario, @OpRol = rol, @OpActivo = activo
+    FROM dbo.Operadores
+    WHERE id = @OperadorId;
+
+    IF @OpUsuarioReal IS NULL
+        OR @OpActivo <> 1
+        OR @OpRol NOT IN (N''admin'', N''recepcion'')
+        OR @OpUsuarioSolicitado IS NULL
+        OR LEN(@OpUsuarioSolicitado) = 0
+        OR LOWER(@OpUsuarioReal) <> @OpUsuarioSolicitado
+    BEGIN
+        THROW 50073, N''Operador no válido o inactivo para registrar referencias de cobro.'', 1;
+    END;
+
+    DECLARE @TranPropia BIT = CASE WHEN @@TRANCOUNT = 0 THEN 1 ELSE 0 END;
+    IF @TranPropia = 1
+        BEGIN TRANSACTION;
+    ELSE
+        SAVE TRANSACTION sp_RefCobroEmitir;
+
+    BEGIN TRY
+        -- Orden consistente de bloqueos (Miembros -> Pagos -> ReferenciasCobroAnuladas -> ReferenciasCobroEmitidas)
+        DECLARE @MiembroExiste BIT = 0;
+        IF EXISTS (SELECT 1 FROM dbo.Miembros WITH (UPDLOCK, ROWLOCK) WHERE id = @IdMiembro)
+            SET @MiembroExiste = 1;
+
+        DECLARE @PagoId BIGINT = NULL;
+        DECLARE @PagoMiembroId BIGINT = NULL;
+        DECLARE @PagoRef NVARCHAR(64) = NULL;
+        SELECT TOP (1) @PagoId = id, @PagoMiembroId = IdMiembro, @PagoRef = ReferenciaOperacion
+        FROM dbo.Pagos WITH (UPDLOCK, HOLDLOCK)
+        WHERE ReferenciaOperacion = @Ref;
+
+        IF @PagoId IS NOT NULL
+        BEGIN
+            IF @PagoMiembroId IS NOT NULL
+            BEGIN
+                IF @PagoMiembroId <> @IdMiembro
+                BEGIN
+                    THROW 50075, N''La referencia de operación pertenece al cobro de otro socio.'', 1;
+                END;
+            END
+            ELSE
+            BEGIN
+                IF @MiembroExiste = 1
+                BEGIN
+                    THROW 50075, N''La referencia de operación pertenece al cobro de otro socio.'', 1;
+                END;
+
+                DECLARE @PatronSocioPago NVARCHAR(60) = N''SocioId='' + CAST(@IdMiembro AS NVARCHAR(20)) + N'';%'';
+                DECLARE @SegmentoRefPago NVARCHAR(80) = N''; Ref='' + LTRIM(RTRIM(ISNULL(@PagoRef, @Ref))) + N'';'';
+                DECLARE @TotalAuditPago BIGINT = 0;
+                DECLARE @CoincidenAuditPago BIGINT = 0;
+                SELECT
+                    @TotalAuditPago = COUNT_BIG(*),
+                    @CoincidenAuditPago = ISNULL(SUM(CASE
+                        WHEN resultado = N''EXITOSO''
+                         AND detalle LIKE @PatronSocioPago
+                         AND CHARINDEX(@SegmentoRefPago, detalle + N'';'') > 0
+                        THEN CAST(1 AS BIGINT)
+                        ELSE CAST(0 AS BIGINT)
+                    END), 0)
+                FROM dbo.AuditoriaOperaciones
+                WHERE operacion = N''COBRO_PLAN''
+                  AND entidad = N''Pago''
+                  AND entidadId = @PagoId;
+
+                IF @TotalAuditPago <> 1 OR @CoincidenAuditPago <> 1
+                BEGIN
+                    THROW 50075, N''La referencia de operación pertenece al cobro de otro socio.'', 1;
+                END;
+            END;
+
+            SET @Estado = N''YA_PAGADA'';
+            IF @TranPropia = 1 COMMIT TRANSACTION;
+            RETURN;
+        END;
+
+        DECLARE @AnulId BIGINT = NULL;
+        DECLARE @AnulMiembroId BIGINT = NULL;
+        SELECT TOP (1) @AnulId = id, @AnulMiembroId = IdMiembro
+        FROM dbo.ReferenciasCobroAnuladas WITH (UPDLOCK, HOLDLOCK)
+        WHERE ReferenciaOperacion = @Ref;
+
+        IF @AnulId IS NOT NULL
+        BEGIN
+            IF @AnulMiembroId IS NULL OR @AnulMiembroId <> @IdMiembro
+            BEGIN
+                THROW 50076, N''La referencia de operación fue anulada para otro socio.'', 1;
+            END;
+
+            SET @Estado = N''YA_ANULADA'';
+            IF @TranPropia = 1 COMMIT TRANSACTION;
+            RETURN;
+        END;
+
+        DECLARE @EmitidoMiembroId BIGINT = NULL;
+        SELECT TOP (1) @EmitidoMiembroId = IdMiembro
+        FROM dbo.ReferenciasCobroEmitidas WITH (UPDLOCK, HOLDLOCK)
+        WHERE ReferenciaOperacion = @Ref;
+
+        IF @EmitidoMiembroId IS NOT NULL
+        BEGIN
+            IF @EmitidoMiembroId <> @IdMiembro
+            BEGIN
+                THROW 50075, N''La referencia de operación pertenece a otro socio.'', 1;
+            END;
+
+            SET @Estado = N''YA_EMITIDA'';
+            IF @TranPropia = 1 COMMIT TRANSACTION;
+            RETURN;
+        END;
+
+        IF @MiembroExiste = 0
+        BEGIN
+            IF ISNULL(@ExigirSocioExistente, 1) = 1
+            BEGIN
+                THROW 50074, N''No se encontró el socio indicado para registrar la referencia de cobro.'', 1;
+            END;
+
+            SET @Estado = N''SOCIO_NO_EXISTE'';
+            IF @TranPropia = 1 COMMIT TRANSACTION;
+            RETURN;
+        END;
+
+        INSERT INTO dbo.ReferenciasCobroEmitidas (ReferenciaOperacion, IdMiembro, OperadorId, OperadorUsuario)
+        VALUES (@Ref, @IdMiembro, @OperadorId, @OpUsuarioReal);
+
+        SET @Estado = N''EMITIDA'';
+        IF @TranPropia = 1
+            COMMIT TRANSACTION;
+    END TRY
+    BEGIN CATCH
+        IF @TranPropia = 1
+        BEGIN
+            IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
+        END
+        ELSE IF XACT_STATE() = 1
+        BEGIN
+            ROLLBACK TRANSACTION sp_RefCobroEmitir;
+        END;
+        SET @Estado = NULL;
+        THROW;
+    END CATCH;
+END';
+
+    EXEC sp_executesql N'CREATE OR ALTER PROCEDURE dbo.usp_ReferenciaCobro_Anular
+    @ReferenciaOperacion NVARCHAR(64),
+    @IdMiembro BIGINT,
+    @Motivo NVARCHAR(250),
+    @OperadorId BIGINT,
+    @OperadorUsuario NVARCHAR(50),
+    @IdAnulacion BIGINT = NULL OUTPUT,
+    @Estado NVARCHAR(30) = NULL OUTPUT
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    SET @IdAnulacion = NULL;
+    SET @Estado = NULL;
+
+    DECLARE @Ref NVARCHAR(64) = LTRIM(RTRIM(@ReferenciaOperacion));
+    IF @Ref IS NULL OR LEN(@Ref) = 0
+    BEGIN
+        THROW 50072, N''La referencia de operación es obligatoria.'', 1;
+    END;
+
+    IF @IdMiembro IS NULL OR @IdMiembro <= 0
+    BEGIN
+        THROW 50072, N''El identificador del socio debe ser mayor a cero.'', 1;
+    END;
+
+    DECLARE @MotivoLimpio NVARCHAR(250) = LTRIM(RTRIM(REPLACE(REPLACE(REPLACE(ISNULL(@Motivo, N''''), NCHAR(13), N'' ''), NCHAR(10), N'' ''), NCHAR(9), N'' '')));
+    IF LEN(@MotivoLimpio) < 3
+    BEGIN
+        THROW 50072, N''Indica el motivo de la anulación (mínimo 3 caracteres).'', 1;
+    END;
+
+    DECLARE @OpUsuarioSolicitado NVARCHAR(50) = LOWER(LTRIM(RTRIM(@OperadorUsuario)));
+    DECLARE @OpUsuarioReal NVARCHAR(50) = NULL;
+    DECLARE @OpRol NVARCHAR(20) = NULL;
+    DECLARE @OpActivo BIT = NULL;
+
+    SELECT @OpUsuarioReal = usuario, @OpRol = rol, @OpActivo = activo
+    FROM dbo.Operadores
+    WHERE id = @OperadorId;
+
+    IF @OpUsuarioReal IS NULL
+        OR @OpActivo <> 1
+        OR @OpRol NOT IN (N''admin'', N''recepcion'')
+        OR @OpUsuarioSolicitado IS NULL
+        OR LEN(@OpUsuarioSolicitado) = 0
+        OR LOWER(@OpUsuarioReal) <> @OpUsuarioSolicitado
+    BEGIN
+        THROW 50073, N''Operador no válido o inactivo para anular referencias de cobro.'', 1;
+    END;
+
+    DECLARE @TranPropia BIT = CASE WHEN @@TRANCOUNT = 0 THEN 1 ELSE 0 END;
+    IF @TranPropia = 1
+        BEGIN TRANSACTION;
+    ELSE
+        SAVE TRANSACTION sp_RefCobroAnular;
+
+    BEGIN TRY
+        -- 1. Serializar con cualquier cobro del mismo socio
+        DECLARE @MiembroExiste BIT = 0;
+        IF EXISTS (SELECT 1 FROM dbo.Miembros WITH (UPDLOCK, ROWLOCK) WHERE id = @IdMiembro)
+            SET @MiembroExiste = 1;
+
+        -- 2. Nunca anular una referencia ya pagada (lectura bloqueante válida bajo RCSI)
+        DECLARE @PagoId BIGINT = NULL;
+        DECLARE @PagoMiembroId BIGINT = NULL;
+        DECLARE @PagoRef NVARCHAR(64) = NULL;
+        SELECT TOP (1) @PagoId = id, @PagoMiembroId = IdMiembro, @PagoRef = ReferenciaOperacion
+        FROM dbo.Pagos WITH (UPDLOCK, HOLDLOCK)
+        WHERE ReferenciaOperacion = @Ref;
+
+        IF @PagoId IS NOT NULL
+        BEGIN
+            IF @PagoMiembroId IS NOT NULL
+            BEGIN
+                IF @PagoMiembroId <> @IdMiembro
+                BEGIN
+                    THROW 50075, N''La referencia de operación pertenece al cobro de otro socio; no se anuló ni se muestra su comprobante.'', 1;
+                END;
+            END
+            ELSE
+            BEGIN
+                IF @MiembroExiste = 1
+                BEGIN
+                    THROW 50075, N''La referencia de operación pertenece al cobro de otro socio; no se anuló ni se muestra su comprobante.'', 1;
+                END;
+
+                DECLARE @PatronSocioPago NVARCHAR(60) = N''SocioId='' + CAST(@IdMiembro AS NVARCHAR(20)) + N'';%'';
+                DECLARE @SegmentoRefPago NVARCHAR(80) = N''; Ref='' + LTRIM(RTRIM(ISNULL(@PagoRef, @Ref))) + N'';'';
+                DECLARE @TotalAuditPago BIGINT = 0;
+                DECLARE @CoincidenAuditPago BIGINT = 0;
+                SELECT
+                    @TotalAuditPago = COUNT_BIG(*),
+                    @CoincidenAuditPago = ISNULL(SUM(CASE
+                        WHEN resultado = N''EXITOSO''
+                         AND detalle LIKE @PatronSocioPago
+                         AND CHARINDEX(@SegmentoRefPago, detalle + N'';'') > 0
+                        THEN CAST(1 AS BIGINT)
+                        ELSE CAST(0 AS BIGINT)
+                    END), 0)
+                FROM dbo.AuditoriaOperaciones
+                WHERE operacion = N''COBRO_PLAN''
+                  AND entidad = N''Pago''
+                  AND entidadId = @PagoId;
+
+                IF @TotalAuditPago <> 1 OR @CoincidenAuditPago <> 1
+                BEGIN
+                    THROW 50075, N''La referencia de operación pertenece al cobro de otro socio; no se anuló ni se muestra su comprobante.'', 1;
+                END;
+            END;
+
+            SET @Estado = N''YA_REGISTRADO'';
+            IF @TranPropia = 1 COMMIT TRANSACTION;
+            RETURN;
+        END;
+
+        -- 3. ¿Ya anulada? (idempotente solo para el mismo socio)
+        DECLARE @IdAnulPrev BIGINT = NULL;
+        DECLARE @SocioAnulPrev BIGINT = NULL;
+        SELECT TOP (1) @IdAnulPrev = id, @SocioAnulPrev = IdMiembro
+        FROM dbo.ReferenciasCobroAnuladas WITH (UPDLOCK, HOLDLOCK)
+        WHERE ReferenciaOperacion = @Ref;
+
+        IF @IdAnulPrev IS NOT NULL
+        BEGIN
+            IF @SocioAnulPrev IS NULL OR @SocioAnulPrev <> @IdMiembro
+            BEGIN
+                THROW 50076, N''La referencia de operación fue anulada para otro socio.'', 1;
+            END;
+
+            SET @IdAnulacion = @IdAnulPrev;
+            SET @Estado = N''YA_ANULADA'';
+            IF @TranPropia = 1 COMMIT TRANSACTION;
+            RETURN;
+        END;
+
+        -- 4. Titularidad en servidor: exigir emisión previa vinculada exactamente a este socio
+        DECLARE @SocioEmitido BIGINT = NULL;
+        SELECT TOP (1) @SocioEmitido = IdMiembro
+        FROM dbo.ReferenciasCobroEmitidas WITH (UPDLOCK, HOLDLOCK)
+        WHERE ReferenciaOperacion = @Ref;
+
+        IF @SocioEmitido IS NULL
+        BEGIN
+            THROW 50077, N''La referencia de operación no está vinculada a este socio en el servidor y no puede anularse.'', 1;
+        END;
+
+        IF @SocioEmitido <> @IdMiembro
+        BEGIN
+            THROW 50075, N''La referencia de operación pertenece a otro socio; no se anuló.'', 1;
+        END;
+
+        -- 5. Registrar anulación y auditoría COBRO_ANULAR_REFERENCIA en la misma transacción
+        INSERT INTO dbo.ReferenciasCobroAnuladas (ReferenciaOperacion, IdMiembro, Motivo, OperadorId, OperadorUsuario)
+        VALUES (@Ref, @IdMiembro, @MotivoLimpio, @OperadorId, @OpUsuarioReal);
+
+        SET @IdAnulacion = CAST(SCOPE_IDENTITY() AS BIGINT);
+
+        DECLARE @AhoraUtc DATETIME2(0) = CAST(SYSUTCDATETIME() AS DATETIME2(0));
+        DECLARE @Detalle NVARCHAR(500) = LEFT(N''SocioId='' + CAST(@IdMiembro AS NVARCHAR(20)) + N''; Ref='' + @Ref, 500);
+        INSERT INTO dbo.AuditoriaOperaciones
+            (fechaUtc, operadorId, operadorUsuario, operadorRol, categoria, operacion, entidad, entidadId, motivo, detalle, resultado, trimestre)
+        VALUES
+            (@AhoraUtc, @OperadorId, @OpUsuarioReal, @OpRol, N''COBRO'', N''COBRO_ANULAR_REFERENCIA'', N''ReferenciaCobro'', @IdAnulacion,
+             @MotivoLimpio, @Detalle, N''EXITOSO'',
+             CAST(YEAR(@AhoraUtc) AS NCHAR(4)) + N''-Q'' + CAST(DATEPART(QUARTER, @AhoraUtc) AS NCHAR(1)));
+
+        SET @Estado = N''ANULADA'';
+        IF @TranPropia = 1
+            COMMIT TRANSACTION;
+    END TRY
+    BEGIN CATCH
+        IF @TranPropia = 1
+        BEGIN
+            IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
+        END
+        ELSE IF XACT_STATE() = 1
+        BEGIN
+            ROLLBACK TRANSACTION sp_RefCobroAnular;
+        END;
+        SET @IdAnulacion = NULL;
+        SET @Estado = NULL;
+        THROW;
+    END CATCH;
+END';
+
+    -- 6. Si el rol de mínimos privilegios ya existe, denegar INSERT/UPDATE/DELETE directos en
+    --    dbo.ReferenciasCobroEmitidas y dbo.ReferenciasCobroAnuladas (altas solo por procedimiento)
+    --    y reafirmar permisos append-only en dbo.Pagos.
     IF EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'rl_GymAppRuntime' AND type = 'R')
     BEGIN
         EXEC sp_executesql N'
-            GRANT SELECT, INSERT ON dbo.ReferenciasCobroEmitidas TO [rl_GymAppRuntime];
-            DENY UPDATE, DELETE ON dbo.ReferenciasCobroEmitidas TO [rl_GymAppRuntime];
-            GRANT SELECT, INSERT ON dbo.ReferenciasCobroAnuladas TO [rl_GymAppRuntime];
-            DENY UPDATE, DELETE ON dbo.ReferenciasCobroAnuladas TO [rl_GymAppRuntime];
+            GRANT SELECT ON dbo.ReferenciasCobroEmitidas TO [rl_GymAppRuntime];
+            REVOKE INSERT ON dbo.ReferenciasCobroEmitidas FROM [rl_GymAppRuntime];
+            DENY INSERT, UPDATE, DELETE ON dbo.ReferenciasCobroEmitidas TO [rl_GymAppRuntime];
+
+            GRANT SELECT ON dbo.ReferenciasCobroAnuladas TO [rl_GymAppRuntime];
+            REVOKE INSERT ON dbo.ReferenciasCobroAnuladas FROM [rl_GymAppRuntime];
+            DENY INSERT, UPDATE, DELETE ON dbo.ReferenciasCobroAnuladas TO [rl_GymAppRuntime];
+
+            GRANT EXECUTE ON dbo.usp_ReferenciaCobro_Emitir TO [rl_GymAppRuntime];
+            GRANT EXECUTE ON dbo.usp_ReferenciaCobro_Anular TO [rl_GymAppRuntime];
+
             GRANT SELECT, INSERT ON dbo.Pagos TO [rl_GymAppRuntime];
             DENY UPDATE, DELETE ON dbo.Pagos TO [rl_GymAppRuntime];
         ';
     END;
 
-    -- 6. Verificar conservación exacta de pagos y anulaciones previas
+    -- 7. Verificar conservación exacta de pagos y anulaciones previas
     DECLARE @PagosDespues BIGINT;
     DECLARE @TotalPagosDespues DECIMAL(18,2);
     DECLARE @AnuladasDespues BIGINT;
@@ -224,15 +715,18 @@ BEGIN TRY
 
     COMMIT TRANSACTION;
 
-    PRINT N'OK: Migración 007 (titularidad de referencias de cobro emitidas) aplicada correctamente en [' + @DbName + N'].';
+    PRINT N'OK: Migración 007 (titularidad de referencias de cobro emitidas y procedimientos validados) aplicada correctamente en [' + @DbName + N'].';
     PRINT N'     Pagos=' + CAST(@PagosDespues AS NVARCHAR(20))
         + N', TotalPagos=' + CAST(@TotalPagosDespues AS NVARCHAR(30))
         + N', Anuladas=' + CAST(@AnuladasDespues AS NVARCHAR(20))
-        + N', EmisionesCompletadas=' + CAST(@EmisionesCompletadas AS NVARCHAR(20));
-    IF @AnuladasSinSocio > 0 OR @AnuladasSinEmision > 0
+        + N', EmisionesCompletadas=' + CAST(@EmisionesCompletadas AS NVARCHAR(20))
+        + N', EmisionesReparadas=' + CAST(@EmisionesReparadas AS NVARCHAR(20));
+    IF @AnuladasSinSocio > 0 OR @AnuladasSinEmision > 0 OR @AnuladasYaPagadas > 0
         PRINT N'AVISO: anulaciones históricas sin vínculo con su emisión (exentas, WITH NOCHECK): SinSocio='
-            + CAST(@AnuladasSinSocio AS NVARCHAR(20)) + N', EmisionDeOtroSocio=' + CAST(@AnuladasSinEmision AS NVARCHAR(20))
-            + N'. Toda anulación nueva se valida contra su emisión.';
+            + CAST(@AnuladasSinSocio AS NVARCHAR(20))
+            + N', SinEmisionCoincidente=' + CAST(@AnuladasSinEmision AS NVARCHAR(20))
+            + N', YaPagadas=' + CAST(@AnuladasYaPagadas AS NVARCHAR(20))
+            + N'. Toda anulación nueva entra únicamente por dbo.usp_ReferenciaCobro_Anular y se valida contra su emisión.';
 END TRY
 BEGIN CATCH
     IF @@TRANCOUNT > 0

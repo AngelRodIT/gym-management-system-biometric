@@ -29,6 +29,8 @@ namespace Gym_System.Core
         public const string PlanRetirar = "PLAN_RETIRAR";
         public const string AccesoExcepcion = "ACCESO_EXCEPCION";
         public const string AsistenciaManual = "ASISTENCIA_MANUAL";
+        /// <summary>Rechazo de un socio identificado por huella (vencido, sin plan, pendiente de inicio); deduplicado por ventana.</summary>
+        public const string AccesoRechazoHuella = "ACCESO_RECHAZO_HUELLA";
         public const string AsistenciaContingencia = "ASISTENCIA_CONTINGENCIA";
         public const string OperadorCrear = "OPERADOR_CREAR";
         public const string OperadorEditar = "OPERADOR_EDITAR";
@@ -491,6 +493,14 @@ namespace Gym_System.Core
 
         internal static void RegistrarBloqueoInactividadSeguro(OperadorAutenticado operador)
         {
+            RegistrarBloqueoInactividadSeguro(operador, null);
+        }
+
+        // Misma operación de auditoría, pero con el motivo real del cierre (p. ej. sesión revocada en el servidor o tope
+        // absoluto) cuando no fue una inactividad de 10 minutos. Sin motivo conserva el texto de inactividad.
+        internal static void RegistrarBloqueoInactividadSeguro(OperadorAutenticado operador, string motivoReal)
+        {
+            bool porInactividad = string.IsNullOrWhiteSpace(motivoReal);
             try
             {
                 IRepositorioAuditoria repo = ResolverRepositorio(obligatorio: false);
@@ -505,8 +515,12 @@ namespace Gym_System.Core
                     OperacionAuditoria.SesionBloqueoInactividad,
                     entidad: "Operador",
                     entidadId: operador.Id,
-                    motivo: "Expiración automática detectada en Core tras 10 minutos de inactividad",
-                    detalle: "Sesión expirada por inactividad.",
+                    motivo: porInactividad
+                        ? "Expiración automática detectada en Core tras 10 minutos de inactividad"
+                        : motivoReal.Trim(),
+                    detalle: porInactividad
+                        ? "Sesión expirada por inactividad."
+                        : "Sesión cerrada por el servidor o por tope de duración (no por inactividad).",
                     resultado: ResultadoAuditoria.Denegado,
                     fechaUtc: ahoraUtc,
                     operadorExplicito: operador);
