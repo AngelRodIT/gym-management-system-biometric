@@ -129,13 +129,45 @@ function Read-GymManifest {
     return $manifest
 }
 
+function Get-GymStreamSha256 {
+    <# Calcula el SHA-256 leyendo directamente desde un stream abierto (sin reabrir por ruta). #>
+    param([Parameter(Mandatory = $true)][System.IO.Stream]$Stream)
+    if ($Stream.CanSeek) { $Stream.Position = 0 }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        return ([BitConverter]::ToString($sha.ComputeHash($Stream)) -replace '-', '').ToLowerInvariant()
+    } finally {
+        $sha.Dispose()
+        if ($Stream.CanSeek) { $Stream.Position = 0 }
+    }
+}
+
+function Open-GymZipStream {
+    <#
+    .SYNOPSIS
+        Abre un paquete .zip una sola vez con FileShare.Read (sin Write ni Delete) para impedir
+        que otro proceso lo modifique o reemplace entre el cálculo del SHA-256, la verificación
+        del manifiesto y la extracción (cierre de ventana TOCTOU).
+    #>
+    param([Parameter(Mandatory = $true)][string]$ZipPath)
+    $resolved = (Resolve-Path -LiteralPath $ZipPath).Path
+    if ([System.IO.Path]::GetExtension($resolved) -ne ".zip") {
+        throw "El paquete debe ser un archivo .zip o un directorio extraído: '$resolved'."
+    }
+    return (New-Object System.IO.FileStream($resolved, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read))
+}
+
 function Confirm-GymZipSha256 {
     <#
     .SYNOPSIS
         Verifica el archivo .sha256 publicado junto a un paquete .zip antes de extraerlo.
+        Si se pasa -Stream, calcula el SHA-256 directamente sobre ese mismo stream abierto.
         Falla cerrada si falta el archivo .sha256, su formato es inválido o el hash no coincide.
     #>
-    param([Parameter(Mandatory = $true)][string]$ZipPath)
+    param(
+        [Parameter(Mandatory = $true)][string]$ZipPath,
+        [System.IO.Stream]$Stream = $null
+    )
     $resolved = (Resolve-Path -LiteralPath $ZipPath).Path
     $shaPath = "$resolved.sha256"
     if (-not (Test-Path -LiteralPath $shaPath -PathType Leaf)) {
@@ -155,7 +187,16 @@ function Confirm-GymZipSha256 {
     if (-not [string]::IsNullOrWhiteSpace($declaredName) -and -not $declaredName.Equals($actualName, [System.StringComparison]::OrdinalIgnoreCase)) {
         throw "El archivo '$shaPath' declara '$declaredName' pero el paquete es '$actualName'. Instalación cancelada sin cambios."
     }
-    $actualHash = Get-GymFileSha256 -Path $resolved
+    if ($null -ne $Stream) {
+        $actualHash = Get-GymStreamSha256 -Stream $Stream
+    } else {
+        $localStream = Open-GymZipStream -ZipPath $resolved
+        try {
+            $actualHash = Get-GymStreamSha256 -Stream $localStream
+        } finally {
+            $localStream.Dispose()
+        }
+    }
     if ($actualHash -ne $expectedHash) {
         throw "El SHA-256 del paquete '$actualName' no coincide con '$shaPath' (esperado: $expectedHash; real: $actualHash). Instalación cancelada sin cambios."
     }
@@ -215,83 +256,105 @@ function Test-GymPackageIntegrity {
 function Test-GymZipPackage {
     <#
     .SYNOPSIS
-        Verifica un paquete .zip SIN extraerlo ni escribir nada en disco: primero el .sha256 publicado junto al .zip y
-        después, leyendo cada entrada en memoria, que manifest.json declare exactamente las entradas del archivo con el
-        SHA-256 y tamaño registrados (sin rutas con '..', absolutas, duplicadas ni entradas no declaradas).
+        Verifica un paquete .zip SIN extraerlo ni escribir nada en disco, leyendo el SHA-256 publicado y
+        el manifiesto/entradas desde UN ÚNICO FileStream abierto con FileShare.Read (sin ventana TOCTOU):
+        comprueba que manifest.json declare exactamente las entradas del archivo con el SHA-256 y tamaño
+        registrados (sin rutas con '..', absolutas, duplicadas ni entradas no declaradas).
         Devuelve Sha256 del .zip, Manifest, ManifestSha256 (hash de manifest.json dentro del .zip) y Problems.
         Lanza excepción si falta el .sha256, si no coincide o si no hay manifest.json legible.
     #>
-    param([Parameter(Mandatory = $true)][string]$ZipPath)
+    param(
+        [Parameter(Mandatory = $true)][string]$ZipPath,
+        [System.IO.Stream]$Stream = $null,
+        [scriptblock]$OnAfterHashCheck = $null
+    )
     $resolved = (Resolve-Path -LiteralPath $ZipPath).Path
     if ([System.IO.Path]::GetExtension($resolved) -ne ".zip") {
         throw "El paquete debe ser un archivo .zip o un directorio extraído: '$resolved'."
     }
-    $zipHash = Confirm-GymZipSha256 -ZipPath $resolved
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $ownedStream = $null
+    if ($null -eq $Stream) {
+        $ownedStream = Open-GymZipStream -ZipPath $resolved
+        $useStream = $ownedStream
+    } else {
+        $useStream = $Stream
+    }
     $problems = New-Object System.Collections.Generic.List[string]
     $manifest = $null
     $manifestSha = ""
-    $archive = [System.IO.Compression.ZipFile]::OpenRead($resolved)
-    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $zipHash = ""
     try {
-        $entries = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([System.StringComparer]::OrdinalIgnoreCase)
-        foreach ($e in $archive.Entries) {
-            $rel = $e.FullName.Replace('\', '/')
-            if ($rel -match '(^|/)\.\.(/|$)' -or $rel.StartsWith('/') -or $rel -match '^[A-Za-z]:') {
-                $problems.Add("Entrada no permitida en el .zip: '$($e.FullName)'")
-                continue
-            }
-            if ($rel.EndsWith('/')) { continue }
-            if ($entries.ContainsKey($rel)) {
-                $problems.Add("Entrada duplicada en el .zip: '$($e.FullName)'")
-                continue
-            }
-            $entries[$rel] = $e
+        $zipHash = Confirm-GymZipSha256 -ZipPath $resolved -Stream $useStream
+        if ($null -ne $OnAfterHashCheck) {
+            $null = & $OnAfterHashCheck $resolved
         }
-        if (-not $entries.ContainsKey("manifest.json")) {
-            throw "El paquete '$resolved' no contiene manifest.json."
-        }
-        $mEntry = $entries["manifest.json"]
-        $mBytes = New-Object System.IO.MemoryStream
+        if ($useStream.CanSeek) { $useStream.Position = 0 }
+        $archive = New-Object System.IO.Compression.ZipArchive($useStream, [System.IO.Compression.ZipArchiveMode]::Read, $true)
+        $sha = [System.Security.Cryptography.SHA256]::Create()
         try {
-            $mStream = $mEntry.Open()
-            try { $mStream.CopyTo($mBytes) } finally { $mStream.Dispose() }
-            $rawManifestBytes = $mBytes.ToArray()
-        } finally { $mBytes.Dispose() }
-        $manifestSha = ([BitConverter]::ToString($sha.ComputeHash($rawManifestBytes)) -replace '-', '').ToLowerInvariant()
-        $mText = (New-Object System.Text.UTF8Encoding($false)).GetString($rawManifestBytes).TrimStart([char]0xFEFF)
-        $manifest = $mText | ConvertFrom-Json
-        if ($null -eq $manifest.formatoManifiesto -or [int]$manifest.formatoManifiesto -ne 1) {
-            throw "Formato de manifiesto no soportado en el paquete '$resolved'."
-        }
-        $declared = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-        $declaredEntries = @($manifest.archivos)
-        if ($declaredEntries.Count -eq 0) { $problems.Add("El manifiesto no declara archivos.") }
-        foreach ($d in $declaredEntries) {
-            $rel = ([string]$d.ruta).Replace('\', '/')
-            if ($rel -match '(^|/)\.\.(/|$)' -or [System.IO.Path]::IsPathRooted($rel)) {
-                $problems.Add("Ruta no permitida en manifiesto: $rel")
-                continue
+            $entries = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([System.StringComparer]::OrdinalIgnoreCase)
+            foreach ($e in $archive.Entries) {
+                $rel = $e.FullName.Replace('\', '/')
+                if ($rel -match '(^|/)\.\.(/|$)' -or $rel.StartsWith('/') -or $rel -match '^[A-Za-z]:') {
+                    $problems.Add("Entrada no permitida en el .zip: '$($e.FullName)'")
+                    continue
+                }
+                if ($rel.EndsWith('/')) { continue }
+                if ($entries.ContainsKey($rel)) {
+                    $problems.Add("Entrada duplicada en el .zip: '$($e.FullName)'")
+                    continue
+                }
+                $entries[$rel] = $e
             }
-            [void]$declared.Add($rel)
-            if (-not $entries.ContainsKey($rel)) {
-                $problems.Add("Falta archivo declarado: $rel")
-                continue
+            if (-not $entries.ContainsKey("manifest.json")) {
+                throw "El paquete '$resolved' no contiene manifest.json."
             }
-            $entry = $entries[$rel]
-            if ([long]$d.bytes -ne [long]$entry.Length) { $problems.Add("Tamaño no coincide: $rel") }
-            $s = $entry.Open()
-            try { $h = ([BitConverter]::ToString($sha.ComputeHash($s)) -replace '-', '').ToLowerInvariant() } finally { $s.Dispose() }
-            if ($h -ne ([string]$d.sha256).ToLowerInvariant()) { $problems.Add("SHA-256 no coincide: $rel") }
-        }
-        foreach ($k in $entries.Keys) {
-            if ($k -ieq "manifest.json") { continue }
-            if (-not $declared.Contains($k)) { $problems.Add("Archivo no declarado en manifiesto: $k") }
+            $mEntry = $entries["manifest.json"]
+            $mBytes = New-Object System.IO.MemoryStream
+            try {
+                $mStream = $mEntry.Open()
+                try { $mStream.CopyTo($mBytes) } finally { $mStream.Dispose() }
+                $rawManifestBytes = $mBytes.ToArray()
+            } finally { $mBytes.Dispose() }
+            $manifestSha = ([BitConverter]::ToString($sha.ComputeHash($rawManifestBytes)) -replace '-', '').ToLowerInvariant()
+            $mText = (New-Object System.Text.UTF8Encoding($false)).GetString($rawManifestBytes).TrimStart([char]0xFEFF)
+            $manifest = $mText | ConvertFrom-Json
+            if ($null -eq $manifest.formatoManifiesto -or [int]$manifest.formatoManifiesto -ne 1) {
+                throw "Formato de manifiesto no soportado en el paquete '$resolved'."
+            }
+            $declared = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+            $declaredEntries = @($manifest.archivos)
+            if ($declaredEntries.Count -eq 0) { $problems.Add("El manifiesto no declara archivos.") }
+            foreach ($d in $declaredEntries) {
+                $rel = ([string]$d.ruta).Replace('\', '/')
+                if ($rel -match '(^|/)\.\.(/|$)' -or [System.IO.Path]::IsPathRooted($rel)) {
+                    $problems.Add("Ruta no permitida en manifiesto: $rel")
+                    continue
+                }
+                [void]$declared.Add($rel)
+                if (-not $entries.ContainsKey($rel)) {
+                    $problems.Add("Falta archivo declarado: $rel")
+                    continue
+                }
+                $entry = $entries[$rel]
+                if ([long]$d.bytes -ne [long]$entry.Length) { $problems.Add("Tamaño no coincide: $rel") }
+                $s = $entry.Open()
+                try { $h = ([BitConverter]::ToString($sha.ComputeHash($s)) -replace '-', '').ToLowerInvariant() } finally { $s.Dispose() }
+                if ($h -ne ([string]$d.sha256).ToLowerInvariant()) { $problems.Add("SHA-256 no coincide: $rel") }
+            }
+            foreach ($k in $entries.Keys) {
+                if ($k -ieq "manifest.json") { continue }
+                if (-not $declared.Contains($k)) { $problems.Add("Archivo no declarado en manifiesto: $k") }
+            }
+        } finally {
+            $sha.Dispose()
+            $archive.Dispose()
+            if ($useStream.CanSeek) { $useStream.Position = 0 }
         }
     } finally {
-        $sha.Dispose()
-        $archive.Dispose()
+        if ($null -ne $ownedStream) { $ownedStream.Dispose() }
     }
     return [PSCustomObject]@{
         Sha256         = $zipHash
@@ -336,42 +399,85 @@ function Test-GymAppDirMatchesManifest {
 }
 
 function Expand-GymPackage {
-    <# Extrae un paquete .zip (verificando su .sha256 publicado antes de extraer) a un directorio nuevo y devuelve la ruta. Si recibe un directorio, lo devuelve tal cual. #>
+    <#
+    .SYNOPSIS
+        Extrae un paquete .zip a un directorio nuevo leyendo desde UN ÚNICO FileStream abierto con FileShare.Read
+        (o desde -Stream si el llamador ya lo mantiene abierto), verificando su .sha256 publicado antes de extraer.
+        Si recibe un directorio, lo devuelve tal cual.
+    #>
     param(
         [Parameter(Mandatory = $true)][string]$PackagePath,
         [Parameter(Mandatory = $true)][string]$StagingRoot,
-        [switch]$SkipZipSha256
+        [switch]$SkipZipSha256,
+        [System.IO.Stream]$Stream = $null
     )
     $resolved = (Resolve-Path -LiteralPath $PackagePath).Path
-    if (Test-Path -LiteralPath $resolved -PathType Container) { return $resolved }
+    if ($null -eq $Stream -and (Test-Path -LiteralPath $resolved -PathType Container)) { return $resolved }
     if ([System.IO.Path]::GetExtension($resolved) -ne ".zip") {
         throw "El paquete debe ser un archivo .zip o un directorio extraído: '$resolved'."
     }
-    if (-not $SkipZipSha256) {
-        [void](Confirm-GymZipSha256 -ZipPath $resolved)
-    }
+    Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
-    if (-not (Test-Path -LiteralPath $StagingRoot)) {
-        New-Item -ItemType Directory -Path $StagingRoot -Force | Out-Null
+    $ownedStream = $null
+    if ($null -eq $Stream) {
+        $ownedStream = Open-GymZipStream -ZipPath $resolved
+        $useStream = $ownedStream
+    } else {
+        $useStream = $Stream
     }
-    $target = Join-Path $StagingRoot ("paquete-" + [Guid]::NewGuid().ToString("N").Substring(0, 12))
-    $targetFull = [System.IO.Path]::GetFullPath($target).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
-    $archive = [System.IO.Compression.ZipFile]::OpenRead($resolved)
+    $target = ""
+    $createdTarget = $false
     try {
-        foreach ($entry in $archive.Entries) {
-            $entryRel = $entry.FullName.Replace('/', '\')
-            if ($entryRel -match '(^|\\)\.\.(\\|$)' -or [System.IO.Path]::IsPathRooted($entryRel)) {
-                throw "Entrada no permitida en el archivo .zip: '$($entry.FullName)'."
-            }
-            $destCheck = [System.IO.Path]::GetFullPath((Join-Path $target $entryRel))
-            if (-not $destCheck.StartsWith($targetFull, [System.StringComparison]::OrdinalIgnoreCase)) {
-                throw "Entrada fuera del directorio de extracción en el .zip: '$($entry.FullName)'."
-            }
+        if (-not $SkipZipSha256) {
+            [void](Confirm-GymZipSha256 -ZipPath $resolved -Stream $useStream)
         }
+        if (-not (Test-Path -LiteralPath $StagingRoot)) {
+            New-Item -ItemType Directory -Path $StagingRoot -Force | Out-Null
+        }
+        $target = Join-Path $StagingRoot ("paquete-" + [Guid]::NewGuid().ToString("N").Substring(0, 12))
+        $targetFull = [System.IO.Path]::GetFullPath($target).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+        if ($useStream.CanSeek) { $useStream.Position = 0 }
+        $archive = New-Object System.IO.Compression.ZipArchive($useStream, [System.IO.Compression.ZipArchiveMode]::Read, $true)
+        try {
+            foreach ($entry in $archive.Entries) {
+                $entryRel = $entry.FullName.Replace('/', '\')
+                if ($entryRel -match '(^|\\)\.\.(\\|$)' -or [System.IO.Path]::IsPathRooted($entryRel)) {
+                    throw "Entrada no permitida en el archivo .zip: '$($entry.FullName)'."
+                }
+                $destCheck = [System.IO.Path]::GetFullPath((Join-Path $target $entryRel))
+                if (-not $destCheck.StartsWith($targetFull, [System.StringComparison]::OrdinalIgnoreCase) -and ($destCheck.TrimEnd('\') -ine $targetFull.TrimEnd('\'))) {
+                    throw "Entrada fuera del directorio de extracción en el .zip: '$($entry.FullName)'."
+                }
+            }
+            New-Item -ItemType Directory -Path $target -Force | Out-Null
+            $createdTarget = $true
+            foreach ($entry in $archive.Entries) {
+                $entryRel = $entry.FullName.Replace('/', '\')
+                $destPath = [System.IO.Path]::GetFullPath((Join-Path $target $entryRel))
+                if ($entry.FullName.EndsWith('/') -or $entry.FullName.EndsWith('\') -or [string]::IsNullOrEmpty($entry.Name)) {
+                    if (-not (Test-Path -LiteralPath $destPath)) { New-Item -ItemType Directory -Path $destPath -Force | Out-Null }
+                    continue
+                }
+                $destParent = Split-Path -Parent $destPath
+                if (-not (Test-Path -LiteralPath $destParent)) { New-Item -ItemType Directory -Path $destParent -Force | Out-Null }
+                $inStream = $entry.Open()
+                try {
+                    $outStream = New-Object System.IO.FileStream($destPath, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+                    try { $inStream.CopyTo($outStream) } finally { $outStream.Dispose() }
+                } finally { $inStream.Dispose() }
+            }
+        } finally {
+            $archive.Dispose()
+            if ($useStream.CanSeek) { $useStream.Position = 0 }
+        }
+    } catch {
+        if ($createdTarget -and -not [string]::IsNullOrWhiteSpace($target) -and (Test-Path -LiteralPath $target)) {
+            Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        throw
     } finally {
-        $archive.Dispose()
+        if ($null -ne $ownedStream) { $ownedStream.Dispose() }
     }
-    [System.IO.Compression.ZipFile]::ExtractToDirectory($resolved, $target)
     return $target
 }
 
@@ -750,31 +856,47 @@ function Get-GymEffectiveConnectionString {
 function Get-GymConnectionStringCredentialKeys {
     <#
     .SYNOPSIS
-        Analiza una cadena de conexión con System.Data.Common.DbConnectionStringBuilder (el mismo analizador que usa
-        SqlClient, que respeta valores entre comillas simples o dobles con ';' dentro) y devuelve qué tipos de credencial
-        contiene: "Password" (Password/Pwd) y/o "UserId" (User ID/Uid/User/UserName). Nunca usa expresiones regulares.
-        Devuelve Parsed=$false si la cadena no es analizable.
+        Analiza una cadena de conexión con System.Data.SqlClient.SqlConnectionStringBuilder (el mismo analizador y
+        tabla de sinónimos que usa SqlClient: User ID/Uid/User y Password/Pwd) Y con DbConnectionStringBuilder (para
+        cadenas con claves que SqlClient no admite, p. ej. UserName) y devuelve la UNIÓN de los tipos de credencial
+        encontrados: "Password" y/o "UserId". Ambos respetan valores entre comillas con ';' dentro; nunca usa regex.
+        Devuelve Parsed=$false solo si ninguno de los dos analizadores acepta la cadena.
     #>
     param([string]$ConnectionString)
     $found = New-Object System.Collections.Generic.List[string]
     if ([string]::IsNullOrWhiteSpace($ConnectionString)) {
         return [PSCustomObject]@{ Parsed = $true; Kinds = @(); Error = "" }
     }
-    $builder = New-Object System.Data.Common.DbConnectionStringBuilder
+    $errors = New-Object System.Collections.Generic.List[string]
+    $anyParsed = $false
+    $sqlBuilder = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
     try {
-        $builder.set_ConnectionString($ConnectionString)
+        $sqlBuilder.set_ConnectionString($ConnectionString)
+        $anyParsed = $true
+        if (-not [string]::IsNullOrEmpty([string]$sqlBuilder["Password"])) { $found.Add("Password") }
+        if (-not [string]::IsNullOrEmpty([string]$sqlBuilder["User ID"])) { $found.Add("UserId") }
     } catch {
-        return [PSCustomObject]@{ Parsed = $false; Kinds = @(); Error = $_.Exception.Message }
+        $errors.Add("SqlClient: " + $_.Exception.Message)
     }
-    foreach ($key in @($builder.Keys)) {
-        $norm = ([string]$key).Replace(" ", "").ToLowerInvariant()
-        $value = [string]$builder[$key]
-        if ([string]::IsNullOrEmpty($value)) { continue }
-        if ($norm -eq "password" -or $norm -eq "pwd") {
-            if (-not $found.Contains("Password")) { $found.Add("Password") }
-        } elseif ($norm -eq "userid" -or $norm -eq "uid" -or $norm -eq "user" -or $norm -eq "username") {
-            if (-not $found.Contains("UserId")) { $found.Add("UserId") }
+    $genericBuilder = New-Object System.Data.Common.DbConnectionStringBuilder
+    try {
+        $genericBuilder.set_ConnectionString($ConnectionString)
+        $anyParsed = $true
+        foreach ($key in @($genericBuilder.Keys)) {
+            $norm = ([string]$key).Replace(" ", "").ToLowerInvariant()
+            $value = [string]$genericBuilder[$key]
+            if ([string]::IsNullOrEmpty($value)) { continue }
+            if ($norm -eq "password" -or $norm -eq "pwd") {
+                if (-not $found.Contains("Password")) { $found.Add("Password") }
+            } elseif ($norm -eq "userid" -or $norm -eq "uid" -or $norm -eq "user" -or $norm -eq "username") {
+                if (-not $found.Contains("UserId")) { $found.Add("UserId") }
+            }
         }
+    } catch {
+        $errors.Add("DbConnectionStringBuilder: " + $_.Exception.Message)
+    }
+    if (-not $anyParsed) {
+        return [PSCustomObject]@{ Parsed = $false; Kinds = @(); Error = ($errors -join " | ") }
     }
     return [PSCustomObject]@{ Parsed = $true; Kinds = @($found); Error = "" }
 }
@@ -850,21 +972,22 @@ function Test-GymConfigHasCredentials {
 function Get-GymRedactedConnectionString {
     <#
     .SYNOPSIS
-        Devuelve la cadena de conexión con Password/Pwd sustituidos por *** usando DbConnectionStringBuilder
-        (respeta valores entrecomillados con ';' dentro). Si la cadena no es analizable no devuelve nada de ella.
+        Devuelve la cadena de conexión con Password/Pwd y User ID/Uid sustituidos por *** usando
+        System.Data.SqlClient.SqlConnectionStringBuilder (mismo analizador y sinónimos que SqlClient;
+        respeta valores entrecomillados con ';' dentro). Si la cadena no es analizable no devuelve nada de ella.
     #>
     param([string]$ConnectionString)
     if ([string]::IsNullOrWhiteSpace($ConnectionString)) { return "" }
-    $builder = New-Object System.Data.Common.DbConnectionStringBuilder
+    $builder = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
     try {
         $builder.set_ConnectionString($ConnectionString)
     } catch {
         return "[cadena de conexión no analizable; se oculta completa]"
     }
-    foreach ($key in @($builder.Keys)) {
-        $norm = ([string]$key).Replace(" ", "").ToLowerInvariant()
-        if ($norm -eq "password" -or $norm -eq "pwd") { $builder[$key] = "***" }
-    }
+    # Indexador con las palabras clave canónicas de SqlClient (Password/Pwd -> "Password"; User ID/Uid/User -> "User ID"):
+    # en PowerShell, asignar $builder.UserID iría al indexador con la clave no admitida "UserID".
+    if (-not [string]::IsNullOrEmpty([string]$builder["Password"])) { $builder["Password"] = "***" }
+    if (-not [string]::IsNullOrEmpty([string]$builder["User ID"])) { $builder["User ID"] = "***" }
     return $builder.ConnectionString
 }
 
@@ -905,6 +1028,52 @@ function Test-GymIsRemoteSqlInstance {
         Write-Verbose "No se pudo resolver el nombre DNS local ($($_.Exception.Message)); '$hostPart' se considera remoto."
     }
     return $true
+}
+
+# Lectores privados de identidad (no exportados: Export-ModuleMember solo publica *-Gym*). Devuelven family_guid y
+# database_guid en minúsculas, o cadenas vacías si sys.database_recovery_status da NULL o no hay fila.
+function Read-RecoveryIdentityRow {
+    param([Parameter(Mandatory = $true)][System.Data.SqlClient.SqlCommand]$Command)
+    $familyGuid = ""; $databaseGuid = ""
+    $r = $Command.ExecuteReader()
+    try {
+        if ($r.Read()) {
+            if (-not $r.IsDBNull(0)) { $familyGuid = ([string]$r["FamilyGuid"]).ToLowerInvariant() }
+            if (-not $r.IsDBNull(1)) { $databaseGuid = ([string]$r["DatabaseGuid"]).ToLowerInvariant() }
+        }
+    } finally { $r.Close() }
+    return [PSCustomObject]@{ FamilyGuid = $familyGuid; DatabaseGuid = $databaseGuid }
+}
+
+function Read-RecoveryIdentityFromMaster {
+    # Lectura desde master, sin abrir la base: da NULL si la base está cerrada por AUTO_CLOSE.
+    param(
+        [Parameter(Mandatory = $true)][System.Data.SqlClient.SqlConnection]$Connection,
+        [Parameter(Mandatory = $true)][string]$Database
+    )
+    $cmd = $Connection.CreateCommand()
+    $cmd.CommandTimeout = 30
+    $cmd.CommandText = "SELECT CAST(rs.family_guid AS NVARCHAR(64)) AS FamilyGuid, CAST(rs.database_guid AS NVARCHAR(64)) AS DatabaseGuid FROM sys.database_recovery_status rs WHERE rs.database_id = DB_ID(@DbName);"
+    [void]$cmd.Parameters.Add("@DbName", [System.Data.SqlDbType]::NVarChar, 128)
+    $cmd.Parameters["@DbName"].Value = $Database
+    return Read-RecoveryIdentityRow -Command $cmd
+}
+
+function Read-RecoveryIdentityInDatabase {
+    # Lectura de respaldo DENTRO del contexto de la base ([db].sys.sp_executesql con DB_ID()), lo que la abre si estaba cerrada.
+    param(
+        [Parameter(Mandatory = $true)][System.Data.SqlClient.SqlConnection]$Connection,
+        [Parameter(Mandatory = $true)][string]$Database
+    )
+    $cmd = $Connection.CreateCommand()
+    $cmd.CommandTimeout = 30
+    $cmd.CommandText = @"
+DECLARE @proc NVARCHAR(400) = QUOTENAME(@DbName) + N'.sys.sp_executesql';
+EXEC @proc N'SELECT CAST(rs.family_guid AS NVARCHAR(64)) AS FamilyGuid, CAST(rs.database_guid AS NVARCHAR(64)) AS DatabaseGuid FROM sys.database_recovery_status rs WHERE rs.database_id = DB_ID();';
+"@
+    [void]$cmd.Parameters.Add("@DbName", [System.Data.SqlDbType]::NVarChar, 128)
+    $cmd.Parameters["@DbName"].Value = $Database
+    return Read-RecoveryIdentityRow -Command $cmd
 }
 
 function Get-GymSqlInstanceInfo {
@@ -954,20 +1123,23 @@ SELECT CAST(@@SERVERNAME AS NVARCHAR(256)) AS ServerName,
         $familyGuid = ""; $databaseGuid = ""; $identityError = ""; $serviceError = ""
         if ($dbExists) {
             try {
-                $cmd2 = $conn.CreateCommand()
-                $cmd2.CommandTimeout = 30
-                $cmd2.CommandText = "SELECT CAST(rs.family_guid AS NVARCHAR(64)) AS FamilyGuid, CAST(rs.database_guid AS NVARCHAR(64)) AS DatabaseGuid FROM sys.database_recovery_status rs WHERE rs.database_id = DB_ID(@DbName);"
-                [void]$cmd2.Parameters.Add("@DbName", [System.Data.SqlDbType]::NVarChar, 128)
-                $cmd2.Parameters["@DbName"].Value = $Database
-                $r2 = $cmd2.ExecuteReader()
-                try {
-                    if ($r2.Read()) {
-                        if (-not $r2.IsDBNull(0)) { $familyGuid = ([string]$r2["FamilyGuid"]).ToLowerInvariant() }
-                        if (-not $r2.IsDBNull(1)) { $databaseGuid = ([string]$r2["DatabaseGuid"]).ToLowerInvariant() }
-                    }
-                } finally { $r2.Close() }
+                $id = Read-RecoveryIdentityFromMaster -Connection $conn -Database $Database
+                $familyGuid = $id.FamilyGuid; $databaseGuid = $id.DatabaseGuid
             } catch {
                 $identityError = $_.Exception.Message
+            }
+            if ([string]::IsNullOrWhiteSpace($familyGuid) -and $dbStatus.Equals("ONLINE", [System.StringComparison]::OrdinalIgnoreCase)) {
+                # Una base ONLINE con AUTO_CLOSE (predeterminado en LocalDB/Express) que está cerrada devuelve NULL en
+                # sys.database_recovery_status consultada desde master. Se relee DENTRO del contexto de la base (lo que la
+                # abre) para no tomar una base sana por «identidad desconocida». Si no se puede entrar (SINGLE_USER ocupada,
+                # permisos), se conserva el resultado anterior y el error queda en IdentityError.
+                try {
+                    $id = Read-RecoveryIdentityInDatabase -Connection $conn -Database $Database
+                    if (-not [string]::IsNullOrWhiteSpace($id.FamilyGuid)) { $familyGuid = $id.FamilyGuid }
+                    if (-not [string]::IsNullOrWhiteSpace($id.DatabaseGuid)) { $databaseGuid = $id.DatabaseGuid }
+                } catch {
+                    $identityError = (@($identityError, $_.Exception.Message) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) -join " | "
+                }
             }
         }
 
@@ -1005,9 +1177,18 @@ function Get-GymSqlTargetFromConnectionString {
     .SYNOPSIS
         Se conecta con la cadena de conexión de la aplicación y obtiene @@SERVERNAME, MachineName,
         InstanceName, DB_NAME() y (si tiene permiso) family_guid.
+        Con -ConnectToMaster sustituye Initial Catalog por 'master' (para comparar la instancia
+        cuando la base de la aplicación aún no existe y se va a crear con -InitializeDatabase).
     #>
-    param([Parameter(Mandatory = $true)][string]$ConnectionString)
+    param(
+        [Parameter(Mandatory = $true)][string]$ConnectionString,
+        [switch]$ConnectToMaster
+    )
     $b = New-Object System.Data.SqlClient.SqlConnectionStringBuilder($ConnectionString)
+    $originalCatalog = [string]$b.InitialCatalog
+    if ($ConnectToMaster) {
+        $b["Initial Catalog"] = "master"
+    }
     $b["Pooling"] = $false
     $b["Connect Timeout"] = 15
     $conn = New-Object System.Data.SqlClient.SqlConnection($b.ConnectionString)
@@ -1033,26 +1214,29 @@ SELECT CAST(@@SERVERNAME AS NVARCHAR(256)) AS ServerName,
         } finally { $r.Close() }
 
         $familyGuid = ""; $identityError = ""
-        try {
-            $cmd2 = $conn.CreateCommand()
-            $cmd2.CommandTimeout = 15
-            $cmd2.CommandText = "SELECT CAST(rs.family_guid AS NVARCHAR(64)) FROM sys.database_recovery_status rs WHERE rs.database_id = DB_ID();"
-            $fgObj = $cmd2.ExecuteScalar()
-            if ($null -ne $fgObj -and $fgObj -ne [DBNull]::Value) { $familyGuid = ([string]$fgObj).ToLowerInvariant() }
-        } catch {
-            # El login de la aplicación puede no tener permiso para leer sys.database_recovery_status.
-            $identityError = $_.Exception.Message
+        if (-not $ConnectToMaster) {
+            try {
+                $cmd2 = $conn.CreateCommand()
+                $cmd2.CommandTimeout = 15
+                $cmd2.CommandText = "SELECT CAST(rs.family_guid AS NVARCHAR(64)) FROM sys.database_recovery_status rs WHERE rs.database_id = DB_ID();"
+                $fgObj = $cmd2.ExecuteScalar()
+                if ($null -ne $fgObj -and $fgObj -ne [DBNull]::Value) { $familyGuid = ([string]$fgObj).ToLowerInvariant() }
+            } catch {
+                # El login de la aplicación puede no tener permiso para leer sys.database_recovery_status.
+                $identityError = $_.Exception.Message
+            }
         }
 
         return [PSCustomObject]@{
-            DataSource   = [string]$b.DataSource
-            InitialCatalog = [string]$b.InitialCatalog
-            ServerName   = $serverName
-            MachineName  = $machineName
-            InstanceName = $instanceName
-            DatabaseName = $dbName
-            FamilyGuid   = $familyGuid
-            IdentityError = $identityError
+            DataSource        = [string]$b.DataSource
+            InitialCatalog    = $originalCatalog
+            ConnectedToMaster = [bool]$ConnectToMaster
+            ServerName        = $serverName
+            MachineName       = $machineName
+            InstanceName      = $instanceName
+            DatabaseName      = $dbName
+            FamilyGuid        = $familyGuid
+            IdentityError     = $identityError
         }
     } finally { $conn.Dispose() }
 }
@@ -1065,7 +1249,8 @@ function Get-GymBackupHeader {
     #>
     param(
         [Parameter(Mandatory = $true)][string]$ServerInstance,
-        [Parameter(Mandatory = $true)][string]$BackupFile
+        [Parameter(Mandatory = $true)][string]$BackupFile,
+        [int]$CommandTimeout = 60
     )
     $b = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
     $b["Data Source"] = $ServerInstance
@@ -1077,7 +1262,7 @@ function Get-GymBackupHeader {
     $conn.Open()
     try {
         $cmd = $conn.CreateCommand()
-        $cmd.CommandTimeout = 60
+        $cmd.CommandTimeout = $CommandTimeout
         $cmd.CommandText = "RESTORE HEADERONLY FROM DISK = @Archivo;"
         [void]$cmd.Parameters.Add("@Archivo", [System.Data.SqlDbType]::NVarChar, 4000)
         $cmd.Parameters["@Archivo"].Value = $BackupFile
@@ -1108,6 +1293,36 @@ function Get-GymBackupHeader {
             }
         } finally { $r.Close() }
     } finally { $conn.Dispose() }
+}
+
+function Test-GymSqlExceptionIsBackupFileNotFound {
+    <#
+    .SYNOPSIS
+        Devuelve $true ÚNICAMENTE si la excepción indica que SQL Server no encontró el archivo de respaldo
+        (SqlError 3201 con error del sistema operativo 2 o 3). Devuelve $false ante timeouts (SqlError -2),
+        fallos de conexión, acceso denegado (OS error 5) u otras excepciones para no confundirlos con el
+        borrado confirmado de la sonda.
+    #>
+    param([Parameter(Mandatory = $true)][System.Exception]$Exception)
+    $cur = $Exception
+    $sqlEx = $null
+    while ($null -ne $cur) {
+        if ($cur -is [System.Data.SqlClient.SqlException]) { $sqlEx = $cur; break }
+        $cur = $cur.InnerException
+    }
+    if ($null -eq $sqlEx) { return $false }
+    $has3201 = $false
+    $hasFileNotFoundOsErr = $false
+    foreach ($err in $sqlEx.Errors) {
+        if ($err.Number -eq -2) { return $false }
+        if ($err.Number -eq 3201) {
+            $has3201 = $true
+            if ($err.Message -match '(?i)(?:operating system error|error del sistema operativo)\s*(?:2|3)\s*\(') {
+                $hasFileNotFoundOsErr = $true
+            }
+        }
+    }
+    return ($has3201 -and $hasFileNotFoundOsErr)
 }
 
 $script:GymSharedDirConfirmed = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
@@ -1182,13 +1397,21 @@ function Confirm-GymSharedBackupDirectory {
             Remove-Item -LiteralPath $probePath -Force -ErrorAction SilentlyContinue
         }
     }
-    $stillVisible = $true
+    $probeConfirmedGone = $false
+    $probeCheckErr = ""
     try {
         [void](Get-GymBackupHeader -ServerInstance $ServerInstance -BackupFile $probePath)
     } catch {
-        $stillVisible = $false
+        if (Test-GymSqlExceptionIsBackupFileNotFound -Exception $_.Exception) {
+            $probeConfirmedGone = $true
+        } else {
+            $probeCheckErr = $_.Exception.Message
+        }
     }
-    if ($stillVisible) {
+    if (-not $probeConfirmedGone) {
+        if (-not [string]::IsNullOrWhiteSpace($probeCheckErr)) {
+            throw "No se pudo confirmar que SQL Server dejó de ver la sonda borrada '$probePath' (el error de RESTORE HEADERONLY no corresponde a archivo inexistente, p. ej. timeout o fallo de conexión): $probeCheckErr"
+        }
         throw "Este puesto borró la sonda '$probePath', pero SQL Server la sigue leyendo: no ven el mismo directorio de respaldos."
     }
     [void]$script:GymSharedDirConfirmed.Add("$ServerInstance|$dirFull")
