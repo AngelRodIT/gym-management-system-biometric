@@ -61,6 +61,7 @@ namespace Sistema_Gimnasio
             usuariosButton.Visibility = puedeGestionarUsuarios ? Visibility.Visible : Visibility.Collapsed;
             auditoriaButton.Visibility = puedeVerAuditoria ? Visibility.Visible : Visibility.Collapsed;
             accesoButton.Visibility = Autorizacion.TienePermisoActual(PermisoOperacion.OperarAcceso) ? Visibility.Visible : Visibility.Collapsed;
+            bloquearAccesoButton.Visibility = Autorizacion.TienePermisoActual(PermisoOperacion.OperarAcceso) ? Visibility.Visible : Visibility.Collapsed;
         }
 
         private void MostrarVista(Button boton, UserControl vista)
@@ -134,6 +135,15 @@ namespace Sistema_Gimnasio
                 mensajeBloqueo: SesionOperador.MotivoFinSesion ?? SesionOperador.UltimoMotivoCierre ?? SesionOperador.MotivoFinInactividad);
         }
 
+        // Aviso que debe verlo el operador al volver a iniciar sesión (p. ej. un cobro confirmado cuya entrada no se registró
+        // porque la sesión terminó con el cobro abierto: el bloqueo cierra la pantalla de acceso antes de poder avisar en ella).
+        private static string _avisoPendienteTrasLogin;
+
+        internal static void RegistrarAvisoTrasLogin(string aviso)
+        {
+            _avisoPendienteTrasLogin = aviso;
+        }
+
         private void BloquearPorInactividadOCambio(bool porInactividad, string mensajeBloqueo)
         {
             if (_bloqueoEnCurso)
@@ -193,6 +203,13 @@ namespace Sistema_Gimnasio
                     this.Show();
                     this.Activate();
                     _monitorInactividad.ReanudarTrasDesbloqueo();
+
+                    string aviso = _avisoPendienteTrasLogin;
+                    _avisoPendienteTrasLogin = null;
+                    if (!string.IsNullOrEmpty(aviso))
+                    {
+                        MessageBox.Show(aviso, "Entrada pendiente de registrar", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    }
                 }
                 else if (Application.Current != null)
                 {
@@ -471,6 +488,57 @@ namespace Sistema_Gimnasio
             {
                 MostrarDatosNoDisponibles("Abrir sistema de acceso", ex);
             }
+        }
+
+        /// <summary>
+        /// "Bloquear · modo acceso": abre la pantalla de recepción a pantalla completa y oculta el panel. La sesión de operador
+        /// sigue activa (el acceso la necesita para registrar entradas). Para volver al panel se usa el mismo bloqueo de siempre:
+        /// se cierra la sesión y LoginWindow en modo desbloqueo pide las credenciales (ver SalirModoAcceso).
+        /// </summary>
+        private void bloquearAccesoButton_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                CerrarVentanaAccesoSiAbierta();
+                SistemaAcceso ventana = new SistemaAcceso(true);
+                _ventanaAcceso = ventana;
+                ventana.Closed += (s, args) =>
+                {
+                    if (ReferenceEquals(_ventanaAcceso, ventana))
+                    {
+                        _ventanaAcceso = null;
+                    }
+
+                    // Cerrar la pantalla de otra forma (Alt+F4, por ejemplo) con el panel oculto no devuelve al panel:
+                    // equivale a pedir salir del modo acceso y exige iniciar sesión, también si el servidor ya revocó
+                    // la sesión (EstaAutenticado falso). Solo se omite si ya hay un bloqueo o se está cerrando la aplicación.
+                    bool cerrandoAplicacion = _cerrandoVentana || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished;
+                    if (!_bloqueoEnCurso && !cerrandoAplicacion && !IsVisible)
+                    {
+                        SalirModoAcceso();
+                    }
+                };
+                ventana.Show();
+                Hide();
+            }
+            catch (AutorizacionException ex)
+            {
+                if (SesionOperador.EstaAutenticado) { MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning); }
+            }
+            catch (Exception ex)
+            {
+                _ventanaAcceso = null;
+                Show();
+                MostrarDatosNoDisponibles("Abrir sistema de acceso", ex);
+            }
+        }
+
+        /// <summary>Salida del modo acceso: mismo flujo que "Bloquear" (cierra sesión y pide credenciales para volver).</summary>
+        internal void SalirModoAcceso()
+        {
+            BloquearPorInactividadOCambio(
+                porInactividad: false,
+                mensajeBloqueo: "Modo acceso finalizado. Inicia sesión para volver al panel.");
         }
 
         private static void MostrarDatosNoDisponibles(string contexto, Exception ex)

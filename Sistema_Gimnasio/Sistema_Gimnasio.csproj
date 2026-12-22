@@ -229,6 +229,9 @@
     <Compile Include="SistemaAcceso.xaml.cs">
       <DependentUpon>SistemaAcceso.xaml</DependentUpon>
     </Compile>
+    <Compile Include="SistemaAcceso.Panel.cs">
+      <DependentUpon>SistemaAcceso.xaml</DependentUpon>
+    </Compile>
     <Compile Include="VisitasView.xaml.cs">
       <DependentUpon>VisitasView.xaml</DependentUpon>
     </Compile>

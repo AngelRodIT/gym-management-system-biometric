@@ -3527,10 +3527,22 @@ SELECT @ok;
         }
     }
 
-    # Sesión de operador en las lecturas automáticas: vigencia en el servidor sin renovar el reloj y motivo real de cierre.
+    # Pantalla de recepción (#58): rechazos del día (manual + huella #61), día del gimnasio y sesión.
+    $actividadPath = Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core\ActividadAcceso.cs"
+    $panelAccesoPath = Join-Path $RepoRoot "Sistema_Gimnasio\SistemaAcceso.Panel.cs"
+    $actividadText = Get-Content -LiteralPath $actividadPath -Raw -Encoding UTF8
+    $panelAccesoText = Get-Content -LiteralPath $panelAccesoPath -Raw -Encoding UTF8
+    Assert-Check "Actividad: rechazos manual y por huella" ($actividadText -match 'operacion IN \(@Operacion, @OperacionHuella\)' -and $actividadText -match 'OperacionRechazoHuella\s*=\s*"ACCESO_RECHAZO_HUELLA"' -and $actividadText -notmatch 'OperacionAuditoria\.AccesoRechazoHuella') "ObtenerIntentosDenegados lee ASISTENCIA_MANUAL y ACCESO_RECHAZO_HUELLA con constante local"
+    Assert-Check "Actividad: día del gimnasio y tope de filas" ($actividadText -match 'ResolverZonaHoraria' -and $actividadText -match 'Math\.Min\(maximo, MaximoFilas\)') "Usa ZonaHorariaGimnasio y acota el máximo"
     $cuerpoValidarSinRenovar = [regex]::Match($autorizacionText, 'public\s+static\s+OperadorAutenticado\s+ValidarSinRenovar\s*\([\s\S]*?\n        \}\r?\n').Value
     Assert-Check "Sesión: ValidarSinRenovar verifica la vigencia en el servidor y no cuenta como actividad" (($cuerpoValidarSinRenovar.Length -gt 0) -and ($cuerpoValidarSinRenovar -match 'SesionOperador\.VerificarVigenciaServidor\s*\(\s*\)') -and (-not ($cuerpoValidarSinRenovar -match 'RegistrarActividad'))) "Huella y refrescos detectan la revocación del servidor sin renovar el reloj de inactividad"
     Assert-Check "Sesión: la revocación detectada sin renovar se audita con el motivo real, no como inactividad de 10 minutos" ($autorizacionText -match 'RegistrarBloqueoInactividadSeguro\s*\(\s*actual\s*,\s*motivo\s*\)' -and $autorizacionText -match 'RegistrarBloqueoInactividadSeguro\s*\(\s*actual\s*,\s*motivoFin\s*\)' -and $autorizacionText -notmatch 'RegistrarBloqueoInactividadSeguro\s*\(\s*actual\s*\)') "CerrarSesionRevocadaEnServidor pasa SesionOperador.MotivoFinSesion a la auditoría"
+    Assert-Check "Panel: tras el alta de socio (finally) se reanuda la verificación y el indicador distingue lector en pausa" ($panelAccesoText -match 'finally\s*\{[\s\S]{0,300}ReanudarVerificacionRecepcion\s*\(\s*\)' -and $panelAccesoText -match 'FingerprintManager\.Instance\.IniciarVerificacion\s*\(\s*\)' -and $panelAccesoText -match 'Lector en pausa') "El enrolamiento deja el lector detenido: la recepción lo reanuda aunque el alta se cancele o falle"
+    $cuerpoCatalogo = [regex]::Match($panelAccesoText, 'private\s+void\s+CargarCatalogoSocios\s*\(\s*\)[\s\S]*?\n        \}\r?\n').Value
+    Assert-Check "Panel: un fallo de la carga del catálogo se avisa en la búsqueda y no invalida ninguna lectura de acceso" (($cuerpoCatalogo.Length -gt 0) -and ($cuerpoCatalogo -match 'MostrarErrorBusqueda\s*\(') -and (-not ($cuerpoCatalogo -match 'MostrarErrorEntrada')) -and (-not ($cuerpoCatalogo -match '_coordinadorSolicitudes\.Iniciar'))) "El error vive en el popup de búsqueda; la tarjeta de última lectura y el token de solicitud no se tocan"
+    Assert-Check "Panel: el indicador exige captura activa (EstaCapturando) y el reloj reintenta IniciarVerificacion con retroceso" ($panelAccesoText -match 'FingerprintManager\.Instance\.EstaCapturando' -and $panelAccesoText -match 'VigilarLector\s*\(\s*\)' -and $panelAccesoText -match 'EsperaMaximaReintentoLector' -and $panelAccesoText -match '_altaSocioAbierto') "Un CaptureAsync fallido tras cancelar el alta deja «Lector en pausa» y se recupera solo"
+    Assert-Check "Panel: sin consulta sin sesión y sin pérdida de refrescos" ($panelAccesoText -match '!SesionOperador\.EstaAutenticado' -and $panelAccesoText -match '_refrescoPendiente') "RefrescarActividad exige sesión y repite el refresco pendiente"
+    Assert-Check "Panel: rechazos de sesión solo de socios identificados" ($panelAccesoText -match 'decision\.IdMiembro\.HasValue && resultado\.Origen == OrigenAsistencia\.Huella') "No se registran lecturas «No identificado» como entradas del día"
 } catch {
     $errPos = if ($_.InvocationInfo) { $_.InvocationInfo.PositionMessage } else { "" }
     $inner = $_.Exception
