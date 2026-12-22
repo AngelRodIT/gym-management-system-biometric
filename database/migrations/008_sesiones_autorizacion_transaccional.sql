@@ -33,6 +33,10 @@
    se derivan de forma determinista por usuario (HMAC con el secreto del servidor) siguiendo la misma distribución
    empírica de iteraciones que las cuentas activas (mínimo 600 000), de modo que ni una cuenta con parámetros
    históricos distintos pueda distinguirse de una inexistente.
+   DEUDA CONOCIDA: el valor ficticio depende de la distribución del momento. Si esta cambia (altas, bajas u otras
+   iteraciones), el de un usuario inexistente puede variar y el de una cuenta real no; comparar respuestas de antes
+   y después los distinguiría. No ocurre si todas las cuentas activas usan las mismas iteraciones (lo que genera la
+   app). Detalle en Docs/OPERADORES_SEGURIDAD.md.
  - dbo.usp_SesionOperador_ConsultarVigencia: comprueba la vigencia de un token en el servidor SIN deslizar
    ExpiraUtc ni UltimaActividadUtc (usado por ValidarSinRenovar / lecturas de huella).
  - dbo.usp_Pago_ObtenerNombreOperador: resuelve el nombre visible del operador de un comprobante cuando

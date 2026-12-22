@@ -140,6 +140,7 @@ try {
     $mig004Path = Join-Path $RepoRoot "database\migrations\004_asistencia.sql"
     $mig005Path = Join-Path $RepoRoot "database\migrations\005_comprobantes.sql"
     $mig006Path = Join-Path $RepoRoot "database\migrations\006_asistencia_endurecida.sql"
+    $mig007Path = Join-Path $RepoRoot "database\migrations\007_anulacion_titularidad.sql"
     $mig008Path = Join-Path $RepoRoot "database\migrations\008_sesiones_autorizacion_transaccional.sql"
     $mig009Path = Join-Path $RepoRoot "database\migrations\009_auditoria_rechazo_huella.sql"
     $fingerprintMgrPath = Join-Path $RepoRoot "BiometricApp\BiometricApp\BiometricApp\FingerprintManager.cs"
@@ -195,6 +196,7 @@ try {
     $mig004Text = Get-Content -LiteralPath $mig004Path -Raw -Encoding UTF8
     $mig005Text = Get-Content -LiteralPath $mig005Path -Raw -Encoding UTF8
     $mig006Text = Get-Content -LiteralPath $mig006Path -Raw -Encoding UTF8
+    $mig007Text = Get-Content -LiteralPath $mig007Path -Raw -Encoding UTF8
     $mig008Text = Get-Content -LiteralPath $mig008Path -Raw -Encoding UTF8
     $mig009Text = if (Test-Path -LiteralPath $mig009Path) { Get-Content -LiteralPath $mig009Path -Raw -Encoding UTF8 } else { "" }
     $fingerprintMgrText = Get-Content -LiteralPath $fingerprintMgrPath -Raw -Encoding UTF8
@@ -2800,7 +2802,7 @@ namespace Gym_System.Tests
                     }
                 });
 
-                Ejecutar(resultados, "SQL (#47 Bloqueante 4): cierre local entre INSERT y validación final revierte sin interbloqueo; cierre concurrente entre comprobación final y COMMIT espera al bloqueo de sesión hasta confirmar", () =>
+                Ejecutar(resultados, "SQL (#47 Bloqueante 4): cierre local entre INSERT y validación final revierte sin interbloqueo; cierre concurrente entre comprobación final y COMMIT espera al bloqueo de sesión hasta confirmar, sin congelar la UI", () =>
                 {
                     Action<byte[]> cerradorPrev = SesionOperador.CerradorSesionServidor;
                     Func<byte[], bool> verificadorPrev = SesionOperador.VerificadorVigenciaSesionServidor;
@@ -2856,23 +2858,30 @@ namespace Gym_System.Tests
                         Task tareaCerrar4b = null;
                         bool cerroAntesDeCommit = false;
                         bool sesionSeguiaAbiertaAlCommit = false;
+                        bool uiLibreDuranteCommit = false;
                         repo4b.AntesDeConfirmarEnBloqueo = () =>
                         {
                             tareaCerrar4b = Task.Run(() => SesionOperador.Cerrar());
                             // Dar margen real al hilo de cierre: si _sync estuviera libre, marcaría _actual=null de inmediato.
                             cerroAntesDeCommit = tareaCerrar4b.Wait(250);
                             sesionSeguiaAbiertaAlCommit = SesionOperador.Actual != null;
+                            // Un COMMIT detenido (SQL cortado) no debe congelar la UI: otro hilo sigue leyendo la sesión y registrando actividad.
+                            uiLibreDuranteCommit = Task.Run(() =>
+                                SesionOperador.EstaAutenticado && !SesionOperador.EstaInactiva() && SesionOperador.RegistrarActividad()).Wait(2000);
                         };
                         ServicioAsistencia svc4b = new ServicioAsistencia(repo4b, TimeSpan.FromMinutes(5));
                         using (SesionOperador.UsarContextoTemporal(op4b, relojUtc))
                         {
                             ResultadoAcceso res4b = svc4b.RegistrarPorHuella(idCommitB);
                             if (!res4b.AsistenciaRegistrada) throw new Exception("4b: el COMMIT no se completó.");
+                            // Dentro del contexto: al salir se restaura la sesión previa y Cerrar() ya no encontraría la de esta prueba.
+                            if (tareaCerrar4b == null || !tareaCerrar4b.Wait(TimeSpan.FromSeconds(10)))
+                                throw new Exception("4b: Cerrar() no finalizó sin interbloqueo tras completar tx.Commit().");
                         }
                         if (cerroAntesDeCommit || !sesionSeguiaAbiertaAlCommit)
                             throw new Exception("4b: carrera abierta — Cerrar() logró cerrar la sesión entre la comprobación final y tx.Commit() (cerroAntes=" + cerroAntesDeCommit + ", abiertaAlCommit=" + sesionSeguiaAbiertaAlCommit + ").");
-                        if (tareaCerrar4b == null || !tareaCerrar4b.Wait(TimeSpan.FromSeconds(10)))
-                            throw new Exception("4b: Cerrar() no finalizó sin interbloqueo tras completar tx.Commit().");
+                        if (!uiLibreDuranteCommit)
+                            throw new Exception("4b: leer la sesión o registrar actividad desde otro hilo quedó bloqueado mientras duraba el COMMIT.");
                         if (Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.SesionesOperador WHERE TokenHash = " + hash4bHex + " AND CerradaUtc IS NOT NULL;") != 1)
                             throw new Exception("4b: la sesión no quedó revocada en SQL tras el COMMIT.");
                     }
@@ -3102,6 +3111,8 @@ namespace Gym_System.Tests
                         {
                             ResumenCobro resumenA = caja.PrepararResumenCobro(idSocioPagoA, idPlanBase, fechaPago);
                             SolicitudCobro solA = SolicitudCobro.CrearConfirmada(resumenA, "Efectivo", CobroReferencia.GenerarNueva());
+                            // Referencia ya emitida: así quien espera y revalida es la transacción del cobro, no la de la emisión.
+                            caja.RegistrarReferenciaPendiente(idSocioPagoA, solA.ReferenciaOperacion);
 
                             using (SqlConnection connReset = new SqlConnection(adminCs))
                             {
@@ -3178,6 +3189,7 @@ namespace Gym_System.Tests
                         {
                             ResumenCobro resumenB = caja.PrepararResumenCobro(idSocioPagoB, idPlanBase, fechaPago);
                             SolicitudCobro solB = SolicitudCobro.CrearConfirmada(resumenB, "Efectivo", CobroReferencia.GenerarNueva());
+                            caja.RegistrarReferenciaPendiente(idSocioPagoB, solB.ReferenciaOperacion);
                             using (SqlConnection connLockM = new SqlConnection(adminCs))
                             {
                                 connLockM.Open();
@@ -3228,10 +3240,12 @@ namespace Gym_System.Tests
                         // 2c) RegistrarPagoHistorial también rechaza si el token fue revocado en el servidor.
                         byte[] tokPagoH = operadoresSql.AbrirSesionServidor("recep.pago47b", "HASH_PAGO47B");
                         OperadorAutenticado opPagoH = new OperadorAutenticado(idOpPagoB, "recep.pago47b", "Recepcion Pago 47B", RolOperador.Recepcion, relojUtc, false, tokPagoH);
-                        operadoresSql.CerrarSesionServidor(tokPagoH);
                         using (SesionOperador.UsarContextoTemporal(opPagoH, relojUtc))
                         {
-                            AssertLanza<AutorizacionException>(() => caja.RegistrarPagoHistorial(idPlanBase, fechaPago, 500m, idSocioPagoH, CobroReferencia.GenerarNueva(), "Efectivo"));
+                            string refHist = CobroReferencia.GenerarNueva();
+                            caja.RegistrarReferenciaPendiente(idSocioPagoH, refHist);
+                            operadoresSql.CerrarSesionServidor(tokPagoH);
+                            AssertLanza<AutorizacionException>(() => caja.RegistrarPagoHistorial(idPlanBase, fechaPago, 500m, idSocioPagoH, refHist, "Efectivo"));
                         }
                         if (Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.Pagos WHERE IdMiembro = " + idSocioPagoH.ToString(CultureInfo.InvariantCulture) + ";") != 0)
                             throw new Exception("2c: RegistrarPagoHistorial confirmó un pago con token revocado.");
@@ -3318,6 +3332,176 @@ namespace Gym_System.Tests
                             : new OperadorResumen(id, "admin.sql.asis", "Admin SQL Asistencia", RolOperador.Admin, true, false, relojUtc));
                     }
                 });
+
+                Ejecutar(resultados, "SQL (#47 r2): AnularReferenciaPendiente revalida el token antes de bloquear al socio y confirma con la sesión abierta: revocación remota y cierre local no dejan anulación ni auditoría; una revocación posterior espera al COMMIT", () =>
+                    ConSesionesSql47(adminCs, operadoresSql, relojUtc, "anul47", (caja, idOp, usuario) =>
+                    {
+                        long idSocio = CrearSocio47(adminCs, "Socio Anulacion 47");
+
+                        // a) Revocación remota (restablecimiento de clave) en curso: la anulación espera en dbo.Operadores y se rechaza.
+                        string refA = CobroReferencia.GenerarNueva();
+                        using (SesionOperador.UsarContextoTemporal(AbrirOperador47(operadoresSql, idOp, usuario, relojUtc), relojUtc))
+                        {
+                            caja.RegistrarReferenciaPendiente(idSocio, refA);
+                            AutorizacionException ex = EjecutarConBloqueo47(
+                                adminCs,
+                                tx => RestablecerClave47(tx, tokenAdmin, idOp, usuario),
+                                () => caja.AnularReferenciaPendiente(idSocio, refA, "Revocacion remota 47"),
+                                null,
+                                confirmarBloqueo: true);
+                            if (ex == null || ex.Message != SesionOperador.MotivoFinServidor || SesionOperador.Actual != null)
+                                throw new Exception("a) la anulación no se rechazó con MotivoFinServidor (" + (ex == null ? "confirmó" : ex.Message) + ").");
+                        }
+                        ExigirSinAnulacion47(adminCs, refA, "a) revocación remota");
+
+                        // a2) Token ya revocado en el servidor antes de empezar.
+                        OperadorAutenticado opRevocado = AbrirOperador47(operadoresSql, idOp, usuario, relojUtc);
+                        operadoresSql.CerrarSesionServidor(opRevocado.TokenSesionServidor);
+                        using (SesionOperador.UsarContextoTemporal(opRevocado, relojUtc))
+                        {
+                            AssertLanza<AutorizacionException>(() => caja.AnularReferenciaPendiente(idSocio, refA, "Token revocado 47"));
+                        }
+                        ExigirSinAnulacion47(adminCs, refA, "a2) token revocado");
+
+                        // b) Cierre local mientras espera el bloqueo de dbo.Miembros: se revierte al confirmar.
+                        using (SesionOperador.UsarContextoTemporal(AbrirOperador47(operadoresSql, idOp, usuario, relojUtc), relojUtc))
+                        {
+                            Task cerrar = null;
+                            AutorizacionException ex = EjecutarConBloqueo47(
+                                adminCs,
+                                tx => BloquearSocio47(tx, idSocio),
+                                () => caja.AnularReferenciaPendiente(idSocio, refA, "Cierre local 47"),
+                                () => cerrar = CerrarLocal47(),
+                                confirmarBloqueo: false);
+                            if (!cerrar.Wait(TimeSpan.FromSeconds(10))) throw new Exception("b) Cerrar() no terminó tras revertir la anulación.");
+                            if (ex == null) throw new Exception("b) la anulación se confirmó con la sesión local cerrada.");
+                        }
+                        ExigirSinAnulacion47(adminCs, refA, "b) cierre local");
+
+                        // c) Revocación que llega mientras la anulación ya validó y espera a dbo.Miembros: debe esperar a su COMMIT.
+                        using (SesionOperador.UsarContextoTemporal(AbrirOperador47(operadoresSql, idOp, usuario, relojUtc), relojUtc))
+                        {
+                            Task reset = null;
+                            bool resetAdelantado = false;
+                            AutorizacionException ex = EjecutarConBloqueo47(
+                                adminCs,
+                                tx => BloquearSocio47(tx, idSocio),
+                                () =>
+                                {
+                                    ResultadoAnulacionReferencia anulada = caja.AnularReferenciaPendiente(idSocio, refA, "Anulacion valida 47");
+                                    if (anulada.Estado != EstadoAnulacionReferencia.Anulada) throw new Exception("c) estado " + anulada.Estado);
+                                },
+                                () =>
+                                {
+                                    reset = Task.Run(() =>
+                                    {
+                                        using (SqlConnection c = new SqlConnection(adminCs))
+                                        {
+                                            c.Open();
+                                            using (SqlTransaction t = c.BeginTransaction())
+                                            {
+                                                RestablecerClave47(t, tokenAdmin, idOp, usuario);
+                                                t.Commit();
+                                            }
+                                        }
+                                    });
+                                    resetAdelantado = reset.Wait(1000);
+                                },
+                                confirmarBloqueo: false);
+                            if (ex != null) throw new Exception("c) la anulación con sesión vigente se rechazó: " + ex.Message);
+                            if (resetAdelantado) throw new Exception("c) la revocación se confirmó mientras la anulación seguía en curso.");
+                            if (!reset.Wait(TimeSpan.FromSeconds(15))) throw new Exception("c) el restablecimiento no terminó tras el COMMIT de la anulación.");
+                        }
+                        if (Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.ReferenciasCobroAnuladas WHERE ReferenciaOperacion = N'" + refA + "' AND Motivo = N'Anulacion valida 47';") != 1)
+                            throw new Exception("c) la anulación válida no quedó registrada exactamente una vez.");
+                    }));
+
+                Ejecutar(resultados, "SQL (#47 r2): la emisión de la referencia (RegistrarReferenciaPendiente y los dos cobros) valida el token antes de insertar: sesión revocada o cerrada no deja filas en dbo.ReferenciasCobroEmitidas", () =>
+                    ConSesionesSql47(adminCs, operadoresSql, relojUtc, "emis47", (caja, idOp, usuario) =>
+                    {
+                        long idSocio = CrearSocio47(adminCs, "Socio Emision 47");
+                        long idPlan = Escalar(adminCs, "SELECT TOP 1 id FROM dbo.Membresias WHERE nombre = N'Plan Mensual Base';");
+                        string sqlEmitidas = "SELECT COUNT_BIG(*) FROM dbo.ReferenciasCobroEmitidas WHERE IdMiembro = " + idSocio.ToString(CultureInfo.InvariantCulture) + ";";
+
+                        Action<ResumenCobro>[] caminos = new Action<ResumenCobro>[]
+                        {
+                            resumen => caja.RegistrarReferenciaPendiente(idSocio, CobroReferencia.GenerarNueva()),
+                            resumen => caja.RegistrarPagoIdempotente(SolicitudCobro.CrearConfirmada(resumen, "Efectivo", CobroReferencia.GenerarNueva())),
+                            resumen => caja.RegistrarPagoHistorial(idPlan, DateTime.Today, 500m, idSocio, CobroReferencia.GenerarNueva(), "Efectivo")
+                        };
+                        for (int i = 0; i < caminos.Length; i++)
+                        {
+                            Action<ResumenCobro> camino = caminos[i];
+                            OperadorAutenticado op = AbrirOperador47(operadoresSql, idOp, usuario, relojUtc);
+                            using (SesionOperador.UsarContextoTemporal(op, relojUtc))
+                            {
+                                ResumenCobro resumen = caja.PrepararResumenCobro(idSocio, idPlan, DateTime.Today);
+                                operadoresSql.CerrarSesionServidor(op.TokenSesionServidor);
+                                AssertLanza<AutorizacionException>(() => camino(resumen));
+                            }
+                            if (Escalar(adminCs, sqlEmitidas) != 0) throw new Exception("Camino " + i + ": con el token revocado se insertó la referencia emitida.");
+
+                            using (SesionOperador.UsarContextoTemporal(AbrirOperador47(operadoresSql, idOp, usuario, relojUtc), relojUtc))
+                            {
+                                ResumenCobro resumen = caja.PrepararResumenCobro(idSocio, idPlan, DateTime.Today);
+                                Task cerrar = null;
+                                AutorizacionException ex = EjecutarConBloqueo47(
+                                    adminCs,
+                                    tx => BloquearSocio47(tx, idSocio),
+                                    () => camino(resumen),
+                                    () => cerrar = CerrarLocal47(),
+                                    confirmarBloqueo: false);
+                                if (!cerrar.Wait(TimeSpan.FromSeconds(10))) throw new Exception("Camino " + i + ": Cerrar() no terminó.");
+                                if (ex == null) throw new Exception("Camino " + i + ": continuó con la sesión local cerrada.");
+                            }
+                            if (Escalar(adminCs, sqlEmitidas) != 0) throw new Exception("Camino " + i + ": con la sesión local cerrada se insertó la referencia emitida.");
+                        }
+
+                        using (SesionOperador.UsarContextoTemporal(AbrirOperador47(operadoresSql, idOp, usuario, relojUtc), relojUtc))
+                        {
+                            caja.RegistrarReferenciaPendiente(idSocio, CobroReferencia.GenerarNueva());
+                        }
+                        if (Escalar(adminCs, sqlEmitidas) != 1) throw new Exception("Con sesión vigente la referencia no se emitió.");
+                    }));
+
+                Ejecutar(resultados, "SQL (#47 r2): la carga de contingencia usa la misma confirmación final: un cierre local entre el INSERT y el COMMIT la revierte sin fila ni auditoría", () =>
+                {
+                    Action<byte[]> cerradorPrev = SesionOperador.CerradorSesionServidor;
+                    try
+                    {
+                        SesionOperador.CerradorSesionServidor = t => operadoresSql.CerrarSesionServidor(t);
+                        long idSocio = CrearSocio47(adminCs, "Socio Contingencia 47");
+                        TimeZoneInfo zona = ZonaDelServidor(adminCs);
+                        DateTime hora = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow.AddMinutes(-90), zona);
+                        string sqlAudit = "SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'ASISTENCIA_CONTINGENCIA' AND motivo = N'Hoja cierre local 47';";
+                        Func<Asistencia_conexion, ResultadoAcceso> cargar = r => new ServicioAsistencia(r, TimeSpan.FromMinutes(5), zona)
+                            .RegistrarCargaContingencia(idSocio, hora, hora.AddMinutes(-30), hora.AddMinutes(30), "Hoja cierre local 47");
+
+                        Asistencia_conexion repo = CrearRepoRuntime(runtimeCs, impersonarUsuario);
+                        Task cerrar = null;
+                        repo.AntesDeValidacionFinal = () => cerrar = CerrarLocal47();
+                        using (SesionOperador.UsarContextoTemporal(new OperadorAutenticado(adminOperadorId, "admin.sql.asis", "Admin SQL Asistencia", RolOperador.Admin, relojUtc, false, operadoresSql.AbrirSesionServidor("admin.sql.asis", "HASH_ASIS_TEST")), relojUtc))
+                        {
+                            AssertLanza<AutorizacionException>(() => cargar(repo));
+                        }
+                        if (cerrar == null || !cerrar.Wait(TimeSpan.FromSeconds(10))) throw new Exception("Cerrar() no terminó tras revertir la contingencia.");
+                        if (ContarAsistencias(adminCs, idSocio) != 0 || Escalar(adminCs, sqlAudit) != 0)
+                            throw new Exception("La contingencia se confirmó con la sesión local cerrada.");
+
+                        using (SesionOperador.UsarContextoTemporal(new OperadorAutenticado(adminOperadorId, "admin.sql.asis", "Admin SQL Asistencia", RolOperador.Admin, relojUtc, false, operadoresSql.AbrirSesionServidor("admin.sql.asis", "HASH_ASIS_TEST")), relojUtc))
+                        {
+                            if (!cargar(CrearRepoRuntime(runtimeCs, impersonarUsuario)).AsistenciaRegistrada)
+                                throw new Exception("Con la sesión abierta la contingencia no se registró.");
+                        }
+                        if (ContarAsistencias(adminCs, idSocio) != 1 || Escalar(adminCs, sqlAudit) != 1)
+                            throw new Exception("La contingencia válida no dejó exactamente una fila y una auditoría.");
+                    }
+                    finally
+                    {
+                        SesionOperador.Cerrar();
+                        SesionOperador.CerradorSesionServidor = cerradorPrev;
+                    }
+                });
             }
             finally
             {
@@ -3327,6 +3511,136 @@ namespace Gym_System.Tests
             }
 
             return resultados;
+        }
+
+        // ---- Apoyo de las pruebas de sesión #47 (ronda 2) ----
+
+        private static void ConSesionesSql47(string adminCs, Operadores_conexion operadoresSql, DateTime relojUtc, string sufijo, Action<Miembro_Conexion, long, string> prueba)
+        {
+            Action<byte[]> cerradorPrev = SesionOperador.CerradorSesionServidor;
+            Func<byte[], bool> renovadorPrev = SesionOperador.RenovadorSesionServidor;
+            string usuario = "recep." + sufijo;
+            try
+            {
+                SesionOperador.CerradorSesionServidor = t => operadoresSql.CerrarSesionServidor(t);
+                SesionOperador.RenovadorSesionServidor = t => operadoresSql.RenovarSesionServidor(t);
+                Ejecutar(adminCs, "INSERT INTO dbo.Operadores (usuario, nombreCompleto, rol, claveHash, claveSal) VALUES (N'" + usuario + "', N'Recepcion " + sufijo + "', N'recepcion', N'HASH_" + usuario + "', N'SAL_" + usuario + "');");
+                long idOp = Escalar(adminCs, "SELECT id FROM dbo.Operadores WHERE usuario = N'" + usuario + "';");
+                Autorizacion.ConfigurarValidadorOperador(id => new OperadorResumen(id, usuario, "Recepcion " + sufijo, RolOperador.Recepcion, true, false, relojUtc));
+                prueba(new Miembro_Conexion(adminCs), idOp, usuario);
+            }
+            finally
+            {
+                SesionOperador.Cerrar();
+                SesionOperador.CerradorSesionServidor = cerradorPrev;
+                SesionOperador.RenovadorSesionServidor = renovadorPrev;
+                Autorizacion.ConfigurarValidadorOperador(id => new OperadorResumen(id, "admin.sql.asis", "Admin SQL Asistencia", RolOperador.Admin, true, false, relojUtc));
+            }
+        }
+
+        private static long CrearSocio47(string adminCs, string nombre)
+        {
+            Ejecutar(adminCs, @"
+                DECLARE @Hoy DATE = CAST(SYSDATETIME() AS DATE);
+                INSERT INTO dbo.Miembros (nombre, estado, fechaRegistro, fechaInicio, fechaFin, idMembresia)
+                VALUES (N'" + nombre + @"', N'Activo', '2026-01-01', DATEADD(DAY, -10, @Hoy), DATEADD(DAY, 20, @Hoy),
+                        (SELECT TOP 1 id FROM dbo.Membresias WHERE nombre = N'Plan Mensual Base'));");
+            return IdSocio(adminCs, nombre);
+        }
+
+        private static OperadorAutenticado AbrirOperador47(Operadores_conexion operadoresSql, long idOp, string usuario, DateTime relojUtc)
+        {
+            byte[] token = operadoresSql.AbrirSesionServidor(usuario, "HASH_" + usuario);
+            if (token == null || token.Length != 32) throw new Exception("No se abrió sesión de servidor para " + usuario + ".");
+            return new OperadorAutenticado(idOp, usuario, usuario, RolOperador.Recepcion, relojUtc, false, token);
+        }
+
+        // Restablece a la misma clave: revoca las sesiones abiertas y permite volver a abrir otra en el caso siguiente.
+        private static void RestablecerClave47(SqlTransaction tx, byte[] tokenAdmin, long idOp, string usuario)
+        {
+            using (SqlCommand cmd = new SqlCommand("dbo.usp_Operador_RestablecerClave", tx.Connection, tx))
+            {
+                cmd.CommandType = CommandType.StoredProcedure;
+                cmd.Parameters.Add("@TokenSesion", SqlDbType.VarBinary, 32).Value = tokenAdmin;
+                cmd.Parameters.Add("@OperadorId", SqlDbType.BigInt).Value = idOp;
+                cmd.Parameters.Add("@ClaveHash", SqlDbType.NVarChar, 256).Value = "HASH_" + usuario;
+                cmd.Parameters.Add("@ClaveSal", SqlDbType.NVarChar, 128).Value = "SAL_" + usuario;
+                cmd.Parameters.Add("@ClaveIteraciones", SqlDbType.Int).Value = 600000;
+                cmd.Parameters.Add("@ClaveAlgoritmo", SqlDbType.NVarChar, 40).Value = "PBKDF2-SHA256";
+                cmd.Parameters.Add("@RequiereCambioClave", SqlDbType.Bit).Value = false;
+                cmd.Parameters.Add("@Actualizado", SqlDbType.Bit).Direction = ParameterDirection.Output;
+                cmd.ExecuteNonQuery();
+            }
+        }
+
+        private static void BloquearSocio47(SqlTransaction tx, long idSocio)
+        {
+            using (SqlCommand cmd = new SqlCommand("UPDATE dbo.Miembros SET telefono = telefono WHERE id = @Id;", tx.Connection, tx))
+            {
+                cmd.Parameters.Add("@Id", SqlDbType.BigInt).Value = idSocio;
+                cmd.ExecuteNonQuery();
+            }
+        }
+
+        // Lanza Cerrar() (como el bloqueo por inactividad) y vuelve cuando la sesión local ya está cerrada; la revocación SQL sigue en la tarea.
+        private static Task CerrarLocal47()
+        {
+            Task cerrar = Task.Run(() => SesionOperador.Cerrar());
+            DateTime limite = DateTime.UtcNow.AddSeconds(5);
+            while (DateTime.UtcNow < limite && SesionOperador.Actual != null) Thread.Sleep(10);
+            if (SesionOperador.Actual != null) throw new Exception("Cerrar() no marcó la sesión local como cerrada.");
+            return cerrar;
+        }
+
+        /// <summary>
+        /// Retiene un bloqueo en otra conexión, lanza la operación, comprueba que espera ese bloqueo, ejecuta la acción intermedia
+        /// y lo suelta. Devuelve la AutorizacionException de la operación o null si terminó bien; cualquier otro error se propaga.
+        /// </summary>
+        private static AutorizacionException EjecutarConBloqueo47(string adminCs, Action<SqlTransaction> bloquear, Action operacion, Action duranteEspera, bool confirmarBloqueo)
+        {
+            using (SqlConnection conn = new SqlConnection(adminCs))
+            {
+                conn.Open();
+                using (SqlTransaction tx = conn.BeginTransaction())
+                {
+                    int spid;
+                    using (SqlCommand cmd = new SqlCommand("SELECT CAST(@@SPID AS INT);", conn, tx))
+                        spid = Convert.ToInt32(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+                    bloquear(tx);
+
+                    Task tarea = Task.Run(operacion);
+                    DateTime limite = DateTime.UtcNow.AddSeconds(10);
+                    while (Escalar(adminCs, "SELECT COUNT_BIG(*) FROM sys.dm_exec_requests WHERE blocking_session_id = " + spid.ToString(CultureInfo.InvariantCulture) + ";") == 0)
+                    {
+                        if (tarea.IsCompleted) throw new Exception("La operación terminó sin esperar el bloqueo: " + (tarea.Exception != null ? tarea.Exception.GetBaseException().Message : "sin excepción"));
+                        if (DateTime.UtcNow > limite) throw new Exception("No se observó a la operación esperando el bloqueo.");
+                        Thread.Sleep(25);
+                    }
+
+                    if (duranteEspera != null) duranteEspera();
+                    if (confirmarBloqueo) tx.Commit(); else tx.Rollback();
+
+                    try
+                    {
+                        if (!tarea.Wait(TimeSpan.FromSeconds(20))) throw new Exception("La operación no terminó tras soltar el bloqueo.");
+                        return null;
+                    }
+                    catch (AggregateException agg)
+                    {
+                        AutorizacionException auth = agg.GetBaseException() as AutorizacionException;
+                        if (auth == null) throw;
+                        return auth;
+                    }
+                }
+            }
+        }
+
+        private static void ExigirSinAnulacion47(string adminCs, string referencia, string caso)
+        {
+            if (Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.ReferenciasCobroAnuladas WHERE ReferenciaOperacion = N'" + referencia + "';") != 0)
+                throw new Exception(caso + ": quedó una anulación confirmada.");
+            if (Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'COBRO_ANULAR_REFERENCIA' AND detalle LIKE N'%" + referencia + "%';") != 0)
+                throw new Exception(caso + ": quedó auditada una anulación que no se confirmó.");
         }
 
         /// <summary>
@@ -4392,6 +4706,8 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Sintetico', 
                 Invoke-SqlBatches -Connection $adminConn -SqlScript $mig005Text
                 Invoke-SqlBatches -Connection $adminConn -SqlScript $mig006Text
                 Invoke-SqlBatches -Connection $adminConn -SqlScript $mig006Text
+                # 007: titularidad y anulación de referencias; las pruebas de sesión de #47 cubren también emisión y anulación.
+                Invoke-SqlBatches -Connection $adminConn -SqlScript $mig007Text
                 # 009 (#59): índice filtrado de rechazos por huella; idempotente. Las pruebas SQL de #59 corren con él aplicado.
                 Invoke-SqlBatches -Connection $adminConn -SqlScript $mig009Text
                 Invoke-SqlBatches -Connection $adminConn -SqlScript $mig009Text

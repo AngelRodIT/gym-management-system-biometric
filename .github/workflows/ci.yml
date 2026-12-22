@@ -169,11 +169,30 @@ jobs:
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-retiro-planes.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Ejecutar pruebas automatizadas de visitas (Issue #5)
+      - name: Ejecutar pruebas automatizadas de visitas (Issue #5 + SQL LocalDB)
         id: test_visitas
         run: |
-          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-visitas.ps1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $sqllocaldb = $null
+          $cmdLocalDb = Get-Command sqllocaldb.exe -ErrorAction SilentlyContinue
+          if ($null -ne $cmdLocalDb) {
+            $sqllocaldb = $cmdLocalDb.Source
+          } else {
+            $foundLocalDb = Get-ChildItem -Path "C:\Program Files\Microsoft SQL Server\*\Tools\Binn\SqlLocalDB.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+            if ($null -ne $foundLocalDb) { $sqllocaldb = $foundLocalDb.FullName }
+          }
+
+          if ($null -ne $sqllocaldb) {
+            & $sqllocaldb start MSSQLLocalDB
+            if ($LASTEXITCODE -ne 0) {
+              & $sqllocaldb create MSSQLLocalDB -s
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-visitas.ps1 -SqlServerInstance "(localdb)\MSSQLLocalDB" -RequireSql
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Error "SqlLocalDB.exe no encontrado en windows-latest; no se pudo ejecutar la fase SQL en vivo de visitas."
+            exit 1
+          }
 
       - name: Ejecutar pruebas automatizadas de ingresos y reportes (Issue #3)
         id: test_ingresos
@@ -344,7 +363,7 @@ jobs:
             '### Comprobaciones NO ejecutables en CI (requieren entorno Windows fuera del runner)',
             '| Comprobación | Motivo de exclusión en CI | Dónde validar |',
             '| :--- | :--- | :--- |',
-            '| Ejecución de `database/SistemaGimnasio.sql` y pruebas SQL en vivo (`scripts/verify-retiro-planes.sql`, `RegistrarPago`, `ActualizarEstadosMasivo`, reportes) | El runner no cuenta con la instancia SQL Server objetivo (`.\SQLEXPRESS01`) ni ejecuta integración en vivo contra BD (`test-retiro-planes.ps1` y `test-visitas.ps1` omiten su fase SQL sin `-SqlServerInstance`). | Instancia SQL Server local o aislada de pruebas (`Docs/DEPLOYMENT.md`). |',
+            '| Ejecución de `database/SistemaGimnasio.sql` y pruebas SQL en vivo (`scripts/verify-retiro-planes.sql`, `RegistrarPago`, `ActualizarEstadosMasivo`, reportes) | El runner no cuenta con la instancia SQL Server objetivo (`.\SQLEXPRESS01`) ni ejecuta integración en vivo contra BD (`test-retiro-planes.ps1` omite su fase SQL sin `-SqlServerInstance`). | Instancia SQL Server local o aislada de pruebas (`Docs/DEPLOYMENT.md`). |',
             '| Respaldo y restauración sobre la instancia del gimnasio (`.\SQLEXPRESS01`), cuenta `NT SERVICE\MSSQL$SQLEXPRESS01`, correo SMTP real y aprobación de objetivos RTO/RPO | En CI el respaldo real, la restauración en otra instancia y la medición RTO/RPO se ejecutan con datos sintéticos sobre dos instancias LocalDB privadas (`scripts/test-backup-drill.ps1`); el equipo del gimnasio, su volumen de datos, su disco y su buzón no existen en el runner. | Ensayo del piloto en el puesto Windows (`Docs/OPERATIONS.md`, sección 2.1.1). |',
             '| Captura óptica, enrolamiento de 4 tomas, desconexión USB (`DP_DEVICE_FAILURE`) y runtime DigitalPersona RTE | Requieren hardware físico DigitalPersona U.are.U 4500 (`VID_05BA&PID_000A`) y drivers propietarios del fabricante. En CI Fase 3 valida únicamente seams y mocks en memoria. | Puesto de recepción con lector físico (`Docs/DEPLOYMENT.md`, `Docs/TROUBLESHOOTING.md`). |',
             '',

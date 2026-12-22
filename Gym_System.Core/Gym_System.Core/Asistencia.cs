@@ -619,7 +619,7 @@ namespace Gym_System.Core
         /// <summary>Seam de pruebas: se invoca justo después de escribir en la transacción y antes de entrar al bloqueo de confirmación.</summary>
         internal Action AntesDeValidacionFinal { get; set; }
 
-        /// <summary>Seam de pruebas: se invoca dentro del bloqueo local de sesión justo antes de <c>tx.Commit()</c>.</summary>
+        /// <summary>Seam de pruebas: se invoca dentro del bloqueo de confirmación de sesión justo antes de <c>tx.Commit()</c>.</summary>
         internal Action AntesDeConfirmarEnBloqueo { get; set; }
 
         /// <summary>Seam de pruebas: notifica cada interbloqueo SQL (1205) antes del reintento.</summary>
@@ -705,9 +705,13 @@ namespace Gym_System.Core
                         // Orden canónico de bloqueo en todo el sistema: Operadores -> SesionesOperador -> Miembros -> Asistencias.
                         // Así asistencia en vivo, contingencia (Core o SQL directo), cobros y administración de operadores
                         // bloquean siempre en el mismo orden sin producir interbloqueo (1205).
-                        if (!esContingencia && solicitud.VerificarSesionContinua)
+                        if (solicitud.VerificarSesionContinua)
                         {
                             Autorizacion.ExigirSesionContinuaVigente(solicitud.Operador, solicitud.GeneracionSesion, permiso, revertirSeguro);
+                        }
+
+                        if (!esContingencia && solicitud.VerificarSesionContinua)
+                        {
                             Autorizacion.VerificarSesionServidorEnTransaccion(
                                 conn,
                                 tx,
@@ -739,7 +743,7 @@ namespace Gym_System.Core
                             ? RegistrarContingencia(conn, tx, solicitud, datos, ahoraUtc)
                             : RegistrarEnVivo(conn, tx, solicitud, datos, ahoraServidorLocal, ahoraUtc);
 
-                        if (!esContingencia && solicitud.VerificarSesionContinua)
+                        if (solicitud.VerificarSesionContinua)
                         {
                             AntesDeValidacionFinal?.Invoke();
                             Autorizacion.ConfirmarConSesionContinuaVigente(
@@ -1599,7 +1603,8 @@ namespace Gym_System.Core
                 FechaUtcDeclarada = declaradaUtc,
                 InicioCaidaUtc = inicioUtc,
                 FinCaidaUtc = finUtc,
-                GeneracionSesion = generacionSesion
+                GeneracionSesion = generacionSesion,
+                VerificarSesionContinua = true
             });
         }
 

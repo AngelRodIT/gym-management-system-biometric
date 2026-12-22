@@ -39,6 +39,10 @@ namespace Gym_System.Core
         private static readonly TimeSpan AntiguedadMaximaPendiente = TimeSpan.FromHours(12);
 
         private static readonly object _sync = new object();
+        // Se mantiene desde la comprobación final hasta que termina el COMMIT. Solo lo toman la confirmación y lo que cierra,
+        // inicia o cambia el rol de la sesión; leer la sesión o registrar actividad usa únicamente _sync, que nunca espera a SQL.
+        // Orden fijo: _syncConfirmacion -> _sync (nunca al revés).
+        private static readonly object _syncConfirmacion = new object();
         private static readonly object _syncPendientes = new object();
         private static OperadorAutenticado _actual;
         private static long _generacionSesion;
@@ -181,6 +185,7 @@ namespace Gym_System.Core
             }
 
             DateTime marca = ahoraUtc ?? ObtenerAhoraUtc();
+            lock (_syncConfirmacion)
             lock (_sync)
             {
                 // Solo una reemisión de la MISMA sesión (p. ej. tras cambiar la clave propia) conserva el tope absoluto;
@@ -206,6 +211,7 @@ namespace Gym_System.Core
         internal static OperadorAutenticado ActualizarRolEnSesion(string nuevoRol)
         {
             OperadorAutenticado actualizado = null;
+            lock (_syncConfirmacion)
             lock (_sync)
             {
                 if (_actual == null)
@@ -355,10 +361,12 @@ namespace Gym_System.Core
         }
 
         /// <summary>
-        /// Mantiene el bloqueo de sesión local (_sync) durante la comprobación final y la confirmación
+        /// Mantiene el bloqueo de confirmación (_syncConfirmacion) durante la comprobación final y la confirmación
         /// (<paramref name="confirmar"/>, p. ej. <c>tx.Commit()</c>) para eliminar la ventana de carrera
-        /// entre <see cref="Cerrar"/> y el COMMIT (#47/#68).
-        /// Nunca invoca revocación SQL ni eventos UI dentro de _sync: si la sesión dejó de ser válida, libera
+        /// entre <see cref="Cerrar"/> y el COMMIT (#47/#68). El COMMIT se ejecuta sin _sync: si SQL se corta y tarda en
+        /// agotar su tiempo de espera, la UI puede seguir leyendo la sesión y registrando actividad; solo esperan
+        /// <see cref="Cerrar"/>, <see cref="Iniciar"/> y el cambio de rol (como máximo el Connect Timeout de la cadena).
+        /// Nunca invoca revocación SQL ni eventos UI dentro del bloqueo: si la sesión dejó de ser válida, libera
         /// el bloqueo y devuelve el motivo para que el llamador revierta la transacción SQL ANTES de cerrar/auditar.
         /// </summary>
         internal static EstadoConfirmacionSesion EjecutarConfirmacionSiSesionVigente(
@@ -374,25 +382,29 @@ namespace Gym_System.Core
                 throw new ArgumentNullException(nameof(confirmar));
             }
 
-            DateTime referencia = ObtenerAhoraUtc();
-            lock (_sync)
+            lock (_syncConfirmacion)
             {
-                actual = _actual;
-                motivoCierre = _motivoFinSesion ?? _ultimoMotivoCierre;
-                if (_actual == null || esperado == null || generacionEsperada <= 0 || _generacionSesion != generacionEsperada || _actual.Id != esperado.Id)
+                // La hora se toma tras esperar a otra confirmación en curso, para no evaluar la inactividad con un valor atrasado.
+                DateTime referencia = ObtenerAhoraUtc();
+                lock (_sync)
                 {
-                    return EstadoConfirmacionSesion.SesionCerradaOCambiada;
-                }
-
-                if (SesionFinalizadaEnBloqueo(referencia, TiempoInactividadPorDefecto))
-                {
+                    actual = _actual;
                     motivoCierre = _motivoFinSesion ?? _ultimoMotivoCierre;
-                    return EstadoConfirmacionSesion.SesionInactiva;
-                }
+                    if (_actual == null || esperado == null || generacionEsperada <= 0 || _generacionSesion != generacionEsperada || _actual.Id != esperado.Id)
+                    {
+                        return EstadoConfirmacionSesion.SesionCerradaOCambiada;
+                    }
 
-                if (validarPermiso != null && !validarPermiso(_actual))
-                {
-                    return EstadoConfirmacionSesion.PermisoDenegado;
+                    if (SesionFinalizadaEnBloqueo(referencia, TiempoInactividadPorDefecto))
+                    {
+                        motivoCierre = _motivoFinSesion ?? _ultimoMotivoCierre;
+                        return EstadoConfirmacionSesion.SesionInactiva;
+                    }
+
+                    if (validarPermiso != null && !validarPermiso(_actual))
+                    {
+                        return EstadoConfirmacionSesion.PermisoDenegado;
+                    }
                 }
 
                 confirmar();
@@ -417,6 +429,8 @@ namespace Gym_System.Core
         {
             byte[] tokenServidor = null;
             TimeSpan timeout;
+            // Espera a un COMMIT en curso: la sesión no puede cerrarse entre la comprobación final y la confirmación.
+            lock (_syncConfirmacion)
             lock (_sync)
             {
                 bool habiaSesion = _actual != null;
