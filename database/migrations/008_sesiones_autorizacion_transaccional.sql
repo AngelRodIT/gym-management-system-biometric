@@ -171,6 +171,70 @@ BEGIN
     SET @ClaveHash = @OpHash;
 END';
 
+    -- 2b. Verificación de sesión vigente en la transacción de asistencia en vivo (#68):
+    -- rl_GymAppRuntime tiene EXECUTE; no expone credenciales ni datos de cuenta, bloquea operador -> sesión
+    -- (UPDLOCK, HOLDLOCK) y con @Renovar = 0 (huella) no desliza ExpiraUtc ni UltimaActividadUtc.
+    EXEC sp_executesql N'CREATE OR ALTER PROCEDURE dbo.usp_SesionOperador_VerificarVigente
+    @TokenSesion VARBINARY(32),
+    @Renovar BIT = 0
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    IF @@TRANCOUNT = 0
+    BEGIN
+        THROW 50077, N''La verificación de la sesión de operador debe ejecutarse dentro de la transacción de la operación.'', 1;
+    END;
+
+    DECLARE @Ahora DATETIME2(3) = SYSUTCDATETIME();
+    DECLARE @TokenHash VARBINARY(32), @Candidato BIGINT, @Activo BIT, @ReqCambio BIT, @Absoluta DATETIME2(3);
+    DECLARE @OpId BIGINT, @Sid BIGINT;
+
+    IF @TokenSesion IS NOT NULL AND DATALENGTH(@TokenSesion) = 32
+    BEGIN
+        SET @TokenHash = HASHBYTES(''SHA2_256'', @TokenSesion);
+        SELECT @Candidato = OperadorId FROM dbo.SesionesOperador WHERE TokenHash = @TokenHash;
+    END;
+
+    IF @Candidato IS NOT NULL
+    BEGIN
+        SELECT
+            @OpId = id,
+            @Activo = activo,
+            @ReqCambio = requiereCambioClave
+        FROM dbo.Operadores WITH (UPDLOCK, HOLDLOCK)
+        WHERE id = @Candidato;
+
+        SELECT @Sid = id, @Absoluta = ExpiracionAbsolutaUtc
+        FROM dbo.SesionesOperador WITH (UPDLOCK, HOLDLOCK)
+        WHERE TokenHash = @TokenHash
+          AND OperadorId = @Candidato
+          AND CerradaUtc IS NULL
+          AND ExpiraUtc > @Ahora
+          AND ExpiracionAbsolutaUtc > @Ahora;
+    END;
+
+    IF @Sid IS NULL OR @OpId IS NULL OR ISNULL(@Activo, 0) = 0
+    BEGIN
+        THROW 50097, N''La sesión del operador ya no es válida en el servidor (cerrada, caducada o cuenta inactiva).'', 1;
+    END;
+
+    IF @ReqCambio = 1
+    BEGIN
+        THROW 50078, N''Debes cambiar tu contraseña antes de ejecutar operaciones en el servidor.'', 1;
+    END;
+
+    IF ISNULL(@Renovar, 0) = 1
+    BEGIN
+        UPDATE dbo.SesionesOperador
+        SET UltimaActividadUtc = @Ahora,
+            ExpiraUtc = CASE WHEN DATEADD(MINUTE, 12, @Ahora) < @Absoluta THEN DATEADD(MINUTE, 12, @Ahora) ELSE @Absoluta END
+        WHERE id = @Sid;
+    END;
+END';
+
     -- 3. Parámetros de derivación: la sal ficticia usa las iteraciones de la mayoría de las cuentas activas
     EXEC sp_executesql N'CREATE OR ALTER PROCEDURE dbo.usp_Operador_ObtenerParametrosClave
     @Usuario NVARCHAR(50),
@@ -957,6 +1021,7 @@ END';
         EXEC sp_executesql N'
             DENY SELECT, INSERT, UPDATE, DELETE ON dbo.AuditoriaLoginRechazado TO [rl_GymAppRuntime];
             DENY EXECUTE ON dbo.usp_SesionOperador_ValidarEnTransaccion TO [rl_GymAppRuntime];
+            GRANT EXECUTE ON dbo.usp_SesionOperador_VerificarVigente TO [rl_GymAppRuntime];
             GRANT EXECUTE ON dbo.usp_Operador_ObtenerParametrosClave TO [rl_GymAppRuntime];
             GRANT EXECUTE ON dbo.usp_SesionOperador_Abrir TO [rl_GymAppRuntime];
             GRANT EXECUTE ON dbo.usp_Operador_Crear TO [rl_GymAppRuntime];
@@ -970,8 +1035,9 @@ END';
     -- 8. Verificación final
     IF OBJECT_ID(N'dbo.AuditoriaLoginRechazado', N'U') IS NULL
         OR OBJECT_ID(N'dbo.usp_SesionOperador_ValidarEnTransaccion', N'P') IS NULL
+        OR OBJECT_ID(N'dbo.usp_SesionOperador_VerificarVigente', N'P') IS NULL
     BEGIN
-        THROW 50070, N'ERROR: La migración 008 no dejó dbo.AuditoriaLoginRechazado ni dbo.usp_SesionOperador_ValidarEnTransaccion. Se revierte la transacción.', 1;
+        THROW 50070, N'ERROR: La migración 008 no dejó dbo.AuditoriaLoginRechazado ni los procedimientos de validación de sesión. Se revierte la transacción.', 1;
     END;
 
     COMMIT TRANSACTION;

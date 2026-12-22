@@ -6,8 +6,8 @@
         Width="420"
         ResizeMode="NoResize"
         WindowStartupLocation="CenterOwner"
-        Background="#F3F4F6">
-    <Border Margin="16" Background="White" CornerRadius="12" BorderBrush="#D1D5DB" BorderThickness="1" Padding="20">
+        Background="{DynamicResource WindowBg}" Foreground="{DynamicResource Ink}">
+    <Border Margin="16" Background="{DynamicResource CardBg}" CornerRadius="12" BorderBrush="{DynamicResource CardBorder}" BorderThickness="1" Padding="20">
         <Grid>
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto"/>
@@ -24,35 +24,35 @@
                        Text="Actualizar contraseña de operador"
                        FontSize="16"
                        FontWeight="Bold"
-                       Foreground="#1F2937"
+                       Foreground="{DynamicResource Ink}"
                        Margin="0,0,0,6"/>
 
             <TextBlock x:Name="txtIndicacion"
                        Grid.Row="1"
                        Text="Mínimo 8 caracteres. Nunca compartas tu contraseña."
                        FontSize="12"
-                       Foreground="#4B5563"
+                       Foreground="{DynamicResource Ink2}"
                        TextWrapping="Wrap"
                        Margin="0,0,0,12"/>
 
             <StackPanel Grid.Row="2" Margin="0,0,0,10">
-                <TextBlock Text="Contraseña actual" FontWeight="SemiBold" Foreground="#1F2937" Margin="0,0,0,4"/>
+                <TextBlock Text="Contraseña actual" FontWeight="SemiBold" Foreground="{DynamicResource Ink}" Margin="0,0,0,4"/>
                 <PasswordBox x:Name="pwdActual" Height="32" Padding="8,5" MaxLength="128"/>
             </StackPanel>
 
             <StackPanel Grid.Row="3" Margin="0,0,0,10">
-                <TextBlock Text="Nueva contraseña" FontWeight="SemiBold" Foreground="#1F2937" Margin="0,0,0,4"/>
+                <TextBlock Text="Nueva contraseña" FontWeight="SemiBold" Foreground="{DynamicResource Ink}" Margin="0,0,0,4"/>
                 <PasswordBox x:Name="pwdNueva" Height="32" Padding="8,5" MaxLength="128"/>
             </StackPanel>
 
             <StackPanel Grid.Row="4" Margin="0,0,0,10">
-                <TextBlock Text="Confirmar nueva contraseña" FontWeight="SemiBold" Foreground="#1F2937" Margin="0,0,0,4"/>
+                <TextBlock Text="Confirmar nueva contraseña" FontWeight="SemiBold" Foreground="{DynamicResource Ink}" Margin="0,0,0,4"/>
                 <PasswordBox x:Name="pwdConfirmar" Height="32" Padding="8,5" MaxLength="128"/>
             </StackPanel>
 
             <TextBlock x:Name="txtError"
                        Grid.Row="5"
-                       Foreground="#B91C1C"
+                       Foreground="{DynamicResource Bad}"
                        FontSize="12"
                        TextWrapping="Wrap"
                        Visibility="Collapsed"/>
@@ -62,16 +62,16 @@
                         Width="90"
                         Height="32"
                         Margin="0,0,8,0"
-                        Background="#E5E7EB"
-                        Foreground="#1F2937"
+                        Background="{DynamicResource Soft}"
+                        Foreground="{DynamicResource Ink}"
                         BorderThickness="0"
                         Cursor="Hand"
                         Click="btnCancelar_Click"/>
                 <Button Content="Guardar"
                         Width="110"
                         Height="32"
-                        Background="#465C2E"
-                        Foreground="White"
+                        Background="{DynamicResource Brand}"
+                        Foreground="{DynamicResource OnBrand}"
                         FontWeight="SemiBold"
                         BorderThickness="0"
                         Cursor="Hand"

@@ -169,7 +169,7 @@ BEGIN TRY
         ';
     END;
 
-    -- Migración 008 (#47): detalle forense de logins rechazados solo para el DBA; validación de sesión solo interna.
+    -- Migración 008 (#47/#68): detalle forense de logins rechazados solo para el DBA; validación interna denegada y verificación de vigencia en transacción permitida.
     IF OBJECT_ID(N'dbo.AuditoriaLoginRechazado', N'U') IS NOT NULL
     BEGIN
         EXEC sp_executesql N'DENY SELECT, INSERT, UPDATE, DELETE ON dbo.AuditoriaLoginRechazado TO [rl_GymAppRuntime];';
@@ -177,6 +177,10 @@ BEGIN TRY
     IF OBJECT_ID(N'dbo.usp_SesionOperador_ValidarEnTransaccion', N'P') IS NOT NULL
     BEGIN
         EXEC sp_executesql N'DENY EXECUTE ON dbo.usp_SesionOperador_ValidarEnTransaccion TO [rl_GymAppRuntime];';
+    END;
+    IF OBJECT_ID(N'dbo.usp_SesionOperador_VerificarVigente', N'P') IS NOT NULL
+    BEGIN
+        EXEC sp_executesql N'GRANT EXECUTE ON dbo.usp_SesionOperador_VerificarVigente TO [rl_GymAppRuntime];';
     END;
 
     -- dbo.Operadores: prohibida toda lectura directa (usuarios, roles, estados y credenciales) y toda escritura directa.

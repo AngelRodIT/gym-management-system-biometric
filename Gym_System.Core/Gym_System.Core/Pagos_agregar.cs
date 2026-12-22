@@ -57,4 +57,39 @@ namespace Gym_System.Core
             }
         }
     }
+
+    /// <summary>Pago del periodo con el nombre del socio, para la lista de la pantalla de Pagos.</summary>
+    public class PagoPeriodo
+    {
+        public long IdPago { get; set; }
+        public long IdMembresia { get; set; }
+        public string NombreSocio { get; set; }
+        public string NombreMembresia { get; set; }
+        public decimal Monto { get; set; }
+        public DateTime Fecha { get; set; }
+    }
+
+    /// <summary>Movimiento reciente de caja: un pago de membresía o una visita (pase de día).</summary>
+    public class ActividadReciente
+    {
+        public bool EsVisita { get; set; }
+        public string Titulo { get; set; }
+        public string Detalle { get; set; }
+        public decimal Monto { get; set; }
+        public DateTime Fecha { get; set; }
+
+        public string FechaTexto
+        {
+            get
+            {
+                DateTime hoy = DateTime.Today;
+                string hora = Fecha.ToString("H:mm");
+                if (Fecha.Date == hoy)
+                    return "Hoy " + hora;
+                if (Fecha.Date == hoy.AddDays(-1))
+                    return "Ayer " + hora;
+                return Fecha.ToString("dd/MM/yyyy") + " " + hora;
+            }
+        }
+    }
 }

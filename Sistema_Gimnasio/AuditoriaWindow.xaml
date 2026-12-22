@@ -5,7 +5,7 @@
         Height="680"
         Width="1060"
         WindowStartupLocation="CenterOwner"
-        Background="#F3F4F6">
+        Background="{DynamicResource WindowBg}" Foreground="{DynamicResource Ink}">
     <Grid Margin="16">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
@@ -15,21 +15,21 @@
             <RowDefinition Height="*"/>
         </Grid.RowDefinitions>
 
-        <Border Grid.Row="0" Background="#465C2E" CornerRadius="10" Padding="16,12" Margin="0,0,0,10">
+        <Border Grid.Row="0" Background="{DynamicResource CardBg}" BorderBrush="{DynamicResource CardBorder}" BorderThickness="1" CornerRadius="14" Padding="16,12" Margin="0,0,0,10">
             <StackPanel>
                 <TextBlock Text="Auditoría de operaciones"
-                           Foreground="White"
+                           Foreground="{DynamicResource Ink}"
                            FontSize="19"
                            FontWeight="Bold"/>
                 <TextBlock Text="Registra quién, cuándo y qué operación se ejecutó (cobros, planes, excepciones de acceso y cuentas). Sin huellas biométricas ni borrado automático."
-                           Foreground="#E5E7EB"
+                           Foreground="{DynamicResource Muted}"
                            FontSize="12"
                            Margin="0,2,0,0"/>
             </StackPanel>
         </Border>
 
         <!-- Filtros -->
-        <Border Grid.Row="1" Background="White" CornerRadius="8" BorderBrush="#D1D5DB" BorderThickness="1" Padding="12" Margin="0,0,0,10">
+        <Border Grid.Row="1" Background="{DynamicResource CardBg}" CornerRadius="14" BorderBrush="{DynamicResource CardBorder}" BorderThickness="1" Padding="12" Margin="0,0,0,10">
             <WrapPanel VerticalAlignment="Center">
                 <TextBlock Text="Categoría:" VerticalAlignment="Center" Margin="0,0,6,0" FontWeight="SemiBold"/>
                 <ComboBox x:Name="cmbCategoria" Width="140" Height="28" Margin="0,0,14,0" SelectedIndex="0">
@@ -54,8 +54,8 @@
                 <Button x:Name="btnConsultar"
                         Content="Consultar"
                         Padding="14,5"
-                        Background="#465C2E"
-                        Foreground="White"
+                        Background="{DynamicResource Brand}"
+                        Foreground="{DynamicResource OnBrand}"
                         FontWeight="SemiBold"
                         BorderThickness="0"
                         Cursor="Hand"
@@ -64,8 +64,8 @@
         </Border>
 
         <!-- Eventos de auditoría -->
-        <Border Grid.Row="2" Background="White" CornerRadius="8" BorderBrush="#D1D5DB" BorderThickness="1" Padding="10" Margin="0,0,0,10">
-            <DataGrid x:Name="dgEventos"
+        <Border Grid.Row="2" Background="{DynamicResource CardBg}" CornerRadius="14" BorderBrush="{DynamicResource CardBorder}" BorderThickness="1" Padding="10" Margin="0,0,0,10">
+            <DataGrid x:Name="dgEventos" Style="{StaticResource RecordsTable}" RowHeight="38"
                       AutoGenerateColumns="False"
                       IsReadOnly="True"
                       CanUserAddRows="False"
@@ -92,22 +92,22 @@
                        Text="Resumen trimestral (retención sin borrado automático — archivado/revisión)"
                        FontSize="14"
                        FontWeight="SemiBold"
-                       Foreground="#1F2937"
+                       Foreground="{DynamicResource Ink}"
                        VerticalAlignment="Center"/>
             <Button x:Name="btnArchivarTrimestre"
                     DockPanel.Dock="Right"
                     Content="Marcar trimestre seleccionado como archivado/revisado"
                     Padding="12,5"
-                    Background="#1575D7"
-                    Foreground="White"
+                    Background="{DynamicResource Brand}"
+                    Foreground="{DynamicResource OnBrand}"
                     FontWeight="SemiBold"
                     BorderThickness="0"
                     Cursor="Hand"
                     Click="btnArchivarTrimestre_Click"/>
         </DockPanel>
 
-        <Border Grid.Row="4" Background="White" CornerRadius="8" BorderBrush="#D1D5DB" BorderThickness="1" Padding="10">
-            <DataGrid x:Name="dgTrimestres"
+        <Border Grid.Row="4" Background="{DynamicResource CardBg}" CornerRadius="14" BorderBrush="{DynamicResource CardBorder}" BorderThickness="1" Padding="10">
+            <DataGrid x:Name="dgTrimestres" Style="{StaticResource RecordsTable}" RowHeight="38"
                       AutoGenerateColumns="False"
                       IsReadOnly="True"
                       SelectionMode="Single"

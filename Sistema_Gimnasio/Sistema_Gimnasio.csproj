@@ -229,9 +229,24 @@
     <Compile Include="SistemaAcceso.xaml.cs">
       <DependentUpon>SistemaAcceso.xaml</DependentUpon>
     </Compile>
+    <Compile Include="SistemaAcceso.Panel.cs">
+      <DependentUpon>SistemaAcceso.xaml</DependentUpon>
+    </Compile>
     <Compile Include="VisitasView.xaml.cs">
       <DependentUpon>VisitasView.xaml</DependentUpon>
     </Compile>
+    <Page Include="Temas\Oscuro.xaml">
+      <Generator>MSBuild:Compile</Generator>
+      <SubType>Designer</SubType>
+    </Page>
+    <Page Include="Temas\Claro.xaml">
+      <Generator>MSBuild:Compile</Generator>
+      <SubType>Designer</SubType>
+    </Page>
+    <Page Include="Temas\Estilos.xaml">
+      <Generator>MSBuild:Compile</Generator>
+      <SubType>Designer</SubType>
+    </Page>
     <Page Include="InicioView.xaml">
       <SubType>Designer</SubType>
       <Generator>MSBuild:Compile</Generator>
@@ -240,6 +255,8 @@
       <Generator>MSBuild:Compile</Generator>
       <SubType>Designer</SubType>
     </Page>
+    <Compile Include="ConvertidorMayusculas.cs" />
+    <Compile Include="VigenciaVista.cs" />
     <Compile Include="DesglosePlan.cs" />
     <Compile Include="DisenoMiembro.cs" />
     <Compile Include="FiltroTabla.cs" />
@@ -344,6 +361,9 @@
       <DependentUpon>MiembrosView.xaml</DependentUpon>
     </Compile>
     <Compile Include="PagoButWindow.xaml.cs">
+      <DependentUpon>PagoButWindow.xaml</DependentUpon>
+    </Compile>
+    <Compile Include="PagoButWindow.Tactil.cs">
       <DependentUpon>PagoButWindow.xaml</DependentUpon>
     </Compile>
     <Compile Include="PagosView.xaml.cs">

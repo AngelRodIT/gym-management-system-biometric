@@ -5,6 +5,7 @@ using System.Data;
 using System.Data.SqlClient;
 using System.Globalization;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace Gym_System.Core
 {
@@ -567,6 +568,10 @@ namespace Gym_System.Core
         public DateTime? FechaUtcDeclarada { get; set; }
         public DateTime? InicioCaidaUtc { get; set; }
         public DateTime? FinCaidaUtc { get; set; }
+
+        /// <summary>Generación de la sesión que autorizó la solicitud, para revalidar antes de escribir/confirmar (#68).</summary>
+        public long GeneracionSesion { get; set; }
+        public bool VerificarSesionContinua { get; set; }
     }
 
     internal interface IRepositorioAsistencia
@@ -584,11 +589,32 @@ namespace Gym_System.Core
     /// </summary>
     internal sealed class Asistencia_conexion : IRepositorioAsistencia
     {
+        /// <summary>
+        /// Ventana de deduplicación de rechazos por huella: el mismo socio con el mismo motivo (EstadoDecisionAcceso)
+        /// dentro de estos segundos deja un solo registro en dbo.AuditoriaOperaciones.
+        /// </summary>
+        internal const int VentanaRechazoHuellaSegundos = 60;
+
+        /// <summary>Tope de ConnectTimeout y de CommandTimeout (segundos) de la escritura en segundo plano del rechazo por huella.</summary>
+        internal const int TimeoutRechazoHuellaSegundos = 3;
+
         private const int MaxReintentosInterbloqueo = 3;
         private const int SqlErrorInterbloqueo = 1205;
 
         private readonly string connectionString;
         private readonly Action<SqlConnection> alAbrirConexion;
+        private Action<Action> planificadorRechazoHuella = tarea => Task.Run(tarea);
+
+        /// <summary>
+        /// Seam de pruebas: cómo se lanza la escritura del rechazo por huella. Por defecto va al grupo de hilos
+        /// (<c>Task.Run</c>) y <c>RegistrarPorHuella</c> no la espera. Una prueba puede retener la tarea para comprobar que
+        /// la decisión ya volvió sin fila, o ejecutarla en línea para esperar de forma determinista. Null restablece el valor por defecto.
+        /// </summary>
+        internal Action<Action> PlanificadorRechazoHuella
+        {
+            get { return planificadorRechazoHuella; }
+            set { planificadorRechazoHuella = value ?? (tarea => Task.Run(tarea)); }
+        }
 
         public Asistencia_conexion()
         {
@@ -648,11 +674,18 @@ namespace Gym_System.Core
         private ResultadoAcceso EvaluarYRegistrarUnaVez(SolicitudAsistencia solicitud)
         {
             bool esContingencia = string.Equals(solicitud.Origen, OrigenAsistencia.Contingencia, StringComparison.Ordinal);
+            bool esManual = string.Equals(solicitud.Origen, OrigenAsistencia.Manual, StringComparison.Ordinal);
+            PermisoOperacion permiso = esContingencia
+                ? PermisoOperacion.CargarAsistenciaContingencia
+                : (esManual ? PermisoOperacion.RegistrarAsistenciaManual : PermisoOperacion.OperarAcceso);
 
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
                 conn.Open();
                 alAbrirConexion?.Invoke(conn);
+
+                ResultadoAcceso resultadoConfirmado = null;
+                DateTime ahoraUtcConfirmado = DateTime.UtcNow;
 
                 using (SqlTransaction tx = conn.BeginTransaction(IsolationLevel.ReadCommitted))
                 {
@@ -662,20 +695,39 @@ namespace Gym_System.Core
                         DateTime ahoraUtc;
                         DatosSocioAcceso datos = LeerSocioBloqueado(conn, tx, solicitud.IdMiembro, out ahoraServidorLocal, out ahoraUtc);
 
+                        if (!esContingencia && solicitud.VerificarSesionContinua)
+                        {
+                            Autorizacion.ExigirSesionContinuaVigente(solicitud.Operador, solicitud.GeneracionSesion, permiso);
+                            VerificarSesionServidorEnTransaccion(conn, tx, solicitud.Operador, renovarEnServidor: esManual);
+                        }
+
                         ResultadoAcceso resultado = esContingencia
                             ? RegistrarContingencia(conn, tx, solicitud, datos, ahoraUtc)
                             : RegistrarEnVivo(conn, tx, solicitud, datos, ahoraServidorLocal, ahoraUtc);
 
+                        if (!esContingencia && solicitud.VerificarSesionContinua)
+                        {
+                            Autorizacion.ExigirSesionContinuaVigente(solicitud.Operador, solicitud.GeneracionSesion, permiso);
+                        }
+
                         tx.Commit();
-                        return resultado;
+                        resultadoConfirmado = resultado;
+                        ahoraUtcConfirmado = ahoraUtc;
                     }
                     catch (SqlException ex) when (ex.Number == 50097 || ex.Number == 50078)
                     {
-                        // El servidor no reconoce una sesión de administrador vigente para este puesto.
+                        // El servidor no reconoce una sesión vigente (cerrada, revocada, cuenta inactiva o cambio de clave pendiente).
                         try { tx.Rollback(); } catch { }
+                        if (!esContingencia && ex.Number == 50097 && solicitud.VerificarSesionContinua)
+                        {
+                            Autorizacion.CerrarSiSigueMismaSesion(solicitud.Operador, solicitud.GeneracionSesion, SesionOperador.MotivoFinServidor);
+                        }
+
                         throw new AutorizacionException(
-                            ex.Message + " Cierra sesión y vuelve a entrar con una cuenta de administración.",
-                            PermisoOperacion.CargarAsistenciaContingencia,
+                            esContingencia
+                                ? ex.Message + " Cierra sesión y vuelve a entrar con una cuenta de administración."
+                                : (ex.Number == 50097 ? SesionOperador.MotivoFinServidor : ex.Message),
+                            permiso,
                             solicitud.Operador != null ? solicitud.Operador.Rol : string.Empty,
                             solicitud.Operador != null ? solicitud.Operador.Usuario : string.Empty);
                     }
@@ -691,6 +743,147 @@ namespace Gym_System.Core
                         throw;
                     }
                 }
+
+                // La decisión ya está confirmada: el rechazo se lanza en segundo plano y no se espera, así que el panel
+                // recibe el resultado sin depender de SQL. La escritura abre su propia conexión (la actual se cierra al salir).
+                RegistrarRechazoHuellaSeguro(solicitud, resultadoConfirmado, ahoraUtcConfirmado);
+                return resultadoConfirmado;
+            }
+        }
+
+        /// <summary>
+        /// Lanza en segundo plano el guardado del rechazo de un socio IDENTIFICADO por huella (Vencido, SinPlan o
+        /// PendienteInicio). Se llama después del commit y no espera la escritura: la decisión ya está tomada y no depende
+        /// de este paso; cualquier fallo se ignora (mismo criterio que los helpers *Seguro de Auditoria).
+        /// No guarda los NoIdentificado, NoEncontrado ni fallos del lector: no llegan aquí con un socio identificado y rechazado.
+        /// </summary>
+        private void RegistrarRechazoHuellaSeguro(SolicitudAsistencia solicitud, ResultadoAcceso resultado, DateTime ahoraUtc)
+        {
+            try
+            {
+                if (solicitud == null || resultado == null || resultado.Decision == null
+                    || !string.Equals(solicitud.Origen, OrigenAsistencia.Huella, StringComparison.Ordinal))
+                {
+                    return;
+                }
+
+                DecisionAcceso decision = resultado.Decision;
+                bool rechazoDeSocioIdentificado = !decision.PuedeAdmitir
+                    && (decision.Estado == EstadoDecisionAcceso.Vencido
+                        || decision.Estado == EstadoDecisionAcceso.SinPlan
+                        || decision.Estado == EstadoDecisionAcceso.PendienteInicio);
+                if (!rechazoDeSocioIdentificado)
+                {
+                    return;
+                }
+
+                EventoAuditoria evento = Auditoria.ConstruirEvento(
+                    CategoriaAuditoria.Acceso,
+                    OperacionAuditoria.AccesoRechazoHuella,
+                    entidad: "Socio",
+                    entidadId: solicitud.IdMiembro,
+                    motivo: decision.Estado.ToString(),
+                    detalle: "SocioId=" + solicitud.IdMiembro.ToString(CultureInfo.InvariantCulture) +
+                             "; Decision=" + decision.Estado +
+                             "; Resultado=NO_ADMITIDO",
+                    resultado: ResultadoAuditoria.Denegado,
+                    fechaUtc: DateTime.SpecifyKind(ahoraUtc, DateTimeKind.Utc),
+                    operadorExplicito: solicitud.Operador);
+
+                // El evento se construye aquí, en el hilo de la solicitud (operador de la sesión); la escritura no toca la UI.
+                PlanificadorRechazoHuella(() => GuardarRechazoHuellaEnSegundoPlano(evento));
+            }
+            catch
+            {
+                // La decisión de acceso ya está tomada y no depende de este registro: un fallo al lanzarlo se ignora.
+            }
+        }
+
+        /// <summary>
+        /// Escritura del rechazo con conexión propia (ConnectTimeout y CommandTimeout acotados a 3 s) y la misma identidad
+        /// (alAbrirConexion). Conserva la deduplicación entre puestos: un solo INSERT ... WHERE NOT EXISTS con UPDLOCK/HOLDLOCK.
+        /// Nunca lanza ni toca la UI: un fallo solo se registra en el rastro de depuración.
+        /// </summary>
+        private void GuardarRechazoHuellaEnSegundoPlano(EventoAuditoria evento)
+        {
+            try
+            {
+                using (SqlConnection conn = AbrirConexionAcotada(TimeoutRechazoHuellaSegundos))
+                {
+                    Auditoria_conexion.InsertarRechazoHuellaSiNoHayReciente(conn, evento, VentanaRechazoHuellaSegundos);
+                }
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine("Rechazo por huella no guardado: " + ex.GetType().Name);
+            }
+        }
+
+        private SqlConnection AbrirConexionAcotada(int connectTimeoutSegundos)
+        {
+            string cs = connectionString;
+            try
+            {
+                SqlConnectionStringBuilder builder = new SqlConnectionStringBuilder(connectionString);
+                if (builder.ConnectTimeout == 0 || builder.ConnectTimeout > connectTimeoutSegundos)
+                {
+                    builder.ConnectTimeout = connectTimeoutSegundos;
+                    cs = builder.ConnectionString;
+                }
+            }
+            catch
+            {
+                cs = connectionString;
+            }
+
+            SqlConnection conn = new SqlConnection(cs);
+            try
+            {
+                conn.Open();
+                alAbrirConexion?.Invoke(conn);
+                return conn;
+            }
+            catch
+            {
+                conn.Dispose();
+                throw;
+            }
+        }
+
+        private static void VerificarSesionServidorEnTransaccion(
+            SqlConnection conn,
+            SqlTransaction tx,
+            OperadorAutenticado operador,
+            bool renovarEnServidor)
+        {
+            if (operador == null || !operador.TieneSesionServidor)
+            {
+                return;
+            }
+
+            byte[] token = operador.TokenSesionServidor;
+            if (token == null || token.Length != 32)
+            {
+                return;
+            }
+
+            try
+            {
+                using (SqlCommand cmd = new SqlCommand("dbo.usp_SesionOperador_VerificarVigente", conn, tx))
+                {
+                    cmd.CommandType = CommandType.StoredProcedure;
+                    cmd.Parameters.Add("@TokenSesion", SqlDbType.VarBinary, 32).Value = token;
+                    cmd.Parameters.Add("@Renovar", SqlDbType.Bit).Value = renovarEnServidor;
+                    cmd.ExecuteNonQuery();
+                }
+            }
+            catch (SqlException ex) when (ex.Number == 2812)
+            {
+                // Base aún sin migración 008: la comprobación local ya verificó que la sesión sigue abierta.
+            }
+            finally
+            {
+                Array.Clear(token, 0, token.Length);
             }
         }
 
@@ -1280,8 +1473,9 @@ namespace Gym_System.Core
             ValidarIdMiembro(idMiembro);
 
             OperadorAutenticado operador;
+            long generacionSesion;
             ResultadoAcceso noDisponible;
-            if (!TryExigir(PermisoOperacion.OperarAcceso, "Registrar acceso por huella", idMiembro, OrigenAsistencia.Huella, out operador, out noDisponible))
+            if (!TryExigir(PermisoOperacion.OperarAcceso, "Registrar acceso por huella", idMiembro, OrigenAsistencia.Huella, out operador, out generacionSesion, out noDisponible, false))
             {
                 return noDisponible;
             }
@@ -1293,7 +1487,9 @@ namespace Gym_System.Core
                 Operador = operador,
                 Motivo = null,
                 VentanaSegundos = (int)_ventana.TotalSeconds,
-                ZonaHoraria = _zonaHoraria
+                ZonaHoraria = _zonaHoraria,
+                GeneracionSesion = generacionSesion,
+                VerificarSesionContinua = true
             });
         }
 
@@ -1306,8 +1502,9 @@ namespace Gym_System.Core
             ValidarIdMiembro(idMiembro);
 
             OperadorAutenticado operador;
+            long generacionSesion;
             ResultadoAcceso noDisponible;
-            if (!TryExigir(PermisoOperacion.RegistrarAsistenciaManual, "Registrar entrada manual", idMiembro, OrigenAsistencia.Manual, out operador, out noDisponible))
+            if (!TryExigir(PermisoOperacion.RegistrarAsistenciaManual, "Registrar entrada manual", idMiembro, OrigenAsistencia.Manual, out operador, out generacionSesion, out noDisponible))
             {
                 return noDisponible;
             }
@@ -1321,7 +1518,9 @@ namespace Gym_System.Core
                 Operador = operador,
                 Motivo = motivoLimpio,
                 VentanaSegundos = (int)_ventana.TotalSeconds,
-                ZonaHoraria = _zonaHoraria
+                ZonaHoraria = _zonaHoraria,
+                GeneracionSesion = generacionSesion,
+                VerificarSesionContinua = true
             });
         }
 
@@ -1351,8 +1550,9 @@ namespace Gym_System.Core
             ValidarIdMiembro(idMiembro);
 
             OperadorAutenticado operador;
+            long generacionSesion;
             ResultadoAcceso noDisponible;
-            if (!TryExigir(PermisoOperacion.CargarAsistenciaContingencia, "Cargar hoja de contingencia de asistencia", idMiembro, OrigenAsistencia.Contingencia, out operador, out noDisponible))
+            if (!TryExigir(PermisoOperacion.CargarAsistenciaContingencia, "Cargar hoja de contingencia de asistencia", idMiembro, OrigenAsistencia.Contingencia, out operador, out generacionSesion, out noDisponible))
             {
                 return noDisponible;
             }
@@ -1487,13 +1687,24 @@ namespace Gym_System.Core
             long idMiembro,
             string origen,
             out OperadorAutenticado operador,
-            out ResultadoAcceso noDisponible)
+            out long generacionSesion,
+            out ResultadoAcceso noDisponible,
+            bool renovarSesion = true)
         {
             operador = null;
+            generacionSesion = 0;
             noDisponible = null;
             try
             {
-                operador = Autorizacion.Exigir(permiso, contexto);
+                // La lectura del lector es automática: valida sesión y permiso sin contar como actividad del operador.
+                operador = renovarSesion
+                    ? Autorizacion.Exigir(permiso, contexto)
+                    : Autorizacion.ValidarSinRenovar(permiso, contexto);
+                generacionSesion = SesionOperador.ObtenerGeneracionSiCoincide(operador);
+                if (generacionSesion <= 0)
+                {
+                    Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, permiso);
+                }
                 return true;
             }
             catch (AutorizacionException)

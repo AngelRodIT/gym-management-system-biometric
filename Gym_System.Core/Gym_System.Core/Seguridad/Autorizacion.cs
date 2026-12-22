@@ -131,6 +131,59 @@ namespace Gym_System.Core
             return ValidarSesionVigenteYActiva(PermisoOperacion.OperarAcceso, contextoOperacion);
         }
 
+        /// <summary>
+        /// Igual que <see cref="Exigir"/> en cuanto a sesión, caducidad, revocación y permiso, pero NO cuenta como actividad
+        /// del operador (no llama a SesionOperador.RegistrarActividad). Para consultas automáticas (refrescos, lecturas del lector)
+        /// que no deben alargar la sesión: solo la interacción del operador renueva el temporizador de inactividad de 10 minutos.
+        /// <para>
+        /// Revocación: además de la caducidad local y el estado vivo del operador (baja o cambio de rol), comprueba en el servidor
+        /// que el token de sesión sigue vigente mediante <see cref="SesionOperador.VerificarVigenciaServidor"/>, con el mismo
+        /// intervalo de renovación que Exigir pero sin tocar el reloj de inactividad. Si el servidor ya no la reconoce
+        /// (restablecimiento de clave o cierre en otro puesto), se cierra la sesión y se lanza AutorizacionException con el motivo.
+        /// Así la huella y los refrescos detectan la revocación dentro del intervalo de renovación sin alargar la inactividad local.
+        /// </para>
+        /// </summary>
+        public static OperadorAutenticado ValidarSinRenovar(PermisoOperacion permiso, string contextoOperacion = null)
+        {
+            OperadorAutenticado actual = ValidarSesionVigenteYActiva(permiso, contextoOperacion);
+
+            if (!TienePermiso(actual.Rol, permiso))
+            {
+                Auditoria.RegistrarIntentoDenegadoSeguro(permiso, contextoOperacion, actual);
+
+                string descripcion = string.IsNullOrWhiteSpace(contextoOperacion)
+                    ? permiso.ToString()
+                    : contextoOperacion.Trim();
+                throw new AutorizacionException(
+                    "Permiso denegado para el rol \"" + actual.RolEtiqueta + "\" en la operación: " + descripcion + ".",
+                    permiso,
+                    actual.Rol,
+                    actual.Usuario);
+            }
+
+            if (!SesionOperador.VerificarVigenciaServidor())
+            {
+                CerrarSesionRevocadaEnServidor(actual, permiso);
+            }
+
+            return actual;
+        }
+
+        // Sesión que el servidor ya no reconoce (o que alcanzó el tope absoluto) detectada sin renovar: se audita, se cierra
+        // y se informa con el motivo; la app muestra el inicio de sesión (SesionCambiada).
+        private static void CerrarSesionRevocadaEnServidor(OperadorAutenticado actual, PermisoOperacion permiso)
+        {
+            string motivo = SesionOperador.MotivoFinSesion;
+            Auditoria.RegistrarBloqueoInactividadSeguro(actual, motivo);
+            SesionOperador.Cerrar();
+
+            throw new AutorizacionException(
+                motivo ?? "La sesión expiró tras 10 minutos de inactividad. Inicia sesión nuevamente.",
+                permiso,
+                actual.Rol,
+                actual.Usuario);
+        }
+
         public static OperadorAutenticado Exigir(PermisoOperacion permiso, string contextoOperacion = null)
         {
             OperadorAutenticado actual = ValidarSesionVigenteYActiva(permiso, contextoOperacion);
@@ -163,7 +216,7 @@ namespace Gym_System.Core
         private static void BloquearSesionYLanzar(OperadorAutenticado actual, PermisoOperacion permiso)
         {
             string motivoFin = SesionOperador.MotivoFinSesion;
-            Auditoria.RegistrarBloqueoInactividadSeguro(actual);
+            Auditoria.RegistrarBloqueoInactividadSeguro(actual, motivoFin);
             SesionOperador.Cerrar();
 
             throw new AutorizacionException(
@@ -171,6 +224,70 @@ namespace Gym_System.Core
                 permiso,
                 actual.Rol,
                 actual.Usuario);
+        }
+
+        /// <summary>
+        /// Comprueba en memoria (sin reiniciar la inactividad ni abrir otra conexión SQL) que la misma sesión
+        /// que autorizó una operación en curso sigue abierta, vigente y con el permiso requerido (#68).
+        /// Si la sesión ya venció por inactividad o tope absoluto, la cierra de forma atómica y lanza AutorizacionException.
+        /// </summary>
+        internal static void ExigirSesionContinuaVigente(
+            OperadorAutenticado operadorEsperado,
+            long generacionEsperada,
+            PermisoOperacion permiso)
+        {
+            OperadorAutenticado actual;
+            bool estaInactiva;
+            string motivoCierre;
+            bool mismaSesion = SesionOperador.EsSesionActual(
+                operadorEsperado,
+                generacionEsperada,
+                out actual,
+                out estaInactiva,
+                out motivoCierre);
+
+            if (!mismaSesion)
+            {
+                string rol = operadorEsperado != null ? operadorEsperado.Rol : string.Empty;
+                string usuario = operadorEsperado != null ? operadorEsperado.Usuario : string.Empty;
+                throw new AutorizacionException(
+                    !string.IsNullOrWhiteSpace(motivoCierre)
+                        ? motivoCierre
+                        : "La sesión se cerró antes de completar la operación. Inicia sesión nuevamente.",
+                    permiso,
+                    rol,
+                    usuario);
+            }
+
+            if (estaInactiva)
+            {
+                CerrarSiSigueMismaSesion(actual, generacionEsperada, motivoCierre);
+                throw new AutorizacionException(
+                    motivoCierre ?? MensajeInactividad,
+                    permiso,
+                    actual.Rol,
+                    actual.Usuario);
+            }
+
+            if (!TienePermiso(actual.Rol, permiso))
+            {
+                throw new AutorizacionException(
+                    "Permiso denegado para el rol \"" + actual.RolEtiqueta + "\" al confirmar la operación.",
+                    permiso,
+                    actual.Rol,
+                    actual.Usuario);
+            }
+        }
+
+        internal static void CerrarSiSigueMismaSesion(
+            OperadorAutenticado operadorEsperado,
+            long generacionEsperada,
+            string motivoFin)
+        {
+            if (SesionOperador.CerrarSiCoincideGeneracion(operadorEsperado, generacionEsperada, motivoFin))
+            {
+                Auditoria.RegistrarBloqueoInactividadSeguro(operadorEsperado, motivoFin);
+            }
         }
 
         private static OperadorAutenticado ValidarSesionVigenteYActiva(PermisoOperacion permiso, string contextoOperacion)
@@ -195,7 +312,7 @@ namespace Gym_System.Core
             if (SesionOperador.EstaInactiva())
             {
                 string motivoFin = SesionOperador.MotivoFinSesion;
-                Auditoria.RegistrarBloqueoInactividadSeguro(actual);
+                Auditoria.RegistrarBloqueoInactividadSeguro(actual, motivoFin);
                 SesionOperador.Cerrar();
 
                 throw new AutorizacionException(
@@ -212,10 +329,11 @@ namespace Gym_System.Core
                 if (!estadoVivo.Activo)
                 {
                     Auditoria.RegistrarIntentoDenegadoSeguro(permiso, "Cuenta desactivada", actual);
+                    SesionOperador.MarcarMotivoFin(SesionOperador.MotivoFinCuentaDesactivada);
                     SesionOperador.Cerrar();
 
                     throw new AutorizacionException(
-                        "Tu cuenta de operador fue desactivada. Inicia sesión con una cuenta activa.",
+                        SesionOperador.MotivoFinCuentaDesactivada,
                         permiso,
                         actual.Rol,
                         actual.Usuario);
