@@ -5,12 +5,13 @@
     La tarea se ejecuta con privilegios (SYSTEM o una gMSA), por lo que NUNCA ejecuta los scripts del checkout:
       0. Si se indica -AlertConfigPath, verifica ANTES de leerlo que el JSON de origen no sea un enlace y que ni el archivo,
          ni su carpeta, ni sus carpetas superiores sean modificables o propiedad de cuentas no administradoras
-         (CONFIG_NO_CONFIABLE). Lo lee una sola vez e instala exactamente ese contenido. OutboxDirectory debe ser una
-         ruta absoluta valida (RUTA_INVALIDA).
+         (CONFIG_NO_CONFIABLE). Lo lee una sola vez (detectando BOM/codificacion, incluido UTF-16LE de Out-File en PS 5.1)
+         e instala exactamente ese contenido. OutboxDirectory debe ser una ruta absoluta valida (RUTA_INVALIDA).
       1. Valida que -InstallDirectory no se solape (ni coincida ni sea padre/subcarpeta) con -BackupDirectory,
          -LogDirectory ni con ninguna bandeja de alertas (configurada o de reserva), y que ninguna bandeja se solape con
-         -BackupDirectory ni -LogDirectory. Compara la ruta escrita y la ruta final resuelta (junctions, enlaces
-         simbolicos, puntos de montaje), de modo que dos nombres del mismo directorio cuentan como solapados (RUTA_SOLAPADA).
+         -BackupDirectory ni -LogDirectory. Rechaza componentes inexistentes con forma de nombre corto 8.3 (p. ej. GYMBAC~1),
+         compara ruta escrita, ruta final resuelta (junctions, enlaces simbolicos, puntos de montaje) e identidad de archivo
+         (volumen + indice), y vuelve a comprobar tras crear las carpetas y ANTES de aplicar cualquier ACL (RUTA_SOLAPADA).
       2. Instala (copia) Backup-Database.ps1, backup-database.sql, el notificador y su configuracion en un directorio
          protegido (-InstallDirectory, por defecto %ProgramFiles%\GymSystem\Backup) cuya DACL queda en
          SYSTEM y Administradores (control total) mas la cuenta de ejecucion (lectura/ejecucion), sin herencia
@@ -264,10 +265,29 @@ using System.Text;
 using Microsoft.Win32.SafeHandles;
 namespace GymBackup {
     public static class FinalPath {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct BY_HANDLE_FILE_INFORMATION {
+            public uint FileAttributes;
+            public uint CreationTimeLow;
+            public uint CreationTimeHigh;
+            public uint LastAccessTimeLow;
+            public uint LastAccessTimeHigh;
+            public uint LastWriteTimeLow;
+            public uint LastWriteTimeHigh;
+            public uint VolumeSerialNumber;
+            public uint FileSizeHigh;
+            public uint FileSizeLow;
+            public uint NumberOfLinks;
+            public uint FileIndexHigh;
+            public uint FileIndexLow;
+        }
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr sa, uint disposition, uint flags, IntPtr template);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern uint GetFinalPathNameByHandleW(SafeFileHandle handle, StringBuilder buffer, uint length, uint flags);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetFileInformationByHandle(SafeFileHandle handle, out BY_HANDLE_FILE_INFORMATION info);
         // flags: 0 = VOLUME_NAME_DOS, 1 = VOLUME_NAME_GUID. Sigue junctions, enlaces simbolicos y puntos de montaje.
         public static string Get(string path, uint flags) {
             // acceso 0 (solo atributos), compartir lectura/escritura/borrado, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS
@@ -284,9 +304,41 @@ namespace GymBackup {
                 return sb.ToString(0, (int)n);
             }
         }
+        public static string GetIdentity(string path) {
+            using (SafeFileHandle h = CreateFileW(path, 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero)) {
+                if (h.IsInvalid) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+                BY_HANDLE_FILE_INFORMATION info;
+                if (!GetFileInformationByHandle(h, out info)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+                return info.VolumeSerialNumber.ToString("X8") + ":" + info.FileIndexHigh.ToString("X8") + ":" + info.FileIndexLow.ToString("X8");
+            }
+        }
     }
 }
 '@
+}
+
+function Assert-NoShortNameTail {
+    # Rechaza componentes inexistentes con forma de nombre corto NTFS 8.3 (p. ej. GYMBAC~1):
+    # si ni el destino ni la bandeja existen aun, NTFS podria asignar ese alias 8.3 al crear el destino
+    # y hacer que ambas rutas resuelvan al mismo directorio al aplicar las ACL.
+    param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][string]$Label)
+    $full = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
+    $probe = $full
+    while (-not [string]::IsNullOrEmpty($probe) -and -not (Test-Path -LiteralPath $probe)) {
+        $seg = [System.IO.Path]::GetFileName($probe)
+        if (-not [string]::IsNullOrEmpty($seg)) {
+            $cleanSeg = $seg.TrimEnd('.')
+            $dotIdx = $cleanSeg.IndexOf('.')
+            $base = if ($dotIdx -ge 0) { $cleanSeg.Substring(0, $dotIdx) } else { $cleanSeg }
+            $ext = if ($dotIdx -ge 0) { $cleanSeg.Substring($dotIdx + 1) } else { "" }
+            if (($base -match '~\d+$') -and ($base.Length -le 8) -and ($ext.Length -le 3) -and ($ext.IndexOf('.') -lt 0)) {
+                throw "RUTA_INVALIDA: $Label ('$Path') contiene un componente inexistente con forma de nombre corto 8.3 ('$seg'); use el nombre completo del directorio para evitar colisiones con alias NTFS."
+            }
+        }
+        $parentDir = [System.IO.Path]::GetDirectoryName($probe)
+        if ([string]::IsNullOrEmpty($parentDir) -or $parentDir -eq $probe) { break }
+        $probe = $parentDir.TrimEnd('\')
+    }
 }
 
 function Get-FinalPathForms {
@@ -335,15 +387,61 @@ function Test-NormalizedOverlap {
 
 # ---------------- Validacion de solapamiento de rutas ----------------
 function Test-PathOverlap {
-    # Compara la ruta escrita Y la ruta final resuelta (volumen GUID y DOS): dos rutas distintas que llegan al mismo
-    # directorio por una junction, un enlace simbolico, un punto de montaje o subst cuentan como solapadas.
+    # Compara la ruta escrita, la ruta final resuelta (volumen GUID y DOS) y, si ambas rutas existen,
+    # la identidad de volumen + indice de archivo (GetFileInformationByHandle): dos rutas distintas que
+    # llegan al mismo directorio por junction, enlace simbolico, punto de montaje, subst o nombre corto 8.3
+    # cuentan como solapadas.
     param([string]$PathA, [string]$PathB)
     if (Test-NormalizedOverlap -A ([System.IO.Path]::GetFullPath($PathA)) -B ([System.IO.Path]::GetFullPath($PathB))) { return $true }
     $fa = Get-FinalPathForms -Path $PathA
     $fb = Get-FinalPathForms -Path $PathB
     if ($null -ne $fa.Guid -and $null -ne $fb.Guid -and (Test-NormalizedOverlap -A $fa.Guid -B $fb.Guid)) { return $true }
     if ($null -ne $fa.Dos -and $null -ne $fb.Dos -and (Test-NormalizedOverlap -A $fa.Dos -B $fb.Dos)) { return $true }
+    if ((Test-Path -LiteralPath $PathA) -and (Test-Path -LiteralPath $PathB)) {
+        try {
+            $idA = [GymBackup.FinalPath]::GetIdentity($PathA)
+            $idB = [GymBackup.FinalPath]::GetIdentity($PathB)
+            if (-not [string]::IsNullOrWhiteSpace($idA) -and $idA -eq $idB) { return $true }
+        } catch {
+            # Si algun volumen no expone identidad de archivo, prevalece la comparacion por ruta final anterior
+        }
+    }
     return $false
+}
+
+function ConvertFrom-AlertConfigBytes {
+    # Detecta BOM (UTF-32LE/BE, UTF-8, UTF-16LE/BE - p. ej. Out-File en PowerShell 5.1) y UTF-16 sin BOM;
+    # sin BOM decodifica como UTF-8 estricto y, si falla (p. ej. ANSI/Windows-1252), usa la codificacion por defecto.
+    param([Parameter(Mandatory = $true)][AllowEmptyCollection()][byte[]]$Bytes)
+    if ($Bytes.Length -eq 0) { return "" }
+    if ($Bytes.Length -ge 4 -and $Bytes[0] -eq 0xFF -and $Bytes[1] -eq 0xFE -and $Bytes[2] -eq 0x00 -and $Bytes[3] -eq 0x00) {
+        return (New-Object System.Text.UTF32Encoding($false, $true, $true)).GetString($Bytes, 4, $Bytes.Length - 4)
+    }
+    if ($Bytes.Length -ge 4 -and $Bytes[0] -eq 0x00 -and $Bytes[1] -eq 0x00 -and $Bytes[2] -eq 0xFE -and $Bytes[3] -eq 0xFF) {
+        return (New-Object System.Text.UTF32Encoding($true, $true, $true)).GetString($Bytes, 4, $Bytes.Length - 4)
+    }
+    if ($Bytes.Length -ge 3 -and $Bytes[0] -eq 0xEF -and $Bytes[1] -eq 0xBB -and $Bytes[2] -eq 0xBF) {
+        return (New-Object System.Text.UTF8Encoding($false, $true)).GetString($Bytes, 3, $Bytes.Length - 3)
+    }
+    if ($Bytes.Length -ge 2 -and $Bytes[0] -eq 0xFF -and $Bytes[1] -eq 0xFE) {
+        return (New-Object System.Text.UnicodeEncoding($false, $true, $true)).GetString($Bytes, 2, $Bytes.Length - 2)
+    }
+    if ($Bytes.Length -ge 2 -and $Bytes[0] -eq 0xFE -and $Bytes[1] -eq 0xFF) {
+        return (New-Object System.Text.UnicodeEncoding($true, $true, $true)).GetString($Bytes, 2, $Bytes.Length - 2)
+    }
+    if ($Bytes.Length -ge 2 -and ($Bytes.Length % 2 -eq 0)) {
+        if ($Bytes[0] -ne 0x00 -and $Bytes[1] -eq 0x00) {
+            return (New-Object System.Text.UnicodeEncoding($false, $false, $true)).GetString($Bytes)
+        }
+        if ($Bytes[0] -eq 0x00 -and $Bytes[1] -ne 0x00) {
+            return (New-Object System.Text.UnicodeEncoding($true, $false, $true)).GetString($Bytes)
+        }
+    }
+    try {
+        return (New-Object System.Text.UTF8Encoding($false, $true)).GetString($Bytes)
+    } catch [System.Text.DecoderFallbackException] {
+        return [System.Text.Encoding]::Default.GetString($Bytes)
+    }
 }
 
 # ---------------- Configuracion de alertas: origen confiable antes de leerla ----------------
@@ -376,7 +474,7 @@ if (-not [string]::IsNullOrWhiteSpace($AlertConfigPath)) {
     }
     $alertConfigBytes = [System.IO.File]::ReadAllBytes($AlertConfigPath)
     try {
-        $cfgText = (New-Object System.Text.UTF8Encoding($false)).GetString($alertConfigBytes).TrimStart([char]0xFEFF)
+        $cfgText = (ConvertFrom-AlertConfigBytes -Bytes $alertConfigBytes).TrimStart([char]0xFEFF)
         $parsedAlertCfg = $cfgText | ConvertFrom-Json -ErrorAction Stop
         if ($null -eq $parsedAlertCfg) { throw "el archivo esta vacio" }
     } catch {
@@ -404,30 +502,48 @@ if (-not $runAsIsBuiltin) {
     }
 }
 
-if (Test-PathOverlap -PathA $InstallDirectory -PathB $BackupDirectory) {
-    throw "RUTA_SOLAPADA: -InstallDirectory ('$InstallDirectory') y -BackupDirectory ('$BackupDirectory') no pueden coincidir ni estar una dentro de la otra (tambien a traves de junctions o enlaces)."
-}
-if (Test-PathOverlap -PathA $InstallDirectory -PathB $LogDirectory) {
-    throw "RUTA_SOLAPADA: -InstallDirectory ('$InstallDirectory') y -LogDirectory ('$LogDirectory') no pueden coincidir ni estar una dentro de la otra (tambien a traves de junctions o enlaces)."
-}
-foreach ($ob in $outboxesToProtect) {
-    if (Test-Path -LiteralPath $ob) {
-        $obItem = Get-Item -LiteralPath $ob -Force -ErrorAction Stop
-        if (($obItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-            throw "RUTA_NO_PROTEGIDA (bandeja de alertas): '$ob' es una junction o enlace; el notificador la rechazaria. Use un directorio real."
+function Assert-DirectorySeparation {
+    param([string]$Stage = "")
+    $stageNote = if ([string]::IsNullOrWhiteSpace($Stage)) { "" } else { " ($Stage)" }
+    if (Test-Path -LiteralPath $InstallDirectory) {
+        $instItem = Get-Item -LiteralPath $InstallDirectory -Force -ErrorAction Stop
+        if (($instItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "RUTA_NO_PROTEGIDA (directorio de instalacion): '$InstallDirectory' es una junction o enlace; use un directorio real.$stageNote"
         }
     }
-    if (Test-PathOverlap -PathA $InstallDirectory -PathB $ob) {
-        throw "RUTA_SOLAPADA: -InstallDirectory ('$InstallDirectory') y la bandeja de alertas ('$ob') no pueden coincidir ni estar una dentro de la otra (tambien a traves de junctions o enlaces)."
+    if (Test-PathOverlap -PathA $InstallDirectory -PathB $BackupDirectory) {
+        throw "RUTA_SOLAPADA: -InstallDirectory ('$InstallDirectory') y -BackupDirectory ('$BackupDirectory') no pueden coincidir ni estar una dentro de la otra (tambien a traves de junctions, enlaces o nombres cortos 8.3).$stageNote"
     }
-    # La ACL de la bandeja reemplaza la del destino (y viceversa): si coinciden, el servicio SQL perderia la escritura del .bak
-    if (Test-PathOverlap -PathA $BackupDirectory -PathB $ob) {
-        throw "RUTA_SOLAPADA: -BackupDirectory ('$BackupDirectory') y la bandeja de alertas ('$ob') no pueden coincidir ni estar una dentro de la otra (tambien a traves de junctions o enlaces)."
+    if (Test-PathOverlap -PathA $InstallDirectory -PathB $LogDirectory) {
+        throw "RUTA_SOLAPADA: -InstallDirectory ('$InstallDirectory') y -LogDirectory ('$LogDirectory') no pueden coincidir ni estar una dentro de la otra (tambien a traves de junctions, enlaces o nombres cortos 8.3).$stageNote"
     }
-    if (Test-PathOverlap -PathA $LogDirectory -PathB $ob) {
-        throw "RUTA_SOLAPADA: -LogDirectory ('$LogDirectory') y la bandeja de alertas ('$ob') no pueden coincidir ni estar una dentro de la otra (tambien a traves de junctions o enlaces)."
+    foreach ($ob in $outboxesToProtect) {
+        if (Test-Path -LiteralPath $ob) {
+            $obItem = Get-Item -LiteralPath $ob -Force -ErrorAction Stop
+            if (($obItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "RUTA_NO_PROTEGIDA (bandeja de alertas): '$ob' es una junction o enlace; el notificador la rechazaria. Use un directorio real.$stageNote"
+            }
+        }
+        if (Test-PathOverlap -PathA $InstallDirectory -PathB $ob) {
+            throw "RUTA_SOLAPADA: -InstallDirectory ('$InstallDirectory') y la bandeja de alertas ('$ob') no pueden coincidir ni estar una dentro de la otra (tambien a traves de junctions, enlaces o nombres cortos 8.3).$stageNote"
+        }
+        # La ACL de la bandeja reemplaza la del destino (y viceversa): si coinciden, el servicio SQL perderia la escritura del .bak
+        if (Test-PathOverlap -PathA $BackupDirectory -PathB $ob) {
+            throw "RUTA_SOLAPADA: -BackupDirectory ('$BackupDirectory') y la bandeja de alertas ('$ob') no pueden coincidir ni estar una dentro de la otra (tambien a traves de junctions, enlaces o nombres cortos 8.3).$stageNote"
+        }
+        if (Test-PathOverlap -PathA $LogDirectory -PathB $ob) {
+            throw "RUTA_SOLAPADA: -LogDirectory ('$LogDirectory') y la bandeja de alertas ('$ob') no pueden coincidir ni estar una dentro de la otra (tambien a traves de junctions, enlaces o nombres cortos 8.3).$stageNote"
+        }
     }
 }
+
+Assert-NoShortNameTail -Path $InstallDirectory -Label "-InstallDirectory"
+Assert-NoShortNameTail -Path $BackupDirectory -Label "-BackupDirectory"
+Assert-NoShortNameTail -Path $LogDirectory -Label "-LogDirectory"
+foreach ($ob in $outboxesToProtect) {
+    Assert-NoShortNameTail -Path $ob -Label "bandeja de alertas"
+}
+Assert-DirectorySeparation
 
 function Find-SqlcmdForTask {
     $cmd = Get-Command sqlcmd.exe -ErrorAction SilentlyContinue
@@ -525,6 +641,47 @@ $prop = [System.Security.AccessControl.PropagationFlags]::None
 $allow = [System.Security.AccessControl.AccessControlType]::Allow
 
 $installedCopies = @()
+
+# ---------------- Creacion de directorios y re-verificacion por ruta final e identidad ANTES de aplicar cualquier ACL ----------------
+if (-not $WhatIfPreference) {
+    $createdBeforeAcl = New-Object System.Collections.Generic.List[string]
+    $dirsToEnsure = New-Object System.Collections.Generic.List[string]
+    $dirsToEnsure.Add($InstallDirectory)
+    if (-not $SkipAcl) { $dirsToEnsure.Add($BackupDirectory) }
+    $dirsToEnsure.Add($LogDirectory)
+    foreach ($ob in $outboxesToProtect) {
+        if ($ob.Equals($defaultAlertOutbox, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $dirsToEnsure.Add($defaultAlertParent)
+        }
+        $dirsToEnsure.Add($ob)
+    }
+    try {
+        foreach ($dir in $dirsToEnsure) {
+            if (Test-Path -LiteralPath $dir -PathType Container) { continue }
+            $missingLevels = New-Object System.Collections.Generic.List[string]
+            $probeDir = [System.IO.Path]::GetFullPath($dir).TrimEnd('\')
+            while (-not [string]::IsNullOrEmpty($probeDir) -and -not (Test-Path -LiteralPath $probeDir)) {
+                $missingLevels.Insert(0, $probeDir)
+                $parentDir = [System.IO.Path]::GetDirectoryName($probeDir)
+                if ([string]::IsNullOrEmpty($parentDir) -or $parentDir -eq $probeDir) { break }
+                $probeDir = $parentDir.TrimEnd('\')
+            }
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+            foreach ($lvl in $missingLevels) {
+                if (-not $createdBeforeAcl.Contains($lvl)) { $createdBeforeAcl.Add($lvl) }
+            }
+        }
+        Assert-DirectorySeparation -Stage "verificacion post-creacion previa a ACL"
+    } catch {
+        for ($i = $createdBeforeAcl.Count - 1; $i -ge 0; $i--) {
+            $d = $createdBeforeAcl[$i]
+            if ((Test-Path -LiteralPath $d -PathType Container) -and (@(Get-ChildItem -LiteralPath $d -Force -ErrorAction SilentlyContinue).Count -eq 0)) {
+                Remove-Item -LiteralPath $d -Force -ErrorAction SilentlyContinue
+            }
+        }
+        throw
+    }
+}
 
 # ---------------- Instalacion protegida del codigo ----------------
 if ($PSCmdlet.ShouldProcess($InstallDirectory, "Instalar codigo de respaldo en directorio protegido (SYSTEM/Administradores)")) {
