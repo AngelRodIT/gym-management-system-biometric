@@ -18,14 +18,14 @@
         <Grid>
             <TextBlock Style="{StaticResource PageTitle}" Text="Membresías"/>
         </Grid>
-        <Border Grid.Row="1" Margin="0,16,0,0" Background="#F5F8F2" CornerRadius="9" Padding="14">
+        <Border Grid.Row="1" Margin="0,16,0,0" Style="{StaticResource GlassCard}" Padding="14">
             <Grid>
                 <Grid.Resources>
-                    <Style TargetType="TextBox">
+                    <Style TargetType="TextBox" BasedOn="{StaticResource {x:Type TextBox}}">
                         <Setter Property="Height" Value="34"/>
                         <Setter Property="VerticalContentAlignment" Value="Center"/>
                         <Setter Property="Padding" Value="7,0"/>
-                        <Setter Property="BorderBrush" Value="#BCCAB4"/>
+                        <Setter Property="BorderBrush" Value="{DynamicResource Line}"/>
                     </Style>
                 </Grid.Resources>
                 <Grid.ColumnDefinitions>
@@ -66,7 +66,7 @@
                       Unchecked="chkMostrarRetiradas_Changed"
                       ToolTip="Retirar un plan lo oculta de los cobros nuevos y conserva pagos y vigencias."/>
         </Grid>
-        <Border Grid.Row="3" BorderBrush="#DFE5DB" BorderThickness="1" CornerRadius="10" Padding="3">
+        <Border Grid.Row="3" Style="{StaticResource GlassCard}" Padding="3">
             <Grid>
                 <DataGrid x:Name="membershipsDataGrid" Style="{StaticResource RecordsTable}">
                     <DataGrid.Columns>
@@ -98,11 +98,11 @@
                                 <DataTemplate>
                                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
                                         <Button Style="{StaticResource RowAction}" Click="editButton_Click"
-                                                ToolTip="Editar membresía" Foreground="#2866AB">
+                                                ToolTip="Editar membresía" Foreground="{DynamicResource Ink2}">
                                             <Icon:PackIconMaterial Kind="PencilOutline" Width="17" Height="17"/>
                                         </Button>
                                         <Button Style="{StaticResource RowAction}" Click="retireButton_Click"
-                                                IsEnabled="{Binding activa}" Foreground="#465C2E" Width="Auto" Padding="7,0"
+                                                IsEnabled="{Binding activa}" Foreground="{DynamicResource Ink}" Width="Auto" Padding="7,0"
                                                 ToolTip="Retirar plan de cobros nuevos sin eliminar pagos ni vigencias">
                                             <StackPanel Orientation="Horizontal">
                                                 <Icon:PackIconMaterial Kind="Archive" Width="17" Height="17"/>
@@ -115,7 +115,7 @@
                         </DataGridTemplateColumn>
                     </DataGrid.Columns>
                 </DataGrid>
-                <TextBlock HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="#63715D"
+                <TextBlock HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="{DynamicResource Muted}"
                            Text="Sin registros. Revisa la búsqueda o agrega un registro.">
                     <TextBlock.Style>
                         <Style TargetType="TextBlock">
@@ -130,7 +130,7 @@
                 </TextBlock>
             </Grid>
         </Border>
-        <TextBlock Grid.Row="4" Margin="0,12,0,0" Foreground="#63715D">
+        <TextBlock Grid.Row="4" Margin="0,12,0,0" Foreground="{DynamicResource Muted}">
             <TextBlock.Text>
                 <MultiBinding StringFormat="{}{0} de {1} registros" FallbackValue="Sin registros">
                     <Binding ElementName="membershipsDataGrid" Path="Items.Count"/>

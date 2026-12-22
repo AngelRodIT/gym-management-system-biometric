@@ -15,14 +15,6 @@ namespace Sistema_Gimnasio
     /// </summary>
     public partial class VisitasView : UserControl
     {
-        private static readonly Brush BordeErrorBrush = CrearBrushCongelado(198, 40, 40);
-        private static readonly Brush FondoErrorBrush = CrearBrushCongelado(253, 237, 237);
-        private static readonly Brush TextoErrorBrush = CrearBrushCongelado(138, 28, 28);
-
-        private static readonly Brush BordeExitoBrush = CrearBrushCongelado(46, 125, 50);
-        private static readonly Brush FondoExitoBrush = CrearBrushCongelado(232, 245, 233);
-        private static readonly Brush TextoExitoBrush = CrearBrushCongelado(27, 94, 32);
-
         private VisitasCobroServicio _servicioVisitas;
         private Func<DataTable> _cargarVisitasMes;
         private DatePickerTextBox _datePickerTextBox;
@@ -74,11 +66,10 @@ namespace Sistema_Gimnasio
             }
         }
 
-        private static Brush CrearBrushCongelado(byte r, byte g, byte b)
+        // Pincel del tema actual (Temas/Oscuro.xaml o Claro.xaml); sin App.xaml (pruebas) cae a un gris neutro
+        private Brush Recurso(string clave)
         {
-            SolidColorBrush brush = new SolidColorBrush(Color.FromRgb(r, g, b));
-            brush.Freeze();
-            return brush;
+            return TryFindResource(clave) as Brush ?? Brushes.Gray;
         }
 
         private void InicializarControles()
@@ -413,7 +404,7 @@ namespace Sistema_Gimnasio
 
             if (campoControl != null)
             {
-                campoControl.BorderBrush = BordeErrorBrush;
+                campoControl.BorderBrush = Recurso("Bad");
             }
         }
 
@@ -448,18 +439,18 @@ namespace Sistema_Gimnasio
 
         private void MostrarEstadoExito(string mensaje)
         {
-            borderEstadoFormulario.Background = FondoExitoBrush;
-            borderEstadoFormulario.BorderBrush = BordeExitoBrush;
-            txtEstadoFormulario.Foreground = TextoExitoBrush;
+            borderEstadoFormulario.Background = Recurso("OkBg");
+            borderEstadoFormulario.BorderBrush = Recurso("Ok");
+            txtEstadoFormulario.Foreground = Recurso("Ok");
             txtEstadoFormulario.Text = mensaje;
             borderEstadoFormulario.Visibility = Visibility.Visible;
         }
 
         private void MostrarEstadoError(string mensaje)
         {
-            borderEstadoFormulario.Background = FondoErrorBrush;
-            borderEstadoFormulario.BorderBrush = BordeErrorBrush;
-            txtEstadoFormulario.Foreground = TextoErrorBrush;
+            borderEstadoFormulario.Background = Recurso("BadBg");
+            borderEstadoFormulario.BorderBrush = Recurso("Bad");
+            txtEstadoFormulario.Foreground = Recurso("Bad");
             txtEstadoFormulario.Text = mensaje;
             borderEstadoFormulario.Visibility = Visibility.Visible;
         }
