@@ -29,8 +29,7 @@ namespace Sistema_Gimnasio
 
             docViewerComprobante.Document = ComprobanteDocumentoBuilder.ConstruirFlowDocument(
                 _comprobante,
-                _esReimpresion,
-                430);
+                _esReimpresion);
         }
 
         private void btnImprimir_Click(object sender, RoutedEventArgs e)
