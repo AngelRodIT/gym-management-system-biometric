@@ -27,10 +27,9 @@
         <Grid Grid.Row="2" Margin="0,18,0,14">
             <TextBox x:Name="txtSearch" Style="{StaticResource SearchBox}" TextChanged="txtSearch_TextChanged"
                      Tag="Buscar por nombre, ID o membresía"/>
-            <Button Style="{StaticResource PrimaryAction}" Background="White" BorderBrush="#CCD6C2" BorderThickness="1"
-                    Foreground="#465C2E" Content="Actualizar estados" Click="ActualizarEstados_Click"/>
+            <Button Style="{StaticResource SecondaryAction}" Content="Actualizar estados" Click="ActualizarEstados_Click"/>
         </Grid>
-        <Border Grid.Row="3" BorderBrush="#DFE5DB" BorderThickness="1" CornerRadius="10" Padding="3">
+        <Border Grid.Row="3" Style="{StaticResource GlassCard}" Padding="3">
             <Grid>
                 <DataGrid x:Name="membersDataGrid" Style="{StaticResource RecordsTable}">
                     <DataGrid.Columns>
@@ -40,8 +39,8 @@
                             <DataGridTemplateColumn.CellTemplate>
                                 <DataTemplate>
                                     <DockPanel>
-                                        <Border Background="#E8EFDF" CornerRadius="14" Width="28" Height="28" Margin="0,0,8,0">
-                                            <TextBlock Text="{Binding Iniciales}" Foreground="#465C2E" FontWeight="SemiBold"
+                                        <Border Background="{DynamicResource Soft}" CornerRadius="14" Width="28" Height="28" Margin="0,0,8,0">
+                                            <TextBlock Text="{Binding Iniciales}" Foreground="{DynamicResource Ink}" FontWeight="SemiBold"
                                                        FontSize="11" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                                         </Border>
                                         <TextBlock Text="{Binding nombre}" Style="{StaticResource NameText}"/>
@@ -52,17 +51,17 @@
                         <DataGridTemplateColumn Header="Estado" SortMemberPath="estado" Width="Auto" MinWidth="110">
                             <DataGridTemplateColumn.CellTemplate>
                                 <DataTemplate>
-                                    <Border x:Name="Badge" Background="#EEF0ED" Padding="8,4" CornerRadius="6" HorizontalAlignment="Left">
-                                        <TextBlock x:Name="Status" Text="{Binding estado}" Foreground="#525B50" FontSize="12" FontWeight="SemiBold"/>
+                                    <Border x:Name="Badge" Background="{DynamicResource GrayBg}" Padding="8,4" CornerRadius="8" HorizontalAlignment="Left">
+                                        <TextBlock x:Name="Status" Text="{Binding estado}" Foreground="{DynamicResource Muted}" FontSize="12" FontWeight="SemiBold"/>
                                     </Border>
                                     <DataTemplate.Triggers>
                                         <DataTrigger Binding="{Binding estado}" Value="Activo">
-                                            <Setter TargetName="Badge" Property="Background" Value="#E2F3E8"/>
-                                            <Setter TargetName="Status" Property="Foreground" Value="#216640"/>
+                                            <Setter TargetName="Badge" Property="Background" Value="{DynamicResource OkBg}"/>
+                                            <Setter TargetName="Status" Property="Foreground" Value="{DynamicResource Ok}"/>
                                         </DataTrigger>
                                         <DataTrigger Binding="{Binding estado}" Value="Inactivo">
-                                            <Setter TargetName="Badge" Property="Background" Value="#FFF0DD"/>
-                                            <Setter TargetName="Status" Property="Foreground" Value="#8A4C0B"/>
+                                            <Setter TargetName="Badge" Property="Background" Value="{DynamicResource BadBg}"/>
+                                            <Setter TargetName="Status" Property="Foreground" Value="{DynamicResource Bad}"/>
                                         </DataTrigger>
                                     </DataTemplate.Triggers>
                                 </DataTemplate>
@@ -79,19 +78,19 @@
                                 <DataTemplate>
                                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
                                         <Button Style="{StaticResource RowAction}" Click="editButton_Click"
-                                                ToolTip="Editar miembro" Foreground="#2866AB">
+                                                ToolTip="Editar miembro" Foreground="{DynamicResource Ink2}">
                                             <Icon:PackIconMaterial Kind="PencilOutline" Width="17" Height="17"/>
                                         </Button>
                                         <Button Style="{StaticResource RowAction}" Click="trashButton_Click" Loaded="trashButton_Loaded"
-                                                ToolTip="Eliminar miembro" Foreground="#B33B38">
+                                                ToolTip="Eliminar miembro" Foreground="{DynamicResource Bad}">
                                             <Icon:PackIconMaterial Kind="TrashCanOutline" Width="17" Height="17"/>
                                         </Button>
                                         <Button Style="{StaticResource RowAction}" Click="payButton_Click"
-                                                ToolTip="Registrar pago" Foreground="#367340">
+                                                ToolTip="Registrar pago" Foreground="{DynamicResource Ink2}">
                                             <Icon:PackIconMaterial Kind="Cash" Width="17" Height="17"/>
                                         </Button>
                                         <Button x:Name="receiptButton" Style="{StaticResource RowAction}" Click="receiptButton_Click"
-                                                ToolTip="Historial y comprobantes del socio" Foreground="#2866AB">
+                                                ToolTip="Historial y comprobantes del socio" Foreground="{DynamicResource Ink2}">
                                             <Icon:PackIconMaterial Kind="Receipt" Width="17" Height="17"/>
                                         </Button>
                                     </StackPanel>
@@ -100,7 +99,7 @@
                         </DataGridTemplateColumn>
                     </DataGrid.Columns>
                 </DataGrid>
-                <TextBlock HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="#63715D"
+                <TextBlock HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="{DynamicResource Muted}"
                            Text="Sin registros. Revisa la búsqueda o agrega un registro.">
                     <TextBlock.Style>
                         <Style TargetType="TextBlock">
@@ -115,7 +114,7 @@
                 </TextBlock>
             </Grid>
         </Border>
-        <TextBlock Grid.Row="4" Margin="0,12,0,0" Foreground="#63715D">
+        <TextBlock Grid.Row="4" Margin="0,12,0,0" Foreground="{DynamicResource Muted}">
             <TextBlock.Text>
                 <MultiBinding StringFormat="{}{0} de {1} registros" FallbackValue="Sin registros">
                     <Binding ElementName="membersDataGrid" Path="Items.Count"/>

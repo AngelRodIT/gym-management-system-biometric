@@ -1,0 +1,46 @@
+﻿<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <!-- Tema oscuro (predeterminado): negro y blanco con capas translúcidas. Claves idénticas en Oscuro.xaml y Claro.xaml: cualquier clave nueva va en ambos. -->
+
+    <!-- Colores auxiliares (para degradados y efectos, que necesitan Color y no Brush) -->
+    <Color x:Key="LineColor">#14FFFFFF</Color>
+    <Color x:Key="EdgeColor">#17FFFFFF</Color>
+
+    <!-- Superficies -->
+    <SolidColorBrush x:Key="WindowBg" Color="#FF0B0B0C"/>
+    <SolidColorBrush x:Key="SidebarBg" Color="#FF070708"/>
+    <SolidColorBrush x:Key="CardBg" Color="#801E1E21"/>
+    <SolidColorBrush x:Key="FloatBg" Color="#E0242428"/>
+    <SolidColorBrush x:Key="SheetBg" Color="#FF1B1B1E"/>
+    <SolidColorBrush x:Key="InputBg" Color="#0FFFFFFF"/>
+    <SolidColorBrush x:Key="HeaderBg" Color="#F0181819"/>
+    <!-- Borde de vidrio: arista superior más clara que se desvanece hacia la línea sutil -->
+    <LinearGradientBrush x:Key="CardBorder" StartPoint="0,0" EndPoint="0,1">
+        <GradientStop Color="{StaticResource EdgeColor}" Offset="0"/>
+        <GradientStop Color="{StaticResource LineColor}" Offset="0.35"/>
+        <GradientStop Color="{StaticResource LineColor}" Offset="1"/>
+    </LinearGradientBrush>
+
+    <!-- Texto, líneas y relleno neutro -->
+    <SolidColorBrush x:Key="Ink" Color="#FFF5F5F7"/>
+    <SolidColorBrush x:Key="Ink2" Color="#BCF5F5F7"/>
+    <SolidColorBrush x:Key="Muted" Color="#7AF5F5F7"/>
+    <SolidColorBrush x:Key="Line" Color="#14FFFFFF"/>
+    <SolidColorBrush x:Key="Soft" Color="#0FFFFFFF"/>
+    <SolidColorBrush x:Key="Hover" Color="#0BFFFFFF"/>
+    <SolidColorBrush x:Key="GrayBg" Color="#12FFFFFF"/>
+    <SolidColorBrush x:Key="Track" Color="#1AFFFFFF"/>
+
+    <!-- Marca: tinta (blanco en oscuro, #0B0B0C en claro) -->
+    <SolidColorBrush x:Key="Brand" Color="#FFF5F5F7"/>
+    <SolidColorBrush x:Key="BrandSoft" Color="#14FFFFFF"/>
+    <SolidColorBrush x:Key="OnBrand" Color="#FF0B0B0C"/>
+
+    <!-- Estado: único uso de color -->
+    <SolidColorBrush x:Key="Ok" Color="#FF30D158"/>
+    <SolidColorBrush x:Key="OkBg" Color="#2430D158"/>
+    <SolidColorBrush x:Key="Warn" Color="#FFFF9F0A"/>
+    <SolidColorBrush x:Key="WarnBg" Color="#24FF9F0A"/>
+    <SolidColorBrush x:Key="Bad" Color="#FFFF453A"/>
+    <SolidColorBrush x:Key="BadBg" Color="#26FF453A"/>
+</ResourceDictionary>
