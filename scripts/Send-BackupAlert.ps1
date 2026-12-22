@@ -3,17 +3,20 @@
     Notificador de fallo de respaldo para el responsable del gimnasio (invocado por Backup-Database.ps1 -AlertScriptPath).
 .DESCRIPTION
     Recibe los parametros que Backup-Database.ps1 entrega ante un fallo real (-Subject, -Message, -ServerInstance,
-    -DatabaseName, -TimestampUtc y, opcionalmente, -ConfigPath, -TaskAccount y -RetentionState) y:
+    -DatabaseName, -TimestampUtc y, opcionalmente, -ConfigPath, -TaskAccount, -RetentionState y
+    -FallbackOutboxDirectory) y:
       1. Verifica la ACL y el propietario de la configuracion JSON (tanto explicita como implicita) y de la bandeja local
-         (incluida la bandeja de reserva %ProgramData%\GymSystem\BackupAlerts): no deben ser modificables por usuarios no
-         administradores, su propietario (y el de sus carpetas superiores) debe ser SYSTEM, Administradores o
-         TrustedInstaller, y la cuenta de la tarea debe tener permiso de escritura en la bandeja.
+         (incluida la bandeja de reserva %ProgramData%\GymSystem\BackupAlerts o la inyectada con -FallbackOutboxDirectory):
+         no deben ser modificables por usuarios no administradores, su propietario (y el de sus carpetas superiores) debe
+         ser SYSTEM, Administradores o TrustedInstaller, y la cuenta de la tarea debe tener permiso de escritura en la bandeja.
       2. Si la configuracion no es confiable (ACL/propietario) o esta danada (JSON ilegible) o falta cuando se indico
          explicitamente (-ConfigPath o GYM_BACKUP_ALERT_CONFIG), la ignora sin redirigir ni enviar correo, entrega la
          alerta en la bandeja de reserva protegida, registra el problema en esa alerta y sale con codigo 3.
          Si no se indico -ConfigPath ni GYM_BACKUP_ALERT_CONFIG y el archivo opcional %ProgramData%\GymSystem\backup-alert.json
          no existe, opera en modo solo bandeja local (codigo 0).
          Un OutboxDirectory invalido (caracteres no permitidos, ruta relativa o raiz) cuenta como configuracion danada.
+         Si se indica -FallbackOutboxDirectory, sustituye siempre a %ProgramData%\GymSystem\BackupAlerts (nunca cae a la
+         bandeja real del equipo aunque -FallbackOutboxDirectory sea invalida o no confiable).
       3. Si la bandeja configurada no es confiable, la ignora, entrega en la bandeja de reserva protegida, registra el
          problema y sale con codigo 3. Si la bandeja de reserva tampoco es confiable, falla cerrado con codigo 4.
       4. Si la configuracion confiable define un bloque Smtp, envia ademas un correo RESUMIDO (sin detalle tecnico, sin
@@ -50,7 +53,8 @@ param(
     [string]$TimestampUtc = "",
     [string]$ConfigPath = "",
     [string]$TaskAccount = "",
-    [string]$RetentionState = ""
+    [string]$RetentionState = "",
+    [string]$FallbackOutboxDirectory = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -389,7 +393,19 @@ if ($null -ne $resolvedTaskSid) {
 
 $programData = if ([string]::IsNullOrWhiteSpace($env:ProgramData)) { "C:\ProgramData" } else { $env:ProgramData }
 $defaultParent = Join-Path $programData "GymSystem"
-$defaultOutbox = [System.IO.Path]::GetFullPath((Join-Path $defaultParent "BackupAlerts")).TrimEnd('\')
+$fallbackOutboxExplicit = -not [string]::IsNullOrWhiteSpace($FallbackOutboxDirectory)
+$fallbackOutboxError = $null
+$defaultOutbox = $null
+if ($fallbackOutboxExplicit) {
+    try {
+        $defaultOutbox = ConvertTo-AlertOutboxPath -Value $FallbackOutboxDirectory
+    } catch {
+        $fallbackOutboxError = "FallbackOutboxDirectory invalido ('$FallbackOutboxDirectory'): $($_.Exception.Message)"
+        $defaultOutbox = $null
+    }
+} else {
+    $defaultOutbox = [System.IO.Path]::GetFullPath((Join-Path $defaultParent "BackupAlerts")).TrimEnd('\')
+}
 
 $configPathExplicit = $false
 if (-not [string]::IsNullOrWhiteSpace($ConfigPath)) {
@@ -438,7 +454,7 @@ if ($null -ne $config -and -not [string]::IsNullOrWhiteSpace([string]$config.Out
         $config = $null
     }
 }
-if (-not $candidates.Contains($defaultOutbox)) {
+if (-not [string]::IsNullOrWhiteSpace($defaultOutbox) -and (@($candidates | Where-Object { $_.Equals($defaultOutbox, [System.StringComparison]::OrdinalIgnoreCase) }).Count -eq 0)) {
     $candidates.Add($defaultOutbox)
 }
 
@@ -457,10 +473,14 @@ $body = @(
 
 $alertFile = $null
 $outboxErrors = New-Object System.Collections.Generic.List[string]
+if ($null -ne $fallbackOutboxError) {
+    $outboxErrors.Add($fallbackOutboxError)
+    Write-Warning $fallbackOutboxError
+}
 foreach ($candidate in $candidates) {
     try {
         if (-not (Test-Path -LiteralPath $candidate -PathType Container)) {
-            $parentToHarden = if ($candidate.Equals($defaultOutbox, [System.StringComparison]::OrdinalIgnoreCase)) { $defaultParent } else { "" }
+            $parentToHarden = if ((-not $fallbackOutboxExplicit) -and (-not [string]::IsNullOrWhiteSpace($defaultOutbox)) -and $candidate.Equals($defaultOutbox, [System.StringComparison]::OrdinalIgnoreCase)) { $defaultParent } else { "" }
             New-ProtectedAlertOutbox -Path $candidate -TaskSidToGrant $taskSidToGrant -UseSystemOwner $currentIsSystem -DefaultParentToHarden $parentToHarden
         }
         $obTrust = Test-ProtectedAlertOutbox -Path $candidate -AllowedWriters $allowedOutboxWriters -TaskCheckSids $taskCheckSids
