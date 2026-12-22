@@ -1,9 +1,11 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.Data;
 using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Data;
 using System.Windows.Media;
 using System.Windows.Threading;
 using Gym_System.Core;
@@ -520,10 +522,12 @@ namespace Sistema_Gimnasio
 
                 if (dt != null)
                 {
-                    dt.DefaultView.Sort = (visitasDataGrid.ItemsSource as DataView)?.Sort ?? "id DESC";
+                    PrepararResumenPorDia(dt);
+                    dt.DefaultView.Sort = (visitasDataGrid.ItemsSource as DataView)?.Sort ?? "fecha DESC, id DESC";
                     FiltroTabla.Aplicar(dt.DefaultView, txtSearch.Text);
 
                     visitasDataGrid.ItemsSource = dt.DefaultView;
+                    AgruparPorDia();
                 }
                 else
                 {
@@ -543,6 +547,87 @@ namespace Sistema_Gimnasio
                     MostrarEstadoError("Error al cargar visitas: " + ex.Message);
                 }
             }
+        }
+
+        // Precio rápido: $80, $50, $100 o "Otro" (limpia el campo para escribir un importe distinto).
+        private void PrecioRapido_Click(object sender, RoutedEventArgs e)
+        {
+            Button boton = sender as Button;
+            string importe = boton != null ? boton.Tag as string : null;
+            txtPrecio.Text = string.IsNullOrEmpty(importe) ? string.Empty : importe;
+            txtPrecio.Focus();
+            txtPrecio.CaretIndex = txtPrecio.Text.Length;
+        }
+
+        // Columnas de apoyo para agrupar por día (con el total de cada día) y totales de hoy y del mes.
+        private void PrepararResumenPorDia(DataTable dt)
+        {
+            if (!dt.Columns.Contains("fecha") || !dt.Columns.Contains("precio"))
+            {
+                return;
+            }
+
+            CultureInfo mexico = CultureInfo.GetCultureInfo("es-MX");
+            DateTime hoy = DateTime.Today;
+            Dictionary<DateTime, decimal> totalesPorDia = new Dictionary<DateTime, decimal>();
+            decimal totalMes = 0m;
+
+            foreach (DataRow fila in dt.Rows)
+            {
+                if (fila["fecha"] == DBNull.Value || fila["precio"] == DBNull.Value)
+                {
+                    continue;
+                }
+
+                DateTime dia = Convert.ToDateTime(fila["fecha"]).Date;
+                // La columna SQL "precio" es DECIMAL(10,2): se lee con su tipo, sin convertir.
+                decimal precio = (decimal)fila["precio"];
+                decimal acumulado;
+                totalesPorDia.TryGetValue(dia, out acumulado);
+                totalesPorDia[dia] = acumulado + precio;
+                totalMes += precio;
+            }
+
+            if (!dt.Columns.Contains("diaGrupo")) dt.Columns.Add("diaGrupo", typeof(string));
+            if (!dt.Columns.Contains("totalDia")) dt.Columns.Add("totalDia", typeof(string));
+
+            foreach (DataRow fila in dt.Rows)
+            {
+                if (fila["fecha"] == DBNull.Value)
+                {
+                    continue;
+                }
+
+                DateTime dia = Convert.ToDateTime(fila["fecha"]).Date;
+                string etiqueta = dia.ToString("dddd d 'de' MMMM", mexico);
+                etiqueta = char.ToUpper(etiqueta[0], mexico) + etiqueta.Substring(1);
+                if (dia == hoy) etiqueta = "Hoy · " + etiqueta;
+                else if (dia == hoy.AddDays(-1)) etiqueta = "Ayer · " + etiqueta;
+
+                fila["diaGrupo"] = etiqueta;
+                decimal totalDelDia;
+                totalesPorDia.TryGetValue(dia, out totalDelDia);
+                fila["totalDia"] = totalDelDia.ToString("C2", mexico);
+            }
+
+            decimal totalHoy;
+            totalesPorDia.TryGetValue(hoy, out totalHoy);
+            TextBlock bloqueHoy = FindName("txtTotalHoy") as TextBlock;
+            TextBlock bloqueMes = FindName("txtTotalMes") as TextBlock;
+            if (bloqueHoy != null) bloqueHoy.Text = totalHoy.ToString("C2", mexico);
+            if (bloqueMes != null) bloqueMes.Text = totalMes.ToString("C2", mexico);
+        }
+
+        private void AgruparPorDia()
+        {
+            DataView vista = visitasDataGrid.ItemsSource as DataView;
+            if (vista == null || !vista.Table.Columns.Contains("diaGrupo"))
+            {
+                return;
+            }
+
+            visitasDataGrid.Items.GroupDescriptions.Clear();
+            visitasDataGrid.Items.GroupDescriptions.Add(new PropertyGroupDescription("diaGrupo"));
         }
 
         private void visitasDataGrid_SelectionChanged(object sender, SelectionChangedEventArgs e)

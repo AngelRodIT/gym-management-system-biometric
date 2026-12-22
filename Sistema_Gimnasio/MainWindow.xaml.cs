@@ -32,6 +32,8 @@ namespace Sistema_Gimnasio
         private void AplicarContextoOperador()
         {
             OperadorAutenticado actual = SesionOperador.Actual;
+            // Se llama al iniciar sesión y al desbloquear: la búsqueda global nunca arrastra el texto del operador previo.
+            txtBusquedaGlobal.Clear();
             if (actual != null)
             {
                 txtOperadorActual.Text = string.Format("{0} ({1})", actual.NombreCompleto, actual.RolEtiqueta);
@@ -51,6 +53,7 @@ namespace Sistema_Gimnasio
             membresiasButton.Visibility = puedeGestionarPlanes ? Visibility.Visible : Visibility.Collapsed;
             usuariosButton.Visibility = puedeGestionarUsuarios ? Visibility.Visible : Visibility.Collapsed;
             auditoriaButton.Visibility = puedeVerAuditoria ? Visibility.Visible : Visibility.Collapsed;
+            accesoButton.Visibility = Autorizacion.TienePermisoActual(PermisoOperacion.OperarAcceso) ? Visibility.Visible : Visibility.Collapsed;
         }
 
         private void MostrarVista(Button boton, UserControl vista)
@@ -113,6 +116,8 @@ namespace Sistema_Gimnasio
             }
 
             MainContent.Content = null;
+            // Lo que el operador anterior buscó no debe verse al volver a entrar (otro operador, otro contexto).
+            txtBusquedaGlobal.Clear();
             this.Hide();
 
             // Diferir LoginWindow.ShowDialog() para permitir que cualquier bucle modal activo
@@ -289,6 +294,90 @@ namespace Sistema_Gimnasio
             {
                 MostrarVista(miembrosButton, new MiembrosView());
             });
+        }
+
+        /// <summary>Abre Miembros (con permiso) y aplica búsqueda, filtro "vencen pronto" o prepara el cobro.</summary>
+        internal void AbrirMiembros(string busqueda, bool vencenPronto, bool prepararCobro, bool nuevoMiembro = false)
+        {
+            EjecutarConPermiso(PermisoOperacion.VerSocios, "Ver socios", () =>
+            {
+                MiembrosView vista = new MiembrosView();
+                MostrarVista(miembrosButton, vista);
+                if (!string.IsNullOrWhiteSpace(busqueda)) vista.AplicarBusqueda(busqueda);
+                if (vencenPronto) vista.MostrarVencenPronto();
+                if (prepararCobro) vista.PrepararCobro();
+                if (nuevoMiembro) vista.IniciarAlta();
+            });
+        }
+
+        // Atajos del menú lateral: registrar pago, nuevo miembro (alta WinForms de siempre) y pase de día.
+        private void atajoPago_Click(object sender, RoutedEventArgs e)
+        {
+            AbrirMiembros(null, false, true);
+        }
+
+        private void atajoMiembro_Click(object sender, RoutedEventArgs e)
+        {
+            AbrirMiembros(null, false, false, true);
+        }
+
+        private void atajoVisita_Click(object sender, RoutedEventArgs e)
+        {
+            visitasButton_Click(sender, e);
+        }
+
+        // Ctrl+K enfoca la búsqueda global (expande el menú si estaba compacto); Ctrl+P, Ctrl+N y Ctrl+D lanzan los atajos.
+        private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
+        {
+            if (Keyboard.Modifiers != ModifierKeys.Control || MainContent == null)
+            {
+                return;
+            }
+
+            switch (e.Key)
+            {
+                case Key.K:
+                    // La búsqueda vive en la barra superior: no hace falta expandir el menú lateral.
+                    txtBusquedaGlobal.Focus();
+                    txtBusquedaGlobal.SelectAll();
+                    break;
+                case Key.P:
+                    atajoPago_Click(this, new RoutedEventArgs());
+                    break;
+                case Key.N:
+                    atajoMiembro_Click(this, new RoutedEventArgs());
+                    break;
+                case Key.D:
+                    atajoVisita_Click(this, new RoutedEventArgs());
+                    break;
+                default:
+                    return;
+            }
+
+            e.Handled = true;
+        }
+
+        private void txtBusquedaGlobal_KeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.Key == Key.Escape)
+            {
+                txtBusquedaGlobal.Clear();
+                e.Handled = true;
+                return;
+            }
+
+            if (e.Key != Key.Enter)
+            {
+                return;
+            }
+
+            string texto = txtBusquedaGlobal.Text.Trim();
+            if (texto.Length > 0)
+            {
+                AbrirMiembros(texto, false, false);
+            }
+
+            e.Handled = true;
         }
 
         private void pagosButton_Click(object sender, RoutedEventArgs e)

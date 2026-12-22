@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.Data;
 using System.Globalization;
 using System.Windows;
@@ -32,7 +33,7 @@ namespace Sistema_Gimnasio.Views
         private void retireButton_Click(object sender, RoutedEventArgs e)
         {
             DataRowView selectedRow = (sender as FrameworkElement)?.DataContext as DataRowView
-                                      ?? membershipsDataGrid.SelectedItem as DataRowView;
+                                      ?? membershipsList.SelectedItem as DataRowView;
 
             if (selectedRow == null)
             {
@@ -136,7 +137,7 @@ namespace Sistema_Gimnasio.Views
 
         private void chkMostrarRetiradas_Changed(object sender, RoutedEventArgs e)
         {
-            if (!IsLoaded || membershipsDataGrid == null)
+            if (!IsLoaded || membershipsList == null)
             {
                 return;
             }
@@ -144,7 +145,7 @@ namespace Sistema_Gimnasio.Views
             CargarMembresia();
         }
 
-        private void membersDataGrid_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        private void membersList_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
         }
 
@@ -155,7 +156,7 @@ namespace Sistema_Gimnasio.Views
                 Autorizacion.Exigir(PermisoOperacion.EditarPlan, "Editar plan de membresía");
 
                 DataRowView selectedRow = (sender as FrameworkElement)?.DataContext as DataRowView
-                                          ?? membershipsDataGrid.SelectedItem as DataRowView;
+                                          ?? membershipsList.SelectedItem as DataRowView;
 
                 if (selectedRow == null || !long.TryParse(selectedRow.Row["id"]?.ToString(), out long idPlan))
                 {
@@ -165,6 +166,8 @@ namespace Sistema_Gimnasio.Views
 
                 _idPlanEnEdicion = idPlan;
                 addButton.Content = "Guardar cambios";
+                txtTituloFormularioPlan.Text = "Editar plan";
+                btnCancelarEdicion.Visibility = Visibility.Visible;
                 txtNombre.Text = selectedRow.Row["Nombre"]?.ToString() ?? string.Empty;
                 txtDuracion.Text = selectedRow.Row["Duracion"]?.ToString() ?? string.Empty;
                 txtPrecio.Text = selectedRow.Row["Precio"] != DBNull.Value
@@ -183,7 +186,7 @@ namespace Sistema_Gimnasio.Views
                 }
 
                 MessageBox.Show(
-                    "Plan cargado en el formulario lateral para edición. Modifica los campos y pulsa 'Agregar Membresia' para guardar los cambios.",
+                    "Plan cargado en el formulario lateral para edición. Modifica los campos y pulsa 'Guardar cambios' (o 'Cancelar edición' para descartarlos).",
                     "Modo edición de plan",
                     MessageBoxButton.OK,
                     MessageBoxImage.Information);
@@ -259,10 +262,17 @@ namespace Sistema_Gimnasio.Views
             }
         }
 
+        private void btnCancelarEdicion_Click(object sender, RoutedEventArgs e)
+        {
+            LimpiarFormularioEdicion();
+        }
+
         private void LimpiarFormularioEdicion()
         {
             _idPlanEnEdicion = null;
             addButton.Content = "Agregar membresía";
+            txtTituloFormularioPlan.Text = "Nuevo plan";
+            btnCancelarEdicion.Visibility = Visibility.Collapsed;
             txtNombre.Text = string.Empty;
             txtDuracion.Text = string.Empty;
             txtPrecio.Text = string.Empty;
@@ -278,10 +288,11 @@ namespace Sistema_Gimnasio.Views
 
                 if (dt != null)
                 {
-                    dt.DefaultView.Sort = (membershipsDataGrid.ItemsSource as DataView)?.Sort ?? "id DESC";
+                    AgregarColumnasTarjeta(dt);
+                    dt.DefaultView.Sort = (membershipsList.ItemsSource as DataView)?.Sort ?? "id DESC";
                     FiltroTabla.Aplicar(dt.DefaultView, txtSearch.Text);
 
-                    membershipsDataGrid.ItemsSource = dt.DefaultView;
+                    membershipsList.ItemsSource = dt.DefaultView;
                 }
                 else
                 {
@@ -290,7 +301,7 @@ namespace Sistema_Gimnasio.Views
             }
             catch (AutorizacionException ex)
             {
-                membershipsDataGrid.ItemsSource = null;
+                membershipsList.ItemsSource = null;
                 System.Windows.MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
             catch (Exception ex)
@@ -299,12 +310,66 @@ namespace Sistema_Gimnasio.Views
             }
         }
 
-        private void membershipsDataGrid_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        private void membershipsList_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
+        }
+
+        // Textos de las tarjetas: precio, duración y, por plan, socios vigentes y lo esperado (reporte de Pagos_conexion).
+        private static void AgregarColumnasTarjeta(DataTable dt)
+        {
+            CultureInfo mexico = CultureInfo.GetCultureInfo("es-MX");
+            Dictionary<long, Pagos_agregar> activos = new Dictionary<long, Pagos_agregar>();
+            try
+            {
+                foreach (Pagos_agregar p in new Pagos_conexion().ObtenerReporteMembresiasActivos())
+                {
+                    if (p.IdMembresia.HasValue)
+                    {
+                        activos[p.IdMembresia.Value] = p;
+                    }
+                }
+            }
+            catch (Exception)
+            {
+                // Sin permiso de reportes: las tarjetas muestran "—" en socios y esperado.
+            }
+
+            foreach (string nombre in new[] { "PrecioTexto", "DuracionTexto", "SociosTexto", "EsperadoTexto" })
+            {
+                if (!dt.Columns.Contains(nombre))
+                {
+                    dt.Columns.Add(nombre, typeof(string));
+                }
+            }
+
+            foreach (DataRow fila in dt.Rows)
+            {
+                decimal precio = fila["Precio"] == DBNull.Value ? 0m : Convert.ToDecimal(fila["Precio"]);
+                fila["PrecioTexto"] = precio.ToString(precio % 1 == 0 ? "C0" : "C2", mexico);
+                fila["DuracionTexto"] = fila["Duracion"] + " " + fila["UnidadDuracion"];
+
+                Pagos_agregar dato;
+                long id = Convert.ToInt64(fila["id"]);
+                if (activos.TryGetValue(id, out dato))
+                {
+                    fila["SociosTexto"] = dato.TotalUsuarios.ToString("N0", mexico);
+                    fila["EsperadoTexto"] = dato.TotalEsperado.ToString("C2", mexico);
+                }
+                else if (activos.Count > 0)
+                {
+                    fila["SociosTexto"] = "0";
+                    fila["EsperadoTexto"] = (0m).ToString("C2", mexico);
+                }
+                else
+                {
+                    fila["SociosTexto"] = "—";
+                    fila["EsperadoTexto"] = "—";
+                }
+            }
         }
         private void txtSearch_TextChanged(object sender, TextChangedEventArgs e)
         {
-            FiltroTabla.Aplicar(membershipsDataGrid?.ItemsSource as DataView, ((TextBox)sender).Text);
+            FiltroTabla.Aplicar(membershipsList?.ItemsSource as DataView, ((TextBox)sender).Text);
         }
     }
 }

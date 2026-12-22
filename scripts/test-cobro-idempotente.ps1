@@ -200,9 +200,38 @@ try {
         ($pagosConnText -match 'UltimoNombreHistorico') -and
         ($pagosConnText -match 'COALESCE\s*\(\s*m\.Nombre\s*,\s*u\.NombrePlanHistorico') -and
         ($pagosConnText -match 'COALESCE\s*\(\s*mi\.nombre\s*,\s*p\.NombreSocioHistorico\s*,\s*N''Socio desconocido''\s*\)') -and
+        ($pagosConnText -match 'COALESCE\s*\(\s*NULLIF\s*\(\s*LTRIM\s*\(\s*RTRIM\s*\(\s*p\.NombreSocioHistorico\s*\)\s*\)\s*,\s*N''''\s*\)\s*,\s*NULLIF\s*\(\s*LTRIM\s*\(\s*RTRIM\s*\(\s*mi\.nombre\s*\)\s*\)\s*,\s*N''''\s*\)\s*,\s*N''Socio desconocido''\s*\)') -and
         ($pagosConnText -match 'LEFT\s+JOIN\s+Miembros\s+mi\s+ON\s+p\.IdMiembro\s*=\s*mi\.id') -and
         (-not ($pagosConnText -match 'p\.ID\s*=\s*m\.id'))
     ) "Pagos_conexion.cs consolida por IdMembresia sin partir subtotales al renombrar y usa NombreSocioHistorico cuando IdMiembro es NULL"
+
+    Assert-Check "Pagos del periodo y Pagos recientes muestran el mismo nombre histórico del socio (NombreSocioHistorico primero)" (
+        ([regex]::Matches($pagosConnText, "COALESCE\s*\(\s*NULLIF\s*\(\s*LTRIM\s*\(\s*RTRIM\s*\(\s*p\.NombreSocioHistorico\s*\)\s*\)\s*,\s*N''\s*\)").Count -ge 2) -and
+        ($pagosConnText -match "AS\s+NombreSocio,") -and
+        ($pagosConnText -match "AS\s+Titulo,")
+    ) "ObtenerPagosDelPeriodo y ObtenerActividadReciente usan la misma expresión de nombre"
+
+    # Inicio (rediseño): total histórico, centavos de caja y una sola ventana de vencimientos.
+    $inicioCsText = Get-Content -LiteralPath (Join-Path $RepoRoot "Sistema_Gimnasio\InicioView.xaml.cs") -Raw -Encoding UTF8
+    $inicioXamlText = Get-Content -LiteralPath (Join-Path $RepoRoot "Sistema_Gimnasio\InicioView.xaml") -Raw -Encoding UTF8
+    $miembrosCsText = Get-Content -LiteralPath (Join-Path $RepoRoot "Sistema_Gimnasio\MiembrosView.xaml.cs") -Raw -Encoding UTF8
+    Assert-Check "Inicio conserva el total histórico, muestra los importes con centavos (C2) y no usa C0 para dinero de caja" (
+        ($inicioXamlText -match 'x:Name="txtTotalPagado"') -and
+        ($inicioCsText -match 'txtTotalPagado\.Text\s*=\s*pagosConexion\.ObtenerTotal\(\)\.ToString\("C2"') -and
+        (-not ($inicioCsText -match 'txtTotalPagado\w*\.Text\s*=[^;]*"C0"'))
+    ) "Total histórico presente; hoy, semana y mes en C2"
+    Assert-Check "Inicio y el filtro Vencen pronto de Miembros comparten VigenciaVista.DiasVencePronto; un fallo de SQL ofrece Reintentar" (
+        ($inicioCsText -match 'ObtenerSociosPorVencer\([^;]*VigenciaVista\.DiasVencePronto\)') -and
+        ($miembrosCsText -match 'DiasRestantes\s*<=\s*"\s*\+\s*VigenciaVista\.DiasVencePronto') -and
+        ($inicioXamlText -match 'x:Name="panelErrorPorVencer"') -and ($inicioCsText -match 'ReintentarPorVencer_Click')
+    ) "Misma ventana en ambos lados y estado de error propio"
+    Assert-Check "Miembros distingue fallo de la consulta de huellas de conjunto vacío" (
+        ($miembrosCsText -match 'HuellaConocida') -and ($miembrosCsText -match 'chipSinHuella\.IsEnabled\s*=\s*!huellasDesconocidas')
+    ) "Sin insignia ni filtro engañoso cuando no se pudo consultar"
+    Assert-Check "Miembros deduce huella desconocida del resultado de la consulta (también con 0 socios) e Inicio ajusta los importes al ancho" (
+        ($miembrosCsText -match 'ActualizarConteos\s*\(\s*dt\s*,\s*idsSinHuella\s*==\s*null\s*\)') -and
+        ([regex]::Matches($inicioXamlText, 'Viewbox\s+Stretch="Uniform"\s+StretchDirection="DownOnly"').Count -ge 5)
+    ) "El estado no depende de recorrer filas; los 5 importes se reducen en vez de recortarse"
 
     Assert-Check "PagoButWindow reutiliza referencia pendiente de app, consulta ObtenerPagoPorReferencia y permite descarte explícito" (
         ($pagoButText -match 'ControlReintentoCobro') -and

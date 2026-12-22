@@ -7,120 +7,341 @@
              xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
              mc:Ignorable="d" d:DesignHeight="600" d:DesignWidth="880"
              FontSize="13" Language="es-MX" UseLayoutRounding="True">
-    <Grid Margin="24,16,24,20">
-        <Grid.RowDefinitions>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="*"/>
-            <RowDefinition Height="Auto"/>
-        </Grid.RowDefinitions>
-        <Grid>
-            <TextBlock Style="{StaticResource PageTitle}" Text="Miembros"/>
-            <Button Style="{StaticResource PrimaryAction}" Click="addButton_Click">
-                <StackPanel Orientation="Horizontal">
-                    <Icon:PackIconMaterial Kind="Plus" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                    <TextBlock Text="Agregar miembro"/>
-                </StackPanel>
-            </Button>
-        </Grid>
-        <Grid Grid.Row="2" Margin="0,18,0,14">
-            <TextBox x:Name="txtSearch" Style="{StaticResource SearchBox}" TextChanged="txtSearch_TextChanged"
-                     Tag="Buscar por nombre, ID o membresía"/>
-            <Button Style="{StaticResource SecondaryAction}" Content="Actualizar estados" Click="ActualizarEstados_Click"/>
-        </Grid>
-        <Border Grid.Row="3" Style="{StaticResource GlassCard}" Padding="3">
+    <UserControl.Resources>
+        <!-- Valor de las filas de la ficha: texto a la derecha -->
+        <Style x:Key="FichaValor" TargetType="TextBlock">
+            <Setter Property="HorizontalAlignment" Value="Right"/>
+            <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+            <Setter Property="MaxWidth" Value="190"/>
+        </Style>
+        <!-- Línea divisoria de la ficha -->
+        <Style x:Key="FichaFila" TargetType="Border">
+            <Setter Property="BorderBrush" Value="{DynamicResource Line}"/>
+            <Setter Property="BorderThickness" Value="0,0,0,1"/>
+            <Setter Property="Padding" Value="0,10"/>
+        </Style>
+    </UserControl.Resources>
+    <Grid>
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="Auto"/>
+        </Grid.ColumnDefinitions>
+
+        <Grid Grid.Column="0" Margin="24,16,24,20">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="*"/>
+                <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
+
+            <!-- Encabezado: título, búsqueda y acciones -->
             <Grid>
-                <DataGrid x:Name="membersDataGrid" Style="{StaticResource RecordsTable}">
-                    <DataGrid.Columns>
-                        <DataGridTextColumn Header="ID" Binding="{Binding id}" Width="Auto" MinWidth="54"
-                                            ElementStyle="{StaticResource TableText}" SortDirection="Descending"/>
-                        <DataGridTemplateColumn Header="Miembro" SortMemberPath="nombre" Width="*" MinWidth="145">
-                            <DataGridTemplateColumn.CellTemplate>
-                                <DataTemplate>
-                                    <DockPanel>
-                                        <Border Background="{DynamicResource Soft}" CornerRadius="14" Width="28" Height="28" Margin="0,0,8,0">
-                                            <TextBlock Text="{Binding Iniciales}" Foreground="{DynamicResource Ink}" FontWeight="SemiBold"
-                                                       FontSize="11" HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                        </Border>
-                                        <TextBlock Text="{Binding nombre}" Style="{StaticResource NameText}"/>
-                                    </DockPanel>
-                                </DataTemplate>
-                            </DataGridTemplateColumn.CellTemplate>
-                        </DataGridTemplateColumn>
-                        <DataGridTemplateColumn Header="Estado" SortMemberPath="estado" Width="Auto" MinWidth="110">
-                            <DataGridTemplateColumn.CellTemplate>
-                                <DataTemplate>
-                                    <Border x:Name="Badge" Background="{DynamicResource GrayBg}" Padding="8,4" CornerRadius="8" HorizontalAlignment="Left">
-                                        <TextBlock x:Name="Status" Text="{Binding estado}" Foreground="{DynamicResource Muted}" FontSize="12" FontWeight="SemiBold"/>
-                                    </Border>
-                                    <DataTemplate.Triggers>
-                                        <DataTrigger Binding="{Binding estado}" Value="Activo">
-                                            <Setter TargetName="Badge" Property="Background" Value="{DynamicResource OkBg}"/>
-                                            <Setter TargetName="Status" Property="Foreground" Value="{DynamicResource Ok}"/>
-                                        </DataTrigger>
-                                        <DataTrigger Binding="{Binding estado}" Value="Inactivo">
-                                            <Setter TargetName="Badge" Property="Background" Value="{DynamicResource BadBg}"/>
-                                            <Setter TargetName="Status" Property="Foreground" Value="{DynamicResource Bad}"/>
-                                        </DataTrigger>
-                                    </DataTemplate.Triggers>
-                                </DataTemplate>
-                            </DataGridTemplateColumn.CellTemplate>
-                        </DataGridTemplateColumn>
-                        <DataGridTextColumn Header="Membresía" Binding="{Binding NombreMembresia, TargetNullValue=—}"
-                                            Width="0.65*" MinWidth="105" ElementStyle="{StaticResource TableText}"/>
-                        <DataGridTextColumn Header="Inicio" Binding="{Binding fechaInicio, StringFormat=dd/MM/yyyy, TargetNullValue=—}"
-                                            Width="96" ElementStyle="{StaticResource TableText}"/>
-                        <DataGridTextColumn Header="Fin" Binding="{Binding fechaFin, StringFormat=dd/MM/yyyy, TargetNullValue=—}"
-                                            Width="96" ElementStyle="{StaticResource TableText}"/>
-                        <DataGridTemplateColumn Header="Opciones" CanUserSort="False" Width="Auto">
-                            <DataGridTemplateColumn.CellTemplate>
-                                <DataTemplate>
-                                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
-                                        <Button Style="{StaticResource RowAction}" Click="editButton_Click"
-                                                ToolTip="Editar miembro" Foreground="{DynamicResource Ink2}">
-                                            <Icon:PackIconMaterial Kind="PencilOutline" Width="17" Height="17"/>
-                                        </Button>
-                                        <Button Style="{StaticResource RowAction}" Click="trashButton_Click" Loaded="trashButton_Loaded"
-                                                ToolTip="Eliminar miembro" Foreground="{DynamicResource Bad}">
-                                            <Icon:PackIconMaterial Kind="TrashCanOutline" Width="17" Height="17"/>
-                                        </Button>
-                                        <Button Style="{StaticResource RowAction}" Click="payButton_Click"
-                                                ToolTip="Registrar pago" Foreground="{DynamicResource Ink2}">
-                                            <Icon:PackIconMaterial Kind="Cash" Width="17" Height="17"/>
-                                        </Button>
-                                        <Button x:Name="receiptButton" Style="{StaticResource RowAction}" Click="receiptButton_Click"
-                                                ToolTip="Historial y comprobantes del socio" Foreground="{DynamicResource Ink2}">
-                                            <Icon:PackIconMaterial Kind="Receipt" Width="17" Height="17"/>
-                                        </Button>
-                                    </StackPanel>
-                                </DataTemplate>
-                            </DataGridTemplateColumn.CellTemplate>
-                        </DataGridTemplateColumn>
-                    </DataGrid.Columns>
-                </DataGrid>
-                <TextBlock HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="{DynamicResource Muted}"
-                           Text="Sin registros. Revisa la búsqueda o agrega un registro.">
-                    <TextBlock.Style>
-                        <Style TargetType="TextBlock">
-                            <Setter Property="Visibility" Value="Collapsed"/>
-                            <Style.Triggers>
-                                <DataTrigger Binding="{Binding HasItems, ElementName=membersDataGrid}" Value="False">
-                                    <Setter Property="Visibility" Value="Visible"/>
-                                </DataTrigger>
-                            </Style.Triggers>
-                        </Style>
-                    </TextBlock.Style>
-                </TextBlock>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel VerticalAlignment="Center">
+                    <TextBlock Style="{StaticResource PageTitle}" Text="Miembros"/>
+                    <TextBlock x:Name="txtResumenMiembros" Style="{StaticResource MutedText}" Margin="1,2,0,0"/>
+                </StackPanel>
+                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                    <TextBox x:Name="txtSearch" Style="{StaticResource SearchBox}" TextChanged="txtSearch_TextChanged"
+                             Tag="Buscar por nombre, ID o membresía" Margin="0,0,10,0"/>
+                    <Button Style="{StaticResource SecondaryAction}" Click="ActualizarEstados_Click" Margin="0,0,8,0">
+                        <StackPanel Orientation="Horizontal">
+                            <Icon:PackIconMaterial Kind="Refresh" Width="13" Height="13" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                            <TextBlock Text="Actualizar estados"/>
+                        </StackPanel>
+                    </Button>
+                    <Button Style="{StaticResource PrimaryAction}" Click="addButton_Click">
+                        <StackPanel Orientation="Horizontal">
+                            <Icon:PackIconMaterial Kind="Plus" Width="13" Height="13" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                            <TextBlock Text="Agregar miembro"/>
+                        </StackPanel>
+                    </Button>
+                </StackPanel>
             </Grid>
+
+            <!-- Filtros con conteo -->
+            <WrapPanel Grid.Row="1" Margin="0,16,0,14">
+                <RadioButton x:Name="chipTodos" Style="{StaticResource FiltroChip}" Content="Todos" IsChecked="True" Click="Filtro_Click"/>
+                <RadioButton x:Name="chipActivos" Style="{StaticResource FiltroChip}" Content="Activos" Click="Filtro_Click"/>
+                <RadioButton x:Name="chipVencen" Style="{StaticResource FiltroChip}" Content="Vencen pronto" Click="Filtro_Click"/>
+                <RadioButton x:Name="chipInactivos" Style="{StaticResource FiltroChip}" Content="Inactivos" Click="Filtro_Click"/>
+                <RadioButton x:Name="chipSinHuella" Style="{StaticResource FiltroChip}" Content="Sin huella" Click="Filtro_Click"/>
+                <!-- Aviso no modal: la consulta de huellas falló; no se muestra ninguna huella como registrada ni el filtro «Sin huella» -->
+                <TextBlock x:Name="txtAvisoHuellas" Visibility="Collapsed" VerticalAlignment="Center" Margin="6,0,0,0"
+                           Foreground="{DynamicResource Warn}" TextWrapping="Wrap" MaxWidth="520"
+                           Text="No se pudo consultar las huellas registradas: el indicador y el filtro «Sin huella» no están disponibles. Se reintenta al recargar."/>
+            </WrapPanel>
+
+            <Border Grid.Row="2" Style="{StaticResource GlassCard}" Padding="3">
+                <Grid>
+                    <DataGrid x:Name="membersDataGrid" Style="{StaticResource RecordsTable}" RowHeight="58"
+                              SelectionChanged="membersDataGrid_SelectionChanged">
+                        <DataGrid.Columns>
+                            <DataGridTextColumn Header="ID" Binding="{Binding id}" Width="Auto" MinWidth="54"
+                                                ElementStyle="{StaticResource TableText}" SortDirection="Descending"/>
+                            <DataGridTemplateColumn Header="Miembro" SortMemberPath="nombre" Width="*" MinWidth="170">
+                                <DataGridTemplateColumn.CellTemplate>
+                                    <DataTemplate>
+                                        <DockPanel>
+                                            <Border Style="{StaticResource Avatar}" Margin="0,0,10,0">
+                                                <TextBlock Text="{Binding Iniciales}" FontWeight="SemiBold" FontSize="11"
+                                                           HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                            </Border>
+                                            <StackPanel VerticalAlignment="Center">
+                                                <TextBlock Text="{Binding nombre}" Style="{StaticResource NameText}"/>
+                                                <TextBlock Text="{Binding TelefonoTexto}" Style="{StaticResource TableText}" FontSize="12"
+                                                           Foreground="{DynamicResource Muted}"/>
+                                            </StackPanel>
+                                        </DockPanel>
+                                    </DataTemplate>
+                                </DataGridTemplateColumn.CellTemplate>
+                            </DataGridTemplateColumn>
+                            <DataGridTemplateColumn Header="Membresía" SortMemberPath="NombreMembresia" Width="0.7*" MinWidth="120">
+                                <DataGridTemplateColumn.CellTemplate>
+                                    <DataTemplate>
+                                        <StackPanel VerticalAlignment="Center">
+                                            <TextBlock Text="{Binding NombreMembresia, TargetNullValue=—}" Style="{StaticResource TableText}"/>
+                                            <TextBlock Text="{Binding PlanDetalle}" Style="{StaticResource TableText}" FontSize="12"
+                                                       Foreground="{DynamicResource Muted}"/>
+                                        </StackPanel>
+                                    </DataTemplate>
+                                </DataGridTemplateColumn.CellTemplate>
+                            </DataGridTemplateColumn>
+                            <DataGridTemplateColumn Header="Vigencia" SortMemberPath="fechaFin" Width="1.1*" MinWidth="190">
+                                <DataGridTemplateColumn.CellTemplate>
+                                    <DataTemplate>
+                                        <StackPanel VerticalAlignment="Center">
+                                            <TextBlock Text="{Binding VigenciaRango}" Style="{StaticResource TableText}"/>
+                                            <ProgressBar x:Name="Barra" Maximum="1" Value="{Binding Progreso, Mode=OneWay}" Height="4"
+                                                         Margin="0,7,0,0" Foreground="{DynamicResource Brand}"/>
+                                        </StackPanel>
+                                        <DataTemplate.Triggers>
+                                            <DataTrigger Binding="{Binding EstadoClave}" Value="warn">
+                                                <Setter TargetName="Barra" Property="Foreground" Value="{DynamicResource Warn}"/>
+                                            </DataTrigger>
+                                            <DataTrigger Binding="{Binding EstadoClave}" Value="bad">
+                                                <Setter TargetName="Barra" Property="Foreground" Value="{DynamicResource Bad}"/>
+                                            </DataTrigger>
+                                        </DataTemplate.Triggers>
+                                    </DataTemplate>
+                                </DataGridTemplateColumn.CellTemplate>
+                            </DataGridTemplateColumn>
+                            <DataGridTemplateColumn Header="Estado" SortMemberPath="DiasRestantes" Width="Auto" MinWidth="140">
+                                <DataGridTemplateColumn.CellTemplate>
+                                    <DataTemplate>
+                                        <StackPanel VerticalAlignment="Center">
+                                            <Border x:Name="Badge" Style="{StaticResource EstadoBadge}">
+                                                <TextBlock x:Name="Status" Text="{Binding EstadoEtiqueta}" Foreground="{DynamicResource Muted}"
+                                                           FontSize="12" FontWeight="SemiBold"/>
+                                            </Border>
+                                            <TextBlock Text="{Binding VigenciaTexto}" Style="{StaticResource TableText}" FontSize="12"
+                                                       Foreground="{DynamicResource Muted}" Margin="0,3,0,0"/>
+                                        </StackPanel>
+                                        <DataTemplate.Triggers>
+                                            <DataTrigger Binding="{Binding EstadoClave}" Value="ok">
+                                                <Setter TargetName="Badge" Property="Background" Value="{DynamicResource OkBg}"/>
+                                                <Setter TargetName="Status" Property="Foreground" Value="{DynamicResource Ok}"/>
+                                            </DataTrigger>
+                                            <DataTrigger Binding="{Binding EstadoClave}" Value="warn">
+                                                <Setter TargetName="Badge" Property="Background" Value="{DynamicResource WarnBg}"/>
+                                                <Setter TargetName="Status" Property="Foreground" Value="{DynamicResource Warn}"/>
+                                            </DataTrigger>
+                                            <DataTrigger Binding="{Binding EstadoClave}" Value="bad">
+                                                <Setter TargetName="Badge" Property="Background" Value="{DynamicResource BadBg}"/>
+                                                <Setter TargetName="Status" Property="Foreground" Value="{DynamicResource Bad}"/>
+                                            </DataTrigger>
+                                        </DataTemplate.Triggers>
+                                    </DataTemplate>
+                                </DataGridTemplateColumn.CellTemplate>
+                            </DataGridTemplateColumn>
+                            <DataGridTemplateColumn Header="Huella" SortMemberPath="TieneHuella" Width="Auto" MinWidth="80">
+                                <DataGridTemplateColumn.CellTemplate>
+                                    <DataTemplate>
+                                        <Icon:PackIconMaterial x:Name="IconoHuella" Kind="Fingerprint" Width="18" Height="18"
+                                                               HorizontalAlignment="Left" VerticalAlignment="Center"
+                                                               Foreground="{DynamicResource Ok}" ToolTip="Huella registrada"/>
+                                        <DataTemplate.Triggers>
+                                            <!-- Estado desconocido (la consulta falló): sin insignia, para no afirmar nada falso -->
+                                            <DataTrigger Binding="{Binding HuellaConocida}" Value="False">
+                                                <Setter TargetName="IconoHuella" Property="Visibility" Value="Hidden"/>
+                                            </DataTrigger>
+                                            <DataTrigger Binding="{Binding TieneHuella}" Value="False">
+                                                <Setter TargetName="IconoHuella" Property="Foreground" Value="{DynamicResource Warn}"/>
+                                                <Setter TargetName="IconoHuella" Property="ToolTip" Value="Sin huella registrada"/>
+                                            </DataTrigger>
+                                        </DataTemplate.Triggers>
+                                    </DataTemplate>
+                                </DataGridTemplateColumn.CellTemplate>
+                            </DataGridTemplateColumn>
+                        </DataGrid.Columns>
+                    </DataGrid>
+                    <TextBlock HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="{DynamicResource Muted}"
+                               Text="Sin registros. Revisa la búsqueda o agrega un registro.">
+                        <TextBlock.Style>
+                            <Style TargetType="TextBlock">
+                                <Setter Property="Visibility" Value="Collapsed"/>
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding HasItems, ElementName=membersDataGrid}" Value="False">
+                                        <Setter Property="Visibility" Value="Visible"/>
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </TextBlock.Style>
+                    </TextBlock>
+                </Grid>
+            </Border>
+            <TextBlock Grid.Row="3" Margin="0,12,0,0" Foreground="{DynamicResource Muted}">
+                <TextBlock.Text>
+                    <MultiBinding StringFormat="{}{0} de {1} registros" FallbackValue="Sin registros">
+                        <Binding ElementName="membersDataGrid" Path="Items.Count"/>
+                        <Binding ElementName="membersDataGrid" Path="ItemsSource.Table.Rows.Count"/>
+                    </MultiBinding>
+                </TextBlock.Text>
+            </TextBlock>
+        </Grid>
+
+        <!-- Ficha lateral del socio seleccionado (su DataContext es la fila DataRowView) -->
+        <Border x:Name="fichaPanel" Grid.Column="1" Width="380" Margin="0,16,20,20" Padding="20,16"
+                Style="{StaticResource FloatPanel}" Visibility="Collapsed">
+            <ScrollViewer VerticalScrollBarVisibility="Auto">
+                <StackPanel>
+                    <Grid>
+                        <TextBlock Style="{StaticResource SectionLabel}" VerticalAlignment="Center">
+                            <Run Text="MIEMBRO · "/><Run Text="{Binding id, Mode=OneWay}"/>
+                        </TextBlock>
+                        <Button x:Name="btnCerrarFicha" Style="{StaticResource GhostAction}" Width="30" Height="30" Padding="0"
+                                HorizontalAlignment="Right" ToolTip="Cerrar ficha" Click="CerrarFicha_Click">
+                            <Icon:PackIconMaterial Kind="Close" Width="12" Height="12"/>
+                        </Button>
+                    </Grid>
+
+                    <DockPanel Margin="0,14,0,0">
+                        <Border Style="{StaticResource Avatar}" Width="56" Height="56" CornerRadius="28" Margin="0,0,14,0">
+                            <TextBlock Text="{Binding Iniciales}" FontWeight="SemiBold" FontSize="18"
+                                       HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <StackPanel VerticalAlignment="Center">
+                            <TextBlock Text="{Binding nombre}" FontSize="18" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                            <Border x:Name="FichaBadge" Style="{StaticResource EstadoBadge}" Margin="0,5,0,0">
+                                <TextBlock x:Name="FichaStatus" Text="{Binding EstadoEtiqueta}" Foreground="{DynamicResource Muted}"
+                                           FontSize="12" FontWeight="SemiBold"/>
+                            </Border>
+                        </StackPanel>
+                    </DockPanel>
+
+                    <Grid Margin="0,16,0,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <Button Style="{StaticResource PrimaryAction}" HorizontalAlignment="Stretch" Click="payButton_Click" Margin="0,0,8,0">
+                            <StackPanel Orientation="Horizontal">
+                                <Icon:PackIconMaterial Kind="Cash" Width="14" Height="14" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                <TextBlock Text="Registrar pago"/>
+                            </StackPanel>
+                        </Button>
+                        <Button Grid.Column="1" Style="{StaticResource SecondaryAction}" Click="editButton_Click">
+                            <StackPanel Orientation="Horizontal">
+                                <Icon:PackIconMaterial Kind="PencilOutline" Width="14" Height="14" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                <TextBlock Text="Editar"/>
+                            </StackPanel>
+                        </Button>
+                    </Grid>
+
+                    <!-- Plan y vigencia -->
+                    <Border Style="{StaticResource GlassCard}" Padding="16,14" Margin="0,16,0,0">
+                        <StackPanel>
+                            <DockPanel>
+                                <TextBlock DockPanel.Dock="Right" Text="{Binding PlanDetalle}" Foreground="{DynamicResource Muted}"/>
+                                <TextBlock Text="{Binding NombreMembresia, TargetNullValue=Sin membresía}" FontWeight="SemiBold" FontSize="15"/>
+                            </DockPanel>
+                            <ProgressBar x:Name="FichaBarra" Maximum="1" Value="{Binding Progreso, Mode=OneWay}" Height="5" Margin="0,12,0,0"/>
+                            <Grid Margin="0,10,0,0">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <StackPanel>
+                                    <TextBlock Text="INICIO" Style="{StaticResource SectionLabel}"/>
+                                    <TextBlock Text="{Binding InicioTexto}" FontWeight="SemiBold"/>
+                                </StackPanel>
+                                <StackPanel Grid.Column="1" HorizontalAlignment="Center">
+                                    <TextBlock Text="RESTAN" Style="{StaticResource SectionLabel}" HorizontalAlignment="Center"/>
+                                    <TextBlock Text="{Binding RestanTexto}" FontWeight="SemiBold" HorizontalAlignment="Center"/>
+                                </StackPanel>
+                                <StackPanel Grid.Column="2" HorizontalAlignment="Right">
+                                    <TextBlock Text="FIN" Style="{StaticResource SectionLabel}" HorizontalAlignment="Right"/>
+                                    <TextBlock Text="{Binding FinTexto}" FontWeight="SemiBold" HorizontalAlignment="Right"/>
+                                </StackPanel>
+                            </Grid>
+                            <Border x:Name="FichaAviso" CornerRadius="10" Padding="12,9" Margin="0,12,0,0" Visibility="Collapsed"
+                                    Background="{DynamicResource WarnBg}">
+                                <TextBlock x:Name="FichaAvisoTexto" Text="{Binding AvisoPago}" TextWrapping="Wrap" FontSize="12"
+                                           Foreground="{DynamicResource Warn}"/>
+                            </Border>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Datos -->
+                    <Border Style="{StaticResource GlassCard}" Padding="16,4" Margin="0,12,0,0">
+                        <StackPanel>
+                            <Border Style="{StaticResource FichaFila}">
+                                <DockPanel>
+                                    <Icon:PackIconMaterial Kind="Phone" Width="14" Height="14" Foreground="{DynamicResource Muted}" Margin="0,0,10,0" VerticalAlignment="Center"/>
+                                    <TextBlock Text="Teléfono" Foreground="{DynamicResource Muted}" VerticalAlignment="Center"/>
+                                    <TextBlock Text="{Binding TelefonoTexto}" Style="{StaticResource FichaValor}"/>
+                                </DockPanel>
+                            </Border>
+                            <Border Style="{StaticResource FichaFila}">
+                                <DockPanel>
+                                    <Icon:PackIconMaterial Kind="MapMarker" Width="14" Height="14" Foreground="{DynamicResource Muted}" Margin="0,0,10,0" VerticalAlignment="Center"/>
+                                    <TextBlock Text="Dirección" Foreground="{DynamicResource Muted}" VerticalAlignment="Center"/>
+                                    <TextBlock Text="{Binding DireccionTexto}" Style="{StaticResource FichaValor}" ToolTip="{Binding DireccionTexto}"/>
+                                </DockPanel>
+                            </Border>
+                            <Border Style="{StaticResource FichaFila}">
+                                <DockPanel>
+                                    <Icon:PackIconMaterial Kind="Account" Width="14" Height="14" Foreground="{DynamicResource Muted}" Margin="0,0,10,0" VerticalAlignment="Center"/>
+                                    <TextBlock Text="Edad" Foreground="{DynamicResource Muted}" VerticalAlignment="Center"/>
+                                    <TextBlock Text="{Binding EdadTexto}" Style="{StaticResource FichaValor}"/>
+                                </DockPanel>
+                            </Border>
+                            <Border Style="{StaticResource FichaFila}">
+                                <DockPanel>
+                                    <Icon:PackIconMaterial Kind="Calendar" Width="14" Height="14" Foreground="{DynamicResource Muted}" Margin="0,0,10,0" VerticalAlignment="Center"/>
+                                    <TextBlock Text="Registrado" Foreground="{DynamicResource Muted}" VerticalAlignment="Center"/>
+                                    <TextBlock Text="{Binding RegistroTexto}" Style="{StaticResource FichaValor}"/>
+                                </DockPanel>
+                            </Border>
+                            <Border Style="{StaticResource FichaFila}" BorderThickness="0">
+                                <DockPanel>
+                                    <Icon:PackIconMaterial Kind="Fingerprint" Width="14" Height="14" Foreground="{DynamicResource Muted}" Margin="0,0,10,0" VerticalAlignment="Center"/>
+                                    <TextBlock Text="Huella" Foreground="{DynamicResource Muted}" VerticalAlignment="Center"/>
+                                    <TextBlock x:Name="FichaHuella" Text="{Binding HuellaTexto}" Style="{StaticResource FichaValor}"
+                                               Foreground="{DynamicResource Ok}" FontWeight="SemiBold"/>
+                                </DockPanel>
+                            </Border>
+                        </StackPanel>
+                    </Border>
+
+                    <Button x:Name="receiptButton" Style="{StaticResource GhostAction}" HorizontalAlignment="Stretch" Margin="0,12,0,0" Click="receiptButton_Click">
+                        <TextBlock Text="Historial y comprobantes"/>
+                    </Button>
+                    <Button x:Name="btnEliminarFicha" Style="{StaticResource GhostAction}" HorizontalAlignment="Stretch" Margin="0,4,0,0"
+                            Foreground="{DynamicResource Bad}" Click="trashButton_Click" Loaded="trashButton_Loaded">
+                        <StackPanel Orientation="Horizontal">
+                            <Icon:PackIconMaterial Kind="TrashCanOutline" Width="14" Height="14" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                            <TextBlock Text="Eliminar miembro"/>
+                        </StackPanel>
+                    </Button>
+                </StackPanel>
+            </ScrollViewer>
         </Border>
-        <TextBlock Grid.Row="4" Margin="0,12,0,0" Foreground="{DynamicResource Muted}">
-            <TextBlock.Text>
-                <MultiBinding StringFormat="{}{0} de {1} registros" FallbackValue="Sin registros">
-                    <Binding ElementName="membersDataGrid" Path="Items.Count"/>
-                    <Binding ElementName="membersDataGrid" Path="ItemsSource.Table.Rows.Count"/>
-                </MultiBinding>
-            </TextBlock.Text>
-        </TextBlock>
     </Grid>
 </UserControl>

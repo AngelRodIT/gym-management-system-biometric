@@ -1,5 +1,6 @@
 using System;
 using System.Globalization;
+using System.Collections.Generic;
 using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
@@ -12,6 +13,7 @@ namespace Sistema_Gimnasio
         private static readonly CultureInfo Mexico = CultureInfo.GetCultureInfo("es-MX");
         private readonly Pagos_conexion conexion = new Pagos_conexion();
         private bool cambiandoPeriodo;
+        private List<PagoPeriodo> pagosPeriodo = new List<PagoPeriodo>();
 
         public PagosView()
         {
@@ -63,6 +65,32 @@ namespace Sistema_Gimnasio
             ErrorPeriodo.Visibility = Visibility.Visible;
         }
 
+        private void Desglose_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            MostrarPagos(Desglose.SelectedItem as DesglosePlan);
+        }
+
+        private void QuitarFiltroPlan_Click(object sender, RoutedEventArgs e)
+        {
+            Desglose.SelectedItem = null;
+        }
+
+        // Lista los pagos del periodo; si hay un plan elegido en el desglose, solo los de ese plan.
+        private void MostrarPagos(DesglosePlan plan)
+        {
+            IEnumerable<PagoPeriodo> lista = pagosPeriodo;
+            if (plan != null)
+            {
+                lista = lista.Where(p => (long?)p.IdMembresia == plan.IdMembresia);
+            }
+
+            List<PagoPeriodo> visibles = lista.ToList();
+            ListaPagos.ItemsSource = visibles;
+            SinPagos.Visibility = visibles.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            TituloPagos.Text = plan == null ? "Pagos del periodo" : "Pagos · " + plan.Nombre;
+            QuitarFiltroPlan.Visibility = plan == null ? Visibility.Collapsed : Visibility.Visible;
+        }
+
         private void CargarDatos()
         {
             if (!Desde.SelectedDate.HasValue || !Hasta.SelectedDate.HasValue)
@@ -88,7 +116,9 @@ namespace Sistema_Gimnasio
                 decimal total = planes + visitas.TotalVisitas;
                 var filas = DesglosePlan.Combinar(activos, pagos, planes);
 
+                pagosPeriodo = conexion.ObtenerPagosDelPeriodo(inicio, fin);
                 Desglose.ItemsSource = filas;
+                MostrarPagos(null);
                 SinPlanes.Visibility = filas.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
                 TotalCobrado.Content = total.ToString("C2", Mexico);
                 TotalPlanes.Content = planes.ToString("C2", Mexico);
