@@ -162,11 +162,12 @@ function Invoke-DrillRegistration {
         [Parameter(Mandatory = $true)][string]$TaskName,
         [Parameter(Mandatory = $true)][object[]]$Arguments,
         [string]$FallbackOutbox = "",
-        [string]$ProgramDataOverride = ""
+        [string]$ProgramDataOverride = "",
+        [string]$TaskPath = $drillTaskPath
     )
     if (-not $TaskName.Contains($runId)) { throw "El nombre de tarea '$TaskName' debe contener el identificador de la corrida '$runId'." }
     if ([string]::IsNullOrWhiteSpace($FallbackOutbox)) { $FallbackOutbox = $defaultOutbox }
-    $all = @($Arguments) + @("-TaskName", $TaskName, "-TaskPath", $drillTaskPath, "-AlertFallbackOutboxDirectory", $FallbackOutbox)
+    $all = @($Arguments) + @("-TaskName", $TaskName, "-TaskPath", $TaskPath, "-AlertFallbackOutboxDirectory", $FallbackOutbox)
     return Invoke-PsFile -ScriptPath $registerPs1 -Arguments $all -ProgramDataOverride $ProgramDataOverride
 }
 
@@ -1495,12 +1496,12 @@ exit $code
             $taskRegArgs = @("-BackupDirectory", $taskBkDir, "-LogDirectory", $taskLogDir, "-InstallDirectory", $taskInstall,
                 "-NoSqlServiceAccount", "-SqlcmdPath", $sqlcmdExe, "-AlertConfigPath", $taskCfg, "-ServerInstance", $origInst)
 
-            # Primer intento que falla justo al guardar la tarea (limite de tiempo que el Programador rechaza); el segundo tiene
-            # exito. La limpieza final debe eliminarla igualmente (antes quedaba registrada como tarea diaria de SYSTEM).
-            $regFirst = Invoke-DrillRegistration -TaskName $taskName -Arguments ($taskRegArgs + "-ExecutionTimeLimitMinutes:-5") -FallbackOutbox $b6Fallback -ProgramDataOverride $b6ProgramData
-            $firstTask = Get-ScheduledTask -TaskName $taskName -TaskPath $taskPath -ErrorAction SilentlyContinue
+            # Primer intento, con el mismo nombre, que falla justo al guardar la tarea: su carpeta contiene caracteres que Windows
+            # no admite en rutas, asi que nunca puede crearse. El segundo tiene exito. La limpieza final debe eliminarla igualmente (antes quedaba registrada como tarea diaria de SYSTEM).
+            $regFirst = Invoke-DrillRegistration -TaskName $taskName -Arguments $taskRegArgs -FallbackOutbox $b6Fallback -ProgramDataOverride $b6ProgramData -TaskPath "$drillTaskPath<?>\"
+            $firstTask = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
             Assert-Check "First registration fails while saving the task (nothing registered)" `
-                ($regFirst.ExitCode -ne 0 -and $regFirst.Text.Contains("TASK_ALERT_OUTBOX_PROTECTED=$taskOutbox") -and $regFirst.Text -notmatch 'TASK_REGISTERED=' -and $null -eq $firstTask) `
+                ($regFirst.ExitCode -ne 0 -and $regFirst.Text.Contains("TASK_ALERT_OUTBOX_PROTECTED=$taskOutbox") -and $regFirst.Text -match 'Register-ScheduledTask' -and $regFirst.Text -notmatch 'TASK_REGISTERED=' -and $null -eq $firstTask) `
                 "exit=$($regFirst.ExitCode), tarea=$($null -ne $firstTask) out=$($regFirst.Text)"
 
             $reg = Invoke-DrillRegistration -TaskName $taskName -Arguments $taskRegArgs -FallbackOutbox $b6Fallback -ProgramDataOverride $b6ProgramData
