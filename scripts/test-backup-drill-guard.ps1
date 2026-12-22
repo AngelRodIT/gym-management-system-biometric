@@ -27,11 +27,13 @@ function Assert-Check {
 }
 
 function Get-TreeState {
+    # La fecha se consulta por ruta y no se toma del listado: NTFS actualiza con retraso la copia que guarda la carpeta
+    # superior, y Get-ChildItem puede devolver una fecha vieja de una subcarpeta recien modificada por este mismo script.
     param([string]$Path)
     if (-not (Test-Path -LiteralPath $Path)) { return "AUSENTE" }
     return (@(Get-ChildItem -LiteralPath $Path -Recurse -Force | Sort-Object FullName | ForEach-Object {
         $hash = if ($_.PSIsContainer) { "dir" } else { (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash }
-        "$($_.FullName)|$($_.LastWriteTimeUtc.Ticks)|$hash|$((Get-Acl -LiteralPath $_.FullName).Sddl)"
+        "$($_.FullName)|$([System.IO.File]::GetLastWriteTimeUtc($_.FullName).Ticks)|$hash|$((Get-Acl -LiteralPath $_.FullName).Sddl)"
     }) -join "`n")
 }
 
@@ -68,9 +70,10 @@ function Assert-DrillAborts {
     $r = Invoke-Drill -ResultDirectory $ResultDirectory -Environment $Environment
     Assert-Check "$Case -> drill aborts with $Reason (exit 3)" ($r.ExitCode -eq 3 -and $r.Text.Contains("DRILL_ABORTED=$Reason") -and $r.Text.Contains($Evidence)) "exit=$($r.ExitCode) out=$($r.Text)"
     $drillFolders = @(Get-ChildItem -LiteralPath $drillTemp -Force | Where-Object { $_.Name -like 'GymBackupDrill_*' -or $_.Name -eq 'backup-drill-results' })
-    $untouched = ((Get-TreeState -Path $PlantedPath) -ceq $plantedBefore) -and ((Get-DrillTrace) -ceq $traceBefore) -and
-                 ($drillFolders.Count -eq 0) -and (-not (Test-Path -LiteralPath $ResultDirectory))
-    Assert-Check "$Case -> nothing created, modified or sent" $untouched "carpetasSimulacro=$($drillFolders.Count), resultados=$(Test-Path -LiteralPath $ResultDirectory)"
+    $changes = @(Compare-Object -CaseSensitive -ReferenceObject @("$plantedBefore`n$traceBefore" -split "`n") -DifferenceObject @("$(Get-TreeState -Path $PlantedPath)`n$(Get-DrillTrace)" -split "`n") |
+        ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" })
+    $untouched = ($changes.Count -eq 0) -and ($drillFolders.Count -eq 0) -and (-not (Test-Path -LiteralPath $ResultDirectory))
+    Assert-Check "$Case -> nothing created, modified or sent" $untouched "carpetasSimulacro=$($drillFolders.Count), resultados=$(Test-Path -LiteralPath $ResultDirectory), cambios=[$($changes -join ' ; ')]"
 }
 
 $isAdmin = ([System.Security.Principal.WindowsPrincipal][System.Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
