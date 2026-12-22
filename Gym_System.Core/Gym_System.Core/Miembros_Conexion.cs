@@ -135,14 +135,17 @@ namespace Gym_System.Core
                 return false;
             }
 
-            // El detalle se guarda depurado por AuditoriaSanitizador; se compara con el mismo segmento depurado.
-            string segmentoReferencia = AuditoriaSanitizador.Sanitizar(
-                "; Ref=" + referenciaPago.Trim(),
-                AuditoriaSanitizador.MaxLongitudDetalle);
-            if (string.IsNullOrEmpty(segmentoReferencia))
+            // El detalle se guarda con los espacios colapsados, mientras que dbo.Pagos conserva la referencia tal
+            // cual (CobroReferencia.Normalizar admite espacios internos repetidos). Se compara la forma canónica,
+            // la misma regla que dbo.fn_ReferenciaCobro_Canonica en usp_ReferenciaCobro_Emitir/Anular. Si la
+            // auditoría omitió parte de la referencia por parecer un secreto, no prueba nada: falla cerrado en ambos.
+            string referenciaCanonica = AuditoriaSanitizador.ColapsarEspacios(referenciaPago);
+            if (referenciaCanonica.Length == 0)
             {
                 return false;
             }
+
+            string segmentoReferencia = "; Ref=" + referenciaCanonica;
 
             int indice = detalle.IndexOf(segmentoReferencia, StringComparison.Ordinal);
             while (indice >= 0)
@@ -3429,6 +3432,9 @@ namespace Gym_System.Core
         /// Adquiere UPDLOCK sobre la fila del socio (esperando a cualquier transacción de cobro en curso
         /// incluso antes de insertar en dbo.Pagos) y lee dbo.Pagos con WITH (READCOMMITTEDLOCK), evitando
         /// lecturas vacías prematuras bajo READ_COMMITTED_SNAPSHOT (RCSI).
+        /// Devuelve null si la referencia no tiene pago y lanza ConflictoReferenciaOperacionException si el pago
+        /// no es demostrablemente del socio (misma regla que el reintento y la anulación, #35), de modo que
+        /// nunca se muestre el comprobante de otro socio ni el de un pago con auditoría contradictoria.
         /// </summary>
         public PagoRegistrado VerificarPagoPendiente(long idMiembro, string referenciaOperacion)
         {
@@ -3453,14 +3459,24 @@ namespace Gym_System.Core
                         bool tieneEsquema005 = TieneEsquemaComprobantes(conn, transaccion);
 
                         // Espera a cualquier RegistrarPagoIdempotente en curso sobre este socio (incluso bajo RCSI).
+                        bool miembroExiste;
                         const string lockMiembro = "SELECT Id FROM dbo.Miembros WITH (UPDLOCK, ROWLOCK) WHERE Id = @IdMiembro";
                         using (SqlCommand cmdLock = new SqlCommand(lockMiembro, conn, transaccion))
                         {
                             cmdLock.Parameters.Add("@IdMiembro", SqlDbType.BigInt).Value = idMiembro;
-                            cmdLock.ExecuteScalar();
+                            object resMiembro = cmdLock.ExecuteScalar();
+                            miembroExiste = resMiembro != null && resMiembro != DBNull.Value;
                         }
 
                         PagoRegistrado pago = LeerPagoPorReferenciaInterno(conn, transaccion, referenciaNormalizada, tieneEsquema005);
+                        if (pago != null && !SocioCoincideConPago(conn, transaccion, pago, idMiembro, miembroExiste))
+                        {
+                            throw new ConflictoReferenciaOperacionException(
+                                referenciaNormalizada,
+                                "No se pudo demostrar que el cobro registrado con esta referencia pertenezca al socio; no se muestra su comprobante. " +
+                                "Pide a administración que revise la auditoría de ese pago.");
+                        }
+
                         transaccion.Commit();
                         return pago;
                     }

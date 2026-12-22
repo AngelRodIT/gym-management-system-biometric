@@ -246,10 +246,11 @@ try {
         ($tactilCsText -match 'QuitarUltimaTecla')
     ) "Un plan de 349.50 se cobra exacto, sin subir a 350"
 
-    Assert-Check "PagoButWindow reutiliza referencia pendiente de app, consulta ObtenerPagoPorReferencia y permite descarte explícito" (
+    Assert-Check "PagoButWindow reutiliza referencia pendiente de app, consulta VerificarPagoPendiente y permite descarte explícito" (
         ($pagoButText -match 'ControlReintentoCobro') -and
         ($pagoButText -match 'ObtenerOReutilizarReferenciaUnicaPorSocio\s*\(\s*_idMiembro\s*,\s*idMembresia\s*,\s*fechaPago\s*,\s*monto\s*,\s*out\s+eraPendiente\s*\)') -and
-        ($pagoButText -match 'conexion\.ObtenerPagoPorReferencia\s*\(\s*referenciaPendiente\s*\)') -and
+        ([regex]::Matches($pagoButText, 'conexion\.VerificarPagoPendiente\s*\(\s*_idMiembro\s*,\s*referenciaPendiente\s*\)').Count -eq 2) -and
+        (-not ($pagoButText -match 'ObtenerPagoPorReferencia')) -and
         ($pagoButText -match 'Cobro ya registrado') -and
         ($pagoButText -match 'DescartarPendiente') -and
         ($pagoButText -match 'ConfirmarCompletado') -and
@@ -257,14 +258,14 @@ try {
         ($pagoButText -match 'BiometricApp\.BiometricCache\.Invalidar\s*\(\s*\)') -and
         (-not ($pagoButText -match 'RegistrarPagoHistorial')) -and
         (-not ($pagoButText -match 'Auditoria\.Registrar'))
-    ) "PagoButWindow consulta ObtenerPagoPorReferencia ante referencia pendiente, informa 'Cobro ya registrado' y soporta descarte explícito"
+    ) "PagoButWindow consulta VerificarPagoPendiente (que valida titularidad) ante referencia pendiente, sin recurrir a la lectura sin validar, e informa 'Cobro ya registrado'"
 
     # Bloqueante R-extra #1: la referencia pendiente se busca por socio (sin fecha ni importe), se consulta
     # siempre en SQL antes de generar un GUID nuevo y se restauran plan/fecha pendientes al reabrir.
     $idxBuscaSocio = $pagoButText.IndexOf('TryObtenerPendientePorSocio(_idMiembro, out clavePendiente, out referenciaPendiente)')
-    $idxConsulta = $pagoButText.IndexOf('conexion.ObtenerPagoPorReferencia(referenciaPendiente)')
+    $idxConsulta = $pagoButText.IndexOf('conexion.VerificarPagoPendiente(_idMiembro, referenciaPendiente)')
     $idxNuevoGuid = $pagoButText.IndexOf('_controlReintento.ObtenerOReutilizarReferenciaUnicaPorSocio(')
-    Assert-Check "PagoButWindow busca pendiente por socio y consulta ObtenerPagoPorReferencia antes de generar GUID (fecha/importe cambiados al reabrir)" (
+    Assert-Check "PagoButWindow busca pendiente por socio y consulta VerificarPagoPendiente antes de generar GUID (fecha/importe cambiados al reabrir)" (
         ($idxBuscaSocio -ge 0) -and ($idxConsulta -gt $idxBuscaSocio) -and ($idxNuevoGuid -gt $idxConsulta) -and
         ($pagoButText -match 'RestaurarOperacionPendiente\s*\(\s*\)\s*;') -and
         ($pagoButText -match 'datePickerPago\.SelectedDate\s*=\s*clavePendiente\.FechaPago') -and
@@ -272,7 +273,7 @@ try {
         ($pagoButText -match 'monto\s*=\s*clavePendiente\.Monto\s*;') -and
         ($pagoButText -match 'idMembresia\s*=\s*clavePendiente\.IdMembresia\s*;') -and
         ($miembrosConnText -match 'public\s+bool\s+TryObtenerPendientePorSocio\s*\(\s*long\s+idMiembro')
-    ) "La pendiente se indexa por socio para la consulta previa en SQL; reabrir con la fecha en DateTime.Today ya no salta ObtenerPagoPorReferencia"
+    ) "La pendiente se indexa por socio para la consulta previa en SQL; reabrir con la fecha en DateTime.Today ya no salta VerificarPagoPendiente"
 
     Assert-Check "RegistrarPagoIdempotente no acepta pagos con IdMiembro NULL sin verificar el socio original en la auditoría COBRO_PLAN" (
         ($miembrosConnText -match '!miembroExiste\s*&&\s*SocioOriginalVerificadoPorAuditoria\s*\(') -and
@@ -525,6 +526,23 @@ namespace Gym_System.Tests
                         throw new Exception("Dos eventos EXITOSO del mismo pago deben fallar cerrado.");
                     if (verifica(7, refPago, new[] { ev("EXITOSO", detalleA), ev("EXITOSO", detalleA.Replace("SocioId=7;", "SocioId=8;")) }))
                         throw new Exception("Eventos EXITOSO de socios distintos deben fallar cerrado.");
+
+                    // La referencia admite espacios internos repetidos y Unicode; la auditoría los guarda reducidos a uno.
+                    string refEspacios = CobroReferencia.Normalizar("  OP  CAJA" + (char)0x00A0 + (char)0x2003 + "7   B ");
+                    string detalleEspacios = AuditoriaSanitizador.Sanitizar(
+                        "SocioId=7; PlanId=2; Plan=Quincenal; Ref=" + refEspacios + "; MedioPago=Efectivo", AuditoriaSanitizador.MaxLongitudDetalle);
+                    if (!refEspacios.Contains("  ") || !detalleEspacios.Contains("; Ref=OP CAJA 7 B;"))
+                        throw new Exception("La prueba no reproduce la diferencia de espacios entre pago y auditoría: " + detalleEspacios);
+                    if (!verifica(7, refEspacios, new[] { ev("EXITOSO", detalleEspacios) }))
+                        throw new Exception("Una referencia con espacios repetidos debe coincidir con su auditoría depurada.");
+                    if (verifica(7, "OP  CAJA7 B", new[] { ev("EXITOSO", detalleEspacios) }) || verifica(7, refEspacios.ToLowerInvariant(), new[] { ev("EXITOSO", detalleEspacios) }))
+                        throw new Exception("La forma canónica no debe igualar referencias que difieren en algo más que la cantidad de espacios.");
+
+                    // Referencia censurada por parecer un secreto: la auditoría no la prueba (igual que en SQL).
+                    const string refCensurada = "token=abc123";
+                    string detalleCensurado = AuditoriaSanitizador.Sanitizar("SocioId=7; Ref=" + refCensurada, AuditoriaSanitizador.MaxLongitudDetalle);
+                    if (detalleCensurado.Contains("abc123") || verifica(7, refCensurada, new[] { ev("EXITOSO", detalleCensurado) }))
+                        throw new Exception("Una referencia omitida en la auditoría no debe probar la titularidad.");
 
                     // Entradas inválidas.
                     if (verifica(7, refPago, null) || verifica(7, null, new[] { ev("EXITOSO", detalleA) }) ||
@@ -928,6 +946,152 @@ namespace Gym_System.Tests
                             if (pagosDespues != pagosAntes)
                                 throw new Exception("Los reintentos cruzados alteraron dbo.Pagos: antes=" + pagosAntes + ", después=" + pagosDespues);
                         }
+                    });
+
+                    // SQL 3c (#35 menor): archivar el trimestre (corte hastaAuditoriaId) no impide recuperar un pago huérfano
+                    Ejecutar(resultados, "SQL (#35): tras archivar la auditoría (hastaAuditoriaId) el titular dado de baja recupera su pago y otro socio no", () =>
+                    {
+                        long idSocioArchivo;
+                        using (SqlConnection conn = new SqlConnection(adminConnectionString))
+                        {
+                            conn.Open();
+                            idSocioArchivo = EjecutarEscalarLong(conn,
+                                "INSERT INTO dbo.Miembros (nombre, estado, fechaRegistro) OUTPUT INSERTED.id VALUES (N'Socio Archivo', N'Sin Membresía', '2026-01-06');");
+                        }
+
+                        string refArchivo = CobroReferencia.GenerarNueva();
+                        SolicitudCobro solArchivo = new SolicitudCobro(idSocioArchivo, idPlanQuincenal, refArchivo, new DateTime(2026, 7, 5, 11, 20, 0), 250.00m);
+                        ResultadoRegistroPago pagoArchivo = miembrosRuntime.RegistrarPagoIdempotente(solArchivo);
+                        if (!pagoArchivo.Exitoso || !miembrosRuntime.EliminarUsuario(idSocioArchivo))
+                            throw new Exception("No se pudo preparar el pago huérfano de la prueba de archivo.");
+
+                        Auditoria.ConfigurarRepositorio(new Auditoria_conexion(runtimeConnectionString));
+                        try
+                        {
+                            if (Auditoria.ArchivarTrimestre("2026-Q3", relojUtc) <= 0)
+                                throw new Exception("ArchivarTrimestre no archivó eventos.");
+                        }
+                        finally
+                        {
+                            Auditoria.RestablecerRepositorioPorDefecto();
+                        }
+
+                        using (SqlConnection conn = new SqlConnection(adminConnectionString))
+                        {
+                            conn.Open();
+                            long cubierto = EjecutarEscalarLong(conn, @"
+                                SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones AS o
+                                WHERE o.operacion = N'COBRO_PLAN' AND o.entidadId = @Id
+                                  AND EXISTS (SELECT 1 FROM dbo.AuditoriaArchivoTrimestral AS a WHERE a.trimestre = o.trimestre AND o.id <= a.hastaAuditoriaId);",
+                                new SqlParameter("@Id", pagoArchivo.IdPago));
+                            if (cubierto != 1)
+                                throw new Exception("El evento COBRO_PLAN del pago no quedó bajo el corte hastaAuditoriaId.");
+                        }
+
+                        ResultadoRegistroPago reintento = miembrosRuntime.RegistrarPagoIdempotente(solArchivo);
+                        if (!reintento.Exitoso || !reintento.FueReintentoIdempotente || reintento.IdPago != pagoArchivo.IdPago)
+                            throw new Exception("El titular no recuperó su pago tras archivar la auditoría.");
+                        PagoRegistrado verificado = miembrosRuntime.VerificarPagoPendiente(idSocioArchivo, refArchivo);
+                        if (verificado == null || verificado.Id != pagoArchivo.IdPago)
+                            throw new Exception("VerificarPagoPendiente no devolvió el pago del titular tras archivar la auditoría.");
+                        AssertLanza<ConflictoReferenciaOperacionException>(() =>
+                            miembrosRuntime.VerificarPagoPendiente(idSocioOtro, refArchivo));
+                    });
+
+                    // SQL 3d (#35 menor): colisión real 2601 en el INSERT cuando el pago que ganó la referencia ya es huérfano.
+                    Ejecutar(resultados, "SQL (#35): tras clave duplicada (2601) con un pago huérfano solo su titular demostrado lo recupera", () =>
+                    {
+                        long idSocioVivo;
+                        long idSocioTitular;
+                        long idPagoHuerfano;
+                        string refColision = CobroReferencia.GenerarNueva();
+                        DateTime fechaColision = new DateTime(2026, 7, 5, 11, 25, 0);
+                        using (SqlConnection conn = new SqlConnection(adminConnectionString))
+                        {
+                            conn.Open();
+                            idSocioVivo = EjecutarEscalarLong(conn,
+                                "INSERT INTO dbo.Miembros (nombre, estado, fechaRegistro) OUTPUT INSERTED.id VALUES (N'Socio Colision Vivo', N'Sin Membresía', '2026-01-07');");
+                            idSocioTitular = EjecutarEscalarLong(conn,
+                                "INSERT INTO dbo.Miembros (nombre, estado, fechaRegistro) OUTPUT INSERTED.id VALUES (N'Socio Colision Titular', N'Sin Membresía', '2026-01-08');");
+                            EjecutarEscalarObj(conn, "DELETE FROM dbo.Miembros WHERE id = @Id;", new SqlParameter("@Id", idSocioTitular));
+
+                            // Retener el plan: el cobro del socio vivo ya comprobó que la referencia está libre (paso 2)
+                            // y espera al leer el plan (paso 3) mientras otra sesión inserta el pago con esa referencia.
+                            using (SqlTransaction tx = conn.BeginTransaction())
+                            {
+                                long spid;
+                                using (SqlCommand cmd = new SqlCommand("UPDATE dbo.Membresias SET nombre = nombre WHERE id = @P; SELECT CAST(@@SPID AS BIGINT);", conn, tx))
+                                {
+                                    cmd.Parameters.AddWithValue("@P", idPlanQuincenal);
+                                    spid = Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+                                }
+
+                                Task<ResultadoRegistroPago> cobro = Task.Run(() => new Miembro_Conexion(runtimeConnectionString)
+                                    .RegistrarPagoIdempotente(new SolicitudCobro(idSocioVivo, idPlanQuincenal, refColision, fechaColision, 250.00m)));
+                                using (SqlConnection mon = new SqlConnection(adminConnectionString))
+                                {
+                                    mon.Open();
+                                    DateTime limite = DateTime.UtcNow.AddSeconds(20);
+                                    while (EjecutarEscalarLong(mon,
+                                        "SELECT COUNT_BIG(*) FROM sys.dm_exec_requests WHERE blocking_session_id = @S AND wait_type LIKE N'LCK[_]%';",
+                                        new SqlParameter("@S", (int)spid)) == 0)
+                                    {
+                                        if (cobro.IsCompleted || DateTime.UtcNow > limite)
+                                            throw new Exception("El cobro no quedó esperando el plan; no se reproduce la colisión.");
+                                        Thread.Sleep(20);
+                                    }
+                                }
+
+                                using (SqlCommand cmd = new SqlCommand(@"
+                                    DECLARE @Pago BIGINT;
+                                    INSERT INTO dbo.Pagos (IdMembresia, IdMiembro, Fecha, Monto, ReferenciaOperacion, NombreSocioHistorico,
+                                        NombrePlanHistorico, PrecioPlanHistorico, DuracionPlanHistorico, UnidadDuracionHistorico)
+                                    VALUES (@P, NULL, @Fecha, 250.00, @Ref, N'Socio Colision Titular', N'Plan Quincenal Base', 250.00, 15, N'Días');
+                                    SET @Pago = SCOPE_IDENTITY();
+                                    INSERT INTO dbo.AuditoriaOperaciones (operadorId, operadorUsuario, operadorRol, categoria, operacion, entidad, entidadId, detalle, resultado, trimestre)
+                                    VALUES (@Op, N'admin.sql.cobro', N'admin', N'COBRO', N'COBRO_PLAN', N'Pago', @Pago, @Detalle, N'EXITOSO', N'2026-Q3');
+                                    SELECT @Pago;", conn, tx))
+                                {
+                                    cmd.Parameters.AddWithValue("@P", idPlanQuincenal);
+                                    cmd.Parameters.AddWithValue("@Fecha", fechaColision);
+                                    cmd.Parameters.AddWithValue("@Ref", refColision);
+                                    cmd.Parameters.AddWithValue("@Op", adminOperadorId);
+                                    cmd.Parameters.AddWithValue("@Detalle", "SocioId=" + idSocioTitular + "; Ref=" + refColision);
+                                    idPagoHuerfano = Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+                                }
+                                tx.Commit();
+
+                                AssertLanza<ConflictoReferenciaOperacionException>(() => cobro.GetAwaiter().GetResult());
+                            }
+
+                            long estado = EjecutarEscalarLong(conn,
+                                "SELECT (SELECT COUNT_BIG(*) FROM dbo.Pagos WHERE ReferenciaOperacion = @Ref) * 10 + (SELECT COUNT_BIG(*) FROM dbo.Miembros WHERE id = @V AND fechaFin IS NULL);",
+                                new SqlParameter("@Ref", refColision), new SqlParameter("@V", idSocioVivo));
+                            if (estado != 11)
+                                throw new Exception("La colisión dejó pagos duplicados o extendió la vigencia del socio vivo: " + estado);
+                        }
+
+                        // Un socio ya dado de baja no llega al INSERT: la rama de recuperación se invoca directamente.
+                        System.Reflection.MethodInfo recuperar = typeof(Miembro_Conexion).GetMethod("RecuperarPagoTrasViolacionUnicidad",
+                            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                        if (recuperar == null)
+                            throw new Exception("No se encontró RecuperarPagoTrasViolacionUnicidad.");
+                        Func<long, ResultadoRegistroPago> recuperarPara = socio =>
+                        {
+                            try
+                            {
+                                return (ResultadoRegistroPago)recuperar.Invoke(miembrosRuntime, new object[]
+                                    { new SolicitudCobro(socio, idPlanQuincenal, refColision, fechaColision, 250.00m), null });
+                            }
+                            catch (System.Reflection.TargetInvocationException ex)
+                            {
+                                throw ex.InnerException;
+                            }
+                        };
+                        ResultadoRegistroPago recuperado = recuperarPara(idSocioTitular);
+                        if (!recuperado.Exitoso || !recuperado.FueReintentoIdempotente || recuperado.IdPago != idPagoHuerfano)
+                            throw new Exception("El titular dado de baja no recuperó su pago tras la clave duplicada.");
+                        AssertLanza<ConflictoReferenciaOperacionException>(() => recuperarPara(idSocioTitular + 100000));
                     });
 
                     // SQL 4: Segunda operación distinta con nueva referencia
@@ -1419,6 +1583,7 @@ namespace Gym_System.Tests
         $testDbName = if ([string]::IsNullOrWhiteSpace($DatabaseName)) { "SistemaGimnasio_TestCobro_$suffix" } else { $DatabaseName.Trim() }
         $cleanDbName = "SistemaGimnasio_TestCobroClean_$suffix"
         $rollbackDbName = "SistemaGimnasio_TestCobroRb_$suffix"
+        $previa003DbName = "SistemaGimnasio_TestCobroPrev_$suffix"
 
         if ($testDbName -ieq "SistemaGimnasio" -or $testDbName -ieq "[SistemaGimnasio]") {
             Assert-Check "Guardrail de base aislada" $false "Prohibido ejecutar pruebas sobre la base de producción 'SistemaGimnasio'."
@@ -1470,7 +1635,7 @@ namespace Gym_System.Tests
                     $cmdMode.CommandText = "SELECT CAST(SERVERPROPERTY('IsIntegratedSecurityOnly') AS INT);"
                     $isIntegratedOnly = ([int]$cmdMode.ExecuteScalar() -eq 1)
 
-                    foreach ($db in @($testDbName, $cleanDbName, $rollbackDbName)) {
+                    foreach ($db in @($testDbName, $cleanDbName, $rollbackDbName, $previa003DbName)) {
                         $cmdDb = $masterConn.CreateCommand()
                         $cmdDb.CommandText = "CREATE DATABASE [$db];"
                         [void]$cmdDb.ExecuteNonQuery()
@@ -1540,6 +1705,58 @@ INSERT INTO dbo.Pagos (IdMembresia, Fecha, Monto, IdMiembro) VALUES (1, '2026-01
                 } finally {
                     $rbConn.Close()
                     $rbConn.Dispose()
+                }
+
+                # 3b-bis. Actualización desde la primera versión de la 003 (commit f99025a): FK NO ACTION, sin
+                # NombreSocioHistorico y con CK_Pagos_OperacionCompleta exigiendo IdMiembro (impedía la baja del socio).
+                $previaBuilder = New-Object System.Data.SqlClient.SqlConnectionStringBuilder($masterBuilder.ConnectionString)
+                $previaBuilder["Initial Catalog"] = $previa003DbName
+                $prevConn = New-Object System.Data.SqlClient.SqlConnection($previaBuilder.ConnectionString)
+                $prevConn.Open()
+                try {
+                    $cmdPrev = $prevConn.CreateCommand()
+                    $cmdPrev.CommandText = @"
+CREATE TABLE dbo.Membresias (id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY, nombre NVARCHAR(100) NOT NULL, duracion INT NOT NULL, precio DECIMAL(10,2) NOT NULL, unidadDuracion NVARCHAR(20) NOT NULL, activa BIT NOT NULL DEFAULT(1), fechaRetiro DATETIME NULL);
+CREATE TABLE dbo.Miembros (id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY, nombre NVARCHAR(100) NOT NULL, fechaRegistro DATETIME NOT NULL);
+CREATE TABLE dbo.Pagos (id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY, IdMembresia BIGINT NOT NULL, Fecha DATETIME NOT NULL, Monto DECIMAL(10,2) NOT NULL,
+    IdMiembro BIGINT NULL, ReferenciaOperacion NVARCHAR(64) NULL, NombrePlanHistorico NVARCHAR(100) NULL, PrecioPlanHistorico DECIMAL(10,2) NULL, DuracionPlanHistorico INT NULL, UnidadDuracionHistorico NVARCHAR(20) NULL,
+    CONSTRAINT FK_Pago_Miembro FOREIGN KEY (IdMiembro) REFERENCES dbo.Miembros(id) ON DELETE NO ACTION,
+    CONSTRAINT CK_Pagos_ReferenciaOperacion_NoVacia CHECK (ReferenciaOperacion IS NULL OR LEN(LTRIM(RTRIM(ReferenciaOperacion))) > 0),
+    CONSTRAINT CK_Pagos_OperacionCompleta CHECK (ReferenciaOperacion IS NULL OR (LEN(LTRIM(RTRIM(ReferenciaOperacion))) > 0 AND IdMiembro IS NOT NULL
+        AND NombrePlanHistorico IS NOT NULL AND LEN(LTRIM(RTRIM(NombrePlanHistorico))) > 0 AND PrecioPlanHistorico IS NOT NULL AND DuracionPlanHistorico IS NOT NULL
+        AND DuracionPlanHistorico > 0 AND UnidadDuracionHistorico IS NOT NULL AND LEN(LTRIM(RTRIM(UnidadDuracionHistorico))) > 0)));
+CREATE UNIQUE NONCLUSTERED INDEX UX_Pagos_ReferenciaOperacion ON dbo.Pagos (ReferenciaOperacion) WHERE ReferenciaOperacion IS NOT NULL;
+CREATE NONCLUSTERED INDEX IX_Pagos_IdMiembro_Fecha ON dbo.Pagos (IdMiembro, Fecha DESC, id DESC);
+INSERT INTO dbo.Membresias (nombre, duracion, precio, unidadDuracion) VALUES (N'Plan Previo', 1, 300.00, N'Meses');
+INSERT INTO dbo.Miembros (nombre, fechaRegistro) VALUES (N'Socio 003 Previa', '2026-01-01');
+INSERT INTO dbo.Pagos (IdMembresia, Fecha, Monto) VALUES (1, '2026-01-01', 280.00);
+INSERT INTO dbo.Pagos (IdMembresia, Fecha, Monto, IdMiembro, ReferenciaOperacion, NombrePlanHistorico, PrecioPlanHistorico, DuracionPlanHistorico, UnidadDuracionHistorico)
+VALUES (1, '2026-02-01', 300.00, 1, N'ref-003-previa', N'Plan Previo', 300.00, 1, N'Meses');
+"@
+                    [void]$cmdPrev.ExecuteNonQuery()
+
+                    $cmdPrev.CommandText = "BEGIN TRY DELETE FROM dbo.Miembros WHERE id = 1; SELECT 0; END TRY BEGIN CATCH SELECT ERROR_NUMBER(); END CATCH;"
+                    $bajaBloqueadaAntes = ([int]$cmdPrev.ExecuteScalar() -eq 547)
+
+                    Invoke-SqlBatches -Connection $prevConn -SqlScript $mig003Text
+                    Invoke-SqlBatches -Connection $prevConn -SqlScript $mig003Text
+
+                    $cmdPrev.CommandText = @"
+SET NOCOUNT ON;
+DECLARE @Ok INT = 0;
+IF EXISTS (SELECT 1 FROM dbo.Pagos WHERE ReferenciaOperacion = N'ref-003-previa' AND IdMiembro = 1 AND NombreSocioHistorico = N'Socio 003 Previa') SET @Ok += 1;
+IF EXISTS (SELECT 1 FROM sys.foreign_keys WHERE name = N'FK_Pago_Miembro' AND delete_referential_action = 2 AND is_not_trusted = 0) SET @Ok += 1;
+DELETE FROM dbo.Miembros WHERE id = 1;
+IF EXISTS (SELECT 1 FROM dbo.Pagos WHERE ReferenciaOperacion = N'ref-003-previa' AND IdMiembro IS NULL AND NombreSocioHistorico = N'Socio 003 Previa') SET @Ok += 1;
+IF (SELECT COUNT(*) FROM dbo.Pagos) = 2 AND (SELECT SUM(Monto) FROM dbo.Pagos) = 580.00 SET @Ok += 1;
+SELECT @Ok;
+"@
+                    $previaOk = [int]$cmdPrev.ExecuteScalar()
+                    Assert-Check "SQL (#35): la 003 actualiza la versión anterior de la 003 (NO ACTION, sin NombreSocioHistorico) y permite la baja conservando el pago" ($bajaBloqueadaAntes -and $previaOk -eq 4) `
+                        "bajaBloqueadaAntes(547)=$bajaBloqueadaAntes; nombre histórico, FK SET NULL, baja y totales: $previaOk/4"
+                } finally {
+                    $prevConn.Close()
+                    $prevConn.Dispose()
                 }
 
                 # 3c. Base legada -> migraciones 001 + 002 + 003 (dos veces: idempotencia) + privilegios mínimos + suite C# completa
@@ -1650,7 +1867,7 @@ SELECT CASE WHEN @Denegados = 2 AND @CascadaOk = 1 THEN 1 ELSE 0 END;
                 # Ejecutar suite completa C# (en Mixed Mode usa el login SQL restringido; en LocalDB solo-Windows usa conexión integrada)
                 $effectiveRuntimeCs = if ($isIntegratedOnly) { $adminDbBuilder.ConnectionString } else { $runtimeDbBuilder.ConnectionString }
                 # Mínimo de casos de la fase SQL de Core: una suite que ejecute cero (o menos) casos no puede pasar en verde
-                $minSqlCases = 12
+                $minSqlCases = 14
                 if ($null -ne $compiledAssembly) {
                     $runnerType = $compiledAssembly.GetType("Gym_System.Tests.CobroIdempotenteSuiteRunner")
                     $sqlResults = @($runnerType.GetMethod("EjecutarPruebasSqlEnVivo").Invoke($null, @(

@@ -259,6 +259,16 @@ try {
         ($idxAnulPagoCheck -ge 0) -and ($idxAnulSin007Check -gt $idxAnulPagoCheck)
     ) "007 omite referencias pagadas en el backfill; AnularReferenciaPendiente devuelve primero el comprobante si el pago existe y usa procedimientos validados"
 
+    # #35: la comparación de referencias vive en una sola función SQL, idéntica en la 007 y en la instalación limpia.
+    $patronFnCanonica = '(?s)CREATE OR ALTER FUNCTION dbo\.fn_ReferenciaCobro_Canonica.*?\nEND'
+    $fnMig007 = [regex]::Match($mig007Text, $patronFnCanonica).Value.Replace("''", "'")
+    $fnSchema = [regex]::Match($schemaText, $patronFnCanonica).Value
+    Assert-Check "fn_ReferenciaCobro_Canonica es idéntica en 007 y SistemaGimnasio.sql y la usan Emitir y Anular (#35)" (
+        ($fnSchema.Length -gt 0) -and ($fnMig007 -ceq $fnSchema) -and
+        ([regex]::Matches($mig007Text, 'dbo\.fn_ReferenciaCobro_Canonica\(@PagoRef\)').Count -eq 2) -and
+        ([regex]::Matches($schemaText, 'dbo\.fn_ReferenciaCobro_Canonica\(@PagoRef\)').Count -eq 2)
+    ) "Una sola regla de comparación entre Pagos.ReferenciaOperacion y el detalle de auditoría"
+
     Assert-Check "PagoButWindow protege todos los manejadores async void y vincula referencia antes del cobro (#43)" (
         ($pagoButCsText -match 'btnVerificarCobro_Click[\s\S]{0,200}try[\s\S]{0,200}EjecutarVerificacionCobroAsync[\s\S]{0,200}catch\s*\(\s*Exception\s+ex\s*\)[\s\S]{0,120}ManejarErrorInesperadoAsync') -and
         ($pagoButCsText -match 'btnAnularPendiente_Click[\s\S]{0,200}try[\s\S]{0,200}EjecutarAnulacionPendienteAsync[\s\S]{0,200}catch\s*\(\s*Exception\s+ex\s*\)[\s\S]{0,120}ManejarErrorInesperadoAsync') -and
@@ -2352,6 +2362,177 @@ namespace Gym_System.Tests
                         AssertLanza<ConflictoReferenciaOperacionException>(() =>
                             miembrosRuntime.AnularReferenciaPendiente(idSocioAnticipado, refContrad69, "Intento cruzado con emisión contradictoria"));
                     });
+
+                    Func<string, long> crearSocio = nombre =>
+                    {
+                        using (SqlConnection conn = new SqlConnection(adminConnectionString))
+                        {
+                            conn.Open();
+                            return EjecutarEscalarLong(conn,
+                                "INSERT INTO dbo.Miembros (nombre, estado, fechaRegistro) OUTPUT INSERTED.id VALUES (@N, N'Sin Membresía', '2026-01-12');",
+                                new SqlParameter("@N", nombre));
+                        }
+                    };
+                    Action<long> darDeBaja = id =>
+                    {
+                        using (SesionOperador.UsarContextoTemporal(opAdmin, relojUtc))
+                        {
+                            if (!miembrosRuntime.EliminarUsuario(id))
+                                throw new Exception("No se pudo dar de baja al socio " + id + ".");
+                        }
+                    };
+                    Action<long, string> agregarEventoCobro = (idPago, resultado) =>
+                    {
+                        using (SqlConnection conn = new SqlConnection(adminConnectionString))
+                        {
+                            conn.Open();
+                            if (EjecutarEscalarLong(conn, @"
+                                INSERT INTO dbo.AuditoriaOperaciones (operadorId, operadorUsuario, operadorRol, categoria, operacion, entidad, entidadId, detalle, resultado, trimestre)
+                                OUTPUT INSERTED.id
+                                SELECT TOP (1) operadorId, operadorUsuario, operadorRol, categoria, operacion, entidad, entidadId, detalle, @R, trimestre
+                                FROM dbo.AuditoriaOperaciones WHERE operacion = N'COBRO_PLAN' AND entidad = N'Pago' AND entidadId = @Id AND resultado = N'EXITOSO';",
+                                new SqlParameter("@R", resultado), new SqlParameter("@Id", idPago)) <= 0)
+                                throw new Exception("No se pudo preparar el evento COBRO_PLAN " + resultado + ".");
+                        }
+                    };
+
+                    // SQL 21 (#35 r1): Core y SQL comparan igual una referencia con espacios internos repetidos
+                    Ejecutar(resultados, "SQL (#35): una referencia con espacios repetidos se recupera igual en Core y en los procedimientos tras la baja del socio", () =>
+                    {
+                        long idSocioEsp = crearSocio("Socio Espacios");
+                        string refEsp = "OP  CAJA" + (char)0x00A0 + (char)0x2003 + "7   " + Guid.NewGuid().ToString("N").Substring(0, 8);
+                        ResumenCobro resumenEsp = miembrosRuntime.PrepararResumenCobro(idSocioEsp, idPlanQuincenal, new DateTime(2026, 8, 10, 17, 10, 0));
+                        SolicitudCobro solEsp = SolicitudCobro.CrearConfirmada(resumenEsp, "Efectivo", refEsp);
+                        ResultadoRegistroPago pagoEsp = miembrosRuntime.RegistrarPagoIdempotente(solEsp);
+                        if (!pagoEsp.Exitoso)
+                            throw new Exception("No se registró el pago con espacios repetidos.");
+                        darDeBaja(idSocioEsp);
+
+                        using (SqlConnection conn = new SqlConnection(adminConnectionString))
+                        {
+                            conn.Open();
+                            string guardada = (string)EjecutarEscalarObj(conn, "SELECT ReferenciaOperacion FROM dbo.Pagos WHERE id = @Id;", new SqlParameter("@Id", pagoEsp.IdPago));
+                            string detalle = (string)EjecutarEscalarObj(conn, "SELECT detalle FROM dbo.AuditoriaOperaciones WHERE operacion = N'COBRO_PLAN' AND entidadId = @Id;", new SqlParameter("@Id", pagoEsp.IdPago));
+                            if (guardada != refEsp || detalle.Contains(refEsp))
+                                throw new Exception("La prueba no reproduce la diferencia de espacios entre Pagos y auditoría.");
+
+                            // Paridad de la regla para cada espacio Unicode que CobroReferencia.Normalizar deja pasar.
+                            for (int c = 1; c <= 0xFFFF; c++)
+                            {
+                                if (!char.IsWhiteSpace((char)c) || char.IsControl((char)c))
+                                    continue;
+                                string muestra = "A" + (char)c + (char)c + " B" + (char)c + "c";
+                                string enSql = (string)EjecutarEscalarObj(conn, "SELECT dbo.fn_ReferenciaCobro_Canonica(@R);", new SqlParameter("@R", SqlDbType.NVarChar, 64) { Value = muestra });
+                                if (enSql != "A B c" || AuditoriaSanitizador.ColapsarEspacios(muestra) != enSql)
+                                    throw new Exception("Core y SQL difieren para U+" + c.ToString("X4") + ": '" + enSql + "'.");
+                            }
+                        }
+
+                        // RegistrarPagoIdempotente y RegistrarReferenciaPendiente pasan por usp_ReferenciaCobro_Emitir (antes: 50075).
+                        ResultadoRegistroPago reintentoEsp = miembrosRuntime.RegistrarPagoIdempotente(solEsp);
+                        if (!reintentoEsp.Exitoso || !reintentoEsp.FueReintentoIdempotente || reintentoEsp.IdPago != pagoEsp.IdPago)
+                            throw new Exception("El titular no recuperó su pago con espacios repetidos.");
+                        miembrosRuntime.RegistrarReferenciaPendiente(idSocioEsp, refEsp);
+                        ResultadoAnulacionReferencia anulEsp = miembrosRuntime.AnularReferenciaPendiente(idSocioEsp, refEsp, "Consulta del titular");
+                        PagoRegistrado verifEsp = miembrosRuntime.VerificarPagoPendiente(idSocioEsp, refEsp);
+                        if (anulEsp.Estado != EstadoAnulacionReferencia.YaRegistrado || verifEsp == null || verifEsp.Id != pagoEsp.IdPago)
+                            throw new Exception("Anular o verificar no reconoció el pago del titular con espacios repetidos.");
+                        AssertLanza<ConflictoReferenciaOperacionException>(() =>
+                            miembrosRuntime.RegistrarReferenciaPendiente(idSocioEsp + 100000, refEsp));
+                    });
+
+                    // SQL 22 (#35 r1): VerificarPagoPendiente aplica la misma titularidad que el reintento y la anulación
+                    Ejecutar(resultados, "SQL (#35): VerificarPagoPendiente solo devuelve el pago a su titular y falla con auditoría contradictoria", () =>
+                    {
+                        long idTitular = crearSocio("Socio Verificar");
+                        string refVerif = CobroReferencia.GenerarNueva();
+                        ResumenCobro resumenVerif = miembrosRuntime.PrepararResumenCobro(idTitular, idPlanQuincenal, new DateTime(2026, 8, 10, 17, 20, 0));
+                        ResultadoRegistroPago pagoVerif = miembrosRuntime.RegistrarPagoIdempotente(SolicitudCobro.CrearConfirmada(resumenVerif, "Efectivo", refVerif));
+
+                        if (miembrosRuntime.VerificarPagoPendiente(idTitular, refVerif).Id != pagoVerif.IdPago)
+                            throw new Exception("El titular activo no recibió su pago.");
+                        AssertLanza<ConflictoReferenciaOperacionException>(() => miembrosRuntime.VerificarPagoPendiente(idSocioNuevo, refVerif));
+
+                        darDeBaja(idTitular);
+                        if (miembrosRuntime.VerificarPagoPendiente(idTitular, refVerif).Id != pagoVerif.IdPago)
+                            throw new Exception("El titular dado de baja no recibió su pago.");
+                        AssertLanza<ConflictoReferenciaOperacionException>(() => miembrosRuntime.VerificarPagoPendiente(idSocioNuevo, refVerif));
+                        AssertLanza<ConflictoReferenciaOperacionException>(() => miembrosRuntime.VerificarPagoPendiente(idTitular + 100000, refVerif));
+
+                        agregarEventoCobro(pagoVerif.IdPago, "ERROR");
+                        AssertLanza<ConflictoReferenciaOperacionException>(() => miembrosRuntime.VerificarPagoPendiente(idTitular, refVerif));
+
+                        if (miembrosRuntime.VerificarPagoPendiente(idTitular, CobroReferencia.GenerarNueva()) != null)
+                            throw new Exception("Una referencia sin pago debe devolver null, no conflicto.");
+                    });
+
+                    // SQL 23 (#35 r1): la ventana real no muestra el comprobante de un pago ajeno o con auditoría contradictoria
+                    Ejecutar(resultados, "SQL (#35): PagoButWindow real no muestra comprobante ajeno ni con auditoría contradictoria al verificar o reintentar", () =>
+                    {
+                        EjecutarEnStaConDispatcher((registrarErrorNoControlado) =>
+                        {
+                            DateTime fechaUi = new DateTime(2026, 8, 10, 17, 30, 0);
+                            List<string> mensajes = new List<string>();
+                            Func<long, ControlReintentoCobro, PagoButWindow> abrir = (idSocio, ctrl) => new PagoButWindow(
+                                idSocio,
+                                ctrl,
+                                () => new Miembro_Conexion(runtimeConnectionString),
+                                () => new Membresias_conexion(runtimeConnectionString),
+                                (msg, title, btn, img) => { mensajes.Add(title); return MessageBoxResult.OK; });
+                            Func<ControlReintentoCobro, ResumenCobro, string> dejarPendiente = (ctrl, resumen) =>
+                            {
+                                bool eraPendiente;
+                                string referencia = ctrl.ObtenerOReutilizarReferenciaUnicaPorSocio(resumen.IdMiembro, resumen.IdMembresia, fechaUi, resumen.PrecioPlan, out eraPendiente);
+                                ctrl.GuardarContextoPendiente(resumen.IdMiembro, resumen.IdMembresia, fechaUi, resumen.PrecioPlan, "Efectivo", resumen.CrearInstantaneaPlan());
+                                return referencia;
+                            };
+                            Action<PagoButWindow, ControlReintentoCobro, long, string> exigirConflicto = (win, ctrl, idSocio, caso) =>
+                            {
+                                EsperarFinCobroEnDispatcher(win, 15000);
+                                ClaveOperacionCobro clave;
+                                string referencia;
+                                if (win.CobroEnCurso || win.Coordinador.ComprobanteConfirmado != null ||
+                                    win.Coordinador.EstadoActual != EstadoInterfazCobro.Seleccion ||
+                                    win.panelConfirmado.Visibility == Visibility.Visible ||
+                                    ctrl.TryObtenerPendientePorSocio(idSocio, out clave, out referencia) ||
+                                    mensajes.Count != 1 || mensajes[0] != "Conflicto de operación")
+                                {
+                                    throw new Exception(caso + ": se esperaba conflicto sin comprobante (Estado=" + win.Coordinador.EstadoActual +
+                                        ", Mensajes=" + string.Join(",", mensajes) + ", Detalle=" + win.Coordinador.MensajeEstado + ").");
+                                }
+                                mensajes.Clear();
+                            };
+
+                            // a) «Verificar» sobre el pago de un socio dado de baja con EXITOSO + ERROR
+                            long idTitular = crearSocio("Socio Ventana Contradictoria");
+                            ControlReintentoCobro ctrlA = new ControlReintentoCobro(new RegistroReferenciasCobroPendientes());
+                            ResumenCobro resumenA = miembrosRuntime.PrepararResumenCobro(idTitular, idPlanQuincenal, fechaUi);
+                            string refA = dejarPendiente(ctrlA, resumenA);
+                            ResultadoRegistroPago pagoA = miembrosRuntime.RegistrarPagoIdempotente(SolicitudCobro.CrearConfirmada(resumenA, "Efectivo", refA));
+                            darDeBaja(idTitular);
+                            agregarEventoCobro(pagoA.IdPago, "ERROR");
+                            PagoButWindow winA = abrir(idTitular, ctrlA);
+                            winA.btnVerificarCobro.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                            exigirConflicto(winA, ctrlA, idTitular, "Verificar con auditoría contradictoria");
+
+                            // b) «Reintentar»: al verificar no había pago, pero otro socio lo registra antes del reintento.
+                            //    Control nuevo sobre el mismo registro, como al reabrir la ventana (sin clave activa).
+                            RegistroReferenciasCobroPendientes registroB = new RegistroReferenciasCobroPendientes();
+                            string refB = dejarPendiente(new ControlReintentoCobro(registroB), miembrosRuntime.PrepararResumenCobro(idSocioNuevo, idPlanQuincenal, fechaUi));
+                            ControlReintentoCobro ctrlB = new ControlReintentoCobro(registroB);
+                            PagoButWindow winB = abrir(idSocioNuevo, ctrlB);
+                            winB.btnVerificarCobro.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                            EsperarFinCobroEnDispatcher(winB, 15000);
+                            if (!winB.btnReintentarMismaRef.IsEnabled || mensajes.Count != 0)
+                                throw new Exception("Sin pago registrado, verificar debía habilitar el reintento.");
+                            long idOtro = crearSocio("Socio Ventana Ajeno");
+                            if (!miembrosRuntime.RegistrarPagoIdempotente(SolicitudCobro.CrearConfirmada(
+                                miembrosRuntime.PrepararResumenCobro(idOtro, idPlanQuincenal, fechaUi), "Tarjeta", refB)).Exitoso)
+                                throw new Exception("No se registró el pago ajeno de la prueba.");
+                            winB.btnReintentarMismaRef.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                            exigirConflicto(winB, ctrlB, idSocioNuevo, "Reintentar con pago ajeno");
+                        });
+                    });
                 }
                 finally
                 {
@@ -2958,6 +3139,10 @@ THEN 1 ELSE 0 END;
 INSERT INTO dbo.ReferenciasCobroEmitidas (ReferenciaOperacion, IdMiembro, OperadorId, OperadorUsuario)
 VALUES (N'ref-upg005-comp-1', $upgSocioB, $upgOpId, N'recep.upg005'),
        (N'ref-upg007-pagada-null', $upgSocioB, $upgOpId, N'recep.upg005');
+-- El pago huérfano solo contradice la emisión de B porque su auditoría EXITOSO demuestra que era de otro socio.
+INSERT INTO dbo.AuditoriaOperaciones (operadorId, operadorUsuario, operadorRol, categoria, operacion, entidad, entidadId, detalle, resultado, trimestre)
+SELECT $upgOpId, N'recep.upg005', N'recepcion', N'COBRO', N'COBRO_PLAN', N'Pago', id, N'SocioId=9999; PlanId=1; Ref=ref-upg007-pagada-null', N'EXITOSO', N'2026-Q3'
+FROM dbo.Pagos WHERE ReferenciaOperacion = N'ref-upg007-pagada-null';
 "@)
                     Invoke-SqlBatches -Connection $upgConn -SqlScript $mig007Text
                     Invoke-SqlBatches -Connection $upgConn -SqlScript $mig007Text
@@ -3061,6 +3246,81 @@ SELECT @Ok;
 
                     Assert-Check "SQL Menor #2 (#43 r2): actualización desde 005 anterior con comprobantes emitidos y rl_GymAppRuntime ya configurado aplica DENY INSERT directo y altas por procedimiento (conservado al re-ejecutar 005)" ($preUpgOk -and $postUpgSchemaOk -and $upgPermOk) `
                         "pre=$preUpgOk, postSchemaYComprobantes=$postUpgSchemaOk, permisosAutomaticosRlGymAppRuntime=$upgPermOk (9/9 sin re-ejecutar Configure-SqlLeastPrivilege)"
+
+                    # #35 r1: la reparación de la 007 solo retira emisiones positivamente contradichas. Cada caso es una emisión
+                    # con su anulación y un pago huérfano de la misma referencia; Eventos = resultado|socio|ref en la auditoría.
+                    $casosReparacion = @(
+                        @{ Ref = 'ref-r1-legitimo';       Socio = 9101; Conserva = $true;  Eventos = @('EXITOSO|9101|ref-r1-legitimo', 'ERROR|9101|ref-r1-legitimo') },
+                        @{ Ref = 'ref-r1-error-ajeno';    Socio = 9102; Conserva = $true;  Eventos = @('EXITOSO|9102|ref-r1-error-ajeno', 'ERROR|9999|ref-r1-error-ajeno') },
+                        @{ Ref = 'ref-r1-sin-auditoria';  Socio = 9103; Conserva = $true;  Eventos = @() },
+                        @{ Ref = 'ref-r1-solo-error';     Socio = 9104; Conserva = $true;  Eventos = @('ERROR|9999|ref-r1-solo-error') },
+                        @{ Ref = 'ref-r1-dos-exitosos';   Socio = 9105; Conserva = $true;  Eventos = @('EXITOSO|9105|ref-r1-dos-exitosos', 'EXITOSO|9999|ref-r1-dos-exitosos') },
+                        @{ Ref = 'ref-r1-otra-ref';       Socio = 9106; Conserva = $true;  Eventos = @('EXITOSO|9999|otra-referencia') },
+                        @{ Ref = 'ref  r1   espacios';    Socio = 9107; Conserva = $true;  Eventos = @('EXITOSO|9107|ref r1 espacios') },
+                        @{ Ref = 'ref-r1-contradicha';    Socio = 9108; Conserva = $false; Eventos = @('EXITOSO|9999|ref-r1-contradicha', 'ERROR|9108|ref-r1-contradicha') },
+                        @{ Ref = 'ref  r1   contradicha'; Socio = 9109; Conserva = $false; Eventos = @('EXITOSO|9999|ref r1 contradicha') }
+                    )
+                    foreach ($caso in $casosReparacion) {
+                        $sqlEventos = ''
+                        foreach ($evento in $caso.Eventos) {
+                            $partes = $evento.Split('|')
+                            $sqlEventos += "INSERT INTO dbo.AuditoriaOperaciones (operadorId, operadorUsuario, operadorRol, categoria, operacion, entidad, entidadId, detalle, resultado, trimestre) VALUES ($upgOpId, N'recep.upg005', N'recepcion', N'COBRO', N'COBRO_PLAN', N'Pago', @Pago, N'SocioId=$($partes[1]); PlanId=1; Ref=$($partes[2]); MedioPago=Efectivo', N'$($partes[0])', N'2026-Q3');`n"
+                        }
+                        [void](Invoke-SqlScalar -Connection $upgConn -Sql @"
+DECLARE @Pago BIGINT;
+INSERT INTO dbo.Pagos (IdMembresia, IdMiembro, Fecha, Monto, ReferenciaOperacion, NombreSocioHistorico, NombrePlanHistorico, PrecioPlanHistorico, DuracionPlanHistorico, UnidadDuracionHistorico, MedioPago, OperadorId, OperadorUsuario, OperadorNombreHistorico)
+VALUES (1, NULL, '2026-08-06', 100.00, N'$($caso.Ref)', N'Socio Baja R1', N'Plan Upgrade 005', 100.00, 1, N'Meses', N'Efectivo', $upgOpId, N'recep.upg005', N'Recepcion Upgrade 005');
+SET @Pago = SCOPE_IDENTITY();
+$sqlEventos
+INSERT INTO dbo.ReferenciasCobroEmitidas (ReferenciaOperacion, IdMiembro, OperadorId, OperadorUsuario) VALUES (N'$($caso.Ref)', $($caso.Socio), $upgOpId, N'recep.upg005');
+INSERT INTO dbo.ReferenciasCobroAnuladas (ReferenciaOperacion, IdMiembro, Motivo, OperadorId, OperadorUsuario) VALUES (N'$($caso.Ref)', $($caso.Socio), N'Caso reparacion r1', $upgOpId, N'recep.upg005');
+"@)
+                    }
+
+                    # Huella de datos y restricciones: la segunda ejecución no debe cambiar ni una fila ni recrear la FK/CK.
+                    $huellaSql = @"
+SELECT CONVERT(VARCHAR(64), HASHBYTES('SHA2_256', CONCAT(
+    (SELECT * FROM dbo.ReferenciasCobroEmitidas ORDER BY id FOR XML RAW), N'|',
+    (SELECT * FROM dbo.ReferenciasCobroAnuladas ORDER BY id FOR XML RAW), N'|',
+    (SELECT * FROM dbo.Pagos ORDER BY id FOR XML RAW), N'|',
+    (SELECT * FROM dbo.AuditoriaOperaciones ORDER BY id FOR XML RAW), N'|',
+    OBJECT_ID(N'dbo.FK_ReferenciaAnulada_Emision', N'F'), N'|', OBJECT_ID(N'dbo.CK_ReferenciasCobroAnuladas_IdMiembroAlta', N'C'))), 2);
+"@
+                    $huellaPrevia = [string](Invoke-SqlScalar -Connection $upgConn -Sql $huellaSql)
+                    Invoke-SqlBatches -Connection $upgConn -SqlScript $mig007Text
+                    $huellaPrimera = [string](Invoke-SqlScalar -Connection $upgConn -Sql $huellaSql)
+                    Invoke-SqlBatches -Connection $upgConn -SqlScript $mig007Text
+                    $huellaSegunda = [string](Invoke-SqlScalar -Connection $upgConn -Sql $huellaSql)
+
+                    foreach ($caso in $casosReparacion) {
+                        $vinculadas = [int](Invoke-SqlScalar -Connection $upgConn -Sql @"
+SELECT COUNT(*) FROM dbo.ReferenciasCobroAnuladas AS a
+INNER JOIN dbo.ReferenciasCobroEmitidas AS e ON e.ReferenciaOperacion = a.ReferenciaOperacion AND e.IdMiembro = a.IdMiembro
+WHERE a.ReferenciaOperacion = N'$($caso.Ref)' AND a.IdMiembro = $($caso.Socio);
+"@)
+                        $esperadas = if ($caso.Conserva) { 1 } else { 0 }
+                        $accion = if ($caso.Conserva) { 'conserva' } else { 'retira' }
+                        Assert-Check "SQL (#35 r1): 007 $accion la emisión de '$($caso.Ref)'" ($vinculadas -eq $esperadas) `
+                            "eventos=[$($caso.Eventos -join ', ')], emisión del socio $($caso.Socio) vinculada a su anulación=$vinculadas (esperado $esperadas)"
+                    }
+                    Assert-Check "SQL (#35 r1): la segunda ejecución de la 007 no modifica datos ni restricciones" (
+                        ($huellaPrimera.Length -eq 64) -and ($huellaPrimera -ne $huellaPrevia) -and ($huellaSegunda -eq $huellaPrimera)
+                    ) "SHA-256 de emitidas, anuladas, pagos, auditoría y FK/CK: 1ª=$huellaPrimera, 2ª=$huellaSegunda"
+
+                    $fk547 = [int](Invoke-SqlScalar -Connection $upgConn -Sql @"
+SET NOCOUNT ON;
+DECLARE @Ok INT = 0;
+BEGIN TRY INSERT INTO dbo.ReferenciasCobroAnuladas (ReferenciaOperacion, IdMiembro, Motivo, OperadorId, OperadorUsuario) VALUES (N'ref-r1-sin-emision', 9101, N'Sin emision', $upgOpId, N'recep.upg005'); END TRY
+BEGIN CATCH IF ERROR_NUMBER() = 547 AND ERROR_MESSAGE() LIKE N'%FK_ReferenciaAnulada_Emision%' SET @Ok += 1; END CATCH;
+INSERT INTO dbo.ReferenciasCobroEmitidas (ReferenciaOperacion, IdMiembro, OperadorId, OperadorUsuario) VALUES (N'ref-r1-de-otro', 9101, $upgOpId, N'recep.upg005');
+BEGIN TRY INSERT INTO dbo.ReferenciasCobroAnuladas (ReferenciaOperacion, IdMiembro, Motivo, OperadorId, OperadorUsuario) VALUES (N'ref-r1-de-otro', 9102, N'De otro socio', $upgOpId, N'recep.upg005'); END TRY
+BEGIN CATCH IF ERROR_NUMBER() = 547 AND ERROR_MESSAGE() LIKE N'%FK_ReferenciaAnulada_Emision%' SET @Ok += 1; END CATCH;
+BEGIN TRY DELETE FROM dbo.ReferenciasCobroEmitidas WHERE ReferenciaOperacion = N'ref-r1-legitimo'; END TRY
+BEGIN CATCH IF ERROR_NUMBER() = 547 AND ERROR_MESSAGE() LIKE N'%FK_ReferenciaAnulada_Emision%' SET @Ok += 1; END CATCH;
+SELECT @Ok;
+"@)
+                    Assert-Check "SQL (#35 r1): tras reparar, FK_ReferenciaAnulada_Emision rechaza con 547 anulaciones sin emisión o de otro socio y borrar la emisión vinculada" ($fk547 -eq 3) `
+                        "Errores 547 de la FK: $fk547/3"
                 } finally {
                     $upgConn.Close()
                     $upgConn.Dispose()
@@ -3461,6 +3721,18 @@ INSERT INTO dbo.AuditoriaOperaciones (operadorId, operadorUsuario, operadorRol, 
 VALUES ($idOpComp, N'recep.sql.comp', N'recepcion', N'COBRO', N'COBRO_PLAN', N'Pago', @IdPagoH, N'SocioId=888802; PlanId=1; Plan=Mensual; Monto=500.00 MXN; Fecha=2026-08-04; Ref=ref-perm-huerfano-ok; MedioPago=Efectivo', N'EXITOSO', N'2026-Q3');
 SELECT @IdPagoH;
 "@)
+                    # Pagos huérfanos con espacios repetidos (la auditoría guarda uno) y con la referencia en otra capitalización.
+                    [void](Invoke-SqlScalar -Connection $adminConn -Sql @"
+DECLARE @IdPlanH BIGINT = (SELECT TOP 1 id FROM dbo.Membresias WHERE nombre = N'Plan Mensual Comp');
+INSERT INTO dbo.Pagos (IdMembresia, IdMiembro, Fecha, Monto, ReferenciaOperacion, NombreSocioHistorico, NombrePlanHistorico, PrecioPlanHistorico, DuracionPlanHistorico, UnidadDuracionHistorico, MedioPago, OperadorId, OperadorUsuario, OperadorNombreHistorico)
+VALUES (@IdPlanH, NULL, '2026-08-04', 500.00, N'ref  perm   espacios', N'Socio Baja Proc 3', N'Plan Mensual Comp', 500.00, 1, N'Meses', N'Efectivo', $idOpComp, N'recep.sql.comp', N'Recepcion SQL Comprobantes'),
+       (@IdPlanH, NULL, '2026-08-04', 500.00, N'ref-perm-caso', N'Socio Baja Proc 4', N'Plan Mensual Comp', 500.00, 1, N'Meses', N'Efectivo', $idOpComp, N'recep.sql.comp', N'Recepcion SQL Comprobantes');
+INSERT INTO dbo.AuditoriaOperaciones (operadorId, operadorUsuario, operadorRol, categoria, operacion, entidad, entidadId, detalle, resultado, trimestre)
+SELECT $idOpComp, N'recep.sql.comp', N'recepcion', N'COBRO', N'COBRO_PLAN', N'Pago', id,
+    CASE ReferenciaOperacion WHEN N'ref-perm-caso' THEN N'SocioId=888804; Ref=REF-PERM-CASO; MedioPago=Efectivo' ELSE N'SocioId=888803; Ref=ref perm espacios; MedioPago=Efectivo' END,
+    N'EXITOSO', N'2026-Q3'
+FROM dbo.Pagos WHERE ReferenciaOperacion IN (N'ref  perm   espacios', N'ref-perm-caso');
+"@)
                     $proc35Sql = @"
 SET NOCOUNT ON;
 DECLARE @Ok INT = 0;
@@ -3509,15 +3781,35 @@ EXEC dbo.usp_ReferenciaCobro_Anular
     @Estado = @Estado OUTPUT;
 IF @Estado = N'YA_REGISTRADO' AND @IdAnul IS NULL SET @Ok += 1;
 
+-- 5..6: Referencia con espacios repetidos: mismo resultado que Core
+BEGIN TRY
+    EXEC dbo.usp_ReferenciaCobro_Emitir @ReferenciaOperacion = N'ref  perm   espacios', @IdMiembro = 888803,
+        @OperadorId = $idOpComp, @OperadorUsuario = N'recep.sql.comp', @ExigirSocioExistente = 0, @Estado = @Estado OUTPUT;
+    IF @Estado = N'YA_PAGADA' SET @Ok += 1;
+    EXEC dbo.usp_ReferenciaCobro_Anular @ReferenciaOperacion = N'ref  perm   espacios', @IdMiembro = 888803, @Motivo = N'Espacios repetidos',
+        @OperadorId = $idOpComp, @OperadorUsuario = N'recep.sql.comp', @IdAnulacion = @IdAnul OUTPUT, @Estado = @Estado OUTPUT;
+    IF @Estado = N'YA_REGISTRADO' AND @IdAnul IS NULL SET @Ok += 1;
+END TRY BEGIN CATCH SET @Ok -= 100; END CATCH;
+
+-- 7..8: La auditoría nombra la referencia con otra capitalización: Core compara ordinal, SQL también -> 50075
+BEGIN TRY
+    EXEC dbo.usp_ReferenciaCobro_Emitir @ReferenciaOperacion = N'ref-perm-caso', @IdMiembro = 888804,
+        @OperadorId = $idOpComp, @OperadorUsuario = N'recep.sql.comp', @ExigirSocioExistente = 0, @Estado = @Estado OUTPUT;
+END TRY BEGIN CATCH IF ERROR_NUMBER() = 50075 SET @Ok += 1; END CATCH;
+BEGIN TRY
+    EXEC dbo.usp_ReferenciaCobro_Anular @ReferenciaOperacion = N'ref-perm-caso', @IdMiembro = 888804, @Motivo = N'Otra capitalizacion',
+        @OperadorId = $idOpComp, @OperadorUsuario = N'recep.sql.comp', @IdAnulacion = @IdAnul OUTPUT, @Estado = @Estado OUTPUT;
+END TRY BEGIN CATCH IF ERROR_NUMBER() = 50075 SET @Ok += 1; END CATCH;
+
 SELECT @Ok;
 "@
                     $proc35Part1Ok = $false
                     if (-not $isIntegratedOnly) {
                         $rtConn3 = New-Object System.Data.SqlClient.SqlConnection($runtimeDbBuilder.ConnectionString)
                         $rtConn3.Open()
-                        try { $proc35Part1Ok = ([int](Invoke-SqlScalar -Connection $rtConn3 -Sql $proc35Sql) -eq 4) } finally { $rtConn3.Close(); $rtConn3.Dispose() }
+                        try { $proc35Part1Ok = ([int](Invoke-SqlScalar -Connection $rtConn3 -Sql $proc35Sql) -eq 8) } finally { $rtConn3.Close(); $rtConn3.Dispose() }
                     } else {
-                        $proc35Part1Ok = ([int](Invoke-SqlScalar -Connection $adminConn -Sql "EXECUTE AS USER = N'$runtimeLogin';`n$proc35Sql`nREVERT;") -eq 4)
+                        $proc35Part1Ok = ([int](Invoke-SqlScalar -Connection $adminConn -Sql "EXECUTE AS USER = N'$runtimeLogin';`n$proc35Sql`nREVERT;") -eq 8)
                     }
 
                     # Agregar un evento ERROR contradictorio sobre ref-perm-huerfano-ok -> ambos procedimientos fallan cerrado (50075)
@@ -3564,11 +3856,12 @@ SELECT @Ok;
                     }
 
                     [void](Invoke-SqlScalar -Connection $adminConn -Sql @"
-DELETE FROM dbo.AuditoriaOperaciones WHERE operacion = N'COBRO_PLAN' AND entidad = N'Pago' AND entidadId IN ($idPagoHuerfanoRefMal, $idPagoHuerfanoOk);
-DELETE FROM dbo.Pagos WHERE id IN ($idPagoHuerfanoRefMal, $idPagoHuerfanoOk);
+DELETE FROM dbo.AuditoriaOperaciones WHERE operacion = N'COBRO_PLAN' AND entidad = N'Pago' AND entidadId IN
+    (SELECT id FROM dbo.Pagos WHERE id IN ($idPagoHuerfanoRefMal, $idPagoHuerfanoOk) OR ReferenciaOperacion IN (N'ref  perm   espacios', N'ref-perm-caso'));
+DELETE FROM dbo.Pagos WHERE id IN ($idPagoHuerfanoRefMal, $idPagoHuerfanoOk) OR ReferenciaOperacion IN (N'ref  perm   espacios', N'ref-perm-caso');
 "@)
                     Assert-Check "SQL (#35): usp_ReferenciaCobro_Emitir y usp_ReferenciaCobro_Anular exigen único COBRO_PLAN EXITOSO con mismo socio y misma Ref en pagos huérfanos y fallan cerrado ante ERROR (50075)" ($proc35Part1Ok -and $proc35Part2Ok) `
-                        "Verificado con ${modoAuth}: ref-distinta+ok(4/4)=$proc35Part1Ok, contradiccion-ERROR(2/2)=$proc35Part2Ok"
+                        "Verificado con ${modoAuth}: ref-distinta+ok+espacios+capitalización(8/8)=$proc35Part1Ok, contradiccion-ERROR(2/2)=$proc35Part2Ok"
                 } finally {
                     $adminConn.Close()
                     $adminConn.Dispose()
@@ -3576,7 +3869,7 @@ DELETE FROM dbo.Pagos WHERE id IN ($idPagoHuerfanoRefMal, $idPagoHuerfanoOk);
 
                 $effectiveRuntimeCs = if ($isIntegratedOnly) { $adminDbBuilder.ConnectionString } else { $runtimeDbBuilder.ConnectionString }
                 $effectiveRcsiRuntimeCs = if ($isIntegratedOnly) { $rcsiDbBuilder.ConnectionString } else { $rcsiRuntimeDbBuilder.ConnectionString }
-                $minSqlCases = 19
+                $minSqlCases = 23
                 if ($null -ne $compiledAssembly) {
                     $runnerType = $compiledAssembly.GetType("Gym_System.Tests.ComprobantesSuiteRunner")
                     $sqlResults = @($runnerType.GetMethod("EjecutarPruebasSqlEnVivo").Invoke($null, @(
@@ -3635,7 +3928,7 @@ DELETE FROM dbo.Pagos WHERE id IN ($idPagoHuerfanoRefMal, $idPagoHuerfanoOk);
 
 Write-Host "`n======================================================================" -ForegroundColor Cyan
 Write-Host " Comprobaciones ejecutadas: $($script:totalChecks) (Pasaron: $($script:passedChecks), Fallaron: $($script:failedChecks))" -ForegroundColor Cyan
-$minTotalChecks = if ($RequireSql) { 80 } else { 52 }
+$minTotalChecks = if ($RequireSql) { 108 } else { 53 }
 if ($script:totalChecks -lt $minTotalChecks) {
     Write-Host " Validación Issue #13: FALLO (se esperaban al menos $minTotalChecks comprobaciones, ejecutadas: $($script:totalChecks))" -ForegroundColor Red
     Write-Host "======================================================================" -ForegroundColor Cyan

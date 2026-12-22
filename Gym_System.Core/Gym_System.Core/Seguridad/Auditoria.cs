@@ -146,11 +146,37 @@ namespace Gym_System.Core
             limpio = PatronSecretoTexto.Replace(limpio, "$1=[OMITIDO]");
             limpio = PatronBloqueBase64Largo.Replace(limpio, "[OMITIDO_BINARIO]");
 
-            StringBuilder sb = new StringBuilder(limpio.Length);
-            bool espacioPendiente = false;
-            for (int i = 0; i < limpio.Length; i++)
+            string resultado = ColapsarEspacios(limpio);
+            if (resultado.Length == 0)
             {
-                char c = limpio[i];
+                return null;
+            }
+
+            if (resultado.Length > maxLongitud)
+            {
+                resultado = resultado.Substring(0, maxLongitud);
+            }
+
+            return resultado;
+        }
+
+        /// <summary>
+        /// Reduce cada tramo de espacios o caracteres de control a un solo espacio y recorta los extremos.
+        /// Es la forma en que queda guardada una referencia de cobro dentro del detalle de auditoría;
+        /// dbo.fn_ReferenciaCobro_Canonica (migración 007) aplica la misma regla en el servidor.
+        /// </summary>
+        internal static string ColapsarEspacios(string texto)
+        {
+            if (string.IsNullOrEmpty(texto))
+            {
+                return string.Empty;
+            }
+
+            StringBuilder sb = new StringBuilder(texto.Length);
+            bool espacioPendiente = false;
+            for (int i = 0; i < texto.Length; i++)
+            {
+                char c = texto[i];
                 if (char.IsControl(c) || char.IsWhiteSpace(c))
                 {
                     if (sb.Length > 0)
@@ -169,18 +195,7 @@ namespace Gym_System.Core
                 sb.Append(c);
             }
 
-            string resultado = sb.ToString().Trim();
-            if (resultado.Length == 0)
-            {
-                return null;
-            }
-
-            if (resultado.Length > maxLongitud)
-            {
-                resultado = resultado.Substring(0, maxLongitud);
-            }
-
-            return resultado;
+            return sb.ToString();
         }
     }
 

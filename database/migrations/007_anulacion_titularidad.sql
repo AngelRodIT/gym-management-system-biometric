@@ -33,6 +33,9 @@
    en conflicto con una emisión de otro socio) quedan exentas creando las
    restricciones WITH NOCHECK (todo INSERT nuevo se valida igual) y se informa el
    conteo.
+ - Al reaplicarse retira únicamente las emisiones positivamente contradichas por un pago
+   (otro socio en dbo.Pagos o en su único COBRO_PLAN EXITOSO); la falta de prueba o una
+   auditoría contradictoria no borra ninguna emisión.
  - Transaccional, idempotente (también sobre una 007 anterior sin procedimientos ni
    restricciones) y conserva intactos los pagos y anulaciones previas.
  (Nota: la migración 006 corresponde a asistencia/sesiones.)
@@ -149,52 +152,75 @@ BEGIN TRY
         THROW 50071, N'ERROR: FK_ReferenciaAnulada_Emision o CK_ReferenciasCobroAnuladas_IdMiembroAlta está deshabilitada. Reactívala (ALTER TABLE dbo.ReferenciasCobroAnuladas CHECK CONSTRAINT ...) y reintenta.', 1;
     END;
 
-    -- 3c. Reparación al reaplicar la 007 sobre una versión anterior (#69 punto 2):
-    --     si un backfill anterior creó emisiones en dbo.ReferenciasCobroEmitidas que contradicen un pago
-    --     ya existente en dbo.Pagos (otro IdMiembro, o pago huérfano con IdMiembro NULL cuya auditoría
-    --     COBRO_PLAN no verifica de forma única al socio y la referencia), retirarlas en esta transacción
-    --     para que no bloqueen ni contradigan la titularidad real del pago.
-    DECLARE @EmisionesReparadas INT = 0;
-    DECLARE @HayEmisionesContradictorias BIT = 0;
-    EXEC sp_executesql N'
-        IF EXISTS (
-            SELECT 1
-            FROM dbo.ReferenciasCobroEmitidas AS e WITH (UPDLOCK, HOLDLOCK)
-            INNER JOIN dbo.Pagos AS p WITH (UPDLOCK, HOLDLOCK)
-                ON p.ReferenciaOperacion = e.ReferenciaOperacion
-            WHERE (p.IdMiembro IS NOT NULL AND p.IdMiembro <> e.IdMiembro)
-               OR (
-                   p.IdMiembro IS NULL
-                   AND EXISTS (
-                       SELECT 1
-                       FROM dbo.ReferenciasCobroAnuladas AS a WITH (UPDLOCK, HOLDLOCK)
-                       WHERE a.ReferenciaOperacion = e.ReferenciaOperacion
-                         AND a.IdMiembro = e.IdMiembro
-                   )
-                   AND NOT (
-                       (SELECT COUNT_BIG(*)
-                        FROM dbo.AuditoriaOperaciones AS au
-                        WHERE au.operacion = N''COBRO_PLAN''
-                          AND au.entidad = N''Pago''
-                          AND au.entidadId = p.id) = 1
-                       AND EXISTS (
-                           SELECT 1
-                           FROM dbo.AuditoriaOperaciones AS au
-                           WHERE au.operacion = N''COBRO_PLAN''
-                             AND au.entidad = N''Pago''
-                             AND au.entidadId = p.id
-                             AND au.resultado = N''EXITOSO''
-                             AND au.detalle LIKE N''SocioId='' + CAST(e.IdMiembro AS NVARCHAR(20)) + N'';%''
-                             AND CHARINDEX(N''; Ref='' + LTRIM(RTRIM(p.ReferenciaOperacion)) + N'';'', au.detalle + N'';'') > 0
-                       )
-                   )
-               )
-        )
-            SET @Hay = 1;',
-        N'@Hay BIT OUTPUT',
-        @Hay = @HayEmisionesContradictorias OUTPUT;
+    -- 3c. Forma canónica de la referencia: dbo.Pagos conserva los espacios internos repetidos que admite
+    --     CobroReferencia.Normalizar, pero el detalle de auditoría los guarda reducidos a uno. Misma regla que
+    --     AuditoriaSanitizador.ColapsarEspacios en Core.
+    EXEC sp_executesql N'CREATE OR ALTER FUNCTION dbo.fn_ReferenciaCobro_Canonica (@Referencia NVARCHAR(64))
+RETURNS NVARCHAR(128)
+AS
+BEGIN
+    -- Todo espacio Unicode (y los controles habituales) pasa a N'' '' y cada tramo se reduce a uno solo.
+    DECLARE @Espacios NVARCHAR(40) =
+            NCHAR(0x0009) + NCHAR(0x000A) + NCHAR(0x000B) + NCHAR(0x000C) + NCHAR(0x000D) + NCHAR(0x0001)
+            + NCHAR(0x0085) + NCHAR(0x00A0) + NCHAR(0x1680) + NCHAR(0x2000) + NCHAR(0x2001) + NCHAR(0x2002)
+            + NCHAR(0x2003) + NCHAR(0x2004) + NCHAR(0x2005) + NCHAR(0x2006) + NCHAR(0x2007) + NCHAR(0x2008)
+            + NCHAR(0x2009) + NCHAR(0x200A) + NCHAR(0x2028) + NCHAR(0x2029) + NCHAR(0x202F) + NCHAR(0x205F)
+            + NCHAR(0x3000);
+    DECLARE @Marca NCHAR(1) = NCHAR(0x0001);
+    DECLARE @Texto NVARCHAR(200) = TRANSLATE(
+        @Referencia COLLATE Latin1_General_100_BIN2,
+        @Espacios,
+        REPLICATE(N'' '', DATALENGTH(@Espacios) / 2));
 
-    IF @HayEmisionesContradictorias = 1
+    SET @Texto = REPLACE(@Texto COLLATE Latin1_General_100_BIN2, N'' '', N'' '' + @Marca);
+    SET @Texto = REPLACE(@Texto COLLATE Latin1_General_100_BIN2, @Marca + N'' '', N'''');
+    SET @Texto = REPLACE(@Texto COLLATE Latin1_General_100_BIN2, @Marca, N'''');
+    RETURN LTRIM(RTRIM(@Texto));
+END';
+
+    -- 3d. Reparación al reaplicar la 007 sobre una versión anterior (#69 punto 2): retirar solo las emisiones
+    --     POSITIVAMENTE contradichas por un pago existente en dbo.Pagos:
+    --     - el pago conserva su socio y es otro, o
+    --     - el pago es huérfano (IdMiembro NULL tras la baja) y su único COBRO_PLAN EXITOSO nombra a otro socio
+    --       con la misma referencia.
+    --     Que falte auditoría, que haya eventos ERROR/DENEGADO o varios EXITOSO no demuestra otro titular: la
+    --     emisión se conserva junto con el vínculo de su anulación (los procedimientos ya fallan cerrado en esos casos).
+    DECLARE @EmisionesReparadas INT = 0;
+    IF OBJECT_ID(N'tempdb..#EmisionesContradichas', N'U') IS NOT NULL
+        DROP TABLE #EmisionesContradichas;
+    CREATE TABLE #EmisionesContradichas (id BIGINT NOT NULL PRIMARY KEY);
+
+    EXEC sp_executesql N'
+        INSERT INTO #EmisionesContradichas (id)
+        SELECT e.id
+        FROM dbo.ReferenciasCobroEmitidas AS e WITH (UPDLOCK, HOLDLOCK)
+        INNER JOIN dbo.Pagos AS p WITH (UPDLOCK, HOLDLOCK)
+            ON p.ReferenciaOperacion = e.ReferenciaOperacion
+        WHERE p.IdMiembro <> e.IdMiembro
+           OR (
+               p.IdMiembro IS NULL
+               AND (SELECT COUNT_BIG(*)
+                    FROM dbo.AuditoriaOperaciones AS au
+                    WHERE au.operacion = N''COBRO_PLAN''
+                      AND au.entidad = N''Pago''
+                      AND au.entidadId = p.id
+                      AND au.resultado = N''EXITOSO'') = 1
+               AND EXISTS (
+                   SELECT 1
+                   FROM dbo.AuditoriaOperaciones AS au
+                   WHERE au.operacion = N''COBRO_PLAN''
+                     AND au.entidad = N''Pago''
+                     AND au.entidadId = p.id
+                     AND au.resultado = N''EXITOSO''
+                     AND au.detalle LIKE N''SocioId=[1-9]%;%''
+                     AND au.detalle NOT LIKE N''SocioId='' + CAST(e.IdMiembro AS NVARCHAR(20)) + N'';%''
+                     AND CHARINDEX(
+                             N''; Ref='' + dbo.fn_ReferenciaCobro_Canonica(p.ReferenciaOperacion) + N'';'' COLLATE Latin1_General_100_BIN2,
+                             au.detalle + N'';'') > 0
+               )
+           );';
+
+    IF EXISTS (SELECT 1 FROM #EmisionesContradichas)
     BEGIN
         IF EXISTS (
             SELECT 1
@@ -209,39 +235,13 @@ BEGIN TRY
         EXEC sp_executesql N'
             DELETE e
             FROM dbo.ReferenciasCobroEmitidas AS e
-            INNER JOIN dbo.Pagos AS p
-                ON p.ReferenciaOperacion = e.ReferenciaOperacion
-            WHERE (p.IdMiembro IS NOT NULL AND p.IdMiembro <> e.IdMiembro)
-               OR (
-                   p.IdMiembro IS NULL
-                   AND EXISTS (
-                       SELECT 1
-                       FROM dbo.ReferenciasCobroAnuladas AS a
-                       WHERE a.ReferenciaOperacion = e.ReferenciaOperacion
-                         AND a.IdMiembro = e.IdMiembro
-                   )
-                   AND NOT (
-                       (SELECT COUNT_BIG(*)
-                        FROM dbo.AuditoriaOperaciones AS au
-                        WHERE au.operacion = N''COBRO_PLAN''
-                          AND au.entidad = N''Pago''
-                          AND au.entidadId = p.id) = 1
-                       AND EXISTS (
-                           SELECT 1
-                           FROM dbo.AuditoriaOperaciones AS au
-                           WHERE au.operacion = N''COBRO_PLAN''
-                             AND au.entidad = N''Pago''
-                             AND au.entidadId = p.id
-                             AND au.resultado = N''EXITOSO''
-                             AND au.detalle LIKE N''SocioId='' + CAST(e.IdMiembro AS NVARCHAR(20)) + N'';%''
-                             AND CHARINDEX(N''; Ref='' + LTRIM(RTRIM(p.ReferenciaOperacion)) + N'';'', au.detalle + N'';'') > 0
-                       )
-                   )
-               );
+            INNER JOIN #EmisionesContradichas AS c ON c.id = e.id;
             SET @Filas = @@ROWCOUNT;',
             N'@Filas INT OUTPUT',
             @Filas = @EmisionesReparadas OUTPUT;
     END;
+
+    DROP TABLE #EmisionesContradichas;
 
     -- 4. Restricciones en servidor sobre dbo.ReferenciasCobroAnuladas: socio obligatorio y vínculo con su emisión.
     --    Las filas históricas que no pueden vincularse (IdMiembro NULL, referencia ya pagada o emisión de otro socio)
@@ -392,7 +392,7 @@ BEGIN
                 END;
 
                 DECLARE @PatronSocioPago NVARCHAR(60) = N''SocioId='' + CAST(@IdMiembro AS NVARCHAR(20)) + N'';%'';
-                DECLARE @SegmentoRefPago NVARCHAR(80) = N''; Ref='' + LTRIM(RTRIM(ISNULL(@PagoRef, @Ref))) + N'';'';
+                DECLARE @SegmentoRefPago NVARCHAR(140) = N''; Ref='' + dbo.fn_ReferenciaCobro_Canonica(@PagoRef) + N'';'';
                 DECLARE @TotalAuditPago BIGINT = 0;
                 DECLARE @CoincidenAuditPago BIGINT = 0;
                 SELECT
@@ -400,7 +400,7 @@ BEGIN
                     @CoincidenAuditPago = ISNULL(SUM(CASE
                         WHEN resultado = N''EXITOSO''
                          AND detalle LIKE @PatronSocioPago
-                         AND CHARINDEX(@SegmentoRefPago, detalle + N'';'') > 0
+                         AND CHARINDEX(@SegmentoRefPago COLLATE Latin1_General_100_BIN2, detalle + N'';'') > 0
                         THEN CAST(1 AS BIGINT)
                         ELSE CAST(0 AS BIGINT)
                     END), 0)
@@ -578,7 +578,7 @@ BEGIN
                 END;
 
                 DECLARE @PatronSocioPago NVARCHAR(60) = N''SocioId='' + CAST(@IdMiembro AS NVARCHAR(20)) + N'';%'';
-                DECLARE @SegmentoRefPago NVARCHAR(80) = N''; Ref='' + LTRIM(RTRIM(ISNULL(@PagoRef, @Ref))) + N'';'';
+                DECLARE @SegmentoRefPago NVARCHAR(140) = N''; Ref='' + dbo.fn_ReferenciaCobro_Canonica(@PagoRef) + N'';'';
                 DECLARE @TotalAuditPago BIGINT = 0;
                 DECLARE @CoincidenAuditPago BIGINT = 0;
                 SELECT
@@ -586,7 +586,7 @@ BEGIN
                     @CoincidenAuditPago = ISNULL(SUM(CASE
                         WHEN resultado = N''EXITOSO''
                          AND detalle LIKE @PatronSocioPago
-                         AND CHARINDEX(@SegmentoRefPago, detalle + N'';'') > 0
+                         AND CHARINDEX(@SegmentoRefPago COLLATE Latin1_General_100_BIN2, detalle + N'';'') > 0
                         THEN CAST(1 AS BIGINT)
                         ELSE CAST(0 AS BIGINT)
                     END), 0)
