@@ -307,6 +307,12 @@ jobs:
             exit 1
           }
 
+      - name: El simulacro de respaldo aborta sin tocar nada si el equipo ya tiene respaldo configurado (Issue #70)
+        id: test_backup_drill_guard
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-backup-drill-guard.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Simulacro medido de respaldo/restauración en otra instancia LocalDB, tarea programada y ACL (Issue #7)
         id: test_backup_drill
         run: |
@@ -337,6 +343,7 @@ jobs:
           OUTCOME_COBRO_IDEMPOTENTE: ${{ steps.test_cobro_idempotente.outcome }}
           OUTCOME_ASISTENCIA: ${{ steps.test_asistencia.outcome }}
           OUTCOME_COMPROBANTES: ${{ steps.test_comprobantes.outcome }}
+          OUTCOME_BACKUP_DRILL_GUARD: ${{ steps.test_backup_drill_guard.outcome }}
           OUTCOME_BACKUP_DRILL: ${{ steps.test_backup_drill.outcome }}
         run: |
           $summaryLines = @(
@@ -358,6 +365,7 @@ jobs:
             ('| `scripts/test-cobro-idempotente.ps1` | {0} |' -f $env:OUTCOME_COBRO_IDEMPOTENTE),
             ('| `scripts/test-asistencia.ps1` | {0} |' -f $env:OUTCOME_ASISTENCIA),
             ('| `scripts/test-comprobantes.ps1` | {0} |' -f $env:OUTCOME_COMPROBANTES),
+            ('| `scripts/test-backup-drill-guard.ps1` (el simulacro aborta en equipos con respaldo configurado) | {0} |' -f $env:OUTCOME_BACKUP_DRILL_GUARD),
             ('| `scripts/test-backup-drill.ps1` (respaldo real, restauración en otra instancia LocalDB, RTO/RPO, tarea programada y ACL) | {0} |' -f $env:OUTCOME_BACKUP_DRILL),
             '',
             '### Comprobaciones NO ejecutables en CI (requieren entorno Windows fuera del runner)',
