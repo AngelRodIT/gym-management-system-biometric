@@ -22,8 +22,12 @@
     Recuperación (-RecoverOnly o al arrancar cualquier operación): decide por la fase registrada y por la versión real de 'app'
     (comparando sus binarios con el manifiesto de origen y de destino):
       - base ya en destino + todos los renombrados hechos + 'app' = destino  -> completa la operación hacia delante;
-      - en otro caso -> deshace los renombrados en orden inverso, comprueba que 'app' es la versión de origen y restaura la base
-        desde el respaldo registrado (respaldoRecuperacion).
+      - en otro caso -> deshace los renombrados en orden inverso, comprueba que 'app' es la versión de origen y, SOLO si la
+        operación llegó a tocar SQL (fase posterior a 'preparado'), restaura la base desde el respaldo registrado
+        (respaldoRecuperacion) o, en una instalación nueva, elimina la base creada por la operación (identidad registrada).
+    Exclusión entre procesos: mutex con nombre Global\ por InstallRoot (antes de verificar el paquete) + bloqueo exclusivo de
+    estado\.instalador.lock; una segunda ejecución sobre el mismo InstallRoot falla sin cambios.
+    El paquete .zip se abre una sola vez (FileShare.Read) para hash publicado, manifiesto y extracción.
     Si una compensación no se completa, operacionEnCurso se conserva con fase 'compensacion_incompleta' y el detalle, y el
     instalador termina con error para reintentar con -RecoverOnly.
 
@@ -42,6 +46,9 @@
     Ganchos de prueba (solo para el ensayo automatizado test-paquete.ps1; no los defina en un puesto real):
       GYM_INSTALL_TEST_CRASH_AT=<punto>     termina el proceso (código 99) sin limpiar tras persistir la fase <punto>
                                             (p. ej. preparado, base_migrada, app_activada) o tras el renombrado 'renombrado:<id>'.
+      GYM_INSTALL_TEST_HOLD_AT=<punto>      pausa el proceso en <punto> (fase del journal o 'paquete_verificado'): crea
+                                            GYM_INSTALL_TEST_HOLD_SIGNAL_FILE y espera GYM_INSTALL_TEST_HOLD_RELEASE_FILE
+                                            (máx. GYM_INSTALL_TEST_HOLD_TIMEOUT_S, 300 s; al agotarse termina con código 98).
       GYM_INSTALL_TEST_FAIL_MOVE=<o>><d>;... hace fallar el renombrado de la carpeta <o> a <d> (nombres de carpeta, admite *).
 
     Requiere ejecutarse con una cuenta administradora del puesto y con permisos de instalación en SQL Server
@@ -117,6 +124,11 @@ $script:ExitCode = 0
 $script:TranscriptStarted = $false
 $script:TranscriptPath = ""
 $script:OperationFormat = 2
+$script:InstallMutex = $null
+$script:InstallMutexOwned = $false
+$script:LockFileStream = $null
+$script:LockFilePath = ""
+$script:PackageStream = $null
 
 function Write-Step([string]$Message) { Write-Host "`n==> $Message" -ForegroundColor Cyan }
 
@@ -128,6 +140,102 @@ function Invoke-TestCrashPoint([string]$Point) {
     if (-not [string]::IsNullOrWhiteSpace($want) -and $want.Trim().Equals($Point, [System.StringComparison]::OrdinalIgnoreCase)) {
         Write-Host "  [PRUEBA] Corte simulado en '$Point' (GYM_INSTALL_TEST_CRASH_AT); el proceso termina sin limpiar." -ForegroundColor Magenta
         [Environment]::Exit(99)
+    }
+}
+
+function Invoke-TestHoldPoint([string]$Point) {
+    # Gancho del ensayo automatizado: pausa en $Point para verificar exclusión entre procesos o cierre TOCTOU del ZIP.
+    $want = [Environment]::GetEnvironmentVariable("GYM_INSTALL_TEST_HOLD_AT")
+    if ([string]::IsNullOrWhiteSpace($want) -or -not $want.Trim().Equals($Point, [System.StringComparison]::OrdinalIgnoreCase)) { return }
+    $signalFile = [Environment]::GetEnvironmentVariable("GYM_INSTALL_TEST_HOLD_SIGNAL_FILE")
+    $releaseFile = [Environment]::GetEnvironmentVariable("GYM_INSTALL_TEST_HOLD_RELEASE_FILE")
+    $timeoutSeconds = 300
+    $rawTimeout = [Environment]::GetEnvironmentVariable("GYM_INSTALL_TEST_HOLD_TIMEOUT_S")
+    if (-not [string]::IsNullOrWhiteSpace($rawTimeout)) { $timeoutSeconds = [int]$rawTimeout }
+    Write-Host "  [PRUEBA] Pausa simulada en '$Point' (GYM_INSTALL_TEST_HOLD_AT)." -ForegroundColor Magenta
+    if (-not [string]::IsNullOrWhiteSpace($signalFile)) {
+        [System.IO.File]::WriteAllText($signalFile, "PID=$PID;POINT=$Point", (New-Object System.Text.UTF8Encoding($false)))
+    }
+    $deadline = (Get-Date).AddSeconds($timeoutSeconds)
+    while ((Get-Date) -lt $deadline) {
+        if (-not [string]::IsNullOrWhiteSpace($releaseFile) -and (Test-Path -LiteralPath $releaseFile -PathType Leaf)) { return }
+        Start-Sleep -Milliseconds 150
+    }
+    # Nunca continuar en silencio tras agotar la espera: el ensayo esperaba controlar este punto.
+    Write-Host "  [PRUEBA] Pausa en '$Point' agotada ($timeoutSeconds s) sin liberación; el proceso termina sin continuar." -ForegroundColor Magenta
+    [Environment]::Exit(98)
+}
+
+function Get-InstallRootLockKey([string]$InstallRootPath) {
+    $norm = [System.IO.Path]::GetFullPath($InstallRootPath).TrimEnd('\', '/').ToLowerInvariant()
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $hash = ([BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($norm))) -replace '-', '').ToLowerInvariant()
+        return $hash.Substring(0, 32)
+    } finally { $sha.Dispose() }
+}
+
+function Enter-InstallRootMutex([string]$InstallRootPath) {
+    # Exclusión entre procesos del mismo equipo (todas las sesiones): mutex con nombre Global\ derivado de la ruta normalizada
+    # de InstallRoot. Se toma ANTES de verificar el paquete, recuperar o tocar el puesto; no crea nada en disco.
+    $key = Get-InstallRootLockKey -InstallRootPath $InstallRootPath
+    $mutexName = "Global\SistemaGimnasio_Install_$key"
+    try {
+        $mutex = New-Object System.Threading.Mutex($false, $mutexName)
+    } catch {
+        throw "No se pudo abrir el mutex de exclusión '$mutexName' para '$InstallRootPath' (¿consola sin elevar u otra operación con otra cuenta?): $($_.Exception.Message). Operación cancelada sin cambios."
+    }
+    $acquired = $false
+    try {
+        $acquired = $mutex.WaitOne(0)
+    } catch [System.Threading.AbandonedMutexException] {
+        # El proceso anterior terminó sin liberar: el mutex pasa a este proceso y el journal decide la recuperación.
+        $acquired = $true
+    }
+    if (-not $acquired) {
+        $mutex.Dispose()
+        throw "Ya hay otra operación de Install-Gym.ps1 en ejecución sobre '$InstallRootPath' (exclusión entre procesos: mutex '$mutexName' ocupado). Espere a que termine; operación cancelada sin cambios."
+    }
+    $script:InstallMutex = $mutex
+    $script:InstallMutexOwned = $true
+}
+
+function Enter-InstallRootFileLock([string]$ResolvedRoot) {
+    # Segunda barrera (también entre equipos o sesiones que no comparten el espacio de nombres del mutex):
+    # bloqueo exclusivo (FileShare.None) de estado\.instalador.lock mientras dura la operación.
+    $stateDirForLock = Join-Path $ResolvedRoot "estado"
+    if (-not (Test-Path -LiteralPath $stateDirForLock)) { New-Item -ItemType Directory -Path $stateDirForLock -Force | Out-Null }
+    $lockPath = Join-Path $stateDirForLock ".instalador.lock"
+    try {
+        $fs = New-Object System.IO.FileStream($lockPath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+    } catch {
+        throw "Ya hay otra operación de Install-Gym.ps1 en ejecución sobre '$ResolvedRoot' (bloqueo exclusivo de '$lockPath' ocupado): $($_.Exception.Message). Operación cancelada sin cambios."
+    }
+    $script:LockFileStream = $fs
+    $script:LockFilePath = $lockPath
+    $infoBytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes("PID=$PID;UTC=$(Get-UtcStamp);USUARIO=$env:USERDOMAIN\$env:USERNAME;EQUIPO=$env:COMPUTERNAME`n")
+    $fs.SetLength(0)
+    $fs.Write($infoBytes, 0, $infoBytes.Length)
+    $fs.Flush($true)
+}
+
+function Exit-InstallRootLock {
+    if ($null -ne $script:LockFileStream) {
+        try { $script:LockFileStream.Dispose() } catch { Write-Warning "No se pudo cerrar el archivo de bloqueo '$($script:LockFilePath)': $($_.Exception.Message)" }
+        $script:LockFileStream = $null
+        # Se borra solo si nadie lo ha reabierto entretanto (abierto por otro proceso sin FileShare.Delete, el borrado falla y se deja).
+        if (-not [string]::IsNullOrWhiteSpace($script:LockFilePath)) {
+            try { [System.IO.File]::Delete($script:LockFilePath) } catch { Write-Verbose "Archivo de bloqueo '$($script:LockFilePath)' en uso por otra operación; se conserva." }
+        }
+        $script:LockFilePath = ""
+    }
+    if ($null -ne $script:InstallMutex) {
+        if ($script:InstallMutexOwned) {
+            try { $script:InstallMutex.ReleaseMutex() } catch { Write-Warning "No se pudo liberar el mutex de instalación: $($_.Exception.Message)" }
+            $script:InstallMutexOwned = $false
+        }
+        $script:InstallMutex.Dispose()
+        $script:InstallMutex = $null
     }
 }
 
@@ -382,6 +490,9 @@ BEGIN TRY
     PRINT N'RESTORE_DONE=OK';
 END TRY
 BEGIN CATCH
+    DECLARE @OrigErrNum INT = ERROR_NUMBER();
+    DECLARE @OrigErrMsg NVARCHAR(2048) = ERROR_MESSAGE();
+    DECLARE @MultiUserErr NVARCHAR(2048) = NULL;
     IF DB_ID(N'SistemaGimnasio') IS NOT NULL
        AND CAST(DATABASEPROPERTYEX(N'SistemaGimnasio', 'Status') AS NVARCHAR(64)) = N'ONLINE'
        AND CAST(DATABASEPROPERTYEX(N'SistemaGimnasio', 'UserAccess') AS NVARCHAR(64)) = N'SINGLE_USER'
@@ -390,8 +501,18 @@ BEGIN CATCH
             ALTER DATABASE [SistemaGimnasio] SET MULTI_USER;
         END TRY
         BEGIN CATCH
-            -- conservar el error original
+            SET @MultiUserErr = ERROR_MESSAGE();
+            PRINT N'WARN_MULTI_USER_FAILED=' + @MultiUserErr;
         END CATCH;
+    END;
+    IF @MultiUserErr IS NOT NULL
+    BEGIN
+        DECLARE @CombinedMsg NVARCHAR(2048) = LEFT(
+            N'Error en RESTORE (' + CAST(@OrigErrNum AS NVARCHAR(20)) + N'): ' + @OrigErrMsg +
+            N' | Error adicional al volver a MULTI_USER: ' + @MultiUserErr,
+            2047
+        );
+        THROW 51000, @CombinedMsg, 1;
     END;
     THROW;
 END CATCH;
@@ -406,7 +527,7 @@ END CATCH;
     }
 }
 
-function Assert-AppConnectionMatchesTarget([string]$AppDir, $SqlInfo, [string]$Operation) {
+function Assert-AppConnectionMatchesTarget([string]$AppDir, $SqlInfo, [string]$Operation, [switch]$AllowMissingDatabase) {
     # La aplicación y la operación SQL (migración, inicialización o restauración) deben apuntar a la MISMA instancia y base.
     foreach ($cfgName in @("Sistema_Gimnasio.exe.config", "BiometricApp.exe.config")) {
         $cfgPath = Join-Path $AppDir $cfgName
@@ -429,21 +550,25 @@ function Assert-AppConnectionMatchesTarget([string]$AppDir, $SqlInfo, [string]$O
             throw "La cadena GymDbConnection en '$cfgName' apunta a la base '$cfgDb', distinta de '$($script:DatabaseName)'. $Operation cancelada sin cambios."
         }
         try {
-            $appTarget = Get-GymSqlTargetFromConnectionString -ConnectionString $eff.ConnectionString
+            $appTarget = Get-GymSqlTargetFromConnectionString -ConnectionString $eff.ConnectionString -ConnectToMaster:$AllowMissingDatabase
         } catch {
             throw "No se pudo conectar con la cadena GymDbConnection de '$cfgName' (Data Source='$($builder.DataSource)') para verificar que coincide con la instancia destino '$ServerInstance' ($($SqlInfo.ServerName)): $($_.Exception.Message). $Operation cancelada sin cambios."
         }
-        if (-not $appTarget.DatabaseName.Equals($script:DatabaseName, [System.StringComparison]::OrdinalIgnoreCase)) {
+        if (-not $AllowMissingDatabase -and -not $appTarget.DatabaseName.Equals($script:DatabaseName, [System.StringComparison]::OrdinalIgnoreCase)) {
             throw "La cadena GymDbConnection de '$cfgName' se conectó a la base '$($appTarget.DatabaseName)' y no a '$($script:DatabaseName)'. $Operation cancelada sin cambios."
         }
         if (-not $appTarget.ServerName.Equals([string]$SqlInfo.ServerName, [System.StringComparison]::OrdinalIgnoreCase)) {
             throw "La cadena GymDbConnection de '$cfgName' apunta a la instancia '$($appTarget.ServerName)', distinta de la instancia destino '$($SqlInfo.ServerName)' (-ServerInstance $ServerInstance); la aplicación y la base deben estar en la misma instancia. $Operation cancelada sin cambios."
         }
-        if (-not [string]::IsNullOrWhiteSpace($appTarget.FamilyGuid) -and -not [string]::IsNullOrWhiteSpace($SqlInfo.FamilyGuid) -and ($appTarget.FamilyGuid -ne $SqlInfo.FamilyGuid)) {
+        if (-not $AllowMissingDatabase -and -not [string]::IsNullOrWhiteSpace($appTarget.FamilyGuid) -and -not [string]::IsNullOrWhiteSpace($SqlInfo.FamilyGuid) -and ($appTarget.FamilyGuid -ne $SqlInfo.FamilyGuid)) {
             throw "La base a la que apunta '$cfgName' (FamilyGUID $($appTarget.FamilyGuid)) difiere de la base destino ($($SqlInfo.FamilyGuid)). $Operation cancelada sin cambios."
         }
     }
-    Write-Host "  [OK] Cadena GymDbConnection alineada con la instancia [$($SqlInfo.ServerName)] y base [$($script:DatabaseName)] de la $Operation." -ForegroundColor Green
+    if ($AllowMissingDatabase) {
+        Write-Host "  [OK] Cadena GymDbConnection alineada con la instancia [$($SqlInfo.ServerName)] (verificada vía master; base [$($script:DatabaseName)] pendiente de crear con -InitializeDatabase)." -ForegroundColor Green
+    } else {
+        Write-Host "  [OK] Cadena GymDbConnection alineada con la instancia [$($SqlInfo.ServerName)] y base [$($script:DatabaseName)] de la $Operation." -ForegroundColor Green
+    }
 }
 
 function Assert-NoRunningGymProcesses([string]$AppDir) {
@@ -574,6 +699,132 @@ function Save-OperationPhase($State, [string]$StatePath, [string]$Phase, [string
     Save-JsonFile -Path $StatePath -Object $State
     Write-Host "  [journal] fase '$Phase' persistida." -ForegroundColor DarkCyan
     Invoke-TestCrashPoint $Phase
+    Invoke-TestHoldPoint $Phase
+}
+
+function Get-OperationSqlPhase($Op) {
+    # Fase que decide si la base llegó a tocarse: la registrada al empezar a compensar (si la hay) o la actual.
+    if ($Op.Contains("faseAlCompensar") -and -not [string]::IsNullOrWhiteSpace([string]$Op.faseAlCompensar)) { return [string]$Op.faseAlCompensar }
+    return [string]$Op.fase
+}
+
+function Test-OperationTouchedSql($Op) {
+    # 'nueva' y 'preparado' se persisten ANTES de cualquier cambio en SQL (el respaldo previo es COPY de lectura):
+    # si la operación no pasó de ahí, la base no se modificó y NO debe restaurarse (perdería cobros registrados después).
+    if (-not [bool]$Op.afectaSql) { return $false }
+    return -not ((Get-OperationSqlPhase $Op) -in @("nueva", "preparado"))
+}
+
+function Get-CreatedDatabaseProbe([string]$Name) {
+    # Estado de una base candidata: existencia, marcador propio (propiedad extendida) e identidad, leídos por database_id.
+    $db = $Name.Replace("]", "]]")
+    $nameLit = $Name.Replace("'", "''")
+    $q = @"
+SET NOCOUNT ON;
+DECLARE @id INT = DB_ID(N'$nameLit');
+IF @id IS NULL BEGIN PRINT N'GYM_PROBE=ABSENT'; RETURN; END;
+DECLARE @mk NVARCHAR(200) = NULL;
+BEGIN TRY
+    EXEC sp_executesql N'SELECT @mk = CAST(value AS NVARCHAR(200)) FROM [$db].sys.extended_properties WHERE class = 0 AND name = N''GymInstalacionOperacion'';', N'@mk NVARCHAR(200) OUTPUT', @mk = @mk OUTPUT;
+END TRY
+BEGIN CATCH
+    SET @mk = N'ERROR:' + ERROR_MESSAGE();
+END CATCH;
+SELECT N'GYM_PROBE=' + ISNULL(@mk, N'') + N'|' + ISNULL(LOWER(CAST(rs.family_guid AS NVARCHAR(64))), N'') + N'|' + ISNULL(LOWER(CAST(rs.database_guid AS NVARCHAR(64))), N'') + N'|' + CONVERT(NVARCHAR(30), d.create_date, 126)
+FROM sys.databases d LEFT JOIN sys.database_recovery_status rs ON rs.database_id = d.database_id WHERE d.database_id = @id;
+"@
+    $out = Invoke-GymSqlcmd -SqlcmdExe $script:SqlcmdExe -ServerInstance $ServerInstance -Database "master" -Query $q -Description "Comprobación de la base [$Name]"
+    $line = @($out) | Where-Object { $_ -match '^\s*GYM_PROBE=' } | Select-Object -Last 1
+    if (-not $line) { throw "No se pudo comprobar la base [$Name]." }
+    $val = ([regex]::Match($line, '^\s*GYM_PROBE=(.*)$').Groups[1].Value).Trim()
+    if ($val -eq "ABSENT") { return [PSCustomObject]@{ Exists = $false; Marker = ""; FamilyGuid = ""; DatabaseGuid = ""; CreateDate = "" } }
+    $parts = $val.Split('|')
+    return [PSCustomObject]@{ Exists = $true; Marker = $parts[0]; FamilyGuid = $parts[1]; DatabaseGuid = $parts[2]; CreateDate = $parts[3] }
+}
+
+function Remove-OperationCreatedDatabase($Op) {
+    # Compensación de una instalación nueva con -InitializeDatabase: elimina SOLO la base creada por esta operación, que se
+    # reconoce por su MARCADOR (propiedad extendida GymInstalacionOperacion = GUID del journal) y su identidad registrada.
+    # Una base sin ese marcador nunca se borra.
+    $db = $script:DatabaseName
+    if (-not $Op.Contains("creacionBase")) {
+        $info = Get-GymSqlInstanceInfo -ServerInstance $ServerInstance -Database $db
+        if (-not $info.DatabaseExists) {
+            Write-Host "  La base [$db] no existe en '$ServerInstance'; no hay base creada que eliminar." -ForegroundColor DarkGray
+            return
+        }
+        # Journal de formato anterior (#38): no registraba si el CREATE DATABASE llegó a ejecutarse ni la identidad de la base.
+        # Se conserva su comportamiento: no se borra ni se da por ajena; el journal queda abierto con la instrucción.
+        throw "La operación pendiente es de un formato de journal anterior (sin registro de creación de base) y la base [$db] existe en '$ServerInstance' (fase '$(Get-OperationSqlPhase $Op)'): pudo crearla esta instalación y quedar a medias. No se elimina automáticamente. Compruébela, elimínela manualmente (DROP DATABASE [$db]) si procede y repita con Install-Gym.ps1 -RecoverOnly."
+    }
+    $estado = [string]$Op.creacionBase
+    if ($estado -eq "no_iniciada") {
+        Write-Host "  Esta operación no llegó a crear la base [$db]; no se modifica ninguna base." -ForegroundColor DarkGray
+        return
+    }
+    $tmpName = [string]$Op.baseNombreTemporal
+    $marker = ([string]$Op.baseMarcador).ToLowerInvariant()
+    if ([string]::IsNullOrWhiteSpace($tmpName) -or $marker -notmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') {
+        throw "El journal no registra el nombre temporal ni el marcador de la base creada; no se elimina ninguna base automáticamente. Compruebe la instancia '$ServerInstance', elimine manualmente la base creada si procede y repita con -RecoverOnly."
+    }
+    $ident = $Op.baseCreadaIdentidad
+    $tmpProbe = Get-CreatedDatabaseProbe -Name $tmpName
+    $finalProbe = Get-CreatedDatabaseProbe -Name $db
+    $target = $null; $targetProbe = $null
+    if ($tmpProbe.Exists -and $tmpProbe.Marker.ToLowerInvariant() -eq $marker) { $target = $tmpName; $targetProbe = $tmpProbe }
+    elseif ($finalProbe.Exists -and $finalProbe.Marker.ToLowerInvariant() -eq $marker) { $target = $db; $targetProbe = $finalProbe }
+    if ($null -eq $target) {
+        if ($tmpProbe.Exists) {
+            throw "La base temporal [$tmpName] de esta operación existe pero no lleva su marcador (identidad distinta o creación a medias); no se elimina automáticamente. Compruébela, elimínela manualmente si procede y repita con -RecoverOnly."
+        }
+        if ($finalProbe.Exists -and $estado -in @("creada_temporal", "hecha")) {
+            throw "La base [$db] de '$ServerInstance' no lleva el marcador de esta operación (identidad distinta: base sustituida o ajena) y la base creada por la operación ya no está; no se elimina. Compruebe la instancia y repita con -RecoverOnly."
+        }
+        Write-Host "  No queda ninguna base con el marcador de esta operación; la base [$db] existente (si la hay) no es suya y no se modifica." -ForegroundColor Yellow
+        return
+    }
+    if ($null -ne $ident) {
+        $sameIdent = ($targetProbe.FamilyGuid -eq ([string]$ident.familyGuid).ToLowerInvariant()) -and ($targetProbe.DatabaseGuid -eq ([string]$ident.databaseGuid).ToLowerInvariant())
+        if ($sameIdent -and $estado -eq "hecha" -and $target -eq $db) { $sameIdent = ($targetProbe.CreateDate -eq [string]$ident.createDate) }
+        if (-not $sameIdent) {
+            throw "La base [$target] lleva el marcador de esta operación pero su identidad no coincide con la registrada (identidad distinta: family_guid/database_guid/create_date $($targetProbe.FamilyGuid)/$($targetProbe.DatabaseGuid)/$($targetProbe.CreateDate)); no se elimina. Compruébela y repita con -RecoverOnly."
+        }
+    }
+    $tq = $target.Replace("]", "]]")
+    $tl = $target.Replace("'", "''")
+    $dropSql = @"
+SET NOCOUNT ON;
+DECLARE @id INT = DB_ID(N'$tl');
+IF @id IS NULL BEGIN PRINT N'DROP_CREATED_DB=ABSENT'; RETURN; END;
+DECLARE @mk NVARCHAR(200) = NULL;
+EXEC sp_executesql N'SELECT @mk = CAST(value AS NVARCHAR(200)) FROM [$tq].sys.extended_properties WHERE class = 0 AND name = N''GymInstalacionOperacion'';', N'@mk NVARCHAR(200) OUTPUT', @mk = @mk OUTPUT;
+IF @mk IS NULL OR LOWER(@mk) <> N'$marker'
+    THROW 51010, N'La base no lleva el marcador de esta operación (identidad distinta); no se elimina.', 1;
+ALTER DATABASE [$tq] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+BEGIN TRY
+    DROP DATABASE [$tq];
+END TRY
+BEGIN CATCH
+    DECLARE @dropErr NVARCHAR(2048) = ERROR_MESSAGE();
+    DECLARE @multiErr NVARCHAR(2048) = NULL;
+    BEGIN TRY
+        IF DB_ID(N'$tl') IS NOT NULL ALTER DATABASE [$tq] SET MULTI_USER;
+    END TRY
+    BEGIN CATCH
+        SET @multiErr = ERROR_MESSAGE();
+    END CATCH;
+    DECLARE @dropMsg NVARCHAR(2048) = LEFT(N'DROP DATABASE falló: ' + @dropErr + ISNULL(N' | Además falló volver a MULTI_USER: ' + @multiErr, N''), 2047);
+    THROW 51011, @dropMsg, 1;
+END CATCH;
+PRINT N'DROP_CREATED_DB=OK';
+"@
+    Write-Host "  Eliminando la base [$target] creada por esta instalación (marcador $marker e identidad verificados)..." -ForegroundColor Yellow
+    $out = Invoke-GymSqlcmd -SqlcmdExe $script:SqlcmdExe -ServerInstance $ServerInstance -Database "master" -Query $dropSql -Description "Eliminación de la base creada por la instalación"
+    if (-not (@($out) | Where-Object { $_ -match '^DROP_CREATED_DB=(OK|ABSENT)$' })) {
+        throw "La eliminación de la base creada no confirmó DROP_CREATED_DB=OK."
+    }
+    if ((Get-CreatedDatabaseProbe -Name $target).Exists) { throw "La base [$target] sigue existiendo tras eliminarla." }
+    Write-Host "  [OK] Base [$target] creada por la instalación eliminada; la instancia vuelve a su estado previo." -ForegroundColor Green
 }
 
 function New-MoveStep([string]$Id, [string]$From, [string]$To) {
@@ -750,14 +1001,13 @@ function Undo-Operation($State, [string]$StatePath, [string]$InstallRootPath, [s
             }
         }
         if ([bool]$op.afectaSql) {
-            if ($null -ne $op.respaldoRecuperacion) {
+            if (-not (Test-OperationTouchedSql $op)) {
+                Write-Host "  La operación no pasó de la fase '$(Get-OperationSqlPhase $op)': la base [$($script:DatabaseName)] no se modificó y NO se restaura (se conservan los cambios posteriores, p. ej. cobros de otros puestos)." -ForegroundColor Yellow
+            } elseif ($null -ne $op.respaldoRecuperacion) {
                 Write-Host "  Restaurando la base [$($script:DatabaseName)] desde el respaldo registrado ($($op.respaldoRecuperacion.archivo))..." -ForegroundColor Yellow
                 Restore-DatabaseFromBackup -Backup $op.respaldoRecuperacion -AllowNonOnlineTarget
             } elseif ([bool]$op.baseNueva) {
-                $info = Get-GymSqlInstanceInfo -ServerInstance $ServerInstance -Database $script:DatabaseName
-                if ($info.DatabaseExists -and ([string]$op.faseAlCompensar -in @("preparado", "migrando"))) {
-                    throw "La base [$($script:DatabaseName)] fue creada por esta instalación y puede haber quedado a medias (fase '$($op.faseAlCompensar)'); no se borra automáticamente. Compruébela y elimínela manualmente en '$ServerInstance' y repita con -RecoverOnly."
-                }
+                Remove-OperationCreatedDatabase -Op $op
             }
         }
     } catch {
@@ -789,8 +1039,22 @@ function Invoke-PendingOperationRecovery($State, [string]$StatePath, [string]$In
     if ([int]$op.formatoOperacion -ne $script:OperationFormat) {
         throw "La operación pendiente tiene un formato de journal no soportado ($($op.formatoOperacion)); recupérela manualmente."
     }
-    if ([bool]$op.afectaSql -and $SkipDatabase) {
+    if ([bool]$op.afectaSql -and $SkipDatabase -and (Test-OperationTouchedSql $op)) {
         throw "La operación pendiente ($($op.tipo), fase '$($op.fase)') afecta a la base [$($script:DatabaseName)]; con -SkipDatabase no se puede recuperar sin desalinear aplicación y base. Se conserva en estado\instalacion.json: ejecute -RecoverOnly sin -SkipDatabase."
+    }
+    if ([bool]$op.afectaSql -and (Test-OperationTouchedSql $op)) {
+        # La compensación o confirmación solo es válida contra la MISMA instancia en la que se ejecutó la operación:
+        # contra otra instancia, «la base no existe» o «identidad distinta» no dicen nada de la base real.
+        $curInfo = Get-GymSqlInstanceInfo -ServerInstance $ServerInstance -Database $script:DatabaseName
+        $opServerName = [string]$op.serverName
+        if ([string]::IsNullOrWhiteSpace($opServerName)) {
+            # Sin @@SERVERNAME registrado no se puede demostrar que es la misma instancia (el texto de -ServerInstance no basta).
+            throw "La operación pendiente ($($op.tipo), fase '$($op.fase)') tocó la base pero el journal no registra el serverName (@@SERVERNAME) de la instancia en la que se ejecutó ('$($op.servidorSql)'); no se recupera automáticamente. Se conserva en estado\instalacion.json: compruebe en qué instancia se ejecutó, complete serverName en operacionEnCurso con su @@SERVERNAME o recupere manualmente, y repita con -RecoverOnly."
+        }
+        $sameInstance = $opServerName.Equals([string]$curInfo.ServerName, [System.StringComparison]::OrdinalIgnoreCase)
+        if (-not $sameInstance) {
+            throw "La operación pendiente ($($op.tipo), fase '$($op.fase)') se ejecutó contra la instancia SQL '$($op.servidorSql)' ($opServerName) y ahora se indicó -ServerInstance '$ServerInstance' ($($curInfo.ServerName)). No se recupera contra otra instancia: se conserva en estado\instalacion.json. Repita -RecoverOnly con -ServerInstance '$($op.servidorSql)'."
+        }
     }
     $phase = [string]$op.fase
     $dbAtDestination = (-not [bool]$op.afectaSql) -or ($phase -in @("base_migrada", "base_restaurada", "activando_app", "app_activada"))
@@ -803,8 +1067,12 @@ function Invoke-PendingOperationRecovery($State, [string]$StatePath, [string]$In
         Complete-Operation -State $State -StatePath $StatePath -InstallRootPath $InstallRootPath -AppDir $AppDir -Via "recuperacion"
     } else {
         Write-Host "  Decisión: volver al estado de origen ($($op.versionOrigen))." -ForegroundColor Yellow
+        $sqlDetail = if (-not [bool]$op.afectaSql) { "sin cambios en SQL" }
+            elseif (-not (Test-OperationTouchedSql $op)) { "base sin tocar (fase '$(Get-OperationSqlPhase $op)'): no se restauró" }
+            elseif ($null -ne $op.respaldoRecuperacion) { "base restaurada desde el respaldo registrado" }
+            else { "base creada por la instalación eliminada" }
         Undo-Operation -State $State -StatePath $StatePath -InstallRootPath $InstallRootPath -AppDir $AppDir -HistoryAction "recuperacion" -HistoryResult "OK" `
-            -HistoryDetail "Recuperada operación interrumpida ($($op.tipo), fase '$phase') hacia la versión de origen $($op.versionOrigen); carpetas devueltas y base restaurada desde el respaldo registrado."
+            -HistoryDetail "Recuperada operación interrumpida ($($op.tipo), fase '$phase') hacia la versión de origen $($op.versionOrigen); carpetas devueltas; $sqlDetail."
     }
     Write-Host "  [OK] Recuperación completada." -ForegroundColor Green
     return $true
@@ -820,6 +1088,8 @@ function New-Operation([string]$Tipo, [string]$FromVersion, [string]$ToVersion, 
     $op["versionDestino"] = $ToVersion
     $op["afectaSql"] = $AffectsSql
     $op["baseNueva"] = $false
+    # Presente desde #44: distingue un journal nuevo ('no_iniciada'/'iniciada'/'hecha'/'rechazada_existente') de uno de #38 (sin la clave).
+    $op["creacionBase"] = "no_iniciada"
     $op["habiaApp"] = $HadApp
     $op["servidorSql"] = $ServerInstance
     $op["serverName"] = $(if ($null -ne $SqlInfo) { [string]$SqlInfo.ServerName } else { "" })
@@ -892,6 +1162,10 @@ function Invoke-GymInstallMain {
         }
     }
 
+    # ================= EXCLUSIÓN ENTRE PROCESOS (ANTES DE VERIFICAR, RECUPERAR O TOCAR NADA) =================
+    # Mutex con nombre por InstallRoot (no crea nada en disco); el bloqueo exclusivo de archivo se toma al existir InstallRoot.
+    Enter-InstallRootMutex -InstallRootPath $InstallRoot
+
     # ================= VERIFICACIÓN DEL PAQUETE (ANTES DE CUALQUIER CAMBIO EN EL PUESTO) =================
     # .sha256 publicado + manifiesto leídos dentro del .zip sin extraer: sin carpetas nuevas, sin ACL, sin recuperación ni RESTORE.
     $isInstallMode = -not ($Rollback -or $RecoverOnly -or $DiagnoseOnly)
@@ -905,7 +1179,10 @@ function Invoke-GymInstallMain {
         $resolvedPackagePath = (Resolve-Path -LiteralPath $PackagePath).Path
         $pkg = [ordered]@{ Path = $resolvedPackagePath; IsZip = $false; Sha256 = ""; Manifest = $null; ManifestSha256 = "" }
         if (Test-Path -LiteralPath $resolvedPackagePath -PathType Leaf) {
-            $zipCheck = Test-GymZipPackage -ZipPath $resolvedPackagePath
+            # El .zip se abre UNA sola vez (FileShare.Read: nadie puede escribirlo, renombrarlo ni borrarlo) y el mismo
+            # stream sirve para el SHA-256 publicado, el manifiesto y la extracción posterior (sin ventana TOCTOU).
+            $script:PackageStream = Open-GymZipStream -ZipPath $resolvedPackagePath
+            $zipCheck = Test-GymZipPackage -ZipPath $resolvedPackagePath -Stream $script:PackageStream
             Write-Host "  [OK] Archivo .sha256 del paquete verificado: $($zipCheck.Sha256)" -ForegroundColor Green
             if (@($zipCheck.Problems).Count -gt 0) {
                 throw ("Paquete alterado o incompleto; instalación cancelada sin cambios:`n  - " + (@($zipCheck.Problems) -join "`n  - "))
@@ -923,6 +1200,7 @@ function Invoke-GymInstallMain {
             $pkg.ManifestSha256 = Get-GymFileSha256 -Path (Join-Path $resolvedPackagePath "manifest.json")
         }
         Write-Host "  [OK] Integridad SHA-256 verificada (-Force): $(@($pkg.Manifest.archivos).Count) archivos; versión $($pkg.Manifest.version) ($($pkg.Manifest.arquitectura.ensambladoPrincipal))." -ForegroundColor Green
+        Invoke-TestHoldPoint "paquete_verificado"
     }
 
     if (-not (Test-Path -LiteralPath $InstallRoot)) {
@@ -930,6 +1208,7 @@ function Invoke-GymInstallMain {
         New-Item -ItemType Directory -Path $InstallRoot -Force | Out-Null
     }
     $InstallRoot = (Resolve-Path -LiteralPath $InstallRoot).Path
+    if (-not $DiagnoseOnly) { Enter-InstallRootFileLock -ResolvedRoot $InstallRoot }
     $appDir = Join-Path $InstallRoot "app"
     $previousDir = Join-Path $InstallRoot "app.anterior"
     $script:StateDir = Join-Path $InstallRoot "estado"
@@ -1118,7 +1397,7 @@ function Invoke-GymInstallMain {
     $packageRoot = $pkg.Path
     $extracted = $false
     if ($pkg.IsZip) {
-        $packageRoot = Expand-GymPackage -PackagePath $pkg.Path -StagingRoot $script:WorkDir
+        $packageRoot = Expand-GymPackage -PackagePath $pkg.Path -StagingRoot $script:WorkDir -Stream $script:PackageStream
         $extracted = $true
     }
     try {
@@ -1222,7 +1501,8 @@ function Invoke-GymInstallMain {
                 if ($isUpdate) {
                     # Siempre (también con -InitializeDatabase y base inexistente en el destino): la app conservada y la
                     # instancia que se va a migrar/inicializar deben ser la misma.
-                    Assert-AppConnectionMatchesTarget -AppDir $appDir -SqlInfo $sqlInfo -Operation "actualización"
+                    # Si la base aún no existe (-InitializeDatabase), la instancia se compara conectando a 'master'.
+                    Assert-AppConnectionMatchesTarget -AppDir $appDir -SqlInfo $sqlInfo -Operation "actualización" -AllowMissingDatabase:(-not $sqlInfo.DatabaseExists)
                 }
                 if (-not $sqlInfo.DatabaseExists -and -not $InitializeDatabase) {
                     throw "La base [$($script:DatabaseName)] no existe en $ServerInstance. Use -InitializeDatabase para crearla desde database\SistemaGimnasio.sql (verifique la instancia)."
@@ -1319,17 +1599,76 @@ function Invoke-GymInstallMain {
             try {
                 Save-OperationPhase -State $state -StatePath $statePath -Phase "migrando"
                 if ([bool]$op.baseNueva) {
+                    # La base se crea con un NOMBRE TEMPORAL ÚNICO (GUID) y un MARCADOR propio dentro de ella (propiedad
+                    # extendida con el GUID de esta operación). La identidad se lee por ese nombre único en el mismo lote, se
+                    # registra en el journal y solo después se renombra al nombre final si este no existe. La compensación solo
+                    # elimina una base que lleve el marcador de esta operación y la identidad registrada.
+                    $dbn = $script:DatabaseName
+                    $tmpName = "$($dbn)_crea_" + [Guid]::NewGuid().ToString("N")
+                    $markerGuid = [Guid]::NewGuid().ToString("D")
+                    $createDbTarget = "[$tmpName]"
                     if (-not [string]::IsNullOrWhiteSpace($DataDirectory)) {
                         if ($DataDirectory -match "'") { throw "La ruta -DataDirectory ('$DataDirectory') no puede contener comillas simples." }
                         if (-not (Test-Path -LiteralPath $DataDirectory)) { New-Item -ItemType Directory -Path $DataDirectory -Force | Out-Null }
                         $resolvedDataDir = (Resolve-Path -LiteralPath $DataDirectory).Path
-                        $mdfPath = Join-Path $resolvedDataDir "$($script:DatabaseName).mdf"
-                        $ldfPath = Join-Path $resolvedDataDir "$($script:DatabaseName)_log.ldf"
-                        Write-Host "  Creando archivos físicos de [$($script:DatabaseName)] en $resolvedDataDir..."
-                        $createDbQuery = "IF DB_ID(N'$($script:DatabaseName)') IS NULL CREATE DATABASE [$($script:DatabaseName)] ON (NAME = N'$($script:DatabaseName)', FILENAME = N'$mdfPath') LOG ON (NAME = N'$($script:DatabaseName)_log', FILENAME = N'$ldfPath');"
-                        [void](Invoke-GymSqlcmd -SqlcmdExe $script:SqlcmdExe -ServerInstance $ServerInstance -Database "master" -Query $createDbQuery -Description "Creación de base en -DataDirectory")
+                        $mdfPath = Join-Path $resolvedDataDir "$dbn.mdf"
+                        $ldfPath = Join-Path $resolvedDataDir "$($dbn)_log.ldf"
+                        Write-Host "  Creando archivos físicos de [$dbn] en $resolvedDataDir..."
+                        $createDbTarget = "[$tmpName] ON (NAME = N'$dbn', FILENAME = N'$mdfPath') LOG ON (NAME = N'$($dbn)_log', FILENAME = N'$ldfPath')"
                     }
-                    Write-Host "  Creando base desde database\SistemaGimnasio.sql..."
+                    $op["creacionBase"] = "iniciada"
+                    $op["baseNombreTemporal"] = $tmpName
+                    $op["baseMarcador"] = $markerGuid
+                    Save-JsonFile -Path $statePath -Object $state
+                    $createDbQuery = @"
+SET NOCOUNT ON;
+CREATE DATABASE $createDbTarget;
+EXEC [$tmpName].sys.sp_addextendedproperty @name = N'GymInstalacionOperacion', @value = N'$markerGuid';
+DECLARE @id INT = DB_ID(N'$tmpName');
+DECLARE @fg NVARCHAR(64), @dg NVARCHAR(64), @cd DATETIME;
+SELECT @fg = LOWER(CAST(rs.family_guid AS NVARCHAR(64))), @dg = LOWER(CAST(rs.database_guid AS NVARCHAR(64))), @cd = d.create_date
+FROM sys.databases d JOIN sys.database_recovery_status rs ON rs.database_id = d.database_id WHERE d.database_id = @id;
+IF @id IS NULL OR @fg IS NULL OR @dg IS NULL OR @cd IS NULL
+    THROW 51012, N'No se pudo leer la identidad de la base temporal recién creada.', 1;
+PRINT N'GYM_CREATED_DB=' + @fg + N'|' + @dg + N'|' + CONVERT(NVARCHAR(30), @cd, 126);
+"@
+                    $identRx = '^\s*GYM_CREATED_DB=([0-9a-f\-]{36})\|([0-9a-f\-]{36})\|(\S+)\s*$'
+                    $createOut = Invoke-GymSqlcmd -SqlcmdExe $script:SqlcmdExe -ServerInstance $ServerInstance -Database "master" -Query $createDbQuery -Description "Creación de la base temporal [$tmpName]"
+                    $identLine = @($createOut) | Where-Object { $_ -match $identRx } | Select-Object -Last 1
+                    if (-not $identLine) { throw "La creación de la base no devolvió su identidad (GYM_CREATED_DB) en el mismo lote." }
+                    $identMatch = [regex]::Match($identLine, $identRx)
+                    $ident = [ordered]@{}
+                    $ident["familyGuid"] = $identMatch.Groups[1].Value
+                    $ident["databaseGuid"] = $identMatch.Groups[2].Value
+                    $ident["createDate"] = $identMatch.Groups[3].Value
+                    $ident["nombre"] = $tmpName
+                    $ident["origen"] = "nombre_temporal_unico"
+                    $ident["creadaUtc"] = Get-UtcStamp
+                    $op["baseCreadaIdentidad"] = $ident
+                    $op["creacionBase"] = "creada_temporal"
+                    Save-JsonFile -Path $statePath -Object $state
+                    Invoke-TestCrashPoint "base_temporal"
+                    # Renombrado al nombre final SOLO si no existe; create_date se relee por database_id (no por nombre).
+                    $renameQuery = @"
+SET NOCOUNT ON;
+DECLARE @id INT = DB_ID(N'$tmpName');
+IF @id IS NULL THROW 51013, N'La base temporal creada por esta operación ya no existe.', 1;
+IF DB_ID(N'$dbn') IS NOT NULL THROW 51014, N'Ya existe una base con el nombre final; no se renombra la base temporal de esta operación.', 1;
+ALTER DATABASE [$tmpName] MODIFY NAME = [$dbn];
+DECLARE @cd DATETIME = (SELECT create_date FROM sys.databases WHERE database_id = @id AND name = N'$dbn');
+IF @cd IS NULL THROW 51015, N'No se pudo confirmar el renombrado de la base temporal.', 1;
+PRINT N'GYM_RENAMED_DB=' + CONVERT(NVARCHAR(30), @cd, 126);
+"@
+                    $renOut = Invoke-GymSqlcmd -SqlcmdExe $script:SqlcmdExe -ServerInstance $ServerInstance -Database "master" -Query $renameQuery -Description "Renombrado de la base temporal a [$dbn]"
+                    $renLine = @($renOut) | Where-Object { $_ -match '^\s*GYM_RENAMED_DB=(\S+)\s*$' } | Select-Object -Last 1
+                    if (-not $renLine) { throw "El renombrado de la base temporal no se confirmó (GYM_RENAMED_DB)." }
+                    $ident["createDate"] = [regex]::Match($renLine, '^\s*GYM_RENAMED_DB=(\S+)\s*$').Groups[1].Value
+                    $ident["nombre"] = $dbn
+                    $op["creacionBase"] = "hecha"
+                    Save-JsonFile -Path $statePath -Object $state
+                    Write-Host "  [journal] Base creada por esta operación registrada (family_guid $($ident.familyGuid); marcador $markerGuid)." -ForegroundColor DarkCyan
+                    Invoke-TestCrashPoint "base_creada"
+                    Write-Host "  Creando esquema desde database\SistemaGimnasio.sql..."
                     [void](Invoke-GymSqlcmd -SqlcmdExe $script:SqlcmdExe -ServerInstance $ServerInstance -Database "master" -InputFile (Join-Path $packageRoot "database\SistemaGimnasio.sql") -Description "Creación de esquema inicial")
                     $actualInfo["baseCreada"] = $true
                 }
@@ -1385,6 +1724,16 @@ try {
     Write-Host "`n[ERROR] $($_.Exception.Message)" -ForegroundColor Red
     $script:ExitCode = 1
 } finally {
+    if ($null -ne $script:PackageStream) {
+        try { $script:PackageStream.Dispose() } catch { Write-Warning "No se pudo cerrar el paquete: $($_.Exception.Message)" }
+        $script:PackageStream = $null
+    }
+    try {
+        Exit-InstallRootLock
+    } catch {
+        Write-Host "[ERROR] No se pudo liberar la exclusión entre procesos: $($_.Exception.Message)" -ForegroundColor Red
+        $script:ExitCode = 1
+    }
     if ($script:TranscriptStarted) {
         try {
             Stop-Transcript | Out-Null
