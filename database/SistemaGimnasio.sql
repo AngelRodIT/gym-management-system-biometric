@@ -1792,9 +1792,101 @@ GO
 
 
 /*==========================================================
-  PROCEDIMIENTOS: Emisión y anulación de referencias de cobro (migración 007)
+  PROCEDIMIENTO INTERNO: Validación de la sesión dentro de la transacción (migración 008)
+  - Lo invocan otros procedimientos WITH EXECUTE AS OWNER; rl_GymAppRuntime no puede ejecutarlo.
+==========================================================*/
+
+CREATE OR ALTER PROCEDURE dbo.usp_SesionOperador_ValidarEnTransaccion
+    @TokenSesion VARBINARY(32),
+    @ExigirAdmin BIT,
+    @PermitirCambioClavePendiente BIT,
+    @NumeroErrorSesion INT,
+    @MensajeErrorSesion NVARCHAR(400),
+    @SesionId BIGINT OUTPUT,
+    @OperadorId BIGINT OUTPUT,
+    @Usuario NVARCHAR(50) OUTPUT,
+    @Rol NVARCHAR(20) OUTPUT,
+    @ClaveHash NVARCHAR(256) OUTPUT
+AS
+BEGIN
+    -- Solo la invocan procedimientos WITH EXECUTE AS OWNER dentro de SU transacción (rl_GymAppRuntime: DENY EXECUTE).
+    -- Orden de bloqueo: fila del operador y después fila de la sesión (UPDLOCK, HOLDLOCK), el mismo que siguen
+    -- restablecer clave, editar perfil y cambiar la clave propia (operador -> sesiones). Así, un restablecimiento,
+    -- una desactivación o un cierre confirmados antes ya se ven aquí, y los posteriores esperan al COMMIT de la operación.
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    SET @SesionId = NULL;
+    SET @OperadorId = NULL;
+    SET @Usuario = NULL;
+    SET @Rol = NULL;
+    SET @ClaveHash = NULL;
+
+    IF @@TRANCOUNT = 0
+    BEGIN
+        THROW 50077, N'La validación de la sesión de operador debe ejecutarse dentro de la transacción de la operación.', 1;
+    END;
+
+    DECLARE @Ahora DATETIME2(3) = SYSUTCDATETIME();
+    DECLARE @TokenHash VARBINARY(32), @Candidato BIGINT, @Activo BIT, @ReqCambio BIT, @Absoluta DATETIME2(3);
+    DECLARE @OpId BIGINT, @OpUsuario NVARCHAR(50), @OpRol NVARCHAR(20), @OpHash NVARCHAR(256), @Sid BIGINT;
+
+    IF @TokenSesion IS NOT NULL AND DATALENGTH(@TokenSesion) = 32
+    BEGIN
+        SET @TokenHash = HASHBYTES('SHA2_256', @TokenSesion);
+        SELECT @Candidato = OperadorId FROM dbo.SesionesOperador WHERE TokenHash = @TokenHash;
+    END;
+
+    IF @Candidato IS NOT NULL
+    BEGIN
+        SELECT
+            @OpId = id,
+            @OpUsuario = usuario,
+            @OpRol = rol,
+            @OpHash = claveHash,
+            @Activo = activo,
+            @ReqCambio = requiereCambioClave
+        FROM dbo.Operadores WITH (UPDLOCK, HOLDLOCK)
+        WHERE id = @Candidato;
+
+        SELECT @Sid = id, @Absoluta = ExpiracionAbsolutaUtc
+        FROM dbo.SesionesOperador WITH (UPDLOCK, HOLDLOCK)
+        WHERE TokenHash = @TokenHash
+          AND OperadorId = @Candidato
+          AND CerradaUtc IS NULL
+          AND ExpiraUtc > @Ahora
+          AND ExpiracionAbsolutaUtc > @Ahora;
+    END;
+
+    IF @Sid IS NULL OR @OpId IS NULL OR ISNULL(@Activo, 0) = 0 OR (@ExigirAdmin = 1 AND ISNULL(@OpRol, N'') <> N'admin')
+    BEGIN
+        THROW @NumeroErrorSesion, @MensajeErrorSesion, 1;
+    END;
+
+    IF ISNULL(@PermitirCambioClavePendiente, 0) = 0 AND @ReqCambio = 1
+    BEGIN
+        THROW 50078, N'Debes cambiar tu contraseña antes de ejecutar operaciones en el servidor.', 1;
+    END;
+
+    UPDATE dbo.SesionesOperador
+    SET UltimaActividadUtc = @Ahora,
+        ExpiraUtc = CASE WHEN DATEADD(MINUTE, 12, @Ahora) < @Absoluta THEN DATEADD(MINUTE, 12, @Ahora) ELSE @Absoluta END
+    WHERE id = @Sid;
+
+    SET @SesionId = @Sid;
+    SET @OperadorId = @OpId;
+    SET @Usuario = @OpUsuario;
+    SET @Rol = @OpRol;
+    SET @ClaveHash = @OpHash;
+END
+GO
+
+
+/*==========================================================
+  PROCEDIMIENTOS: Emisión y anulación de referencias de cobro (migraciones 007 y 010)
   - Únicas vías de alta para rl_GymAppRuntime (DENY INSERT directo en
     dbo.ReferenciasCobroEmitidas y dbo.ReferenciasCobroAnuladas).
+  - El operador sale del token de su sesión vigente, nunca de un parámetro.
 ==========================================================*/
 
 -- Forma canónica de la referencia: misma regla que AuditoriaSanitizador.ColapsarEspacios en Core.
@@ -1810,10 +1902,14 @@ BEGIN
             + NCHAR(0x2009) + NCHAR(0x200A) + NCHAR(0x2028) + NCHAR(0x2029) + NCHAR(0x202F) + NCHAR(0x205F)
             + NCHAR(0x3000);
     DECLARE @Marca NCHAR(1) = NCHAR(0x0001);
-    DECLARE @Texto NVARCHAR(200) = TRANSLATE(
-        @Referencia COLLATE Latin1_General_100_BIN2,
-        @Espacios,
-        REPLICATE(N' ', DATALENGTH(@Espacios) / 2));
+    DECLARE @Texto NVARCHAR(200) = @Referencia;
+    -- REPLACE por carácter: la función TRANSLATE exige un nivel de compatibilidad que una base restaurada puede no tener.
+    DECLARE @i INT = 1;
+    WHILE @i <= DATALENGTH(@Espacios) / 2
+    BEGIN
+        SET @Texto = REPLACE(@Texto COLLATE Latin1_General_100_BIN2, SUBSTRING(@Espacios, @i, 1), N' ');
+        SET @i += 1;
+    END;
 
     SET @Texto = REPLACE(@Texto COLLATE Latin1_General_100_BIN2, N' ', N' ' + @Marca);
     SET @Texto = REPLACE(@Texto COLLATE Latin1_General_100_BIN2, @Marca + N' ', N'');
@@ -1823,10 +1919,9 @@ END
 GO
 
 CREATE OR ALTER PROCEDURE dbo.usp_ReferenciaCobro_Emitir
+    @TokenSesion VARBINARY(32),
     @ReferenciaOperacion NVARCHAR(64),
     @IdMiembro BIGINT,
-    @OperadorId BIGINT,
-    @OperadorUsuario NVARCHAR(50),
     @ExigirSocioExistente BIT = 1,
     @Estado NVARCHAR(30) = NULL OUTPUT
 WITH EXECUTE AS OWNER
@@ -1848,24 +1943,8 @@ BEGIN
         THROW 50072, N'El identificador del socio debe ser mayor a cero.', 1;
     END;
 
-    DECLARE @OpUsuarioSolicitado NVARCHAR(50) = LOWER(LTRIM(RTRIM(@OperadorUsuario)));
-    DECLARE @OpUsuarioReal NVARCHAR(50) = NULL;
-    DECLARE @OpRol NVARCHAR(20) = NULL;
-    DECLARE @OpActivo BIT = NULL;
-
-    SELECT @OpUsuarioReal = usuario, @OpRol = rol, @OpActivo = activo
-    FROM dbo.Operadores
-    WHERE id = @OperadorId;
-
-    IF @OpUsuarioReal IS NULL
-        OR @OpActivo <> 1
-        OR @OpRol NOT IN (N'admin', N'recepcion')
-        OR @OpUsuarioSolicitado IS NULL
-        OR LEN(@OpUsuarioSolicitado) = 0
-        OR LOWER(@OpUsuarioReal) <> @OpUsuarioSolicitado
-    BEGIN
-        THROW 50073, N'Operador no válido o inactivo para registrar referencias de cobro.', 1;
-    END;
+    -- Identidad: solo la de la sesión emitida por el servidor (migración 010); no se acepta un operador declarado.
+    DECLARE @SesionId BIGINT, @OperadorId BIGINT, @OpUsuario NVARCHAR(50), @OpRol NVARCHAR(20), @OpClaveHash NVARCHAR(256);
 
     DECLARE @TranPropia BIT = CASE WHEN @@TRANCOUNT = 0 THEN 1 ELSE 0 END;
     IF @TranPropia = 1
@@ -1874,6 +1953,24 @@ BEGIN
         SAVE TRANSACTION sp_RefCobroEmitir;
 
     BEGIN TRY
+        -- Primero la sesión (Operadores -> SesionesOperador), antes de leer o bloquear nada del negocio.
+        EXEC dbo.usp_SesionOperador_ValidarEnTransaccion
+            @TokenSesion = @TokenSesion,
+            @ExigirAdmin = 0,
+            @PermitirCambioClavePendiente = 0,
+            @NumeroErrorSesion = 50097,
+            @MensajeErrorSesion = N'La sesión del operador ya no es válida en el servidor (cerrada, caducada o cuenta inactiva).',
+            @SesionId = @SesionId OUTPUT,
+            @OperadorId = @OperadorId OUTPUT,
+            @Usuario = @OpUsuario OUTPUT,
+            @Rol = @OpRol OUTPUT,
+            @ClaveHash = @OpClaveHash OUTPUT;
+
+        IF @OpRol IS NULL OR @OpRol NOT IN (N'admin', N'recepcion')
+        BEGIN
+            THROW 50073, N'El rol del operador no permite registrar referencias de cobro.', 1;
+        END;
+
         -- Orden consistente de bloqueos (Miembros -> Pagos -> ReferenciasCobroAnuladas -> ReferenciasCobroEmitidas)
         DECLARE @MiembroExiste BIT = 0;
         IF EXISTS (SELECT 1 FROM dbo.Miembros WITH (UPDLOCK, ROWLOCK) WHERE id = @IdMiembro)
@@ -1910,7 +2007,7 @@ BEGIN
                     @TotalAuditPago = COUNT_BIG(*),
                     @CoincidenAuditPago = ISNULL(SUM(CASE
                         WHEN resultado = N'EXITOSO'
-                         AND detalle LIKE @PatronSocioPago
+                         AND detalle COLLATE Latin1_General_100_BIN2 LIKE @PatronSocioPago
                          AND CHARINDEX(@SegmentoRefPago COLLATE Latin1_General_100_BIN2, detalle + N';') > 0
                         THEN CAST(1 AS BIGINT)
                         ELSE CAST(0 AS BIGINT)
@@ -1979,7 +2076,7 @@ BEGIN
         END;
 
         INSERT INTO dbo.ReferenciasCobroEmitidas (ReferenciaOperacion, IdMiembro, OperadorId, OperadorUsuario)
-        VALUES (@Ref, @IdMiembro, @OperadorId, @OpUsuarioReal);
+        VALUES (@Ref, @IdMiembro, @OperadorId, @OpUsuario);
 
         SET @Estado = N'EMITIDA';
         IF @TranPropia = 1
@@ -2001,11 +2098,10 @@ END
 GO
 
 CREATE OR ALTER PROCEDURE dbo.usp_ReferenciaCobro_Anular
+    @TokenSesion VARBINARY(32),
     @ReferenciaOperacion NVARCHAR(64),
     @IdMiembro BIGINT,
     @Motivo NVARCHAR(250),
-    @OperadorId BIGINT,
-    @OperadorUsuario NVARCHAR(50),
     @IdAnulacion BIGINT = NULL OUTPUT,
     @Estado NVARCHAR(30) = NULL OUTPUT
 WITH EXECUTE AS OWNER
@@ -2034,24 +2130,8 @@ BEGIN
         THROW 50072, N'Indica el motivo de la anulación (mínimo 3 caracteres).', 1;
     END;
 
-    DECLARE @OpUsuarioSolicitado NVARCHAR(50) = LOWER(LTRIM(RTRIM(@OperadorUsuario)));
-    DECLARE @OpUsuarioReal NVARCHAR(50) = NULL;
-    DECLARE @OpRol NVARCHAR(20) = NULL;
-    DECLARE @OpActivo BIT = NULL;
-
-    SELECT @OpUsuarioReal = usuario, @OpRol = rol, @OpActivo = activo
-    FROM dbo.Operadores
-    WHERE id = @OperadorId;
-
-    IF @OpUsuarioReal IS NULL
-        OR @OpActivo <> 1
-        OR @OpRol NOT IN (N'admin', N'recepcion')
-        OR @OpUsuarioSolicitado IS NULL
-        OR LEN(@OpUsuarioSolicitado) = 0
-        OR LOWER(@OpUsuarioReal) <> @OpUsuarioSolicitado
-    BEGIN
-        THROW 50073, N'Operador no válido o inactivo para anular referencias de cobro.', 1;
-    END;
+    -- Identidad: solo la de la sesión emitida por el servidor (migración 010); no se acepta un operador declarado.
+    DECLARE @SesionId BIGINT, @OperadorId BIGINT, @OpUsuario NVARCHAR(50), @OpRol NVARCHAR(20), @OpClaveHash NVARCHAR(256);
 
     DECLARE @TranPropia BIT = CASE WHEN @@TRANCOUNT = 0 THEN 1 ELSE 0 END;
     IF @TranPropia = 1
@@ -2060,6 +2140,24 @@ BEGIN
         SAVE TRANSACTION sp_RefCobroAnular;
 
     BEGIN TRY
+        -- Primero la sesión (Operadores -> SesionesOperador), antes de leer o bloquear nada del negocio.
+        EXEC dbo.usp_SesionOperador_ValidarEnTransaccion
+            @TokenSesion = @TokenSesion,
+            @ExigirAdmin = 0,
+            @PermitirCambioClavePendiente = 0,
+            @NumeroErrorSesion = 50097,
+            @MensajeErrorSesion = N'La sesión del operador ya no es válida en el servidor (cerrada, caducada o cuenta inactiva).',
+            @SesionId = @SesionId OUTPUT,
+            @OperadorId = @OperadorId OUTPUT,
+            @Usuario = @OpUsuario OUTPUT,
+            @Rol = @OpRol OUTPUT,
+            @ClaveHash = @OpClaveHash OUTPUT;
+
+        IF @OpRol IS NULL OR @OpRol NOT IN (N'admin', N'recepcion')
+        BEGIN
+            THROW 50073, N'El rol del operador no permite anular referencias de cobro.', 1;
+        END;
+
         -- 1. Serializar con cualquier cobro del mismo socio
         DECLARE @MiembroExiste BIT = 0;
         IF EXISTS (SELECT 1 FROM dbo.Miembros WITH (UPDLOCK, ROWLOCK) WHERE id = @IdMiembro)
@@ -2097,7 +2195,7 @@ BEGIN
                     @TotalAuditPago = COUNT_BIG(*),
                     @CoincidenAuditPago = ISNULL(SUM(CASE
                         WHEN resultado = N'EXITOSO'
-                         AND detalle LIKE @PatronSocioPago
+                         AND detalle COLLATE Latin1_General_100_BIN2 LIKE @PatronSocioPago
                          AND CHARINDEX(@SegmentoRefPago COLLATE Latin1_General_100_BIN2, detalle + N';') > 0
                         THEN CAST(1 AS BIGINT)
                         ELSE CAST(0 AS BIGINT)
@@ -2156,7 +2254,7 @@ BEGIN
 
         -- 5. Registrar anulación y auditoría COBRO_ANULAR_REFERENCIA en la misma transacción
         INSERT INTO dbo.ReferenciasCobroAnuladas (ReferenciaOperacion, IdMiembro, Motivo, OperadorId, OperadorUsuario)
-        VALUES (@Ref, @IdMiembro, @MotivoLimpio, @OperadorId, @OpUsuarioReal);
+        VALUES (@Ref, @IdMiembro, @MotivoLimpio, @OperadorId, @OpUsuario);
 
         SET @IdAnulacion = CAST(SCOPE_IDENTITY() AS BIGINT);
 
@@ -2165,7 +2263,7 @@ BEGIN
         INSERT INTO dbo.AuditoriaOperaciones
             (fechaUtc, operadorId, operadorUsuario, operadorRol, categoria, operacion, entidad, entidadId, motivo, detalle, resultado, trimestre)
         VALUES
-            (@AhoraUtc, @OperadorId, @OpUsuarioReal, @OpRol, N'COBRO', N'COBRO_ANULAR_REFERENCIA', N'ReferenciaCobro', @IdAnulacion,
+            (@AhoraUtc, @OperadorId, @OpUsuario, @OpRol, N'COBRO', N'COBRO_ANULAR_REFERENCIA', N'ReferenciaCobro', @IdAnulacion,
              @MotivoLimpio, @Detalle, N'EXITOSO',
              CAST(YEAR(@AhoraUtc) AS NCHAR(4)) + N'-Q' + CAST(DATEPART(QUARTER, @AhoraUtc) AS NCHAR(1)));
 

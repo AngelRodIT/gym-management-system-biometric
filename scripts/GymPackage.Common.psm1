@@ -2066,6 +2066,8 @@ SELECT DB_NAME() AS baseDatos,
        CASE WHEN COL_LENGTH(N'dbo.Pagos', N'ReferenciaOperacion') IS NOT NULL THEN 1 ELSE 0 END AS migracion003,
        CASE WHEN OBJECT_ID(N'dbo.Asistencias', N'U') IS NOT NULL AND OBJECT_ID(N'dbo.usp_Asistencia_RegistrarContingencia', N'P') IS NOT NULL THEN 1 ELSE 0 END AS migracion004,
        CASE WHEN COL_LENGTH(N'dbo.Pagos', N'MedioPago') IS NOT NULL AND COL_LENGTH(N'dbo.Pagos', N'FolioComprobante') IS NOT NULL AND OBJECT_ID(N'dbo.ReferenciasCobroAnuladas', N'U') IS NOT NULL THEN 1 ELSE 0 END AS migracion005,
+       CASE WHEN EXISTS (SELECT 1 FROM sys.parameters WHERE object_id = OBJECT_ID(N'dbo.usp_ReferenciaCobro_Emitir', N'P') AND name = N'@TokenSesion')
+             AND EXISTS (SELECT 1 FROM sys.parameters WHERE object_id = OBJECT_ID(N'dbo.usp_ReferenciaCobro_Anular', N'P') AND name = N'@TokenSesion') THEN 1 ELSE 0 END AS migracion010,
        CASE WHEN DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime') IS NOT NULL THEN 1 ELSE 0 END AS rolRuntime,
        CAST(IS_SRVROLEMEMBER(N'sysadmin') AS INT) AS esSysadmin,
        CAST(IS_ROLEMEMBER(N'db_owner') AS INT) AS esDbOwner;
@@ -2083,7 +2085,8 @@ SELECT DB_NAME() AS baseDatos,
             if ([int]$schema.migracion003 -eq 1) { $migrations += "003" }
             if ([int]$schema.migracion004 -eq 1) { $migrations += "004" }
             if ([int]$schema.migracion005 -eq 1) { $migrations += "005" }
-            Add-Diag "Migraciones detectadas" $(if ($migrations.Count -eq 5) { "OK" } else { "ERROR" }) ("Presentes: " + $(if ($migrations.Count -gt 0) { $migrations -join ", " } else { "ninguna" }))
+            if ([int]$schema.migracion010 -eq 1) { $migrations += "010" }
+            Add-Diag "Migraciones detectadas" $(if ($migrations.Count -eq 6) { "OK" } else { "ERROR" }) ("Presentes: " + $(if ($migrations.Count -gt 0) { $migrations -join ", " } else { "ninguna" }))
             Add-Diag "Rol rl_GymAppRuntime" $(if ([int]$schema.rolRuntime -eq 1) { "OK" } else { "AVISO" }) $(if ([int]$schema.rolRuntime -eq 1) { "Rol de privilegios mínimos presente" } else { "Aplique scripts/Configure-SqlLeastPrivilege.sql (-AppSqlUser)" })
             $privileged = ([int]$schema.esSysadmin -eq 1) -or ([int]$schema.esDbOwner -eq 1)
             Add-Diag "Privilegios de la cuenta que ejecuta el diagnóstico" $(if ($privileged) { "AVISO" } else { "OK" }) $(if ($privileged) { "La cuenta actual es sysadmin/db_owner: correcto para instalar, NUNCA para operar la recepción." } else { "Cuenta sin sysadmin/db_owner" })

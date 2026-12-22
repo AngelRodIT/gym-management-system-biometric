@@ -882,10 +882,11 @@ try {
             (Test-Path -LiteralPath (Join-Path $extractV1 "scripts\Install-Gym.ps1")) -and (Test-Path -LiteralPath (Join-Path $extractV1 "scripts\Backup-Database.ps1"))
         )
         $repoMigrations = @(Get-ChildItem -LiteralPath (Join-Path $RepoRoot "database\migrations") -Filter "*.sql" | Sort-Object Name | ForEach-Object { $_.Name })
-        Assert-Check "Paquete incluye esquema inicial y migraciones 001..005 en orden" (
+        Assert-Check "Paquete incluye esquema inicial y migraciones 001..010 en orden" (
             (Test-Path -LiteralPath (Join-Path $extractV1 "database\SistemaGimnasio.sql")) -and
             ($repoMigrations -contains "004_asistencia.sql") -and
             ($repoMigrations -contains "005_comprobantes.sql") -and
+            ($repoMigrations -contains "010_referencias_cobro_con_sesion.sql") -and
             ((@($manifestV1.migraciones) -join ",") -eq ($repoMigrations -join ","))
         ) (@($manifestV1.migraciones) -join ", ")
         $forbidden = @(Get-ChildItem -LiteralPath $extractV1 -Recurse -File -Force | Where-Object { $_.Extension -in @(".pdb", ".bak", ".mdf", ".ldf", ".user") })
@@ -1266,10 +1267,14 @@ SELECT FolioComprobante FROM dbo.Pagos WHERE id = SCOPE_IDENTITY();
 SELECT CASE WHEN COL_LENGTH(N'dbo.Membresias', N'activa') IS NOT NULL AND OBJECT_ID(N'dbo.Operadores') IS NOT NULL AND COL_LENGTH(N'dbo.Pagos', N'ReferenciaOperacion') IS NOT NULL
  AND OBJECT_ID(N'dbo.Asistencias', N'U') IS NOT NULL AND OBJECT_ID(N'dbo.usp_Asistencia_RegistrarContingencia', N'P') IS NOT NULL AND OBJECT_ID(N'dbo.TR_Asistencias_ContingenciaSoloPorProcedimiento', N'TR') IS NOT NULL
  AND COL_LENGTH(N'dbo.Pagos', N'MedioPago') IS NOT NULL AND COL_LENGTH(N'dbo.Pagos', N'FolioComprobante') IS NOT NULL AND OBJECT_ID(N'dbo.ReferenciasCobroAnuladas', N'U') IS NOT NULL
+ AND (SELECT COUNT(*) FROM sys.parameters AS p INNER JOIN sys.database_permissions AS dp ON dp.major_id = p.object_id AND dp.class = 1
+      AND dp.permission_name = N'EXECUTE' AND dp.state = 'G' AND dp.grantee_principal_id = DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime')
+      WHERE p.name = N'@TokenSesion' AND p.object_id IN (OBJECT_ID(N'dbo.usp_ReferenciaCobro_Emitir'), OBJECT_ID(N'dbo.usp_ReferenciaCobro_Anular'))) = 2
+ AND NOT EXISTS (SELECT 1 FROM sys.parameters WHERE name = N'@OperadorId' AND object_id IN (OBJECT_ID(N'dbo.usp_ReferenciaCobro_Emitir'), OBJECT_ID(N'dbo.usp_ReferenciaCobro_Anular')))
  AND DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime') IS NOT NULL AND IS_ROLEMEMBER(N'rl_GymAppRuntime', N'$runtimeLogin') = 1
  AND ISNULL(IS_ROLEMEMBER(N'db_datawriter', N'$runtimeLogin'), 0) = 0 AND ISNULL(IS_ROLEMEMBER(N'db_owner', N'$runtimeLogin'), 0) = 0 THEN 1 ELSE 0 END;
 "@)
-            Assert-Check "Base creada, migrada (001..005) y con rl_GymAppRuntime para la cuenta de operación" ($dbChecks -eq 1) "Login $runtimeLogin solo en rl_GymAppRuntime"
+            Assert-Check "Base creada, migrada (001..010, referencias de cobro con sesión) y con rl_GymAppRuntime para la cuenta de operación" ($dbChecks -eq 1) "Login $runtimeLogin solo en rl_GymAppRuntime"
 
             $r = Invoke-ChildScript $installScript ($baseArgs + @("-PackagePath", $zipV1, "-BackupDirectory", $backupDir))
             Assert-Check "Misma versión sin -Force: no hace cambios" (($r.ExitCode -eq 0) -and ($r.Output -match 'ya est. activa')) "código $($r.ExitCode)"

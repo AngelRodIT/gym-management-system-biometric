@@ -1799,7 +1799,13 @@ namespace Gym_System.Core
 
     public class Miembro_Conexion : IRepositorioMiembros
     {
+        private const string MigracionReferenciasConSesion = "010_referencias_cobro_con_sesion.sql";
+
         private readonly string connectionString;
+
+        // Última referencia que ESTA instancia dejó emitida y confirmada. dbo.ReferenciasCobroEmitidas es append-only y la
+        // transacción del cobro revalida la sesión, así que repetir la emisión justo antes de cobrar no aporta nada (#75).
+        private volatile Tuple<long, string> _ultimaReferenciaEmitida;
 
         public ResultadoRegistroPago UltimoResultadoPago { get; private set; }
 
@@ -2562,7 +2568,11 @@ namespace Gym_System.Core
             // Vincular la referencia al socio fuera de la transacción de pago (migración 007) para
             // que sobreviva a cualquier reversión/timeout e impida anulaciones cruzadas por otro socio.
             // La emisión valida la sesión en su propia transacción antes de insertar (#47).
-            AsegurarReferenciaEmitidaInterno(solicitud.IdMiembro, solicitud.ReferenciaOperacion, operador, generacionSesion, exigirSocioExistente: false);
+            // Si la ventana ya la emitió con esta misma instancia, no se repite la transacción (#75).
+            if (!YaEmitidaPorEstaInstancia(solicitud.IdMiembro, solicitud.ReferenciaOperacion))
+            {
+                AsegurarReferenciaEmitidaInterno(solicitud.IdMiembro, solicitud.ReferenciaOperacion, operador, generacionSesion, exigirSocioExistente: false);
+            }
 
             bool violacionUnicidad = false;
             SqlException excepcionUnicidad = null;
@@ -3114,9 +3124,10 @@ namespace Gym_System.Core
         }
 
         /// <summary>
-        /// Emite la referencia en una transacción propia (independiente de la del cobro) que revalida la sesión en el servidor
-        /// antes de insertar y confirma con la misma comprobación final que los cobros: una sesión revocada o cerrada no deja
-        /// filas en dbo.ReferenciasCobroEmitidas (#47). Si la referencia ya estaba emitida para el socio, no escribe nada.
+        /// Emite la referencia en una transacción propia (independiente de la del cobro). El procedimiento valida el token de la
+        /// sesión antes de insertar y obtiene de él el operador (#69), y se confirma con la misma comprobación final que los
+        /// cobros: una sesión revocada o cerrada no deja filas en dbo.ReferenciasCobroEmitidas (#47). Si la referencia ya
+        /// estaba emitida para el socio, no escribe nada.
         /// </summary>
         private void AsegurarReferenciaEmitidaInterno(
             long idMiembro,
@@ -3133,10 +3144,12 @@ namespace Gym_System.Core
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
                 conn.Open();
-                if (!TieneEsquemaTitularidadReferencias(conn, null))
+                if (!TieneTablaReferenciasEmitidas(conn, null))
                 {
                     return;
                 }
+
+                ExigirProcedimientosReferenciaConSesion(conn, null, "no se registró la referencia ni ningún cobro");
 
                 if (operador == null || operador.Id <= 0 || string.IsNullOrWhiteSpace(operador.Usuario))
                 {
@@ -3152,26 +3165,18 @@ namespace Gym_System.Core
                     try
                     {
                         Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, PermisoOperacion.CobrarPlan, revertirSeguro);
-                        Autorizacion.VerificarSesionServidorEnTransaccion(
-                            conn,
-                            transaccion,
-                            operador,
-                            PermisoOperacion.CobrarPlan,
-                            generacionSesion,
-                            renovarEnServidor: true,
-                            alRevertirAntesDeCerrar: revertirSeguro);
 
+                        string estado = null;
                         using (SqlCommand cmdProc = new SqlCommand("dbo.usp_ReferenciaCobro_Emitir", conn, transaccion))
                         {
                             cmdProc.CommandType = CommandType.StoredProcedure;
                             cmdProc.Parameters.Add("@ReferenciaOperacion", SqlDbType.NVarChar, 64).Value = referencia;
                             cmdProc.Parameters.Add("@IdMiembro", SqlDbType.BigInt).Value = idMiembro;
-                            cmdProc.Parameters.Add("@OperadorId", SqlDbType.BigInt).Value = operador.Id;
-                            cmdProc.Parameters.Add("@OperadorUsuario", SqlDbType.NVarChar, 50).Value = operador.Usuario;
                             cmdProc.Parameters.Add("@ExigirSocioExistente", SqlDbType.Bit).Value = exigirSocioExistente;
                             SqlParameter pEstado = cmdProc.Parameters.Add("@Estado", SqlDbType.NVarChar, 30);
                             pEstado.Direction = ParameterDirection.Output;
-                            cmdProc.ExecuteNonQuery();
+                            Autorizacion.EjecutarConTokenSesion(cmdProc, operador, PermisoOperacion.CobrarPlan, generacionSesion, revertirSeguro);
+                            estado = pEstado.Value as string;
                         }
 
                         Autorizacion.ConfirmarConSesionContinuaVigente(
@@ -3180,6 +3185,11 @@ namespace Gym_System.Core
                             PermisoOperacion.CobrarPlan,
                             () => transaccion.Commit(),
                             revertirSeguro);
+
+                        if (string.Equals(estado, "EMITIDA", StringComparison.Ordinal) || string.Equals(estado, "YA_EMITIDA", StringComparison.Ordinal))
+                        {
+                            _ultimaReferenciaEmitida = Tuple.Create(idMiembro, referencia);
+                        }
                     }
                     catch (SqlException ex) when (ex.Number == 50075 || ex.Number == 50076)
                     {
@@ -3216,18 +3226,46 @@ namespace Gym_System.Core
             }
         }
 
-        private static bool TieneEsquemaTitularidadReferencias(SqlConnection conn, SqlTransaction transaccion)
+        private bool YaEmitidaPorEstaInstancia(long idMiembro, string referencia)
+        {
+            Tuple<long, string> emitida = _ultimaReferenciaEmitida;
+            return emitida != null && emitida.Item1 == idMiembro && string.Equals(emitida.Item2, referencia, StringComparison.Ordinal);
+        }
+
+        private static bool TieneTablaReferenciasEmitidas(SqlConnection conn, SqlTransaction transaccion)
         {
             using (SqlCommand cmd = new SqlCommand(
-                "SELECT CASE WHEN OBJECT_ID(N'dbo.ReferenciasCobroEmitidas', N'U') IS NOT NULL " +
-                "AND OBJECT_ID(N'dbo.usp_ReferenciaCobro_Emitir', N'P') IS NOT NULL " +
-                "AND OBJECT_ID(N'dbo.usp_ReferenciaCobro_Anular', N'P') IS NOT NULL " +
-                "THEN 1 ELSE 0 END;",
+                "SELECT CASE WHEN OBJECT_ID(N'dbo.ReferenciasCobroEmitidas', N'U') IS NOT NULL THEN 1 ELSE 0 END;",
                 conn,
                 transaccion))
             {
                 return Convert.ToInt32(cmd.ExecuteScalar(), CultureInfo.InvariantCulture) == 1;
             }
+        }
+
+        /// <summary>
+        /// Con la titularidad (007) en la base, los procedimientos deben ser los de la migración 010, que exigen el token de la
+        /// sesión. Si faltan, son los anteriores o el rol no puede ejecutarlos, se falla cerrado: nunca se cobra sin vincular la
+        /// referencia ni se llama a una versión que confíe en el operador declarado (#69).
+        /// </summary>
+        private static void ExigirProcedimientosReferenciaConSesion(SqlConnection conn, SqlTransaction transaccion, string consecuencia)
+        {
+            using (SqlCommand cmd = new SqlCommand(
+                "SELECT COUNT(*) FROM sys.parameters WHERE name = N'@TokenSesion' AND object_id IN (" +
+                "OBJECT_ID(N'dbo.usp_ReferenciaCobro_Emitir', N'P'), OBJECT_ID(N'dbo.usp_ReferenciaCobro_Anular', N'P'));",
+                conn,
+                transaccion))
+            {
+                if (Convert.ToInt32(cmd.ExecuteScalar(), CultureInfo.InvariantCulture) == 2)
+                {
+                    return;
+                }
+            }
+
+            throw new EsquemaIncompletoException(
+                MigracionReferenciasConSesion,
+                "Esquema incompleto: los procedimientos de emisión y anulación de referencias de cobro no exigen la sesión del operador. " +
+                "Aplica database/migrations/" + MigracionReferenciasConSesion + "; " + consecuencia + ".");
         }
 
         private static long? LeerSocioReferenciaEmitida(
@@ -3350,20 +3388,23 @@ namespace Gym_System.Core
                             return ResultadoAnulacionReferencia.Crear(EstadoAnulacionReferencia.YaRegistrado, referencia, null, pago);
                         }
 
-                        // 3. Sin el esquema completo de titularidad (migración 007: tabla y procedimientos) no hay forma
+                        // 3. Sin el esquema completo de titularidad (tabla de la 007 y procedimientos de la 010) no hay forma
                         //    de comprobar en el servidor que la referencia pertenece a este socio: fallar cerrado en lugar
-                        //    de permitir anulaciones cruzadas en una actualización parcial (005 aplicada sin 007).
-                        if (!TieneEsquemaTitularidadReferencias(conn, transaccion))
+                        //    de permitir anulaciones cruzadas en una actualización parcial (005 aplicada sin 007 o sin 010).
+                        if (!TieneTablaReferenciasEmitidas(conn, transaccion))
                         {
                             transaccion.Rollback();
                             throw new EsquemaIncompletoException(
                                 "007_anulacion_titularidad.sql",
-                                "Esquema incompleto: la base de datos no tiene completa la migración 007 (dbo.ReferenciasCobroEmitidas y procedimientos de emisión/anulación). " +
-                                "Aplica database/migrations/007_anulacion_titularidad.sql antes de anular cobros pendientes; no se anuló nada.");
+                                "Esquema incompleto: la base de datos no tiene la migración 007 (dbo.ReferenciasCobroEmitidas). " +
+                                "Aplica database/migrations/007_anulacion_titularidad.sql y las posteriores antes de anular cobros pendientes; no se anuló nada.");
                         }
 
+                        ExigirProcedimientosReferenciaConSesion(conn, transaccion, "no se anuló nada");
+
                         // 4. Registrar la anulación y su auditoría COBRO_ANULAR_REFERENCIA en servidor mediante el
-                        //    procedimiento validado (WITH EXECUTE AS OWNER), que también refuerza titularidad y bloqueos.
+                        //    procedimiento validado (WITH EXECUTE AS OWNER), que obtiene el operador del token de la sesión y
+                        //    también refuerza titularidad y bloqueos.
                         long? idAnulacion = null;
                         string estadoProc = null;
                         try
@@ -3374,14 +3415,12 @@ namespace Gym_System.Core
                                 cmdProc.Parameters.Add("@ReferenciaOperacion", SqlDbType.NVarChar, 64).Value = referencia;
                                 cmdProc.Parameters.Add("@IdMiembro", SqlDbType.BigInt).Value = idMiembro;
                                 cmdProc.Parameters.Add("@Motivo", SqlDbType.NVarChar, 250).Value = motivoLimpio;
-                                cmdProc.Parameters.Add("@OperadorId", SqlDbType.BigInt).Value = operador.Id;
-                                cmdProc.Parameters.Add("@OperadorUsuario", SqlDbType.NVarChar, 50).Value = operador.Usuario;
                                 SqlParameter pIdAnul = cmdProc.Parameters.Add("@IdAnulacion", SqlDbType.BigInt);
                                 pIdAnul.Direction = ParameterDirection.Output;
                                 SqlParameter pEstado = cmdProc.Parameters.Add("@Estado", SqlDbType.NVarChar, 30);
                                 pEstado.Direction = ParameterDirection.Output;
 
-                                cmdProc.ExecuteNonQuery();
+                                Autorizacion.EjecutarConTokenSesion(cmdProc, operador, PermisoOperacion.CobrarPlan, generacionSesion, revertirSeguro);
 
                                 if (pIdAnul.Value != null && pIdAnul.Value != DBNull.Value)
                                 {
@@ -4389,7 +4428,11 @@ namespace Gym_System.Core
             // Vincular la referencia al socio fuera de la transacción de pago (migración 007) para
             // que sobreviva a cualquier reversión/timeout e impida anulaciones cruzadas por otro socio.
             // La emisión valida la sesión en su propia transacción antes de insertar (#47).
-            AsegurarReferenciaEmitidaInterno(solicitud.IdMiembro, solicitud.ReferenciaOperacion, operador, generacionSesion, exigirSocioExistente: false);
+            // Si la ventana ya la emitió con esta misma instancia, no se repite la transacción (#75).
+            if (!YaEmitidaPorEstaInstancia(solicitud.IdMiembro, solicitud.ReferenciaOperacion))
+            {
+                AsegurarReferenciaEmitidaInterno(solicitud.IdMiembro, solicitud.ReferenciaOperacion, operador, generacionSesion, exigirSocioExistente: false);
+            }
 
             bool violacionUnicidad = false;
             SqlException excepcionUnicidad = null;
