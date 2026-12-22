@@ -616,6 +616,15 @@ namespace Gym_System.Core
             set { planificadorRechazoHuella = value ?? (tarea => Task.Run(tarea)); }
         }
 
+        /// <summary>Seam de pruebas: se invoca justo después de escribir en la transacción y antes de entrar al bloqueo de confirmación.</summary>
+        internal Action AntesDeValidacionFinal { get; set; }
+
+        /// <summary>Seam de pruebas: se invoca dentro del bloqueo local de sesión justo antes de <c>tx.Commit()</c>.</summary>
+        internal Action AntesDeConfirmarEnBloqueo { get; set; }
+
+        /// <summary>Seam de pruebas: notifica cada interbloqueo SQL (1205) antes del reintento.</summary>
+        internal Action<SqlException> AlDetectarInterbloqueo { get; set; }
+
         public Asistencia_conexion()
         {
             ConnectionStringSettings settings = ConfigurationManager.ConnectionStrings["GymDbConnection"];
@@ -667,6 +676,7 @@ namespace Gym_System.Core
                 catch (SqlException ex) when (ex.Number == SqlErrorInterbloqueo && intento < MaxReintentosInterbloqueo)
                 {
                     // Víctima de interbloqueo: la transacción ya se revirtió; se reintenta completa.
+                    AlDetectarInterbloqueo?.Invoke(ex);
                 }
             }
         }
@@ -689,17 +699,41 @@ namespace Gym_System.Core
 
                 using (SqlTransaction tx = conn.BeginTransaction(IsolationLevel.ReadCommitted))
                 {
+                    Action revertirSeguro = () => { try { tx.Rollback(); } catch { } };
                     try
                     {
+                        // Orden canónico de bloqueo en todo el sistema: Operadores -> SesionesOperador -> Miembros -> Asistencias.
+                        // Así asistencia en vivo, contingencia (Core o SQL directo), cobros y administración de operadores
+                        // bloquean siempre en el mismo orden sin producir interbloqueo (1205).
+                        if (!esContingencia && solicitud.VerificarSesionContinua)
+                        {
+                            Autorizacion.ExigirSesionContinuaVigente(solicitud.Operador, solicitud.GeneracionSesion, permiso, revertirSeguro);
+                            Autorizacion.VerificarSesionServidorEnTransaccion(
+                                conn,
+                                tx,
+                                solicitud.Operador,
+                                permiso,
+                                solicitud.GeneracionSesion,
+                                renovarEnServidor: esManual,
+                                alRevertirAntesDeCerrar: revertirSeguro);
+                        }
+                        else if (esContingencia && solicitud.Operador != null && solicitud.Operador.TieneSesionServidor)
+                        {
+                            Autorizacion.VerificarSesionServidorEnTransaccion(
+                                conn,
+                                tx,
+                                solicitud.Operador,
+                                permiso,
+                                solicitud.GeneracionSesion,
+                                renovarEnServidor: false,
+                                alRevertirAntesDeCerrar: revertirSeguro,
+                                cerrarSesionSiRechazada: false,
+                                mensajeContingencia: true);
+                        }
+
                         DateTime ahoraServidorLocal;
                         DateTime ahoraUtc;
                         DatosSocioAcceso datos = LeerSocioBloqueado(conn, tx, solicitud.IdMiembro, out ahoraServidorLocal, out ahoraUtc);
-
-                        if (!esContingencia && solicitud.VerificarSesionContinua)
-                        {
-                            Autorizacion.ExigirSesionContinuaVigente(solicitud.Operador, solicitud.GeneracionSesion, permiso);
-                            VerificarSesionServidorEnTransaccion(conn, tx, solicitud.Operador, renovarEnServidor: esManual);
-                        }
 
                         ResultadoAcceso resultado = esContingencia
                             ? RegistrarContingencia(conn, tx, solicitud, datos, ahoraUtc)
@@ -707,10 +741,23 @@ namespace Gym_System.Core
 
                         if (!esContingencia && solicitud.VerificarSesionContinua)
                         {
-                            Autorizacion.ExigirSesionContinuaVigente(solicitud.Operador, solicitud.GeneracionSesion, permiso);
+                            AntesDeValidacionFinal?.Invoke();
+                            Autorizacion.ConfirmarConSesionContinuaVigente(
+                                solicitud.Operador,
+                                solicitud.GeneracionSesion,
+                                permiso,
+                                () =>
+                                {
+                                    AntesDeConfirmarEnBloqueo?.Invoke();
+                                    tx.Commit();
+                                },
+                                revertirSeguro);
+                        }
+                        else
+                        {
+                            tx.Commit();
                         }
 
-                        tx.Commit();
                         resultadoConfirmado = resultado;
                         ahoraUtcConfirmado = ahoraUtc;
                     }
@@ -847,43 +894,6 @@ namespace Gym_System.Core
             {
                 conn.Dispose();
                 throw;
-            }
-        }
-
-        private static void VerificarSesionServidorEnTransaccion(
-            SqlConnection conn,
-            SqlTransaction tx,
-            OperadorAutenticado operador,
-            bool renovarEnServidor)
-        {
-            if (operador == null || !operador.TieneSesionServidor)
-            {
-                return;
-            }
-
-            byte[] token = operador.TokenSesionServidor;
-            if (token == null || token.Length != 32)
-            {
-                return;
-            }
-
-            try
-            {
-                using (SqlCommand cmd = new SqlCommand("dbo.usp_SesionOperador_VerificarVigente", conn, tx))
-                {
-                    cmd.CommandType = CommandType.StoredProcedure;
-                    cmd.Parameters.Add("@TokenSesion", SqlDbType.VarBinary, 32).Value = token;
-                    cmd.Parameters.Add("@Renovar", SqlDbType.Bit).Value = renovarEnServidor;
-                    cmd.ExecuteNonQuery();
-                }
-            }
-            catch (SqlException ex) when (ex.Number == 2812)
-            {
-                // Base aún sin migración 008: la comprobación local ya verificó que la sesión sigue abierta.
-            }
-            finally
-            {
-                Array.Clear(token, 0, token.Length);
             }
         }
 
@@ -1588,7 +1598,8 @@ namespace Gym_System.Core
                 FinCaida = fin,
                 FechaUtcDeclarada = declaradaUtc,
                 InicioCaidaUtc = inicioUtc,
-                FinCaidaUtc = finUtc
+                FinCaidaUtc = finUtc,
+                GeneracionSesion = generacionSesion
             });
         }
 

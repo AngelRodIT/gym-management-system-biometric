@@ -29,9 +29,14 @@
    CUENTA_INEXISTENTE, CUENTA_INACTIVA o CLAVE_INCORRECTA) va en la misma transacción a
    dbo.AuditoriaLoginRechazado, que el rol de la app no puede leer ni escribir (consulta del DBA). Nunca se guarda
    el texto tecleado como usuario. Las filas de auditoría anteriores a esta migración no se modifican (append-only).
- - dbo.usp_Operador_ObtenerParametrosClave: la sal ficticia de cuentas inexistentes o inactivas usa las mismas
-   iteraciones que la mayoría de las cuentas activas (empate: el valor mayor; mínimo 600 000), en lugar de un
-   600 000 fijo que delataba a las cuentas con más iteraciones.
+ - dbo.usp_Operador_ObtenerParametrosClave: la sal ficticia y las iteraciones de cuentas inexistentes o inactivas
+   se derivan de forma determinista por usuario (HMAC con el secreto del servidor) siguiendo la misma distribución
+   empírica de iteraciones que las cuentas activas (mínimo 600 000), de modo que ni una cuenta con parámetros
+   históricos distintos pueda distinguirse de una inexistente.
+ - dbo.usp_SesionOperador_ConsultarVigencia: comprueba la vigencia de un token en el servidor SIN deslizar
+   ExpiraUtc ni UltimaActividadUtc (usado por ValidarSinRenovar / lecturas de huella).
+ - dbo.usp_Pago_ObtenerNombreOperador: resuelve el nombre visible del operador de un comprobante cuando
+   OperadorNombreHistorico es NULL, exigiendo sesión vigente y sin conceder SELECT directo sobre dbo.Operadores.
  - Idempotente y atómica (XACT_ABORT + transacción).
 
  CONSULTA DEL DBA (intentos rechazados con su cuenta real):
@@ -235,7 +240,38 @@ BEGIN
     END;
 END';
 
-    -- 3. Parámetros de derivación: la sal ficticia usa las iteraciones de la mayoría de las cuentas activas
+    -- 2c. Consulta de vigencia sin renovar (#47/#64):
+    -- Para ValidarSinRenovar (huella y refrescos automáticos): verifica que el token y la cuenta siguen activos
+    -- SIN deslizar ExpiraUtc ni UltimaActividadUtc.
+    EXEC sp_executesql N'CREATE OR ALTER PROCEDURE dbo.usp_SesionOperador_ConsultarVigencia
+    @TokenSesion VARBINARY(32),
+    @Vigente BIT OUTPUT,
+    @ExpiraUtc DATETIME2(3) OUTPUT
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    SET @Vigente = 0;
+    SET @ExpiraUtc = NULL;
+
+    IF @TokenSesion IS NULL OR DATALENGTH(@TokenSesion) <> 32 RETURN;
+
+    DECLARE @Ahora DATETIME2(3) = SYSUTCDATETIME();
+    SELECT
+        @Vigente = 1,
+        @ExpiraUtc = s.ExpiraUtc
+    FROM dbo.SesionesOperador AS s
+    INNER JOIN dbo.Operadores AS o ON o.id = s.OperadorId
+    WHERE s.TokenHash = HASHBYTES(''SHA2_256'', @TokenSesion)
+      AND s.CerradaUtc IS NULL
+      AND s.ExpiraUtc > @Ahora
+      AND s.ExpiracionAbsolutaUtc > @Ahora
+      AND o.activo = 1;
+END';
+
+    -- 3. Parámetros de derivación: respuesta indistinguible entre cuentas existentes (activas) e inexistentes/inactivas
     EXEC sp_executesql N'CREATE OR ALTER PROCEDURE dbo.usp_Operador_ObtenerParametrosClave
     @Usuario NVARCHAR(50),
     @ClaveSal NVARCHAR(128) OUTPUT,
@@ -247,8 +283,11 @@ AS
 BEGIN
     -- Devuelve únicamente la sal y parámetros PBKDF2 para derivar en cliente; nunca expone claveHash.
     -- No permite enumerar cuentas: para usuarios inexistentes o inactivos devuelve una sal determinista falsa
-    -- (HMAC-SHA256 con el secreto del servidor, 32 bytes en base64 como una sal real) con las iteraciones que usa
-    -- la mayoría de las cuentas activas (empate: el valor mayor; mínimo 600 000) y @Encontrado = 1 siempre.
+    -- (HMAC-SHA256 con el secreto del servidor, 32 bytes en base64 como una sal real) e iteraciones elegidas de
+    -- forma determinista por usuario (HMAC-SHA256 con etiqueta ''iter'') siguiendo la misma distribución empírica
+    -- de iteraciones que las cuentas activas (mínimo 600 000), y @Encontrado = 1 siempre.
+    -- Así, incluso si coexisten cuentas activas con 600 000 y 900 000 iteraciones, los valores devueltos para
+    -- cuentas inexistentes siguen la misma distribución y no revelan si el usuario existe.
     -- La decisión real la toma dbo.usp_SesionOperador_Abrir (limitada por intentos).
     SET NOCOUNT ON;
     SET XACT_ABORT ON;
@@ -270,16 +309,34 @@ BEGIN
 
     IF @ClaveSal IS NULL
     BEGIN
-        DECLARE @IteracionesHabituales INT;
-        SELECT TOP (1) @IteracionesHabituales = claveIteraciones
+        DECLARE @TotalActivas INT;
+        SELECT @TotalActivas = COUNT(*)
         FROM dbo.Operadores
-        WHERE activo = 1 AND claveAlgoritmo = N''PBKDF2-SHA256''
-        GROUP BY claveIteraciones
-        ORDER BY COUNT(*) DESC, claveIteraciones DESC;
+        WHERE activo = 1 AND claveAlgoritmo = N''PBKDF2-SHA256'' AND claveIteraciones >= 600000;
+
+        DECLARE @IteracionesFalsas INT = 600000;
+        IF @TotalActivas > 0
+        BEGIN
+            DECLARE @HmacIter VARBINARY(32) = dbo.fn_Operador_HmacUsuario(N''iter'', @UsuarioLimpio);
+            -- 7 bytes precedidos de 0x00 -> BIGINT siempre >= 0 (56 bits sin riesgo de desbordamiento en ABS)
+            DECLARE @Posicion BIGINT = CONVERT(BIGINT, 0x00 + SUBSTRING(@HmacIter, 1, 7)) % @TotalActivas;
+
+            ;WITH ActivasOrdenadas AS
+            (
+                SELECT
+                    claveIteraciones,
+                    ROW_NUMBER() OVER (ORDER BY claveIteraciones ASC, id ASC) - 1 AS Rn
+                FROM dbo.Operadores
+                WHERE activo = 1 AND claveAlgoritmo = N''PBKDF2-SHA256'' AND claveIteraciones >= 600000
+            )
+            SELECT @IteracionesFalsas = claveIteraciones
+            FROM ActivasOrdenadas
+            WHERE Rn = @Posicion;
+        END;
 
         DECLARE @SalFalsa VARBINARY(32) = dbo.fn_Operador_HmacUsuario(N''sal'', @UsuarioLimpio);
         SET @ClaveSal = CAST(N'''' AS XML).value(''xs:base64Binary(sql:variable("@SalFalsa"))'', ''NVARCHAR(128)'');
-        SET @ClaveIteraciones = CASE WHEN @IteracionesHabituales >= 600000 THEN @IteracionesHabituales ELSE 600000 END;
+        SET @ClaveIteraciones = CASE WHEN @IteracionesFalsas >= 600000 THEN @IteracionesFalsas ELSE 600000 END;
         SET @ClaveAlgoritmo = N''PBKDF2-SHA256'';
     END;
 
@@ -1015,6 +1072,64 @@ BEGIN
     END CATCH;
 END';
 
+    -- 6b. Nombre visible del operador para reimpresión de comprobantes con OperadorNombreHistorico NULL
+    EXEC sp_executesql N'CREATE OR ALTER PROCEDURE dbo.usp_Pago_ObtenerNombreOperador
+    @TokenSesion VARBINARY(32),
+    @PagoId BIGINT,
+    @NombreCompleto NVARCHAR(120) OUTPUT
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    -- Resuelve el nombre completo del operador de un comprobante cuando OperadorNombreHistorico es NULL,
+    -- sin conceder SELECT directo sobre dbo.Operadores al rol de la app. Exige sesión vigente y solo
+    -- consulta el operador vinculado al pago indicado (no admite enumeración por OperadorId).
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    SET @NombreCompleto = NULL;
+    IF @PagoId IS NULL OR @PagoId <= 0 RETURN;
+    IF @TokenSesion IS NULL OR DATALENGTH(@TokenSesion) <> 32 RETURN;
+
+    DECLARE @Ahora DATETIME2(3) = SYSUTCDATETIME();
+    IF NOT EXISTS (
+        SELECT 1
+        FROM dbo.SesionesOperador AS s
+        INNER JOIN dbo.Operadores AS o ON o.id = s.OperadorId
+        WHERE s.TokenHash = HASHBYTES(''SHA2_256'', @TokenSesion)
+          AND s.CerradaUtc IS NULL
+          AND s.ExpiraUtc > @Ahora
+          AND s.ExpiracionAbsolutaUtc > @Ahora
+          AND o.activo = 1
+          AND o.requiereCambioClave = 0
+    )
+    BEGIN
+        RETURN;
+    END;
+
+    IF OBJECT_ID(N''dbo.Pagos'', N''U'') IS NULL
+        OR COL_LENGTH(N''dbo.Pagos'', N''OperadorId'') IS NULL
+        OR COL_LENGTH(N''dbo.Pagos'', N''OperadorNombreHistorico'') IS NULL
+        OR COL_LENGTH(N''dbo.Pagos'', N''MedioPago'') IS NULL
+        OR COL_LENGTH(N''dbo.Pagos'', N''FolioComprobante'') IS NULL
+    BEGIN
+        RETURN;
+    END;
+
+    DECLARE @Sql NVARCHAR(MAX) = N''
+        SELECT @NombreOut = NULLIF(LTRIM(RTRIM(COALESCE(p.OperadorNombreHistorico, o.nombreCompleto))), N'''''''')
+        FROM dbo.Pagos AS p
+        LEFT JOIN dbo.Operadores AS o ON o.id = p.OperadorId
+        WHERE p.id = @IdPago
+          AND p.MedioPago IS NOT NULL
+          AND p.FolioComprobante IS NOT NULL;'';
+
+    EXEC sp_executesql
+        @Sql,
+        N''@IdPago BIGINT, @NombreOut NVARCHAR(120) OUTPUT'',
+        @IdPago = @PagoId,
+        @NombreOut = @NombreCompleto OUTPUT;
+END';
+
     -- 7. Permisos del rol de mínimos privilegios, si ya fue configurado
     IF DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime') IS NOT NULL
     BEGIN
@@ -1022,6 +1137,8 @@ END';
             DENY SELECT, INSERT, UPDATE, DELETE ON dbo.AuditoriaLoginRechazado TO [rl_GymAppRuntime];
             DENY EXECUTE ON dbo.usp_SesionOperador_ValidarEnTransaccion TO [rl_GymAppRuntime];
             GRANT EXECUTE ON dbo.usp_SesionOperador_VerificarVigente TO [rl_GymAppRuntime];
+            GRANT EXECUTE ON dbo.usp_SesionOperador_ConsultarVigencia TO [rl_GymAppRuntime];
+            GRANT EXECUTE ON dbo.usp_Pago_ObtenerNombreOperador TO [rl_GymAppRuntime];
             GRANT EXECUTE ON dbo.usp_Operador_ObtenerParametrosClave TO [rl_GymAppRuntime];
             GRANT EXECUTE ON dbo.usp_SesionOperador_Abrir TO [rl_GymAppRuntime];
             GRANT EXECUTE ON dbo.usp_Operador_Crear TO [rl_GymAppRuntime];
@@ -1036,6 +1153,8 @@ END';
     IF OBJECT_ID(N'dbo.AuditoriaLoginRechazado', N'U') IS NULL
         OR OBJECT_ID(N'dbo.usp_SesionOperador_ValidarEnTransaccion', N'P') IS NULL
         OR OBJECT_ID(N'dbo.usp_SesionOperador_VerificarVigente', N'P') IS NULL
+        OR OBJECT_ID(N'dbo.usp_SesionOperador_ConsultarVigencia', N'P') IS NULL
+        OR OBJECT_ID(N'dbo.usp_Pago_ObtenerNombreOperador', N'P') IS NULL
     BEGIN
         THROW 50070, N'ERROR: La migración 008 no dejó dbo.AuditoriaLoginRechazado ni los procedimientos de validación de sesión. Se revierte la transacción.', 1;
     END;

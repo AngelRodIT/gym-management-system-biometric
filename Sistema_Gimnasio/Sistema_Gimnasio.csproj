@@ -340,6 +340,7 @@
     <Compile Include="HistorialComprobantesWindow.xaml.cs">
       <DependentUpon>HistorialComprobantesWindow.xaml</DependentUpon>
     </Compile>
+    <Compile Include="Seguridad\DespachadorLecturasAcceso.cs" />
     <Compile Include="Seguridad\MonitorInactividad.cs" />
     <Compile Include="Seguridad\RegistroFormulariosAbiertos.cs" />
     <Compile Include="LoginWindow.xaml.cs">

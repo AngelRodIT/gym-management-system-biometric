@@ -44,6 +44,7 @@ namespace Gym_System.Core
         private static long _generacionSesion;
         private static DateTime _ultimaActividadUtc = DateTime.MinValue;
         private static DateTime _ultimaRenovacionServidorUtc = DateTime.MinValue;
+        private static DateTime _ultimaVerificacionServidorUtc = DateTime.MinValue;
         private static DateTime _inicioSesionUtc = DateTime.MinValue;
         private static string _motivoFinSesion;
         private static string _ultimoMotivoCierre;
@@ -188,6 +189,7 @@ namespace Gym_System.Core
                 _actual = operador;
                 _ultimaActividadUtc = marca;
                 _ultimaRenovacionServidorUtc = marca;
+                _ultimaVerificacionServidorUtc = marca;
                 if (!mismaSesion)
                 {
                     _inicioSesionUtc = marca;
@@ -241,6 +243,12 @@ namespace Gym_System.Core
         /// Renueva en el servidor la ventana deslizante (12 minutos) del token activo; devuelve false si el servidor ya no la reconoce.
         /// </summary>
         internal static Func<byte[], bool> RenovadorSesionServidor { get; set; }
+
+        /// <summary>
+        /// Comprueba en el servidor que el token activo sigue vigente SIN renovar ExpiraUtc ni UltimaActividadUtc;
+        /// devuelve false si el servidor ya no la reconoce. Usado por ValidarSinRenovar (huella y refrescos).
+        /// </summary>
+        internal static Func<byte[], bool> VerificadorVigenciaSesionServidor { get; set; }
 
         /// <summary>
         /// Motivo por el que la sesión dejó de ser válida (inactividad, rechazo del servidor o tope de 12 h);
@@ -338,6 +346,60 @@ namespace Gym_System.Core
             }
         }
 
+        internal enum EstadoConfirmacionSesion
+        {
+            Confirmada = 0,
+            SesionCerradaOCambiada = 1,
+            SesionInactiva = 2,
+            PermisoDenegado = 3
+        }
+
+        /// <summary>
+        /// Mantiene el bloqueo de sesión local (_sync) durante la comprobación final y la confirmación
+        /// (<paramref name="confirmar"/>, p. ej. <c>tx.Commit()</c>) para eliminar la ventana de carrera
+        /// entre <see cref="Cerrar"/> y el COMMIT (#47/#68).
+        /// Nunca invoca revocación SQL ni eventos UI dentro de _sync: si la sesión dejó de ser válida, libera
+        /// el bloqueo y devuelve el motivo para que el llamador revierta la transacción SQL ANTES de cerrar/auditar.
+        /// </summary>
+        internal static EstadoConfirmacionSesion EjecutarConfirmacionSiSesionVigente(
+            OperadorAutenticado esperado,
+            long generacionEsperada,
+            Func<OperadorAutenticado, bool> validarPermiso,
+            Action confirmar,
+            out OperadorAutenticado actual,
+            out string motivoCierre)
+        {
+            if (confirmar == null)
+            {
+                throw new ArgumentNullException(nameof(confirmar));
+            }
+
+            DateTime referencia = ObtenerAhoraUtc();
+            lock (_sync)
+            {
+                actual = _actual;
+                motivoCierre = _motivoFinSesion ?? _ultimoMotivoCierre;
+                if (_actual == null || esperado == null || generacionEsperada <= 0 || _generacionSesion != generacionEsperada || _actual.Id != esperado.Id)
+                {
+                    return EstadoConfirmacionSesion.SesionCerradaOCambiada;
+                }
+
+                if (SesionFinalizadaEnBloqueo(referencia, TiempoInactividadPorDefecto))
+                {
+                    motivoCierre = _motivoFinSesion ?? _ultimoMotivoCierre;
+                    return EstadoConfirmacionSesion.SesionInactiva;
+                }
+
+                if (validarPermiso != null && !validarPermiso(_actual))
+                {
+                    return EstadoConfirmacionSesion.PermisoDenegado;
+                }
+
+                confirmar();
+                return EstadoConfirmacionSesion.Confirmada;
+            }
+        }
+
         /// <summary>
         /// Cierra la sesión actual de forma atómica únicamente si sigue siendo exactamente la misma generación y operador.
         /// </summary>
@@ -375,6 +437,7 @@ namespace Gym_System.Core
                 _actual = null;
                 _ultimaActividadUtc = DateTime.MinValue;
                 _ultimaRenovacionServidorUtc = DateTime.MinValue;
+                _ultimaVerificacionServidorUtc = DateTime.MinValue;
                 _inicioSesionUtc = DateTime.MinValue;
                 // Un segundo Cerrar() concurrente (sin sesión) no debe borrar el motivo que dejó el primero.
                 if (habiaSesion)
@@ -528,16 +591,17 @@ namespace Gym_System.Core
         }
 
         /// <summary>
-        /// Comprueba en el servidor que la sesión sigue vigente (mismo intervalo de renovación, mismo tiempo de espera y mismo
-        /// motivo de fin que <see cref="RegistrarActividad"/>) pero NO cuenta como actividad del operador: no toca el reloj
-        /// de inactividad local. Para lecturas automáticas (huella, refrescos) que deben detectar una revocación hecha en
-        /// otro puesto sin alargar los 10 minutos. Devuelve false si no hay sesión, si ya terminó en bloqueo local o si el
-        /// servidor ya no la reconoce; un fallo transitorio (SQL caído o tiempo agotado) no la invalida.
+        /// Comprueba en el servidor que la sesión sigue vigente (mismo intervalo de verificación, mismo tiempo de espera y mismo
+        /// motivo de fin que <see cref="RegistrarActividad"/>) pero NO cuenta como actividad del operador ni renueva la ventana
+        /// deslizante en SQL Server (<c>ExpiraUtc</c> / <c>UltimaActividadUtc</c>): invoca <see cref="VerificadorVigenciaSesionServidor"/>
+        /// y nunca <see cref="RenovadorSesionServidor"/>. Para lecturas automáticas (huella, refrescos) que deben detectar una revocación
+        /// hecha en otro puesto sin alargar los 10 minutos locales ni los 12 minutos del servidor. Devuelve false si no hay sesión,
+        /// si ya terminó en bloqueo local o si el servidor ya no la reconoce; un fallo transitorio (SQL caído o tiempo agotado) no la invalida.
         /// </summary>
         public static bool VerificarVigenciaServidor(DateTime? ahoraUtc = null)
         {
             DateTime marca = ahoraUtc ?? ObtenerAhoraUtc();
-            byte[] tokenARenovar = null;
+            byte[] tokenAVerificar = null;
             TimeSpan timeout;
             lock (_sync)
             {
@@ -552,10 +616,10 @@ namespace Gym_System.Core
                 }
 
                 timeout = _timeoutRevocacion;
-                tokenARenovar = TokenARenovarSegunIntervalo(marca);
+                tokenAVerificar = TokenAVerificarSegunIntervalo(marca);
             }
 
-            return RenovarEnServidor(tokenARenovar, timeout);
+            return ConsultarServidorConToken(VerificadorVigenciaSesionServidor, tokenAVerificar, timeout);
         }
 
         // Debe llamarse dentro de lock (_sync) con una sesión abierta: devuelve el token solo si toca renovar según el intervalo.
@@ -565,6 +629,25 @@ namespace Gym_System.Core
                 (_ultimaRenovacionServidorUtc == DateTime.MinValue || (marca - _ultimaRenovacionServidorUtc) >= _intervaloRenovacion))
             {
                 _ultimaRenovacionServidorUtc = marca;
+                _ultimaVerificacionServidorUtc = marca;
+                return _actual.TokenSesionServidor;
+            }
+
+            return null;
+        }
+
+        // Debe llamarse dentro de lock (_sync) con una sesión abierta: devuelve el token para consulta de solo lectura
+        // sin avanzar _ultimaRenovacionServidorUtc (para que una lectura de huella no retrase una renovación real posterior).
+        private static byte[] TokenAVerificarSegunIntervalo(DateTime marca)
+        {
+            DateTime ultimaMarca = _ultimaVerificacionServidorUtc >= _ultimaRenovacionServidorUtc
+                ? _ultimaVerificacionServidorUtc
+                : _ultimaRenovacionServidorUtc;
+
+            if (_actual.TieneSesionServidor &&
+                (ultimaMarca == DateTime.MinValue || (marca - ultimaMarca) >= _intervaloRenovacion))
+            {
+                _ultimaVerificacionServidorUtc = marca;
                 return _actual.TokenSesionServidor;
             }
 
@@ -573,17 +656,21 @@ namespace Gym_System.Core
 
         private static bool RenovarEnServidor(byte[] tokenARenovar, TimeSpan timeout)
         {
-            Func<byte[], bool> renovador = RenovadorSesionServidor;
-            if (tokenARenovar != null && renovador != null)
+            return ConsultarServidorConToken(RenovadorSesionServidor, tokenARenovar, timeout);
+        }
+
+        private static bool ConsultarServidorConToken(Func<byte[], bool> accionServidor, byte[] token, TimeSpan timeout)
+        {
+            if (token != null && accionServidor != null)
             {
                 bool? vigenteEnServidor;
                 try
                 {
-                    vigenteEnServidor = IntentarRenovarConTimeout(renovador, tokenARenovar, timeout);
+                    vigenteEnServidor = IntentarRenovarConTimeout(accionServidor, token, timeout);
                 }
                 finally
                 {
-                    Array.Clear(tokenARenovar, 0, tokenARenovar.Length);
+                    Array.Clear(token, 0, token.Length);
                 }
 
                 // false definitivo del servidor (sesión cerrada, caducada, cuenta inactiva o tope de 12 h): la sesión
@@ -601,6 +688,10 @@ namespace Gym_System.Core
 
                     return false;
                 }
+            }
+            else if (token != null)
+            {
+                Array.Clear(token, 0, token.Length);
             }
 
             return true;
@@ -634,6 +725,7 @@ namespace Gym_System.Core
             OperadorAutenticado previo;
             DateTime actividadPrevia;
             DateTime renovacionPrevia;
+            DateTime verificacionPrevia;
             DateTime inicioPrevio;
             string motivoPrevio;
             long generacionPrevia;
@@ -644,18 +736,20 @@ namespace Gym_System.Core
                 previo = _actual;
                 actividadPrevia = _ultimaActividadUtc;
                 renovacionPrevia = _ultimaRenovacionServidorUtc;
+                verificacionPrevia = _ultimaVerificacionServidorUtc;
                 inicioPrevio = _inicioSesionUtc;
                 motivoPrevio = _motivoFinSesion;
                 generacionPrevia = _generacionSesion;
                 _actual = operador;
                 _ultimaActividadUtc = operador != null ? marca : DateTime.MinValue;
                 _ultimaRenovacionServidorUtc = operador != null ? marca : DateTime.MinValue;
+                _ultimaVerificacionServidorUtc = operador != null ? marca : DateTime.MinValue;
                 _inicioSesionUtc = operador != null ? marca : DateTime.MinValue;
                 _motivoFinSesion = null;
                 _generacionSesion++;
             }
 
-            return new AlcanceSesionTemporal(previo, actividadPrevia, renovacionPrevia, inicioPrevio, motivoPrevio, generacionPrevia);
+            return new AlcanceSesionTemporal(previo, actividadPrevia, renovacionPrevia, verificacionPrevia, inicioPrevio, motivoPrevio, generacionPrevia);
         }
 
         /// <summary>
@@ -1008,16 +1102,18 @@ namespace Gym_System.Core
             private readonly OperadorAutenticado _previo;
             private readonly DateTime _actividadPrevia;
             private readonly DateTime _renovacionPrevia;
+            private readonly DateTime _verificacionPrevia;
             private readonly DateTime _inicioPrevio;
             private readonly string _motivoPrevio;
             private readonly long _generacionPrevia;
             private bool _dispuesto;
 
-            public AlcanceSesionTemporal(OperadorAutenticado previo, DateTime actividadPrevia, DateTime renovacionPrevia, DateTime inicioPrevio, string motivoPrevio, long generacionPrevia)
+            public AlcanceSesionTemporal(OperadorAutenticado previo, DateTime actividadPrevia, DateTime renovacionPrevia, DateTime verificacionPrevia, DateTime inicioPrevio, string motivoPrevio, long generacionPrevia)
             {
                 _previo = previo;
                 _actividadPrevia = actividadPrevia;
                 _renovacionPrevia = renovacionPrevia;
+                _verificacionPrevia = verificacionPrevia;
                 _inicioPrevio = inicioPrevio;
                 _motivoPrevio = motivoPrevio;
                 _generacionPrevia = generacionPrevia;
@@ -1036,6 +1132,7 @@ namespace Gym_System.Core
                     _actual = _previo;
                     _ultimaActividadUtc = _actividadPrevia;
                     _ultimaRenovacionServidorUtc = _renovacionPrevia;
+                    _ultimaVerificacionServidorUtc = _verificacionPrevia;
                     _inicioSesionUtc = _inicioPrevio;
                     _motivoFinSesion = _motivoPrevio;
                     _generacionSesion = _generacionPrevia;

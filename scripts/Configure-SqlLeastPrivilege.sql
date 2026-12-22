@@ -19,7 +19,13 @@
    por procedimientos WITH EXECUTE AS OWNER (migración 006). El primer admin se da de alta solo
    como DBA mediante scripts/Initialize-FirstAdmin.ps1.
  - dbo.Asistencias (migración 004) es append-only: SELECT/INSERT y DENY UPDATE, DELETE.
+   (Deuda documentada #47: las altas ordinarias de asistencia validan la sesión dentro de la transacción en Core
+   vía dbo.usp_SesionOperador_VerificarVigente y bloquean la sesión hasta el COMMIT; retirar el INSERT directo
+   de rl_GymAppRuntime mediante procedimiento almacenado queda pendiente como evolución aparte).
  - dbo.Pagos (incluye medio de pago y comprobante interno de migración 005) es append-only: SELECT/INSERT y DENY UPDATE, DELETE.
+   (Deuda documentada #47: los cobros en Core revalidan la sesión en la misma transacción vía
+   dbo.usp_SesionOperador_VerificarVigente y mantienen el bloqueo hasta el COMMIT; sustituir el INSERT directo
+   de rl_GymAppRuntime por un procedimiento de cobro con token queda documentado como deuda aparte).
  - dbo.ReferenciasCobroAnuladas (migración 005/007): solo SELECT directo y DENY INSERT, UPDATE, DELETE;
    las altas pasan únicamente por dbo.usp_ReferenciaCobro_Anular (WITH EXECUTE AS OWNER), acotadas también por FK_ReferenciaAnulada_Emision.
  - dbo.ReferenciasCobroEmitidas (migración 007): solo SELECT directo y DENY INSERT, UPDATE, DELETE;
@@ -191,7 +197,8 @@ BEGIN TRY
         ';
     END;
 
-    -- Migración 008 (#47/#68): detalle forense de logins rechazados solo para el DBA; validación interna denegada y verificación de vigencia en transacción permitida.
+    -- Migración 008 (#47/#68): detalle forense de logins rechazados solo para el DBA; validación interna denegada;
+    -- verificación de vigencia en transacción, consulta de vigencia sin renovar y nombre de operador para comprobantes permitidos.
     IF OBJECT_ID(N'dbo.AuditoriaLoginRechazado', N'U') IS NOT NULL
     BEGIN
         EXEC sp_executesql N'DENY SELECT, INSERT, UPDATE, DELETE ON dbo.AuditoriaLoginRechazado TO [rl_GymAppRuntime];';
@@ -203,6 +210,14 @@ BEGIN TRY
     IF OBJECT_ID(N'dbo.usp_SesionOperador_VerificarVigente', N'P') IS NOT NULL
     BEGIN
         EXEC sp_executesql N'GRANT EXECUTE ON dbo.usp_SesionOperador_VerificarVigente TO [rl_GymAppRuntime];';
+    END;
+    IF OBJECT_ID(N'dbo.usp_SesionOperador_ConsultarVigencia', N'P') IS NOT NULL
+    BEGIN
+        EXEC sp_executesql N'GRANT EXECUTE ON dbo.usp_SesionOperador_ConsultarVigencia TO [rl_GymAppRuntime];';
+    END;
+    IF OBJECT_ID(N'dbo.usp_Pago_ObtenerNombreOperador', N'P') IS NOT NULL
+    BEGIN
+        EXEC sp_executesql N'GRANT EXECUTE ON dbo.usp_Pago_ObtenerNombreOperador TO [rl_GymAppRuntime];';
     END;
 
     -- dbo.Operadores: prohibida toda lectura directa (usuarios, roles, estados y credenciales) y toda escritura directa.

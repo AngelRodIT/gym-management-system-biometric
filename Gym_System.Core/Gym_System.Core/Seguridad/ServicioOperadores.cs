@@ -456,6 +456,7 @@ namespace Gym_System.Core
             SesionOperador.CerradorSesionServidor = t => sql.CerrarSesionServidor(t);
             SesionOperador.CerradorHashSesionServidor = h => sql.CerrarSesionServidorPorHash(h);
             SesionOperador.RenovadorSesionServidor = t => sql.RenovarSesionServidor(t);
+            SesionOperador.VerificadorVigenciaSesionServidor = t => sql.ConsultarVigenciaSesionServidor(t);
 
             OperadorAutenticado autenticado = new OperadorAutenticado(
                 sesionServidor.OperadorId,
@@ -489,6 +490,7 @@ namespace Gym_System.Core
                 SesionOperador.CerradorSesionServidor = t => sql.CerrarSesionServidor(t);
                 SesionOperador.CerradorHashSesionServidor = h => sql.CerrarSesionServidorPorHash(h);
                 SesionOperador.RenovadorSesionServidor = t => sql.RenovarSesionServidor(t);
+                SesionOperador.VerificadorVigenciaSesionServidor = t => sql.ConsultarVigenciaSesionServidor(t);
                 return autenticado.ConSesionServidor(token);
             }
             catch

@@ -150,6 +150,7 @@ try {
     $autorizacionPath = Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core\Seguridad\Autorizacion.cs"
     $accesoXamlPath = Join-Path $RepoRoot "Sistema_Gimnasio\SistemaAcceso.xaml"
     $accesoCsPath = Join-Path $RepoRoot "Sistema_Gimnasio\SistemaAcceso.xaml.cs"
+    $despachadorAccesoPath = Join-Path $RepoRoot "Sistema_Gimnasio\Seguridad\DespachadorLecturasAcceso.cs"
     $appCsPath = Join-Path $RepoRoot "Sistema_Gimnasio\App.xaml.cs"
     $operationsPath = Join-Path $RepoRoot "Docs\OPERATIONS.md"
     $asistenciaDocPath = Join-Path $RepoRoot "Docs\ASISTENCIA.md"
@@ -171,6 +172,7 @@ try {
         @{ Label = "Gym_System.Core/Asistencia.cs"; Path = $asistenciaPath },
         @{ Label = "Sistema_Gimnasio/SistemaAcceso.xaml"; Path = $accesoXamlPath },
         @{ Label = "Sistema_Gimnasio/SistemaAcceso.xaml.cs"; Path = $accesoCsPath },
+        @{ Label = "Sistema_Gimnasio/Seguridad/DespachadorLecturasAcceso.cs"; Path = $despachadorAccesoPath },
         @{ Label = "Docs/OPERATIONS.md"; Path = $operationsPath },
         @{ Label = "Docs/ASISTENCIA.md"; Path = $asistenciaDocPath }
     )) {
@@ -205,6 +207,7 @@ try {
     $auditoriaConexionText = Get-Content -LiteralPath (Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core\Seguridad\Auditoria_conexion.cs") -Raw -Encoding UTF8
     $accesoXamlText = Get-Content -LiteralPath $accesoXamlPath -Raw -Encoding UTF8
     $accesoCsText = Get-Content -LiteralPath $accesoCsPath -Raw -Encoding UTF8
+    $despachadorAccesoText = Get-Content -LiteralPath $despachadorAccesoPath -Raw -Encoding UTF8
     $appCsText = Get-Content -LiteralPath $appCsPath -Raw -Encoding UTF8
     $operationsText = Get-Content -LiteralPath $operationsPath -Raw -Encoding UTF8
     $asistenciaDocText = if (Test-Path -LiteralPath $asistenciaDocPath) { Get-Content -LiteralPath $asistenciaDocPath -Raw -Encoding UTF8 } else { "" }
@@ -319,7 +322,8 @@ try {
         ($ucVerifyText -match 'OnErrorLectorDispositivo[\s\S]{0,400}NotificarLecturaNoIdentificada') -and
         ($accesoCsText -match 'verificador\.LecturaNoIdentificada\s*\+=\s*Verificador_LecturaNoIdentificada') -and
         ($accesoCsText -match 'verificador\.LecturaNoIdentificada\s*-=\s*Verificador_LecturaNoIdentificada') -and
-        ($accesoCsText -match 'Verificador_LecturaNoIdentificada[\s\S]{0,700}_coordinadorSolicitudes\.Iniciar\(\)[\s\S]{0,500}DecisionAcceso\.CrearNoIdentificado')
+        ($accesoCsText -match 'Verificador_LecturaNoIdentificada[\s\S]{0,200}_despachadorLecturas\.Verificador_LecturaNoIdentificada') -and
+        ($despachadorAccesoText -match 'Verificador_LecturaNoIdentificada[\s\S]{0,700}_coordinadorSolicitudes\.Iniciar\(\)[\s\S]{0,500}DecisionAcceso\.CrearNoIdentificado')
     ) "UCVerifyFingerprint avisa siempre; SistemaAcceso invalida resultados pendientes"
 
     Assert-Check "UI: la carga histórica se presenta aparte y en neutro (nunca ADMITIR / Permitir el paso)" (
@@ -339,9 +343,9 @@ try {
     Assert-Check "UI: solo la última solicitud publica e incremento atómico antes de encolar en Dispatcher" (
         ($accesoCsText -match 'CoordinadorSolicitudesAcceso') -and
         ($accesoCsText -match 'long\s+solicitud\s*=\s*_coordinadorSolicitudes\.Iniciar\(\);[\s\S]{0,200}EjecutarAccesoConSolicitud') -and
-        ($accesoCsText -match 'Verificador_LecturaNoIdentificada[\s\S]{0,400}long\s+solicitud\s*=\s*_coordinadorSolicitudes\.Iniciar\(\);[\s\S]{0,400}Dispatcher\.BeginInvoke') -and
-        ($accesoCsText -match 'Verificador_IdentificacionNoDisponible[\s\S]{0,400}long\s+solicitud\s*=\s*_coordinadorSolicitudes\.Iniciar\(\);[\s\S]{0,400}Dispatcher\.BeginInvoke') -and
-        ($accesoCsText -match 'Verificador_HuellaVerificada[\s\S]{0,400}long\s+solicitud\s*=\s*_coordinadorSolicitudes\.Iniciar\(\);[\s\S]{0,600}Dispatcher\.BeginInvoke') -and
+        ($despachadorAccesoText -match 'Verificador_LecturaNoIdentificada[\s\S]{0,400}long\s+solicitud\s*=\s*_coordinadorSolicitudes\.Iniciar\(\);[\s\S]{0,400}dispatcher\.BeginInvoke') -and
+        ($despachadorAccesoText -match 'Verificador_IdentificacionNoDisponible[\s\S]{0,400}long\s+solicitud\s*=\s*_coordinadorSolicitudes\.Iniciar\(\);[\s\S]{0,400}dispatcher\.BeginInvoke') -and
+        ($despachadorAccesoText -match 'Verificador_HuellaVerificada[\s\S]{0,400}long\s+solicitud\s*=\s*_coordinadorSolicitudes\.Iniciar\(\);[\s\S]{0,600}dispatcher\.BeginInvoke') -and
         ($accesoCsText -match '_coordinadorSolicitudes\.PublicarSiVigente\s*\(\s*solicitud\s*,\s*\(\)\s*=>\s*PublicarResultado\s*\(')
     ) "Todos los manejadores de captura incrementan atómicamente el número de secuencia antes de encolar en Dispatcher"
 
@@ -359,7 +363,8 @@ try {
         ($ucVerifyText -match 'match\.DatosNoDisponibles[\s\S]{0,300}IdentificacionNoDisponible\?\.Invoke') -and
         ($accesoCsText -match 'verificador\.IdentificacionNoDisponible\s*\+=\s*Verificador_IdentificacionNoDisponible') -and
         ($accesoCsText -match 'verificador\.IdentificacionNoDisponible\s*-=\s*Verificador_IdentificacionNoDisponible') -and
-        ($accesoCsText -match 'Verificador_IdentificacionNoDisponible[\s\S]{0,800}ResultadoAcceso\.NoDisponible') -and
+        ($accesoCsText -match 'Verificador_IdentificacionNoDisponible[\s\S]{0,200}_despachadorLecturas\.Verificador_IdentificacionNoDisponible') -and
+        ($despachadorAccesoText -match 'Verificador_IdentificacionNoDisponible[\s\S]{0,800}ResultadoAcceso\.NoDisponible') -and
         ($accesoCsText -match 'ServicioAsistencia\.ComprobarAperturaVistaAcceso\(\)') -and
         (-not ($accesoCsText -match 'Autorizacion\.Exigir\s*\(')) -and
         ($mainWindowText -match 'acessoButton_Click[\s\S]{0,900}catch\s*\(\s*Exception\s+ex\s*\)[\s\S]{0,120}MostrarDatosNoDisponibles') -and
@@ -485,12 +490,13 @@ try {
     # Menor R2: el incremento atómico de la secuencia debe ocurrir en el hilo de captura ANTES de Dispatcher.BeginInvoke, nunca dentro.
     $incFuera = $true; $detInc = @()
     foreach ($h in @("Verificador_HuellaVerificada", "Verificador_IdentificacionNoDisponible", "Verificador_LecturaNoIdentificada")) {
-        $mH = [regex]::Match($accesoCsText, "private\s+void\s+$h\s*\([^)]*\)\s*\{(?<pre>[\s\S]*?)Dispatcher\.BeginInvoke\s*\((?<post>[\s\S]*?)\r?\n        \}")
-        $okH = $mH.Success -and ($mH.Groups['pre'].Value -match '_coordinadorSolicitudes\.Iniciar\(\)') -and -not ($mH.Groups['post'].Value -match '\.Iniciar\(\)')
+        $mDel = ($accesoCsText -match "private\s+void\s+$h\s*\([^)]*\)\s*\{\s*_despachadorLecturas\.$h\s*\(")
+        $mH = [regex]::Match($despachadorAccesoText, "public\s+void\s+$h\s*\([^)]*\)\s*\{(?<pre>[\s\S]*?)dispatcher\.BeginInvoke\s*\((?<post>[\s\S]*?)\r?\n        \}")
+        $okH = $mDel -and $mH.Success -and ($mH.Groups['pre'].Value -match '_coordinadorSolicitudes\.Iniciar\(\)') -and -not ($mH.Groups['post'].Value -match '\.Iniciar\(\)')
         if (-not $okH) { $incFuera = $false }
         $detInc += "$h=$okH"
     }
-    Assert-Check "UI (#39 R2 menor): en los manejadores de producción de SistemaAcceso, _coordinadorSolicitudes.Iniciar() se ejecuta antes de Dispatcher.BeginInvoke y nunca dentro" $incFuera ($detInc -join "; ")
+    Assert-Check "UI (#39 R2 menor): en los manejadores de producción de SistemaAcceso/DespachadorLecturasAcceso, _coordinadorSolicitudes.Iniciar() se ejecuta antes de Dispatcher.BeginInvoke y nunca dentro" $incFuera ($detInc -join "; ")
 
     # Punto 5 R2: el instalador aplica la misma política TLS que la app (Gym_System.Core.ValidadorConexionSql del paquete).
     $installGymText = Get-Content -LiteralPath (Join-Path $RepoRoot "scripts\Install-Gym.ps1") -Raw -Encoding UTF8
@@ -1201,15 +1207,18 @@ namespace Gym_System.Tests
                     if (repo.Llamadas != 0) throw new Exception("El repositorio fue invocado sin sesión.");
                 });
 
-                Ejecutar(resultados, "Sesión (#47/#64): si la renovación del servidor es rechazada, ValidarSinRenovar (huella) y Exigir (manual) bloquean la sesión con MotivoFinServidor sin llegar al repositorio; la huella no renueva UltimaActividadUtc y un fallo transitorio sí registra", () =>
+                Ejecutar(resultados, "Sesión (#47/#64): ValidarSinRenovar (huella) usa verificación sin renovar y nunca llama a RenovadorSesionServidor ni con intervalo vencido; si el servidor rechaza bloquea con MotivoFinServidor; Exigir (manual) sí renueva", () =>
                 {
                     Func<byte[], bool> renovadorPrevio = SesionOperador.RenovadorSesionServidor;
+                    Func<byte[], bool> verificadorPrevio = SesionOperador.VerificadorVigenciaSesionServidor;
                     Action<byte[]> cerradorPrevio = SesionOperador.CerradorSesionServidor;
                     TimeSpan intervaloPrevio = SesionOperador.IntervaloRenovacionServidor;
                     int cierresServidor = 0;
+                    int renovacionesServidor = 0;
+                    int verificacionesServidor = 0;
                     try
                     {
-                        SesionOperador.IntervaloRenovacionServidor = TimeSpan.Zero;
+                        SesionOperador.IntervaloRenovacionServidor = TimeSpan.FromMinutes(2);
                         SesionOperador.CerradorSesionServidor = t => Interlocked.Increment(ref cierresServidor);
                         RepositorioFalso repo = new RepositorioFalso
                         {
@@ -1217,8 +1226,11 @@ namespace Gym_System.Tests
                         };
                         ServicioAsistencia svc = new ServicioAsistencia(repo, TimeSpan.FromMinutes(5));
 
-                        // a1) Huella (ValidarSinRenovar): el servidor ya no reconoce el token (renovación = false).
-                        SesionOperador.RenovadorSesionServidor = t => false;
+                        // a1) Huella (ValidarSinRenovar) con intervalo de renovación vencido: el servidor ya no reconoce el token (verificación = false) y NUNCA llama a Renovador.
+                        SesionOperador.RenovadorSesionServidor = t => { Interlocked.Increment(ref renovacionesServidor); return true; };
+                        SesionOperador.VerificadorVigenciaSesionServidor = t => { Interlocked.Increment(ref verificacionesServidor); return false; };
+                        DateTime relojVencidoIntervalo = reloj.AddMinutes(5);
+                        SesionOperador.ConfigurarRelojUtc(() => relojVencidoIntervalo);
                         OperadorAutenticado opServidor = new OperadorAutenticado(2L, "recep.mem", "Recepcion Memoria", RolOperador.Recepcion, reloj, false, new byte[32]);
                         using (SesionOperador.UsarContextoTemporal(opServidor, reloj))
                         {
@@ -1226,6 +1238,8 @@ namespace Gym_System.Tests
                             try { svc.RegistrarPorHuella(10); } catch (AutorizacionException ex) { msg = ex.Message; }
                             if (msg != SesionOperador.MotivoFinServidor) throw new Exception("La huella no lanzó AutorizacionException con el motivo del servidor: " + (msg ?? "(sin excepción)"));
                             if (repo.Llamadas != 0) throw new Exception("La asistencia se registró pese a que el servidor rechazó la sesión.");
+                            if (renovacionesServidor != 0) throw new Exception("ValidarSinRenovar invocó RenovadorSesionServidor (" + renovacionesServidor + ").");
+                            if (verificacionesServidor != 1) throw new Exception("ValidarSinRenovar no invocó VerificadorVigenciaSesionServidor con intervalo vencido (" + verificacionesServidor + ").");
                             if (SesionOperador.Actual != null) throw new Exception("La sesión quedó abierta tras el rechazo del servidor (huella).");
                             if (SesionOperador.UltimoMotivoCierre != SesionOperador.MotivoFinServidor) throw new Exception("UltimoMotivoCierre no conservó MotivoFinServidor tras huella.");
                             if (cierresServidor != 1) throw new Exception("No se intentó cerrar la sesión en el servidor (" + cierresServidor + ").");
@@ -1234,6 +1248,7 @@ namespace Gym_System.Tests
                         }
 
                         // a2) Manual (Exigir): el servidor ya no reconoce el token (renovación = false) -> bloquea y no ejecuta.
+                        SesionOperador.RenovadorSesionServidor = t => { Interlocked.Increment(ref renovacionesServidor); return false; };
                         OperadorAutenticado opServidorManual = new OperadorAutenticado(2L, "recep.mem", "Recepcion Memoria", RolOperador.Recepcion, reloj, false, new byte[32]);
                         using (SesionOperador.UsarContextoTemporal(opServidorManual, reloj))
                         {
@@ -1246,40 +1261,43 @@ namespace Gym_System.Tests
                             if (cierresServidor != 2) throw new Exception("Exigir no intentó cerrar la sesión en el servidor (" + cierresServidor + ").");
                         }
 
-                        // b) Fallo transitorio de la renovación (SQL caído o tiempo agotado): no invalida la sesión y la lectura se registra.
-                        SesionOperador.RenovadorSesionServidor = t => { throw new InvalidOperationException("SQL caído"); };
+                        // b) Fallo transitorio de la verificación sin renovar (SQL caído o tiempo agotado): no invalida la sesión y la lectura se registra sin renovar.
+                        int renovacionesAntesTrans = renovacionesServidor;
+                        SesionOperador.VerificadorVigenciaSesionServidor = t => { Interlocked.Increment(ref verificacionesServidor); throw new InvalidOperationException("SQL caído"); };
                         OperadorAutenticado opTransitorio = new OperadorAutenticado(2L, "recep.mem", "Recepcion Memoria", RolOperador.Recepcion, reloj, false, new byte[32]);
                         using (SesionOperador.UsarContextoTemporal(opTransitorio, reloj))
                         {
                             ResultadoAcceso r = svc.RegistrarPorHuella(10);
                             if (repo.Llamadas != 1 || !r.AsistenciaRegistrada || SesionOperador.Actual == null)
-                                throw new Exception("Un fallo transitorio de la renovación bloqueó la lectura de huella.");
+                                throw new Exception("Un fallo transitorio de la verificación bloqueó la lectura de huella.");
+                            if (renovacionesServidor != renovacionesAntesTrans)
+                                throw new Exception("RegistrarPorHuella llamó a RenovadorSesionServidor ante fallo transitorio.");
                         }
 
-                        // c) Renovación aceptada: la huella se registra sin mover UltimaActividadUtc (#64); la manual sí la renueva.
-                        SesionOperador.RenovadorSesionServidor = t => true;
+                        // c) Verificación aceptada con intervalo vencido: la huella NO llama a Renovador ni mueve UltimaActividadUtc (#64); la manual posterior SÍ llama a Renovador y actualiza UltimaActividadUtc.
+                        int renovacionesAntesVigente = renovacionesServidor;
+                        int verificacionesAntesVigente = verificacionesServidor;
+                        SesionOperador.RenovadorSesionServidor = t => { Interlocked.Increment(ref renovacionesServidor); return true; };
+                        SesionOperador.VerificadorVigenciaSesionServidor = t => { Interlocked.Increment(ref verificacionesServidor); return true; };
                         OperadorAutenticado opVigente = new OperadorAutenticado(2L, "recep.mem", "Recepcion Memoria", RolOperador.Recepcion, reloj, false, new byte[32]);
-                        DateTime relojDespues = reloj.AddMinutes(5);
-                        SesionOperador.ConfigurarRelojUtc(() => relojDespues);
-                        try
+                        using (SesionOperador.UsarContextoTemporal(opVigente, reloj))
                         {
-                            using (SesionOperador.UsarContextoTemporal(opVigente, reloj))
-                            {
-                                svc.RegistrarPorHuella(11);
-                                if (repo.Llamadas != 2 || SesionOperador.Actual == null) throw new Exception("Con la renovación aceptada la lectura no se registró.");
-                                if (SesionOperador.UltimaActividadUtc != reloj) throw new Exception("RegistrarPorHuella renovó UltimaActividadUtc (" + SesionOperador.UltimaActividadUtc + " != " + reloj + ").");
-                                svc.RegistrarManual(11, "Lector sin respuesta");
-                                if (repo.Llamadas != 3 || SesionOperador.UltimaActividadUtc != relojDespues) throw new Exception("RegistrarManual no renovó UltimaActividadUtc.");
-                            }
-                        }
-                        finally
-                        {
-                            SesionOperador.ConfigurarRelojUtc(() => reloj);
+                            svc.RegistrarPorHuella(11);
+                            if (repo.Llamadas != 2 || SesionOperador.Actual == null) throw new Exception("Con la verificación aceptada la lectura no se registró.");
+                            if (verificacionesServidor != verificacionesAntesVigente + 1) throw new Exception("La huella no consultó VerificadorVigenciaSesionServidor tras vencer el intervalo.");
+                            if (renovacionesServidor != renovacionesAntesVigente) throw new Exception("La huella renovó en el servidor al vencer el intervalo de renovación.");
+                            if (SesionOperador.UltimaActividadUtc != reloj) throw new Exception("RegistrarPorHuella renovó UltimaActividadUtc (" + SesionOperador.UltimaActividadUtc + " != " + reloj + ").");
+
+                            svc.RegistrarManual(11, "Lector sin respuesta");
+                            if (repo.Llamadas != 3 || SesionOperador.UltimaActividadUtc != relojVencidoIntervalo) throw new Exception("RegistrarManual no renovó UltimaActividadUtc.");
+                            if (renovacionesServidor != renovacionesAntesVigente + 1) throw new Exception("RegistrarManual posterior a una huella no renovó en el servidor (la huella no debe retrasar la renovación real).");
                         }
                     }
                     finally
                     {
+                        SesionOperador.ConfigurarRelojUtc(() => reloj);
                         SesionOperador.RenovadorSesionServidor = renovadorPrevio;
+                        SesionOperador.VerificadorVigenciaSesionServidor = verificadorPrevio;
                         SesionOperador.CerradorSesionServidor = cerradorPrevio;
                         SesionOperador.IntervaloRenovacionServidor = intervaloPrevio;
                     }
@@ -2455,19 +2473,22 @@ namespace Gym_System.Tests
                     if (ContarAsistencias(adminCs, id) != 0) throw new Exception("Se registró asistencia sin sesión.");
                 });
 
-                Ejecutar(resultados, "SQL (#68 punto 2): una huella autorizada a los 9:59 que espera un bloqueo SQL no registra si la sesión se cierra, vence por inactividad o se revoca en el servidor; si sigue vigente registra sin deslizar ExpiraUtc", () =>
+                Ejecutar(resultados, "SQL (#68 punto 2 + #47 Bloqueante 3): huella a 9:59 bloqueada no registra si la sesión se cierra, caduca o se revoca en SQL; con intervalo de renovación vencido la huella NUNCA desliza ExpiraUtc ni UltimaActividadUtc, detecta revocación sin renovar y la manual sí renueva", () =>
                 {
                     DateTime relojControl = relojUtc;
                     TimeSpan intervaloPrev = SesionOperador.IntervaloRenovacionServidor;
                     Action<byte[]> cerradorPrev = SesionOperador.CerradorSesionServidor;
                     Func<byte[], bool> renovadorPrev = SesionOperador.RenovadorSesionServidor;
+                    Func<byte[], bool> verificadorPrev = SesionOperador.VerificadorVigenciaSesionServidor;
                     long idOp68 = 0L;
+                    int renovacionesSql = 0;
                     try
                     {
                         SesionOperador.ConfigurarRelojUtc(() => relojControl);
                         SesionOperador.IntervaloRenovacionServidor = TimeSpan.FromMinutes(10);
                         SesionOperador.CerradorSesionServidor = t => operadoresSql.CerrarSesionServidor(t);
-                        SesionOperador.RenovadorSesionServidor = t => operadoresSql.RenovarSesionServidor(t);
+                        SesionOperador.RenovadorSesionServidor = t => { Interlocked.Increment(ref renovacionesSql); return operadoresSql.RenovarSesionServidor(t); };
+                        SesionOperador.VerificadorVigenciaSesionServidor = t => operadoresSql.ConsultarVigenciaSesionServidor(t);
 
                         Ejecutar(adminCs, @"
                             DECLARE @Hoy DATE = CAST(SYSDATETIME() AS DATE);
@@ -2475,13 +2496,15 @@ namespace Gym_System.Tests
                             INSERT INTO dbo.Miembros (nombre, estado, fechaRegistro, fechaInicio, fechaFin, idMembresia) VALUES
                                 (N'Socio Carrera 68 Cierre', N'Activo', '2026-01-01', DATEADD(DAY, -10, @Hoy), DATEADD(DAY, 20, @Hoy), @Plan),
                                 (N'Socio Carrera 68 Inactividad', N'Activo', '2026-01-01', DATEADD(DAY, -10, @Hoy), DATEADD(DAY, 20, @Hoy), @Plan),
-                                (N'Socio Carrera 68 Revocacion', N'Activo', '2026-01-01', DATEADD(DAY, -10, @Hoy), DATEADD(DAY, 20, @Hoy), @Plan);
+                                (N'Socio Carrera 68 Revocacion', N'Activo', '2026-01-01', DATEADD(DAY, -10, @Hoy), DATEADD(DAY, 20, @Hoy), @Plan),
+                                (N'Socio Carrera 68 ManualRen', N'Activo', '2026-01-01', DATEADD(DAY, -10, @Hoy), DATEADD(DAY, 20, @Hoy), @Plan);
                             INSERT INTO dbo.Operadores (usuario, nombreCompleto, rol, claveHash, claveSal)
                             VALUES (N'recep.carrera68', N'Recepcion Carrera 68', N'recepcion', N'HASH_CARRERA68', N'SAL_CARRERA68');");
 
                         long idCierre = IdSocio(adminCs, "Socio Carrera 68 Cierre");
                         long idInact = IdSocio(adminCs, "Socio Carrera 68 Inactividad");
                         long idRevoc = IdSocio(adminCs, "Socio Carrera 68 Revocacion");
+                        long idManualRen = IdSocio(adminCs, "Socio Carrera 68 ManualRen");
                         idOp68 = Escalar(adminCs, "SELECT id FROM dbo.Operadores WHERE usuario = N'recep.carrera68';");
 
                         Autorizacion.ConfigurarValidadorOperador(id =>
@@ -2564,19 +2587,30 @@ namespace Gym_System.Tests
                             }
                         };
 
-                        // 1) Cierre local (simula MonitorInactividad a los 10:00) mientras espera el bloqueo SQL.
+                        // 1) Cierre local (simula MonitorInactividad a los 10:00) mientras espera el bloqueo sobre dbo.Miembros.
                         byte[] tok68a = operadoresSql.AbrirSesionServidor("recep.sql.asis", "HASH_RECEP_ASIS");
+                        string hash68aHex;
+                        using (SHA256 sha = SHA256.Create()) hash68aHex = "0x" + BitConverter.ToString(sha.ComputeHash(tok68a)).Replace("-", "");
                         OperadorAutenticado op68a = new OperadorAutenticado(recepcionOperadorId, "recep.sql.asis", "Recepcion SQL Asistencia", RolOperador.Recepcion, relojUtc, false, tok68a);
+                        Task cerrarAsincrono = null;
                         Tuple<AutorizacionException, bool> r1 = ejecutarCarreraBloqueo(idCierre, op68a, () =>
                         {
                             relojControl = relojUtc.AddMinutes(10);
-                            SesionOperador.Cerrar();
+                            cerrarAsincrono = Task.Run(() => SesionOperador.Cerrar());
+                            DateTime limC = DateTime.UtcNow.AddSeconds(5);
+                            while (DateTime.UtcNow < limC && SesionOperador.Actual != null) Thread.Sleep(10);
+                            if (SesionOperador.Actual != null) throw new Exception("Caso 1: SesionOperador.Cerrar no marcó la sesión local como cerrada.");
                         });
+                        if (cerrarAsincrono == null || !cerrarAsincrono.Wait(TimeSpan.FromSeconds(10))) throw new Exception("Caso 1: Cerrar() no finalizó tras liberar el bloqueo.");
                         if (r1.Item1 == null || !r1.Item2) throw new Exception("Caso 1 (cierre local): no lanzó AutorizacionException o la sesión siguió abierta.");
                         if (ContarAsistencias(adminCs, idCierre) != 0) throw new Exception("Caso 1 (cierre local): se registró asistencia tras cerrarse la sesión.");
+                        if (Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.SesionesOperador WHERE TokenHash = " + hash68aHex + " AND CerradaUtc IS NOT NULL;") != 1)
+                            throw new Exception("Caso 1 (cierre local): la sesión no quedó revocada en dbo.SesionesOperador.");
 
                         // 2) Caducidad por inactividad (el reloj cruza 10:00 antes de que dispare el monitor) mientras espera el bloqueo SQL.
                         byte[] tok68b = operadoresSql.AbrirSesionServidor("recep.sql.asis", "HASH_RECEP_ASIS");
+                        string hash68bHex;
+                        using (SHA256 sha = SHA256.Create()) hash68bHex = "0x" + BitConverter.ToString(sha.ComputeHash(tok68b)).Replace("-", "");
                         OperadorAutenticado op68b = new OperadorAutenticado(recepcionOperadorId, "recep.sql.asis", "Recepcion SQL Asistencia", RolOperador.Recepcion, relojUtc, false, tok68b);
                         Tuple<AutorizacionException, bool> r2 = ejecutarCarreraBloqueo(idInact, op68b, () =>
                         {
@@ -2584,46 +2618,107 @@ namespace Gym_System.Tests
                         });
                         if (r2.Item1 == null || !r2.Item2) throw new Exception("Caso 2 (inactividad sin monitor): no lanzó AutorizacionException o no cerró la sesión local.");
                         if (ContarAsistencias(adminCs, idInact) != 0) throw new Exception("Caso 2 (inactividad sin monitor): se registró asistencia pasada la inactividad.");
+                        if (Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.SesionesOperador WHERE TokenHash = " + hash68bHex + " AND CerradaUtc IS NOT NULL;") != 1)
+                            throw new Exception("Caso 2 (inactividad sin monitor): la revocación en SQL no completó tras revertir la transacción.");
 
-                        // 3) Revocación remota en SQL (restablecimiento de clave desde otro puesto) mientras la sesión local sigue en 9:59.
+                        // 3) Revocación remota en SQL (restablecimiento de clave en curso en otro puesto):
+                        // con orden canónico Operadores -> SesionesOperador -> Miembros, la huella espera al COMMIT del reset y falla con MotivoFinServidor.
                         byte[] tok68c = operadoresSql.AbrirSesionServidor("recep.carrera68", "HASH_CARRERA68");
                         OperadorAutenticado op68c = new OperadorAutenticado(idOp68, "recep.carrera68", "Recepcion Carrera 68", RolOperador.Recepcion, relojUtc, false, tok68c);
-                        Tuple<AutorizacionException, bool> r3 = ejecutarCarreraBloqueo(idRevoc, op68c, () =>
+                        relojControl = relojUtc.AddMinutes(9).AddSeconds(59);
+                        using (SesionOperador.UsarContextoTemporal(op68c, relojUtc))
                         {
                             using (SqlConnection connReset = new SqlConnection(adminCs))
                             {
                                 connReset.Open();
-                                using (SqlCommand cmdR = new SqlCommand("dbo.usp_Operador_RestablecerClave", connReset))
+                                using (SqlTransaction txReset = connReset.BeginTransaction())
                                 {
-                                    cmdR.CommandType = CommandType.StoredProcedure;
-                                    cmdR.Parameters.Add("@TokenSesion", SqlDbType.VarBinary, 32).Value = tokenAdmin;
-                                    cmdR.Parameters.Add("@OperadorId", SqlDbType.BigInt).Value = idOp68;
-                                    cmdR.Parameters.Add("@ClaveHash", SqlDbType.NVarChar, 256).Value = "HASH_CARRERA68_NUEVA";
-                                    cmdR.Parameters.Add("@ClaveSal", SqlDbType.NVarChar, 128).Value = "SAL_CARRERA68_NUEVA";
-                                    cmdR.Parameters.Add("@ClaveIteraciones", SqlDbType.Int).Value = 600000;
-                                    cmdR.Parameters.Add("@ClaveAlgoritmo", SqlDbType.NVarChar, 40).Value = "PBKDF2-SHA256";
-                                    cmdR.Parameters.Add("@RequiereCambioClave", SqlDbType.Bit).Value = false;
-                                    SqlParameter pAct = cmdR.Parameters.Add("@Actualizado", SqlDbType.Bit);
-                                    pAct.Direction = ParameterDirection.Output;
-                                    cmdR.ExecuteNonQuery();
+                                    int resetSpid;
+                                    using (SqlCommand cmdSpid = new SqlCommand("SELECT CAST(@@SPID AS INT);", connReset, txReset))
+                                        resetSpid = Convert.ToInt32(cmdSpid.ExecuteScalar(), CultureInfo.InvariantCulture);
+
+                                    using (SqlCommand cmdR = new SqlCommand("dbo.usp_Operador_RestablecerClave", connReset, txReset))
+                                    {
+                                        cmdR.CommandType = CommandType.StoredProcedure;
+                                        cmdR.Parameters.Add("@TokenSesion", SqlDbType.VarBinary, 32).Value = tokenAdmin;
+                                        cmdR.Parameters.Add("@OperadorId", SqlDbType.BigInt).Value = idOp68;
+                                        cmdR.Parameters.Add("@ClaveHash", SqlDbType.NVarChar, 256).Value = "HASH_CARRERA68_NUEVA";
+                                        cmdR.Parameters.Add("@ClaveSal", SqlDbType.NVarChar, 128).Value = "SAL_CARRERA68_NUEVA";
+                                        cmdR.Parameters.Add("@ClaveIteraciones", SqlDbType.Int).Value = 600000;
+                                        cmdR.Parameters.Add("@ClaveAlgoritmo", SqlDbType.NVarChar, 40).Value = "PBKDF2-SHA256";
+                                        cmdR.Parameters.Add("@RequiereCambioClave", SqlDbType.Bit).Value = false;
+                                        SqlParameter pAct = cmdR.Parameters.Add("@Actualizado", SqlDbType.Bit);
+                                        pAct.Direction = ParameterDirection.Output;
+                                        cmdR.ExecuteNonQuery();
+                                    }
+
+                                    Task<ResultadoAcceso> tareaRev = Task.Run(() => puestoA.RegistrarPorHuella(idRevoc));
+                                    DateTime limRev = DateTime.UtcNow.AddSeconds(10);
+                                    bool esperoReset = false;
+                                    while (DateTime.UtcNow < limRev)
+                                    {
+                                        if (tareaRev.IsCompleted)
+                                        {
+                                            txReset.Rollback();
+                                            Exception early = tareaRev.Exception != null ? tareaRev.Exception.GetBaseException() : null;
+                                            throw new Exception("Caso 3: la huella terminó antes de esperar el restablecimiento: " + (early != null ? early.GetType().Name + ": " + early.Message : "sin excepción"));
+                                        }
+
+                                        if (Escalar(adminCs, "SELECT COUNT_BIG(*) FROM sys.dm_exec_requests WHERE blocking_session_id = " + resetSpid.ToString(CultureInfo.InvariantCulture) + ";") >= 1)
+                                        {
+                                            esperoReset = true;
+                                            break;
+                                        }
+
+                                        Thread.Sleep(25);
+                                    }
+
+                                    if (!esperoReset)
+                                    {
+                                        txReset.Rollback();
+                                        throw new Exception("Caso 3: la huella no esperó el bloqueo sobre dbo.Operadores del restablecimiento.");
+                                    }
+
+                                    txReset.Commit();
+
+                                    AutorizacionException authRev = null;
+                                    try
+                                    {
+                                        if (!tareaRev.Wait(TimeSpan.FromSeconds(15))) throw new Exception("Caso 3: la huella no terminó tras confirmar el reset.");
+                                    }
+                                    catch (AggregateException agg)
+                                    {
+                                        authRev = agg.GetBaseException() as AutorizacionException;
+                                        if (authRev == null) throw;
+                                    }
+
+                                    if (authRev == null || authRev.Message != SesionOperador.MotivoFinServidor || SesionOperador.Actual != null)
+                                        throw new Exception("Caso 3 (revocación remota): se esperaba AutorizacionException con MotivoFinServidor y sesión local cerrada; obtenido=" + (authRev != null ? authRev.Message : "(null)") + ", actual=" + (SesionOperador.Actual == null ? "null" : SesionOperador.Actual.Usuario));
+                                    if (ContarAsistencias(adminCs, idRevoc) != 0) throw new Exception("Caso 3 (revocación remota): se registró asistencia con el token ya revocado.");
                                 }
                             }
-                        });
-                        if (r3.Item1 == null || r3.Item1.Message != SesionOperador.MotivoFinServidor || !r3.Item2)
-                            throw new Exception("Caso 3 (revocación remota): se esperaba AutorizacionException con MotivoFinServidor y sesión local cerrada; obtenido=" + (r3.Item1 != null ? r3.Item1.Message : "(null)") + ", cerrada=" + r3.Item2);
-                        if (ContarAsistencias(adminCs, idRevoc) != 0) throw new Exception("Caso 3 (revocación remota): se registró asistencia con el token ya revocado.");
+                        }
 
-                        // 4) Sesión vigente: RegistrarPorHuella registra y usp_SesionOperador_VerificarVigente(@Renovar=0) no desliza ExpiraUtc ni UltimaActividadUtc.
+                        // 4) Bloqueante 3: con el intervalo de renovación VENCIDO (2 min, reloj en +5 min), la huella NUNCA
+                        //    invoca usp_SesionOperador_Renovar ni desliza ExpiraUtc ni UltimaActividadUtc en SQL.
+                        SesionOperador.IntervaloRenovacionServidor = TimeSpan.FromMinutes(2);
+                        renovacionesSql = 0;
                         byte[] tok68d = operadoresSql.AbrirSesionServidor("recep.sql.asis", "HASH_RECEP_ASIS");
                         string hash68dHex;
                         using (SHA256 sha = SHA256.Create()) hash68dHex = "0x" + BitConverter.ToString(sha.ComputeHash(tok68d)).Replace("-", "");
-                        Ejecutar(adminCs, "UPDATE dbo.SesionesOperador SET ExpiraUtc = DATEADD(MINUTE, 6, SYSUTCDATETIME()) WHERE TokenHash = " + hash68dHex + ";");
+                        Ejecutar(adminCs, "UPDATE dbo.SesionesOperador SET UltimaActividadUtc = DATEADD(MINUTE, -6, SYSUTCDATETIME()), ExpiraUtc = DATEADD(MINUTE, 6, SYSUTCDATETIME()) WHERE TokenHash = " + hash68dHex + ";");
                         DateTime expiraAntes;
+                        DateTime ultActAntes;
                         using (SqlConnection cExp = new SqlConnection(adminCs))
                         {
                             cExp.Open();
-                            using (SqlCommand cmdE = new SqlCommand("SELECT ExpiraUtc FROM dbo.SesionesOperador WHERE TokenHash = " + hash68dHex + ";", cExp))
-                                expiraAntes = (DateTime)cmdE.ExecuteScalar();
+                            using (SqlCommand cmdE = new SqlCommand("SELECT ExpiraUtc, UltimaActividadUtc FROM dbo.SesionesOperador WHERE TokenHash = " + hash68dHex + ";", cExp))
+                            using (SqlDataReader rdE = cmdE.ExecuteReader())
+                            {
+                                rdE.Read();
+                                expiraAntes = rdE.GetDateTime(0);
+                                ultActAntes = rdE.GetDateTime(1);
+                            }
                         }
                         relojControl = relojUtc.AddMinutes(5);
                         OperadorAutenticado op68d = new OperadorAutenticado(recepcionOperadorId, "recep.sql.asis", "Recepcion SQL Asistencia", RolOperador.Recepcion, relojUtc, false, tok68d);
@@ -2631,24 +2726,591 @@ namespace Gym_System.Tests
                         {
                             ResultadoAcceso ok68 = puestoA.RegistrarPorHuella(idRevoc);
                             if (!ok68.AsistenciaRegistrada || SesionOperador.UltimaActividadUtc != relojUtc)
-                                throw new Exception("Caso 4 (vigente): no registró asistencia o alteró UltimaActividadUtc.");
+                                throw new Exception("Caso 4 (intervalo vencido): no registró asistencia o alteró UltimaActividadUtc local.");
+                            if (renovacionesSql != 0)
+                                throw new Exception("Caso 4 (Bloqueante 3): RegistrarPorHuella con intervalo vencido llamó a RenovadorSesionServidor (" + renovacionesSql + ").");
+
+                            DateTime expiraDespues;
+                            DateTime ultActDespues;
+                            using (SqlConnection cExp = new SqlConnection(adminCs))
+                            {
+                                cExp.Open();
+                                using (SqlCommand cmdE = new SqlCommand("SELECT ExpiraUtc, UltimaActividadUtc FROM dbo.SesionesOperador WHERE TokenHash = " + hash68dHex + ";", cExp))
+                                using (SqlDataReader rdE = cmdE.ExecuteReader())
+                                {
+                                    rdE.Read();
+                                    expiraDespues = rdE.GetDateTime(0);
+                                    ultActDespues = rdE.GetDateTime(1);
+                                }
+                            }
+                            if (expiraDespues != expiraAntes || ultActDespues != ultActAntes)
+                                throw new Exception("Caso 4 (Bloqueante 3): huella con intervalo vencido deslizó ExpiraUtc/UltimaActividadUtc en SQL (" + expiraAntes + " -> " + expiraDespues + ").");
+
+                            // 4b) Si se revoca en SQL y vuelve a vencer el intervalo, la siguiente huella detecta la revocación sin renovar.
+                            operadoresSql.CerrarSesionServidor(tok68d);
+                            relojControl = relojUtc.AddMinutes(8);
+                            string msgRevHuella = null;
+                            try { puestoA.RegistrarPorHuella(idManualRen); } catch (AutorizacionException ex) { msgRevHuella = ex.Message; }
+                            if (msgRevHuella != SesionOperador.MotivoFinServidor || SesionOperador.Actual != null || renovacionesSql != 0)
+                                throw new Exception("Caso 4b: huella tras revocación con intervalo vencido falló en detectar revocación sin renovar (" + (msgRevHuella ?? "sin excepción") + ", ren=" + renovacionesSql + ").");
                         }
-                        DateTime expiraDespues;
+
+                        // 4c) Una operación manual posterior con sesión vigente SÍ renueva ExpiraUtc en SQL.
+                        byte[] tok68e = operadoresSql.AbrirSesionServidor("recep.sql.asis", "HASH_RECEP_ASIS");
+                        string hash68eHex;
+                        using (SHA256 sha = SHA256.Create()) hash68eHex = "0x" + BitConverter.ToString(sha.ComputeHash(tok68e)).Replace("-", "");
+                        Ejecutar(adminCs, "UPDATE dbo.SesionesOperador SET UltimaActividadUtc = DATEADD(MINUTE, -6, SYSUTCDATETIME()), ExpiraUtc = DATEADD(MINUTE, 6, SYSUTCDATETIME()) WHERE TokenHash = " + hash68eHex + ";");
+                        DateTime expiraManualAntes;
                         using (SqlConnection cExp = new SqlConnection(adminCs))
                         {
                             cExp.Open();
-                            using (SqlCommand cmdE = new SqlCommand("SELECT ExpiraUtc FROM dbo.SesionesOperador WHERE TokenHash = " + hash68dHex + ";", cExp))
-                                expiraDespues = (DateTime)cmdE.ExecuteScalar();
+                            using (SqlCommand cmdE = new SqlCommand("SELECT ExpiraUtc FROM dbo.SesionesOperador WHERE TokenHash = " + hash68eHex + ";", cExp))
+                                expiraManualAntes = (DateTime)cmdE.ExecuteScalar();
                         }
-                        if (expiraDespues != expiraAntes)
-                            throw new Exception("Caso 4 (vigente): usp_SesionOperador_VerificarVigente(@Renovar=0) deslizó ExpiraUtc en SQL (" + expiraAntes + " -> " + expiraDespues + ").");
-                        operadoresSql.CerrarSesionServidor(tok68d);
+                        relojControl = relojUtc.AddMinutes(5);
+                        OperadorAutenticado op68e = new OperadorAutenticado(recepcionOperadorId, "recep.sql.asis", "Recepcion SQL Asistencia", RolOperador.Recepcion, relojUtc, false, tok68e);
+                        using (SesionOperador.UsarContextoTemporal(op68e, relojUtc))
+                        {
+                            ResultadoAcceso man68 = puestoA.RegistrarManual(idManualRen, "Entrada manual que sí renueva");
+                            if (!man68.AsistenciaRegistrada || renovacionesSql < 1)
+                                throw new Exception("Caso 4c: entrada manual no renovó sesión en servidor.");
+                        }
+                        DateTime expiraManualDespues;
+                        using (SqlConnection cExp = new SqlConnection(adminCs))
+                        {
+                            cExp.Open();
+                            using (SqlCommand cmdE = new SqlCommand("SELECT ExpiraUtc FROM dbo.SesionesOperador WHERE TokenHash = " + hash68eHex + ";", cExp))
+                                expiraManualDespues = (DateTime)cmdE.ExecuteScalar();
+                        }
+                        if (expiraManualDespues <= expiraManualAntes)
+                            throw new Exception("Caso 4c: entrada manual no deslizó ExpiraUtc en SQL.");
+                        operadoresSql.CerrarSesionServidor(tok68e);
                     }
                     finally
                     {
                         SesionOperador.Cerrar();
                         SesionOperador.ConfigurarRelojUtc(() => relojUtc);
                         SesionOperador.IntervaloRenovacionServidor = intervaloPrev;
+                        SesionOperador.CerradorSesionServidor = cerradorPrev;
+                        SesionOperador.RenovadorSesionServidor = renovadorPrev;
+                        SesionOperador.VerificadorVigenciaSesionServidor = verificadorPrev;
+                        Autorizacion.ConfigurarValidadorOperador(id => id == recepcionOperadorId
+                            ? new OperadorResumen(id, "recep.sql.asis", "Recepcion SQL Asistencia", RolOperador.Recepcion, true, false, relojUtc)
+                            : new OperadorResumen(id, "admin.sql.asis", "Admin SQL Asistencia", RolOperador.Admin, true, false, relojUtc));
+                    }
+                });
+
+                Ejecutar(resultados, "SQL (#47 Bloqueante 4): cierre local entre INSERT y validación final revierte sin interbloqueo; cierre concurrente entre comprobación final y COMMIT espera al bloqueo de sesión hasta confirmar", () =>
+                {
+                    Action<byte[]> cerradorPrev = SesionOperador.CerradorSesionServidor;
+                    Func<byte[], bool> verificadorPrev = SesionOperador.VerificadorVigenciaSesionServidor;
+                    try
+                    {
+                        SesionOperador.CerradorSesionServidor = t => operadoresSql.CerrarSesionServidor(t);
+                        SesionOperador.VerificadorVigenciaSesionServidor = t => operadoresSql.ConsultarVigenciaSesionServidor(t);
+
+                        Ejecutar(adminCs, @"
+                            DECLARE @Hoy DATE = CAST(SYSDATETIME() AS DATE);
+                            DECLARE @Plan BIGINT = (SELECT TOP 1 id FROM dbo.Membresias WHERE nombre = N'Plan Mensual Base');
+                            INSERT INTO dbo.Miembros (nombre, estado, fechaRegistro, fechaInicio, fechaFin, idMembresia) VALUES
+                                (N'Socio Carrera Commit A', N'Activo', '2026-01-01', DATEADD(DAY, -10, @Hoy), DATEADD(DAY, 20, @Hoy), @Plan),
+                                (N'Socio Carrera Commit B', N'Activo', '2026-01-01', DATEADD(DAY, -10, @Hoy), DATEADD(DAY, 20, @Hoy), @Plan);");
+                        long idCommitA = IdSocio(adminCs, "Socio Carrera Commit A");
+                        long idCommitB = IdSocio(adminCs, "Socio Carrera Commit B");
+
+                        // 4a) Cierre local justo después del INSERT y ANTES de ConfirmarConSesionContinuaVigente:
+                        //     Cerrar() marca _actual = null y espera en SQL; asistencia detecta cierre, revierte tx sin deadlock y Cerrar() termina revocando.
+                        byte[] tok4a = operadoresSql.AbrirSesionServidor("recep.sql.asis", "HASH_RECEP_ASIS");
+                        string hash4aHex;
+                        using (SHA256 sha = SHA256.Create()) hash4aHex = "0x" + BitConverter.ToString(sha.ComputeHash(tok4a)).Replace("-", "");
+                        OperadorAutenticado op4a = new OperadorAutenticado(recepcionOperadorId, "recep.sql.asis", "Recepcion SQL Asistencia", RolOperador.Recepcion, relojUtc, false, tok4a);
+                        Asistencia_conexion repo4a = CrearRepoRuntime(runtimeCs, impersonarUsuario);
+                        Task tareaCerrar4a = null;
+                        repo4a.AntesDeValidacionFinal = () =>
+                        {
+                            tareaCerrar4a = Task.Run(() => SesionOperador.Cerrar());
+                            DateTime lim = DateTime.UtcNow.AddSeconds(5);
+                            while (DateTime.UtcNow < lim && SesionOperador.Actual != null) Thread.Sleep(10);
+                            if (SesionOperador.Actual != null) throw new Exception("4a: Cerrar() no cerró la sesión local antes de la comprobación final.");
+                        };
+                        ServicioAsistencia svc4a = new ServicioAsistencia(repo4a, TimeSpan.FromMinutes(5));
+                        using (SesionOperador.UsarContextoTemporal(op4a, relojUtc))
+                        {
+                            AssertLanza<AutorizacionException>(() => svc4a.RegistrarPorHuella(idCommitA));
+                        }
+                        if (tareaCerrar4a == null || !tareaCerrar4a.Wait(TimeSpan.FromSeconds(10)))
+                            throw new Exception("4a: Cerrar() quedó bloqueado/interbloqueado tras el rollback de asistencia.");
+                        if (ContarAsistencias(adminCs, idCommitA) != 0)
+                            throw new Exception("4a: se confirmó asistencia pese a cerrarse la sesión antes de confirmar.");
+                        if (Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.SesionesOperador WHERE TokenHash = " + hash4aHex + " AND CerradaUtc IS NOT NULL;") != 1)
+                            throw new Exception("4a: Cerrar() no revocó el token en dbo.SesionesOperador.");
+
+                        // 4b) Cierre concurrente disparado ENTRE la comprobación final y tx.Commit() (dentro de AntesDeConfirmarEnBloqueo):
+                        //     el bloqueo de sesión se mantiene hasta tx.Commit(), por lo que Cerrar() NO puede cerrar la sesión antes del COMMIT
+                        //     (sin el arreglo, Cerrar() pondría Actual=null antes de tx.Commit()), y tras el COMMIT termina sin deadlock.
+                        byte[] tok4b = operadoresSql.AbrirSesionServidor("recep.sql.asis", "HASH_RECEP_ASIS");
+                        string hash4bHex;
+                        using (SHA256 sha = SHA256.Create()) hash4bHex = "0x" + BitConverter.ToString(sha.ComputeHash(tok4b)).Replace("-", "");
+                        OperadorAutenticado op4b = new OperadorAutenticado(recepcionOperadorId, "recep.sql.asis", "Recepcion SQL Asistencia", RolOperador.Recepcion, relojUtc, false, tok4b);
+                        Asistencia_conexion repo4b = CrearRepoRuntime(runtimeCs, impersonarUsuario);
+                        Task tareaCerrar4b = null;
+                        bool cerroAntesDeCommit = false;
+                        bool sesionSeguiaAbiertaAlCommit = false;
+                        repo4b.AntesDeConfirmarEnBloqueo = () =>
+                        {
+                            tareaCerrar4b = Task.Run(() => SesionOperador.Cerrar());
+                            // Dar margen real al hilo de cierre: si _sync estuviera libre, marcaría _actual=null de inmediato.
+                            cerroAntesDeCommit = tareaCerrar4b.Wait(250);
+                            sesionSeguiaAbiertaAlCommit = SesionOperador.Actual != null;
+                        };
+                        ServicioAsistencia svc4b = new ServicioAsistencia(repo4b, TimeSpan.FromMinutes(5));
+                        using (SesionOperador.UsarContextoTemporal(op4b, relojUtc))
+                        {
+                            ResultadoAcceso res4b = svc4b.RegistrarPorHuella(idCommitB);
+                            if (!res4b.AsistenciaRegistrada) throw new Exception("4b: el COMMIT no se completó.");
+                        }
+                        if (cerroAntesDeCommit || !sesionSeguiaAbiertaAlCommit)
+                            throw new Exception("4b: carrera abierta — Cerrar() logró cerrar la sesión entre la comprobación final y tx.Commit() (cerroAntes=" + cerroAntesDeCommit + ", abiertaAlCommit=" + sesionSeguiaAbiertaAlCommit + ").");
+                        if (tareaCerrar4b == null || !tareaCerrar4b.Wait(TimeSpan.FromSeconds(10)))
+                            throw new Exception("4b: Cerrar() no finalizó sin interbloqueo tras completar tx.Commit().");
+                        if (Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.SesionesOperador WHERE TokenHash = " + hash4bHex + " AND CerradaUtc IS NOT NULL;") != 1)
+                            throw new Exception("4b: la sesión no quedó revocada en SQL tras el COMMIT.");
+                    }
+                    finally
+                    {
+                        SesionOperador.Cerrar();
+                        SesionOperador.CerradorSesionServidor = cerradorPrev;
+                        SesionOperador.VerificadorVigenciaSesionServidor = verificadorPrev;
+                    }
+                });
+
+                Ejecutar(resultados, "SQL (#47 Bloqueante 5): orden de bloqueo unificado (Operadores -> SesionesOperador -> Miembros) evita interbloqueo 1205 entre asistencia en vivo y contingencia concurrentes", () =>
+                {
+                    Ejecutar(adminCs, @"
+                        DECLARE @Hoy DATE = CAST(SYSDATETIME() AS DATE);
+                        DECLARE @Plan BIGINT = (SELECT TOP 1 id FROM dbo.Membresias WHERE nombre = N'Plan Mensual Base');
+                        INSERT INTO dbo.Miembros (nombre, estado, fechaRegistro, fechaInicio, fechaFin, idMembresia) VALUES
+                            (N'Socio Orden Bloqueo 47', N'Activo', '2026-01-01', DATEADD(DAY, -10, @Hoy), DATEADD(DAY, 20, @Hoy), @Plan),
+                            (N'Socio Concurrente 1205', N'Activo', '2026-01-01', DATEADD(DAY, -10, @Hoy), DATEADD(DAY, 20, @Hoy), @Plan);");
+                    long idOrden = IdSocio(adminCs, "Socio Orden Bloqueo 47");
+                    long idConc = IdSocio(adminCs, "Socio Concurrente 1205");
+
+                    byte[] tokAdminConc = operadoresSql.AbrirSesionServidor("admin.sql.asis", "HASH_ASIS_TEST");
+                    OperadorAutenticado opAdminConc = new OperadorAutenticado(adminOperadorId, "admin.sql.asis", "Admin SQL Asistencia", RolOperador.Admin, relojUtc, false, tokAdminConc);
+                    string zonaId = ZonaDelServidor(adminCs).Id;
+
+                    try
+                    {
+                        // 5a) Comprobación determinista del orden: mientras otro hilo retiene dbo.Operadores, asistencia en vivo
+                        //     se bloquea en dbo.Operadores SIN haber bloqueado todavía dbo.Miembros (NOWAIT sobre Miembros pasa).
+                        using (SesionOperador.UsarContextoTemporal(opAdminConc, relojUtc))
+                        {
+                            using (SqlConnection connHold = new SqlConnection(adminCs))
+                            {
+                                connHold.Open();
+                                using (SqlTransaction txHold = connHold.BeginTransaction())
+                                {
+                                    int holdSpid;
+                                    using (SqlCommand cmdHold = new SqlCommand("UPDATE dbo.Operadores SET fechaActualizacionUtc = fechaActualizacionUtc WHERE id = @Id; SELECT CAST(@@SPID AS INT);", connHold, txHold))
+                                    {
+                                        cmdHold.Parameters.Add("@Id", SqlDbType.BigInt).Value = adminOperadorId;
+                                        holdSpid = Convert.ToInt32(cmdHold.ExecuteScalar(), CultureInfo.InvariantCulture);
+                                    }
+
+                                    Task<ResultadoAcceso> tareaVivo = Task.Run(() => puestoA.RegistrarPorHuella(idOrden));
+                                    DateTime lim = DateTime.UtcNow.AddSeconds(10);
+                                    bool bloqueadaEnOp = false;
+                                    while (DateTime.UtcNow < lim)
+                                    {
+                                        if (tareaVivo.IsCompleted)
+                                        {
+                                            txHold.Rollback();
+                                            throw new Exception("5a: la asistencia en vivo no esperó el bloqueo de dbo.Operadores.");
+                                        }
+                                        if (Escalar(adminCs, "SELECT COUNT_BIG(*) FROM sys.dm_exec_requests WHERE blocking_session_id = " + holdSpid.ToString(CultureInfo.InvariantCulture) + ";") >= 1)
+                                        {
+                                            bloqueadaEnOp = true;
+                                            break;
+                                        }
+                                        Thread.Sleep(25);
+                                    }
+                                    if (!bloqueadaEnOp)
+                                    {
+                                        txHold.Rollback();
+                                        throw new Exception("5a: no se observó la espera sobre dbo.Operadores.");
+                                    }
+
+                                    // Si vivo hubiera bloqueado Miembros antes que Operadores, NOWAIT lanzaría SQL 1222.
+                                    using (SqlConnection connNowait = new SqlConnection(adminCs))
+                                    {
+                                        connNowait.Open();
+                                        using (SqlCommand cmdNw = new SqlCommand("SELECT id FROM dbo.Miembros WITH (UPDLOCK, ROWLOCK, NOWAIT) WHERE id = @Id;", connNowait))
+                                        {
+                                            cmdNw.Parameters.Add("@Id", SqlDbType.BigInt).Value = idOrden;
+                                            object val = cmdNw.ExecuteScalar();
+                                            if (val == null || val == DBNull.Value) throw new Exception("5a: socio no encontrado con NOWAIT.");
+                                        }
+                                    }
+
+                                    txHold.Rollback();
+                                    if (!tareaVivo.Wait(TimeSpan.FromSeconds(15))) throw new Exception("5a: la lectura no completó tras soltar Operadores.");
+                                }
+                            }
+                        }
+
+                        // 5b) Carrera concurrente (15 rondas sincronizadas con Barrier) entre asistencia en vivo (Core) y
+                        //     dbo.usp_Asistencia_RegistrarContingencia directa en SQL (y también RegistrarCargaContingencia en Core)
+                        //     sobre el MISMO operador admin y el MISMO socio -> 0 interbloqueos 1205.
+                        int interbloqueosCore = 0;
+                        int errores1205Sql = 0;
+                        Asistencia_conexion repoConc = CrearRepoRuntime(runtimeCs, impersonarUsuario);
+                        repoConc.AlDetectarInterbloqueo = ex => Interlocked.Increment(ref interbloqueosCore);
+                        ServicioAsistencia svcLiveConc = new ServicioAsistencia(repoConc, TimeSpan.FromMinutes(1));
+                        Asistencia_conexion repoContConc = CrearRepoRuntime(runtimeCs, impersonarUsuario);
+                        repoContConc.AlDetectarInterbloqueo = ex => Interlocked.Increment(ref interbloqueosCore);
+                        ServicioAsistencia svcContConc = new ServicioAsistencia(repoContConc, TimeSpan.FromMinutes(1), ZonaDelServidor(adminCs));
+
+                        using (SesionOperador.UsarContextoTemporal(opAdminConc, relojUtc))
+                        {
+                            for (int ronda = 0; ronda < 15; ronda++)
+                            {
+                                int rIdx = ronda;
+                                using (Barrier barrera = new Barrier(2))
+                                {
+                                    Exception errA = null;
+                                    Exception errB = null;
+                                    Task tLive = Task.Run(() =>
+                                    {
+                                        barrera.SignalAndWait();
+                                        try
+                                        {
+                                            if ((rIdx % 2) == 0)
+                                                svcLiveConc.RegistrarManual(idConc, "Prueba concurrencia 1205 ronda " + rIdx);
+                                            else
+                                                svcLiveConc.RegistrarPorHuella(idConc);
+                                        }
+                                        catch (Exception ex) { errA = ex; }
+                                    });
+                                    Task tCont = Task.Run(() =>
+                                    {
+                                        barrera.SignalAndWait();
+                                        try
+                                        {
+                                            if (rIdx < 10)
+                                            {
+                                                using (SqlConnection cCont = new SqlConnection(adminCs))
+                                                {
+                                                    cCont.Open();
+                                                    using (SqlCommand cmdC = new SqlCommand(@"
+                                                        DECLARE @aid BIGINT, @ya BIT, @fhe DATETIME2(3), @fhr DATETIME2(3);
+                                                        DECLARE @ahora DATETIME2(3) = SYSUTCDATETIME();
+                                                        DECLARE @fU DATETIME2(3) = DATEADD(MINUTE, @MinAtras, @ahora);
+                                                        DECLARE @iU DATETIME2(3) = DATEADD(MINUTE, -15, @fU);
+                                                        DECLARE @fin DATETIME2(3) = DATEADD(MINUTE, 15, @fU);
+                                                        EXEC dbo.usp_Asistencia_RegistrarContingencia
+                                                            @TokenSesion = @Tok, @IdMiembro = @IdM, @FechaUtc = @fU, @InicioUtc = @iU, @FinUtc = @fin,
+                                                            @ZonaHorariaPuesto = @Zona, @VentanaSegundos = 60, @Motivo = @Mot,
+                                                            @NombreSocio = N'Socio Concurrente 1205', @Decision = N'Admitir', @RequiereRevision = 0,
+                                                            @AsistenciaId = @aid OUTPUT, @YaRegistrada = @ya OUTPUT, @FechaHoraExistente = @fhe OUTPUT, @FechaHoraRegistrada = @fhr OUTPUT;", cCont))
+                                                    {
+                                                        cmdC.Parameters.Add("@Tok", SqlDbType.VarBinary, 32).Value = tokAdminConc;
+                                                        cmdC.Parameters.Add("@IdM", SqlDbType.BigInt).Value = idConc;
+                                                        cmdC.Parameters.Add("@MinAtras", SqlDbType.Int).Value = -60 - (rIdx * 20);
+                                                        cmdC.Parameters.Add("@Zona", SqlDbType.NVarChar, 128).Value = zonaId;
+                                                        cmdC.Parameters.Add("@Mot", SqlDbType.NVarChar, 300).Value = "Hoja concurrencia 1205 ronda " + rIdx;
+                                                        cmdC.ExecuteNonQuery();
+                                                    }
+                                                }
+                                            }
+                                            else
+                                            {
+                                                DateTime baseLocal = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow.AddMinutes(-60 - (rIdx * 20)), ZonaDelServidor(adminCs));
+                                                svcContConc.RegistrarCargaContingencia(
+                                                    idConc,
+                                                    baseLocal,
+                                                    baseLocal.AddMinutes(-15),
+                                                    baseLocal.AddMinutes(15),
+                                                    "Hoja Core concurrencia 1205 ronda " + rIdx);
+                                            }
+                                        }
+                                        catch (SqlException ex) when (ex.Number == 1205)
+                                        {
+                                            Interlocked.Increment(ref errores1205Sql);
+                                            errB = ex;
+                                        }
+                                        catch (Exception ex) { errB = ex; }
+                                    });
+                                    Task.WaitAll(tLive, tCont);
+                                    if (errA != null) throw new Exception("5b ronda " + rIdx + " (vivo): " + errA.GetType().Name + ": " + errA.Message);
+                                    if (errB != null) throw new Exception("5b ronda " + rIdx + " (contingencia): " + errB.GetType().Name + ": " + errB.Message);
+                                }
+                            }
+                        }
+
+                        if (interbloqueosCore != 0 || errores1205Sql != 0)
+                            throw new Exception("Se detectaron interbloqueos 1205 (core=" + interbloqueosCore + ", sql=" + errores1205Sql + ").");
+                    }
+                    finally
+                    {
+                        operadoresSql.CerrarSesionServidor(tokAdminConc);
+                    }
+                });
+
+                Ejecutar(resultados, "SQL (#47 Bloqueante 2 + Menor 4): cobros (RegistrarPagoIdempotente y RegistrarPagoHistorial) revalidan la sesión dentro de la transacción y rechazan tras revocación o cierre local; reimpresión con OperadorNombreHistorico NULL resuelve nombre completo", () =>
+                {
+                    Action<byte[]> cerradorPrev = SesionOperador.CerradorSesionServidor;
+                    Func<byte[], bool> renovadorPrev = SesionOperador.RenovadorSesionServidor;
+                    try
+                    {
+                        SesionOperador.CerradorSesionServidor = t => operadoresSql.CerrarSesionServidor(t);
+                        SesionOperador.RenovadorSesionServidor = t => operadoresSql.RenovarSesionServidor(t);
+
+                        Ejecutar(adminCs, @"
+                            DECLARE @Hoy DATE = CAST(SYSDATETIME() AS DATE);
+                            DECLARE @Plan BIGINT = (SELECT TOP 1 id FROM dbo.Membresias WHERE nombre = N'Plan Mensual Base');
+                            INSERT INTO dbo.Miembros (nombre, estado, fechaRegistro, fechaInicio, fechaFin, idMembresia) VALUES
+                                (N'Socio Cobro Revoc 47', N'Activo', '2026-01-01', DATEADD(DAY, -31, @Hoy), DATEADD(DAY, -1, @Hoy), @Plan),
+                                (N'Socio Cobro Cierre 47', N'Activo', '2026-01-01', DATEADD(DAY, -31, @Hoy), DATEADD(DAY, -1, @Hoy), @Plan),
+                                (N'Socio Cobro Hist 47', N'Activo', '2026-01-01', DATEADD(DAY, -31, @Hoy), DATEADD(DAY, -1, @Hoy), @Plan);
+                            INSERT INTO dbo.Operadores (usuario, nombreCompleto, rol, claveHash, claveSal) VALUES
+                                (N'recep.pago47a', N'Recepcion Pago 47A', N'recepcion', N'HASH_PAGO47A', N'SAL_PAGO47A'),
+                                (N'recep.pago47b', N'Recepcion Pago 47B', N'recepcion', N'HASH_PAGO47B', N'SAL_PAGO47B');");
+
+                        long idPlanBase = Escalar(adminCs, "SELECT TOP 1 id FROM dbo.Membresias WHERE nombre = N'Plan Mensual Base';");
+                        long idSocioPagoA = IdSocio(adminCs, "Socio Cobro Revoc 47");
+                        long idSocioPagoB = IdSocio(adminCs, "Socio Cobro Cierre 47");
+                        long idSocioPagoH = IdSocio(adminCs, "Socio Cobro Hist 47");
+                        long idOpPagoA = Escalar(adminCs, "SELECT id FROM dbo.Operadores WHERE usuario = N'recep.pago47a';");
+                        long idOpPagoB = Escalar(adminCs, "SELECT id FROM dbo.Operadores WHERE usuario = N'recep.pago47b';");
+
+                        Autorizacion.ConfigurarValidadorOperador(id =>
+                        {
+                            if (id == idOpPagoA) return new OperadorResumen(id, "recep.pago47a", "Recepcion Pago 47A", RolOperador.Recepcion, true, false, relojUtc);
+                            if (id == idOpPagoB) return new OperadorResumen(id, "recep.pago47b", "Recepcion Pago 47B", RolOperador.Recepcion, true, false, relojUtc);
+                            if (id == recepcionOperadorId) return new OperadorResumen(id, "recep.sql.asis", "Recepcion SQL Asistencia", RolOperador.Recepcion, true, false, relojUtc);
+                            return new OperadorResumen(id, "admin.sql.asis", "Admin SQL Asistencia", RolOperador.Admin, true, false, relojUtc);
+                        });
+
+                        Miembro_Conexion caja = new Miembro_Conexion(adminCs);
+                        DateTime fechaPago = DateTime.Today;
+
+                        // 2a) RegistrarPagoIdempotente frente a restablecimiento remoto en curso: espera a Operadores,
+                        //     tras el COMMIT del reset recibe 50097 -> AutorizacionException, 0 pagos, vigencia intacta.
+                        byte[] tokPagoA = operadoresSql.AbrirSesionServidor("recep.pago47a", "HASH_PAGO47A");
+                        OperadorAutenticado opPagoA = new OperadorAutenticado(idOpPagoA, "recep.pago47a", "Recepcion Pago 47A", RolOperador.Recepcion, relojUtc, false, tokPagoA);
+                        using (SesionOperador.UsarContextoTemporal(opPagoA, relojUtc))
+                        {
+                            ResumenCobro resumenA = caja.PrepararResumenCobro(idSocioPagoA, idPlanBase, fechaPago);
+                            SolicitudCobro solA = SolicitudCobro.CrearConfirmada(resumenA, "Efectivo", CobroReferencia.GenerarNueva());
+
+                            using (SqlConnection connReset = new SqlConnection(adminCs))
+                            {
+                                connReset.Open();
+                                using (SqlTransaction txReset = connReset.BeginTransaction())
+                                {
+                                    int resetSpid;
+                                    using (SqlCommand cmdSpid = new SqlCommand("SELECT CAST(@@SPID AS INT);", connReset, txReset))
+                                        resetSpid = Convert.ToInt32(cmdSpid.ExecuteScalar(), CultureInfo.InvariantCulture);
+
+                                    using (SqlCommand cmdR = new SqlCommand("dbo.usp_Operador_RestablecerClave", connReset, txReset))
+                                    {
+                                        cmdR.CommandType = CommandType.StoredProcedure;
+                                        cmdR.Parameters.Add("@TokenSesion", SqlDbType.VarBinary, 32).Value = tokenAdmin;
+                                        cmdR.Parameters.Add("@OperadorId", SqlDbType.BigInt).Value = idOpPagoA;
+                                        cmdR.Parameters.Add("@ClaveHash", SqlDbType.NVarChar, 256).Value = "HASH_PAGO47A_NUEVA";
+                                        cmdR.Parameters.Add("@ClaveSal", SqlDbType.NVarChar, 128).Value = "SAL_PAGO47A_NUEVA";
+                                        cmdR.Parameters.Add("@ClaveIteraciones", SqlDbType.Int).Value = 600000;
+                                        cmdR.Parameters.Add("@ClaveAlgoritmo", SqlDbType.NVarChar, 40).Value = "PBKDF2-SHA256";
+                                        cmdR.Parameters.Add("@RequiereCambioClave", SqlDbType.Bit).Value = false;
+                                        SqlParameter pAct = cmdR.Parameters.Add("@Actualizado", SqlDbType.Bit);
+                                        pAct.Direction = ParameterDirection.Output;
+                                        cmdR.ExecuteNonQuery();
+                                    }
+
+                                    Task<ResultadoRegistroPago> tareaPago = Task.Run(() => caja.RegistrarPagoIdempotente(solA));
+                                    DateTime lim = DateTime.UtcNow.AddSeconds(10);
+                                    bool espero = false;
+                                    while (DateTime.UtcNow < lim)
+                                    {
+                                        if (tareaPago.IsCompleted)
+                                        {
+                                            txReset.Rollback();
+                                            Exception early = tareaPago.Exception != null ? tareaPago.Exception.GetBaseException() : null;
+                                            throw new Exception("2a: RegistrarPagoIdempotente terminó sin esperar el bloqueo sobre dbo.Operadores: " + (early != null ? early.GetType().Name + ": " + early.Message : "confirmó el cobro"));
+                                        }
+                                        if (Escalar(adminCs, "SELECT COUNT_BIG(*) FROM sys.dm_exec_requests WHERE blocking_session_id = " + resetSpid.ToString(CultureInfo.InvariantCulture) + ";") >= 1)
+                                        {
+                                            espero = true;
+                                            break;
+                                        }
+                                        Thread.Sleep(25);
+                                    }
+                                    if (!espero)
+                                    {
+                                        txReset.Rollback();
+                                        throw new Exception("2a: no se observó a RegistrarPagoIdempotente esperando el restablecimiento.");
+                                    }
+
+                                    txReset.Commit();
+                                    AutorizacionException authPago = null;
+                                    try
+                                    {
+                                        if (!tareaPago.Wait(TimeSpan.FromSeconds(15))) throw new Exception("2a: el cobro no finalizó tras el reset.");
+                                    }
+                                    catch (AggregateException agg)
+                                    {
+                                        authPago = agg.GetBaseException() as AutorizacionException;
+                                        if (authPago == null) throw;
+                                    }
+
+                                    if (authPago == null || authPago.Message != SesionOperador.MotivoFinServidor || SesionOperador.Actual != null)
+                                        throw new Exception("2a: el cobro no fue rechazado con MotivoFinServidor tras revocación.");
+                                }
+                            }
+                        }
+                        if (Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.Pagos WHERE IdMiembro = " + idSocioPagoA.ToString(CultureInfo.InvariantCulture) + ";") != 0)
+                            throw new Exception("2a: se registró un pago tras revocarse la sesión.");
+
+                        // 2b) RegistrarPagoIdempotente frente a cierre local mientras espera dbo.Miembros -> rollback, 0 pagos, sin deadlock.
+                        byte[] tokPagoB = operadoresSql.AbrirSesionServidor("recep.sql.asis", "HASH_RECEP_ASIS");
+                        OperadorAutenticado opPagoB = new OperadorAutenticado(recepcionOperadorId, "recep.sql.asis", "Recepcion SQL Asistencia", RolOperador.Recepcion, relojUtc, false, tokPagoB);
+                        using (SesionOperador.UsarContextoTemporal(opPagoB, relojUtc))
+                        {
+                            ResumenCobro resumenB = caja.PrepararResumenCobro(idSocioPagoB, idPlanBase, fechaPago);
+                            SolicitudCobro solB = SolicitudCobro.CrearConfirmada(resumenB, "Efectivo", CobroReferencia.GenerarNueva());
+                            using (SqlConnection connLockM = new SqlConnection(adminCs))
+                            {
+                                connLockM.Open();
+                                using (SqlTransaction txLockM = connLockM.BeginTransaction())
+                                {
+                                    int spidM;
+                                    using (SqlCommand cmdLm = new SqlCommand("UPDATE dbo.Miembros SET telefono = telefono WHERE id = @Id; SELECT CAST(@@SPID AS INT);", connLockM, txLockM))
+                                    {
+                                        cmdLm.Parameters.Add("@Id", SqlDbType.BigInt).Value = idSocioPagoB;
+                                        spidM = Convert.ToInt32(cmdLm.ExecuteScalar(), CultureInfo.InvariantCulture);
+                                    }
+
+                                    Task<ResultadoRegistroPago> tareaPagoB = Task.Run(() => caja.RegistrarPagoIdempotente(solB));
+                                    DateTime lim = DateTime.UtcNow.AddSeconds(10);
+                                    bool bloqM = false;
+                                    while (DateTime.UtcNow < lim)
+                                    {
+                                        if (tareaPagoB.IsCompleted)
+                                        {
+                                            txLockM.Rollback();
+                                            throw new Exception("2b: el cobro terminó antes de esperar dbo.Miembros.");
+                                        }
+                                        if (Escalar(adminCs, "SELECT COUNT_BIG(*) FROM sys.dm_exec_requests WHERE blocking_session_id = " + spidM.ToString(CultureInfo.InvariantCulture) + ";") >= 1)
+                                        {
+                                            bloqM = true;
+                                            break;
+                                        }
+                                        Thread.Sleep(25);
+                                    }
+                                    if (!bloqM) { txLockM.Rollback(); throw new Exception("2b: no se observó bloqueo sobre dbo.Miembros."); }
+
+                                    Task cerrarB = Task.Run(() => SesionOperador.Cerrar());
+                                    DateTime limC = DateTime.UtcNow.AddSeconds(5);
+                                    while (DateTime.UtcNow < limC && SesionOperador.Actual != null) Thread.Sleep(10);
+                                    txLockM.Rollback();
+
+                                    AutorizacionException authB = null;
+                                    try { if (!tareaPagoB.Wait(TimeSpan.FromSeconds(15))) throw new Exception("2b: timeout en cobro."); }
+                                    catch (AggregateException agg) { authB = agg.GetBaseException() as AutorizacionException; if (authB == null) throw; }
+                                    if (!cerrarB.Wait(TimeSpan.FromSeconds(10))) throw new Exception("2b: timeout en Cerrar().");
+                                    if (authB == null) throw new Exception("2b: se esperaba AutorizacionException tras cierre local durante cobro.");
+                                }
+                            }
+                        }
+                        if (Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.Pagos WHERE IdMiembro = " + idSocioPagoB.ToString(CultureInfo.InvariantCulture) + ";") != 0)
+                            throw new Exception("2b: se registró un pago tras cerrarse la sesión local.");
+
+                        // 2c) RegistrarPagoHistorial también rechaza si el token fue revocado en el servidor.
+                        byte[] tokPagoH = operadoresSql.AbrirSesionServidor("recep.pago47b", "HASH_PAGO47B");
+                        OperadorAutenticado opPagoH = new OperadorAutenticado(idOpPagoB, "recep.pago47b", "Recepcion Pago 47B", RolOperador.Recepcion, relojUtc, false, tokPagoH);
+                        operadoresSql.CerrarSesionServidor(tokPagoH);
+                        using (SesionOperador.UsarContextoTemporal(opPagoH, relojUtc))
+                        {
+                            AssertLanza<AutorizacionException>(() => caja.RegistrarPagoHistorial(idPlanBase, fechaPago, 500m, idSocioPagoH, CobroReferencia.GenerarNueva(), "Efectivo"));
+                        }
+                        if (Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.Pagos WHERE IdMiembro = " + idSocioPagoH.ToString(CultureInfo.InvariantCulture) + ";") != 0)
+                            throw new Exception("2c: RegistrarPagoHistorial confirmó un pago con token revocado.");
+
+                        // Menor 4: reimpresión con OperadorNombreHistorico NULL resuelve nombre completo vía dbo.usp_Pago_ObtenerNombreOperador
+                        //          (no muestra solo el usuario) y funciona también bajo rl_GymAppRuntime.
+                        long idPagoSinNombre = Escalar(adminCs, @"
+                            INSERT INTO dbo.Pagos
+                                (IdMembresia, IdMiembro, Fecha, Monto, ReferenciaOperacion, NombreSocioHistorico,
+                                 NombrePlanHistorico, PrecioPlanHistorico, DuracionPlanHistorico, UnidadDuracionHistorico,
+                                 MedioPago, OperadorId, OperadorUsuario, OperadorNombreHistorico, VigenciaInicioHistorico, VigenciaFinHistorico)
+                            OUTPUT INSERTED.id
+                            VALUES
+                                (" + idPlanBase.ToString(CultureInfo.InvariantCulture) + ", " + idSocioPagoH.ToString(CultureInfo.InvariantCulture) + @",
+                                 GETDATE(), 500.00, N'ref-reimpresion-null-47', N'Socio Cobro Hist 47',
+                                 N'Plan Mensual Base', 500.00, 1, N'Meses',
+                                 N'Efectivo', " + recepcionOperadorId.ToString(CultureInfo.InvariantCulture) + @", N'recep.sql.asis', NULL,
+                                 CAST(GETDATE() AS DATE), DATEADD(MONTH, 1, CAST(GETDATE() AS DATE)));");
+
+                        byte[] tokReimp = operadoresSql.AbrirSesionServidor("recep.sql.asis", "HASH_RECEP_ASIS");
+                        OperadorAutenticado opReimp = new OperadorAutenticado(recepcionOperadorId, "recep.sql.asis", "Recepcion SQL Asistencia", RolOperador.Recepcion, relojUtc, false, tokReimp);
+                        try
+                        {
+                            // Verificar ejecución del SP bajo rl_GymAppRuntime (sin SELECT directo en dbo.Operadores) y rechazo sin token.
+                            using (SqlConnection cRt = new SqlConnection(runtimeCs))
+                            {
+                                cRt.Open();
+                                if (!string.IsNullOrWhiteSpace(impersonarUsuario))
+                                {
+                                    using (SqlCommand cmdImp = new SqlCommand("EXECUTE AS USER = N'" + impersonarUsuario.Replace("'", "''") + "';", cRt))
+                                        cmdImp.ExecuteNonQuery();
+                                }
+
+                                using (SqlCommand cmdNom = new SqlCommand("dbo.usp_Pago_ObtenerNombreOperador", cRt))
+                                {
+                                    cmdNom.CommandType = CommandType.StoredProcedure;
+                                    cmdNom.Parameters.Add("@TokenSesion", SqlDbType.VarBinary, 32).Value = tokReimp;
+                                    cmdNom.Parameters.Add("@PagoId", SqlDbType.BigInt).Value = idPagoSinNombre;
+                                    SqlParameter pNom = cmdNom.Parameters.Add("@NombreCompleto", SqlDbType.NVarChar, 120);
+                                    pNom.Direction = ParameterDirection.Output;
+                                    cmdNom.ExecuteNonQuery();
+                                    string nomRt = pNom.Value != null && pNom.Value != DBNull.Value ? Convert.ToString(pNom.Value, CultureInfo.InvariantCulture) : null;
+                                    if (nomRt != "Recepcion SQL Asistencia")
+                                        throw new Exception("Menor 4 (runtime SP): esperado 'Recepcion SQL Asistencia', obtenido '" + (nomRt ?? "null") + "'.");
+                                }
+
+                                using (SqlCommand cmdSinTok = new SqlCommand("dbo.usp_Pago_ObtenerNombreOperador", cRt))
+                                {
+                                    cmdSinTok.CommandType = CommandType.StoredProcedure;
+                                    cmdSinTok.Parameters.Add("@TokenSesion", SqlDbType.VarBinary, 32).Value = DBNull.Value;
+                                    cmdSinTok.Parameters.Add("@PagoId", SqlDbType.BigInt).Value = idPagoSinNombre;
+                                    SqlParameter pNom = cmdSinTok.Parameters.Add("@NombreCompleto", SqlDbType.NVarChar, 120);
+                                    pNom.Direction = ParameterDirection.Output;
+                                    cmdSinTok.ExecuteNonQuery();
+                                    if (pNom.Value != null && pNom.Value != DBNull.Value)
+                                        throw new Exception("Menor 4 (runtime SP sin token): devolvió nombre sin sesión válida.");
+                                }
+                            }
+
+                            using (SesionOperador.UsarContextoTemporal(opReimp, relojUtc))
+                            {
+                                ComprobanteInterno compId = caja.ObtenerComprobantePorPagoId(idPagoSinNombre);
+                                if (compId == null || compId.OperadorNombre != "Recepcion SQL Asistencia" || compId.OperadorVisible != "Recepcion SQL Asistencia (recep.sql.asis)")
+                                    throw new Exception("Menor 4 (ObtenerComprobantePorPagoId): OperadorNombre='" + (compId != null ? compId.OperadorNombre : "null") + "', OperadorVisible='" + (compId != null ? compId.OperadorVisible : "null") + "'.");
+
+                                List<ComprobanteInterno> compsLista = caja.ObtenerComprobantesPorMiembro(idSocioPagoH);
+                                ComprobanteInterno compLista = compsLista.Find(c => c.IdPago == idPagoSinNombre);
+                                if (compLista == null || compLista.OperadorNombre != "Recepcion SQL Asistencia" || compLista.OperadorVisible != "Recepcion SQL Asistencia (recep.sql.asis)")
+                                    throw new Exception("Menor 4 (ObtenerComprobantesPorMiembro): no resolvió nombre completo cuando OperadorNombreHistorico era NULL.");
+                            }
+                        }
+                        finally
+                        {
+                            operadoresSql.CerrarSesionServidor(tokReimp);
+                        }
+                    }
+                    finally
+                    {
+                        SesionOperador.Cerrar();
                         SesionOperador.CerradorSesionServidor = cerradorPrev;
                         SesionOperador.RenovadorSesionServidor = renovadorPrev;
                         Autorizacion.ConfigurarValidadorOperador(id => id == recepcionOperadorId
@@ -2962,8 +3624,8 @@ namespace Gym_System.Tests
         Assert-Check "Instalador (#39 R2): Test-GymConnectionStringTls aplica el validador de la app" $false "No se compiló Gym_System.Core"
     }
 
-    # Captura descartada (#39 + R1): FingerprintManager -> UCVerifyFingerprint -> LecturaNoIdentificada -> Dispatcher real (orden FIFO).
-    if ($cscExe -and (Test-Path -LiteralPath $dpurunetDllPath) -and ($null -ne $compiledAssembly)) {
+    # Captura descartada (#39 + R1 + #47 menor): FingerprintManager -> UCVerifyFingerprint -> manejador real DespachadorLecturasAcceso.Verificador_LecturaNoIdentificada -> Dispatcher real (orden FIFO).
+    if ($cscExe -and (Test-Path -LiteralPath $dpurunetDllPath) -and (Test-Path -LiteralPath $despachadorAccesoPath) -and ($null -ne $compiledAssembly)) {
         $bioUiTemp = Join-Path ([System.IO.Path]::GetTempPath()) ("AsistenciaBioUi_" + [System.Guid]::NewGuid().ToString("N"))
         New-Item -ItemType Directory -Path $bioUiTemp -Force | Out-Null
         $bioUiDll = Join-Path $bioUiTemp "AsistenciaBioUi.dll"
@@ -2981,6 +3643,7 @@ using System.Threading;
 using System.Windows.Threading;
 using BiometricApp;
 using Gym_System.Core;
+using Sistema_Gimnasio.Seguridad;
 
 namespace Gym_System.Tests
 {
@@ -3025,17 +3688,18 @@ namespace Gym_System.Tests
                 EventHandler<string> delUc = (EventHandler<string>)Delegate.CreateDelegate(typeof(EventHandler<string>), uc, miOnDescartada);
                 mgr.CapturaDescartada += delUc;
 
-                // Misma lógica que SistemaAcceso.Verificador_LecturaNoIdentificada:
-                // incremento atómico (Interlocked) en el hilo de captura ANTES de encolar en Dispatcher.
-                uc.LecturaNoIdentificada += (s, motivo) =>
-                {
-                    long sDesc = coord.Iniciar();
-                    uiDispatcher.BeginInvoke((Action)(() =>
+                // Manejador REAL de producción (DespachadorLecturasAcceso.Verificador_LecturaNoIdentificada, invocado por SistemaAcceso):
+                DespachadorLecturasAcceso despachador = new DespachadorLecturasAcceso(
+                    coord,
+                    () => uiDispatcher,
+                    () => true,
+                    (solicitud, idMiembro) => panel.Add("HUELLA " + idMiembro),
+                    (solicitud, resultado) =>
                     {
                         ordenEjecucion.Add("DESCARTADA");
-                        coord.PublicarSiVigente(sDesc, () => panel.Add("NO ADMITIR: no identificado (" + motivo + ")"));
-                    }));
-                };
+                        panel.Add("NO ADMITIR: " + resultado.Decision.Estado + " (" + resultado.Decision.Motivo + ")");
+                    });
+                uc.LecturaNoIdentificada += despachador.Verificador_LecturaNoIdentificada;
 
                 // 1) Pausar la cola del Dispatcher real para poder encolar el resultado de Ana ANTES de la invalidación.
                 uiDispatcher.BeginInvoke((Action)(() =>
@@ -3069,10 +3733,10 @@ namespace Gym_System.Tests
 
                 if (ordenEjecucion.Count != 2 || ordenEjecucion[0] != "ANA" || ordenEjecucion[1] != "DESCARTADA")
                     throw new Exception("Orden de ejecución del Dispatcher inesperado: " + string.Join(" -> ", ordenEjecucion));
-                if (panel.Count != 1 || !panel[0].StartsWith("NO ADMITIR: no identificado", StringComparison.Ordinal))
+                if (panel.Count != 1 || !panel[0].StartsWith("NO ADMITIR: NoIdentificado", StringComparison.Ordinal))
                     throw new Exception("Ana se pintó o faltó no identificado: " + string.Join(" | ", panel));
 
-                return "Dispatcher real ejecutó " + string.Join(" -> ", ordenEjecucion) + "; panel=" + string.Join(" | ", panel);
+                return "Dispatcher real + DespachadorLecturasAcceso ejecutó " + string.Join(" -> ", ordenEjecucion) + "; panel=" + string.Join(" | ", panel);
             }
             finally
             {
@@ -3093,22 +3757,22 @@ namespace Gym_System.Tests
                 "/r:System.dll", "/r:System.Core.dll", "/r:System.Data.dll", "/r:System.Configuration.dll", "/r:System.Xml.dll", "/r:System.Drawing.dll", "/r:System.Windows.Forms.dll",
                 (Join-Path $bioDir "BiometricCache.cs"), (Join-Path $bioDir "FingerprintManager.cs"), (Join-Path $bioDir "UCVerifyFingerprint.cs"), (Join-Path $bioDir "UCVerifyFingerprint.Designer.cs"),
                 (Join-Path $bioDir "frmDBEnrollment.cs"), (Join-Path $bioDir "frmDBEnrollment.Designer.cs"),
-                (Join-Path $coreDirBio "VigenciaCalculador.cs"), $coreAsisPath, $dispHarnessPath) + $segFilesBio
+                (Join-Path $coreDirBio "VigenciaCalculador.cs"), $coreAsisPath, $despachadorAccesoPath, $dispHarnessPath) + $segFilesBio
             $bioUiOut = & $cscExe @bioUiArgs 2>&1
             if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $bioUiDll)) {
-                Assert-Check "UI (#39 R1): captura descartada con Dispatcher real (resultado de Ana encolado antes que la invalidación)" $false "Error compilando BiometricApp + DispatcherRaceHarness: $($bioUiOut -join '; ')"
+                Assert-Check "UI (#39 R1): captura descartada con Dispatcher real y manejador real de producción" $false "Error compilando BiometricApp + DespachadorLecturasAcceso + DispatcherRaceHarness: $($bioUiOut -join '; ')"
             } else {
                 [void][System.Reflection.Assembly]::LoadFrom($dpurunetDllPath)
                 $bioUiAsm = [System.Reflection.Assembly]::Load([System.IO.File]::ReadAllBytes($bioUiDll))
                 $raceType = $bioUiAsm.GetType("Gym_System.Tests.CapturaDescartadaDispatcherTest")
                 $raceDetail = [string]$raceType.GetMethod("Ejecutar").Invoke($null, $null)
-                Assert-Check "UI (#39 R1): con Dispatcher real, el resultado de Ana encolado antes que la captura descartada se descarta porque la secuencia incrementa atómicamente en el hilo de captura antes de encolar" $true $raceDetail
+                Assert-Check "UI (#39 R1 + #47 menor): con Dispatcher real y manejador de producción (DespachadorLecturasAcceso), el resultado de Ana encolado antes que la captura descartada se descarta porque la secuencia incrementa atómicamente en el hilo de captura antes de encolar" $true $raceDetail
             }
         } finally {
             Remove-Item -LiteralPath $bioUiTemp -Recurse -Force -ErrorAction SilentlyContinue
         }
     } else {
-        Assert-Check "UI (#39 R1): captura descartada con Dispatcher real" $false "Falta csc.exe, libs/DPUruNet.dll o el ensamblado de Core"
+        Assert-Check "UI (#39 R1): captura descartada con Dispatcher real y manejador real de producción" $false "Falta csc.exe, libs/DPUruNet.dll, DespachadorLecturasAcceso.cs o el ensamblado de Core"
     }
 
     # Fin de sesión por el servidor o por el tope de 12 h (#39 R2 #4): el MonitorInactividad de producción dispara el mismo
@@ -3625,23 +4289,49 @@ EXEC dbo.usp_Asistencia_RegistrarContingencia @TokenSesion = @tok, @IdMiembro = 
                 $prevalece47 = ([int](Invoke-SqlScalar -Connection $cleanConn -Sql "SELECT COUNT(*) FROM dbo.Operadores WHERE usuario = N'c47.rec' AND claveHash = N'H_RESET_47' AND requiereCambioClave = 1;") -eq 1)
                 Assert-Check "SQL (#47): con RCSI, el cambio propio con la clave anterior mientras un admin la restablece espera y se rechaza (50084); prevalece el restablecimiento" ($r47Cambio.Ok -and $prevalece47) "$($r47Cambio.Detalle); prevalece el restablecimiento=$prevalece47"
 
-                # #47: la sal ficticia (cuenta inexistente o inactiva) usa las iteraciones de la mayoría de las cuentas activas, no un
-                # 600000 fijo que delataría a las cuentas con más iteraciones.
+                # #47 Bloqueante 1: los parámetros de derivación no deben distinguir cuentas existentes (p. ej. 600000)
+                # de inexistentes/inactivas (distribución determinista por usuario igual a la de las cuentas activas).
                 $iterFalsas = [int](Invoke-SqlScalar -Connection $cleanConn -Sql @"
 SET NOCOUNT ON;
+-- Caso A: mezcla de cuentas activas (3 con 600000: c47.admin/obj/rec, y 3 con 900000: c47.iter1..3; c47.iter4 inactiva).
 UPDATE dbo.Operadores SET activo = 0 WHERE activo = 1 AND usuario NOT LIKE N'c47.%';
-INSERT INTO dbo.Operadores (usuario, nombreCompleto, rol, claveHash, claveSal, claveIteraciones) VALUES
-    (N'c47.iter1', N'Iteraciones Uno', N'recepcion', N'H_IT1', N'SI1', 900000),
-    (N'c47.iter2', N'Iteraciones Dos', N'recepcion', N'H_IT2', N'SI2', 900000),
-    (N'c47.iter3', N'Iteraciones Tres', N'recepcion', N'H_IT3', N'SI3', 900000),
-    (N'c47.iter4', N'Iteraciones Cuatro', N'recepcion', N'H_IT4', N'SI4', 900000);
-DECLARE @s NVARCHAR(128), @i1 INT, @i2 INT, @a NVARCHAR(40), @e BIT;
-EXEC dbo.usp_Operador_ObtenerParametrosClave @Usuario = N'no.existe.47', @ClaveSal = @s OUTPUT, @ClaveIteraciones = @i1 OUTPUT, @ClaveAlgoritmo = @a OUTPUT, @Encontrado = @e OUTPUT;
-UPDATE dbo.Operadores SET activo = 0 WHERE usuario = N'c47.iter4';
-EXEC dbo.usp_Operador_ObtenerParametrosClave @Usuario = N'c47.iter4', @ClaveSal = @s OUTPUT, @ClaveIteraciones = @i2 OUTPUT, @ClaveAlgoritmo = @a OUTPUT, @Encontrado = @e OUTPUT;
-SELECT CASE WHEN @i1 = 900000 AND @i2 = 900000 AND @e = 1 AND @s <> N'SI4' AND LEN(@s) = 44 THEN 1 ELSE 0 END;
+INSERT INTO dbo.Operadores (usuario, nombreCompleto, rol, claveHash, claveSal, claveIteraciones, activo) VALUES
+    (N'c47.iter1', N'Iteraciones Uno', N'recepcion', N'H_IT1', N'SI1', 900000, 1),
+    (N'c47.iter2', N'Iteraciones Dos', N'recepcion', N'H_IT2', N'SI2', 900000, 1),
+    (N'c47.iter3', N'Iteraciones Tres', N'recepcion', N'H_IT3', N'SI3', 900000, 1),
+    (N'c47.iter4', N'Iteraciones Cuatro', N'recepcion', N'H_IT4', N'SI4', 900000, 0);
+DECLARE @ok INT = 0;
+DECLARE @n INT = 1, @cnt600 INT = 0, @cnt900 INT = 0, @cntOtros INT = 0;
+DECLARE @s NVARCHAR(128), @i INT, @a NVARCHAR(40), @e BIT;
+DECLARE @sRep1 NVARCHAR(128), @iRep1 INT, @sRep2 NVARCHAR(128), @iRep2 INT;
+WHILE @n <= 64
+BEGIN
+    DECLARE @u NVARCHAR(50) = N'no.existe.47.' + CAST(@n AS NVARCHAR(10));
+    EXEC dbo.usp_Operador_ObtenerParametrosClave @Usuario = @u, @ClaveSal = @s OUTPUT, @ClaveIteraciones = @i OUTPUT, @ClaveAlgoritmo = @a OUTPUT, @Encontrado = @e OUTPUT;
+    IF @e <> 1 OR @a <> N'PBKDF2-SHA256' OR LEN(@s) <> 44 SET @cntOtros += 1;
+    ELSE IF @i = 600000 SET @cnt600 += 1;
+    ELSE IF @i = 900000 SET @cnt900 += 1;
+    ELSE SET @cntOtros += 1;
+    SET @n += 1;
+END;
+-- Con 3 cuentas a 600k y 3 a 900k, las inexistentes deben devolver AMBOS valores (falla si siempre devuelve la moda 900k) y ningún otro.
+IF @cnt600 > 0 AND @cnt900 > 0 AND @cntOtros = 0 SET @ok += 1;
+-- Determinista por usuario (insensible a mayúsculas/espacios).
+EXEC dbo.usp_Operador_ObtenerParametrosClave @Usuario = N'no.existe.47.1', @ClaveSal = @sRep1 OUTPUT, @ClaveIteraciones = @iRep1 OUTPUT, @ClaveAlgoritmo = @a OUTPUT, @Encontrado = @e OUTPUT;
+EXEC dbo.usp_Operador_ObtenerParametrosClave @Usuario = N'  NO.EXISTE.47.1 ', @ClaveSal = @sRep2 OUTPUT, @ClaveIteraciones = @iRep2 OUTPUT, @ClaveAlgoritmo = @a OUTPUT, @Encontrado = @e OUTPUT;
+IF @sRep1 = @sRep2 AND @iRep1 = @iRep2 AND @e = 1 SET @ok += 1;
+-- Cuenta inactiva: sal falsa distinta de su sal real, e iteraciones dentro de la distribución activa.
+EXEC dbo.usp_Operador_ObtenerParametrosClave @Usuario = N'c47.iter4', @ClaveSal = @s OUTPUT, @ClaveIteraciones = @i OUTPUT, @ClaveAlgoritmo = @a OUTPUT, @Encontrado = @e OUTPUT;
+IF @e = 1 AND @s <> N'SI4' AND LEN(@s) = 44 AND @i IN (600000, 900000) SET @ok += 1;
+-- Caso B: si TODAS las cuentas activas tienen 900000, inexistentes e inactivas devuelven 900000.
+UPDATE dbo.Operadores SET activo = 0 WHERE usuario IN (N'c47.admin', N'c47.obj', N'c47.rec');
+DECLARE @iSolo900a INT, @iSolo900b INT;
+EXEC dbo.usp_Operador_ObtenerParametrosClave @Usuario = N'no.existe.47.solo900', @ClaveSal = @s OUTPUT, @ClaveIteraciones = @iSolo900a OUTPUT, @ClaveAlgoritmo = @a OUTPUT, @Encontrado = @e OUTPUT;
+EXEC dbo.usp_Operador_ObtenerParametrosClave @Usuario = N'c47.iter4', @ClaveSal = @s OUTPUT, @ClaveIteraciones = @iSolo900b OUTPUT, @ClaveAlgoritmo = @a OUTPUT, @Encontrado = @e OUTPUT;
+IF @iSolo900a = 900000 AND @iSolo900b = 900000 AND @e = 1 SET @ok += 1;
+SELECT @ok;
 "@)
-                Assert-Check "SQL (#47): la sal ficticia de cuentas inexistentes o inactivas usa las iteraciones de la mayoría de las cuentas activas (900000 en la prueba)" ($iterFalsas -eq 1) "resultado=$iterFalsas"
+                Assert-Check "SQL (#47 Bloqueante 1): con cuentas activas mixtas (600000 y 900000), las inexistentes/inactivas producen determinísticamente la misma distribución (ambos valores, no solo la moda) y 900000 cuando todas las activas son 900000" ($iterFalsas -eq 4) "$iterFalsas/4 condiciones"
             } finally {
                 $cleanConn.Close()
                 $cleanConn.Dispose()
@@ -4089,8 +4779,15 @@ SELECT @n;
                 Assert-Check "SQL (#47): el login de runtime no lee ni escribe dbo.AuditoriaLoginRechazado ni ejecuta dbo.usp_SesionOperador_ValidarEnTransaccion (229)" ($forenseRt -eq 3) "Verificado con $modoAuth; $forenseRt/3 denegaciones"
                 Assert-Check "SQL (#39 R2): limitación de intentos en el servidor: 10 fallos en 15 min pausan el usuario (50079) aunque la clave sea correcta, igual para cuentas inexistentes; otro usuario no se ve afectado; fallos auditados de forma idéntica exista o no la cuenta (#47), sin guardar el texto tecleado y con la cuenta real solo en dbo.AuditoriaLoginRechazado" (($limiteRes -eq 4) -and ($limiteAud -eq 1)) "Verificado con $modoAuth; $limiteRes/4 condiciones; auditoría=$limiteAud"
 
-                $execOk = ([int](Invoke-SqlScalar -Connection $adminConn -Sql "SELECT CASE WHEN EXISTS (SELECT 1 FROM sys.database_permissions WHERE major_id = OBJECT_ID(N'dbo.usp_Asistencia_RegistrarContingencia') AND grantee_principal_id = DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime') AND permission_name = N'EXECUTE' AND state = 'G') AND EXISTS (SELECT 1 FROM sys.database_permissions WHERE major_id = OBJECT_ID(N'dbo.usp_SesionOperador_VerificarVigente') AND grantee_principal_id = DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime') AND permission_name = N'EXECUTE' AND state = 'G') THEN 1 ELSE 0 END;") -eq 1)
-                Assert-Check "SQL: Configure-SqlLeastPrivilege.sql concede EXECUTE de contingencia y verificación de vigencia en transacción a rl_GymAppRuntime" $execOk "GRANT EXECUTE presente"
+                $execOk = ([int](Invoke-SqlScalar -Connection $adminConn -Sql @"
+SELECT CASE WHEN
+    EXISTS (SELECT 1 FROM sys.database_permissions WHERE major_id = OBJECT_ID(N'dbo.usp_Asistencia_RegistrarContingencia') AND grantee_principal_id = DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime') AND permission_name = N'EXECUTE' AND state = 'G')
+    AND EXISTS (SELECT 1 FROM sys.database_permissions WHERE major_id = OBJECT_ID(N'dbo.usp_SesionOperador_VerificarVigente') AND grantee_principal_id = DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime') AND permission_name = N'EXECUTE' AND state = 'G')
+    AND EXISTS (SELECT 1 FROM sys.database_permissions WHERE major_id = OBJECT_ID(N'dbo.usp_SesionOperador_ConsultarVigencia') AND grantee_principal_id = DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime') AND permission_name = N'EXECUTE' AND state = 'G')
+    AND EXISTS (SELECT 1 FROM sys.database_permissions WHERE major_id = OBJECT_ID(N'dbo.usp_Pago_ObtenerNombreOperador') AND grantee_principal_id = DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime') AND permission_name = N'EXECUTE' AND state = 'G')
+THEN 1 ELSE 0 END;
+"@) -eq 1)
+                Assert-Check "SQL: Configure-SqlLeastPrivilege.sql concede EXECUTE de contingencia, verificación en transacción, consulta de vigencia sin renovar y nombre de operador para comprobante a rl_GymAppRuntime" $execOk "GRANT EXECUTE presente en los 4 procedimientos"
             } finally {
                 $adminConn.Close()
                 $adminConn.Dispose()

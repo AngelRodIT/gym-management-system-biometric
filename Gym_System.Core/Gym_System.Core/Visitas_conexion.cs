@@ -51,6 +51,11 @@ namespace Gym_System.Core
             OperadorAutenticado operador = Autorizacion.Exigir(
                 PermisoOperacion.CobrarVisita,
                 "Cobrar visita");
+            long generacionSesion = SesionOperador.ObtenerGeneracionSiCoincide(operador);
+            if (generacionSesion <= 0)
+            {
+                Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, PermisoOperacion.CobrarVisita);
+            }
 
             VisitasValidacionResultado validacion = VisitasValidador.ValidarVisita(visita);
             if (!validacion.EsValido)
@@ -70,8 +75,19 @@ namespace Gym_System.Core
 
                 using (SqlTransaction transaccion = conn.BeginTransaction())
                 {
+                    Action revertirSeguro = () => { try { transaccion.Rollback(); } catch { } };
                     try
                     {
+                        Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, PermisoOperacion.CobrarVisita, revertirSeguro);
+                        Autorizacion.VerificarSesionServidorEnTransaccion(
+                            conn,
+                            transaccion,
+                            operador,
+                            PermisoOperacion.CobrarVisita,
+                            generacionSesion,
+                            renovarEnServidor: true,
+                            alRevertirAntesDeCerrar: revertirSeguro);
+
                         // OUTPUT INSERTED.id INTO @Insertado devuelve el identificador tanto con SET NOCOUNT ON
                         // como con triggers AFTER INSERT habilitados (evitando SQL Error 334 y duplicados al reintentar).
                         const string query =
@@ -119,7 +135,12 @@ namespace Gym_System.Core
                             operadorExplicito: operador);
 
                         Auditoria.RegistrarEnTransaccion(conn, transaccion, evento);
-                        transaccion.Commit();
+                        Autorizacion.ConfirmarConSesionContinuaVigente(
+                            operador,
+                            generacionSesion,
+                            PermisoOperacion.CobrarVisita,
+                            () => transaccion.Commit(),
+                            revertirSeguro);
 
                         visita.id = idInsertado;
                     }

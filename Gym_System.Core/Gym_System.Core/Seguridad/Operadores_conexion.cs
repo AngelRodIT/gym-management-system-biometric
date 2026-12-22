@@ -1064,7 +1064,7 @@ namespace Gym_System.Core
             return res != null ? res.TokenSesion : null;
         }
 
-        /// <summary>Renueva en el servidor la expiración deslizante de 10 minutos (dbo.usp_SesionOperador_Renovar).</summary>
+        /// <summary>Renueva en el servidor la expiración deslizante de 12 minutos (dbo.usp_SesionOperador_Renovar).</summary>
         internal bool RenovarSesionServidor(byte[] token)
         {
             if (token == null || token.Length != 32)
@@ -1091,6 +1091,41 @@ namespace Gym_System.Core
                 catch (SqlException ex) when (ex.Number == 2812)
                 {
                     return false;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Comprueba en el servidor si el token sigue vigente SIN deslizar ExpiraUtc ni UltimaActividadUtc
+        /// (dbo.usp_SesionOperador_ConsultarVigencia, migración 008). Usado por ValidarSinRenovar / huella.
+        /// </summary>
+        internal bool ConsultarVigenciaSesionServidor(byte[] token)
+        {
+            if (token == null || token.Length != 32)
+            {
+                return false;
+            }
+
+            using (SqlConnection conn = AbrirConexion(TimeoutCortoSegundos))
+            using (SqlCommand cmd = new SqlCommand("dbo.usp_SesionOperador_ConsultarVigencia", conn))
+            {
+                cmd.CommandType = CommandType.StoredProcedure;
+                cmd.CommandTimeout = TimeoutCortoSegundos;
+                cmd.Parameters.Add("@TokenSesion", SqlDbType.VarBinary, 32).Value = token;
+                SqlParameter pVigente = cmd.Parameters.Add("@Vigente", SqlDbType.Bit);
+                pVigente.Direction = ParameterDirection.Output;
+                SqlParameter pExpira = cmd.Parameters.Add("@ExpiraUtc", SqlDbType.DateTime2);
+                pExpira.Direction = ParameterDirection.Output;
+
+                try
+                {
+                    cmd.ExecuteNonQuery();
+                    return pVigente.Value != null && pVigente.Value != DBNull.Value && Convert.ToBoolean(pVigente.Value);
+                }
+                catch (SqlException ex) when (ex.Number == 2812)
+                {
+                    // Base aún sin migración 008: nunca invocar usp_SesionOperador_Renovar desde ValidarSinRenovar.
+                    return true;
                 }
             }
         }
