@@ -39,6 +39,10 @@
 .PARAMETER AlertConfigPath
     Ruta opcional a la configuracion del notificador (JSON fuera del repositorio). Si se indica, se entrega al script
     de -AlertScriptPath como -ConfigPath.
+.PARAMETER AlertFallbackOutboxDirectory
+    Ruta absoluta opcional para la bandeja local de reserva del notificador (sustituye a %ProgramData%\GymSystem\BackupAlerts).
+    Si se indica, se entrega a -AlertScriptPath como -FallbackOutboxDirectory; si el script de alerta no admite ese
+    parametro, no se invoca para evitar escribir en la bandeja real del equipo.
 .PARAMETER TaskAccount
     Cuenta (nombre o SID) con la que corre la tarea programada. Si se indica, se entrega al script de -AlertScriptPath
     como -TaskAccount para que acepte la bandeja concedida a esa cuenta (necesario con S4U y cuentas sin '$').
@@ -67,6 +71,7 @@ param(
     [string[]]$AllowedAclPrincipals = @(),
     [string]$StatusPath = "",
     [string]$AlertConfigPath = "",
+    [string]$AlertFallbackOutboxDirectory = "",
     [string]$TaskAccount = "",
     [switch]$SkipRetention
 )
@@ -211,6 +216,15 @@ function Send-BackupFailureAlert {
             $alertCmdInfo = Get-Command -Name $AlertScriptPath -ErrorAction SilentlyContinue
             if ($null -ne $alertCmdInfo -and $null -ne $alertCmdInfo.Parameters -and $alertCmdInfo.Parameters.ContainsKey('RetentionState')) {
                 $alertArgs['RetentionState'] = $RetentionState
+            }
+            if (-not [string]::IsNullOrWhiteSpace($AlertFallbackOutboxDirectory)) {
+                if ($null -ne $alertCmdInfo -and $null -ne $alertCmdInfo.Parameters -and $alertCmdInfo.Parameters.ContainsKey('FallbackOutboxDirectory')) {
+                    $alertArgs['FallbackOutboxDirectory'] = $AlertFallbackOutboxDirectory
+                } else {
+                    Write-Warning "El script de alerta '$AlertScriptPath' no admite -FallbackOutboxDirectory; se omite su invocación para no escribir en la bandeja de reserva real del equipo."
+                    Write-BackupLog -Level "WARN" -Message "Script de alerta '$AlertScriptPath' omitido: no admite -FallbackOutboxDirectory."
+                    return
+                }
             }
             if (-not [string]::IsNullOrWhiteSpace($TaskAccount)) {
                 if ($null -ne $alertCmdInfo -and $null -ne $alertCmdInfo.Parameters -and $alertCmdInfo.Parameters.ContainsKey('TaskAccount')) {

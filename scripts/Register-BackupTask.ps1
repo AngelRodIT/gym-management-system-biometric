@@ -48,6 +48,10 @@
 .PARAMETER SqlcmdPath
     Ruta explicita a sqlcmd.exe. Si se omite, se busca en PATH y rutas estandar; la ruta encontrada se verifica y se
     fija en la tarea.
+.PARAMETER AlertFallbackOutboxDirectory
+    Ruta absoluta opcional para la bandeja de alertas de reserva (sustituye a %ProgramData%\GymSystem\BackupAlerts).
+    Si se indica, se valida y protege en lugar de la bandeja por defecto y se fija en la tarea programada como
+    -AlertFallbackOutboxDirectory (garantizando aislamiento incluso bajo NT AUTHORITY\SYSTEM).
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts/Register-BackupTask.ps1 -BackupDirectory D:\Backups\Gym -WhatIf
 .EXAMPLE
@@ -69,6 +73,7 @@ param(
     [string]$SqlcmdPath = "",
     [string]$AlertScriptPath = "",
     [string]$AlertConfigPath = "",
+    [string]$AlertFallbackOutboxDirectory = "",
     [int]$ExecutionTimeLimitMinutes = 60,
     [switch]$NoSqlServiceAccount,
     [switch]$SkipAcl
@@ -114,10 +119,6 @@ $InstallDirectory = [System.IO.Path]::GetFullPath($InstallDirectory).TrimEnd('\'
 $logPath = Join-Path $LogDirectory "gym-backup.log"
 $statusPath = Join-Path $LogDirectory "gym-backup-status.json"
 $powershellExe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
-
-$programData = if ([string]::IsNullOrWhiteSpace($env:ProgramData)) { "C:\ProgramData" } else { $env:ProgramData }
-$defaultAlertParent = [System.IO.Path]::GetFullPath((Join-Path $programData "GymSystem")).TrimEnd('\')
-$defaultAlertOutbox = [System.IO.Path]::GetFullPath((Join-Path $defaultAlertParent "BackupAlerts")).TrimEnd('\')
 
 $runAsIsBuiltin = $RunAsAccount -match '^(NT AUTHORITY\\SYSTEM|SYSTEM|S-1-5-18)$'
 $serviceAccounts = @()
@@ -520,9 +521,26 @@ if (-not [string]::IsNullOrWhiteSpace($AlertConfigPath)) {
     }
 }
 
+$useCustomFallbackOutbox = -not [string]::IsNullOrWhiteSpace($AlertFallbackOutboxDirectory)
+if ($useCustomFallbackOutbox) {
+    if ($AlertFallbackOutboxDirectory -match '[''"]') {
+        throw "RUTA_INVALIDA: -AlertFallbackOutboxDirectory ('$AlertFallbackOutboxDirectory') no debe contener comillas."
+    }
+    $alertCmdMeta = Get-Command -Name $AlertScriptPath -ErrorAction SilentlyContinue
+    if ($null -eq $alertCmdMeta -or $null -eq $alertCmdMeta.Parameters -or -not $alertCmdMeta.Parameters.ContainsKey('FallbackOutboxDirectory')) {
+        throw "ALERT_SCRIPT_NO_SOPORTA_FALLBACK: el script de alerta '$AlertScriptPath' no admite -FallbackOutboxDirectory."
+    }
+    $defaultAlertOutbox = ConvertTo-AbsoluteDirectoryPath -Value $AlertFallbackOutboxDirectory -Label "-AlertFallbackOutboxDirectory"
+    $defaultAlertParent = ""
+} else {
+    $programData = if ([string]::IsNullOrWhiteSpace($env:ProgramData)) { "C:\ProgramData" } else { $env:ProgramData }
+    $defaultAlertParent = [System.IO.Path]::GetFullPath((Join-Path $programData "GymSystem")).TrimEnd('\')
+    $defaultAlertOutbox = [System.IO.Path]::GetFullPath((Join-Path $defaultAlertParent "BackupAlerts")).TrimEnd('\')
+}
+
 $outboxesToProtect = New-Object System.Collections.Generic.List[string]
 $outboxesToProtect.Add($defaultAlertOutbox)
-if (-not [string]::IsNullOrWhiteSpace($configuredAlertOutbox) -and -not $outboxesToProtect.Contains($configuredAlertOutbox)) {
+if (-not [string]::IsNullOrWhiteSpace($configuredAlertOutbox) -and (@($outboxesToProtect | Where-Object { $_.Equals($configuredAlertOutbox, [System.StringComparison]::OrdinalIgnoreCase) }).Count -eq 0)) {
     $outboxesToProtect.Add($configuredAlertOutbox)
 }
 
@@ -638,6 +656,7 @@ $argParts = @(
     "-AlertScriptPath", (Format-TaskArg $installedAlert)
 )
 if ($installedConfig) { $argParts += @("-AlertConfigPath", (Format-TaskArg $installedConfig)) }
+if ($useCustomFallbackOutbox) { $argParts += @("-AlertFallbackOutboxDirectory", (Format-TaskArg $defaultAlertOutbox)) }
 # Cuenta efectiva de la tarea para el notificador: sin ella, una cuenta S4U sin '$' no podria usar la bandeja que se le concede
 if (-not $runAsIsBuiltin) { $argParts += @("-TaskAccount", (Format-TaskArg $runAsSid)) }
 if ($SqlcmdPath) { $argParts += @("-SqlcmdPath", (Format-TaskArg $SqlcmdPath)) }
@@ -685,7 +704,7 @@ if (-not $WhatIfPreference) {
     if (-not $SkipAcl) { $dirsToEnsure.Add($BackupDirectory) }
     $dirsToEnsure.Add($LogDirectory)
     foreach ($ob in $outboxesToProtect) {
-        if ($ob.Equals($defaultAlertOutbox, [System.StringComparison]::OrdinalIgnoreCase)) {
+        if ((-not $useCustomFallbackOutbox) -and (-not [string]::IsNullOrWhiteSpace($defaultAlertParent)) -and $ob.Equals($defaultAlertOutbox, [System.StringComparison]::OrdinalIgnoreCase)) {
             $dirsToEnsure.Add($defaultAlertParent)
         }
         $dirsToEnsure.Add($ob)
@@ -790,7 +809,7 @@ if ($PSCmdlet.ShouldProcess($LogDirectory, "Crear directorio de bitacora y estad
 # ---------------- Proteccion de bandejas de alertas (reserva + configurada) ----------------
 foreach ($ob in $outboxesToProtect) {
     if ($PSCmdlet.ShouldProcess($ob, "Crear y proteger bandeja de alertas (SYSTEM/Administradores + escritura para cuenta de tarea)")) {
-        if ($ob.Equals($defaultAlertOutbox, [System.StringComparison]::OrdinalIgnoreCase)) {
+        if ((-not $useCustomFallbackOutbox) -and (-not [string]::IsNullOrWhiteSpace($defaultAlertParent)) -and $ob.Equals($defaultAlertOutbox, [System.StringComparison]::OrdinalIgnoreCase)) {
             if (-not (Test-Path -LiteralPath $defaultAlertParent -PathType Container)) {
                 New-Item -ItemType Directory -Path $defaultAlertParent -Force | Out-Null
             }
