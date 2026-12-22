@@ -21,8 +21,9 @@
                              cerrada, sonda de directorio compartido con BACKUP ... COPY_ONLY real y .bak comparado por SHA-256
                              completo, arranque de humo (ventana esperada visible al aparecer y al final de la espera);
                            - actualización conservando connectionStrings cifrada, coherencia app/instancia (también con
-                             -InitializeDatabase en otra instancia), identidad FamilyGUID del destino ONLINE, migración fallida y
-                             fallo al renombrar con compensación;
+                             -InitializeDatabase en otra instancia), identidad FamilyGUID del destino ONLINE, migración fallida,
+                             fallo al renombrar con compensación y -MigrarCadenaConexionTls que prueba la cadena TLS candidata
+                             antes de activar (con y sin -SkipDatabase), sin mutaciones ni contraseña en la salida (#47);
                            - journal de fases: corte simulado (GYM_INSTALL_TEST_CRASH_AT) en preparado, base_migrada/base_restaurada,
                              tras el último renombrado y en app_activada, en actualización y en reversión, con recuperación hacia
                              delante o hacia atrás según la fase y la versión real de 'app'; compensación incompleta (renombrado y
@@ -1470,11 +1471,28 @@ GO
             try { $nbCrash = Invoke-ChildScript $installScript $nbArgs } finally { Remove-Item Env:\GYM_INSTALL_TEST_CRASH_AT -ErrorAction SilentlyContinue }
             $nbStCrash = Read-NbState
             $nbDbAfterCrash = Test-OtherDbExists
+            # Diagnóstico temprano: si el corte no terminó con 99 o la base no quedó en B, mostrar la salida del hijo, la fase
+            # del journal y el estado de las bases de B ANTES de consultar el marcador (si no, solo se vería «Cannot open database»).
+            if (($nbCrash.ExitCode -ne 99) -or -not $nbDbAfterCrash) {
+                Show-ChildOutput $nbCrash "Install-Gym (instalación nueva en B, corte base_migrada)"
+                $nbDbsB = @(Get-SqlRows $otherInstance "master" "SELECT name + ' state=' + state_desc + ' acceso=' + user_access_desc + ' auto_close=' + CAST(is_auto_close_on AS NVARCHAR(1)) FROM sys.databases WHERE database_id > 4 ORDER BY name;")
+                Write-Host "      Diagnóstico B: código=$($nbCrash.ExitCode); fase=$($nbStCrash.operacionEnCurso.fase); creacionBase=$($nbStCrash.operacionEnCurso.creacionBase); bases=[$($nbDbsB -join '; ')]" -ForegroundColor DarkGray
+            }
 
             # Ronda 1 (bloqueante 4): la identidad registrada se leyó en el mismo lote que el CREATE y coincide con la base real
             $nbIdent = $nbStCrash.operacionEnCurso.baseCreadaIdentidad
             $nbLive = Get-SqlRows $otherInstance "master" "SELECT LOWER(CAST(rs.family_guid AS NVARCHAR(64))) + '|' + LOWER(CAST(rs.database_guid AS NVARCHAR(64))) + '|' + CONVERT(NVARCHAR(30), d.create_date, 126) FROM sys.databases d JOIN sys.database_recovery_status rs ON rs.database_id = d.database_id WHERE d.name = N'$dbName';"
-            $nbMarkerLive = [string](Invoke-SqlScalar $otherInstance $dbName "SELECT CAST(value AS NVARCHAR(200)) FROM sys.extended_properties WHERE class = 0 AND name = N'GymInstalacionOperacion';")
+            $nbMarkerLive = ""
+            if ($nbDbAfterCrash) {
+                try {
+                    $nbMarkerLive = [string](Invoke-SqlScalar $otherInstance $dbName "SELECT CAST(value AS NVARCHAR(200)) FROM sys.extended_properties WHERE class = 0 AND name = N'GymInstalacionOperacion';")
+                } catch {
+                    Write-Host "      Diagnóstico B: la base [$dbName] figura en sys.databases pero no abre: $($_.Exception.Message)" -ForegroundColor DarkGray
+                    $nbDbsB = @(Get-SqlRows $otherInstance "master" "SELECT name + ' state=' + state_desc + ' acceso=' + user_access_desc + ' auto_close=' + CAST(is_auto_close_on AS NVARCHAR(1)) + ' owner=' + ISNULL(SUSER_SNAME(owner_sid), N'?') FROM sys.databases WHERE database_id > 4 ORDER BY name;")
+                    Write-Host "      Diagnóstico B: bases=[$($nbDbsB -join '; ')]" -ForegroundColor DarkGray
+                    Show-ChildOutput $nbCrash "Install-Gym (instalación nueva en B, corte base_migrada)"
+                }
+            }
             Assert-Check "Instalación nueva: base creada con nombre temporal único, identidad registrada antes del renombrado y marcador propio dentro de la base" (
                 ([string]$nbIdent.origen -eq "nombre_temporal_unico") -and ([string]$nbIdent.nombre -eq $dbName) -and ([string]$nbStCrash.operacionEnCurso.baseNombreTemporal -match ('^' + $dbName + '_crea_[0-9a-f]{32}$')) -and
                 ("$($nbIdent.familyGuid)|$($nbIdent.databaseGuid)|$($nbIdent.createDate)" -eq [string]$nbLive[0]) -and
@@ -1706,6 +1724,47 @@ GO
                 Set-GymConnectionStringsSection -ConfigPath (Join-Path $appDir "Sistema_Gimnasio.exe.config") -SectionInfo ([PSCustomObject]@{ IsEncrypted = $false; ConnectionStrings = @{ GymDbConnection = @{ connectionString = "Data Source=$otherInstance;Initial Catalog=$dbName;Integrated Security=True"; providerName = "System.Data.SqlClient" } } })
                 $rMisInst = Invoke-ChildScript $installScript ($baseArgs + @("-PackagePath", $zipV2, "-BackupDirectory", $backupDir))
                 Assert-Check "Falla cerrada: actualización rechaza GymDbConnection apuntando a otra instancia SQL" (($rMisInst.ExitCode -eq 1) -and ($rMisInst.Output -match 'instancia') -and ((Get-DbFingerprint $testInstance $dbName) -eq $dbFingerprintV1)) "código $($rMisInst.ExitCode)"
+
+                # #47 (bloqueante 4): con -MigrarCadenaConexionTls se prueba la cadena CANDIDATA efectiva (la migrada que
+                # usará la versión nueva, Encrypt=True;TrustServerCertificate=False) antes de activar, con y sin base, y el
+                # fallo deja app, base, configuración y estado intactos sin registrar la contraseña. Data Source de red
+                # (TEST-NET-1, inalcanzable) para que la nueva versión exija TLS; LocalDB no ofrece un origen "de red".
+                $tlsSecret = "SintTls" + [guid]::NewGuid().ToString("N").Substring(0, 12)
+                $tlsCs = "Data Source=tcp:192.0.2.10,1433;Initial Catalog=$dbName;User ID=gym_tls_sint;Password=$tlsSecret;Connect Timeout=2"
+                $tlsMainCfg = Join-Path $appDir "Sistema_Gimnasio.exe.config"
+                Set-GymConnectionStringsSection -ConfigPath $tlsMainCfg -SectionInfo ([PSCustomObject]@{ IsEncrypted = $false; ConnectionStrings = @{ GymDbConnection = @{ connectionString = $tlsCs; providerName = "System.Data.SqlClient" } } })
+                $tlsLogsDir = Join-Path $installRoot "logs"
+                foreach ($tlsCase in @(
+                        @{ Label = "con base"; Extra = @("-BackupDirectory", $backupDir) },
+                        @{ Label = "-SkipDatabase"; Extra = @("-SkipDatabase") })) {
+                    $tlsCfgBefore = Get-TextSha256 (Get-Content -LiteralPath $tlsMainCfg -Raw -Encoding UTF8)
+                    $tlsBioBefore = if (Test-Path -LiteralPath $bioCfg) { Get-TextSha256 (Get-Content -LiteralPath $bioCfg -Raw -Encoding UTF8) } else { "" }
+                    $tlsStateBefore = Get-TextSha256 (Get-Content -LiteralPath $stateFile -Raw -Encoding UTF8)
+                    $tlsLogsBefore = @(Get-ChildItem -LiteralPath $tlsLogsDir -File -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+                    $rTls = Invoke-ChildScript $installScript ($baseArgs + @("-PackagePath", $zipV2) + $tlsCase.Extra + @("-MigrarCadenaConexionTls"))
+                    $tlsNewLogsText = (@(Get-ChildItem -LiteralPath $tlsLogsDir -File -ErrorAction SilentlyContinue | Where-Object { $tlsLogsBefore -notcontains $_.FullName } | ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw -ErrorAction SilentlyContinue }) -join "`n")
+                    $tlsProbeLine = [string](@(($rTls.Output -split "`r?`n") | Where-Object { $_ -match 'Verificando la conexi.n con la cadena migrada de .Sistema_Gimnasio\.exe\.config.' }) | Select-Object -First 1)
+                    $tlsStateAfter = Get-Content -LiteralPath $stateFile -Raw -Encoding UTF8
+                    $tlsStateObj = $tlsStateAfter | ConvertFrom-Json
+                    Assert-Check "#47: -MigrarCadenaConexionTls ($($tlsCase.Label)) prueba la cadena candidata migrada (Encrypt=True;TrustServerCertificate=False) antes de la conservada y antes de activar" (
+                        ($rTls.ExitCode -eq 1) -and
+                        ($tlsProbeLine -match 'Encrypt=True') -and ($tlsProbeLine -match 'TrustServerCertificate=False') -and ($tlsProbeLine -match '192\.0\.2\.10') -and
+                        ($rTls.Output -match 'migrada a TLS por -MigrarCadenaConexionTls en .Sistema_Gimnasio\.exe\.config. no es utilizable') -and
+                        ($rTls.Output -notmatch 'No se pudo conectar con la cadena GymDbConnection') -and
+                        ($rTls.Output -notmatch 'Migraciones aplicadas|Activaci.n')
+                    ) "código $($rTls.ExitCode); sonda=[$tlsProbeLine]"
+                    Assert-Check "#47: fallo de la cadena TLS migrada ($($tlsCase.Label)) sin mutaciones: app, base, configuración y estado intactos, sin app.nueva ni journal" (
+                        ((Get-DirFingerprint $appDir) -eq $appFingerprintV1) -and ((Get-DbFingerprint $testInstance $dbName) -eq $dbFingerprintV1) -and
+                        ((Get-TextSha256 (Get-Content -LiteralPath $tlsMainCfg -Raw -Encoding UTF8)) -eq $tlsCfgBefore) -and
+                        ((-not (Test-Path -LiteralPath $bioCfg)) -or ((Get-TextSha256 (Get-Content -LiteralPath $bioCfg -Raw -Encoding UTF8)) -eq $tlsBioBefore)) -and
+                        ((Get-TextSha256 $tlsStateAfter) -eq $tlsStateBefore) -and ([string]$tlsStateObj.actual.version -eq [string]$manifestV1.version) -and ($null -eq $tlsStateObj.operacionEnCurso) -and
+                        -not (Test-Path -LiteralPath (Join-Path $installRoot "app.nueva"))
+                    ) "activa=$($tlsStateObj.actual.version)"
+                    Assert-Check "#47: la contraseña de la cadena migrada ($($tlsCase.Label)) no aparece en la salida ni en la transcripción" (
+                        ($rTls.Output.IndexOf($tlsSecret, [System.StringComparison]::Ordinal) -lt 0) -and ($tlsNewLogsText.IndexOf($tlsSecret, [System.StringComparison]::Ordinal) -lt 0)
+                    ) "salida y $(@(Get-ChildItem -LiteralPath $tlsLogsDir -File -ErrorAction SilentlyContinue).Count - $tlsLogsBefore.Count) transcripción(es) nueva(s) revisadas"
+                    if ($rTls.ExitCode -ne 1 -or -not $tlsProbeLine) { Show-ChildOutput $rTls "Install-Gym (-MigrarCadenaConexionTls $($tlsCase.Label))" }
+                }
             } finally {
                 Write-Utf8File (Join-Path $appDir "Sistema_Gimnasio.exe.config") $savedMainCfgText $false
                 if ($savedBioCfgText) { Write-Utf8File $bioCfg $savedBioCfgText $false }
