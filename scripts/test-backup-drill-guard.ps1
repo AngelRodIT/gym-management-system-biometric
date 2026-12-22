@@ -6,6 +6,10 @@
       G1. GYM_BACKUP_ALERT_CONFIG apuntando a un JSON valido con correo.
       G2. Bandeja y backup-alert.json en %ProgramData%\GymSystem (con %ProgramData% redirigido a una carpeta temporal).
       G3. Tarea programada que ejecuta Backup-Database.ps1 en otra carpeta del Programador (creada deshabilitada).
+      G3b/G3c. Tarea disparada por el evento GymSystemBackup/1001, o por el registro Application sin filtrar por origen,
+          que no ejecuta ningun script de respaldo (un evento sintetico la arrancaria). Una de otro origen no cuenta.
+      G3d. Codigo instalado en la carpeta de programas de 64 bits (%ProgramW6432%), que PowerShell de 32 bits no ve como
+          %ProgramFiles%.
       G4. -ResultDirectory dentro de la carpeta reservada al respaldo real.
     En todos exige codigo 3, el motivo en la salida, los elementos plantados intactos y ningun rastro del simulacro
     (carpetas, usuarios locales ni tareas). Nunca escribe en las rutas reales del respaldo. Requiere Administrador.
@@ -64,16 +68,28 @@ function Invoke-Drill {
 }
 
 function Assert-DrillAborts {
-    param([string]$Case, [string]$Reason, [string]$Evidence, [string]$PlantedPath, [string]$ResultDirectory, [hashtable]$Environment = @{})
+    param([string]$Case, [string]$Reason, [string]$Evidence, [string]$PlantedPath, [string]$ResultDirectory, [hashtable]$Environment = @{}, [string]$NotExpected = "")
     $plantedBefore = Get-TreeState -Path $PlantedPath
     $traceBefore = Get-DrillTrace
     $r = Invoke-Drill -ResultDirectory $ResultDirectory -Environment $Environment
-    Assert-Check "$Case -> drill aborts with $Reason (exit 3)" ($r.ExitCode -eq 3 -and $r.Text.Contains("DRILL_ABORTED=$Reason") -and $r.Text.Contains($Evidence)) "exit=$($r.ExitCode) out=$($r.Text)"
+    Assert-Check "$Case -> drill aborts with $Reason (exit 3)" ($r.ExitCode -eq 3 -and $r.Text.Contains("DRILL_ABORTED=$Reason") -and $r.Text.Contains($Evidence) -and
+        (-not $NotExpected -or -not $r.Text.Contains($NotExpected))) "exit=$($r.ExitCode) out=$($r.Text)"
     $drillFolders = @(Get-ChildItem -LiteralPath $drillTemp -Force | Where-Object { $_.Name -like 'GymBackupDrill_*' -or $_.Name -eq 'backup-drill-results' })
     $changes = @(Compare-Object -CaseSensitive -ReferenceObject @("$plantedBefore`n$traceBefore" -split "`n") -DifferenceObject @("$(Get-TreeState -Path $PlantedPath)`n$(Get-DrillTrace)" -split "`n") |
         ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" })
     $untouched = ($changes.Count -eq 0) -and ($drillFolders.Count -eq 0) -and (-not (Test-Path -LiteralPath $ResultDirectory))
     Assert-Check "$Case -> nothing created, modified or sent" $untouched "carpetasSimulacro=$($drillFolders.Count), resultados=$(Test-Path -LiteralPath $ResultDirectory), cambios=[$($changes -join ' ; ')]"
+}
+
+function Register-EventTask {
+    # Deshabilitada y con ejecutable inexistente: solo interesa su desencadenador
+    param([string]$Name, [string]$Query)
+    $trigger = New-CimInstance -ClientOnly -CimClass (Get-CimClass -Namespace "Root/Microsoft/Windows/TaskScheduler" -ClassName "MSFT_TaskEventTrigger")
+    $trigger.Enabled = $true
+    $trigger.Subscription = "<QueryList><Query Id=`"0`" Path=`"Application`"><Select Path=`"Application`">$Query</Select></Query></QueryList>"
+    $null = Register-ScheduledTask -TaskName $Name -TaskPath $taskPath -Trigger $trigger -Action (New-ScheduledTaskAction -Execute "$root\inexistente\aviso.exe") `
+        -Settings (New-ScheduledTaskSettingsSet -Disable) -ErrorAction Stop
+    $eventTasks.Add($Name)
 }
 
 $isAdmin = ([System.Security.Principal.WindowsPrincipal][System.Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -86,6 +102,7 @@ $drillTemp = Join-Path $root "temp"
 $taskName = "GymDrillGuard_$id"
 $taskPath = "\GymSystemCI\"
 $taskCreated = $false
+$eventTasks = New-Object System.Collections.Generic.List[string]
 
 try {
     New-Item -ItemType Directory -Path $drillTemp -Force | Out-Null
@@ -116,6 +133,28 @@ try {
     Unregister-ScheduledTask -TaskName $taskName -TaskPath $taskPath -Confirm:$false
     $taskCreated = $false
 
+    # G3b. Aviso por evento de Docs/OPERATIONS.md; la tarea de otro origen no debe citarse como indicio
+    $otherTask = "GymDrillGuardOther_$id"
+    Register-EventTask -Name $otherTask -Query "*[System[Provider[@Name='OtroOrigen'] and EventID=1001]]"
+    $eventTask = "GymDrillGuardEvent_$id"
+    Register-EventTask -Name $eventTask -Query "*[System[Provider[@Name='GymSystemBackup'] and EventID=1001]]"
+    Assert-DrillAborts -Case "Task triggered by GymSystemBackup/1001" -Reason "HOST_BACKUP_CONFIGURED" -Evidence "tarea programada '$taskPath$eventTask'" -NotExpected $otherTask `
+        -PlantedPath $planted -ResultDirectory (Join-Path $root "result3b")
+    Unregister-ScheduledTask -TaskName $eventTask -TaskPath $taskPath -Confirm:$false
+
+    # G3c. Sin filtro de origen tambien recibiria los eventos sinteticos
+    $genericTask = "GymDrillGuardGeneric_$id"
+    Register-EventTask -Name $genericTask -Query "*[System[(EventID=1001)]]"
+    Assert-DrillAborts -Case "Task triggered by any Application event 1001" -Reason "HOST_BACKUP_CONFIGURED" -Evidence "tarea programada '$taskPath$genericTask'" -NotExpected $otherTask `
+        -PlantedPath $planted -ResultDirectory (Join-Path $root "result3c")
+    foreach ($n in @($genericTask, $otherTask)) { Unregister-ScheduledTask -TaskName $n -TaskPath $taskPath -Confirm:$false }
+
+    # G3d. Carpeta de programas de 64 bits distinta de %ProgramFiles%, como en PowerShell de 32 bits
+    $fakeProgramW6432 = Join-Path $root "ProgramW6432"
+    New-Item -ItemType Directory -Path (Join-Path $fakeProgramW6432 "GymSystem\Backup") -Force | Out-Null
+    Assert-DrillAborts -Case "64-bit Program Files\GymSystem\Backup present" -Reason "HOST_BACKUP_CONFIGURED" -Evidence "carpeta '$fakeProgramW6432\GymSystem\Backup'" `
+        -PlantedPath $fakeProgramW6432 -ResultDirectory (Join-Path $root "result3d") -Environment @{ ProgramW6432 = $fakeProgramW6432 }
+
     # G4. Resultados dentro de la carpeta del respaldo real (no existe: no debe crearse)
     $cleanProgramData = Join-Path $root "ProgramDataLimpio"
     New-Item -ItemType Directory -Path $cleanProgramData | Out-Null
@@ -125,10 +164,11 @@ try {
     Assert-Check "Unhandled exception guard in test-backup-drill-guard.ps1" $false "$($_.Exception.Message) $($_.InvocationInfo.PositionMessage)"
 } finally {
     if ($taskCreated) { Unregister-ScheduledTask -TaskName $taskName -TaskPath $taskPath -Confirm:$false -ErrorAction SilentlyContinue }
+    foreach ($n in $eventTasks) { Unregister-ScheduledTask -TaskName $n -TaskPath $taskPath -Confirm:$false -ErrorAction SilentlyContinue }
     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-if ($script:total -lt 8) { Assert-Check "Minimum executed check count (8)" $false "Solo se ejecutaron $($script:total)." }
+if ($script:total -lt 14) { Assert-Check "Minimum executed check count (14)" $false "Solo se ejecutaron $($script:total)." }
 Write-Host " Backup Drill Guard Tests Executed: $($script:total) (Passed: $($script:total - $script:failed), Failed: $($script:failed))"
 if ($script:failed -gt 0) { exit 1 }
 exit 0

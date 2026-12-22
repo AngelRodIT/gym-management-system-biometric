@@ -62,6 +62,7 @@ $RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).ProviderPath
 $script:totalChecks = 0
 $script:passedChecks = 0
 $script:failedChecks = 0
+$script:bodyChecks = 0
 $script:checkLog = New-Object System.Collections.Generic.List[object]
 
 function Assert-Check {
@@ -114,10 +115,25 @@ function Get-HostBackupDirectories {
     foreach ($root in @([Environment]::GetFolderPath('CommonApplicationData'), $env:ProgramData)) {
         if (-not [string]::IsNullOrWhiteSpace($root)) { $dirs.Add([System.IO.Path]::GetFullPath((Join-Path $root "GymSystem"))) }
     }
-    foreach ($root in @([Environment]::GetFolderPath('ProgramFiles'), $env:ProgramFiles)) {
+    # En PowerShell de 32 bits las dos primeras son "Program Files (x86)"; ProgramW6432 es siempre la de 64 bits.
+    foreach ($root in @([Environment]::GetFolderPath('ProgramFiles'), $env:ProgramFiles, $env:ProgramW6432)) {
         if (-not [string]::IsNullOrWhiteSpace($root)) { $dirs.Add([System.IO.Path]::GetFullPath((Join-Path $root "GymSystem\Backup"))) }
     }
     return @($dirs | Select-Object -Unique)
+}
+
+function Test-DrillEventSubscription {
+    # $true si una tarea con este desencadenador por evento podria arrancar con los eventos sinteticos 1000/1001 de origen
+    # GymSystemBackup: los cita, o escucha el registro Application sin filtrar por origen. Ante la duda, $true.
+    param([string]$Subscription)
+    if ($Subscription -match 'GymSystemBackup') { return $true }
+    try { $xml = [xml]$Subscription } catch { return $Subscription -match 'Application' }
+    foreach ($select in @($xml.SelectNodes('//Select'))) {
+        $channel = $select.GetAttribute('Path')
+        if ([string]::IsNullOrWhiteSpace($channel)) { $channel = $select.ParentNode.GetAttribute('Path') }
+        if ($channel -eq 'Application' -and $select.InnerText -notmatch 'Provider') { return $true }
+    }
+    return $false
 }
 
 function Get-HostBackupMarkers {
@@ -135,6 +151,9 @@ function Get-HostBackupMarkers {
         $commandText = (@($t.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments)" }) -join ' ')
         if ($t.TaskPath -like '\GymSystem\*' -or $commandText -match 'Backup-Database\.ps1|Send-BackupAlert\.ps1') {
             $markers.Add("tarea programada '$($t.TaskPath)$($t.TaskName)'")
+        } elseif ($t.TaskPath -notlike '\Microsoft\*' -and
+            @($t.Triggers | Where-Object { $_.Subscription -and (Test-DrillEventSubscription -Subscription $_.Subscription) }).Count -gt 0) {
+            $markers.Add("tarea programada '$($t.TaskPath)$($t.TaskName)' (se dispara con los eventos GymSystemBackup que emite el simulacro)")
         }
     }
     return @($markers)
@@ -163,11 +182,21 @@ function Invoke-DrillRegistration {
         [Parameter(Mandatory = $true)][object[]]$Arguments,
         [string]$FallbackOutbox = "",
         [string]$ProgramDataOverride = "",
-        [string]$TaskPath = $drillTaskPath
+        [string]$TaskPath = $drillTaskPath,
+        # Sin bandeja aislada en la tarea: solo para probar la bandeja por defecto (en un %ProgramData% redirigido) con un
+        # nombre que Windows no puede guardar, de modo que nunca exista una tarea SYSTEM que use la bandeja real.
+        [switch]$UseDefaultFallback
     )
     if (-not $TaskName.Contains($runId)) { throw "El nombre de tarea '$TaskName' debe contener el identificador de la corrida '$runId'." }
-    if ([string]::IsNullOrWhiteSpace($FallbackOutbox)) { $FallbackOutbox = $defaultOutbox }
-    $all = @($Arguments) + @("-TaskName", $TaskName, "-TaskPath", $TaskPath, "-AlertFallbackOutboxDirectory", $FallbackOutbox)
+    $all = @($Arguments) + @("-TaskName", $TaskName, "-TaskPath", $TaskPath)
+    if ($UseDefaultFallback) {
+        if ($TaskName -notmatch '[<>?]' -or [string]::IsNullOrWhiteSpace($ProgramDataOverride) -or $FallbackOutbox) {
+            throw "-UseDefaultFallback exige un nombre de tarea que Windows no admita, -ProgramDataOverride y ningun -FallbackOutbox."
+        }
+    } else {
+        if ([string]::IsNullOrWhiteSpace($FallbackOutbox)) { $FallbackOutbox = $defaultOutbox }
+        $all += @("-AlertFallbackOutboxDirectory", $FallbackOutbox)
+    }
     return Invoke-PsFile -ScriptPath $registerPs1 -Arguments $all -ProgramDataOverride $ProgramDataOverride
 }
 
@@ -177,11 +206,18 @@ function Get-DrillTasks {
 }
 
 function Remove-DrillTasks {
+    # Intenta eliminar todas aunque alguna falle y despues informa de todos los fallos
     param([string]$NamePattern = "*")
+    $errors = @()
     foreach ($t in @(Get-DrillTasks -NamePattern $NamePattern)) {
-        if ($t.State -eq 'Running') { Stop-ScheduledTask -InputObject $t -ErrorAction SilentlyContinue }
-        Unregister-ScheduledTask -TaskName $t.TaskName -TaskPath $t.TaskPath -Confirm:$false -ErrorAction Stop
+        try {
+            if ($t.State -eq 'Running') { Stop-ScheduledTask -InputObject $t -ErrorAction SilentlyContinue }
+            Unregister-ScheduledTask -TaskName $t.TaskName -TaskPath $t.TaskPath -Confirm:$false -ErrorAction Stop
+        } catch {
+            $errors += "$($t.TaskName): $($_.Exception.Message)"
+        }
     }
+    if ($errors.Count -gt 0) { throw "No se pudieron eliminar tareas del simulacro: $($errors -join '; ')" }
 }
 
 function Invoke-DrillTask {
@@ -1049,8 +1085,8 @@ try {
         Set-ProtectedAdminDirectory -Path $defProgramData
         $defParent = Join-Path $defProgramData "GymSystem"
         $defOutbox = Join-Path $defParent "BackupAlerts"
-        $defReg = Invoke-PsFile -ScriptPath $registerPs1 -ProgramDataOverride $defProgramData -Arguments @("-BackupDirectory", (Join-Path $tempRoot "def_bk"), "-LogDirectory", (Join-Path $tempRoot "def_log"),
-            "-InstallDirectory", (Join-Path $secureRoot "def_inst"), "-NoSqlServiceAccount", "-SqlcmdPath", $a7SafeSqlcmd, "-TaskName", "GymDrillDef_${runId}_<?>", "-TaskPath", $drillTaskPath)
+        $defReg = Invoke-DrillRegistration -TaskName "GymDrillDef_${runId}_<?>" -UseDefaultFallback -ProgramDataOverride $defProgramData -Arguments @("-BackupDirectory", (Join-Path $tempRoot "def_bk"), "-LogDirectory", (Join-Path $tempRoot "def_log"),
+            "-InstallDirectory", (Join-Path $secureRoot "def_inst"), "-NoSqlServiceAccount", "-SqlcmdPath", $a7SafeSqlcmd)
         $defTasks = @(Get-DrillTasks -NamePattern "GymDrillDef_*")
         Remove-DrillTasks -NamePattern "GymDrillDef_*"
         $defProtected = @(@($defParent, $defOutbox) | Where-Object { (Test-Path -LiteralPath $_ -PathType Container) -and (Get-Acl -LiteralPath $_).AreAccessRulesProtected -and
@@ -1058,6 +1094,34 @@ try {
         Assert-Check "Register-BackupTask creates and protects the default fallback outbox and its parent" `
             ($defProtected -and $defReg.Text.Contains("TASK_ALERT_OUTBOX_PROTECTED=$defOutbox")) "protegidas=$defProtected out=$($defReg.Text)"
         Assert-Check "Registration with a name Windows cannot store fails and leaves no task" ($defReg.ExitCode -ne 0 -and $defReg.Text -notmatch 'TASK_REGISTERED=' -and $defTasks.Count -eq 0) "exit=$($defReg.ExitCode), tareas=$($defTasks.Count)"
+
+        # A7c5. Si falla la eliminacion de una tarea, la limpieza intenta igualmente las demas. Tareas inocuas: deshabilitadas,
+        # sin desencadenador y sin los scripts de respaldo.
+        $rmPattern = "GymDrillRm?_$runId"
+        foreach ($n in 1..3) {
+            $null = Register-ScheduledTask -TaskName "GymDrillRm${n}_$runId" -TaskPath $drillTaskPath -Action (New-ScheduledTaskAction -Execute "$tempRoot\inexistente.exe") `
+                -Settings (New-ScheduledTaskSettingsSet -Disable) -ErrorAction Stop
+        }
+        $rmBefore = @(Get-DrillTasks -NamePattern $rmPattern).Count
+        $rm = & {
+            # Sustituye al cmdlet solo en este bloque: falla con la primera tarea que se intenta y elimina el resto
+            $attempts = New-Object System.Collections.Generic.List[string]
+            function Unregister-ScheduledTask {
+                [CmdletBinding()]
+                param([string]$TaskName, [string]$TaskPath, [switch]$Confirm)
+                $attempts.Add($TaskName)
+                if ($attempts.Count -eq 1) { throw "fallo sintetico" }
+                ScheduledTasks\Unregister-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath -Confirm:$false -ErrorAction Stop
+            }
+            $message = ""
+            try { Remove-DrillTasks -NamePattern $rmPattern } catch { $message = $_.Exception.Message }
+            [PSCustomObject]@{ Attempts = $attempts.ToArray(); Message = $message }
+        }
+        $rmLeft = @(Get-DrillTasks -NamePattern $rmPattern | ForEach-Object { $_.TaskName })
+        Remove-DrillTasks -NamePattern $rmPattern
+        Assert-Check "Task cleanup keeps going after one task fails to unregister and reports the failure" `
+            ($rmBefore -eq 3 -and $rm.Attempts.Count -eq 3 -and $rmLeft.Count -eq 1 -and $rmLeft[0] -eq $rm.Attempts[0] -and $rm.Message.Contains("$($rm.Attempts[0]): fallo sintetico")) `
+            "antes=$rmBefore, intentos=[$($rm.Attempts -join ', ')], restantes=[$($rmLeft -join ', ')], error=$($rm.Message)"
 
         # A7d. OutboxDirectory invalido en un JSON valido: el notificador entrega igual en la reserva (exit 3) y el registro lo rechaza
         foreach ($badOb in @('C:\bandeja|<invalida>', 'relativa\bandeja')) {
@@ -1596,6 +1660,8 @@ exit $code
     $canaryTouched = @(@($canaryOutbox, $canaryPickup) | Where-Object { Test-Path -LiteralPath $_ })
     Assert-Check "No drill subprocess used the inherited GYM_BACKUP_ALERT_CONFIG (canary outbox and e-mail pickup untouched)" `
         ($env:GYM_BACKUP_ALERT_CONFIG -eq $canaryCfg -and $canaryTouched.Count -eq 0) "usadas=[$($canaryTouched -join ', ')]"
+    # Ultima instruccion del cuerpo: si no se alcanza, queda en 0 y falla el minimo de comprobaciones
+    $script:bodyChecks = $script:totalChecks
 } catch {
     $pos = if ($_.InvocationInfo) { $_.InvocationInfo.PositionMessage } else { "" }
     Assert-Check "Unhandled exception guard in test-backup-drill.ps1" $false "Excepcion no controlada: $($_.Exception.Message) $pos"
@@ -1649,9 +1715,12 @@ exit $code
     Assert-Check "Drill left no trace in the machine backup outbox, config, install directory, tasks or environment" ($markersAfter.Count -eq 0) "encontrados=[$($markersAfter -join '; ')]"
 }
 
-$minimumChecks = if ($RequireLive) { 120 } else { 60 }
-if ($script:totalChecks -lt $minimumChecks) {
-    Assert-Check "Minimum executed check count ($minimumChecks)" $false "Solo se ejecutaron $($script:totalChecks) comprobaciones (posible terminacion prematura)."
+# Numero exacto de comprobaciones del cuerpo, sin las de limpieza: estas se ejecutan tambien tras una terminacion prematura y
+# su numero depende de lo que se llego a crear. Al anadir o quitar comprobaciones hay que actualizarlo.
+$minimumChecks = if ($RequireLive) { 117 } else { 78 }
+Write-Host "Comprobaciones del cuerpo: $($script:bodyChecks) (minimo $minimumChecks)"
+if ($script:bodyChecks -lt $minimumChecks) {
+    Assert-Check "Minimum executed check count ($minimumChecks)" $false "El cuerpo del simulacro completo $($script:bodyChecks) comprobaciones (terminacion prematura o bloque omitido)."
 }
 
 # ---------------- Resumen (JSON + Markdown + GITHUB_STEP_SUMMARY) ----------------
