@@ -1797,6 +1797,31 @@ GO
     dbo.ReferenciasCobroEmitidas y dbo.ReferenciasCobroAnuladas).
 ==========================================================*/
 
+-- Forma canónica de la referencia: misma regla que AuditoriaSanitizador.ColapsarEspacios en Core.
+CREATE OR ALTER FUNCTION dbo.fn_ReferenciaCobro_Canonica (@Referencia NVARCHAR(64))
+RETURNS NVARCHAR(128)
+AS
+BEGIN
+    -- Todo espacio Unicode (y los controles habituales) pasa a N' ' y cada tramo se reduce a uno solo.
+    DECLARE @Espacios NVARCHAR(40) =
+            NCHAR(0x0009) + NCHAR(0x000A) + NCHAR(0x000B) + NCHAR(0x000C) + NCHAR(0x000D) + NCHAR(0x0001)
+            + NCHAR(0x0085) + NCHAR(0x00A0) + NCHAR(0x1680) + NCHAR(0x2000) + NCHAR(0x2001) + NCHAR(0x2002)
+            + NCHAR(0x2003) + NCHAR(0x2004) + NCHAR(0x2005) + NCHAR(0x2006) + NCHAR(0x2007) + NCHAR(0x2008)
+            + NCHAR(0x2009) + NCHAR(0x200A) + NCHAR(0x2028) + NCHAR(0x2029) + NCHAR(0x202F) + NCHAR(0x205F)
+            + NCHAR(0x3000);
+    DECLARE @Marca NCHAR(1) = NCHAR(0x0001);
+    DECLARE @Texto NVARCHAR(200) = TRANSLATE(
+        @Referencia COLLATE Latin1_General_100_BIN2,
+        @Espacios,
+        REPLICATE(N' ', DATALENGTH(@Espacios) / 2));
+
+    SET @Texto = REPLACE(@Texto COLLATE Latin1_General_100_BIN2, N' ', N' ' + @Marca);
+    SET @Texto = REPLACE(@Texto COLLATE Latin1_General_100_BIN2, @Marca + N' ', N'');
+    SET @Texto = REPLACE(@Texto COLLATE Latin1_General_100_BIN2, @Marca, N'');
+    RETURN LTRIM(RTRIM(@Texto));
+END
+GO
+
 CREATE OR ALTER PROCEDURE dbo.usp_ReferenciaCobro_Emitir
     @ReferenciaOperacion NVARCHAR(64),
     @IdMiembro BIGINT,
@@ -1856,7 +1881,8 @@ BEGIN
 
         DECLARE @PagoId BIGINT = NULL;
         DECLARE @PagoMiembroId BIGINT = NULL;
-        SELECT TOP (1) @PagoId = id, @PagoMiembroId = IdMiembro
+        DECLARE @PagoRef NVARCHAR(64) = NULL;
+        SELECT TOP (1) @PagoId = id, @PagoMiembroId = IdMiembro, @PagoRef = ReferenciaOperacion
         FROM dbo.Pagos WITH (UPDLOCK, HOLDLOCK)
         WHERE ReferenciaOperacion = @Ref;
 
@@ -1877,11 +1903,18 @@ BEGIN
                 END;
 
                 DECLARE @PatronSocioPago NVARCHAR(60) = N'SocioId=' + CAST(@IdMiembro AS NVARCHAR(20)) + N';%';
+                DECLARE @SegmentoRefPago NVARCHAR(140) = N'; Ref=' + dbo.fn_ReferenciaCobro_Canonica(@PagoRef) + N';';
                 DECLARE @TotalAuditPago BIGINT = 0;
                 DECLARE @CoincidenAuditPago BIGINT = 0;
                 SELECT
                     @TotalAuditPago = COUNT_BIG(*),
-                    @CoincidenAuditPago = ISNULL(SUM(CASE WHEN resultado = N'EXITOSO' AND detalle LIKE @PatronSocioPago THEN CAST(1 AS BIGINT) ELSE CAST(0 AS BIGINT) END), 0)
+                    @CoincidenAuditPago = ISNULL(SUM(CASE
+                        WHEN resultado = N'EXITOSO'
+                         AND detalle LIKE @PatronSocioPago
+                         AND CHARINDEX(@SegmentoRefPago COLLATE Latin1_General_100_BIN2, detalle + N';') > 0
+                        THEN CAST(1 AS BIGINT)
+                        ELSE CAST(0 AS BIGINT)
+                    END), 0)
                 FROM dbo.AuditoriaOperaciones
                 WHERE operacion = N'COBRO_PLAN'
                   AND entidad = N'Pago'
@@ -2035,7 +2068,8 @@ BEGIN
         -- 2. Nunca anular una referencia ya pagada (lectura bloqueante válida bajo RCSI)
         DECLARE @PagoId BIGINT = NULL;
         DECLARE @PagoMiembroId BIGINT = NULL;
-        SELECT TOP (1) @PagoId = id, @PagoMiembroId = IdMiembro
+        DECLARE @PagoRef NVARCHAR(64) = NULL;
+        SELECT TOP (1) @PagoId = id, @PagoMiembroId = IdMiembro, @PagoRef = ReferenciaOperacion
         FROM dbo.Pagos WITH (UPDLOCK, HOLDLOCK)
         WHERE ReferenciaOperacion = @Ref;
 
@@ -2056,11 +2090,18 @@ BEGIN
                 END;
 
                 DECLARE @PatronSocioPago NVARCHAR(60) = N'SocioId=' + CAST(@IdMiembro AS NVARCHAR(20)) + N';%';
+                DECLARE @SegmentoRefPago NVARCHAR(140) = N'; Ref=' + dbo.fn_ReferenciaCobro_Canonica(@PagoRef) + N';';
                 DECLARE @TotalAuditPago BIGINT = 0;
                 DECLARE @CoincidenAuditPago BIGINT = 0;
                 SELECT
                     @TotalAuditPago = COUNT_BIG(*),
-                    @CoincidenAuditPago = ISNULL(SUM(CASE WHEN resultado = N'EXITOSO' AND detalle LIKE @PatronSocioPago THEN CAST(1 AS BIGINT) ELSE CAST(0 AS BIGINT) END), 0)
+                    @CoincidenAuditPago = ISNULL(SUM(CASE
+                        WHEN resultado = N'EXITOSO'
+                         AND detalle LIKE @PatronSocioPago
+                         AND CHARINDEX(@SegmentoRefPago COLLATE Latin1_General_100_BIN2, detalle + N';') > 0
+                        THEN CAST(1 AS BIGINT)
+                        ELSE CAST(0 AS BIGINT)
+                    END), 0)
                 FROM dbo.AuditoriaOperaciones
                 WHERE operacion = N'COBRO_PLAN'
                   AND entidad = N'Pago'

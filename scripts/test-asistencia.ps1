@@ -3111,8 +3111,6 @@ namespace Gym_System.Tests
                         {
                             ResumenCobro resumenA = caja.PrepararResumenCobro(idSocioPagoA, idPlanBase, fechaPago);
                             SolicitudCobro solA = SolicitudCobro.CrearConfirmada(resumenA, "Efectivo", CobroReferencia.GenerarNueva());
-                            // Referencia ya emitida: así quien espera y revalida es la transacción del cobro, no la de la emisión.
-                            caja.RegistrarReferenciaPendiente(idSocioPagoA, solA.ReferenciaOperacion);
 
                             using (SqlConnection connReset = new SqlConnection(adminCs))
                             {
@@ -3189,7 +3187,6 @@ namespace Gym_System.Tests
                         {
                             ResumenCobro resumenB = caja.PrepararResumenCobro(idSocioPagoB, idPlanBase, fechaPago);
                             SolicitudCobro solB = SolicitudCobro.CrearConfirmada(resumenB, "Efectivo", CobroReferencia.GenerarNueva());
-                            caja.RegistrarReferenciaPendiente(idSocioPagoB, solB.ReferenciaOperacion);
                             using (SqlConnection connLockM = new SqlConnection(adminCs))
                             {
                                 connLockM.Open();
@@ -3240,12 +3237,10 @@ namespace Gym_System.Tests
                         // 2c) RegistrarPagoHistorial también rechaza si el token fue revocado en el servidor.
                         byte[] tokPagoH = operadoresSql.AbrirSesionServidor("recep.pago47b", "HASH_PAGO47B");
                         OperadorAutenticado opPagoH = new OperadorAutenticado(idOpPagoB, "recep.pago47b", "Recepcion Pago 47B", RolOperador.Recepcion, relojUtc, false, tokPagoH);
+                        operadoresSql.CerrarSesionServidor(tokPagoH);
                         using (SesionOperador.UsarContextoTemporal(opPagoH, relojUtc))
                         {
-                            string refHist = CobroReferencia.GenerarNueva();
-                            caja.RegistrarReferenciaPendiente(idSocioPagoH, refHist);
-                            operadoresSql.CerrarSesionServidor(tokPagoH);
-                            AssertLanza<AutorizacionException>(() => caja.RegistrarPagoHistorial(idPlanBase, fechaPago, 500m, idSocioPagoH, refHist, "Efectivo"));
+                            AssertLanza<AutorizacionException>(() => caja.RegistrarPagoHistorial(idPlanBase, fechaPago, 500m, idSocioPagoH, CobroReferencia.GenerarNueva(), "Efectivo"));
                         }
                         if (Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.Pagos WHERE IdMiembro = " + idSocioPagoH.ToString(CultureInfo.InvariantCulture) + ";") != 0)
                             throw new Exception("2c: RegistrarPagoHistorial confirmó un pago con token revocado.");
@@ -3393,18 +3388,7 @@ namespace Gym_System.Tests
                                 },
                                 () =>
                                 {
-                                    reset = Task.Run(() =>
-                                    {
-                                        using (SqlConnection c = new SqlConnection(adminCs))
-                                        {
-                                            c.Open();
-                                            using (SqlTransaction t = c.BeginTransaction())
-                                            {
-                                                RestablecerClave47(t, tokenAdmin, idOp, usuario);
-                                                t.Commit();
-                                            }
-                                        }
-                                    });
+                                    reset = Task.Run(() => RestablecerClaveYConfirmar47(adminCs, tokenAdmin, idOp, usuario));
                                     resetAdelantado = reset.Wait(1000);
                                 },
                                 confirmarBloqueo: false);
@@ -3462,6 +3446,55 @@ namespace Gym_System.Tests
                             caja.RegistrarReferenciaPendiente(idSocio, CobroReferencia.GenerarNueva());
                         }
                         if (Escalar(adminCs, sqlEmitidas) != 1) throw new Exception("Con sesión vigente la referencia no se emitió.");
+                    }));
+
+                Ejecutar(resultados, "SQL (#47 r2): la transacción de los dos cobros, posterior a la emisión, también valida el token y confirma con la sesión abierta: una revocación remota espera a su COMMIT y un cierre local la revierte sin pago", () =>
+                    ConSesionesSql47(adminCs, operadoresSql, relojUtc, "cobro47", (caja, idOp, usuario) =>
+                    {
+                        long idSocio = CrearSocio47(adminCs, "Socio Cobro Tx 47");
+                        long idPlan = Escalar(adminCs, "SELECT TOP 1 id FROM dbo.Membresias WHERE nombre = N'Plan Mensual Base';");
+                        string sqlPagos = "SELECT COUNT_BIG(*) FROM dbo.Pagos WHERE IdMiembro = " + idSocio.ToString(CultureInfo.InvariantCulture) + ";";
+                        // La emisión no toca dbo.Membresias: quien espera este bloqueo es siempre la transacción del cobro.
+                        Action<SqlTransaction> bloquearPlan = tx =>
+                        {
+                            using (SqlCommand cmd = new SqlCommand("SELECT id FROM dbo.Membresias WITH (XLOCK, ROWLOCK) WHERE id = @Id;", tx.Connection, tx))
+                            {
+                                cmd.Parameters.Add("@Id", SqlDbType.BigInt).Value = idPlan;
+                                cmd.ExecuteScalar();
+                            }
+                        };
+                        Action<ResumenCobro>[] caminos = new Action<ResumenCobro>[]
+                        {
+                            resumen => caja.RegistrarPagoIdempotente(SolicitudCobro.CrearConfirmada(resumen, "Efectivo", CobroReferencia.GenerarNueva())),
+                            resumen => caja.RegistrarPagoHistorial(idPlan, DateTime.Today, 500m, idSocio, CobroReferencia.GenerarNueva(), "Efectivo")
+                        };
+                        for (int i = 0; i < caminos.Length; i++)
+                        {
+                            Action<ResumenCobro> camino = caminos[i];
+                            using (SesionOperador.UsarContextoTemporal(AbrirOperador47(operadoresSql, idOp, usuario, relojUtc), relojUtc))
+                            {
+                                ResumenCobro resumen = caja.PrepararResumenCobro(idSocio, idPlan, DateTime.Today);
+                                Task cerrar = null;
+                                AutorizacionException ex = EjecutarConBloqueo47(adminCs, bloquearPlan, () => camino(resumen), () => cerrar = CerrarLocal47(), confirmarBloqueo: false);
+                                if (!cerrar.Wait(TimeSpan.FromSeconds(10))) throw new Exception("Cobro " + i + ": Cerrar() no terminó.");
+                                if (ex == null || Escalar(adminCs, sqlPagos) != i) throw new Exception("Cobro " + i + ": se confirmó con la sesión local cerrada.");
+                            }
+
+                            using (SesionOperador.UsarContextoTemporal(AbrirOperador47(operadoresSql, idOp, usuario, relojUtc), relojUtc))
+                            {
+                                ResumenCobro resumen = caja.PrepararResumenCobro(idSocio, idPlan, DateTime.Today);
+                                Task reset = null;
+                                bool resetAdelantado = false;
+                                AutorizacionException ex = EjecutarConBloqueo47(adminCs, bloquearPlan, () => camino(resumen), () =>
+                                {
+                                    reset = Task.Run(() => RestablecerClaveYConfirmar47(adminCs, tokenAdmin, idOp, usuario));
+                                    resetAdelantado = reset.Wait(1000);
+                                }, confirmarBloqueo: false);
+                                if (!reset.Wait(TimeSpan.FromSeconds(15))) throw new Exception("Cobro " + i + ": el restablecimiento no terminó.");
+                                if (resetAdelantado) throw new Exception("Cobro " + i + ": la revocación se confirmó con el cobro en curso.");
+                                if (ex != null || Escalar(adminCs, sqlPagos) != i + 1) throw new Exception("Cobro " + i + ": con sesión vigente no quedó registrado: " + (ex != null ? ex.Message : "sin pago"));
+                            }
+                        }
                     }));
 
                 Ejecutar(resultados, "SQL (#47 r2): la carga de contingencia usa la misma confirmación final: un cierre local entre el INSERT y el COMMIT la revierte sin fila ni auditoría", () =>
@@ -3570,6 +3603,19 @@ namespace Gym_System.Tests
                 cmd.Parameters.Add("@RequiereCambioClave", SqlDbType.Bit).Value = false;
                 cmd.Parameters.Add("@Actualizado", SqlDbType.Bit).Direction = ParameterDirection.Output;
                 cmd.ExecuteNonQuery();
+            }
+        }
+
+        private static void RestablecerClaveYConfirmar47(string adminCs, byte[] tokenAdmin, long idOp, string usuario)
+        {
+            using (SqlConnection conn = new SqlConnection(adminCs))
+            {
+                conn.Open();
+                using (SqlTransaction tx = conn.BeginTransaction())
+                {
+                    RestablecerClave47(tx, tokenAdmin, idOp, usuario);
+                    tx.Commit();
+                }
             }
         }
 
