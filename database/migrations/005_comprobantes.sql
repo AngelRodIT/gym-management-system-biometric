@@ -307,15 +307,28 @@ BEGIN TRY
     END;
 
     -- 5. Si el rol de mínimos privilegios ya existe, reafirmar permisos append-only en dbo.Pagos
-    --    y en dbo.ReferenciasCobroAnuladas
+    --    y en dbo.ReferenciasCobroAnuladas (sin debilitar DENY INSERT cuando la migración 007 ya está aplicada)
     IF EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'rl_GymAppRuntime' AND type = 'R')
     BEGIN
         EXEC sp_executesql N'
             GRANT SELECT, INSERT ON dbo.Pagos TO [rl_GymAppRuntime];
             DENY UPDATE, DELETE ON dbo.Pagos TO [rl_GymAppRuntime];
-            GRANT SELECT, INSERT ON dbo.ReferenciasCobroAnuladas TO [rl_GymAppRuntime];
-            DENY UPDATE, DELETE ON dbo.ReferenciasCobroAnuladas TO [rl_GymAppRuntime];
         ';
+        IF OBJECT_ID(N'dbo.ReferenciasCobroEmitidas', N'U') IS NULL
+        BEGIN
+            EXEC sp_executesql N'
+                GRANT SELECT, INSERT ON dbo.ReferenciasCobroAnuladas TO [rl_GymAppRuntime];
+                DENY UPDATE, DELETE ON dbo.ReferenciasCobroAnuladas TO [rl_GymAppRuntime];
+            ';
+        END
+        ELSE
+        BEGIN
+            EXEC sp_executesql N'
+                GRANT SELECT ON dbo.ReferenciasCobroAnuladas TO [rl_GymAppRuntime];
+                REVOKE INSERT ON dbo.ReferenciasCobroAnuladas FROM [rl_GymAppRuntime];
+                DENY INSERT, UPDATE, DELETE ON dbo.ReferenciasCobroAnuladas TO [rl_GymAppRuntime];
+            ';
+        END;
     END;
 
     -- 6. Verificar conservación exacta de conteos y totales antes de confirmar
