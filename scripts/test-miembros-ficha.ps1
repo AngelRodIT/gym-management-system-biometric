@@ -346,7 +346,17 @@ public sealed class PruebaFicha : MarshalByRefObject
         using (FileStream archivo = File.Create(Path.Combine(_salida, nombre + ".png"))) png.Save(archivo);
     }
 
-    private static void Comprobar(string nombre, bool ok, string detalle) { Resultados.Add((ok ? "PASS" : "FAIL") + "\t" + nombre + "\t" + detalle.Replace("\r", "").Replace("\n", " ")); }
+    private static void Comprobar(string nombre, bool ok, string detalle)
+    {
+        Resultados.Add((ok ? "PASS" : "FAIL") + "\t" + nombre + "\t" + detalle.Replace("\r", "").Replace("\n", " "));
+        // Rastro para saber en qué punto quedó si el proceso se bloquea.
+        Anotar(nombre);
+    }
+
+    private static void Anotar(string texto)
+    {
+        lock (Dialogos) File.AppendAllText(Path.Combine(_salida, "avance.txt"), texto + Environment.NewLine, Encoding.UTF8);
+    }
 
     private static string N(double v) { return v.ToString("0.#", CultureInfo.InvariantCulture); }
 
@@ -383,6 +393,7 @@ public sealed class PruebaFicha : MarshalByRefObject
                     texto.Append(parte);
                 }
                 lock (Dialogos) Dialogos.Add(titulo + ": " + texto);
+                Anotar("Diálogo: " + titulo + ": " + texto);
                 PostMessage(h, 0x0111, GetDlgItem(h, 7) != IntPtr.Zero ? (IntPtr)7 : (GetDlgItem(h, 1) != IntPtr.Zero ? (IntPtr)1 : (IntPtr)2), IntPtr.Zero);
                 Thread.Sleep(300);
                 return true;
@@ -455,7 +466,8 @@ INSERT INTO dbo.Miembros (nombre, telefono, direccion, edad, estado, fechaRegist
     $proc = Start-Process -FilePath $harnessExe -ArgumentList "`"$configPath`" `"$OutputDirectory`" `"$testCs`"" -PassThru -NoNewWindow
     if (-not $proc.WaitForExit(180000)) {
         $proc.Kill()
-        throw "El arnés no terminó en 180 s (posible diálogo modal sin atender)."
+        $avance = Get-Content -LiteralPath (Join-Path $OutputDirectory "avance.txt") -Encoding UTF8 -ErrorAction SilentlyContinue
+        throw "El arnés no terminó en 180 s (posible diálogo modal sin atender). Últimos pasos: $(($avance | Select-Object -Last 3) -join ' / ')"
     }
     if (-not (Test-Path -LiteralPath $resultPath)) { throw "El arnés terminó sin resultados (código $($proc.ExitCode))." }
     foreach ($linea in Get-Content -LiteralPath $resultPath -Encoding UTF8) {
