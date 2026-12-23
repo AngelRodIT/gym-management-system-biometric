@@ -55,7 +55,11 @@ CREATE TABLE dbo.Membresias
     fechaRetiro DATETIME NULL,
 
     CONSTRAINT CK_Membresias_Activa_FechaRetiro
-        CHECK (activa = 0 OR fechaRetiro IS NULL)
+        CHECK (activa = 0 OR fechaRetiro IS NULL),
+
+    -- Importes (migración 012): 0 es una cortesía; un importe negativo no es válido.
+    CONSTRAINT CK_Membresias_Precio_NoNegativo
+        CHECK (precio >= 0)
 );
 GO
 
@@ -186,7 +190,13 @@ CREATE TABLE dbo.Pagos
             VigenciaInicioHistorico IS NULL
             OR VigenciaFinHistorico IS NULL
             OR VigenciaFinHistorico >= VigenciaInicioHistorico
-        )
+        ),
+
+    CONSTRAINT CK_Pagos_Monto_NoNegativo
+        CHECK (Monto >= 0),
+
+    CONSTRAINT CK_Pagos_PrecioPlanHistorico_NoNegativo
+        CHECK (PrecioPlanHistorico >= 0)
 );
 GO
 
@@ -217,7 +227,10 @@ CREATE TABLE dbo.Visitas
 
     fecha DATETIME NOT NULL,
 
-    precio DECIMAL(10,2) NOT NULL
+    precio DECIMAL(10,2) NOT NULL,
+
+    CONSTRAINT CK_Visitas_Precio_NoNegativo
+        CHECK (precio >= 0)
 );
 GO
 

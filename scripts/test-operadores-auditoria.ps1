@@ -881,11 +881,13 @@ namespace Gym_System.Tests
                     connPlanes.InsertarMembresia(new Membresias_agregar(0, "Plan neg 3 dec", 1, -499.995m, "Meses")));
                 AssertLanza<ArgumentException>(fallos, "Bloqueante #7: InsertarMembresia rechaza nombre de 101 chars", () =>
                     connPlanes.InsertarMembresia(new Membresias_agregar(0, new string('N', 101), 1, 500m, "Meses")));
-                Membresias_agregar planNegValido = new Membresias_agregar(0, "Ajuste Negativo", 1, -10.50m, "Meses");
-                Membresias_conexion.ValidarMembresiaParaAlta(planNegValido);
-                if (planNegValido.Precio != -10.50m || planNegValido.Nombre != "Ajuste Negativo")
+                AssertLanza<ArgumentException>(fallos, "#78: InsertarMembresia rechaza un precio negativo", () =>
+                    connPlanes.InsertarMembresia(new Membresias_agregar(0, "Ajuste Negativo", 1, -10.50m, "Meses")));
+                Membresias_agregar planCortesia = new Membresias_agregar(0, "Cortesía", 1, 0m, "Meses");
+                Membresias_conexion.ValidarMembresiaParaAlta(planCortesia);
+                if (planCortesia.Precio != 0m || planCortesia.Nombre != "Cortesía")
                 {
-                    fallos.Add("Bloqueante #7: ValidarMembresiaParaAlta mutó el DTO válido negativo.");
+                    fallos.Add("Bloqueante #7: ValidarMembresiaParaAlta mutó el DTO válido de cortesía.");
                 }
 
                 // Crear segundo admin y cuenta de recepción
