@@ -25,12 +25,16 @@ namespace BiometricApp
             public string Membresia { get; set; }
             public DateTime FechaFin { get; set; }
 
-            public HuellaVerificadaEventArgs(long id, string nombre, string membresia, DateTime fechaFin)
+            /// <summary>Turno del lector en que se puso el dedo: si ya no es el de la recepción, no se registra la entrada.</summary>
+            public int Turno { get; }
+
+            public HuellaVerificadaEventArgs(long id, string nombre, string membresia, DateTime fechaFin, int turno)
             {
                 IdMiembro = id;
                 Nombre = nombre;
                 Membresia = membresia;
                 FechaFin = fechaFin;
+                Turno = turno;
             }
         }
 
@@ -75,6 +79,8 @@ namespace BiometricApp
             // Suscribirse al manager — nunca al SDK directamente
             FingerprintManager.Instance.HuellaParaVerificar += OnHuellaParaVerificar;
             FingerprintManager.Instance.ErrorLector += OnErrorLectorDispositivo;
+            FingerprintManager.Instance.AvisoLector += OnErrorLector;
+            FingerprintManager.Instance.VerificacionIniciada += OnVerificacionIniciada;
             FingerprintManager.Instance.ImagenCapturada += OnImagenCapturada;
             FingerprintManager.Instance.CapturaDescartada += OnCapturaDescartada;
 
@@ -98,19 +104,13 @@ namespace BiometricApp
             ActualizarTexto("Conectando con el lector…", lblPlaceFinger.ForeColor);
             lector.AbrirAsync().ContinueWith(apertura =>
             {
-                if (apertura.Result != null)
-                {
-                    ActualizarTexto("Lector no disponible.", Color.Red);
-                    return;
-                }
-
-                MostrarListo();
-                lector.IniciarVerificacion(turno);
+                if (apertura.Result != null) ActualizarTexto("Lector no disponible.", Color.Red);
+                else if (!lector.IniciarVerificacion(turno) && lector.Reservado) ActualizarTexto("Lector en pausa.", lblPlaceFinger.ForeColor);
             });
         }
 
-        /// <summary>Quita el último aviso de error: el lector vuelve a leer. Se puede llamar desde cualquier hilo.</summary>
-        public void MostrarListo()
+        // Quita el último aviso: el lector lee. Pedir el dedo solo es cierto mientras se verifica.
+        private void OnVerificacionIniciada(object sender, EventArgs e)
         {
             ActualizarTexto("Coloque su dedo en el lector.", Color.Green);
         }
@@ -425,10 +425,17 @@ namespace BiometricApp
                 }
             };
 
-            if (lblPlaceFinger.InvokeRequired)
-                lblPlaceFinger.BeginInvoke(actualizarTexto);
-            else
-                actualizarTexto();
+            try
+            {
+                if (lblPlaceFinger.InvokeRequired)
+                    lblPlaceFinger.BeginInvoke(actualizarTexto);
+                else
+                    actualizarTexto();
+            }
+            catch (InvalidOperationException)
+            {
+                // La recepción se está cerrando.
+            }
         }
 
         private void VerificarEnBaseDeDatos(Fmd fingerFmd)
@@ -445,14 +452,17 @@ namespace BiometricApp
                 if (!lector.SigueEnRecepcion(turno))
                 {
                     // Mientras se identificaba (puede esperar a SQL) empezó un alta o se detuvo la recepción: no se registra la entrada.
-                    NotificarLecturaNoIdentificada("La lectura se interrumpió. Vuelva a colocar el dedo.");
+                    // Si el alta ya se cerró, la recepción puede haber decidido otra entrada desde entonces: no se borra.
+                    const string motivo = "La lectura se interrumpió. Vuelva a colocar el dedo.";
+                    if (lector.Reservado) NotificarLecturaNoIdentificada(motivo);
+                    else OnErrorLector(this, motivo);
                 }
                 else if (match != null && match.Exitoso)
                 {
                     if (!IsDisposed)
                     {
                         HuellaVerificada?.Invoke(this,
-                            new HuellaVerificadaEventArgs(match.IdMiembro, match.Nombre, match.Membresia, match.FechaFin));
+                            new HuellaVerificadaEventArgs(match.IdMiembro, match.Nombre, match.Membresia, match.FechaFin, turno));
                     }
                 }
                 else if (match != null && match.DatosNoDisponibles)
@@ -492,6 +502,8 @@ namespace BiometricApp
             _inicializado = false;
             FingerprintManager.Instance.HuellaParaVerificar -= OnHuellaParaVerificar;
             FingerprintManager.Instance.ErrorLector -= OnErrorLectorDispositivo;
+            FingerprintManager.Instance.AvisoLector -= OnErrorLector;
+            FingerprintManager.Instance.VerificacionIniciada -= OnVerificacionIniciada;
             FingerprintManager.Instance.ImagenCapturada -= OnImagenCapturada;
             FingerprintManager.Instance.CapturaDescartada -= OnCapturaDescartada;
             FingerprintManager.Instance.DetenerVerificacion();

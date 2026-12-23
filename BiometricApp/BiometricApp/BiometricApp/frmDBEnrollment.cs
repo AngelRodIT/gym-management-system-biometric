@@ -26,6 +26,7 @@ namespace BiometricApp
             FingerprintManager.Instance.EnrolamientoCompleto += OnCompleto;
             FingerprintManager.Instance.EnrolamientoError += OnError;
             FingerprintManager.Instance.ErrorLector += OnErrorLector;
+            FingerprintManager.Instance.AvisoLector += OnErrorLector;
             FingerprintManager.Instance.ImagenCapturada += OnImagenCapturada;
 
             EmpezarEnrolamiento();
@@ -90,6 +91,7 @@ namespace BiometricApp
             FingerprintManager.Instance.EnrolamientoCompleto -= OnCompleto;
             FingerprintManager.Instance.EnrolamientoError -= OnError;
             FingerprintManager.Instance.ErrorLector -= OnErrorLector;
+            FingerprintManager.Instance.AvisoLector -= OnErrorLector;
             FingerprintManager.Instance.ImagenCapturada -= OnImagenCapturada;
         }
 

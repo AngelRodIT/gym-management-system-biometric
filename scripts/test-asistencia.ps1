@@ -430,7 +430,7 @@ try {
 
     Assert-Check "UI: SistemaAcceso usa ServicioAsistencia y muestra decisión, motivo y siguiente paso" (
         ($accesoCsText -match 'new\s+ServicioAsistencia\s*\(') -and
-        ($accesoCsText -match '\.RegistrarPorHuella\s*\(\s*idMiembro\s*\)') -and
+        ($accesoCsText -match '\.RegistrarPorHuella\s*\(\s*idMiembro\s*,\s*\(\)\s*=>\s*FingerprintManager\.Instance\.SigueEnRecepcion\(turno\)\s*\)') -and
         ($accesoCsText -match '\.RegistrarManual\s*\(\s*idMiembro\s*,\s*motivo\s*\)') -and
         ($accesoCsText -match 'decision\.Motivo') -and
         ($accesoCsText -match 'decision\.AccionSugerida') -and
@@ -1755,6 +1755,38 @@ namespace Gym_System.Tests
                             throw new Exception("Manual de vencido: " + r.Decision.Estado + ", registrada=" + r.AsistenciaRegistrada);
                         long audit = Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'ASISTENCIA_MANUAL' AND resultado = N'DENEGADO' AND entidadId IS NULL AND detalle LIKE N'%SocioId=" + id + ";%Decision=Vencido%NO_ADMITIDO%';");
                         if (audit != 1) throw new Exception("No se auditó el intento manual denegado.");
+                    });
+
+                    Ejecutar(resultados, "SQL: si se abre un alta entre el INSERT y el COMMIT, la huella no registra la entrada ni el rechazo; si no se abre, sí (#88)", () =>
+                    {
+                        Ejecutar(adminCs, @"
+                            DECLARE @Hoy DATE = CAST(SYSDATETIME() AS DATE);
+                            DECLARE @Plan BIGINT = (SELECT TOP 1 id FROM dbo.Membresias WHERE nombre = N'Plan Mensual Base');
+                            INSERT INTO dbo.Miembros (nombre, estado, fechaRegistro, fechaInicio, fechaFin, idMembresia) VALUES
+                                (N'Socio Alta Abierta', N'Activo', '2026-01-01', DATEADD(DAY, -10, @Hoy), DATEADD(DAY, 20, @Hoy), @Plan),
+                                (N'Socio Alta Abierta Vencido', N'Activo', '2026-01-01', DATEADD(DAY, -40, @Hoy), DATEADD(DAY, -10, @Hoy), @Plan);");
+                        foreach (string nombre in new[] { "Socio Alta Abierta", "Socio Alta Abierta Vencido" })
+                        {
+                            long id = IdSocio(adminCs, nombre);
+                            string rechazos = "SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'ACCESO_RECHAZO_HUELLA' AND entidadId = " + id + ";";
+                            bool vigente = true;
+                            Asistencia_conexion repo = CrearRepoRuntime(runtimeCs, impersonarUsuario);
+                            repo.PlanificadorRechazoHuella = tarea => tarea();
+                            repo.AntesDeConfirmarEnBloqueo = () => vigente = false;
+                            ServicioAsistencia puesto = new ServicioAsistencia(repo, TimeSpan.FromMinutes(5));
+                            ResultadoAcceso r = puesto.RegistrarPorHuella(id, () => vigente);
+                            if (r.AsistenciaRegistrada || r.YaRegistradaEnVentana || r.AsistenciaId.HasValue || r.Decision.Estado != EstadoDecisionAcceso.NoIdentificado || !r.Decision.Motivo.Contains("interrumpió"))
+                                throw new Exception(nombre + ": con el alta abierta devolvió " + r.Decision.Estado + ", registrada=" + r.AsistenciaRegistrada);
+                            if (ContarAsistencias(adminCs, id) != 0 || Escalar(adminCs, rechazos) != 0)
+                                throw new Exception(nombre + ": quedó algo registrado con el alta abierta.");
+
+                            repo.AntesDeConfirmarEnBloqueo = null;
+                            vigente = true;
+                            r = puesto.RegistrarPorHuella(id, () => vigente);
+                            bool admitido = nombre == "Socio Alta Abierta";
+                            if (r.AsistenciaRegistrada != admitido || ContarAsistencias(adminCs, id) != (admitido ? 1 : 0) || Escalar(adminCs, rechazos) != (admitido ? 0 : 1))
+                                throw new Exception(nombre + ": sin alta devolvió " + r.Decision.Estado + ", registrada=" + r.AsistenciaRegistrada);
+                        }
                     });
 
                     Ejecutar(resultados, "SQL: rechazo por huella de socio identificado se guarda una sola vez por socio y motivo dentro de la ventana (#59)", () =>
@@ -4205,7 +4237,7 @@ namespace Gym_System.Tests
                     coord,
                     () => uiDispatcher,
                     () => true,
-                    (solicitud, idMiembro) => panel.Add("HUELLA " + idMiembro),
+                    (solicitud, idMiembro, turno) => panel.Add("HUELLA " + idMiembro),
                     (solicitud, resultado) =>
                     {
                         ordenEjecucion.Add("DESCARTADA");

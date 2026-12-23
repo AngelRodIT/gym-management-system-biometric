@@ -622,6 +622,7 @@ namespace BiometricApp.Tests
                     ExigirAviso("incompleta con el alta ya abierta", sdk => { sdk.Lector.IniciarEnrolamiento(); sdk.Responder(incompleta); Exigir(sdk.Progreso == 0, "contó para el alta"); });
                     ExigirAviso("sin resultado con el alta ya abierta", sdk => { sdk.Lector.IniciarEnrolamiento(); sdk.Responder(null); });
                     ExigirAviso("incompleta con el alta ya cerrada", sdk => { sdk.Lector.IniciarEnrolamiento(); sdk.Lector.Detener(); sdk.Responder(incompleta); sdk.Lector.IniciarVerificacion(); });
+                    ExigirAviso("excepción al extraer con el alta ya abierta", sdk => { sdk.Lector.SeamExtraerCaracteristicas = f => { sdk.Lector.Reservar(sdk); throw new InvalidOperationException("SDK"); }; sdk.Tocar(); sdk.Lector.Liberar(sdk); sdk.Lector.IniciarVerificacion(); });
                     ExigirAviso("huella que llega tarde, con el lector ya reabierto para el alta", sdk =>
                     {
                         sdk.Lector.IniciarEnrolamiento();
@@ -726,7 +727,7 @@ namespace BiometricApp.Tests
                     SdkSimulado sdk = new SdkSimulado();
                     Exigir(SdkSimulado.Retenidos == retenidos, "retuvo un lector abierto que no ha pedido ninguna muestra");
                     string aviso = null;
-                    sdk.Lector.ErrorLector += (s, m) => aviso = m;
+                    sdk.Lector.AvisoLector += (s, m) => aviso = m;
                     int intentos = sdk.FallarAlAbrir();
                     sdk.Lector.IniciarEnrolamiento();
                     sdk.Lector.IniciarEnrolamiento();
@@ -742,7 +743,8 @@ namespace BiometricApp.Tests
                     int errores = 0, recuperaciones = 0, avisos = 0;
                     sdk.Lector.ErrorLector += (s, m) => errores++;
                     sdk.Lector.CapturaDescartada += (s, m) => avisos++;
-                    VigilanteLector vigilante = new VigilanteLector(() => Interlocked.Increment(ref recuperaciones));
+                    sdk.Lector.VerificacionIniciada += (s, e) => Interlocked.Increment(ref recuperaciones);
+                    VigilanteLector vigilante = new VigilanteLector();
                     List<int> intentos = new List<int>();
                     int previos = sdk.IntentosAbrir;
                     for (int tic = 1; tic <= 62; tic++)
@@ -846,6 +848,32 @@ namespace BiometricApp.Tests
                     Exigir(sdk.Lector.IniciarVerificacion() && !sdk.Lector.SigueEnRecepcion(turno), "no volvió a verificar");
                     sdk.Tocar();
                     Exigir(identificaciones == 1, "no identificó tras cerrar el alta");
+                });
+
+                Probar(resultados, "un fallo o una cancelación de un alta ya cerrada no invalida ninguna decisión de la recepción; un dedo puesto en ella, sí (#88)", () =>
+                {
+                    CaptureResult perdido = new CaptureResult(Constants.ResultCode.DP_DEVICE_FAILURE, Constants.CaptureQuality.DP_QUALITY_READER_FAILED, 0, null);
+                    Action<string, int, int, Action<SdkSimulado>> probar = (caso, invalida, avisa, llega) =>
+                    {
+                        SdkSimulado sdk = new SdkSimulado();
+                        int invalidaciones = 0, avisos = 0;
+                        sdk.Lector.Reservar(sdk);
+                        sdk.Lector.IniciarEnrolamiento();
+                        sdk.Lector.Detener();
+                        sdk.Lector.Liberar(sdk);
+                        sdk.Lector.IniciarVerificacion();
+                        sdk.Lector.ErrorLector += (s, m) => Interlocked.Increment(ref invalidaciones);
+                        sdk.Lector.CapturaDescartada += (s, m) => Interlocked.Increment(ref invalidaciones);
+                        sdk.Lector.AvisoLector += (s, m) => Interlocked.Increment(ref avisos);
+                        llega(sdk);
+                        Exigir(SpinWait.SpinUntil(() => Volatile.Read(ref avisos) >= avisa, 10000), caso + ": no avisó a quien usa ahora el lector");
+                        Exigir(invalidaciones == invalida && avisos == avisa, caso + ": invalidaciones " + invalidaciones + ", avisos " + avisos);
+                    };
+                    probar("cancelada", 0, 0, sdk => { sdk.EntregarCancelacion(); Exigir(sdk.Pendientes == 1, "la recepción no volvió a leer"); });
+                    probar("lector perdido", 0, 1, sdk => sdk.Responder(perdido));
+                    probar("sin respuesta y reabre", 0, 0, sdk => { sdk.Olvidar(); Exigir(SpinWait.SpinUntil(() => sdk.Pendientes == 1, 10000), "la recepción no volvió a leer"); });
+                    probar("sin respuesta y no reabre", 0, 1, sdk => { sdk.FallarAlAbrir(); sdk.Olvidar(); });
+                    probar("dedo", 1, 0, sdk => sdk.Tocar());
                 });
 
                 Probar(resultados, "«Repetir captura» mientras el SDK tramita un reintento que luego rechaza: se pide la muestra del intento nuevo (#85)", () =>
@@ -1340,7 +1368,15 @@ namespace BiometricApp.Tests
                         bool verifica = sdk.Lector.ModoActual == FingerprintManager.Modo.Verificacion && sdk.Pendientes == 1;
                         HuellasPuestosTest.Exigir(verifica == (caso == "abre"), caso + ": modo " + sdk.Lector.ModoActual + ", pendientes " + sdk.Pendientes);
                         HuellasPuestosTest.Exigir(lecturas == 0, caso + ": avisó de una lectura que nadie hizo");
-                        if (caso != "se cierra") HuellasPuestosTest.Exigir(Etiqueta(acceso) == (caso == "falla" ? "Lector no disponible." : "Coloque su dedo en el lector."), caso + ": mostró «" + Etiqueta(acceso) + "»");
+                        const string listo = "Coloque su dedo en el lector.";
+                        if (caso != "se cierra") HuellasPuestosTest.Exigir(Etiqueta(acceso) == (caso == "falla" ? "Lector no disponible." : caso == "alta" ? "Lector en pausa." : listo), caso + ": mostró «" + Etiqueta(acceso) + "»");
+                        if (caso == "alta")
+                        {
+                            sdk.Lector.Liberar(acceso);
+                            sdk.Lector.IniciarVerificacion();
+                            AtenderInterfaz(50);
+                            HuellasPuestosTest.Exigir(Etiqueta(acceso) == listo, "al cerrar el alta mostró «" + Etiqueta(acceso) + "»");
+                        }
                     }
                 }
             });
@@ -1365,9 +1401,48 @@ namespace BiometricApp.Tests
                             return comparar(a, b);
                         };
                         sdk.Tocar();
-                        bool sinAlta = caso == "sin alta";
-                        HuellasPuestosTest.Exigir(identificados == (sinAlta ? 1 : 0) && lecturas == (sinAlta ? 0 : 1), caso + ": identificados " + identificados + ", avisos " + lecturas);
+                        // Con el alta ya cerrada puede haber una decisión posterior (p. ej. manual): no se invalida.
+                        HuellasPuestosTest.Exigir(identificados == (caso == "sin alta" ? 1 : 0) && lecturas == (caso == "alta abierta" ? 1 : 0), caso + ": identificados " + identificados + ", avisos " + lecturas);
                     }
+                }
+            });
+            HuellasPuestosTest.Probar(resultados, "si se pierde el lector al terminar un alta cancelada, la recepción lo muestra sin sustituir una entrada manual por «no identificado» (#88)", () =>
+            {
+                HuellasPuestosTest.SdkSimulado sdk = LectorCerrado();
+                using (UCVerifyFingerprint acceso = new UCVerifyFingerprint())
+                {
+                    int lecturas = 0;
+                    acceso.LecturaNoIdentificada += (s, m) => Interlocked.Increment(ref lecturas);
+                    Cargar(acceso);
+                    HuellasPuestosTest.Exigir(SpinWait.SpinUntil(() => sdk.Pendientes == 1, 10000), "preparación: la recepción no lee");
+                    sdk.Lector.Reservar(sdk);
+                    sdk.EntregarCancelacion();
+                    sdk.Lector.IniciarEnrolamiento();
+                    sdk.Lector.Detener();
+                    sdk.Lector.Liberar(sdk);
+                    sdk.Lector.IniciarVerificacion();
+                    // Aquí se registra la entrada manual; el SDK no contesta a la cancelación y el lector no se puede reabrir.
+                    sdk.FallarAlAbrir();
+                    sdk.Olvidar();
+                    HuellasPuestosTest.Exigir(SpinWait.SpinUntil(() => !sdk.Lector.IsOpen, 10000), "preparación: el lector siguió abierto");
+                    AtenderInterfaz(500);
+                    HuellasPuestosTest.Exigir(lecturas == 0, "invalidó la entrada manual");
+                    HuellasPuestosTest.Exigir(Etiqueta(acceso).StartsWith("Error: Error al abrir lector"), "mostró «" + Etiqueta(acceso) + "»");
+                }
+            });
+            HuellasPuestosTest.Probar(resultados, "«Repetir captura»: si el lector no se puede reabrir, la captura muestra el motivo aunque el fallo sea del intento anterior (#88)", () =>
+            {
+                HuellasPuestosTest.SdkSimulado sdk = LectorCerrado();
+                using (frmDBEnrollment captura = AbrirCaptura())
+                {
+                    AtenderInterfaz(500);
+                    HuellasPuestosTest.Exigir(sdk.Pendientes == 1, "preparación: no pidió la primera lectura");
+                    captura.ReiniciarEnrolamiento();
+                    sdk.FallarAlAbrir();
+                    sdk.Olvidar();
+                    HuellasPuestosTest.Exigir(SpinWait.SpinUntil(() => !sdk.Lector.IsOpen, 10000), "preparación: el lector siguió abierto");
+                    AtenderInterfaz(500);
+                    HuellasPuestosTest.Exigir(Etiqueta(captura).StartsWith("Error del lector: Error al abrir lector"), "mostró «" + Etiqueta(captura) + "»");
                 }
             });
             BiometricCache.SeamVersionHuellas = null;
@@ -1991,7 +2066,7 @@ namespace BiometricApp.Tests
             foreach ($r in $huellasResultados) {
                 Assert-Check "Huellas (#81): $($r.Key)" ($null -eq $r.Value) $(if ($null -eq $r.Value) { "OK" } else { $r.Value })
             }
-            Assert-Check "Huellas (#81): se ejecutaron los 38 escenarios" ($huellasResultados.Count -eq 38) "$($huellasResultados.Count) escenarios"
+            Assert-Check "Huellas (#81): se ejecutaron los 41 escenarios" ($huellasResultados.Count -eq 41) "$($huellasResultados.Count) escenarios"
 
             # Clean up cache state
             $limpiarMethod.Invoke($null, @())

@@ -12,17 +12,10 @@ namespace BiometricApp
         private const int TicsSinCapturaTolerados = 2;
         private const int EsperaMaxima = 30;
 
-        private readonly Action _alRecuperar;
         private int _ticsSinCaptura;
         private int _espera = 2;
         private int _ticsHastaReintento;
         private volatile bool _detenido = false;
-
-        /// <param name="alRecuperar">Se invoca, fuera del hilo de la interfaz, al volver a abrir un lector que se había cerrado.</param>
-        public VigilanteLector(Action alRecuperar = null)
-        {
-            _alRecuperar = alRecuperar;
-        }
 
         /// <summary>El lector está verificando pero lleva varios tics sin captura activa.</summary>
         public bool SinCaptura => _ticsSinCaptura >= TicsSinCapturaTolerados;
@@ -76,7 +69,7 @@ namespace BiometricApp
             int turno = lector.Turno;
             lector.AbrirAsync().ContinueWith(apertura =>
             {
-                if (apertura.Result == null && lector.IniciarVerificacion(turno)) _alRecuperar?.Invoke();
+                if (apertura.Result == null) lector.IniciarVerificacion(turno);
             });
         }
     }

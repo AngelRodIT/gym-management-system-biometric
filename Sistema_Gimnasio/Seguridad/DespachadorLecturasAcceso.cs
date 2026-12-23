@@ -17,14 +17,14 @@ namespace Sistema_Gimnasio.Seguridad
         private readonly CoordinadorSolicitudesAcceso _coordinadorSolicitudes;
         private readonly Func<Dispatcher> _obtenerDispatcher;
         private readonly Func<bool> _estaCargada;
-        private readonly Action<long, long> _alVerificarHuella;
+        private readonly Action<long, long, int> _alVerificarHuella;
         private readonly Action<long, ResultadoAcceso> _alPublicarDecision;
 
         public DespachadorLecturasAcceso(
             CoordinadorSolicitudesAcceso coordinadorSolicitudes,
             Func<Dispatcher> obtenerDispatcher,
             Func<bool> estaCargada,
-            Action<long, long> alVerificarHuella,
+            Action<long, long, int> alVerificarHuella,
             Action<long, ResultadoAcceso> alPublicarDecision)
         {
             if (coordinadorSolicitudes == null)
@@ -68,10 +68,11 @@ namespace Sistema_Gimnasio.Seguridad
             if (dispatcher == null || dispatcher.HasShutdownStarted) return;
 
             long idMiembro = e.IdMiembro;
+            int turno = e.Turno;
             dispatcher.BeginInvoke((Action)(() =>
             {
                 if (!_estaCargada()) return;
-                _coordinadorSolicitudes.PublicarSiVigente(solicitud, () => _alVerificarHuella(solicitud, idMiembro));
+                _coordinadorSolicitudes.PublicarSiVigente(solicitud, () => _alVerificarHuella(solicitud, idMiembro, turno));
             }));
         }
 

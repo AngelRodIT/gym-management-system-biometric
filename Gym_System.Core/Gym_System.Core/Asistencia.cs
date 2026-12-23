@@ -572,6 +572,9 @@ namespace Gym_System.Core
         /// <summary>Generación de la sesión que autorizó la solicitud, para revalidar antes de escribir/confirmar (#68).</summary>
         public long GeneracionSesion { get; set; }
         public bool VerificarSesionContinua { get; set; }
+
+        /// <summary>Solo huella: false si el lector dejó de ser de la recepción desde que se puso el dedo (se abrió un alta). Null = no se comprueba.</summary>
+        public Func<bool> LecturaVigente { get; set; }
     }
 
     internal interface IRepositorioAsistencia
@@ -745,6 +748,7 @@ namespace Gym_System.Core
 
                         if (solicitud.VerificarSesionContinua)
                         {
+                            bool interrumpida = false;
                             AntesDeValidacionFinal?.Invoke();
                             Autorizacion.ConfirmarConSesionContinuaVigente(
                                 solicitud.Operador,
@@ -753,9 +757,26 @@ namespace Gym_System.Core
                                 () =>
                                 {
                                     AntesDeConfirmarEnBloqueo?.Invoke();
+                                    // Último momento posible. No se retiene el lector durante el COMMIT: si SQL se cuelga, abrir un alta
+                                    // congelaría la interfaz. Una entrada que ya se está confirmando es anterior al alta.
+                                    if (solicitud.LecturaVigente != null && !solicitud.LecturaVigente())
+                                    {
+                                        interrumpida = true;
+                                        tx.Rollback();
+                                        return;
+                                    }
+
                                     tx.Commit();
                                 },
                                 revertirSeguro);
+                            if (interrumpida)
+                            {
+                                resultado = new ResultadoAcceso
+                                {
+                                    Decision = DecisionAcceso.CrearNoIdentificado("La lectura se interrumpió. Vuelva a colocar el dedo."),
+                                    Origen = solicitud.Origen
+                                };
+                            }
                         }
                         else
                         {
@@ -1492,8 +1513,10 @@ namespace Gym_System.Core
         /// <summary>
         /// Flujo con lector: la huella solo identifica al socio; la decisión se toma con datos vigentes de SQL.
         /// Lanza <see cref="AutorizacionException"/> si no hay sesión con permiso; cualquier fallo de datos devuelve DatosNoDisponibles.
+        /// Con <paramref name="lecturaVigente"/>, se consulta justo antes de confirmar: si devuelve false no se registra nada (ni la entrada
+        /// ni el rechazo) y la decisión es NoIdentificado.
         /// </summary>
-        public ResultadoAcceso RegistrarPorHuella(long idMiembro)
+        public ResultadoAcceso RegistrarPorHuella(long idMiembro, Func<bool> lecturaVigente = null)
         {
             ValidarIdMiembro(idMiembro);
 
@@ -1509,6 +1532,7 @@ namespace Gym_System.Core
             {
                 IdMiembro = idMiembro,
                 Origen = OrigenAsistencia.Huella,
+                LecturaVigente = lecturaVigente,
                 Operador = operador,
                 Motivo = null,
                 VentanaSegundos = (int)_ventana.TotalSeconds,

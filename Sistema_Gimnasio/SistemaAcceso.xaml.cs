@@ -34,22 +34,16 @@ namespace Sistema_Gimnasio
                 _coordinadorSolicitudes,
                 () => Dispatcher,
                 () => this.IsLoaded,
-                (solicitud, idMiembro) =>
+                (solicitud, idMiembro, turno) =>
                 {
-                    if (FingerprintManager.Instance.Reservado)
-                    {
-                        // Se leyó justo antes de abrir un alta, que ya tiene el lector: no se registra la entrada.
-                        MostrarDecision(new ResultadoAcceso { Decision = DecisionAcceso.CrearNoIdentificado("La lectura se interrumpió. Vuelva a colocar el dedo."), Origen = OrigenAsistencia.Huella }, mantener: false, solicitud: solicitud);
-                        return;
-                    }
-
                     // La huella solo identifica al socio. Nombre, plan y vigencia de la caché biométrica pueden estar
                     // desfasados: la decisión se toma con los datos vigentes de SQL en ServicioAsistencia.
+                    // Si se abre un alta antes de que se confirme, no se registra: el turno se comprueba justo antes del COMMIT.
                     MostrarConsultando("Huella reconocida. Verificando vigencia…");
-                    EjecutarAccesoConSolicitud(solicitud, () => ObtenerServicioAsistencia().RegistrarPorHuella(idMiembro), idMiembro, OrigenAsistencia.Huella, null);
+                    EjecutarAccesoConSolicitud(solicitud, () => ObtenerServicioAsistencia().RegistrarPorHuella(idMiembro, () => FingerprintManager.Instance.SigueEnRecepcion(turno)), idMiembro, OrigenAsistencia.Huella, null);
                 },
                 (solicitud, resultado) => MostrarDecision(resultado, mantener: false, solicitud: solicitud));
-            _vigilante = new VigilanteLector(() => verificador?.MostrarListo());
+            _vigilante = new VigilanteLector();
             InitializeComponent();
             ConfigurarBloqueContingencia();
             InicializarPanelRecepcion();
