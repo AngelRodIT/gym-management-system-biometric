@@ -38,10 +38,32 @@ namespace BiometricApp
         #region ESTADO INTERNO
 
         private Reader _reader;
-        private bool _isOpen = false;
+        private volatile bool _isOpen = false;
+        private volatile bool _seHabiaAbierto = false;
+        private readonly object _abriendo = new object();
 
         // Bandera para evitar llamadas simultáneas a CaptureAsync
         private int _capturandoFlag = 0; // 0 = libre, 1 = capturando (Interlocked)
+
+        // Protege la petición pendiente y el lector abierto. CancelCapture no dice qué petición cancela, así que mientras se cancela o se
+        // reabre el lector no se pide otra: se aplaza. Nunca se llama al SDK con el candado tomado (su callback también lo usa).
+        // Orden de candados: _peticion y después _enrollFmds.
+        private readonly object _peticion = new object();
+        private int _numeroPeticion = 0;
+        private int _numeroPidiendo = 0; // Petición cuya llamada a CaptureAsync aún no ha vuelto (0 = ninguna)
+        private int _operacionesEnCurso = 0; // Cancelaciones y reaperturas
+        private bool _capturaAplazada = false;
+        private volatile bool _cerrado = false;
+        // El callback del SDK no dice a qué petición responde, pero sí llega al lector que la aceptó. Cada apertura usa su propio objeto
+        // Reader y admite una petición pendiente; si no contesta, se abre otra y lo que llegue de la anterior ya no cuenta.
+        private int _apertura = 0;
+        // El SDK nativo guarda un puntero al callback de cada lector al que se le pidió una muestra: no deben recogerse aunque ya estén
+        // cerrados. Los que no se pudieron abrir no se guardan.
+        private static readonly List<Reader> _lectoresAbiertos = new List<Reader>();
+
+        private const int MaxReintentosOcupado = 5;
+        private int _reintentosOcupado = 0;
+        private int _intentoOcupado = 0;
 
         public enum Modo { Ninguno, Verificacion, Enrolamiento }
         private volatile Modo _modoActual = Modo.Ninguno;
@@ -52,14 +74,16 @@ namespace BiometricApp
         // Intento de enrolamiento vigente (protegido por _enrollFmds). Cambia al empezar, repetir o detener: lo que quede en
         // curso de un intento anterior se descarta en vez de publicarse como si fuera del nuevo.
         private int _intentoEnrolamiento = 0;
-        // Intento para el que se pidió la muestra que el SDK tiene pendiente. El callback no dice a qué petición responde: solo hay
-        // una pendiente a la vez (_capturandoFlag) y no se pide otra hasta que esa termina.
+        // Intento y modo para los que se pidió la muestra que el SDK tiene pendiente (protegidos por _peticion). Solo hay una a la vez
+        // (_capturandoFlag) y no se pide otra hasta que esa termina o se reabre el lector.
         private int _intentoSolicitado = 0;
-        private volatile Modo _modoSolicitado = Modo.Ninguno;
+        private Modo _modoSolicitado = Modo.Ninguno;
         private const int EsperaCancelacionMs = 1000;
         public const int CAPTURAS_REQUERIDAS = 4;
 
         public bool IsOpen => _isOpen;
+        /// <summary>El lector llegó a abrirse: si IsOpen es false, se desconectó o no se pudo reabrir.</summary>
+        public bool SeHabiaAbierto => _seHabiaAbierto;
         public Modo ModoActual => _modoActual;
         public bool EstaCapturando => _capturandoFlag == 1;
 
@@ -73,8 +97,12 @@ namespace BiometricApp
         public Func<System.Collections.Generic.IEnumerable<Fmd>, Fmd> SeamCrearPlantilla { get; set; }
 
         /// <summary>Seams para sustituir las llamadas nativas del lector y probar el recorrido del callback del SDK.</summary>
-        internal Func<Constants.ResultCode> SeamPedirMuestra { get; set; }
+        internal Func<Reader, Constants.ResultCode> SeamPedirMuestra { get; set; }
         internal Action SeamCancelarMuestra { get; set; }
+        /// <summary>Lector conectado, o null si no hay ninguno.</summary>
+        internal Func<Reader> SeamDetectarLector { get; set; }
+        internal Func<Reader, Constants.ResultCode> SeamAbrirLector { get; set; }
+        internal Action<Reader> SeamCerrarLector { get; set; }
         internal Func<Fid, Fmd> SeamExtraerCaracteristicas { get; set; }
 
         #endregion
@@ -133,47 +161,108 @@ namespace BiometricApp
         /// <summary>
         /// Abre el lector físico. Llamar una sola vez al inicio de la app o al reintentar conexión.
         /// Devuelve true si el lector quedó listo, false si no hay lector o falló la apertura.
+        /// Con avisar = false no notifica el fallo (reintentos automáticos).
         /// </summary>
-        public bool Inicializar()
+        public bool Inicializar(bool avisar = true)
         {
             if (_isOpen) return true;
 
+            string error;
+            lock (_abriendo)
+            {
+                // Lo pudo abrir otro hilo mientras se esperaba.
+                if (_isOpen) return true;
+                error = AbrirLector();
+            }
+
+            if (error == null) return true;
+
+            if (avisar) NotificarErrorLector(error);
+            return false;
+        }
+
+        // Devuelve null, o el motivo por el que no se pudo abrir.
+        private string AbrirLector()
+        {
+            Reader reader = null;
             try
             {
-                var readers = ReaderCollection.GetReaders();
-
-                if (readers == null || readers.Count == 0)
+                Reader detectado = SeamDetectarLector != null ? SeamDetectarLector() : DetectarLector();
+                if (detectado == null)
                 {
-                    _isOpen = false;
-                    NotificarErrorLector("No se encontró lector de huellas conectado.");
-                    return false;
+                    return "No se encontró lector de huellas conectado.";
                 }
 
-                _reader = readers[0];
-
-                var result = _reader.Open(Constants.CapturePriority.DP_PRIORITY_COOPERATIVE);
-
+                // ReaderCollection devuelve siempre el mismo objeto para el mismo lector: al reabrirlo, un callback de la apertura
+                // anterior llegaría a los suscriptores de la nueva. Con un objeto por apertura cada uno llega a los suyos.
+                reader = new Reader { Description = detectado.Description };
+                var result = SeamAbrirLector != null ? SeamAbrirLector(reader) : reader.Open(Constants.CapturePriority.DP_PRIORITY_COOPERATIVE);
                 if (result != Constants.ResultCode.DP_SUCCESS)
                 {
-                    try { _reader.Dispose(); } catch { }
-                    _reader = null;
-                    _isOpen = false;
-                    NotificarErrorLector("Error al abrir lector: " + result);
-                    return false;
+                    CerrarLector(reader);
+                    return "Error al abrir lector: " + result;
                 }
 
-                _reader.On_Captured += OnCaptured;
-                _isOpen = true;
-                return true;
+                lock (_peticion)
+                {
+                    if (!_cerrado)
+                    {
+                        lock (_lectoresAbiertos) { _lectoresAbiertos.Add(reader); }
+                        int apertura = ++_apertura;
+                        reader.On_Captured += resultado => OnCaptured(apertura, resultado);
+                        _reader = reader;
+                        _seHabiaAbierto = true;
+                        _isOpen = true;
+                        return null;
+                    }
+                }
+
+                CerrarLector(reader);
+                return "El lector se cerró mientras se abría.";
             }
             catch (Exception ex)
             {
-                try { _reader?.Dispose(); } catch { }
-                _reader = null;
-                _isOpen = false;
-                NotificarErrorLector("Excepción al inicializar lector: " + ex.Message);
-                return false;
+                CerrarLector(reader);
+                return "Excepción al inicializar lector: " + ex.Message;
             }
+        }
+
+        private static Reader DetectarLector()
+        {
+            var readers = ReaderCollection.GetReaders();
+            return readers == null || readers.Count == 0 ? null : readers[0];
+        }
+
+        private void CerrarLector(Reader reader)
+        {
+            if (reader == null) return;
+
+            try
+            {
+                if (SeamCerrarLector != null) SeamCerrarLector(reader);
+                else reader.Dispose();
+            }
+            catch { }
+        }
+
+        // El lector dejó de responder o se desconectó. No hace nada si esa apertura ya no es la vigente.
+        private void CerrarPorFalla(int apertura, string mensaje)
+        {
+            Reader reader;
+            lock (_peticion)
+            {
+                if (_cerrado || apertura != _apertura) return;
+                _apertura++;
+                _isOpen = false;
+                _numeroPidiendo = 0;
+                Interlocked.Exchange(ref _capturandoFlag, 0);
+                reader = _reader;
+                _reader = null;
+                lock (_enrollFmds) { _modoActual = Modo.Ninguno; }
+            }
+
+            CerrarLector(reader);
+            NotificarErrorLector(mensaje);
         }
 
         /// <summary>
@@ -181,26 +270,29 @@ namespace BiometricApp
         /// </summary>
         public void Dispose()
         {
-            _modoActual = Modo.Ninguno;
-
-            try { _reader?.CancelCapture(); } catch { }
-
-            if (_reader != null)
+            Reader reader;
+            lock (_peticion)
             {
-                // Espera mínima para permitir que termine cualquier callback en vuelo
-                Thread.Sleep(150);
-
-                try
-                {
-                    _reader.On_Captured -= OnCaptured;
-                    _reader.Dispose();
-                }
-                catch { }
+                // Desde aquí no se reserva ninguna petición más ni se atiende a ningún callback.
+                _cerrado = true;
+                _isOpen = false;
+                _apertura++;
+                _numeroPidiendo = 0;
+                _capturaAplazada = false;
+                Interlocked.Exchange(ref _capturandoFlag, 0);
+                reader = _reader;
                 _reader = null;
+                lock (_enrollFmds) { _modoActual = Modo.Ninguno; }
             }
 
-            _isOpen = false;
-            Interlocked.Exchange(ref _capturandoFlag, 0);
+            if (reader != null)
+            {
+                try { reader.CancelCapture(); } catch { }
+
+                // Espera mínima para permitir que termine cualquier callback en vuelo
+                Thread.Sleep(150);
+                CerrarLector(reader);
+            }
 
             // Desuscribir todos los manejadores para prevenir fugas de memoria
             HuellaParaVerificar = null;
@@ -236,10 +328,12 @@ namespace BiometricApp
 
         // Todo cambio de modo (y repetir el enrolamiento) empieza un intento nuevo: descarta el enrolamiento en curso y cancela la
         // muestra que el SDK tenga pendiente del anterior, para que el primer toque ya cuente en el nuevo.
-        private void CambiarModo(Modo modo)
+        // permitido se consulta con el candado tomado; si devuelve false no cambia nada.
+        private bool CambiarModo(Modo modo, Func<bool> permitido = null)
         {
             lock (_enrollFmds)
             {
+                if (permitido != null && !permitido()) return false;
                 _enrollFmds.Clear();
                 _enrollCount = 0;
                 _intentoEnrolamiento++;
@@ -247,24 +341,108 @@ namespace BiometricApp
             }
 
             CancelarMuestraAnterior();
+            return true;
+        }
+
+        /// <summary>
+        /// Vuelve a verificar tras reabrir el lector, solo si entretanto nadie lo está usando (p. ej. un alta) y sigue permitido.
+        /// </summary>
+        internal bool ReanudarVerificacion(Func<bool> permitido)
+        {
+            if (!_isOpen || !CambiarModo(Modo.Verificacion, () => _modoActual == Modo.Ninguno && permitido())) return false;
+
+            IniciarCaptura();
+            return true;
         }
 
         // La petición sigue ocupada hasta que llega su callback (cancelado o con una muestra ya tomada): OnCaptured la descarta por
-        // ser de otro intento y pide la del vigente. Si el SDK no avisa de la cancelación, se libera pasada la espera.
+        // ser de otro intento y pide la del vigente. Si el SDK no contesta pasada la espera, se abre de nuevo el lector.
         private void CancelarMuestraAnterior()
         {
-            if (!EstaCapturando) return;
+            int numero;
+            lock (_peticion)
+            {
+                // Si la pendiente ya es del intento vigente no hay nada que cancelar.
+                if (!EstaCapturando || _intentoSolicitado == IntentoEnrolamiento) return;
+                // El SDK aún no la ha aceptado: la cancela quien la está pidiendo, al volver de CaptureAsync.
+                if (_numeroPidiendo == _numeroPeticion) return;
+                numero = _numeroPeticion;
+                _operacionesEnCurso++;
+            }
 
             CancelarEnLector();
-            Task.Delay(EsperaCancelacionMs).ContinueWith(t =>
+            TerminarOperacion();
+
+            Task.Delay(EsperaCancelacionMs).ContinueWith(t => ReabrirSiSiguePendiente(numero));
+        }
+
+        // Pide la muestra que se aplazó mientras se cancelaba o se reabría el lector, si la hay.
+        private void TerminarOperacion()
+        {
+            bool pedir;
+            lock (_peticion)
             {
-                if (EstaCapturando && Volatile.Read(ref _intentoSolicitado) != IntentoEnrolamiento)
+                _operacionesEnCurso--;
+                pedir = _operacionesEnCurso == 0 && _capturaAplazada;
+                if (pedir) _capturaAplazada = false;
+            }
+
+            if (pedir) IniciarCaptura();
+        }
+
+        // Pedir otra muestra en el mismo lector no es seguro: si el callback de la cancelada llegara después, consumiría la nueva.
+        private void ReabrirSiSiguePendiente(int numero)
+        {
+            Reader anterior;
+            Modo modoAbandonado;
+            lock (_peticion)
+            {
+                if (_cerrado || !_isOpen || !EstaCapturando || _numeroPeticion != numero) return;
+                modoAbandonado = _modoSolicitado;
+                _apertura++;
+                _numeroPidiendo = 0;
+                Interlocked.Exchange(ref _capturandoFlag, 0);
+                _operacionesEnCurso++;
+                _capturaAplazada = true;
+                anterior = _reader;
+                _reader = null;
+            }
+
+            // Al cerrar el lector se pierde su respuesta (Reader.Dispose quita los suscriptores): no se sabrá si alguien puso el dedo.
+            // Si nadie tocó, el SDK lo dice al cancelar y no se llega hasta aquí.
+            NotificarCapturaDescartada("La lectura se interrumpió. Vuelva a colocar el dedo.", modoAbandonado);
+
+            string error = ReabrirLector(anterior);
+            if (error != null)
+            {
+                bool avisar;
+                lock (_peticion)
                 {
-                    CancelarEnLector();
-                    Interlocked.Exchange(ref _capturandoFlag, 0);
-                    IniciarCaptura();
+                    avisar = !_cerrado;
+                    _isOpen = false;
+                    lock (_enrollFmds) { _modoActual = Modo.Ninguno; }
                 }
-            });
+
+                if (avisar) NotificarErrorLector(error);
+            }
+
+            TerminarOperacion();
+        }
+
+        private string ReabrirLector(Reader anterior)
+        {
+            CerrarLector(anterior);
+
+            string error = null;
+            for (int intento = 0; intento < 3 && !_cerrado; intento++)
+            {
+                // El dispositivo puede tardar un momento en quedar libre tras cerrarlo.
+                Thread.Sleep(intento == 0 ? 150 : 500);
+                error = AbrirLector();
+                if (error == null) return null;
+            }
+
+            return error ?? "El lector se cerró mientras se abría.";
         }
 
         private void CancelarEnLector()
@@ -309,7 +487,8 @@ namespace BiometricApp
         private static long _totalIniciosCaptura = 0;
         public static long TotalIniciosCaptura => Interlocked.Read(ref _totalIniciosCaptura);
 
-        private void IniciarCaptura()
+        // soloIntento: el reintento programado para un intento no vale si entretanto se repitió, se detuvo o se cerró.
+        private void IniciarCaptura(int? soloIntento = null)
         {
             Interlocked.Increment(ref _totalIniciosCaptura);
             try
@@ -318,89 +497,207 @@ namespace BiometricApp
             }
             catch { }
 
-            if (!_isOpen || (_reader == null && SeamPedirMuestra == null) || _modoActual == Modo.Ninguno) return;
-
-            // Evitar doble llamada simultánea con Interlocked (seguro entre hilos)
-            if (Interlocked.CompareExchange(ref _capturandoFlag, 1, 0) != 0) return;
-            // El modo se lee antes que el intento: si cambia en medio, la muestra queda como anterior y se descarta avisando.
-            _modoSolicitado = _modoActual;
-            Volatile.Write(ref _intentoSolicitado, IntentoEnrolamiento);
-
-            try
+            Reader reader;
+            Modo modo;
+            int intento, numero, apertura;
+            lock (_peticion)
             {
-                if (SeamPedirMuestra == null &&
-                    (_reader.Capabilities == null ||
-                    _reader.Capabilities.Resolutions == null ||
-                    _reader.Capabilities.Resolutions.Length == 0))
+                // El modo, el cierre y la reserva se comprueban juntos: después de detener o cerrar ya no se reserva ninguna petición.
+                if (_cerrado || !_isOpen) return;
+                lock (_enrollFmds)
                 {
-                    Interlocked.Exchange(ref _capturandoFlag, 0);
-                    _isOpen = false;
-                    _modoActual = Modo.Ninguno;
-                    try { _reader?.Dispose(); } catch { }
-                    _reader = null;
-                    NotificarErrorLector("El lector biométrico no responde o fue desconectado.");
+                    modo = _modoActual;
+                    intento = _intentoEnrolamiento;
+                }
+
+                if (modo == Modo.Ninguno || (soloIntento.HasValue && soloIntento.Value != intento)) return;
+                if (_operacionesEnCurso > 0)
+                {
+                    // La cancelación podría caer sobre esta muestra: se pide al terminar (TerminarOperacion).
+                    _capturaAplazada = true;
                     return;
                 }
 
-                var result = SeamPedirMuestra != null
-                    ? SeamPedirMuestra()
-                    : _reader.CaptureAsync(
+                if (_reader == null) return;
+
+                // Evitar doble llamada simultánea con Interlocked (seguro entre hilos)
+                if (Interlocked.CompareExchange(ref _capturandoFlag, 1, 0) != 0) return;
+                _modoSolicitado = modo;
+                _intentoSolicitado = intento;
+                numero = ++_numeroPeticion;
+                _numeroPidiendo = numero;
+                apertura = _apertura;
+                reader = _reader;
+            }
+
+            Constants.ResultCode result;
+            try
+            {
+                if (SeamPedirMuestra == null &&
+                    (reader.Capabilities == null ||
+                    reader.Capabilities.Resolutions == null ||
+                    reader.Capabilities.Resolutions.Length == 0))
+                {
+                    CerrarPorFalla(apertura, "El lector biométrico no responde o fue desconectado.");
+                    return;
+                }
+
+                result = SeamPedirMuestra != null
+                    ? SeamPedirMuestra(reader)
+                    : reader.CaptureAsync(
                         Constants.Formats.Fid.ANSI,
                         Constants.CaptureProcessing.DP_IMG_PROC_DEFAULT,
-                        _reader.Capabilities.Resolutions[0]);
-
-                if (result != Constants.ResultCode.DP_SUCCESS)
-                {
-                    Interlocked.Exchange(ref _capturandoFlag, 0);
-
-                    if (result == Constants.ResultCode.DP_DEVICE_FAILURE ||
-                        result == Constants.ResultCode.DP_INVALID_DEVICE)
-                    {
-                        _isOpen = false;
-                        _modoActual = Modo.Ninguno;
-                        try { _reader?.Dispose(); } catch { }
-                        _reader = null;
-                        NotificarErrorLector("El dispositivo biométrico fue desconectado.");
-                    }
-                    else if (result != Constants.ResultCode.DP_DEVICE_BUSY)
-                    {
-                        NotificarErrorLector("Error al iniciar captura: " + result);
-                    }
-                }
+                        reader.Capabilities.Resolutions[0]);
             }
             catch (Exception ex)
             {
-                Interlocked.Exchange(ref _capturandoFlag, 0);
-                NotificarErrorLector("Excepción en captura: " + ex.Message);
+                if (TerminarPeticion(apertura, numero, false) && !PedirSiCambioIntento(intento))
+                {
+                    NotificarErrorLector("Excepción en captura: " + ex.Message);
+                }
+                return;
+            }
+
+            // Si entretanto se cerró o se reabrió el lector, la respuesta ya no importa.
+            if (!TerminarPeticion(apertura, numero, result == Constants.ResultCode.DP_SUCCESS)) return;
+
+            if (result == Constants.ResultCode.DP_SUCCESS)
+            {
+                // Se repitió, se detuvo o cambió de modo mientras el SDK aceptaba la petición.
+                CancelarMuestraAnterior();
+            }
+            else if (result == Constants.ResultCode.DP_DEVICE_FAILURE ||
+                     result == Constants.ResultCode.DP_INVALID_DEVICE)
+            {
+                CerrarPorFalla(apertura, "El dispositivo biométrico fue desconectado.");
+            }
+            else if (PedirSiCambioIntento(intento))
+            {
+                // El rechazo era para el intento anterior.
+            }
+            else if (result != Constants.ResultCode.DP_DEVICE_BUSY)
+            {
+                NotificarErrorLector("Error al iniciar captura: " + result);
+            }
+            else if (modo == Modo.Enrolamiento)
+            {
+                ReintentarEnrolamientoOcupado(intento);
             }
         }
 
-        private void OnCaptured(CaptureResult captureResult)
+        // Si se repitió o cambió de modo mientras el SDK tramitaba una petición que luego rechazó, la del intento vigente encontró la
+        // bandera ocupada y nadie más va a pedirla. Se llama con la bandera ya libre.
+        private bool PedirSiCambioIntento(int intento)
+        {
+            if (intento == IntentoEnrolamiento) return false;
+
+            IniciarCaptura();
+            return true;
+        }
+
+        // CaptureAsync ya volvió. Devuelve false si esa apertura del lector ya no es la vigente.
+        private bool TerminarPeticion(int apertura, int numero, bool aceptada)
+        {
+            lock (_peticion)
+            {
+                if (_cerrado || apertura != _apertura) return false;
+                if (_numeroPidiendo == numero) _numeroPidiendo = 0;
+                if (aceptada) _reintentosOcupado = 0;
+                else if (_numeroPeticion == numero) Interlocked.Exchange(ref _capturandoFlag, 0);
+                return true;
+            }
+        }
+
+        // El lector puede seguir ocupado al volver de una cancelación. La recepción ya reintenta sola (VigilanteLector); el
+        // enrolamiento no tiene quien lo haga: reintenta unos segundos y, si no se libera, lo dice.
+        private void ReintentarEnrolamientoOcupado(int intento)
+        {
+            bool agotado;
+            lock (_peticion)
+            {
+                if (_intentoOcupado != intento)
+                {
+                    _intentoOcupado = intento;
+                    _reintentosOcupado = 0;
+                }
+
+                agotado = ++_reintentosOcupado > MaxReintentosOcupado;
+            }
+
+            if (!agotado)
+            {
+                Task.Delay(EsperaCancelacionMs).ContinueWith(t => IniciarCaptura(intento));
+                return;
+            }
+
+            // Solo interesa a quien está capturando: no es un error que deba borrar la decisión de la vista de acceso.
+            lock (_enrollFmds)
+            {
+                if (_modoActual == Modo.Enrolamiento && intento == _intentoEnrolamiento)
+                {
+                    EnrolamientoError?.Invoke(this, "El lector sigue ocupado. Cierre otros programas que lo usen o vuelva a conectarlo y repita la captura.");
+                }
+            }
+        }
+
+        // false solo cuando consta que nadie puso el dedo: petición cancelada, lector ocupado o cerrado. Ante la duda, true.
+        private static bool PuedeSerToque(CaptureResult captureResult)
+        {
+            if (captureResult == null || captureResult.Data != null) return true;
+
+            return captureResult.Quality != Constants.CaptureQuality.DP_QUALITY_CANCELED &&
+                captureResult.ResultCode != Constants.ResultCode.DP_DEVICE_BUSY &&
+                captureResult.ResultCode != Constants.ResultCode.DP_DEVICE_FAILURE &&
+                captureResult.ResultCode != Constants.ResultCode.DP_INVALID_DEVICE;
+        }
+
+        private void OnCaptured(int apertura, CaptureResult captureResult)
         {
             try
             {
-                // La muestra es del intento que la pidió, no del que esté vigente al llegar. Se lee antes de liberar la bandera.
-                int intento = Volatile.Read(ref _intentoSolicitado);
-                Modo modoSolicitado = _modoSolicitado;
+                int intento;
+                Modo modoSolicitado;
+                bool pendiente;
+                lock (_peticion)
+                {
+                    if (_cerrado) return;
 
-                // Liberar la bandera — ya concluyó el intento de captura
-                Interlocked.Exchange(ref _capturandoFlag, 0);
+                    // La muestra es del intento que la pidió, no del que esté vigente al llegar.
+                    // Si es de un lector ya cerrado, al cerrarlo se invalidó la decisión: no consume la petición vigente ni pide otra.
+                    if (apertura != _apertura) return;
+                    pendiente = EstaCapturando;
+                    intento = _intentoSolicitado;
+                    modoSolicitado = _modoSolicitado;
 
-                // Si se detuvo el modo mientras esperábamos, ignorar
-                if (_modoActual == Modo.Ninguno) return;
+                    // Liberar la bandera — ya concluyó el intento de captura
+                    if (pendiente) Interlocked.Exchange(ref _capturandoFlag, 0);
+                }
+
+                if (!pendiente)
+                {
+                    // El SDK contestó sin petición pendiente: no pide otra. Si pudo ser un toque, invalida la decisión.
+                    if (PuedeSerToque(captureResult))
+                    {
+                        NotificarCapturaDescartada("La lectura se interrumpió. Vuelva a colocar el dedo.", modoSolicitado);
+                    }
+                    return;
+                }
 
                 bool lectorPerdido = captureResult != null &&
                     (captureResult.ResultCode == Constants.ResultCode.DP_DEVICE_FAILURE ||
                      captureResult.ResultCode == Constants.ResultCode.DP_INVALID_DEVICE);
                 if (intento != IntentoEnrolamiento && !lectorPerdido)
                 {
-                    DescartarMuestraAnterior(modoSolicitado, captureResult != null && captureResult.Data != null);
+                    DescartarMuestraAnterior(modoSolicitado, PuedeSerToque(captureResult));
                     return;
                 }
 
+                // Si se detuvo el modo mientras esperábamos, ignorar
+                if (_modoActual == Modo.Ninguno) return;
+
                 if (captureResult == null)
                 {
-                    NotificarCapturaDescartada("El lector no devolvió la captura.");
+                    NotificarCapturaDescartada("El lector no devolvió la captura.", modoSolicitado);
                     IniciarCaptura();
                     return;
                 }
@@ -408,11 +705,7 @@ namespace BiometricApp
                 // Manejo seguro ante desconexión física del hardware en caliente
                 if (lectorPerdido)
                 {
-                    _isOpen = false;
-                    _modoActual = Modo.Ninguno;
-                    try { _reader?.Dispose(); } catch { }
-                    _reader = null;
-                    NotificarErrorLector("El lector biométrico fue desconectado o presentó una falla de hardware.");
+                    CerrarPorFalla(apertura, "El lector biométrico fue desconectado o presentó una falla de hardware.");
                     return;
                 }
 
@@ -422,7 +715,7 @@ namespace BiometricApp
                 {
                     if (captureResult.ResultCode != Constants.ResultCode.DP_DEVICE_BUSY)
                     {
-                        NotificarCapturaDescartada("Captura incompleta (" + captureResult.ResultCode + "). Vuelva a colocar el dedo.");
+                        NotificarCapturaDescartada("Captura incompleta (" + captureResult.ResultCode + "). Vuelva a colocar el dedo.", modoSolicitado);
                     }
                     IniciarCaptura();
                     return;
@@ -447,7 +740,7 @@ namespace BiometricApp
 
                 if (fmd == null)
                 {
-                    NotificarCapturaDescartada("No se pudieron extraer las características de la huella. Vuelva a colocar el dedo.");
+                    NotificarCapturaDescartada("No se pudieron extraer las características de la huella. Vuelva a colocar el dedo.", modoSolicitado);
                     IniciarCaptura();
                     return;
                 }
@@ -457,11 +750,11 @@ namespace BiometricApp
                     // Se repitió o cambió de modo mientras se extraían las características.
                     DescartarMuestraAnterior(modoSolicitado, true);
                 }
-                else if (_modoActual == Modo.Verificacion)
+                else if (modoSolicitado == Modo.Verificacion)
                 {
                     ProcesarVerificacion(fmd);
                 }
-                else if (_modoActual == Modo.Enrolamiento)
+                else if (modoSolicitado == Modo.Enrolamiento)
                 {
                     ProcesarEnrolamiento(fmd, intento);
                 }
@@ -474,11 +767,11 @@ namespace BiometricApp
 
         // Muestra pedida antes de repetir o cambiar de modo: se descarta (también si trae una huella) y se pide la vigente.
         // En la vista de acceso, como toda captura descartada, invalida la decisión pendiente. Si se pidió allí y llega con otro modo
-        // (se abrió un alta), solo avisa si alguien puso el dedo: abrir el alta sin que nadie toque el lector no debe borrar la
+        // (se abrió un alta), solo avisa si alguien pudo poner el dedo: abrir el alta sin que nadie toque el lector no debe borrar la
         // decisión de la persona anterior.
-        private void DescartarMuestraAnterior(Modo modoSolicitado, bool hayHuella)
+        private void DescartarMuestraAnterior(Modo modoSolicitado, bool pudoTocar)
         {
-            if (_modoActual == Modo.Verificacion || (modoSolicitado == Modo.Verificacion && hayHuella))
+            if (_modoActual == Modo.Verificacion || (modoSolicitado == Modo.Verificacion && pudoTocar))
             {
                 EmitirCapturaDescartada("La lectura se interrumpió. Vuelva a colocar el dedo.");
             }
@@ -521,11 +814,12 @@ namespace BiometricApp
         }
 
         /// <summary>
-        /// Notifica una captura descartada (solo en modo Verificacion) a cada suscriptor de forma aislada.
+        /// Notifica una captura descartada a cada suscriptor de forma aislada, si se pidió para verificar o ya se está verificando.
+        /// El modo actual no basta: puede haber cambiado (se abrió un alta) mientras se procesaba la huella de la vista de acceso.
         /// </summary>
-        internal void NotificarCapturaDescartada(string motivo)
+        internal void NotificarCapturaDescartada(string motivo, Modo modoSolicitado)
         {
-            if (_modoActual != Modo.Verificacion) return;
+            if (modoSolicitado != Modo.Verificacion && _modoActual != Modo.Verificacion) return;
 
             EmitirCapturaDescartada(motivo);
         }
@@ -683,7 +977,7 @@ namespace BiometricApp
 
             try
             {
-                NotificarCapturaDescartada(motivo);
+                NotificarCapturaDescartada(motivo, _modoActual);
                 IniciarCaptura();
             }
             finally

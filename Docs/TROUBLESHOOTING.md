@@ -124,7 +124,7 @@ En la Fase 3 se incorporó tolerancia a desconexión en [FingerprintManager.cs](
 - La aplicación **no se bloquea ni se cierra**.
 - Se atrapa la excepción de hardware de forma segura.
 - Se cancela la captura en curso y se liberan los bitmaps GDI+ pendientes sin fugas de memoria.
-- Para restablecer el lector: simplemente desconecte y vuelva a conectar el cable USB; el sistema reanudará la captura al reabrir la ventana o presionar el botón de inicio del lector.
+- Para restablecer el lector: simplemente desconecte y vuelva a conectar el cable USB; la recepción lo vuelve a buscar sola (a los 2, 4, 8… y después cada 30 segundos) y reanuda la lectura. En un alta o en la huella de un socio, pulse el botón de repetir la captura. Si el lector no estaba conectado al abrir la recepción, ciérrela y vuelva a abrirla.
 
 ---
 
@@ -163,13 +163,25 @@ Cuando se registra un pago en `PagoButWindow.xaml.cs` o se edita un miembro en `
 3. La caché incrementa su contador interno de versión (`_version++`) y marca `_necesitaRecarga = true`.
 4. En el siguiente escaneo físico en la puerta, la caché detecta el cambio de versión y recarga el registro desde la base de datos de manera atómica.
 
-Los cambios de huella hechos en **otro puesto** llegan por la base: cada lectura compara `dbo.VersionHuellas` (migración 011) y recarga si cambió. Si no puede consultarla en unos 3 segundos, no identifica a nadie y muestra «datos no disponibles».
+Los cambios de huella hechos en **otro puesto** llegan por la base: cada lectura compara `dbo.VersionHuellas` (migración 011) y recarga si cambió. Si no puede consultarla en unos 3 segundos, no identifica a nadie y muestra «datos no disponibles». Cuando toca recargar las plantillas, se suman hasta 3 segundos para conectar, 3 para la versión y 10 para la consulta de plantillas: con la base muy lenta el aviso puede tardar unos 16 segundos. Los 10 segundos no son un tope del total; tarda más si hay que repetir la carga porque las huellas cambian mientras se leen o si espera a otra recarga en curso.
 
 #### Al registrar una huella aparece «ya está registrada con otro socio»
 El dedo coincide con la huella de otro socio. Use otro dedo. Si el socio tiene un registro duplicado, administración debe revisar y eliminar el sobrante; la pantalla no indica de quién es.
 
-#### Al registrar una huella aparece «No se pudo comparar con la huella registrada de: miembro #…»
-La huella guardada de ese socio está dañada. Sin compararla no se puede descartar que la nueva sea la misma, así que no se guarda ninguna otra. Reemplace la huella de ese socio desde su ficha y repita el registro. Si el aviso pide repetir la captura, el problema es la huella recién capturada.
+#### Al registrar una huella aparece «No se puede leer la huella guardada de: miembro #…»
+La huella guardada de ese socio está dañada. Sin compararla no se puede descartar que la nueva sea la misma, así que no se guarda ninguna otra. Reemplace la huella de ese socio desde su ficha y repita el registro.
+
+#### Al registrar una huella aparece «No se pudo completar la comparación con la huella de: miembro #…» o «Repite la captura»
+Las huellas guardadas se leen bien, pero falló la comparación con la recién capturada. No significa que el registro del socio esté dañado: repita la captura. Si vuelve a pasar con varias capturas, avise a administración con el número de socio que muestra el aviso.
+
+#### Al registrar una huella aparece «El lector sigue ocupado»
+El lector rechazó varios intentos seguidos de pedir la captura. Cierre otros programas que lo usen o desconéctelo y vuelva a conectarlo, y repita la captura.
+
+#### Al registrar una huella aparece «No se pueden leer las huellas guardadas de: miembro #…, #…»
+Hay varias huellas guardadas que no se pueden leer. Ni repetir la captura ni reemplazarlas una a una desde la ficha funciona: cada reemplazo se detiene en las demás. Administración debe:
+1. Probar el registro en otro puesto. Si allí funciona, falta o está dañado el runtime de DigitalPersona en este equipo: reinstálelo (sección 2).
+2. Si falla en todos los puestos, los registros están dañados en la base. Haga un respaldo y recupere esas huellas de uno anterior; si no es posible, quien administra SQL Server deja en `NULL` la columna `huella` de los socios que indica el aviso (y solo de esos). El aviso muestra cinco como máximo: si dice «y otros», repita hasta que desaparezca.
+3. Registre de nuevo la huella de esos socios desde su ficha.
 
 #### Diagnóstico ante Retrasos
 - **¿Ocurrió un error transitorio de red SQL?**

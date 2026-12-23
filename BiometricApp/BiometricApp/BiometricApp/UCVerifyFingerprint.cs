@@ -101,13 +101,15 @@ namespace BiometricApp
                 return;
             }
 
-            if (!IsDisposed && IsHandleCreated)
-            {
-                lblPlaceFinger.Text = "Coloque su dedo en el lector.";
-                lblPlaceFinger.ForeColor = Color.Green;
-            }
+            MostrarListo();
 
             FingerprintManager.Instance.IniciarVerificacion();
+        }
+
+        /// <summary>Quita el último aviso de error: el lector vuelve a leer. Se puede llamar desde cualquier hilo.</summary>
+        public void MostrarListo()
+        {
+            ActualizarTexto("Coloque su dedo en el lector.", Color.Green);
         }
 
         #endregion
@@ -404,14 +406,19 @@ namespace BiometricApp
 
         private void OnErrorLector(object sender, string mensaje)
         {
+            ActualizarTexto("Error: " + mensaje, Color.Red);
+        }
+
+        private void ActualizarTexto(string texto, Color color)
+        {
             if (!IsHandleCreated || IsDisposed) return;
 
             Action actualizarTexto = () =>
             {
                 if (!IsDisposed && lblPlaceFinger != null)
                 {
-                    lblPlaceFinger.Text = "Error: " + mensaje;
-                    lblPlaceFinger.ForeColor = Color.Red;
+                    lblPlaceFinger.Text = texto;
+                    lblPlaceFinger.ForeColor = color;
                 }
             };
 

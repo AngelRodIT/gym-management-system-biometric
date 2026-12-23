@@ -529,8 +529,10 @@ try {
         ($fingerprintMgrText -match 'CreateFmdFromFid\([^;]*;\s*return\s+resultado\.ResultCode\s*==\s*Constants\.ResultCode\.DP_SUCCESS\s*\?\s*resultado\.Data\s*:\s*null;') -and
         # Muestra de una petición anterior (tras repetir, detener o cambiar de modo): también avisa antes de volver a capturar.
         ($fingerprintMgrText -match 'intento\s*!=\s*IntentoEnrolamiento\s*&&\s*!lectorPerdido\)\s*\{\s*DescartarMuestraAnterior\(') -and
-        ($fingerprintMgrText -match 'if\s*\(intento\s*!=\s*IntentoEnrolamiento\)\s*\{[^{}]{0,200}DescartarMuestraAnterior\(modoSolicitado,\s*true\);\s*\}\s*else\s+if\s*\(_modoActual\s*==\s*Modo\.Verificacion\)') -and
+        ($fingerprintMgrText -match 'if\s*\(intento\s*!=\s*IntentoEnrolamiento\)\s*\{[^{}]{0,200}DescartarMuestraAnterior\(modoSolicitado,\s*true\);\s*\}\s*else\s+if\s*\(modoSolicitado\s*==\s*Modo\.Verificacion\)') -and
         ($fingerprintMgrText -match 'void\s+DescartarMuestraAnterior\([^)]*\)\s*\{\s*if\s*\(_modoActual\s*==\s*Modo\.Verificacion[^{]*\{\s*EmitirCapturaDescartada\([\s\S]{0,150}IniciarCaptura\(\);') -and
+        # Respuesta tardía de una petición abandonada: avisa si pudo ser un toque y no pide otra.
+        ($fingerprintMgrText -match 'if\s*\(!pendiente\)\s*\{[^{}]*if\s*\(PuedeSerToque\(captureResult\)\)\s*\{\s*NotificarCapturaDescartada\([^;]*modoSolicitado\);\s*\}\s*return;') -and
         ($ucVerifyText -match 'CapturaDescartada\s*\+=\s*OnCapturaDescartada') -and
         ($ucVerifyText -match 'CapturaDescartada\s*-=\s*OnCapturaDescartada') -and
         ($ucVerifyText -match 'OnCapturaDescartada[\s\S]{0,500}NotificarLecturaNoIdentificada')
@@ -5327,6 +5329,38 @@ THEN 1 ELSE 0 END;
                     Assert-Check $r.Nombre ([bool]$r.Exito) $r.Detalle
                 }
 
+                # 3d-bis. SQL conecta y responde la versión, pero la recarga de plantillas se queda esperando (#85): dbo.Miembros bloqueada
+                if ($null -ne $bioCacheType) {
+                    $bfLento = [System.Reflection.BindingFlags]'Public,Static'
+                    $pCadenaLento = $bioCacheType.GetProperty('SeamCadenaConexion', $bfLento)
+                    $connBloqueo = New-Object System.Data.SqlClient.SqlConnection($adminDbBuilder.ConnectionString)
+                    $connBloqueo.Open()
+                    $txBloqueo = $connBloqueo.BeginTransaction()
+                    try {
+                        $cmdBloqueo = $connBloqueo.CreateCommand()
+                        $cmdBloqueo.Transaction = $txBloqueo
+                        $cmdBloqueo.CommandText = "SELECT COUNT_BIG(*) FROM dbo.Miembros WITH (TABLOCKX, HOLDLOCK);"
+                        [void]$cmdBloqueo.ExecuteScalar()
+
+                        $bioCacheType.GetMethod('Limpiar', $bfLento).Invoke($null, @())
+                        $pCadenaLento.SetValue($null, $adminDbBuilder.ConnectionString)
+                        $pFmdLento = [object[]]::new(1); $pFmdLento[0] = [byte[]]@(10, 99)
+                        $fmdLento = $bioCacheType.GetMethod('CrearFmdMock', $bfLento).Invoke($null, $pFmdLento)
+                        $swLento = [System.Diagnostics.Stopwatch]::StartNew()
+                        $mLento = $bioCacheType.GetMethod('Identificar', $bfLento).Invoke($null, @($fmdLento, [int](0x7fffffff / 100000)))
+                        $swLento.Stop()
+                        # Mínimo de 5 s: demuestra que esperó por la consulta bloqueada y no falló antes por otra causa.
+                        Assert-Check "SQL lento (recarga de plantillas bloqueada): señala DatosNoDisponibles sin esperar los 30 s habituales" ((-not $mLento.Exitoso) -and $mLento.DatosNoDisponibles -and ($swLento.ElapsedMilliseconds -ge 5000) -and ($swLento.ElapsedMilliseconds -lt 20000)) "DatosNoDisponibles=$($mLento.DatosNoDisponibles), $($swLento.ElapsedMilliseconds) ms; $($mLento.MensajeError)"
+                    } finally {
+                        $txBloqueo.Rollback()
+                        $connBloqueo.Dispose()
+                        $pCadenaLento.SetValue($null, $null)
+                        $bioCacheType.GetMethod('Limpiar', $bfLento).Invoke($null, @())
+                    }
+                } else {
+                    Assert-Check "SQL lento (recarga de plantillas bloqueada)" $false "No se pudo compilar BiometricCache.cs"
+                }
+
                 # 3e. SQL caído real: base OFFLINE durante el acceso, luego ONLINE y sin filas nuevas
                 $verifConn = New-Object System.Data.SqlClient.SqlConnection($adminDbBuilder.ConnectionString)
                 $verifConn.Open()
@@ -5437,6 +5471,7 @@ THEN 1 ELSE 0 END;
     # Pantalla de recepción (#58): rechazos del día (manual + huella #61), día del gimnasio y sesión.
     $actividadPath = Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core\ActividadAcceso.cs"
     $panelAccesoPath = Join-Path $RepoRoot "Sistema_Gimnasio\SistemaAcceso.Panel.cs"
+    $vigilanteLectorText = Get-Content -LiteralPath (Join-Path $RepoRoot "BiometricApp\BiometricApp\BiometricApp\VigilanteLector.cs") -Raw -Encoding UTF8
     $actividadText = Get-Content -LiteralPath $actividadPath -Raw -Encoding UTF8
     $panelAccesoText = Get-Content -LiteralPath $panelAccesoPath -Raw -Encoding UTF8
     Assert-Check "Actividad: rechazos manual y por huella" ($actividadText -match 'operacion IN \(@Operacion, @OperacionHuella\)' -and $actividadText -match 'OperacionRechazoHuella\s*=\s*"ACCESO_RECHAZO_HUELLA"' -and $actividadText -notmatch 'OperacionAuditoria\.AccesoRechazoHuella') "ObtenerIntentosDenegados lee ASISTENCIA_MANUAL y ACCESO_RECHAZO_HUELLA con constante local"
@@ -5447,7 +5482,7 @@ THEN 1 ELSE 0 END;
     Assert-Check "Panel: tras el alta de socio (finally) se reanuda la verificación y el indicador distingue lector en pausa" ($panelAccesoText -match 'finally\s*\{[\s\S]{0,300}ReanudarVerificacionRecepcion\s*\(\s*\)' -and $panelAccesoText -match 'FingerprintManager\.Instance\.IniciarVerificacion\s*\(\s*\)' -and $panelAccesoText -match 'Lector en pausa') "El enrolamiento deja el lector detenido: la recepción lo reanuda aunque el alta se cancele o falle"
     $cuerpoCatalogo = [regex]::Match($panelAccesoText, 'private\s+void\s+CargarCatalogoSocios\s*\(\s*\)[\s\S]*?\n        \}\r?\n').Value
     Assert-Check "Panel: un fallo de la carga del catálogo se avisa en la búsqueda y no invalida ninguna lectura de acceso" (($cuerpoCatalogo.Length -gt 0) -and ($cuerpoCatalogo -match 'MostrarErrorBusqueda\s*\(') -and (-not ($cuerpoCatalogo -match 'MostrarErrorEntrada')) -and (-not ($cuerpoCatalogo -match '_coordinadorSolicitudes\.Iniciar'))) "El error vive en el popup de búsqueda; la tarjeta de última lectura y el token de solicitud no se tocan"
-    Assert-Check "Panel: el indicador exige captura activa (EstaCapturando) y el reloj reintenta IniciarVerificacion con retroceso" ($panelAccesoText -match 'FingerprintManager\.Instance\.EstaCapturando' -and $panelAccesoText -match 'VigilarLector\s*\(\s*\)' -and $panelAccesoText -match 'EsperaMaximaReintentoLector' -and $panelAccesoText -match '_altaSocioAbierto') "Un CaptureAsync fallido tras cancelar el alta deja «Lector en pausa» y se recupera solo"
+    Assert-Check "Panel: el indicador exige captura activa (EstaCapturando) y el reloj reintenta IniciarVerificacion con retroceso" ($panelAccesoText -match 'FingerprintManager\.Instance\.EstaCapturando' -and $panelAccesoText -match 'VigilarLector\s*\(\s*\)' -and $vigilanteLectorText -match '_espera\s*=\s*Math\.Min\(_espera\s*\*\s*2,\s*EsperaMaxima\)' -and $vigilanteLectorText -match 'lector\.IniciarVerificacion\(\)' -and $panelAccesoText -match '_vigilante\.Tic\(verificador\s*!=\s*null\s*&&\s*!_altaSocioAbierto\)' -and $panelAccesoText -match '_vigilante\.Detener\(\)' -and $panelAccesoText -match '_altaSocioAbierto') "Un CaptureAsync fallido tras cancelar el alta deja «Lector en pausa» y se recupera solo"
     Assert-Check "Política: RegistrarPorHuella valida sin renovar la actividad del operador (TryExigir con renovarSesion = false)" ($asistenciaText -match 'TryExigir\s*\([^;]*OrigenAsistencia\.Huella[^;]*,\s*false\s*\)' -and $asistenciaText -match 'Autorizacion\.ValidarSinRenovar\s*\(\s*permiso\s*,\s*contexto\s*\)') "La lectura automática no reinicia los 10 minutos de inactividad"
     Assert-Check "Panel: sin consulta sin sesión y sin pérdida de refrescos" ($panelAccesoText -match '!SesionOperador\.EstaAutenticado' -and $panelAccesoText -match '_refrescoPendiente') "RefrescarActividad exige sesión y repite el refresco pendiente"
     Assert-Check "Panel: rechazos de sesión solo de socios identificados" ($panelAccesoText -match 'decision\.IdMiembro\.HasValue && resultado\.Origen == OrigenAsistencia\.Huella') "No se registran lecturas «No identificado» como entradas del día"

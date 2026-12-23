@@ -42,6 +42,7 @@ namespace Sistema_Gimnasio
                     EjecutarAccesoConSolicitud(solicitud, () => ObtenerServicioAsistencia().RegistrarPorHuella(idMiembro), idMiembro, OrigenAsistencia.Huella, null);
                 },
                 (solicitud, resultado) => MostrarDecision(resultado, mantener: false, solicitud: solicitud));
+            _vigilante = new VigilanteLector(() => verificador?.MostrarListo());
             InitializeComponent();
             ConfigurarBloqueContingencia();
             InicializarPanelRecepcion();

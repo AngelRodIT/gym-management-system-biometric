@@ -2,6 +2,7 @@ using DPUruNet;
 using System;
 using System.Drawing;
 using System.Drawing.Imaging;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace BiometricApp
@@ -27,21 +28,55 @@ namespace BiometricApp
             FingerprintManager.Instance.ErrorLector += OnErrorLector;
             FingerprintManager.Instance.ImagenCapturada += OnImagenCapturada;
 
-            // Inicializar el lector si todavía no está abierto
-            if (!FingerprintManager.Instance.Inicializar())
+            EmpezarEnrolamiento();
+        }
+
+        // Cambia con cada intento de conexión y al cerrar: el resultado de uno anterior ya no vale (solo se usa en la interfaz).
+        private int _conexion;
+
+        // Si el lector no está abierto (o se desconectó) lo busca fuera del hilo de la interfaz, porque puede tardar.
+        private void EmpezarEnrolamiento()
+        {
+            int conexion = ++_conexion;
+            FingerprintManager lector = FingerprintManager.Instance;
+            if (lector.IsOpen)
             {
-                ActualizarLabel("No se pudo inicializar el lector.", Color.FromArgb(153, 27, 27));
+                PedirPrimeraLectura(lector);
                 return;
             }
 
-            ActualizarLabel("Coloque su dedo (1/" +
-                            FingerprintManager.CAPTURAS_REQUERIDAS + ")...", Color.FromArgb(70, 92, 46));
+            ActualizarLabel("Conectando con el lector…", Color.FromArgb(70, 92, 46));
+            Task.Run(() =>
+            {
+                // De fallar, Inicializar notifica el motivo y OnErrorLector lo muestra.
+                if (!lector.Inicializar()) return;
 
-            FingerprintManager.Instance.IniciarEnrolamiento();
+                try
+                {
+                    BeginInvoke((Action)(() =>
+                    {
+                        if (!IsDisposed && conexion == _conexion) PedirPrimeraLectura(lector);
+                    }));
+                }
+                catch (InvalidOperationException)
+                {
+                    // La ventana se cerró mientras se abría el lector.
+                }
+            });
+        }
+
+        private void PedirPrimeraLectura(FingerprintManager lector)
+        {
+            // Primero el intento nuevo y después la plantilla: si la cuarta lectura del anterior se publica justo ahora, se borra
+            // aquí; si aún se está procesando, el lector la descarta por ser de otro intento.
+            lector.IniciarEnrolamiento();
+            TemplateHuellaFinal = null;
+            ActualizarLabel($"Coloque su dedo (1/{FingerprintManager.CAPTURAS_REQUERIDAS})...", Color.FromArgb(70, 92, 46));
         }
 
         private void frmDBEnrollment_FormClosing(object sender, FormClosingEventArgs e)
         {
+            _conexion++;
             DesuscribirEventos();
             DrenarBitmapsPendientes();
 
@@ -129,11 +164,8 @@ namespace BiometricApp
 
         public void ReiniciarEnrolamiento()
         {
-            // Primero el intento nuevo y después la plantilla: si la cuarta lectura del anterior se publica justo ahora, se borra
-            // aquí; si aún se está procesando, el lector la descarta por ser de otro intento.
-            FingerprintManager.Instance.IniciarEnrolamiento();
             TemplateHuellaFinal = null;
-            ActualizarLabel($"Coloque su dedo (1/{FingerprintManager.CAPTURAS_REQUERIDAS})...", Color.FromArgb(70, 92, 46));
+            EmpezarEnrolamiento();
         }
 
         private void OnError(object sender, string mensaje)

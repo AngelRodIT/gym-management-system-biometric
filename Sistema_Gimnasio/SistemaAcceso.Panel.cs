@@ -46,15 +46,9 @@ namespace Sistema_Gimnasio
         private List<SocioBusqueda> _catalogoSocios;
         private bool _cargandoCatalogo;
 
-        // Vigilancia del lector: ticks seguidos en modo verificación sin captura activa, espera (con retroceso) entre reintentos
-        // y marca del alta de socio en curso (el lector es entonces del enrolamiento y no se toca).
-        private int _ticsLectorSinCaptura;
-        private int _esperaReintentoLector = 2;
-        private int _ticsHastaReintentoLector;
+        // Recupera el lector si deja de leer. Durante el alta de socio el lector es del enrolamiento y no se toca.
+        private readonly VigilanteLector _vigilante;
         private bool _altaSocioAbierto;
-        // Un hueco breve entre capturas es normal; a partir de este número de ticks se considera que el lector no está capturando.
-        private const int TicsLectorSinCapturaTolerados = 2;
-        private const int EsperaMaximaReintentoLector = 30;
 
         private sealed class RechazoSesion
         {
@@ -201,6 +195,7 @@ namespace Sistema_Gimnasio
 
         private void DetenerPanelRecepcion()
         {
+            _vigilante.Detener();
             if (_relojTimer != null)
             {
                 _relojTimer.Stop();
@@ -221,43 +216,13 @@ namespace Sistema_Gimnasio
             }
         }
 
-        // Si el lector está abierto pero no verifica (modo detenido tras un alta cancelada o captura fallida), reintenta
-        // IniciarVerificacion en cada tick con retroceso (2, 4, 8... hasta 30 s) para recuperarse sin reabrir la recepción.
+        // Si el lector está abierto pero no verifica (modo detenido tras un alta cancelada o captura fallida) o se cerró porque falló,
+        // el vigilante lo recupera con retroceso (2, 4, 8... hasta 30 s) sin reabrir la recepción.
         private void VigilarLector()
         {
-            bool parado;
             try
             {
-                FingerprintManager lector = FingerprintManager.Instance;
-                bool verificacion = lector.IsOpen && lector.ModoActual == FingerprintManager.Modo.Verificacion;
-                _ticsLectorSinCaptura = verificacion && !lector.EstaCapturando ? _ticsLectorSinCaptura + 1 : 0;
-                parado = lector.IsOpen && verificador != null && !_altaSocioAbierto
-                    && (lector.ModoActual == FingerprintManager.Modo.Ninguno
-                        || (verificacion && _ticsLectorSinCaptura >= TicsLectorSinCapturaTolerados));
-            }
-            catch (Exception)
-            {
-                return;
-            }
-
-            if (!parado)
-            {
-                _esperaReintentoLector = 2;
-                _ticsHastaReintentoLector = 0;
-                return;
-            }
-
-            _ticsHastaReintentoLector++;
-            if (_ticsHastaReintentoLector < _esperaReintentoLector)
-            {
-                return;
-            }
-
-            _ticsHastaReintentoLector = 0;
-            _esperaReintentoLector = Math.Min(_esperaReintentoLector * 2, EsperaMaximaReintentoLector);
-            try
-            {
-                FingerprintManager.Instance.IniciarVerificacion();
+                _vigilante.Tic(verificador != null && !_altaSocioAbierto);
             }
             catch (Exception ex)
             {
@@ -279,7 +244,7 @@ namespace Sistema_Gimnasio
                 // En modo verificación debe haber una captura activa (si CaptureAsync falló, p. ej. DP_DEVICE_BUSY, no la hay).
                 verificando = lectorAbierto
                     && FingerprintManager.Instance.ModoActual == FingerprintManager.Modo.Verificacion
-                    && (FingerprintManager.Instance.EstaCapturando || _ticsLectorSinCaptura < TicsLectorSinCapturaTolerados);
+                    && (FingerprintManager.Instance.EstaCapturando || !_vigilante.SinCaptura);
             }
             catch (Exception)
             {
@@ -1150,9 +1115,7 @@ namespace Sistema_Gimnasio
                 System.Diagnostics.Debug.WriteLine("No se pudo reanudar la verificación de huellas: " + ex.Message);
             }
 
-            _ticsLectorSinCaptura = 0;
-            _esperaReintentoLector = 2;
-            _ticsHastaReintentoLector = 0;
+            _vigilante.Reiniciar();
             ActualizarReloj();
         }
 
