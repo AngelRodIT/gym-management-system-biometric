@@ -63,6 +63,9 @@ if (-not (Test-Path -LiteralPath (Join-Path $binDir "Sistema_Gimnasio.exe"))) {
 if ([string]::IsNullOrWhiteSpace($OutputDirectory)) { $OutputDirectory = Join-Path $RepoRoot "artifacts\ficha-miembros" }
 New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
 $OutputDirectory = (Resolve-Path -LiteralPath $OutputDirectory).Path
+# Rastro desde el principio: así el artefacto se publica aunque falle la preparación o el arnés se bloquee.
+$progressPath = Join-Path $OutputDirectory "avance.txt"
+Set-Content -LiteralPath $progressPath -Value "Preparación de la prueba" -Encoding UTF8
 
 $vsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
 $cscExe = $env:ROSLYN_CSC_PATH
@@ -131,8 +134,10 @@ public sealed class PruebaFicha : MarshalByRefObject
     {
         _salida = salida;
         _cs = cs;
-        Thread vigia = new Thread(VigilarDialogos) { IsBackground = true };
-        vigia.Start();
+        Anotar("Inicio");
+        Thread interfaz = Thread.CurrentThread;
+        new Thread(VigilarDialogos) { IsBackground = true }.Start();
+        new Thread(() => ReportarBloqueo(interfaz)) { IsBackground = true }.Start();
         try
         {
             Correr();
@@ -147,10 +152,16 @@ public sealed class PruebaFicha : MarshalByRefObject
 
     private static void Correr()
     {
+        // No se crea App: su constructor encola OnStartup, que abre el inicio de sesión modal en cuanto se atiende la cola.
+        // Se cargan los mismos diccionarios que App.xaml y la sesión se abre abajo por el contexto de pruebas.
         Application.ResourceAssembly = typeof(App).Assembly;
-        App app = new App();
-        app.InitializeComponent();
-        app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
+        Application app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+        foreach (string origen in new[] { "Temas/Oscuro.xaml", "Temas/Estilos.xaml" })
+        {
+            app.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri(origen, UriKind.Relative) });
+        }
+        ComponentDispatcher.EnterThreadModal += (s, e) => Dispatcher.CurrentDispatcher.BeginInvoke(new Action(CerrarVentanasModales), DispatcherPriority.Loaded);
+        Anotar("Recursos cargados");
         NotificadorCambioMiembro.OnMiembroModificado = BiometricCache.Invalidar;
         BiometricCache.ValidadorCadenaConexion = ValidadorConexionSql.ExigirCifradoSiEsRed;
 
@@ -161,11 +172,14 @@ public sealed class PruebaFicha : MarshalByRefObject
             .Invoke(new object[] { idOp, "admin.ficha", "Admin Ficha", RolOperador.Admin, DateTime.UtcNow, false, null });
         typeof(SesionOperador).GetMethod("UsarContextoTemporal", Todo).Invoke(null, new object[] { operador, null });
 
+        Anotar("Sesión abierta");
         MainWindow ventana = new MainWindow { WindowStartupLocation = WindowStartupLocation.Manual, Left = 0, Top = 0 };
         app.MainWindow = ventana;
         ventana.Show();
+        Anotar("Ventana principal visible");
         typeof(MainWindow).GetMethod("AbrirMiembros", Todo).Invoke(ventana, new object[] { null, false, false, false });
         Bombear();
+        Anotar("Miembros abierto");
 
         MiembrosView vista = (MiembrosView)Campo<ContentControl>(ventana, "MainContent").Content;
         DataGrid tabla = Campo<DataGrid>(vista, "membersDataGrid");
@@ -262,6 +276,11 @@ public sealed class PruebaFicha : MarshalByRefObject
         Bombear();
         Comprobar("Al recargar, la ficha sigue en el mismo socio y muestra la huella registrada",
             ficha.Visibility == Visibility.Visible && Nombre(ficha.DataContext) == "Nicolás Martínez" && Equals(huella.Content, "Reemplazar"), "botón=" + huella.Content);
+
+        lock (Dialogos)
+        {
+            Comprobar("No apareció ningún otro diálogo ni ventana modal", Dialogos.Count == 1, "diálogos: " + string.Join(" / ", Dialogos));
+        }
     }
 
     private static void ProbarFormHuella()
@@ -405,6 +424,52 @@ public sealed class PruebaFicha : MarshalByRefObject
         }
     }
 
+    // Una ventana WPF modal (p. ej. el inicio de sesión) también bloquearía la prueba: se anota su título y su texto y se cierra.
+    private static void CerrarVentanasModales()
+    {
+        foreach (Window abierta in Application.Current.Windows.Cast<Window>().ToList())
+        {
+            if (abierta is MainWindow || !abierta.IsVisible) continue;
+            string texto = abierta.GetType().Name + " «" + abierta.Title + "»: " + string.Join(" · ", Textos(abierta).Where(t => !string.IsNullOrWhiteSpace(t)));
+            lock (Dialogos) Dialogos.Add(texto);
+            Anotar("Ventana modal: " + texto);
+            abierta.Close();
+        }
+    }
+
+    private static IEnumerable<string> Textos(DependencyObject nodo)
+    {
+        TextBlock bloque = nodo as TextBlock;
+        if (bloque != null) yield return bloque.Text;
+        for (int i = 0; i < VisualTreeHelper.GetChildrenCount(nodo); i++)
+        {
+            foreach (string texto in Textos(VisualTreeHelper.GetChild(nodo, i))) yield return texto;
+        }
+    }
+
+    // Si la prueba no acaba, deja la pantalla y la pila del hilo de interfaz antes de que el script mate el proceso.
+    private static void ReportarBloqueo(Thread interfaz)
+    {
+        Thread.Sleep(120000);
+        try
+        {
+            System.Drawing.Rectangle pantalla = System.Windows.Forms.SystemInformation.VirtualScreen;
+            using (System.Drawing.Bitmap bmp = new System.Drawing.Bitmap(pantalla.Width, pantalla.Height))
+            {
+                using (System.Drawing.Graphics g = System.Drawing.Graphics.FromImage(bmp)) g.CopyFromScreen(pantalla.Location, System.Drawing.Point.Empty, pantalla.Size);
+                bmp.Save(Path.Combine(_salida, "bloqueo.png"), System.Drawing.Imaging.ImageFormat.Png);
+            }
+        }
+        catch (Exception ex) { Anotar("Sin captura de pantalla: " + ex.Message); }
+#pragma warning disable 618
+        interfaz.Suspend();
+        string pila;
+        try { pila = new System.Diagnostics.StackTrace(interfaz, false).ToString(); }
+        finally { interfaz.Resume(); }
+#pragma warning restore 618
+        Anotar("Bloqueo a los 120 s. Pila del hilo de interfaz:" + Environment.NewLine + pila);
+    }
+
     private delegate bool EnumProc(IntPtr h, IntPtr p);
     [DllImport("user32.dll")] private static extern bool EnumWindows(EnumProc proc, IntPtr p);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
@@ -466,18 +531,20 @@ INSERT INTO dbo.Miembros (nombre, telefono, direccion, edad, estado, fechaRegist
 
     $resultPath = Join-Path $OutputDirectory "resultados.txt"
     Remove-Item -LiteralPath $resultPath -Force -ErrorAction SilentlyContinue
+    Add-Content -LiteralPath $progressPath -Value "Arnés compilado y base creada" -Encoding UTF8
     $proc = Start-Process -FilePath $harnessExe -ArgumentList "`"$configPath`" `"$OutputDirectory`" `"$testCs`"" -PassThru -NoNewWindow
     if (-not $proc.WaitForExit(180000)) {
         $proc.Kill()
-        $avance = Get-Content -LiteralPath (Join-Path $OutputDirectory "avance.txt") -Encoding UTF8 -ErrorAction SilentlyContinue
-        throw "El arnés no terminó en 180 s (posible diálogo modal sin atender). Últimos pasos: $(($avance | Select-Object -Last 3) -join ' / ')"
+        Write-Host "--- Avance del arnés ---" -ForegroundColor Yellow
+        Get-Content -LiteralPath $progressPath -Encoding UTF8 -ErrorAction SilentlyContinue | Select-Object -First 80 | Out-Host
+        throw "El arnés no terminó en 180 s; ver el avance de arriba y el artefacto."
     }
     if (-not (Test-Path -LiteralPath $resultPath)) { throw "El arnés terminó sin resultados (código $($proc.ExitCode))." }
     foreach ($linea in Get-Content -LiteralPath $resultPath -Encoding UTF8) {
         $partes = $linea -split "`t", 3
         Assert-Check $partes[1] ($partes[0] -eq "PASS") $partes[2]
     }
-    Assert-Check "Se ejecutaron todas las comprobaciones de la ficha" ($passedChecks + $failedChecks -ge 14) "$($passedChecks + $failedChecks) comprobaciones"
+    Assert-Check "Se ejecutaron todas las comprobaciones de la ficha" ($passedChecks + $failedChecks -ge 15) "$($passedChecks + $failedChecks) comprobaciones"
 } catch {
     Assert-Check "Prueba de la ficha de Miembros" $false $_.Exception.Message
 } finally {
