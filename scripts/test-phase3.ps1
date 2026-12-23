@@ -142,7 +142,18 @@ Assert-Check "BiometricCache.cs exists" $cacheExists `
 
 if ($cacheExists) {
     $cacheContent = Get-Content -LiteralPath $biometricCachePath -Raw
-    $usesLocalConn = $cacheContent -match 'using\s*\(\s*SqlConnection\s+conn\s*=\s*new\s+SqlConnection'
+    # Toda conexión nace en un using, directamente o con CrearConexionRapida, que solo devuelve una nueva. Se cuentan todas: una sola
+    # fuera de un using, o guardada en un campo, propiedad o variable suelta, hace fallar la comprobación.
+    $newConn = [regex]::Matches($cacheContent, 'new\s+SqlConnection\s*\(').Count
+    $newConnInUsing = [regex]::Matches($cacheContent, 'using\s*\(\s*SqlConnection\s+\w+\s*=\s*new\s+SqlConnection\s*\(').Count
+    $factoryDecl = [regex]::Matches($cacheContent, 'private\s+static\s+SqlConnection\s+CrearConexionRapida\s*\([^)]*\)\s*\{\s*return\s+new\s+SqlConnection\s*\([^;]*;\s*\}').Count
+    $factoryMentions = [regex]::Matches($cacheContent, '\bCrearConexionRapida\b').Count
+    $factoryInUsing = [regex]::Matches($cacheContent, 'using\s*\(\s*SqlConnection\s+\w+\s*=\s*CrearConexionRapida\s*\(').Count
+    $storedConn = [regex]::IsMatch($cacheContent, '(?m)^\s*(?:(?:public|private|protected|internal|static|readonly|volatile)\s+)*SqlConnection\s+\w+\s*(?:=|;|\{)')
+    $usesLocalConn = ($newConnInUsing + $factoryInUsing) -ge 1 -and
+        $newConn -eq ($newConnInUsing + $factoryDecl) -and
+        $factoryMentions -eq ($factoryInUsing + $factoryDecl) -and
+        -not $storedConn
     Assert-Check "BiometricCache uses local scoped SqlConnection" $usesLocalConn `
         $(if ($usesLocalConn) { "BiometricCache uses local SqlConnection wrapped in using block" } else { "BiometricCache does not use local scoped SqlConnection" })
 }
