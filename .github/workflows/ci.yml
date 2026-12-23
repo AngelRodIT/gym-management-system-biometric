@@ -78,6 +78,30 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      - name: Ficha superpuesta de Miembros sobre la aplicación compilada (Issues #56 y #81, SQL LocalDB)
+        id: test_miembros_ficha
+        run: |
+          $sqllocaldb = Get-Command sqllocaldb.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1
+          if ($null -eq $sqllocaldb) {
+            $sqllocaldb = Get-ChildItem -Path "C:\Program Files\Microsoft SQL Server\*\Tools\Binn\SqlLocalDB.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -ExpandProperty FullName -First 1
+          }
+          if ($null -eq $sqllocaldb) { Write-Error "SqlLocalDB.exe no encontrado en windows-latest."; exit 1 }
+          & $sqllocaldb start MSSQLLocalDB
+          if ($LASTEXITCODE -ne 0) {
+            & $sqllocaldb create MSSQLLocalDB -s
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-miembros-ficha.ps1 -SqlServerInstance "(localdb)\MSSQLLocalDB" -RequireSql -OutputDirectory "$env:RUNNER_TEMP\ficha-miembros"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Publicar capturas de la ficha de Miembros
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ficha-miembros-capturas
+          path: ${{ runner.temp }}/ficha-miembros
+          if-no-files-found: warn
+
       - name: Ensayo de instalación, actualización y reversión (SQL LocalDB)
         id: test_paquete
         run: |
@@ -101,6 +125,7 @@ jobs:
       - name: Registrar resumen del paquete
         if: always()
         env:
+          OUTCOME_MIEMBROS_FICHA: ${{ steps.test_miembros_ficha.outcome }}
           OUTCOME_PACKAGE: ${{ steps.build_package.outcome }}
           OUTCOME_TEST_PAQUETE: ${{ steps.test_paquete.outcome }}
           PACKAGE_NAME: ${{ steps.build_package.outputs.package_name }}
@@ -112,6 +137,7 @@ jobs:
             '| :--- | :--- |',
             ('| `scripts/Build-Package.ps1` ({0}) | {1} |' -f $env:PACKAGE_NAME, $env:OUTCOME_PACKAGE),
             ('| `scripts/test-paquete.ps1` (instalación, actualización y reversión sobre LocalDB) | {0} |' -f $env:OUTCOME_TEST_PAQUETE),
+            ('| `scripts/test-miembros-ficha.ps1` (ficha superpuesta de Miembros y registro de huella; capturas en el artefacto `ficha-miembros-capturas`) | {0} |' -f $env:OUTCOME_MIEMBROS_FICHA),
             '',
             '> Pendiente fuera del runner: instalación en el puesto Windows limpio real con lector físico (ver `Docs/DEPLOYMENT.md`, sección 10).'
           )

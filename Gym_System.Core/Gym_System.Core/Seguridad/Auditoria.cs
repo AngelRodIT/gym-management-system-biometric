@@ -44,6 +44,9 @@ namespace Gym_System.Core
         public const string SocioCrear = "SOCIO_CREAR";
         public const string SocioEditar = "SOCIO_EDITAR";
         public const string SocioEliminar = "SOCIO_ELIMINAR";
+        /// <summary>Primera huella de un socio que ya existía (#81). El detalle nunca incluye la plantilla.</summary>
+        public const string SocioRegistrarHuella = "SOCIO_REGISTRAR_HUELLA";
+        public const string SocioReemplazarHuella = "SOCIO_REEMPLAZAR_HUELLA";
         public const string SocioActualizarEstadosMasivo = "SOCIO_ACTUALIZAR_ESTADOS_MASIVO";
     }
 

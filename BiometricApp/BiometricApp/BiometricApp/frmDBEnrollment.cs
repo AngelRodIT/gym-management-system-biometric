@@ -88,10 +88,13 @@ namespace BiometricApp
 
         private void OnProgreso(object sender, int count)
         {
+            int intento = FingerprintManager.Instance.IntentoEnrolamiento;
             ActualizarLabel(
                 $"Huella {count}/{FingerprintManager.CAPTURAS_REQUERIDAS} capturada. " +
                 (count < FingerprintManager.CAPTURAS_REQUERIDAS ? "Continúe..." : "Procesando..."),
-                Color.FromArgb(70, 92, 46));
+                Color.FromArgb(70, 92, 46),
+                // El aviso puede llegar a la interfaz después de pulsar «Repetir captura».
+                () => intento == FingerprintManager.Instance.IntentoEnrolamiento);
         }
 
         private void OnCompleto(object sender, Fmd template)
@@ -102,7 +105,8 @@ namespace BiometricApp
 
             Action accion = () =>
             {
-                if (!IsDisposed)
+                // Si entretanto se repitió la captura, esta plantilla ya no es la vigente.
+                if (!IsDisposed && ReferenceEquals(TemplateHuellaFinal, template))
                 {
                     ActualizarLabel("¡Huella registrada correctamente!", Color.Green);
                     if (pbFingerprint != null)
@@ -125,9 +129,11 @@ namespace BiometricApp
 
         public void ReiniciarEnrolamiento()
         {
+            // Primero el intento nuevo y después la plantilla: si la cuarta lectura del anterior se publica justo ahora, se borra
+            // aquí; si aún se está procesando, el lector la descarta por ser de otro intento.
+            FingerprintManager.Instance.IniciarEnrolamiento();
             TemplateHuellaFinal = null;
             ActualizarLabel($"Coloque su dedo (1/{FingerprintManager.CAPTURAS_REQUERIDAS})...", Color.FromArgb(70, 92, 46));
-            FingerprintManager.Instance.IniciarEnrolamiento();
         }
 
         private void OnError(object sender, string mensaje)
@@ -144,13 +150,13 @@ namespace BiometricApp
 
         #region UI HELPERS
 
-        private void ActualizarLabel(string texto, Color color)
+        private void ActualizarLabel(string texto, Color color, Func<bool> vigente = null)
         {
             if (!IsHandleCreated || IsDisposed) return;
 
             Action accion = () =>
             {
-                if (!IsDisposed && lblPlaceFinger != null)
+                if (!IsDisposed && lblPlaceFinger != null && (vigente == null || vigente()))
                 {
                     lblPlaceFinger.Text = texto;
                     lblPlaceFinger.ForeColor = color;

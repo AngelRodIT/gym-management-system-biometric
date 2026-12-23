@@ -48,6 +48,7 @@
     <Compile Include="Membresias_conexion.cs" />
     <Compile Include="Miembros_agregar.cs" />
     <Compile Include="Miembros_Conexion.cs" />
+    <Compile Include="HuellaMiembro_conexion.cs" />
     <Compile Include="Pagos_agregar.cs" />
     <Compile Include="Pagos_conexion.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />

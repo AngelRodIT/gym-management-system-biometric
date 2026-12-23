@@ -6,7 +6,9 @@ using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Data;
 using System.Windows.Documents;
 using System.Windows.Input;
@@ -84,9 +86,14 @@ namespace Sistema_Gimnasio.Views
                     // Al reemplazar ItemsSource la selección se limpia y SelectionChanged anula _idSeleccionado:
                     // se captura antes para mantener abierta la ficha si el socio sigue en el filtro.
                     long? idPrevio = _idSeleccionado;
+                    bool focoEnFicha = FocoEnFicha();
                     membersDataGrid.ItemsSource = dt.DefaultView;
                     ActualizarConteos(dt, idsSinHuella == null);
                     RestaurarSeleccion(dt.DefaultView, idPrevio);
+                    if (focoEnFicha && fichaPanel.Visibility == Visibility.Visible)
+                    {
+                        btnPagoFicha.Focus();
+                    }
                 }
                 else
                 {
@@ -138,7 +145,32 @@ namespace Sistema_Gimnasio.Views
 
         private void CerrarFicha_Click(object sender, RoutedEventArgs e)
         {
-            membersDataGrid.SelectedItem = null;
+            CerrarFicha();
+        }
+
+        // Esc cierra la ficha desde cualquier punto de la vista; con el menú «…» abierto, Esc solo cierra el menú.
+        private void Vista_PreviewKeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.Key != Key.Escape || fichaPanel.Visibility != Visibility.Visible || menuFicha.IsOpen)
+            {
+                return;
+            }
+
+            CerrarFicha();
+            e.Handled = true;
+        }
+
+        // Enter sobre una fila abre su ficha (si estaba cerrada) y lleva el foco a sus acciones.
+        private void membersDataGrid_PreviewKeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.Key != Key.Enter || !(membersDataGrid.CurrentItem is DataRowView fila))
+            {
+                return;
+            }
+
+            membersDataGrid.SelectedItem = fila;
+            btnPagoFicha.Focus();
+            e.Handled = true;
         }
 
         private void Filtro_Click(object sender, RoutedEventArgs e)
@@ -296,13 +328,72 @@ namespace Sistema_Gimnasio.Views
             }
         }
 
+        private void btnMasFicha_Click(object sender, RoutedEventArgs e)
+        {
+            menuFicha.PlacementTarget = btnMasFicha;
+            menuFicha.Placement = PlacementMode.Bottom;
+            menuFicha.IsOpen = true;
+        }
+
+        // Registra o reemplaza la huella de un socio que ya existe (#81), con la misma captura del alta.
+        private void btnHuellaFicha_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                Autorizacion.Exigir(PermisoOperacion.EditarSocio, "Registrar huella de socio");
+
+                if (!(fichaPanel.DataContext is DataRowView fila))
+                {
+                    return;
+                }
+
+                long id = (long)fila.Row["id"];
+                string nombre = fila.Row["nombre"].ToString();
+                // La lista puede estar desactualizada: se confirma sobre la huella que hay ahora en la base.
+                string marcaActual = new HuellaMiembro_conexion().ObtenerMarca(id);
+                if (marcaActual != null && System.Windows.MessageBox.Show(
+                    nombre + " ya tiene una huella registrada. ¿Quieres reemplazarla?\n\nLa huella actual sigue funcionando hasta que guardes la nueva.",
+                    "Reemplazar huella",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Warning,
+                    MessageBoxResult.No) != MessageBoxResult.Yes)
+                {
+                    return;
+                }
+
+                bool guardada;
+                using (FormHuella formHuella = new FormHuella(id, nombre, marcaActual))
+                {
+                    guardada = formHuella.ShowDialog() == System.Windows.Forms.DialogResult.OK;
+                }
+
+                if (guardada && SesionOperador.EstaAutenticado)
+                {
+                    CargarMiembros();
+                    System.Windows.MessageBox.Show("Huella de " + nombre + " guardada.", "Huella", MessageBoxButton.OK, MessageBoxImage.Information);
+                }
+            }
+            catch (AutorizacionException ex)
+            {
+                // Sin sesión el bloqueo ya está en marcha (inicio de sesión): no se apila un aviso modal encima.
+                if (SesionOperador.EstaAutenticado)
+                {
+                    System.Windows.MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
+            }
+            catch (Exception ex)
+            {
+                System.Windows.MessageBox.Show("No se pudo abrir el registro de huella: " + ex.Message, "Error", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+
         private void receiptButton_Click(object sender, RoutedEventArgs e)
         {
             try
             {
                 Autorizacion.Exigir(PermisoOperacion.CobrarPlan, "Consultar comprobantes del socio");
 
-                if ((sender as Button)?.DataContext is DataRowView selectedRow)
+                if (fichaPanel.DataContext is DataRowView selectedRow)
                 {
                     long idUsuario = (long)selectedRow.Row["id"];
                     string nombreSocio = selectedRow.Row["nombre"] != DBNull.Value
@@ -638,7 +729,34 @@ namespace Sistema_Gimnasio.Views
             MostrarFicha(null);
         }
 
-        // ---------- Ficha lateral ----------
+        // ---------- Ficha superpuesta ----------
+
+        private void CerrarFicha()
+        {
+            object fila = membersDataGrid.SelectedItem;
+            bool focoEnFicha = FocoEnFicha();
+            membersDataGrid.SelectedItem = null;
+
+            // El foco vuelve a la fila de la que salió la ficha, no al principio de la ventana; Enter la abre de nuevo.
+            if (focoEnFicha && fila != null)
+            {
+                membersDataGrid.CurrentCell = new DataGridCellInfo(fila, membersDataGrid.Columns[0]);
+                DataGridRow contenedor = membersDataGrid.ItemContainerGenerator.ContainerFromItem(fila) as DataGridRow;
+                if (contenedor == null || !contenedor.MoveFocus(new TraversalRequest(FocusNavigationDirection.First)))
+                {
+                    membersDataGrid.Focus();
+                }
+            }
+        }
+
+        // Foco lógico de la ventana: sigue apuntando a la ficha aunque un diálogo modal acabe de cerrarse.
+        private bool FocoEnFicha()
+        {
+            Window ventana = Window.GetWindow(this);
+            return ventana != null
+                && FocusManager.GetFocusedElement(ventana) is Visual enfocado
+                && fichaPanel.IsAncestorOf(enfocado);
+        }
 
         private void MostrarFicha(DataRowView fila)
         {
@@ -650,7 +768,13 @@ namespace Sistema_Gimnasio.Views
                 return;
             }
 
-            _idSeleccionado = (long)fila.Row["id"];
+            long id = (long)fila.Row["id"];
+            if (_idSeleccionado != id)
+            {
+                fichaScroll.ScrollToTop();
+            }
+
+            _idSeleccionado = id;
             fichaPanel.DataContext = fila;
 
             string clave = fila.Row["EstadoClave"] as string;
@@ -661,13 +785,22 @@ namespace Sistema_Gimnasio.Views
             FichaStatus.SetResourceReference(TextBlock.ForegroundProperty, texto);
             FichaBarra.SetResourceReference(ProgressBar.ForegroundProperty, clave == "warn" ? "Warn" : clave == "bad" ? "Bad" : "Brand");
 
+            FichaRestan.SetResourceReference(TextBlock.ForegroundProperty, clave == "warn" ? "Warn" : clave == "bad" ? "Bad" : "Ink");
+
             string aviso = fila.Row["AvisoPago"] as string;
             FichaAviso.Visibility = string.IsNullOrEmpty(aviso) ? Visibility.Collapsed : Visibility.Visible;
             FichaAviso.SetResourceReference(Border.BackgroundProperty, clave == "bad" ? "BadBg" : clave == "warn" ? "WarnBg" : "Soft");
             FichaAvisoTexto.SetResourceReference(TextBlock.ForegroundProperty, clave == "bad" ? "Bad" : clave == "warn" ? "Warn" : "Ink2");
 
-            FichaHuella.SetResourceReference(TextBlock.ForegroundProperty,
-                !(bool)fila.Row["HuellaConocida"] ? "Muted" : (bool)fila.Row["TieneHuella"] ? "Ok" : "Warn");
+            bool huellaConocida = (bool)fila.Row["HuellaConocida"];
+            bool tieneHuella = (bool)fila.Row["TieneHuella"];
+            FichaHuella.SetResourceReference(TextBlock.ForegroundProperty, !huellaConocida ? "Muted" : tieneHuella ? "Ok" : "Warn");
+            // Sin saber si hay huella (la consulta falló) no se ofrece registrar ni reemplazar.
+            btnHuellaFicha.Visibility = huellaConocida && Autorizacion.TienePermisoActual(PermisoOperacion.EditarSocio)
+                ? Visibility.Visible
+                : Visibility.Collapsed;
+            btnHuellaFicha.Content = tieneHuella ? "Reemplazar" : "Registrar";
+            AutomationProperties.SetName(btnHuellaFicha, tieneHuella ? "Reemplazar huella" : "Registrar huella");
             fichaPanel.Visibility = Visibility.Visible;
         }
     }

@@ -272,7 +272,7 @@ namespace Gym_System.Tests
 
         private static void Sembrar(string cs, string nombre, DateTime inicio, DateTime fin, long? idPlan)
         {
-            Escalar(cs, "INSERT INTO dbo.Miembros (nombre, fechaRegistro, fechaInicio, fechaFin, idMembresia) OUTPUT INSERTED.id VALUES (@P0, @P1, @P1, @P2, @P3);",
+            Escalar(cs, "INSERT INTO dbo.Miembros (nombre, fechaRegistro, fechaInicio, fechaFin, idMembresia) VALUES (@P0, @P1, @P1, @P2, @P3); SELECT CAST(SCOPE_IDENTITY() AS BIGINT);",
                 nombre, inicio, fin, (object)idPlan ?? DBNull.Value);
         }
 

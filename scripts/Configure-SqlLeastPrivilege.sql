@@ -32,6 +32,7 @@
    las altas pasan únicamente por dbo.usp_ReferenciaCobro_Emitir (WITH EXECUTE AS OWNER).
    Ambos procedimientos (migración 010) exigen el token de una sesión vigente y obtienen de él el operador; el
    EXECUTE no se concede sobre una versión anterior que no lo exija.
+ - dbo.VersionHuellas (migración 011): solo SELECT; la actualiza el trigger TR_Miembros_VersionHuellas.
  - dbo.SesionesOperador (migración 006): sin acceso directo; solo EXECUTE de los procedimientos de sesión y operadores.
    dbo.ConfiguracionGimnasio: solo SELECT (la zona horaria y la reparación de 004 son solo DBA).
  - dbo.AuditoriaLoginRechazado (migración 008): sin acceso directo (cuenta real de los logins rechazados, solo DBA);
@@ -184,6 +185,13 @@ BEGIN TRY
     ELSE
     BEGIN
         PRINT N'AVISO: dbo.Asistencias no existe todavía; aplica database/migrations/004_asistencia.sql (concede los permisos del rol) o re-ejecuta este script después.';
+    END;
+
+    -- Migración 011: versión de las huellas; la mantiene un trigger, la aplicación solo la lee.
+    IF OBJECT_ID(N'dbo.VersionHuellas', N'U') IS NOT NULL
+    BEGIN
+        EXEC sp_executesql N'GRANT SELECT ON dbo.VersionHuellas TO [rl_GymAppRuntime];
+            DENY INSERT, UPDATE, DELETE ON dbo.VersionHuellas TO [rl_GymAppRuntime];';
     END;
 
     -- Migración 006: sesiones de operador y gestión de cuentas solo por procedimiento; configuración de solo lectura.

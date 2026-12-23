@@ -141,6 +141,19 @@ if ($allFilesExist) {
                         ($conexionCoreText -match 'NotificadorCambioMiembro\.Notificar\(\)')
     Assert-Check "Miembros_Conexion soporta edición parcial, parámetros tipados y SCOPE_IDENTITY" $conexionHardened `
         $(if ($conexionHardened) { "Miembros_Conexion implementa IRepositorioMiembros con validación previa y parámetros tipados" } else { "Falta alguna salvaguarda o método en Miembros_Conexion.cs" })
+
+    # Huella de un socio existente (#81). El comportamiento contra SQL se prueba en test-operadores-auditoria.ps1.
+    $formHuellaText = Get-Content -LiteralPath (Join-Path $RepoRoot "Sistema_Gimnasio\FormHuella.cs") -Raw -Encoding UTF8
+    $miembrosViewCsText = Get-Content -LiteralPath (Join-Path $RepoRoot "Sistema_Gimnasio\MiembrosView.xaml.cs") -Raw -Encoding UTF8
+    $huellaUiOk = ($miembrosViewCsText -match 'btnHuellaFicha_Click[\s\S]{0,300}Autorizacion\.Exigir\(PermisoOperacion\.EditarSocio') -and
+                  ($miembrosViewCsText -match 'MessageBoxResult\.No\)\s*!=\s*MessageBoxResult\.Yes') -and
+                  ($formHuellaText -match 'new frmDBEnrollment') -and
+                  ($formHuellaText -match 'catch \(HuellaCambioException ex\)[\s\S]{0,250}PreguntarReemplazo\(\)') -and
+                  ($formHuellaText -match 'GuardadoHuella\.Guardar\(plantilla, _idMiembro') -and ($formAgregarCsText -match 'GuardadoHuella\.Guardar\(plantilla, null') -and
+                  ($formHuellaText -match 'BiometricCache\.Invalidar\(\)') -and
+                  ($formHuellaText -match 'RegistroFormulariosAbiertos\.Registrar\(this\)')
+    Assert-Check "La ficha registra o reemplaza la huella de un socio existente con la captura del alta (#81)" $huellaUiOk `
+        $(if ($huellaUiOk) { "Exige EditarSocio, confirma el reemplazo (No por defecto), reutiliza frmDBEnrollment, invalida la caché y se cierra al bloquear la sesión" } else { "Falta permiso, confirmación, captura compartida, caché o registro del formulario" })
 }
 
 # ---------------------------------------------------------

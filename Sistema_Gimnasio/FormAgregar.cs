@@ -19,6 +19,9 @@ namespace Sistema_Gimnasio
         private static readonly Color ColorBannerExitoTexto = Color.FromArgb(22, 101, 52);
 
         private frmDBEnrollment Huella;
+
+        /// <summary>Convierte la captura en el XML que se guarda (seam de pruebas: el SDK necesita el runtime nativo del lector).</summary>
+        internal Func<Fmd, string> SerializarPlantilla { get; set; } = Fmd.SerializeXml;
         private readonly Func<IRepositorioMiembros> _repositorioFactory;
         private MiembrosRegistroServicio _servicioRegistro;
         private bool _validacionMostrada;
@@ -319,19 +322,20 @@ namespace Sistema_Gimnasio
 
             try
             {
-                string templateHuellaXml = null;
-                if (Huella != null && Huella.TemplateHuellaFinal != null)
-                {
-                    templateHuellaXml = Fmd.SerializeXml(Huella.TemplateHuellaFinal);
-                }
+                Fmd plantilla = Huella != null ? Huella.TemplateHuellaFinal : null;
+                string templateHuellaXml = plantilla != null ? SerializarPlantilla(plantilla) : null;
 
                 MiembrosRegistroServicio servicio = ObtenerServicioRegistro();
-                MiembroGuardadoResultado resultado = servicio.RegistrarAlta(
+                Func<long?, MiembroGuardadoResultado> registrar = versionHuellas => servicio.RegistrarAlta(
                     NombreText.Text,
                     TelefonoText.Text,
                     DireccionText.Text,
                     EdadText.Text,
-                    templateHuellaXml);
+                    templateHuellaXml,
+                    versionHuellasComparada: versionHuellas);
+                MiembroGuardadoResultado resultado = plantilla != null
+                    ? GuardadoHuella.Guardar(plantilla, null, version => registrar(version))
+                    : registrar(null);
 
                 if (resultado.YaConfirmado)
                 {
@@ -370,6 +374,15 @@ namespace Sistema_Gimnasio
 
                 this.DialogResult = DialogResult.OK;
                 this.Close();
+            }
+            catch (Exception ex) when (ex is HuellaDuplicadaException || ex is EsquemaIncompletoException)
+            {
+                // No se escribió nada: se conservan los datos para repetir la captura con otro dedo o registrarlo sin huella.
+                MostrarBannerEstado(ex.Message, true, false);
+            }
+            catch (HuellaSinComprobarException ex)
+            {
+                MostrarBannerEstado(ex.Message, true, true);
             }
             catch (Exception ex)
             {

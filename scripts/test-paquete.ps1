@@ -902,11 +902,13 @@ try {
             (@($b | Where-Object { $_ -gt 127 }).Count -gt 0) -and -not ($b[0] -eq 0xEF -and $b[1] -eq 0xBB -and $b[2] -eq 0xBF)
         } | ForEach-Object { $_.Name })
         Assert-Check "Los .sql de esquema, migraciones y privilegios con acentos llevan BOM UTF-8 (sqlcmd.exe los lee bien) (#69)" ($sqlSinBom.Count -eq 0) "sin BOM: [$($sqlSinBom -join ', ')]"
-        Assert-Check "Paquete incluye esquema inicial y migraciones 001..010 en orden" (
+        Assert-Check "Paquete incluye esquema inicial y migraciones 001..012 en orden" (
             (Test-Path -LiteralPath (Join-Path $extractV1 "database\SistemaGimnasio.sql")) -and
             ($repoMigrations -contains "004_asistencia.sql") -and
             ($repoMigrations -contains "005_comprobantes.sql") -and
             ($repoMigrations -contains "010_referencias_cobro_con_sesion.sql") -and
+            ($repoMigrations -contains "011_version_huellas.sql") -and
+            ($repoMigrations -contains "012_importes_no_negativos.sql") -and
             ((@($manifestV1.migraciones) -join ",") -eq ($repoMigrations -join ","))
         ) (@($manifestV1.migraciones) -join ", ")
         $forbidden = @(Get-ChildItem -LiteralPath $extractV1 -Recurse -File -Force | Where-Object { $_.Extension -in @(".pdb", ".bak", ".mdf", ".ldf", ".user") })
@@ -1344,6 +1346,8 @@ SELECT CASE WHEN COL_LENGTH(N'dbo.Membresias', N'activa') IS NOT NULL AND OBJECT
       AND dp.permission_name = N'EXECUTE' AND dp.state = 'G' AND dp.grantee_principal_id = DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime')
       WHERE p.name = N'@TokenSesion' AND p.object_id IN (OBJECT_ID(N'dbo.usp_ReferenciaCobro_Emitir'), OBJECT_ID(N'dbo.usp_ReferenciaCobro_Anular'))) = 2
  AND NOT EXISTS (SELECT 1 FROM sys.parameters WHERE name = N'@OperadorId' AND object_id IN (OBJECT_ID(N'dbo.usp_ReferenciaCobro_Emitir'), OBJECT_ID(N'dbo.usp_ReferenciaCobro_Anular')))
+ AND OBJECT_ID(N'dbo.VersionHuellas', N'U') IS NOT NULL AND OBJECT_ID(N'dbo.TR_Miembros_VersionHuellas', N'TR') IS NOT NULL
+ AND (SELECT COUNT(*) FROM sys.check_constraints WHERE is_disabled = 0 AND name IN (N'CK_Membresias_Precio_NoNegativo', N'CK_Pagos_Monto_NoNegativo', N'CK_Pagos_PrecioPlanHistorico_NoNegativo', N'CK_Visitas_Precio_NoNegativo')) = 4
  AND DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime') IS NOT NULL AND IS_ROLEMEMBER(N'rl_GymAppRuntime', N'$runtimeLogin') = 1
  AND ISNULL(IS_ROLEMEMBER(N'db_datawriter', N'$runtimeLogin'), 0) = 0 AND ISNULL(IS_ROLEMEMBER(N'db_owner', N'$runtimeLogin'), 0) = 0 THEN 1 ELSE 0 END;
 "@)
@@ -1351,7 +1355,7 @@ SELECT CASE WHEN COL_LENGTH(N'dbo.Membresias', N'activa') IS NOT NULL AND OBJECT
             $modulosMal = Get-SqlRows $testInstance $dbName "SELECT OBJECT_NAME(object_id) FROM sys.sql_modules WHERE CHARINDEX(NCHAR(195) COLLATE Latin1_General_100_BIN2, definition) > 0 OR CHARINDEX(NCHAR(9500) COLLATE Latin1_General_100_BIN2, definition) > 0 OR CHARINDEX(NCHAR(65533) COLLATE Latin1_General_100_BIN2, definition) > 0;"
             $modulosAcento = [int](Invoke-SqlScalar $testInstance $dbName "SELECT COUNT(*) FROM sys.sql_modules WHERE CHARINDEX(N'sesi' + NCHAR(243) + N'n' COLLATE Latin1_General_100_BIN2, definition) > 0;")
             Assert-Check "Los procedimientos instalados conservan los acentos de sus mensajes (#69)" (($modulosMal.Count -eq 0) -and ($modulosAcento -ge 5)) "con texto corrupto: [$($modulosMal -join ', ')]; con 'sesión' correcto: $modulosAcento"
-            Assert-Check "Base creada, migrada (001..010, referencias de cobro con sesión) y con rl_GymAppRuntime para la cuenta de operación" ($dbChecks -eq 1) "Login $runtimeLogin solo en rl_GymAppRuntime"
+            Assert-Check "Base creada, migrada (001..012, referencias de cobro con sesión, versión de huellas e importes no negativos) y con rl_GymAppRuntime para la cuenta de operación" ($dbChecks -eq 1) "Login $runtimeLogin solo en rl_GymAppRuntime"
 
             $r = Invoke-ChildScript $installScript ($baseArgs + @("-PackagePath", $zipV1, "-BackupDirectory", $backupDir))
             Assert-Check "Misma versión sin -Force: no hace cambios" (($r.ExitCode -eq 0) -and ($r.Output -match 'ya est. activa')) "código $($r.ExitCode)"
@@ -1480,6 +1484,18 @@ SELECT CASE WHEN COL_LENGTH(N'dbo.Membresias', N'activa') IS NOT NULL AND OBJECT
             } finally {
                 if ($null -ne $proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue; Start-Sleep -Seconds 2 }
             }
+
+            # #81: el diagnóstico distingue el trigger de huellas activo, deshabilitado y reparado al reaplicar la 011.
+            $diagTrigger = {
+                $d = Invoke-GymDiagnostics -AppDirectory $appDir -Manifest $manifestV1
+                foreach ($c in $d.comprobaciones) { if ($c.comprobacion -eq "Aviso de cambios de huella entre puestos") { [string]$c.estado } }
+            }
+            $trgActivo = & $diagTrigger
+            Invoke-SqlNonQuery $testInstance $dbName "DISABLE TRIGGER dbo.TR_Miembros_VersionHuellas ON dbo.Miembros;"
+            $trgDeshabilitado = & $diagTrigger
+            [void](Invoke-GymSqlcmd -SqlcmdExe $sqlcmdExe -ServerInstance $testInstance -Database $dbName -InputFile (Join-Path $RepoRoot "database\migrations\011_version_huellas.sql") -Description "011 reaplicada")
+            $trgReparado = & $diagTrigger
+            Assert-Check "El diagnóstico detecta el trigger de versión de huellas deshabilitado y la 011 lo reactiva (#81)" (($trgActivo -eq "OK") -and ($trgDeshabilitado -eq "ERROR") -and ($trgReparado -eq "OK")) "activo=$trgActivo; deshabilitado=$trgDeshabilitado; tras la 011=$trgReparado"
 
             # ---------- 3c. Actualización simulada, config cifrada, alineación de instancia y compensación ----------
             Invoke-SqlNonQuery $testInstance $dbName "INSERT INTO dbo.Membresias (nombre, duracion, precio, unidadDuracion) VALUES (N'Plan Ensayo Reversion', 1, 100.00, N'Meses');"

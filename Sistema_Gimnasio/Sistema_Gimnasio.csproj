@@ -272,6 +272,10 @@
     <Compile Include="FormAgregar.Designer.cs">
       <DependentUpon>FormAgregar.cs</DependentUpon>
     </Compile>
+    <Compile Include="GuardadoHuella.cs" />
+    <Compile Include="FormHuella.cs">
+      <SubType>Form</SubType>
+    </Compile>
     <Compile Include="FormEditar.cs">
       <SubType>Form</SubType>
     </Compile>

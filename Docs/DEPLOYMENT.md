@@ -517,7 +517,7 @@ El resultado queda en `estado\registro-puesto-<fechaUTC>.json` con cada comproba
 - SDK DigitalPersona en `app\` (versión y hash frente al manifiesto).
 - **Lector** `USB\VID_05BA&PID_000A`: dispositivo, estado y **driver** (proveedor, versión, fecha y firma), RTE instalado y bibliotecas nativas (`dpfpdd.dll`, `dpfj.dll`) de la bitness requerida. A partir de esos datos se calcula la **compatibilidad lector/arquitectura**.
 - Cadena `GymDbConnection` con la contraseña oculta y paridad con `BiometricApp.exe.config`.
-- Conexión SQL **con la misma cadena que usa la aplicación**, tablas base, migraciones 001..005 y 010, presencia de `rl_GymAppRuntime` y aviso si la cuenta actual es `sysadmin`/`db_owner`.
+- Conexión SQL **con la misma cadena que usa la aplicación**, tablas base, migraciones 001..005, 010 y 011, presencia de `rl_GymAppRuntime` y aviso si la cuenta actual es `sysadmin`/`db_owner`.
 
 Códigos de salida de `Install-Gym.ps1`: `0` correcto, `1` operación fallida o cancelada (falla cerrada), `2` operación completada con errores de diagnóstico. Si obtiene `2`, revise [TROUBLESHOOTING.md](TROUBLESHOOTING.md) (sección 6) antes de operar.
 
@@ -609,6 +609,14 @@ sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/009_au
 ```
 
 Para cobrar y anular cobros pendientes hacen falta además la 007 y, después, [database/migrations/010_referencias_cobro_con_sesion.sql](../database/migrations/010_referencias_cobro_con_sesion.sql) (#69), que exige la sesión del operador en la emisión y la anulación de referencias. Aplíquela con la aplicación cerrada en todos los puestos y actualícelos a la vez: la versión anterior de la aplicación no puede cobrar contra una base con la 010, tampoco tras un `-Rollback -SkipDatabase` (el `-Rollback` normal restaura también la base).
+
+Para registrar o reemplazar huellas y para que un cambio hecho en un puesto llegue a los lectores de los demás (#81) aplique también [database/migrations/011_version_huellas.sql](../database/migrations/011_version_huellas.sql):
+
+```powershell
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/011_version_huellas.sql"
+```
+
+Actualice la aplicación de todos los puestos: una versión anterior no consulta `dbo.VersionHuellas` y seguiría aceptando una huella retirada hasta reiniciarse. La 011 añade un trigger a `dbo.Miembros`; un script propio que use `OUTPUT INSERTED...` sobre esa tabla debe usar `OUTPUT ... INTO` o `SCOPE_IDENTITY()`.
 
 Los `.sql` de `database/` y `Configure-SqlLeastPrivilege.sql` están en UTF-8 **con BOM**; consérvelo al editarlos. Sin él, `sqlcmd.exe` los lee con la página de códigos de Windows e instala los mensajes con los acentos corruptos (`sesiÃ³n`). Una base que ya los tenga así se corrige al reaplicar las migraciones; los textos de auditoría ya escritos no se modifican.
 

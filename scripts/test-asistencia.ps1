@@ -360,9 +360,17 @@ try {
         ($accesoCsText -match 'desambiguacionFin')
     ) "SistemaAcceso permite elegir también la ocurrencia del fin de la caída durante el atraso del reloj"
 
+    $cuerpoVigentes = [regex]::Match($bioCacheText, 'private\s+static\s+string\s+AsegurarHuellasVigentes\(\)[\s\S]*?\n        \}\r?\n').Value
     Assert-Check "UI: fallos de SQL antes de decidir llegan al panel como DatosNoDisponibles" (
         ($bioCacheText -match 'public\s+bool\s+DatosNoDisponibles') -and
-        ((([regex]::Matches($bioCacheText, 'DatosNoDisponibles\s*=\s*true')).Count) -eq 2) -and
+        # Identificar no compara con nada hasta tener las huellas vigentes, y cualquier motivo por el que no las haya es DatosNoDisponibles.
+        ($bioCacheText -match 'BiometricMatchResult\s+Identificar\([\s\S]{0,300}string\s+error\s*=\s*AsegurarHuellasVigentes\(\);\s*if\s*\(error\s*!=\s*null\)\s*\{\s*return\s+new\s+BiometricMatchResult\s*\{\s*Exitoso\s*=\s*false,\s*DatosNoDisponibles\s*=\s*true[\s\S]{0,900}BuscarCoincidencia\(') -and
+        # Los tres fallos (en espera tras un error, carga fallida y versión que no se puede consultar) y el agotar reintentos devuelven motivo;
+        # solo se da por buena la caché que cargó esta llamada o cuya versión se acaba de comprobar.
+        ($cuerpoVigentes -match 'if\s*\(EnCooldown\)\s*\{\s*return\s+"[\s\S]*CargarPlantillasInterno\([\s\S]*if\s*\(EnCooldown\)\s*\{\s*return\s+"[\s\S]*DescartarSiCambioOtroPuesto\(\);\s*\}\s*catch\s*\(Exception\s+ex\)\s*\{\s*RegistrarFalloCarga\(ex\.Message\);\s*return\s+"[\s\S]*return\s+"[^"]+";\s*\}\s*$') -and
+        ([regex]::Matches($cuerpoVigentes, 'return\s+null;').Count -eq 2) -and
+        ($cuerpoVigentes -match 'if\s*\(CargarPlantillasInterno\(false\)\)\s*\{\s*return\s+null;') -and
+        ($cuerpoVigentes -match 'if\s*\(CacheUtilizable\)\s*\{\s*return\s+null;') -and
         ($bioCacheText -match 'SeamCadenaConexion') -and
         ($ucVerifyText -match 'event\s+EventHandler<string>\s+IdentificacionNoDisponible') -and
         ($ucVerifyText -match 'match\.DatosNoDisponibles[\s\S]{0,300}IdentificacionNoDisponible\?\.Invoke') -and
@@ -517,7 +525,12 @@ try {
         ($fingerprintMgrText -match 'event\s+EventHandler<string>\s+CapturaDescartada') -and
         ($fingerprintMgrText -match 'captureResult\s*==\s*null\)\s*\{\s*NotificarCapturaDescartada') -and
         ($fingerprintMgrText -match 'ResultCode\s*!=\s*Constants\.ResultCode\.DP_SUCCESS\)\s*\{[\s\S]{0,300}NotificarCapturaDescartada') -and
-        ($fingerprintMgrText -match 'conversionResult\.Data\s*==\s*null\)\s*\{\s*NotificarCapturaDescartada') -and
+        ($fingerprintMgrText -match 'Fmd\s+fmd\s*=\s*ExtraerCaracteristicas\(captureResult\.Data\);\s*if\s*\(fmd\s*==\s*null\)\s*\{\s*NotificarCapturaDescartada') -and
+        ($fingerprintMgrText -match 'CreateFmdFromFid\([^;]*;\s*return\s+resultado\.ResultCode\s*==\s*Constants\.ResultCode\.DP_SUCCESS\s*\?\s*resultado\.Data\s*:\s*null;') -and
+        # Muestra de una petición anterior (tras repetir, detener o cambiar de modo): también avisa antes de volver a capturar.
+        ($fingerprintMgrText -match 'intento\s*!=\s*IntentoEnrolamiento\s*&&\s*!lectorPerdido\)\s*\{\s*DescartarMuestraAnterior\(') -and
+        ($fingerprintMgrText -match 'if\s*\(intento\s*!=\s*IntentoEnrolamiento\)\s*\{[^{}]{0,200}DescartarMuestraAnterior\(modoSolicitado,\s*true\);\s*\}\s*else\s+if\s*\(_modoActual\s*==\s*Modo\.Verificacion\)') -and
+        ($fingerprintMgrText -match 'void\s+DescartarMuestraAnterior\([^)]*\)\s*\{\s*if\s*\(_modoActual\s*==\s*Modo\.Verificacion[^{]*\{\s*EmitirCapturaDescartada\([\s\S]{0,150}IniciarCaptura\(\);') -and
         ($ucVerifyText -match 'CapturaDescartada\s*\+=\s*OnCapturaDescartada') -and
         ($ucVerifyText -match 'CapturaDescartada\s*-=\s*OnCapturaDescartada') -and
         ($ucVerifyText -match 'OnCapturaDescartada[\s\S]{0,500}NotificarLecturaNoIdentificada')
@@ -5368,6 +5381,17 @@ THEN 1 ELSE 0 END;
                             $pCargador.SetValue($null, $null)
                             $m2b = $mIdent.Invoke($null, @($fmd, $threshold))
                             Assert-Check "SQL caído (base OFFLINE, caché biométrica invalidada): tras identificar con caché, la recarga fallida señala DatosNoDisponibles" ($m2a.Exitoso -and (-not $m2b.Exitoso) -and $m2b.DatosNoDisponibles) "Antes: Exitoso=$($m2a.Exitoso); después de invalidar: Exitoso=$($m2b.Exitoso), DatosNoDisponibles=$($m2b.DatosNoDisponibles)"
+
+                            # c) Caché cargada y SIN invalidar cuando cae SQL: no se puede saber si otro puesto retiró la huella.
+                            $mLimpiar.Invoke($null, @())
+                            $mReset.Invoke($null, @())
+                            [void]$mCargador.Invoke($null, $pc)
+                            $m3a = $mIdent.Invoke($null, @($fmd, $threshold))
+                            $pCargador.SetValue($null, $null)
+                            $swCaido = [System.Diagnostics.Stopwatch]::StartNew()
+                            $m3b = $mIdent.Invoke($null, @($fmd, $threshold))
+                            $swCaido.Stop()
+                            Assert-Check "SQL caído (base OFFLINE, caché biométrica cargada): sin poder comprobar la versión señala DatosNoDisponibles y no identifica a ciegas" ($m3a.Exitoso -and (-not $m3b.Exitoso) -and $m3b.DatosNoDisponibles -and ($swCaido.ElapsedMilliseconds -lt 10000)) "Antes: Exitoso=$($m3a.Exitoso); con SQL caído: Exitoso=$($m3b.Exitoso), DatosNoDisponibles=$($m3b.DatosNoDisponibles), $($swCaido.ElapsedMilliseconds) ms"
                         } finally {
                             $pCadena.SetValue($null, $null)
                             $pCargador.SetValue($null, $null)
