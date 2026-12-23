@@ -120,13 +120,78 @@ namespace Sistema_Gimnasio
                 ResizeMode = ResizeMode.NoResize;
                 WindowState = WindowState.Maximized;
                 btnSalirModoAcceso.Visibility = Visibility.Visible;
-                expPorCobrar.IsExpanded = true;
-                expEntradasHoy.IsExpanded = true;
             }
+        }
+
+        // Por debajo de estas medidas la decisión, el lector y los formularios no caben a la vez (p. ej. 1280×720 al 150 %).
+        private const double AltoDistribucionCompleta = 720;
+        private const double AnchoDistribucionCompleta = 1000;
+        private bool? _distribucionCompacta;
+
+        private void vistaAcceso_SizeChanged(object sender, SizeChangedEventArgs e)
+        {
+            AjustarDistribucion();
+        }
+
+        /// <summary>
+        /// Distribución completa: los formularios van debajo del lector. Compacta: el lector y la decisión ocupan toda la altura
+        /// y «Más opciones» muestra los formularios en el lugar del lector, con la decisión siempre a la vista.
+        /// </summary>
+        private void AjustarDistribucion()
+        {
+            // Con el margen incluido: la medida no depende de la distribución que se elija.
+            double alto = vistaAcceso.ActualHeight + vistaAcceso.Margin.Top + vistaAcceso.Margin.Bottom;
+            double ancho = vistaAcceso.ActualWidth + vistaAcceso.Margin.Left + vistaAcceso.Margin.Right;
+            bool compacta = alto < AltoDistribucionCompleta || ancho < AnchoDistribucionCompleta;
+            if (_distribucionCompacta == compacta)
+            {
+                return;
+            }
+
+            _distribucionCompacta = compacta;
+            vistaAcceso.Margin = compacta ? new Thickness(12, 8, 12, 8) : new Thickness(22, 16, 22, 16);
+            txtTituloVista.Visibility = compacta ? Visibility.Collapsed : Visibility.Visible;
+            btnMasOpciones.Visibility = compacta ? Visibility.Visible : Visibility.Collapsed;
+            filaPrincipal.Height = compacta ? new GridLength(1, GridUnitType.Star) : new GridLength(420);
+            filaFormularios.Height = compacta ? new GridLength(0) : new GridLength(1, GridUnitType.Star);
+            Grid.SetRow(scrollFormularios, compacta ? 1 : 2);
+            Grid.SetColumnSpan(scrollFormularios, compacta ? 1 : 2);
+            scrollFormularios.Margin = compacta ? new Thickness(0) : new Thickness(0, 8, 0, 0);
+
+            Grid.SetColumnSpan(tarjetaPorCobrar, compacta ? 3 : 1);
+            Grid.SetRow(tarjetaEntradas, compacta ? 1 : 0);
+            Grid.SetColumn(tarjetaEntradas, compacta ? 0 : 2);
+            Grid.SetColumnSpan(tarjetaEntradas, compacta ? 3 : 1);
+            tarjetaEntradas.Margin = compacta ? new Thickness(0, 8, 0, 0) : new Thickness(0);
+            if (_modoBloqueo)
+            {
+                expPorCobrar.IsExpanded = expEntradasHoy.IsExpanded = !compacta;
+            }
+
+            MostrarOpciones(false);
+        }
+
+        // El control WinForms del lector no admite nada encima: mientras se ven los formularios, su tarjeta se oculta (sigue leyendo).
+        private void MostrarOpciones(bool abiertas)
+        {
+            bool compacta = _distribucionCompacta == true;
+            bool enLugarDelLector = compacta && abiertas;
+            tarjetaLector.Visibility = enLugarDelLector ? Visibility.Collapsed : Visibility.Visible;
+            scrollFormularios.Visibility = !compacta || abiertas ? Visibility.Visible : Visibility.Collapsed;
+            columnaLector.Width = enLugarDelLector ? new GridLength(1, GridUnitType.Star) : new GridLength(300);
+            btnMasOpciones.Content = abiertas ? "Ver lector" : "Más opciones";
+        }
+
+        private void MasOpciones_Click(object sender, RoutedEventArgs e)
+        {
+            MostrarOpciones(scrollFormularios.Visibility != Visibility.Visible);
         }
 
         private void InicializarPanelRecepcion()
         {
+            // En pantallas pequeñas la ventana no debe salirse del área de trabajo.
+            Width = Math.Min(Width, SystemParameters.WorkArea.Width);
+            Height = Math.Min(Height, SystemParameters.WorkArea.Height);
             ActualizarReloj();
             _relojTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
             _relojTimer.Tick += RelojTimer_Tick;

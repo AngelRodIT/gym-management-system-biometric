@@ -149,7 +149,7 @@
                         </Ellipse>
                     </Border>
                 <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-                <DockPanel LastChildFill="False">
+                <DockPanel LastChildFill="False" Margin="0,0,0,8">
                     <DockPanel.Resources>
                         <Style TargetType="TextBlock">
                             <Setter Property="Visibility" Value="{Binding IsChecked, ElementName=hamburguerMenu, Converter={StaticResource BoolToVis}}"/>
@@ -158,7 +158,7 @@
                     <!--Titulo del menú-->
                     <!-- Sin Style explícito: conserva el estilo implícito que oculta el texto en modo compacto -->
                     <TextBlock Text="Gimnasio Zona Fitness" Foreground="{DynamicResource SidebarInk}" FontSize="18" FontWeight="SemiBold"
-                               DockPanel.Dock="Top" TextAlignment="Center" Margin="0,0,0,24"/>
+                               DockPanel.Dock="Top" TextAlignment="Center" Margin="0,0,0,14"/>
                     <!--Botones del menú-->
                     <StackPanel DockPanel.Dock="Top">
                         <Button x:Name="InicioButton" ToolTip="Inicio" Style="{StaticResource menuButton}" Click="InicioButton_Click">
@@ -245,7 +245,7 @@
                     <!--Atajos (Ctrl+P, Ctrl+N y Ctrl+D)-->
                     <Border DockPanel.Dock="Top" Height="1" Margin="18,6" Background="{DynamicResource SidebarInk}" Opacity="0.3"/>
                     <StackPanel DockPanel.Dock="Top">
-                        <Button x:Name="atajoPagoButton" Height="32" Margin="15,1" ToolTip="Registrar pago (Ctrl+P)" Style="{StaticResource menuButton}" Click="atajoPago_Click">
+                        <Button x:Name="atajoPagoButton" Height="30" Margin="15,0" ToolTip="Registrar pago (Ctrl+P)" Style="{StaticResource menuButton}" Click="atajoPago_Click">
                             <StackPanel Orientation="Horizontal">
                                 <Icon:PackIconMaterial Kind="CashPlus" Style="{StaticResource menuButtonIcon}"/>
                                 <TextBlock Text="Registrar pago"/>
@@ -253,7 +253,7 @@
                         </Button>
                     </StackPanel>
                     <StackPanel DockPanel.Dock="Top">
-                        <Button x:Name="atajoMiembroButton" Height="32" Margin="15,1" ToolTip="Nuevo miembro (Ctrl+N)" Style="{StaticResource menuButton}" Click="atajoMiembro_Click">
+                        <Button x:Name="atajoMiembroButton" Height="30" Margin="15,0" ToolTip="Nuevo miembro (Ctrl+N)" Style="{StaticResource menuButton}" Click="atajoMiembro_Click">
                             <StackPanel Orientation="Horizontal">
                                 <Icon:PackIconMaterial Kind="AccountPlusOutline" Style="{StaticResource menuButtonIcon}"/>
                                 <TextBlock Text="Nuevo miembro"/>
@@ -261,7 +261,7 @@
                         </Button>
                     </StackPanel>
                     <StackPanel DockPanel.Dock="Top">
-                        <Button x:Name="atajoVisitaButton" Height="32" Margin="15,1" ToolTip="Pase de día (Ctrl+D)" Style="{StaticResource menuButton}" Click="atajoVisita_Click">
+                        <Button x:Name="atajoVisitaButton" Height="30" Margin="15,0" ToolTip="Pase de día (Ctrl+D)" Style="{StaticResource menuButton}" Click="atajoVisita_Click">
                             <StackPanel Orientation="Horizontal">
                                 <Icon:PackIconMaterial Kind="TicketOutline" Style="{StaticResource menuButtonIcon}"/>
                                 <TextBlock Text="Pase de día"/>

@@ -308,10 +308,12 @@ public sealed class PruebaFicha : MarshalByRefObject
         Bombear();
         CapturarVentana(ventana, "01-inicio");
         ScrollViewer menuLateral = Ancestro<ScrollViewer>(Campo<Button>(ventana, "atajoVisitaButton"));
-        Comprobar("Inicio muestra los cinco importes, los pagos recientes y los próximos vencimientos; el menú lateral cabe sin desplazarse",
+        Button paseDia = Campo<Button>(ventana, "atajoVisitaButton");
+        double margenMenu = ventana.ActualHeight - paseDia.TransformToAncestor(ventana).Transform(new Point(0, paseDia.ActualHeight)).Y;
+        Comprobar("Inicio muestra los cinco importes, los pagos recientes y los próximos vencimientos; el menú lateral cabe entero, con margen abajo",
             new[] { "txtTotalPagado", "txtTotalPagadoDias", "txtTotalPagadoSemana", "txtTotalPagadoMes", "txtTotalEsperado" }.All(n => Campo<TextBlock>(inicio, n).Text.StartsWith("$", StringComparison.Ordinal))
-                && Campo<ItemsControl>(inicio, "icPagosRecientes").Items.Count > 0 && Campo<ItemsControl>(inicio, "icPorVencer").Items.Count > 0 && menuLateral.ScrollableHeight == 0,
-            "recientes=" + Campo<ItemsControl>(inicio, "icPagosRecientes").Items.Count + ", por vencer=" + Campo<ItemsControl>(inicio, "icPorVencer").Items.Count + ", desplazamiento del menú=" + N(menuLateral.ScrollableHeight));
+                && Campo<ItemsControl>(inicio, "icPagosRecientes").Items.Count > 0 && Campo<ItemsControl>(inicio, "icPorVencer").Items.Count > 0 && menuLateral.ScrollableHeight == 0 && Dentro(paseDia, ventana) && margenMenu >= 12,
+            "recientes=" + Campo<ItemsControl>(inicio, "icPagosRecientes").Items.Count + ", por vencer=" + Campo<ItemsControl>(inicio, "icPorVencer").Items.Count + ", margen bajo «Pase de día»=" + N(margenMenu));
 
         Navegar(ventana, "miembrosButton_Click");
         DataGrid miembros = Campo<DataGrid>(contenido.Content, "membersDataGrid");
@@ -383,22 +385,20 @@ public sealed class PruebaFicha : MarshalByRefObject
 
     private static void RecorrerAcceso()
     {
-        SistemaAcceso acceso = new SistemaAcceso();
+        SistemaAcceso acceso = new SistemaAcceso { Width = 1080, Height = 780 };
         acceso.Show();
         Esperar(() => Campo<ItemsControl>(acceso, "icPorVencer").Items.Count > 0);
         CapturarVentana(acceso, "09-acceso");
 
         Leer(acceso, "Sofía Ramírez", "Pago reciente");
         CapturarVentana(acceso, "10-acceso-permitido");
-        bool permitido = Campo<TextBlock>(acceso, "txtTituloLectura").Text == "Acceso permitido" && Campo<Button>(acceso, "btnCobrarRenovacion").IsVisible;
+        bool permitido = Campo<TextBlock>(acceso, "txtTituloLectura").Text == "Acceso permitido" && Dentro(Campo<Button>(acceso, "btnCobrarRenovacion"), acceso);
 
         Leer(acceso, "Daniela Uribe", "Vencido");
         Button cobrar = Campo<Button>(acceso, "btnCobrarYPasar");
         Button noPasa = Campo<Button>(acceso, "btnNoPasa");
         CapturarVentana(acceso, "11-acceso-rechazado");
-        FrameworkElement raiz = (FrameworkElement)acceso.Content;
-        Rect zona = noPasa.TransformToAncestor(raiz).TransformBounds(new Rect(noPasa.RenderSize));
-        bool rechazo = Campo<TextBlock>(acceso, "txtTituloLectura").Text == "No puede pasar" && cobrar.IsVisible && noPasa.IsVisible && zona.Bottom <= raiz.ActualHeight && zona.Right <= raiz.ActualWidth;
+        bool rechazo = Campo<TextBlock>(acceso, "txtTituloLectura").Text == "No puede pasar" && Dentro(Campo<TextBlock>(acceso, "txtDecision"), acceso) && Dentro(cobrar, acceso) && Dentro(noPasa, acceso);
         bool intento = Campo<ItemsControl>(acceso, "icIntentaron").Items.Count == 1 && Campo<ItemsControl>(acceso, "icEntradasHoy").Items.Count >= 2;
         string conteo = "intentaron=" + Campo<ItemsControl>(acceso, "icIntentaron").Items.Count + ", entradas y rechazos=" + Campo<ItemsControl>(acceso, "icEntradasHoy").Items.Count;
         Pulsar(noPasa);
@@ -413,9 +413,51 @@ public sealed class PruebaFicha : MarshalByRefObject
         Esperar(() => Campo<ItemsControl>(modo, "icPorVencer").Items.Count > 0);
         CapturarVentana(modo, "12-modo-acceso");
         Comprobar("El modo acceso muestra desplegados «Por cobrar» y «Entradas de hoy», y la salida al panel",
-            Campo<ItemsControl>(modo, "icPorVencer").IsVisible && Campo<ItemsControl>(modo, "icEntradasHoy").IsVisible && Campo<Button>(modo, "btnSalirModoAcceso").IsVisible, "por vencer=" + Campo<ItemsControl>(modo, "icPorVencer").Items.Count);
+            Dentro(Campo<Border>(modo, "tarjetaEntradas"), modo) && Dentro(Campo<ItemsControl>(modo, "icIntentaron"), modo) && Dentro(Campo<Button>(modo, "btnSalirModoAcceso"), modo), "por vencer=" + Campo<ItemsControl>(modo, "icPorVencer").Items.Count);
         // Se oculta en vez de cerrarse: cerrar el modo acceso pide iniciar sesión de nuevo.
         modo.Hide();
+        RecorrerAccesoBajo();
+    }
+
+    // 1280×720 al 150 % deja 853×480: con el lector averiado, la recepción depende de estos formularios.
+    private static void RecorrerAccesoBajo()
+    {
+        SistemaAcceso bajo = new SistemaAcceso(true) { WindowState = WindowState.Normal, WindowStartupLocation = WindowStartupLocation.Manual, Left = 0, Top = 0, Width = 853, Height = 480 };
+        bajo.Show();
+        Bombear();
+        Button opciones = Campo<Button>(bajo, "btnMasOpciones");
+        List<string> fuera = new[] { "btnPaseDia", "btnNuevoSocio", "btnMasOpciones", "btnSalirModoAcceso" }.Where(n => !Dentro(Campo<Button>(bajo, n), bajo)).ToList();
+        Leer(bajo, "Daniela Uribe", "Vencido");
+        CapturarVentana(bajo, "12-modo-acceso-480-rechazado");
+        foreach (string n in new[] { "btnCobrarYPasar", "btnNoPasa", "txtDecision", "tarjetaLector" }) if (!Dentro(Campo<FrameworkElement>(bajo, n), bajo)) fuera.Add(n);
+        Comprobar("Modo acceso con 480 de alto: cabecera, lector, decisión y acciones dentro del área visible", fuera.Count == 0 && bajo.ActualHeight <= 480, "alto=" + N(bajo.ActualHeight) + ", fuera: " + string.Join(", ", fuera));
+
+        fuera.Clear();
+        Pulsar(opciones);
+        Bombear();
+        string[,] formularios =
+        {
+            { "txtManualSocioId", "txtManualMotivo", "btnRegistrarManual", "entrada-manual" },
+            { "txtContInicio", "txtContMotivo", "btnCargarContingencia", "contingencia" },
+            { "txtExcepcionSocioId", "txtMotivoExcepcion", "btnRegistrarExcepcion", "excepcion" }
+        };
+        for (int i = 0; i < 3; i++)
+        {
+            Expander formulario = Contenedor<Expander>(Campo<FrameworkElement>(bajo, formularios[i, 2]));
+            formulario.IsExpanded = true;
+            Bombear();
+            for (int j = 0; j < 3; j++) if (!Dentro(Campo<FrameworkElement>(bajo, formularios[i, j]), bajo)) fuera.Add(formularios[i, j]);
+            if (!Dentro(Campo<TextBlock>(bajo, "txtDecision"), bajo)) fuera.Add("decisión con " + formularios[i, 3]);
+            CapturarVentana(bajo, "12-modo-acceso-480-" + formularios[i, 3]);
+            formulario.IsExpanded = false;
+            Bombear();
+        }
+        Pulsar(opciones);
+        Bombear();
+        bool vuelve = Dentro(Campo<Border>(bajo, "tarjetaLector"), bajo) && !Campo<ScrollViewer>(bajo, "scrollFormularios").IsVisible;
+        Comprobar("Modo acceso con 480 de alto: «Más opciones» abre entrada manual, contingencia y excepción con sus campos y su botón dentro del área visible",
+            fuera.Count == 0 && vuelve, "vuelve al lector=" + vuelve + ", fuera: " + string.Join(", ", fuera));
+        bajo.Hide();
     }
 
     private static void RecorrerCobro()
@@ -429,19 +471,28 @@ public sealed class PruebaFicha : MarshalByRefObject
         Pulsar(Campo<Button>(cobro, "btnRevisarResumen"));
         Esperar(() => Campo<Border>(cobro, "panelResumen").IsVisible);
         CapturarVentana(cobro, "13-cobro-resumen");
-        bool resumen = Campo<Border>(cobro, "panelResumen").IsVisible && Campo<Button>(cobro, "btnConfirmarCobro").IsVisible;
+        bool resumen = Campo<Border>(cobro, "panelResumen").IsVisible && Dentro(Campo<Button>(cobro, "btnConfirmarCobro"), cobro) && Dentro(Campo<Button>(cobro, "btnModificarResumen"), cobro);
         cobro.Close();
 
         PagoButWindow tactil = new PagoButWindow(id, true) { WindowState = WindowState.Normal, WindowStartupLocation = WindowStartupLocation.Manual, Left = 0, Top = 0, Width = 1366, Height = 768 };
         tactil.Show();
         Bombear();
-        ElegirPlanYMedio(tactil);
-        typeof(PagoButWindow).GetMethod("ActualizarSeleccionTactil", Todo).Invoke(tactil, null);
-        Bombear();
+        // Solo con los botones que toca el operador: plan, medio, efectivo exacto y revisar.
+        PulsarVisible(Campo<ItemsControl>(tactil, "icTactilPlanes"), tactil, b => b.Tag is Membresias_agregar && ((Membresias_agregar)b.Tag).Nombre == "Premium");
+        PulsarVisible(Campo<ItemsControl>(tactil, "icTactilMedios"), tactil, b => Equals(b.Tag, "Efectivo"));
         CapturarVentana(tactil, "14-cobro-tactil");
-        Comprobar("El cobro clásico llega al resumen con sus acciones a la vista y el cobro táctil sigue disponible",
-            resumen && Campo<ItemsControl>(tactil, "icTactilPlanes").Items.Count == 4 && Campo<StackPanel>(tactil, "panelEfectivo").IsVisible,
-            "resumen=" + resumen + ", planes táctiles=" + Campo<ItemsControl>(tactil, "icTactilPlanes").Items.Count);
+        Button revisar = Campo<Button>(tactil, "btnTactilCobrar");
+        bool faltaba = !revisar.IsEnabled && Campo<TextBlock>(tactil, "txtTactilDiferencia").Text == "$600";
+        PulsarVisible(Campo<StackPanel>(tactil, "panelEfectivo"), tactil, b => Equals(b.Tag, "E"));
+        bool completo = revisar.IsEnabled && Dentro(revisar, tactil) && Campo<TextBlock>(tactil, "txtTactilRecibido").Text == "$600";
+        Pulsar(revisar);
+        Esperar(() => Campo<Border>(tactil, "tactilResumen").IsVisible);
+        CapturarVentana(tactil, "14-cobro-tactil-resumen");
+        Button confirmar = Campo<Button>(tactil, "btnTactilConfirmar");
+        bool resumenTactil = confirmar.IsEnabled && Dentro(confirmar, tactil) && Dentro(Campo<Button>(tactil, "btnTactilModificar"), tactil);
+        Comprobar("El cobro clásico llega al resumen con sus acciones a la vista", resumen, "resumen=" + resumen);
+        Comprobar("El cobro táctil llega al resumen pulsando sus botones (plan, Efectivo, Exacto y revisar)",
+            faltaba && completo && resumenTactil && Campo<ItemsControl>(tactil, "icTactilPlanes").Items.Count == 4, "faltaba=" + faltaba + ", completo=" + completo + ", resumen=" + resumenTactil);
         tactil.Close();
     }
 
@@ -485,6 +536,36 @@ public sealed class PruebaFicha : MarshalByRefObject
             if (hijo is T) yield return (T)hijo;
             foreach (T otro in Descendientes<T>(hijo)) yield return otro;
         }
+    }
+
+    private static T Contenedor<T>(DependencyObject nodo) where T : DependencyObject
+    {
+        while (nodo != null && !(nodo is T)) nodo = LogicalTreeHelper.GetParent(nodo);
+        return nodo as T;
+    }
+
+    // Visible de verdad: completo dentro de la ventana y de cada zona desplazable que lo contiene, y sin recortar.
+    private static bool Dentro(FrameworkElement elemento, Window ventana)
+    {
+        if (!elemento.IsVisible || elemento.ActualWidth <= 0 || elemento.ActualHeight <= 0 || LayoutInformation.GetLayoutClip(elemento) != null) return false;
+        DependencyObject raiz = VisualTreeHelper.GetChild(ventana, 0);
+        for (DependencyObject nodo = VisualTreeHelper.GetParent(elemento); nodo != null; nodo = VisualTreeHelper.GetParent(nodo))
+        {
+            if (!(nodo is ScrollContentPresenter) && nodo != raiz) continue;
+            FrameworkElement marco = (FrameworkElement)nodo;
+            Rect zona = elemento.TransformToAncestor(marco).TransformBounds(new Rect(elemento.RenderSize));
+            if (zona.Left < -1 || zona.Top < -1 || zona.Right > marco.ActualWidth + 1 || zona.Bottom > marco.ActualHeight + 1) return false;
+            if (nodo == raiz) return true;
+        }
+        return false;
+    }
+
+    private static void PulsarVisible(DependencyObject zona, Window ventana, Func<Button, bool> cual)
+    {
+        Button boton = Descendientes<Button>(zona).First(cual);
+        if (!boton.IsEnabled || !Dentro(boton, ventana)) throw new Exception("El botón «" + boton.Content + "» no se puede pulsar");
+        Pulsar(boton);
+        Bombear();
     }
 
     // La plantilla de la ventana incluye su fondo; el control WinForms del lector no lo dibuja WPF y se añade aparte.
@@ -1026,7 +1107,7 @@ INSERT INTO dbo.Miembros (nombre, telefono, direccion, edad, estado, fechaRegist
         $partes = $linea -split "`t", 3
         Assert-Check $partes[1] ($partes[0] -eq "PASS") $partes[2]
     }
-    Assert-Check "Se ejecutaron todas las comprobaciones de la ficha" ($passedChecks + $failedChecks -ge 30) "$($passedChecks + $failedChecks) comprobaciones"
+    Assert-Check "Se ejecutaron todas las comprobaciones de la ficha" ($passedChecks + $failedChecks -ge 33) "$($passedChecks + $failedChecks) comprobaciones"
 } catch {
     Assert-Check "Prueba de la ficha de Miembros" $false $_.Exception.Message
 } finally {
