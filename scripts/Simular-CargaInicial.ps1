@@ -3,14 +3,16 @@
     Simula la carga inicial de socios (Issue #18): valida un padrón CSV y muestra qué filas se aceptarían.
 .DESCRIPTION
     No abre conexiones y no escribe en ninguna base de datos. Solo lee CSV y, si se pide -DirectorioSalida,
-    escribe dos CSV nuevos en esa carpeta. En pantalla y en detalle.csv nunca aparecen nombres, teléfonos ni direcciones.
+    escribe dos CSV nuevos en esa carpeta. La pantalla y detalle.csv identifican las filas y los planes por su línea:
+    no copian ningún valor de los archivos de entrada.
     El formato, las reglas y lo que falta decidir están en Docs/CARGA_INICIAL.md.
 .PARAMETER Padron
     CSV UTF-8 con las columnas IdOrigen, Nombre, Telefono, Direccion, Edad, Plan, FechaInicio y FechaFin.
 .PARAMETER Planes
     CSV con el catálogo de planes activos: Nombre, Duracion, UnidadDuracion.
 .PARAMETER Existentes
-    CSV opcional con los socios que ya están en el sistema: IdOrigen (puede ir vacío), Nombre, Telefono.
+    CSV opcional con los socios que ya están en el sistema: IdOrigen (puede ir vacío), Nombre, Telefono, Plan,
+    FechaInicio y FechaFin (yyyy-MM-dd; vacías si no tiene plan).
     Para simular una segunda importación, usar el padron-simulado.csv de la primera.
 .PARAMETER FechaCorte
     Día al que corresponde el padrón, en formato yyyy-MM-dd. Por defecto, hoy.
@@ -21,7 +23,8 @@
 .PARAMETER VigentesEsperados
     Número de socios vigentes contado por recepción en el padrón original.
 .PARAMETER DirectorioSalida
-    Carpeta para detalle.csv (sin datos personales) y padron-simulado.csv (con nombre y teléfono). Debe estar fuera de Git.
+    Carpeta vacía para detalle.csv (sin datos personales) y padron-simulado.csv (con nombre y teléfono).
+    Debe estar fuera de Git, también si se llega a ella por un enlace.
 .PARAMETER PassThru
     Devuelve además un objeto con los totales.
 .OUTPUTS
@@ -64,6 +67,82 @@ function Read-Fecha {
         return $fecha
     }
     return $null
+}
+
+function Get-RutaFinal {
+    # Ruta real de una carpeta existente, con enlaces simbólicos y junctions resueltos en todos sus tramos.
+    param([string]$Ruta)
+    if ([System.IO.Path]::DirectorySeparatorChar -eq '\') {
+        if (-not ("CargaInicial.RutaFinal" -as [type])) {
+            Add-Type -TypeDefinition @"
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+namespace CargaInicial
+{
+    public static class RutaFinal
+    {
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern SafeFileHandle CreateFileW(string nombre, uint acceso, uint compartir, IntPtr seguridad, uint creacion, uint atributos, IntPtr plantilla);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern uint GetFinalPathNameByHandleW(SafeFileHandle archivo, StringBuilder ruta, uint longitud, uint opciones);
+
+        public static string Obtener(string carpeta)
+        {
+            // Sin permisos de lectura (0), compartido (7), OPEN_EXISTING (3), FILE_FLAG_BACKUP_SEMANTICS para abrir carpetas.
+            using (SafeFileHandle h = CreateFileW(carpeta, 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero))
+            {
+                if (h.IsInvalid) { throw new Win32Exception(); }
+                StringBuilder ruta = new StringBuilder(32768);
+                uint n = GetFinalPathNameByHandleW(h, ruta, (uint)ruta.Capacity, 0);
+                if (n == 0 || n >= ruta.Capacity) { throw new Win32Exception(); }
+                string final = ruta.ToString();
+                if (final.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) { return @"\\" + final.Substring(8); }
+                return final.StartsWith(@"\\?\", StringComparison.Ordinal) ? final.Substring(4) : final;
+            }
+        }
+    }
+}
+"@
+        }
+        return [CargaInicial.RutaFinal]::Obtener($Ruta)
+    }
+
+    $carpeta = New-Object System.IO.DirectoryInfo($Ruta)
+    if ($null -eq $carpeta.Parent) { return $carpeta.FullName }
+    $carpeta = New-Object System.IO.DirectoryInfo((Join-Path (Get-RutaFinal $carpeta.Parent.FullName) $carpeta.Name))
+    if ($null -ne $carpeta.LinkTarget) { return Get-RutaFinal $carpeta.ResolveLinkTarget($false).FullName }
+    return $carpeta.FullName
+}
+
+# Excel ejecuta como fórmula una celda que empieza por estos caracteres. Se antepone un apóstrofo al escribir
+# y se quita al releer padron-simulado.csv, para que la comparación siga siendo exacta.
+$InicioFormula = "[=+\-@\t\r\n\uFF1D\uFF0B\uFF0D\uFF20]"
+
+function Protect-Celda {
+    param([string]$Texto)
+    if ($Texto -match "^'*$InicioFormula") { return "'" + $Texto }
+    return $Texto
+}
+
+function Unprotect-Celda {
+    param([string]$Texto)
+    if ($Texto -match "^'+$InicioFormula") { return $Texto.Substring(1) }
+    return $Texto
+}
+
+function Write-ArchivoCsv {
+    param([string]$Ruta, [string[]]$Columnas, [object[]]$Objetos)
+    $lineas = New-Object System.Collections.Generic.List[string]
+    $lineas.Add('"' + ($Columnas -join '","') + '"')
+    foreach ($o in $Objetos) {
+        $celdas = foreach ($c in $Columnas) { '"' + (Protect-Celda ([string]$o.$c)).Replace('"', '""') + '"' }
+        $lineas.Add($celdas -join ",")
+    }
+    [System.IO.File]::WriteAllLines($Ruta, $lineas.ToArray(), (New-Object System.Text.UTF8Encoding($true)))
 }
 
 function Split-LineaCsv {
@@ -122,7 +201,8 @@ function Read-ArchivoCsv {
         $fila = [ordered]@{ Linea = $n + 1; ErrorFormato = $null }
         foreach ($c in $Columnas) { $fila[$c] = "" }
         if ($null -eq $campos) {
-            $fila.ErrorFormato = "Comillas sin cerrar o salto de línea dentro de una celda"
+            # Las líneas siguientes podrían ser parte de esta celda: evaluarlas crearía socios que no existen.
+            throw "${Descripcion}: la línea $($n + 1) tiene comillas mal cerradas o un salto de línea dentro de una celda. Corregirla antes de simular."
         } elseif (($campos -join "").Length -eq 0) {
             continue
         } elseif ($campos.Count -ne $Columnas.Count) {
@@ -166,6 +246,7 @@ function Invoke-Simulacion {
     if (-not [string]::IsNullOrWhiteSpace($FechaCorte)) {
         $corte = Read-Fecha $FechaCorte "yyyy-MM-dd"
         if ($null -eq $corte) { throw "FechaCorte: usar el formato yyyy-MM-dd." }
+        if ($corte.Year -lt 2000 -or $corte.Year -gt 2100) { throw "FechaCorte: el año debe estar entre 2000 y 2100." }
     }
 
     # Comprobar la salida antes de trabajar.
@@ -173,7 +254,7 @@ function Invoke-Simulacion {
     $rutaSimulado = $null
     if (-not [string]::IsNullOrWhiteSpace($DirectorioSalida)) {
         if (-not (Test-Path -LiteralPath $DirectorioSalida -PathType Container)) { throw "DirectorioSalida: la carpeta no existe." }
-        $carpeta = Get-Item -LiteralPath $DirectorioSalida
+        $carpeta = New-Object System.IO.DirectoryInfo((Get-RutaFinal (Get-Item -LiteralPath $DirectorioSalida).FullName))
         for ($d = $carpeta; $null -ne $d; $d = $d.Parent) {
             if (Test-Path -LiteralPath (Join-Path $d.FullName ".git")) {
                 throw "DirectorioSalida: la carpeta está dentro de un repositorio Git y la salida contiene datos personales."
@@ -181,16 +262,14 @@ function Invoke-Simulacion {
         }
         $rutaDetalle = Join-Path $carpeta.FullName "detalle.csv"
         $rutaSimulado = Join-Path $carpeta.FullName "padron-simulado.csv"
-        foreach ($r in @($rutaDetalle, $rutaSimulado)) {
-            if (Test-Path -LiteralPath $r) { throw "DirectorioSalida: ya contiene resultados anteriores; usar una carpeta vacía." }
-        }
+        if ([System.IO.Directory]::GetFileSystemEntries($carpeta.FullName).Length -gt 0) { throw "DirectorioSalida: la carpeta no está vacía." }
     }
 
     $filas = Read-ArchivoCsv $Padron "Padrón" @("IdOrigen", "Nombre", "Telefono", "Direccion", "Edad", "Plan", "FechaInicio", "FechaFin")
     $filasPlanes = Read-ArchivoCsv $Planes "Planes" @("Nombre", "Duracion", "UnidadDuracion")
     $previos = @()
     if (-not [string]::IsNullOrWhiteSpace($Existentes)) {
-        $previos = Read-ArchivoCsv $Existentes "Existentes" @("IdOrigen", "Nombre", "Telefono")
+        $previos = Read-ArchivoCsv $Existentes "Existentes" @("IdOrigen", "Nombre", "Telefono", "Plan", "FechaInicio", "FechaFin")
     }
 
     $catalogo = @{}
@@ -201,19 +280,27 @@ function Invoke-Simulacion {
             $duracion -le 0 -or $duracion -gt 3650 -or @("Días", "Meses") -notcontains $p.UnidadDuracion) {
             throw "Planes: la línea $($p.Linea) no es válida. Duracion es un entero de 1 a 3650 y UnidadDuracion es Días o Meses."
         }
-        Add-AIndice $catalogo $p.Nombre.ToUpperInvariant() ([pscustomobject]@{ Nombre = $p.Nombre; Duracion = $duracion; Unidad = $p.UnidadDuracion })
+        Add-AIndice $catalogo $p.Nombre.ToUpperInvariant() ([pscustomobject]@{ Linea = $p.Linea; Duracion = $duracion; Unidad = $p.UnidadDuracion })
     }
 
     $previosPorId = @{}
     $previosPorPersona = @{}
     $previosPorNombre = @{}
     foreach ($p in $previos) {
+        foreach ($c in @("IdOrigen", "Nombre", "Telefono", "Plan")) { $p.$c = Unprotect-Celda $p.$c }
         if ($p.ErrorFormato -or [string]::IsNullOrWhiteSpace($p.Nombre)) { throw "Existentes: la línea $($p.Linea) no es válida." }
+        foreach ($c in @("FechaInicio", "FechaFin")) {
+            if ($p.$c -and $null -eq (Read-Fecha $p.$c "yyyy-MM-dd")) { throw "Existentes: la columna $c de la línea $($p.Linea) no cumple el formato yyyy-MM-dd." }
+        }
         $claveNombre = Get-ClaveNombre $p.Nombre
         if ($p.IdOrigen) {
             $claveId = $p.IdOrigen.ToUpperInvariant()
             if ($previosPorId.ContainsKey($claveId)) { throw "Existentes: el IdOrigen de la línea $($p.Linea) está repetido." }
-            $previosPorId[$claveId] = $claveNombre
+            $previosPorId[$claveId] = [pscustomobject]@{
+                ClaveNombre = $claveNombre
+                ClaveTelefono = Get-ClaveTelefono $p.Telefono
+                Vigencia = @($p.Plan.ToUpperInvariant(), $p.FechaInicio, $p.FechaFin) -join "|"
+            }
         }
         $previosPorPersona["$claveNombre|$(Get-ClaveTelefono $p.Telefono)"] = $true
         $previosPorNombre[$claveNombre] = $true
@@ -241,9 +328,9 @@ function Invoke-Simulacion {
         $duplicados = New-Object System.Collections.Generic.List[string]
         $avisos = New-Object System.Collections.Generic.List[string]
         $vigencia = ""
-        $plan = ""
+        $lineaPlan = ""
+        $diferencias = New-Object System.Collections.Generic.List[string]
         $diasRestantes = 0
-        $idSeguro = ""
         $yaCargada = $false
 
         if ($f.ErrorFormato) {
@@ -251,7 +338,6 @@ function Invoke-Simulacion {
         } else {
             if (-not $f.IdOrigen) { $errores.Add("Falta IdOrigen") }
             elseif ($f.IdOrigen -notmatch "^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$") { $errores.Add("IdOrigen con formato no válido") }
-            else { $idSeguro = $f.IdOrigen }
 
             Test-TextoObligatorio $f.Nombre "Nombre" $NombreLongitudMaxima $errores
             Test-TextoObligatorio $f.Telefono "Telefono" $TelefonoLongitudMaxima $errores
@@ -269,10 +355,13 @@ function Invoke-Simulacion {
                 $coincidencias = $catalogo[$f.Plan.ToUpperInvariant()]
                 if ($null -eq $coincidencias) { $errores.Add("Plan no encontrado en el catálogo activo") }
                 elseif ($coincidencias.Count -gt 1) { $errores.Add("Plan con nombre repetido en el catálogo") }
-                else { $plan = $coincidencias[0].Nombre }
+                else { $lineaPlan = $coincidencias[0].Linea }
 
                 $inicio = Read-Fecha $f.FechaInicio $FormatoFecha
                 $fin = Read-Fecha $f.FechaFin $FormatoFecha
+                # En adelante, las fechas válidas van en un solo formato para compararlas y guardarlas.
+                if ($null -ne $inicio) { $f.FechaInicio = $inicio.ToString("yyyy-MM-dd", $Invariante) }
+                if ($null -ne $fin) { $f.FechaFin = $fin.ToString("yyyy-MM-dd", $Invariante) }
                 foreach ($par in @(@("FechaInicio", $f.FechaInicio, $inicio), @("FechaFin", $f.FechaFin, $fin))) {
                     if (-not $par[1]) { $errores.Add("Falta $($par[0]) de un socio con plan") }
                     elseif ($null -eq $par[2]) { $errores.Add("$($par[0]) no cumple el formato $FormatoFecha") }
@@ -305,7 +394,14 @@ function Invoke-Simulacion {
                     elseif ($grupo[0].Linea -ne $f.Linea) { $duplicados.Add("Copia exacta de otra fila") }
                 }
                 if ($previosPorId.ContainsKey($f.ClaveId)) {
-                    if ($previosPorId[$f.ClaveId] -ceq $f.ClaveNombre) { $yaCargada = $true }
+                    $previo = $previosPorId[$f.ClaveId]
+                    if ($previo.ClaveNombre -ceq $f.ClaveNombre) {
+                        $yaCargada = $true
+                        if ($previo.Vigencia -cne (@($f.Plan.ToUpperInvariant(), $f.FechaInicio, $f.FechaFin) -join "|")) {
+                            $diferencias.Add("Ya cargada con otro plan o vigencia: no se modifica ni se concilia")
+                        }
+                        if ($previo.ClaveTelefono -cne (Get-ClaveTelefono $f.Telefono)) { $avisos.Add("Ya cargada con otro teléfono") }
+                    }
                     else { $errores.Add("IdOrigen ya cargado con otro nombre") }
                 }
             }
@@ -323,17 +419,17 @@ function Invoke-Simulacion {
 
         $estado = if ($errores.Count -gt 0) { "Error" }
             elseif ($duplicados.Count -gt 0) { "Duplicada" }
+            elseif ($diferencias.Count -gt 0) { "Con diferencias" }
             elseif ($yaCargada) { "Ya cargada" }
             else { "Aceptada" }
 
         [pscustomobject]@{
             Linea = $f.Linea
-            IdOrigen = $idSeguro
             Estado = $estado
             Vigencia = $vigencia
-            Plan = $plan
+            LineaPlan = $lineaPlan
             DiasRestantes = $diasRestantes
-            Motivos = (@($errores) + @($duplicados)) -join "; "
+            Motivos = (@($errores) + @($duplicados) + @($diferencias)) -join "; "
             Avisos = $avisos -join "; "
             Fila = $f
         }
@@ -341,7 +437,7 @@ function Invoke-Simulacion {
     $resultados = @($resultados)
 
     $porEstado = @{}
-    foreach ($e in @("Aceptada", "Error", "Duplicada", "Ya cargada")) { $porEstado[$e] = @($resultados | Where-Object { $_.Estado -eq $e }) }
+    foreach ($e in @("Aceptada", "Error", "Duplicada", "Con diferencias", "Ya cargada")) { $porEstado[$e] = @($resultados | Where-Object { $_.Estado -eq $e }) }
     $cargadas = @($porEstado["Aceptada"]) + @($porEstado["Ya cargada"])
     $vigentes = @($cargadas | Where-Object { $_.Vigencia -eq "Vigente" })
     $dias = 0
@@ -355,10 +451,11 @@ function Invoke-Simulacion {
     Write-Host ("  Con errores: {0}" -f $porEstado["Error"].Count)
     Write-Host ("  Duplicadas : {0}" -f $porEstado["Duplicada"].Count)
     Write-Host ("  Ya cargadas: {0}" -f $porEstado["Ya cargada"].Count)
+    Write-Host ("  Ya cargadas con otro plan o vigencia: {0}" -f $porEstado["Con diferencias"].Count)
 
-    Write-Host "`nVigencias de las filas aceptadas y ya cargadas, según el archivo:"
-    foreach ($g in ($cargadas | Group-Object Plan, Vigencia | Sort-Object Name)) {
-        $nombrePlan = if ($g.Group[0].Plan) { $g.Group[0].Plan + " - " } else { "" }
+    Write-Host "`nVigencias de las filas aceptadas y ya cargadas, con sus fechas del archivo:"
+    foreach ($g in ($cargadas | Group-Object LineaPlan, Vigencia | Sort-Object Name)) {
+        $nombrePlan = if ($g.Group[0].LineaPlan) { "Plan de la línea $($g.Group[0].LineaPlan) de Planes - " } else { "" }
         Write-Host ("  {0}{1}: {2}" -f $nombrePlan, $g.Group[0].Vigencia, $g.Count)
     }
     Write-Host ("  Días restantes de los vigentes: {0}" -f $dias)
@@ -388,14 +485,9 @@ function Invoke-Simulacion {
     }
 
     if ($rutaDetalle) {
-        $resultados | Select-Object Linea, IdOrigen, Estado, Vigencia, Plan, DiasRestantes, Motivos, Avisos |
-            Export-Csv -LiteralPath $rutaDetalle -NoTypeInformation -Encoding UTF8
+        Write-ArchivoCsv $rutaDetalle @("Linea", "Estado", "Vigencia", "LineaPlan", "DiasRestantes", "Motivos", "Avisos") $resultados
         $simulado = @($previos) + @($porEstado["Aceptada"] | ForEach-Object { $_.Fila })
-        if ($simulado.Count -gt 0) {
-            $simulado | Select-Object IdOrigen, Nombre, Telefono | Export-Csv -LiteralPath $rutaSimulado -NoTypeInformation -Encoding UTF8
-        } else {
-            [System.IO.File]::WriteAllText($rutaSimulado, "IdOrigen,Nombre,Telefono`r`n")
-        }
+        Write-ArchivoCsv $rutaSimulado @("IdOrigen", "Nombre", "Telefono", "Plan", "FechaInicio", "FechaFin") $simulado
         Write-Host "`nResultados guardados. padron-simulado.csv contiene datos personales: borrarlo al terminar."
     }
 
@@ -405,6 +497,7 @@ function Invoke-Simulacion {
         ConErrores = $porEstado["Error"].Count
         Duplicadas = $porEstado["Duplicada"].Count
         YaCargadas = $porEstado["Ya cargada"].Count
+        ConDiferencias = $porEstado["Con diferencias"].Count
         Vigentes = $vigentes.Count
         DiasRestantes = $dias
         Cuadra = $cuadra
@@ -414,10 +507,13 @@ function Invoke-Simulacion {
 try {
     $resumen = Invoke-Simulacion
 } catch {
-    Write-Host "[ERROR] $($_.Exception.Message)" -ForegroundColor Red
+    # Un error no previsto puede citar valores de la entrada: solo se muestra su tipo y dónde ocurrió.
+    $mensaje = if ($_.Exception.GetType() -eq [System.Management.Automation.RuntimeException]) { $_.Exception.Message }
+        else { "Error no previsto ($($_.Exception.GetType().Name)) en la línea $($_.InvocationInfo.ScriptLineNumber) del simulador." }
+    Write-Host "[ERROR] $mensaje" -ForegroundColor Red
     exit 2
 }
 
 if ($PassThru) { $resumen }
-if ($resumen.ConErrores -gt 0 -or $resumen.Duplicadas -gt 0 -or -not $resumen.Cuadra) { exit 1 }
+if ($resumen.ConErrores -gt 0 -or $resumen.Duplicadas -gt 0 -or $resumen.ConDiferencias -gt 0 -or -not $resumen.Cuadra) { exit 1 }
 exit 0

@@ -59,25 +59,28 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/Simular-CargaInicial
     -FechaCorte 2026-01-15
 ```
 
-Lee 17 filas: 7 aceptadas, 5 con errores y 5 duplicadas. Termina con código 1 porque hay filas por revisar. El código 0 indica que no queda nada por corregir y el 2, que un archivo o parámetro no es válido.
+Lee 17 filas: 7 aceptadas, 5 con errores y 5 duplicadas. Termina con código 1 porque hay filas por revisar. El código 0 indica que no queda nada por corregir; el 2, que un archivo o parámetro no es válido.
 
 | Resultado | Cuándo |
 | :--- | :--- |
 | Aceptada | Se daría de alta. |
 | Con errores | Incumple el formato, el plan no existe o las fechas no son coherentes. |
 | Duplicada | Repite `IdOrigen`, o coincide en nombre y teléfono con otra fila o con un socio existente. Con dos versiones distintas no se acepta ninguna: decide una persona. |
-| Ya cargada | Su `IdOrigen` ya se importó con el mismo nombre. No se modifica. |
+| Ya cargada | Su `IdOrigen` ya se importó con el mismo nombre, plan y fechas. No se modifica. |
+| Con diferencias | Su `IdOrigen` ya se importó con el mismo nombre, pero el plan o las fechas del archivo no coinciden con los existentes. No se modifica y no cuenta en la conciliación: una persona debe revisar cuál es el correcto. Puede ser una renovación posterior a la carga. |
 
-El nombre se compara sin acentos, mayúsculas ni espacios repetidos, y el teléfono por sus últimos 10 dígitos. Mismo nombre con otro teléfono da un aviso, igual que una vigencia restante mayor que un periodo del plan. Los avisos no impiden la carga: hay que revisarlos.
+El nombre se compara sin acentos, mayúsculas ni espacios repetidos, y el teléfono por sus últimos 10 dígitos. Mismo nombre con otro teléfono da un aviso, igual que una vigencia restante mayor que un periodo del plan o un socio ya cargado con otro teléfono. Los avisos no impiden la carga: hay que revisarlos.
 
 **Opciones**
 
-- `-Existentes`: CSV con `IdOrigen`, `Nombre` y `Telefono` de los socios que ya están en el sistema. Sin él, el simulador no puede detectarlos.
-- `-TotalEsperado` y `-VigentesEsperados`: los conteos hechos a mano sobre el padrón. Si no cuadran, el código es 1.
-- `-DirectorioSalida`: carpeta fuera de Git para `detalle.csv` y `padron-simulado.csv`. El segundo contiene nombres y teléfonos y sirve como `-Existentes` para simular la segunda importación.
+- `-Existentes`: CSV con `IdOrigen`, `Nombre`, `Telefono`, `Plan`, `FechaInicio` y `FechaFin` (`yyyy-MM-dd`) de los socios que ya están en el sistema. Sin él, el simulador no puede detectarlos. Un socio dado de alta a mano lleva `IdOrigen` vacío.
+- `-TotalEsperado` y `-VigentesEsperados`: los conteos hechos a mano sobre el padrón. Si no cuadran, el código es 1. Se comparan con las filas aceptadas y las ya cargadas con la misma vigencia.
+- `-DirectorioSalida`: carpeta vacía y fuera de Git, también si se llega por un enlace, para `detalle.csv` y `padron-simulado.csv`. El segundo contiene nombres, teléfonos y vigencias, y sirve como `-Existentes` para simular la segunda importación.
 - `-FormatoFecha dd/MM/yyyy`: para archivos guardados con ese formato.
 
-La pantalla y `detalle.csv` identifican las filas por línea e `IdOrigen`, sin nombre, teléfono ni dirección. El simulador no va en el paquete de instalación. Con datos reales debe usarse solo en el equipo del gimnasio y después de resolver D12.
+La pantalla y `detalle.csv` identifican las filas y los planes por su número de línea y no copian ningún valor de los archivos de entrada. En `padron-simulado.csv`, un texto que Excel tomaría por fórmula (por ejemplo, un teléfono que empieza por `+`) lleva un apóstrofo delante; el simulador lo quita al releerlo.
+
+Una celda con salto de línea o con comillas mal cerradas detiene la simulación e indica la línea que hay que corregir. El simulador no va en el paquete de instalación. Con datos reales debe usarse solo en el equipo del gimnasio y después de resolver D12.
 
 ## 5. Importación propuesta (sin implementar)
 
@@ -126,4 +129,4 @@ Un socio importado no tiene historial de pagos. Si su plan vence y renueva más 
 
 ## 7. Verificación
 
-[scripts/test-carga-inicial.ps1](../scripts/test-carga-inicial.ps1) se ejecuta en CI con datos ficticios. Comprueba los conteos, cada motivo de rechazo, la segunda importación, la conciliación, los formatos de Excel, que los mensajes no muestren datos personales y que los límites coincidan con los de la aplicación.
+[scripts/test-carga-inicial.ps1](../scripts/test-carga-inicial.ps1) se ejecuta en CI con datos ficticios. Comprueba los conteos, los motivos de rechazo, la segunda importación, las diferencias de vigencia, la conciliación, los formatos de Excel, las fórmulas, los enlaces hacia un repositorio, que la pantalla y `detalle.csv` no copien valores de la entrada y que los límites coincidan con los de la aplicación.
