@@ -17,14 +17,14 @@ namespace Sistema_Gimnasio.Seguridad
         private readonly CoordinadorSolicitudesAcceso _coordinadorSolicitudes;
         private readonly Func<Dispatcher> _obtenerDispatcher;
         private readonly Func<bool> _estaCargada;
-        private readonly Action<long, long> _alVerificarHuella;
+        private readonly Action<long, long, int> _alVerificarHuella;
         private readonly Action<long, ResultadoAcceso> _alPublicarDecision;
 
         public DespachadorLecturasAcceso(
             CoordinadorSolicitudesAcceso coordinadorSolicitudes,
             Func<Dispatcher> obtenerDispatcher,
             Func<bool> estaCargada,
-            Action<long, long> alVerificarHuella,
+            Action<long, long, int> alVerificarHuella,
             Action<long, ResultadoAcceso> alPublicarDecision)
         {
             if (coordinadorSolicitudes == null)
@@ -61,52 +61,55 @@ namespace Sistema_Gimnasio.Seguridad
 
         public void Verificador_HuellaVerificada(object sender, HuellaVerificadaEventArgs e)
         {
-            // Incremento atómico (Interlocked) en el hilo de captura ANTES de encolar en Dispatcher:
-            // cualquier resultado ya encolado de una persona anterior queda invalidado de inmediato.
-            long solicitud = _coordinadorSolicitudes.Iniciar();
+            // Número atómico en el hilo de captura ANTES de encolar en Dispatcher: cualquier resultado ya encolado de una persona anterior
+            // queda invalidado de inmediato. Si hay una solicitud de un turno posterior al de esta lectura, llega tarde y se descarta.
+            long? solicitud = _coordinadorSolicitudes.Iniciar(e.Turno);
+            if (!solicitud.HasValue) return;
             Dispatcher dispatcher = _obtenerDispatcher();
             if (dispatcher == null || dispatcher.HasShutdownStarted) return;
 
             long idMiembro = e.IdMiembro;
+            int turno = e.Turno;
             dispatcher.BeginInvoke((Action)(() =>
             {
                 if (!_estaCargada()) return;
-                _coordinadorSolicitudes.PublicarSiVigente(solicitud, () => _alVerificarHuella(solicitud, idMiembro));
+                _coordinadorSolicitudes.PublicarSiVigente(solicitud.Value, () => _alVerificarHuella(solicitud.Value, idMiembro, turno));
             }));
         }
 
-        public void Verificador_IdentificacionNoDisponible(object sender, string detalle)
+        public void Verificador_IdentificacionNoDisponible(object sender, AvisoLectorEventArgs e)
         {
-            // Incremento atómico (Interlocked) en el hilo de captura ANTES de encolar en Dispatcher.
-            long solicitud = _coordinadorSolicitudes.Iniciar();
+            // Antes de encolar, y descartada si llega tarde: igual que en Verificador_HuellaVerificada.
+            long? solicitud = _coordinadorSolicitudes.Iniciar(e.Turno);
+            if (!solicitud.HasValue) return;
             Dispatcher dispatcher = _obtenerDispatcher();
             if (dispatcher == null || dispatcher.HasShutdownStarted) return;
 
             dispatcher.BeginInvoke((Action)(() =>
             {
                 if (!_estaCargada()) return;
-                _coordinadorSolicitudes.PublicarSiVigente(solicitud, () =>
+                _coordinadorSolicitudes.PublicarSiVigente(solicitud.Value, () =>
                     _alPublicarDecision(
-                        solicitud,
-                        ResultadoAcceso.NoDisponible(null, OrigenAsistencia.Huella, new InvalidOperationException(detalle ?? "Base de datos no disponible"))));
+                        solicitud.Value,
+                        ResultadoAcceso.NoDisponible(null, OrigenAsistencia.Huella, new InvalidOperationException(e.Mensaje ?? "Base de datos no disponible"))));
             }));
         }
 
-        public void Verificador_LecturaNoIdentificada(object sender, string motivo)
+        public void Verificador_LecturaNoIdentificada(object sender, AvisoLectorEventArgs e)
         {
-            // Incremento atómico (Interlocked) en el hilo de captura ANTES de encolar nada en Dispatcher:
-            // un resultado de otra persona ya encolado en la UI se descarta al ejecutarse antes que esta invalidación.
-            long solicitud = _coordinadorSolicitudes.Iniciar();
+            // Antes de encolar, y descartada si llega tarde: igual que en Verificador_HuellaVerificada.
+            long? solicitud = _coordinadorSolicitudes.Iniciar(e.Turno);
+            if (!solicitud.HasValue) return;
             Dispatcher dispatcher = _obtenerDispatcher();
             if (dispatcher == null || dispatcher.HasShutdownStarted) return;
 
             dispatcher.BeginInvoke((Action)(() =>
             {
                 if (!_estaCargada()) return;
-                _coordinadorSolicitudes.PublicarSiVigente(solicitud, () =>
+                _coordinadorSolicitudes.PublicarSiVigente(solicitud.Value, () =>
                     _alPublicarDecision(
-                        solicitud,
-                        new ResultadoAcceso { Decision = DecisionAcceso.CrearNoIdentificado(motivo), Origen = OrigenAsistencia.Huella }));
+                        solicitud.Value,
+                        new ResultadoAcceso { Decision = DecisionAcceso.CrearNoIdentificado(e.Mensaje), Origen = OrigenAsistencia.Huella }));
             }));
         }
     }

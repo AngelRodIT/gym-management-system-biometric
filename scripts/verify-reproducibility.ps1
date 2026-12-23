@@ -557,7 +557,8 @@ $accesoLifecycleOk = $unsubscribesAcceso -and $disposesAcceso
 Assert-Check "SistemaAcceso lifecycle & resource release" $accesoLifecycleOk `
     $(if ($accesoLifecycleOk) { "SistemaAcceso unsubscribes from events and disposes verificador properly" } else { "Incomplete cleanup in SistemaAcceso" })
 
-$handlesDisconnect = $managerContent -match 'DP_DEVICE_FAILURE' -and $managerContent -match 'DP_INVALID_DEVICE' -and ($managerContent -match 'private\s+void\s+OnCaptured\s*\([^)]*\)\s*\{\s*try')
+# Antes del try solo se admiten declaraciones con valores constantes (no pueden lanzar); el catch debe publicar el fallo.
+$handlesDisconnect = $managerContent -match 'DP_DEVICE_FAILURE' -and $managerContent -match 'DP_INVALID_DEVICE' -and ($managerContent -match 'private\s+void\s+OnCaptured\s*\([^)]*\)\s*\{\s*(?:(?:int|Modo)\s+\w+\s*=\s*(?:0|Modo\.Ninguno);\s*)*try\s*\{[\s\S]*?\n            \}\s*catch\s*\(Exception\s+ex\)\s*\{\s*NotificarFallo\(')
 Assert-Check "Hardware disconnect tolerance in FingerprintManager" $handlesDisconnect `
     $(if ($handlesDisconnect) { "FingerprintManager handles DP_DEVICE_FAILURE/DP_INVALID_DEVICE and guards OnCaptured with try-catch" } else { "Missing hardware failure tolerance in FingerprintManager" })
 

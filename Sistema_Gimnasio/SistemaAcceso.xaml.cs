@@ -21,8 +21,9 @@ namespace Sistema_Gimnasio
         private ServicioAsistencia _servicioAsistencia;
         private const string FormatoFechaHora = "dd/MM/yyyy HH:mm";
 
-        // Cada lectura (huella, manual o fallo de identificación) recibe un número; solo la última se publica.
-        private readonly CoordinadorSolicitudesAcceso _coordinadorSolicitudes = new CoordinadorSolicitudesAcceso();
+        // Cada lectura (huella, manual o fallo de identificación) recibe un número; solo la última se publica. También recuerda el turno del
+        // lector, para que una lectura pedida antes de un alta no sustituya una entrada decidida después.
+        private readonly CoordinadorSolicitudesAcceso _coordinadorSolicitudes = new CoordinadorSolicitudesAcceso(() => FingerprintManager.Instance.Turno);
         private readonly DespachadorLecturasAcceso _despachadorLecturas;
 
         public SistemaAcceso()
@@ -34,15 +35,16 @@ namespace Sistema_Gimnasio
                 _coordinadorSolicitudes,
                 () => Dispatcher,
                 () => this.IsLoaded,
-                (solicitud, idMiembro) =>
+                (solicitud, idMiembro, turno) =>
                 {
                     // La huella solo identifica al socio. Nombre, plan y vigencia de la caché biométrica pueden estar
                     // desfasados: la decisión se toma con los datos vigentes de SQL en ServicioAsistencia.
+                    // Si se abre un alta antes de que se confirme, no se registra: el turno se comprueba justo antes del COMMIT.
                     MostrarConsultando("Huella reconocida. Verificando vigencia…");
-                    EjecutarAccesoConSolicitud(solicitud, () => ObtenerServicioAsistencia().RegistrarPorHuella(idMiembro), idMiembro, OrigenAsistencia.Huella, null);
+                    EjecutarAccesoConSolicitud(solicitud, () => ObtenerServicioAsistencia().RegistrarPorHuella(idMiembro, () => FingerprintManager.Instance.SigueEnRecepcion(turno)), idMiembro, OrigenAsistencia.Huella, null);
                 },
                 (solicitud, resultado) => MostrarDecision(resultado, mantener: false, solicitud: solicitud));
-            _vigilante = new VigilanteLector(() => verificador?.MostrarListo());
+            _vigilante = new VigilanteLector();
             InitializeComponent();
             ConfigurarBloqueContingencia();
             InicializarPanelRecepcion();
@@ -226,14 +228,14 @@ namespace Sistema_Gimnasio
             _despachadorLecturas.Verificador_HuellaVerificada(sender, e);
         }
 
-        private void Verificador_IdentificacionNoDisponible(object sender, string detalle)
+        private void Verificador_IdentificacionNoDisponible(object sender, AvisoLectorEventArgs e)
         {
-            _despachadorLecturas.Verificador_IdentificacionNoDisponible(sender, detalle);
+            _despachadorLecturas.Verificador_IdentificacionNoDisponible(sender, e);
         }
 
-        private void Verificador_LecturaNoIdentificada(object sender, string motivo)
+        private void Verificador_LecturaNoIdentificada(object sender, AvisoLectorEventArgs e)
         {
-            _despachadorLecturas.Verificador_LecturaNoIdentificada(sender, motivo);
+            _despachadorLecturas.Verificador_LecturaNoIdentificada(sender, e);
         }
 
         private void btnRegistrarManual_Click(object sender, RoutedEventArgs e)

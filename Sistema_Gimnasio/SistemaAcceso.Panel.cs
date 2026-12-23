@@ -46,9 +46,8 @@ namespace Sistema_Gimnasio
         private List<SocioBusqueda> _catalogoSocios;
         private bool _cargandoCatalogo;
 
-        // Recupera el lector si deja de leer. Durante el alta de socio el lector es del enrolamiento y no se toca.
+        // Recupera el lector si deja de leer. Mientras lo tenga un alta o la huella de un socio (FingerprintManager.Reservado) no lo toca.
         private readonly VigilanteLector _vigilante;
-        private bool _altaSocioAbierto;
 
         private sealed class RechazoSesion
         {
@@ -222,7 +221,7 @@ namespace Sistema_Gimnasio
         {
             try
             {
-                _vigilante.Tic(verificador != null && !_altaSocioAbierto);
+                _vigilante.Tic(verificador != null);
             }
             catch (Exception ex)
             {
@@ -253,6 +252,8 @@ namespace Sistema_Gimnasio
             }
 
             txtEstadoLector.Text = !lectorAbierto ? "Lector no detectado" : (verificando ? "Lector conectado" : "Lector en pausa");
+            // El texto junto a la huella puede quedar recortado: el motivo completo se ve al pasar el ratón sobre el indicador.
+            txtEstadoLector.ToolTip = verificando ? null : verificador?.UltimoFallo;
             dotLector.SetResourceReference(
                 System.Windows.Shapes.Shape.FillProperty,
                 !lectorAbierto ? "Bad" : (verificando ? "Ok" : "Warn"));
@@ -1064,7 +1065,6 @@ namespace Sistema_Gimnasio
             try
             {
                 Autorizacion.Exigir(PermisoOperacion.AltaSocio, "Registrar nuevo socio");
-                _altaSocioAbierto = true;
                 try
                 {
                     using (FormAgregar formAgregar = new FormAgregar())
@@ -1075,9 +1075,8 @@ namespace Sistema_Gimnasio
                 }
                 finally
                 {
-                    // El alta toma el lector compartido (enrolamiento) y al cerrar lo deja detenido: tanto si se guardó, se canceló
-                    // o falló, la recepción vuelve a verificar huellas.
-                    _altaSocioAbierto = false;
+                    // El alta reserva el lector compartido y al cerrar lo deja detenido: tanto si se guardó, se canceló o falló, la
+                    // recepción vuelve a verificar huellas.
                     ReanudarVerificacionRecepcion();
                 }
 

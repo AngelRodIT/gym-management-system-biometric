@@ -64,8 +64,10 @@ namespace Sistema_Gimnasio
             GuardarBut.Click += (s, e) => IntentarGuardar();
             ReintentarBut.Click += (s, e) => IntentarGuardar();
             RecapturarBut.Click += (s, e) => RepetirCaptura();
+            Load += (s, e) => FingerprintManager.Instance.Reservar(this);
             Shown += (s, e) => AbrirCaptura();
             FormClosing += (s, e) => CerrarCaptura();
+            Disposed += (s, e) => FingerprintManager.Instance.Liberar(this);
             RegistroFormulariosAbiertos.Registrar(this);
         }
 

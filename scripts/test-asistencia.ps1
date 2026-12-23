@@ -321,14 +321,14 @@ try {
     ) "Conversión por regla de zona (no desfase actual), horas ambiguas/inexistentes, comparación exacta, «a revisar» y FechaRegistroUtc derivada al migrar"
 
     Assert-Check "UI: toda lectura (sin coincidencia o error del lector) toma número y muestra «no identificado»" (
-        ($ucVerifyText -match 'event\s+EventHandler<string>\s+LecturaNoIdentificada') -and
-        ($ucVerifyText -match 'else\s*\{[\s\S]{0,600}NotificarLecturaNoIdentificada\s*\(\s*motivo\s*\)') -and
+        ($ucVerifyText -match 'event\s+EventHandler<AvisoLectorEventArgs>\s+LecturaNoIdentificada') -and
+        ($ucVerifyText -match 'else\s*\{[\s\S]{0,600}NotificarLecturaNoIdentificada\s*\(\s*motivo\s*,\s*turno\s*\)') -and
         ($ucVerifyText -match 'ErrorLector\s*\+=\s*OnErrorLectorDispositivo') -and
         ($ucVerifyText -match 'OnErrorLectorDispositivo[\s\S]{0,400}NotificarLecturaNoIdentificada') -and
         ($accesoCsText -match 'verificador\.LecturaNoIdentificada\s*\+=\s*Verificador_LecturaNoIdentificada') -and
         ($accesoCsText -match 'verificador\.LecturaNoIdentificada\s*-=\s*Verificador_LecturaNoIdentificada') -and
         ($accesoCsText -match 'Verificador_LecturaNoIdentificada[\s\S]{0,200}_despachadorLecturas\.Verificador_LecturaNoIdentificada') -and
-        ($despachadorAccesoText -match 'Verificador_LecturaNoIdentificada[\s\S]{0,700}_coordinadorSolicitudes\.Iniciar\(\)[\s\S]{0,500}DecisionAcceso\.CrearNoIdentificado')
+        ($despachadorAccesoText -match 'Verificador_LecturaNoIdentificada[\s\S]{0,700}_coordinadorSolicitudes\.Iniciar\(e\.Turno\)[\s\S]{0,600}DecisionAcceso\.CrearNoIdentificado')
     ) "UCVerifyFingerprint avisa siempre; SistemaAcceso invalida resultados pendientes"
 
     Assert-Check "UI: la carga histórica se presenta aparte y en neutro (nunca ADMITIR / Permitir el paso)" (
@@ -348,9 +348,9 @@ try {
     Assert-Check "UI: solo la última solicitud publica e incremento atómico antes de encolar en Dispatcher" (
         ($accesoCsText -match 'CoordinadorSolicitudesAcceso') -and
         ($accesoCsText -match 'long\s+solicitud\s*=\s*_coordinadorSolicitudes\.Iniciar\(\);[\s\S]{0,200}EjecutarAccesoConSolicitud') -and
-        ($despachadorAccesoText -match 'Verificador_LecturaNoIdentificada[\s\S]{0,400}long\s+solicitud\s*=\s*_coordinadorSolicitudes\.Iniciar\(\);[\s\S]{0,400}dispatcher\.BeginInvoke') -and
-        ($despachadorAccesoText -match 'Verificador_IdentificacionNoDisponible[\s\S]{0,400}long\s+solicitud\s*=\s*_coordinadorSolicitudes\.Iniciar\(\);[\s\S]{0,400}dispatcher\.BeginInvoke') -and
-        ($despachadorAccesoText -match 'Verificador_HuellaVerificada[\s\S]{0,400}long\s+solicitud\s*=\s*_coordinadorSolicitudes\.Iniciar\(\);[\s\S]{0,600}dispatcher\.BeginInvoke') -and
+        ($despachadorAccesoText -match 'Verificador_LecturaNoIdentificada[\s\S]{0,400}long\?\s+solicitud\s*=\s*_coordinadorSolicitudes\.Iniciar\(e\.Turno\);\s*if\s*\(!solicitud\.HasValue\)\s*return;[\s\S]{0,400}dispatcher\.BeginInvoke') -and
+        ($despachadorAccesoText -match 'Verificador_IdentificacionNoDisponible[\s\S]{0,400}long\?\s+solicitud\s*=\s*_coordinadorSolicitudes\.Iniciar\(e\.Turno\);\s*if\s*\(!solicitud\.HasValue\)\s*return;[\s\S]{0,400}dispatcher\.BeginInvoke') -and
+        ($despachadorAccesoText -match 'Verificador_HuellaVerificada[\s\S]{0,400}long\?\s+solicitud\s*=\s*_coordinadorSolicitudes\.Iniciar\(e\.Turno\);\s*if\s*\(!solicitud\.HasValue\)\s*return;[\s\S]{0,600}dispatcher\.BeginInvoke') -and
         ($accesoCsText -match '_coordinadorSolicitudes\.PublicarSiVigente\s*\(\s*solicitud\s*,\s*\(\)\s*=>\s*PublicarResultado\s*\(')
     ) "Todos los manejadores de captura incrementan atómicamente el número de secuencia antes de encolar en Dispatcher"
 
@@ -372,7 +372,7 @@ try {
         ($cuerpoVigentes -match 'if\s*\(CargarPlantillasInterno\(false\)\)\s*\{\s*return\s+null;') -and
         ($cuerpoVigentes -match 'if\s*\(CacheUtilizable\)\s*\{\s*return\s+null;') -and
         ($bioCacheText -match 'SeamCadenaConexion') -and
-        ($ucVerifyText -match 'event\s+EventHandler<string>\s+IdentificacionNoDisponible') -and
+        ($ucVerifyText -match 'event\s+EventHandler<AvisoLectorEventArgs>\s+IdentificacionNoDisponible') -and
         ($ucVerifyText -match 'match\.DatosNoDisponibles[\s\S]{0,300}IdentificacionNoDisponible\?\.Invoke') -and
         ($accesoCsText -match 'verificador\.IdentificacionNoDisponible\s*\+=\s*Verificador_IdentificacionNoDisponible') -and
         ($accesoCsText -match 'verificador\.IdentificacionNoDisponible\s*-=\s*Verificador_IdentificacionNoDisponible') -and
@@ -430,7 +430,7 @@ try {
 
     Assert-Check "UI: SistemaAcceso usa ServicioAsistencia y muestra decisión, motivo y siguiente paso" (
         ($accesoCsText -match 'new\s+ServicioAsistencia\s*\(') -and
-        ($accesoCsText -match '\.RegistrarPorHuella\s*\(\s*idMiembro\s*\)') -and
+        ($accesoCsText -match '\.RegistrarPorHuella\s*\(\s*idMiembro\s*,\s*\(\)\s*=>\s*FingerprintManager\.Instance\.SigueEnRecepcion\(turno\)\s*\)') -and
         ($accesoCsText -match '\.RegistrarManual\s*\(\s*idMiembro\s*,\s*motivo\s*\)') -and
         ($accesoCsText -match 'decision\.Motivo') -and
         ($accesoCsText -match 'decision\.AccionSugerida') -and
@@ -505,7 +505,7 @@ try {
     foreach ($h in @("Verificador_HuellaVerificada", "Verificador_IdentificacionNoDisponible", "Verificador_LecturaNoIdentificada")) {
         $mDel = ($accesoCsText -match "private\s+void\s+$h\s*\([^)]*\)\s*\{\s*_despachadorLecturas\.$h\s*\(")
         $mH = [regex]::Match($despachadorAccesoText, "public\s+void\s+$h\s*\([^)]*\)\s*\{(?<pre>[\s\S]*?)dispatcher\.BeginInvoke\s*\((?<post>[\s\S]*?)\r?\n        \}")
-        $okH = $mDel -and $mH.Success -and ($mH.Groups['pre'].Value -match '_coordinadorSolicitudes\.Iniciar\(\)') -and -not ($mH.Groups['post'].Value -match '\.Iniciar\(\)')
+        $okH = $mDel -and $mH.Success -and ($mH.Groups['pre'].Value -match '_coordinadorSolicitudes\.Iniciar\(e\.Turno\)') -and -not ($mH.Groups['post'].Value -match '\.Iniciar\(')
         if (-not $okH) { $incFuera = $false }
         $detInc += "$h=$okH"
     }
@@ -522,17 +522,18 @@ try {
     ) "Política de conexión idéntica a la app"
 
     Assert-Check "UI (#39): toda captura descartada (incompleta o sin características) invalida la decisión pendiente" (
-        ($fingerprintMgrText -match 'event\s+EventHandler<string>\s+CapturaDescartada') -and
+        ($fingerprintMgrText -match 'event\s+EventHandler<AvisoLectorEventArgs>\s+CapturaDescartada') -and
         ($fingerprintMgrText -match 'captureResult\s*==\s*null\)\s*\{\s*NotificarCapturaDescartada') -and
         ($fingerprintMgrText -match 'ResultCode\s*!=\s*Constants\.ResultCode\.DP_SUCCESS\)\s*\{[\s\S]{0,300}NotificarCapturaDescartada') -and
-        ($fingerprintMgrText -match 'Fmd\s+fmd\s*=\s*ExtraerCaracteristicas\(captureResult\.Data\);\s*if\s*\(fmd\s*==\s*null\)\s*\{\s*NotificarCapturaDescartada') -and
+        ($fingerprintMgrText -match 'Fmd\s+fmd\s*=\s*ExtraerCaracteristicas\(captureResult\.Data\);\s*if\s*\(turno\s*!=\s*Turno\)') -and
+        ($fingerprintMgrText -match 'else\s+if\s*\(fmd\s*==\s*null\)\s*\{\s*NotificarCapturaDescartada\([^;]*turno,\s*modoSolicitado\);\s*IniciarCaptura\(\);') -and
         ($fingerprintMgrText -match 'CreateFmdFromFid\([^;]*;\s*return\s+resultado\.ResultCode\s*==\s*Constants\.ResultCode\.DP_SUCCESS\s*\?\s*resultado\.Data\s*:\s*null;') -and
         # Muestra de una petición anterior (tras repetir, detener o cambiar de modo): también avisa antes de volver a capturar.
-        ($fingerprintMgrText -match 'intento\s*!=\s*IntentoEnrolamiento\s*&&\s*!lectorPerdido\)\s*\{\s*DescartarMuestraAnterior\(') -and
-        ($fingerprintMgrText -match 'if\s*\(intento\s*!=\s*IntentoEnrolamiento\)\s*\{[^{}]{0,200}DescartarMuestraAnterior\(modoSolicitado,\s*true\);\s*\}\s*else\s+if\s*\(modoSolicitado\s*==\s*Modo\.Verificacion\)') -and
-        ($fingerprintMgrText -match 'void\s+DescartarMuestraAnterior\([^)]*\)\s*\{\s*if\s*\(_modoActual\s*==\s*Modo\.Verificacion[^{]*\{\s*EmitirCapturaDescartada\([\s\S]{0,150}IniciarCaptura\(\);') -and
+        ($fingerprintMgrText -match 'turno\s*!=\s*Turno\s*&&\s*!lectorPerdido\)\s*\{\s*DescartarMuestraAnterior\(') -and
+        ($fingerprintMgrText -match 'if\s*\(turno\s*!=\s*Turno\)\s*\{[^{}]{0,200}DescartarMuestraAnterior\(turno,\s*modoSolicitado,\s*true\);\s*\}\s*else\s+if\s*\(fmd\s*==\s*null\)\s*\{[^{}]*\}\s*else\s+if\s*\(modoSolicitado\s*==\s*Modo\.Verificacion\)') -and
+        ($fingerprintMgrText -match 'void\s+DescartarMuestraAnterior\([^)]*\)\s*\{\s*if\s*\(_modoActual\s*==\s*Modo\.Verificacion[^{]*\{\s*EmitirCapturaDescartada\([^;]*,\s*turno\);[\s\S]{0,60}IniciarCaptura\(\);') -and
         # Respuesta tardía de una petición abandonada: avisa si pudo ser un toque y no pide otra.
-        ($fingerprintMgrText -match 'if\s*\(!pendiente\)\s*\{[^{}]*if\s*\(PuedeSerToque\(captureResult\)\)\s*\{\s*NotificarCapturaDescartada\([^;]*modoSolicitado\);\s*\}\s*return;') -and
+        ($fingerprintMgrText -match 'if\s*\(!pendiente\)\s*\{[^{}]*if\s*\(PuedeSerToque\(captureResult\)\)\s*\{\s*NotificarCapturaDescartada\([^;]*turno,\s*modoSolicitado\);\s*\}\s*return;') -and
         ($ucVerifyText -match 'CapturaDescartada\s*\+=\s*OnCapturaDescartada') -and
         ($ucVerifyText -match 'CapturaDescartada\s*-=\s*OnCapturaDescartada') -and
         ($ucVerifyText -match 'OnCapturaDescartada[\s\S]{0,500}NotificarLecturaNoIdentificada')
@@ -1755,6 +1756,38 @@ namespace Gym_System.Tests
                             throw new Exception("Manual de vencido: " + r.Decision.Estado + ", registrada=" + r.AsistenciaRegistrada);
                         long audit = Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'ASISTENCIA_MANUAL' AND resultado = N'DENEGADO' AND entidadId IS NULL AND detalle LIKE N'%SocioId=" + id + ";%Decision=Vencido%NO_ADMITIDO%';");
                         if (audit != 1) throw new Exception("No se auditó el intento manual denegado.");
+                    });
+
+                    Ejecutar(resultados, "SQL: si se abre un alta entre el INSERT y el COMMIT, la huella no registra la entrada ni el rechazo; si no se abre, sí (#88)", () =>
+                    {
+                        Ejecutar(adminCs, @"
+                            DECLARE @Hoy DATE = CAST(SYSDATETIME() AS DATE);
+                            DECLARE @Plan BIGINT = (SELECT TOP 1 id FROM dbo.Membresias WHERE nombre = N'Plan Mensual Base');
+                            INSERT INTO dbo.Miembros (nombre, estado, fechaRegistro, fechaInicio, fechaFin, idMembresia) VALUES
+                                (N'Socio Alta Abierta', N'Activo', '2026-01-01', DATEADD(DAY, -10, @Hoy), DATEADD(DAY, 20, @Hoy), @Plan),
+                                (N'Socio Alta Abierta Vencido', N'Activo', '2026-01-01', DATEADD(DAY, -40, @Hoy), DATEADD(DAY, -10, @Hoy), @Plan);");
+                        foreach (string nombre in new[] { "Socio Alta Abierta", "Socio Alta Abierta Vencido" })
+                        {
+                            long id = IdSocio(adminCs, nombre);
+                            string rechazos = "SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'ACCESO_RECHAZO_HUELLA' AND entidadId = " + id + ";";
+                            bool vigente = true;
+                            Asistencia_conexion repo = CrearRepoRuntime(runtimeCs, impersonarUsuario);
+                            repo.PlanificadorRechazoHuella = tarea => tarea();
+                            repo.AntesDeConfirmarEnBloqueo = () => vigente = false;
+                            ServicioAsistencia puesto = new ServicioAsistencia(repo, TimeSpan.FromMinutes(5));
+                            ResultadoAcceso r = puesto.RegistrarPorHuella(id, () => vigente);
+                            if (r.AsistenciaRegistrada || r.YaRegistradaEnVentana || r.AsistenciaId.HasValue || r.Decision.Estado != EstadoDecisionAcceso.NoIdentificado || !r.Decision.Motivo.Contains("interrumpió"))
+                                throw new Exception(nombre + ": con el alta abierta devolvió " + r.Decision.Estado + ", registrada=" + r.AsistenciaRegistrada);
+                            if (ContarAsistencias(adminCs, id) != 0 || Escalar(adminCs, rechazos) != 0)
+                                throw new Exception(nombre + ": quedó algo registrado con el alta abierta.");
+
+                            repo.AntesDeConfirmarEnBloqueo = null;
+                            vigente = true;
+                            r = puesto.RegistrarPorHuella(id, () => vigente);
+                            bool admitido = nombre == "Socio Alta Abierta";
+                            if (r.AsistenciaRegistrada != admitido || ContarAsistencias(adminCs, id) != (admitido ? 1 : 0) || Escalar(adminCs, rechazos) != (admitido ? 0 : 1))
+                                throw new Exception(nombre + ": sin alta devolvió " + r.Decision.Estado + ", registrada=" + r.AsistenciaRegistrada);
+                        }
                     });
 
                     Ejecutar(resultados, "SQL: rechazo por huella de socio identificado se guarda una sola vez por socio y motivo dentro de la ventana (#59)", () =>
@@ -4154,6 +4187,7 @@ using System.Reflection;
 using System.Threading;
 using System.Windows.Threading;
 using BiometricApp;
+using DPUruNet;
 using Gym_System.Core;
 using Sistema_Gimnasio.Seguridad;
 
@@ -4197,7 +4231,7 @@ namespace Gym_System.Tests
                 MethodInfo miOnDescartada = typeof(UCVerifyFingerprint).GetMethod(
                     "OnCapturaDescartada",
                     BindingFlags.NonPublic | BindingFlags.Instance);
-                EventHandler<string> delUc = (EventHandler<string>)Delegate.CreateDelegate(typeof(EventHandler<string>), uc, miOnDescartada);
+                EventHandler<AvisoLectorEventArgs> delUc = (EventHandler<AvisoLectorEventArgs>)Delegate.CreateDelegate(typeof(EventHandler<AvisoLectorEventArgs>), uc, miOnDescartada);
                 mgr.CapturaDescartada += delUc;
 
                 // Manejador REAL de producción (DespachadorLecturasAcceso.Verificador_LecturaNoIdentificada, invocado por SistemaAcceso):
@@ -4205,7 +4239,7 @@ namespace Gym_System.Tests
                     coord,
                     () => uiDispatcher,
                     () => true,
-                    (solicitud, idMiembro) => panel.Add("HUELLA " + idMiembro),
+                    (solicitud, idMiembro, turno) => panel.Add("HUELLA " + idMiembro),
                     (solicitud, resultado) =>
                     {
                         ordenEjecucion.Add("DESCARTADA");
@@ -4260,6 +4294,123 @@ namespace Gym_System.Tests
             }
         }
     }
+
+    // Del callback del SDK a la tarjeta de la recepción, con el control, el despachador, el coordinador y el Dispatcher de producción (#88).
+    // La entrada manual entra como en SistemaAcceso: pide su número al coordinador sin pasar por el lector.
+    public static class LecturaTardiaTest
+    {
+        public static string Ejecutar()
+        {
+            string[] momentos = { "al extraer sin éxito", "al extraer", "al entregar", "al identificar", "sin SQL" };
+            List<string> hechos = new List<string>();
+            try
+            {
+                foreach (string momento in momentos)
+                {
+                    Exigir(Probar(momento, false, false), momento == "al extraer" || momento == "al entregar" || momento == "al identificar" ? "HUELLA 1" : momento == "sin SQL" ? "DatosNoDisponibles" : "NoIdentificado", momento + ", lectura vigente");
+                    // Alta abierta y cerrada mientras se procesa el dedo: la decisión de la persona anterior ya no vale...
+                    Exigir(Probar(momento, true, false), "NoIdentificado", momento + ", con un alta en medio");
+                    // ...pero una entrada manual hecha después del alta no se sustituye.
+                    Exigir(Probar(momento, true, true), "MANUAL", momento + ", con un alta y una entrada manual en medio");
+                    hechos.Add(momento);
+                }
+            }
+            finally
+            {
+                BiometricCache.SeamVersionHuellas = null;
+                BiometricCache.SeamCargadorDatos = null;
+                BiometricCache.SeamComparador = null;
+                BiometricCache.Limpiar();
+                FingerprintManager.ResetearParaPruebas();
+            }
+
+            return "Lectura vigente, con un alta en medio y con una entrada manual posterior: " + string.Join(", ", hechos);
+        }
+
+        private static void Exigir(string obtenido, string esperado, string caso)
+        {
+            if (obtenido != esperado) throw new Exception(caso + ": la tarjeta muestra «" + obtenido + "» (esperado «" + esperado + "»).");
+        }
+
+        // Devuelve lo último que se pintó en la tarjeta.
+        private static string Probar(string momento, bool alta, bool manual)
+        {
+            FingerprintManager.ResetearParaPruebas();
+            FingerprintManager lector = FingerprintManager.Instance;
+            CoordinadorSolicitudesAcceso coord = new CoordinadorSolicitudesAcceso(() => lector.Turno);
+            Dispatcher dispatcher = Dispatcher.CurrentDispatcher;
+            string tarjeta = "ANTERIOR";
+            Action enMedio = () =>
+            {
+                if (!alta) return;
+                alta = false;
+                lector.Reservar(coord);
+                lector.Liberar(coord);
+                lector.IniciarVerificacion();
+                if (!manual) return;
+                long solicitud = coord.Iniciar();
+                dispatcher.BeginInvoke((Action)(() => coord.PublicarSiVigente(solicitud, () => tarjeta = "MANUAL")));
+            };
+
+            Fmd huella = BiometricCache.CrearFmdMock(new byte[] { 9, 0, 0 });
+            BiometricCache.Limpiar();
+            BiometricCache.SeamVersionHuellas = () => 1;
+            BiometricCache.SeamCargadorDatos = () =>
+            {
+                if (momento != "sin SQL") return new[] { new BiometricRecord(1, "Socio 1", "Plan", DateTime.Today, huella) };
+                enMedio();
+                throw new InvalidOperationException("SQL caído");
+            };
+            BiometricCache.SeamComparador = (a, b) =>
+            {
+                if (momento == "al identificar") enMedio();
+                return new CompareResult(Constants.ResultCode.DP_SUCCESS, 0);
+            };
+
+            Reader pendiente = null;
+            lector.SeamDetectarLector = () => new Reader { Description = (Reader.ReaderDescription)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(Reader.ReaderDescription)) };
+            lector.SeamAbrirLector = l => Constants.ResultCode.DP_SUCCESS;
+            lector.SeamCerrarLector = l => { };
+            lector.SeamCancelarMuestra = () => { };
+            lector.SeamPedirMuestra = l => { pendiente = l; return Constants.ResultCode.DP_SUCCESS; };
+            lector.SeamExtraerCaracteristicas = f =>
+            {
+                if (momento.StartsWith("al extraer")) enMedio();
+                return momento == "al extraer sin éxito" ? null : huella;
+            };
+            if (momento == "al entregar") lector.HuellaParaVerificar += (s, e) => enMedio();
+
+            using (UCVerifyFingerprint uc = new UCVerifyFingerprint())
+            {
+                DespachadorLecturasAcceso despachador = new DespachadorLecturasAcceso(
+                    coord,
+                    () => dispatcher,
+                    () => true,
+                    (solicitud, idMiembro, turno) => tarjeta = "HUELLA " + idMiembro,
+                    (solicitud, resultado) => tarjeta = resultado.Decision.Estado.ToString());
+                uc.HuellaVerificada += despachador.Verificador_HuellaVerificada;
+                uc.IdentificacionNoDisponible += despachador.Verificador_IdentificacionNoDisponible;
+                uc.LecturaNoIdentificada += despachador.Verificador_LecturaNoIdentificada;
+                // Con «sin SQL» la precarga del control no debe consumir el fallo: se carga al leer. Se cambia antes de crear la ventana
+                // porque en Windows crearla ya puede ejecutar su Load.
+                Func<IEnumerable<BiometricRecord>> cargador = BiometricCache.SeamCargadorDatos;
+                BiometricCache.SeamCargadorDatos = () => new BiometricRecord[0];
+                if (uc.Handle == IntPtr.Zero) throw new Exception("Sin ventana.");
+                typeof(UCVerifyFingerprint).GetMethod("UCVerifyFingerprint_Load", BindingFlags.NonPublic | BindingFlags.Instance).Invoke(uc, new object[] { uc, EventArgs.Empty });
+                if (!SpinWait.SpinUntil(() => pendiente != null && BiometricCache.EstaCargada, 10000)) throw new Exception(momento + ": la recepción no empezó a leer (muestra pedida: " + (pendiente != null) + ", plantillas cargadas: " + BiometricCache.EstaCargada + ", fallo: " + uc.UltimoFallo + ").");
+                BiometricCache.SeamCargadorDatos = cargador;
+                BiometricCache.Invalidar();
+
+                // La persona anterior tiene su decisión en pantalla; se pone otro dedo.
+                coord.Iniciar();
+                Delegate callback = (Delegate)typeof(Reader).GetField("On_Captured", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(pendiente);
+                callback.DynamicInvoke(new CaptureResult(Constants.ResultCode.DP_SUCCESS, Constants.CaptureQuality.DP_QUALITY_GOOD, 0, (Fid)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(Fid))));
+                dispatcher.Invoke(new Action(() => { }), DispatcherPriority.Background);
+            }
+
+            return tarjeta;
+        }
+    }
 }
 '@
             [System.IO.File]::WriteAllText($dispHarnessPath, $dispHarnessCode, (New-Object System.Text.UTF8Encoding($false)))
@@ -4279,6 +4430,8 @@ namespace Gym_System.Tests
                 $raceType = $bioUiAsm.GetType("Gym_System.Tests.CapturaDescartadaDispatcherTest")
                 $raceDetail = [string]$raceType.GetMethod("Ejecutar").Invoke($null, $null)
                 Assert-Check "UI (#39 R1 + #47 menor): con Dispatcher real y manejador de producción (DespachadorLecturasAcceso), el resultado de Ana encolado antes que la captura descartada se descarta porque la secuencia incrementa atómicamente en el hilo de captura antes de encolar" $true $raceDetail
+                $tardiaDetail = try { [string]$bioUiAsm.GetType("Gym_System.Tests.LecturaTardiaTest").GetMethod("Ejecutar").Invoke($null, $null) } catch { "FALLO: " + $_.Exception.GetBaseException().Message }
+                Assert-Check "UI (#88): una huella, un descarte o un fallo que termina tarde invalida la decisión anterior, pero nunca una entrada manual posterior a un alta" (-not $tardiaDetail.StartsWith("FALLO")) $tardiaDetail
             }
         } finally {
             Remove-Item -LiteralPath $bioUiTemp -Recurse -Force -ErrorAction SilentlyContinue
@@ -5482,7 +5635,7 @@ THEN 1 ELSE 0 END;
     Assert-Check "Panel: tras el alta de socio (finally) se reanuda la verificación y el indicador distingue lector en pausa" ($panelAccesoText -match 'finally\s*\{[\s\S]{0,300}ReanudarVerificacionRecepcion\s*\(\s*\)' -and $panelAccesoText -match 'FingerprintManager\.Instance\.IniciarVerificacion\s*\(\s*\)' -and $panelAccesoText -match 'Lector en pausa') "El enrolamiento deja el lector detenido: la recepción lo reanuda aunque el alta se cancele o falle"
     $cuerpoCatalogo = [regex]::Match($panelAccesoText, 'private\s+void\s+CargarCatalogoSocios\s*\(\s*\)[\s\S]*?\n        \}\r?\n').Value
     Assert-Check "Panel: un fallo de la carga del catálogo se avisa en la búsqueda y no invalida ninguna lectura de acceso" (($cuerpoCatalogo.Length -gt 0) -and ($cuerpoCatalogo -match 'MostrarErrorBusqueda\s*\(') -and (-not ($cuerpoCatalogo -match 'MostrarErrorEntrada')) -and (-not ($cuerpoCatalogo -match '_coordinadorSolicitudes\.Iniciar'))) "El error vive en el popup de búsqueda; la tarjeta de última lectura y el token de solicitud no se tocan"
-    Assert-Check "Panel: el indicador exige captura activa (EstaCapturando) y el reloj reintenta IniciarVerificacion con retroceso" ($panelAccesoText -match 'FingerprintManager\.Instance\.EstaCapturando' -and $panelAccesoText -match 'VigilarLector\s*\(\s*\)' -and $vigilanteLectorText -match '_espera\s*=\s*Math\.Min\(_espera\s*\*\s*2,\s*EsperaMaxima\)' -and $vigilanteLectorText -match 'lector\.IniciarVerificacion\(\)' -and $panelAccesoText -match '_vigilante\.Tic\(verificador\s*!=\s*null\s*&&\s*!_altaSocioAbierto\)' -and $panelAccesoText -match '_vigilante\.Detener\(\)' -and $panelAccesoText -match '_altaSocioAbierto') "Un CaptureAsync fallido tras cancelar el alta deja «Lector en pausa» y se recupera solo"
+    Assert-Check "Panel: el indicador exige captura activa (EstaCapturando) y el reloj reintenta IniciarVerificacion con retroceso" ($panelAccesoText -match 'FingerprintManager\.Instance\.EstaCapturando' -and $panelAccesoText -match 'VigilarLector\s*\(\s*\)' -and $vigilanteLectorText -match '_espera\s*=\s*Math\.Min\(_espera\s*\*\s*2,\s*EsperaMaxima\)' -and $vigilanteLectorText -match 'lector\.IniciarVerificacion\(\)' -and $panelAccesoText -match '_vigilante\.Tic\(verificador\s*!=\s*null\)' -and $vigilanteLectorText -match '!lector\.Reservado' -and $panelAccesoText -match '_vigilante\.Detener\(\)') "Un CaptureAsync fallido tras cancelar el alta deja «Lector en pausa» y se recupera solo"
     Assert-Check "Política: RegistrarPorHuella valida sin renovar la actividad del operador (TryExigir con renovarSesion = false)" ($asistenciaText -match 'TryExigir\s*\([^;]*OrigenAsistencia\.Huella[^;]*,\s*false\s*\)' -and $asistenciaText -match 'Autorizacion\.ValidarSinRenovar\s*\(\s*permiso\s*,\s*contexto\s*\)') "La lectura automática no reinicia los 10 minutos de inactividad"
     Assert-Check "Panel: sin consulta sin sesión y sin pérdida de refrescos" ($panelAccesoText -match '!SesionOperador\.EstaAutenticado' -and $panelAccesoText -match '_refrescoPendiente') "RefrescarActividad exige sesión y repite el refresco pendiente"
     Assert-Check "Panel: rechazos de sesión solo de socios identificados" ($panelAccesoText -match 'decision\.IdMiembro\.HasValue && resultado\.Origen == OrigenAsistencia\.Huella') "No se registran lecturas «No identificado» como entradas del día"
