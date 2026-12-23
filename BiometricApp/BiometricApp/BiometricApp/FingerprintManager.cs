@@ -48,11 +48,23 @@ namespace BiometricApp
         // Estado de enrolamiento
         private readonly List<Fmd> _enrollFmds = new List<Fmd>();
         private int _enrollCount = 0;
+        // Intento de enrolamiento vigente (protegido por _enrollFmds). Cambia al empezar, repetir o detener: lo que quede en
+        // curso de un intento anterior se descarta en vez de publicarse como si fuera del nuevo.
+        private int _intentoEnrolamiento = 0;
         public const int CAPTURAS_REQUERIDAS = 4;
 
         public bool IsOpen => _isOpen;
         public Modo ModoActual => _modoActual;
         public bool EstaCapturando => _capturandoFlag == 1;
+
+        /// <summary>Número del intento de enrolamiento vigente.</summary>
+        public int IntentoEnrolamiento
+        {
+            get { lock (_enrollFmds) { return _intentoEnrolamiento; } }
+        }
+
+        /// <summary>Seam para combinar las capturas en la plantilla final sin el SDK nativo.</summary>
+        public Func<System.Collections.Generic.IEnumerable<Fmd>, Fmd> SeamCrearPlantilla { get; set; }
 
         #endregion
 
@@ -203,8 +215,20 @@ namespace BiometricApp
         public void IniciarVerificacion()
         {
             if (!_isOpen) return;
-            _modoActual = Modo.Verificacion;
+            CambiarModo(Modo.Verificacion);
             IniciarCaptura();
+        }
+
+        // Todo cambio de modo descarta el intento de enrolamiento en curso.
+        private void CambiarModo(Modo modo)
+        {
+            lock (_enrollFmds)
+            {
+                _enrollFmds.Clear();
+                _enrollCount = 0;
+                _intentoEnrolamiento++;
+                _modoActual = modo;
+            }
         }
 
         /// <summary>
@@ -215,13 +239,7 @@ namespace BiometricApp
         {
             if (!_isOpen) return;
 
-            lock (_enrollFmds)
-            {
-                _enrollFmds.Clear();
-                _enrollCount = 0;
-            }
-
-            _modoActual = Modo.Enrolamiento;
+            CambiarModo(Modo.Enrolamiento);
             IniciarCaptura();
         }
 
@@ -231,7 +249,7 @@ namespace BiometricApp
         /// </summary>
         public void Detener()
         {
-            _modoActual = Modo.Ninguno;
+            CambiarModo(Modo.Ninguno);
             try { _reader?.CancelCapture(); } catch { }
             Interlocked.Exchange(ref _capturandoFlag, 0);
         }
@@ -314,6 +332,9 @@ namespace BiometricApp
                 // Si se detuvo el modo mientras esperábamos, ignorar
                 if (_modoActual == Modo.Ninguno) return;
 
+                // La captura pertenece al intento vigente ahora; extraer sus características puede tardar.
+                int intento = IntentoEnrolamiento;
+
                 if (captureResult == null)
                 {
                     NotificarCapturaDescartada("El lector no devolvió la captura.");
@@ -379,7 +400,7 @@ namespace BiometricApp
                 }
                 else if (_modoActual == Modo.Enrolamiento)
                 {
-                    ProcesarEnrolamiento(fmd);
+                    ProcesarEnrolamiento(fmd, intento);
                 }
             }
             catch (Exception ex)
@@ -476,51 +497,63 @@ namespace BiometricApp
             }
         }
 
-        private void ProcesarEnrolamiento(Fmd fmd)
+        // Los eventos se publican dentro del candado: «Repetir captura» (IniciarEnrolamiento) espera a que terminen y todo lo
+        // posterior ya ve el intento nuevo. Los suscriptores solo encolan en la interfaz; no esperan por ella.
+        private void ProcesarEnrolamiento(Fmd fmd, int intento)
         {
-            int conteoActual;
+            List<Fmd> capturas = null;
 
             lock (_enrollFmds)
             {
-                _enrollFmds.Add(fmd);
-                _enrollCount++;
-                conteoActual = _enrollCount;
+                if (intento == _intentoEnrolamiento)
+                {
+                    _enrollFmds.Add(fmd);
+                    _enrollCount++;
+                    EnrolamientoProgreso?.Invoke(this, _enrollCount);
+                    if (_enrollCount >= CAPTURAS_REQUERIDAS)
+                    {
+                        capturas = new List<Fmd>(_enrollFmds);
+                    }
+                }
             }
 
-            EnrolamientoProgreso?.Invoke(this, conteoActual);
-
-            if (conteoActual >= CAPTURAS_REQUERIDAS)
+            if (capturas != null)
             {
-                DataResult<Fmd> resultEnrollment;
+                // Fuera del candado: combinar las capturas tarda y la interfaz debe poder repetir o cancelar mientras tanto.
+                Fmd plantilla = CrearPlantilla(capturas);
 
                 lock (_enrollFmds)
                 {
-                    resultEnrollment = Enrollment.CreateEnrollmentFmd(
-                        Constants.Formats.Fmd.ANSI,
-                        _enrollFmds);
-                }
-
-                if (resultEnrollment.ResultCode == Constants.ResultCode.DP_SUCCESS)
-                {
-                    _modoActual = Modo.Ninguno;
-                    EnrolamientoCompleto?.Invoke(this, resultEnrollment.Data);
-                }
-                else
-                {
-                    lock (_enrollFmds)
+                    if (intento == _intentoEnrolamiento)
                     {
+                        if (plantilla != null)
+                        {
+                            _modoActual = Modo.Ninguno;
+                            EnrolamientoCompleto?.Invoke(this, plantilla);
+                            return;
+                        }
+
                         _enrollFmds.Clear();
                         _enrollCount = 0;
+                        EnrolamientoError?.Invoke(this, "No se pudo procesar la huella. Intente de nuevo.");
                     }
-
-                    EnrolamientoError?.Invoke(this, "No se pudo procesar la huella. Intente de nuevo.");
-                    IniciarCaptura();
                 }
             }
-            else
+
+            // Siguiente captura; tras descartar un intento anterior, deja el lector esperando para el vigente.
+            IniciarCaptura();
+        }
+
+        // null si las capturas no bastan para una plantilla.
+        private Fmd CrearPlantilla(List<Fmd> capturas)
+        {
+            if (SeamCrearPlantilla != null)
             {
-                IniciarCaptura();
+                return SeamCrearPlantilla(capturas);
             }
+
+            DataResult<Fmd> resultado = Enrollment.CreateEnrollmentFmd(Constants.Formats.Fmd.ANSI, capturas);
+            return resultado.ResultCode == Constants.ResultCode.DP_SUCCESS ? resultado.Data : null;
         }
 
         #endregion
@@ -534,7 +567,7 @@ namespace BiometricApp
         {
             if (_modoActual == Modo.Enrolamiento)
             {
-                ProcesarEnrolamiento(fmd);
+                ProcesarEnrolamiento(fmd, IntentoEnrolamiento);
             }
             else
             {

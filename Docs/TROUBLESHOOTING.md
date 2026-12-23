@@ -163,6 +163,11 @@ Cuando se registra un pago en `PagoButWindow.xaml.cs` o se edita un miembro en `
 3. La caché incrementa su contador interno de versión (`_version++`) y marca `_necesitaRecarga = true`.
 4. En el siguiente escaneo físico en la puerta, la caché detecta el cambio de versión y recarga el registro desde la base de datos de manera atómica.
 
+Los cambios de huella hechos en **otro puesto** llegan por la base: cada lectura compara `dbo.VersionHuellas` (migración 011) y recarga si cambió. Si no puede consultarla, no identifica a nadie y muestra «datos no disponibles».
+
+#### Al registrar una huella aparece «ya está registrada con otro socio»
+El dedo coincide con la huella de otro socio. Use otro dedo. Si el socio tiene un registro duplicado, administración debe revisar y eliminar el sobrante; la pantalla no indica de quién es.
+
 #### Diagnóstico ante Retrasos
 - **¿Ocurrió un error transitorio de red SQL?**
   Si la base de datos se reinició o tuvo un microcorte justo al momento de la verificación, `BiometricCache` entra en estado de enfriamiento (`EnCooldown = true`) durante 5 segundos para proteger el hilo del hardware contra bloqueos y saturación de conexiones.
@@ -275,7 +280,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Install-Gym.ps1 -Dia
 | `El paquete es anterior a la base` | La base ya tiene migraciones más recientes que las del paquete. Instale un paquete igual o más reciente, o use `-Rollback`. No se cambió nada. |
 | `Otro puesto está instalando, actualizando o revirtiendo la base` | Hay otra operación del instalador en curso sobre la misma base. Espere a que termine y vuelva a intentarlo. No se cambió nada. |
 | Error SQL `50110` | Un paquete o script anterior intentó reinstalar los procedimientos de cobro sin sesión y la base lo rechazó. Use un paquete igual o más reciente. |
-| `Migraciones detectadas` | La base no tiene 001..005 o la 010 (sin la 010 no se puede cobrar ni anular). Reinstale con el paquete o aplique `database/migrations` en orden. |
+| `Migraciones detectadas` | La base no tiene 001..005, la 010 (sin ella no se puede cobrar ni anular) o la 011 (sin ella no se pueden registrar huellas). Reinstale con el paquete o aplique `database/migrations` en orden. |
 | `Privilegios de la cuenta que ejecuta el diagnóstico` en `AVISO` | Es lo esperado al instalar como DBA. La recepción **nunca** debe operar con esa cuenta. |
 
 ### 6.4. Reversión (`-Rollback`) y recuperación tras interrupción (`-RecoverOnly`)

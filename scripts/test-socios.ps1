@@ -148,7 +148,8 @@ if ($allFilesExist) {
     $huellaUiOk = ($miembrosViewCsText -match 'btnHuellaFicha_Click[\s\S]{0,300}Autorizacion\.Exigir\(PermisoOperacion\.EditarSocio') -and
                   ($miembrosViewCsText -match 'MessageBoxResult\.No\)\s*!=\s*MessageBoxResult\.Yes') -and
                   ($formHuellaText -match 'new frmDBEnrollment') -and
-                  ($formHuellaText -match 'catch \(HuellaYaRegistradaException\)[\s\S]{0,120}PreguntarReemplazo\(\)') -and
+                  ($formHuellaText -match 'catch \(HuellaCambioException ex\)[\s\S]{0,250}PreguntarReemplazo\(\)') -and
+                  ($formHuellaText -match 'GuardadoHuella\.Guardar\(plantilla, _idMiembro') -and ($formAgregarCsText -match 'GuardadoHuella\.Guardar\(plantilla, null') -and
                   ($formHuellaText -match 'BiometricCache\.Invalidar\(\)') -and
                   ($formHuellaText -match 'RegistroFormulariosAbiertos\.Registrar\(this\)')
     Assert-Check "La ficha registra o reemplaza la huella de un socio existente con la captura del alta (#81)" $huellaUiOk `

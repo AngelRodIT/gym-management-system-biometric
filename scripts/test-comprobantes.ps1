@@ -1265,7 +1265,7 @@ namespace Gym_System.Tests
                 using (SqlConnection conn = new SqlConnection(adminConnectionString))
                 {
                     conn.Open();
-                    long idSocio = EjecutarEscalarLong(conn, "INSERT INTO dbo.Miembros (nombre, estado, fechaRegistro) OUTPUT INSERTED.id VALUES (N'Socio Cobro Limpio', N'Sin Membresía', '2026-01-01');");
+                    long idSocio = EjecutarEscalarLong(conn, "INSERT INTO dbo.Miembros (nombre, estado, fechaRegistro) VALUES (N'Socio Cobro Limpio', N'Sin Membresía', '2026-01-01'); SELECT CAST(SCOPE_IDENTITY() AS BIGINT);");
                     long idPlan = EjecutarEscalarLong(conn, "INSERT INTO dbo.Membresias (nombre, duracion, precio, unidadDuracion) OUTPUT INSERTED.id VALUES (N'Plan Limpio', 1, 300.00, N'Meses');");
                     Func<long> pagos = () => EjecutarEscalarLong(conn, "SELECT COUNT_BIG(*) FROM dbo.Pagos WHERE IdMiembro = @S;", new SqlParameter("@S", idSocio));
                     Miembro_Conexion miembros = new Miembro_Conexion(runtimeConnectionString);
@@ -3562,7 +3562,7 @@ THEN 1 ELSE 0 END;
 
                     # #69: SistemaGimnasio.sql por sí solo (sin migraciones) ya exige la sesión y atribuye la emisión al operador del token.
                     $cleanOpId = [long](Invoke-SqlScalar -Connection $cleanConn -Sql "INSERT INTO dbo.Operadores (usuario, nombreCompleto, rol, claveHash, claveSal) OUTPUT INSERTED.id VALUES (N'recep.limpia', N'Recepcion Limpia', N'recepcion', N'HASH_LIM', N'SAL_LIM');")
-                    $cleanSocioId = [long](Invoke-SqlScalar -Connection $cleanConn -Sql "INSERT INTO dbo.Miembros (nombre, estado, fechaRegistro) OUTPUT INSERTED.id VALUES (N'Socio Limpia', N'Sin Membresía', '2026-01-01');")
+                    $cleanSocioId = [long](Invoke-SqlScalar -Connection $cleanConn -Sql "INSERT INTO dbo.Miembros (nombre, estado, fechaRegistro) VALUES (N'Socio Limpia', N'Sin Membresía', '2026-01-01'); SELECT CAST(SCOPE_IDENTITY() AS BIGINT);")
                     $cleanTok = ConvertTo-SqlHex (New-SesionOperadorPrueba -Connection $cleanConn -OperadorId $cleanOpId)
                     $cleanSesionOk = ([int](Invoke-SqlScalar -Connection $cleanConn -Sql @"
 SET NOCOUNT ON;

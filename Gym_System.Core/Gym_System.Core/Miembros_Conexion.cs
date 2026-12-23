@@ -1885,6 +1885,11 @@ namespace Gym_System.Core
                                 }
                             }
 
+                            if (!string.IsNullOrEmpty(miembro.TemplateHuella) && miembro.VersionHuellasComparada.HasValue)
+                            {
+                                ExigirVersionHuellas(connection, transaccion, miembro.VersionHuellasComparada.Value);
+                            }
+
                             // Auditoría atómica sin plantilla biométrica ni datos innecesarios
                             EventoAuditoria evento = Auditoria.ConstruirEvento(
                                 CategoriaAuditoria.Socio,
@@ -1919,9 +1924,30 @@ namespace Gym_System.Core
                 {
                     throw;
                 }
+                catch (HuellasCambiaronException)
+                {
+                    throw;
+                }
                 catch (Exception ex)
                 {
                     throw new Exception("Error al insertar miembro: " + ex.Message, ex);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Tras escribir UNA huella en esta transacción, exige que nadie haya cambiado otra desde la versión contra la que se
+        /// comprobó que no estaba repetida. El trigger de dbo.Miembros (migración 011) ya bloqueó la fila de la versión, así que
+        /// dos huellas nuevas no pueden confirmarse a la vez sin que la segunda se compare contra la primera.
+        /// </summary>
+        internal static void ExigirVersionHuellas(SqlConnection connection, SqlTransaction transaccion, long versionComparada)
+        {
+            using (SqlCommand cmd = new SqlCommand("SELECT Version FROM dbo.VersionHuellas WHERE id = 1;", connection, transaccion))
+            {
+                object actual = cmd.ExecuteScalar();
+                if (actual == null || actual == DBNull.Value || Convert.ToInt64(actual) != versionComparada + 1)
+                {
+                    throw new HuellasCambiaronException();
                 }
             }
         }

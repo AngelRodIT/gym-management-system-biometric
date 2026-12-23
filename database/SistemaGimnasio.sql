@@ -2449,6 +2449,48 @@ GO
 
 
 /*==========================================================
+  TABLA: VersionHuellas (migración 011)
+  - Una fila que cambia al registrar, reemplazar o eliminar una huella:
+    cada puesto la compara para saber si su copia en memoria sigue vigente.
+==========================================================*/
+
+CREATE TABLE dbo.VersionHuellas
+(
+    id TINYINT NOT NULL
+        CONSTRAINT PK_VersionHuellas PRIMARY KEY
+        CONSTRAINT CK_VersionHuellas_Unica CHECK (id = 1),
+    Version BIGINT NOT NULL
+);
+GO
+
+INSERT INTO dbo.VersionHuellas (id, Version) VALUES (1, 1);
+GO
+
+CREATE OR ALTER TRIGGER dbo.TR_Miembros_VersionHuellas
+ON dbo.Miembros
+AFTER INSERT, UPDATE, DELETE
+AS
+BEGIN
+    -- Cubre cualquier vía (aplicación de cualquier puesto, importación o script). La tabla es del mismo dueño (dbo): el rol
+    -- de la aplicación no necesita, ni tiene, permiso para escribirla.
+    SET NOCOUNT ON;
+
+    IF EXISTS (SELECT 1 FROM inserted) AND NOT UPDATE(huella)
+        RETURN;
+
+    IF EXISTS (SELECT 1 FROM inserted WHERE huella IS NOT NULL) OR EXISTS (SELECT 1 FROM deleted WHERE huella IS NOT NULL)
+    BEGIN
+        UPDATE dbo.VersionHuellas SET Version = Version + 1 WHERE id = 1;
+        IF @@ROWCOUNT <> 1
+        BEGIN
+            THROW 50111, N'Falta la fila de dbo.VersionHuellas: vuelve a aplicar la migración 011 antes de cambiar huellas.', 1;
+        END;
+    END;
+END
+GO
+
+
+/*==========================================================
   TRIGGER DE BASE: versiones sin sesión de los procedimientos de referencias de cobro (migración 010)
   - Va al final: rechaza que un script anterior los reemplace.
 ==========================================================*/

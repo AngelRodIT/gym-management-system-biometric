@@ -172,6 +172,10 @@ public sealed class PruebaFicha : MarshalByRefObject
             .Invoke(new object[] { idOp, "admin.ficha", "Admin Ficha", RolOperador.Admin, DateTime.UtcNow, false, null });
         typeof(SesionOperador).GetMethod("UsarContextoTemporal", Todo).Invoke(null, new object[] { operador, null });
 
+        // Huellas sintéticas: el texto guardado son los bytes de la plantilla y dos plantillas coinciden si son iguales. El SDK real
+        // (serializar, leer y comparar) necesita el runtime nativo de DigitalPersona, que no está en el runner: se valida con el lector.
+        BiometricCache.SeamDeserializador = xml => Plantilla(xml);
+        BiometricCache.SeamComparador = (a, b) => new CompareResult(Constants.ResultCode.DP_SUCCESS, a.Bytes.SequenceEqual(b.Bytes) ? 0 : int.MaxValue);
         Anotar("Sesión abierta");
         MainWindow ventana = new MainWindow { WindowStartupLocation = WindowStartupLocation.Manual, Left = 0, Top = 0 };
         app.MainWindow = ventana;
@@ -226,23 +230,20 @@ public sealed class PruebaFicha : MarshalByRefObject
         bool menuAbierto = menu.IsOpen;
         MenuItem historial = Campo<MenuItem>(vista, "receiptButton");
         if (menuAbierto) CapturarElemento(menu, "ficha-menu");
-        Tecla(vista, vista, Key.Escape);
-        Comprobar("El menú «…» abre el historial y comprobantes, y Esc no cierra la ficha mientras está abierto",
-            menuAbierto && menu.Items.Contains(historial) && ficha.Visibility == Visibility.Visible, "abierto=" + menuAbierto);
-        menu.IsOpen = false;
-        Bombear();
+        string focoMenu = Teclear(Key.Escape);
+        Comprobar("Con el menú «…» abierto (historial y comprobantes), Esc en el elemento enfocado cierra solo el menú",
+            menuAbierto && menu.Items.Contains(historial) && !menu.IsOpen && ficha.Visibility == Visibility.Visible,
+            "abierto=" + menuAbierto + ", foco=" + focoMenu + ", tras Esc: menú abierto=" + menu.IsOpen + ", ficha=" + ficha.Visibility);
 
         // Teclado: Esc cierra y devuelve el foco a la fila; Enter la vuelve a abrir con el foco en sus acciones.
         pago.Focus();
-        Tecla(vista, pago, Key.Escape);
-        Bombear();
+        Teclear(Key.Escape);
         DependencyObject enfocado = FocusManager.GetFocusedElement(ventana) as DependencyObject;
         DataGridRow filaFoco = Ancestro<DataGridRow>(enfocado);
         Comprobar("Esc cierra la ficha y devuelve el foco a la fila del socio",
             ficha.Visibility == Visibility.Collapsed && tabla.SelectedItem == null && filaFoco != null && Nombre(filaFoco.Item) == "Nicolás Martínez",
             "ficha=" + ficha.Visibility + ", foco=" + (enfocado == null ? "ninguno" : enfocado.GetType().Name) + ", fila=" + (filaFoco == null ? "-" : Nombre(filaFoco.Item)));
-        if (enfocado is UIElement) Tecla(vista, (UIElement)enfocado, Key.Enter);
-        Bombear();
+        Teclear(Key.Enter);
         Comprobar("Enter sobre la fila abre la ficha con el foco en Registrar pago",
             ficha.Visibility == Visibility.Visible && ReferenceEquals(FocusManager.GetFocusedElement(ventana), pago), "ficha=" + ficha.Visibility);
         Pulsar(Campo<Button>(vista, "btnCerrarFicha"));
@@ -265,10 +266,19 @@ public sealed class PruebaFicha : MarshalByRefObject
         bool pregunto;
         lock (Dialogos) pregunto = Dialogos.Count == 1 && Dialogos[0].Contains("Reemplazar huella");
         Comprobar("Reemplazar pide confirmación y responder No conserva la huella",
-            pregunto && System.Windows.Forms.Application.OpenForms.Count == 0 && Escalar("SELECT COUNT_BIG(*) FROM dbo.Miembros WHERE nombre = N'Sofía Ramírez' AND huella = N'HUELLA_SINTETICA';") == 1,
+            pregunto && System.Windows.Forms.Application.OpenForms.Count == 0 && Escalar("SELECT COUNT_BIG(*) FROM dbo.Miembros WHERE nombre = N'Sofía Ramírez' AND huella = N'HUELLA_SOFIA';") == 1,
             "diálogos: " + string.Join(" / ", Dialogos));
 
         ProbarFormHuella();
+        ProbarAltaHuellaRepetida();
+        ProbarConfirmacionObsoleta();
+        ProbarOtroPuesto();
+        ProbarGuardarDesdeFicha(vista, tabla, ficha, huella);
+
+        RadioButton todos = Campo<RadioButton>(vista, "chipTodos");
+        todos.IsChecked = true;
+        todos.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent, todos));
+        Bombear();
 
         // Tras guardar, la lista recargada mantiene abierta la ficha del mismo socio.
         tabla.SelectedItem = Fila(tabla, "Nicolás Martínez");
@@ -279,14 +289,16 @@ public sealed class PruebaFicha : MarshalByRefObject
 
         lock (Dialogos)
         {
-            Comprobar("No apareció ningún otro diálogo ni ventana modal", Dialogos.Count == 1, "diálogos: " + string.Join(" / ", Dialogos));
+            Comprobar("No apareció ningún otro diálogo ni ventana modal",
+                Dialogos.Count == 3 && Dialogos[0].Contains("Reemplazar huella") && Dialogos[1].Contains("Registro confirmado") && Dialogos[2].Contains("Huella de Irene Valdés guardada"),
+                "diálogos: " + string.Join(" / ", Dialogos));
         }
     }
 
     private static void ProbarFormHuella()
     {
         long id = Escalar("SELECT id FROM dbo.Miembros WHERE nombre = N'Nicolás Martínez';");
-        FormHuella form = new FormHuella(id, "Nicolás Martínez", false);
+        FormHuella form = new FormHuella(id, "Nicolás Martínez", null);
         form.Show();
         Bombear();
         System.Windows.Forms.Button guardar = Campo<System.Windows.Forms.Button>(form, "GuardarBut");
@@ -301,21 +313,142 @@ public sealed class PruebaFicha : MarshalByRefObject
             bmp.Save(Path.Combine(_salida, "registrar-huella.png"), System.Drawing.Imaging.ImageFormat.Png);
         }
 
-        // Plantilla sintética en lugar de la captura física: valida guardado, auditoría y caché. Serializar una real exige el
-        // runtime nativo de DigitalPersona, que no está en el runner: queda para la validación con el lector.
-        Func<Fmd, string> serializar = plantilla => "HUELLA_SINTETICA_NUEVA";
-        typeof(FormHuella).GetProperty("SerializarPlantilla", Todo).SetValue(form, serializar, null);
-        frmDBEnrollment captura = Campo<frmDBEnrollment>(form, "_captura");
-        typeof(frmDBEnrollment).GetProperty("TemplateHuellaFinal").GetSetMethod(true).Invoke(captura, new object[] { BiometricCache.CrearFmdMock(new byte[] { 1, 2, 3 }) });
+        // El dedo de Sofía no puede quedar también a nombre de Nicolás: el lector identificaría a la primera que coincidiera.
+        Completar(form, "_captura", "HUELLA_SOFIA");
+        guardar.PerformClick();
+        Bombear();
+        Comprobar("Un dedo ya registrado con otro socio se rechaza sin guardar ni decir de quién es",
+            form.Visible && estado.Text.Contains("ya está registrada con otro socio") && !estado.Text.Contains("Sof") && HuellaDe("Nicolás Martínez") == null
+                && Escalar("SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE entidadId = " + id + ";") == 0, "aviso: " + estado.Text);
+
+        Completar(form, "_captura", "HUELLA_NICOLAS");
         long version = BiometricCache.Version;
         guardar.PerformClick();
         Bombear();
-        long guardada = Escalar("SELECT COUNT_BIG(*) FROM dbo.Miembros WHERE id = " + id + " AND huella = N'HUELLA_SINTETICA_NUEVA';");
+        long guardada = Escalar("SELECT COUNT_BIG(*) FROM dbo.Miembros WHERE id = " + id + " AND huella = N'HUELLA_NICOLAS';");
         long auditada = Escalar("SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'SOCIO_REGISTRAR_HUELLA' AND entidadId = " + id + ";");
         Comprobar("Con la captura completa guarda, audita, invalida la caché biométrica y cierra",
             form.DialogResult == System.Windows.Forms.DialogResult.OK && guardada == 1 && auditada == 1 && BiometricCache.Version > version && BiometricCache.NecesitaRecarga,
             "resultado=" + form.DialogResult + ", guardada=" + guardada + ", auditada=" + auditada + ", aviso=" + estado.Text);
         if (!form.IsDisposed) form.Dispose();
+    }
+
+    private static void ProbarAltaHuellaRepetida()
+    {
+        using (FormAgregar form = new FormAgregar())
+        {
+            form.Show();
+            Campo<System.Windows.Forms.TextBox>(form, "NombreText").Text = "Socio Alta Ficha";
+            Campo<System.Windows.Forms.TextBox>(form, "TelefonoText").Text = "5550008100";
+            Campo<System.Windows.Forms.TextBox>(form, "DireccionText").Text = "Calle Prueba 81";
+            Campo<System.Windows.Forms.TextBox>(form, "EdadText").Text = "30";
+            Campo<System.Windows.Forms.Button>(form, "ContinuarBut").PerformClick();
+            Bombear();
+            System.Windows.Forms.Button aceptar = Campo<System.Windows.Forms.Button>(form, "AceptarBut");
+            System.Windows.Forms.Label estado = Campo<System.Windows.Forms.Label>(form, "lblEstadoGuardado");
+            Completar(form, "Huella", "HUELLA_SOFIA");
+            aceptar.PerformClick();
+            Bombear();
+            bool rechazada = form.Visible && estado.Text.Contains("ya está registrada con otro socio") && Escalar("SELECT COUNT_BIG(*) FROM dbo.Miembros WHERE nombre = N'Socio Alta Ficha';") == 0;
+            string aviso = estado.Text;
+            Completar(form, "Huella", "HUELLA_ALTA");
+            aceptar.PerformClick();
+            Bombear();
+            Comprobar("El alta también rechaza un dedo ya registrado, conserva los datos y se completa con otro dedo",
+                rechazada && HuellaDe("Socio Alta Ficha") == "HUELLA_ALTA", "aviso: " + aviso + "; después: " + estado.Text);
+        }
+    }
+
+    private static void ProbarConfirmacionObsoleta()
+    {
+        long id = Escalar("SELECT id FROM dbo.Miembros WHERE nombre = N'Daniela Uribe';");
+        using (FormHuella form = new FormHuella(id, "Daniela Uribe", new HuellaMiembro_conexion().ObtenerMarca(id)))
+        {
+            form.Show();
+            Bombear();
+            int preguntas = 0;
+            bool respuesta = false;
+            Func<bool> preguntar = () => { preguntas++; return respuesta; };
+            typeof(FormHuella).GetProperty("PreguntarReemplazo", Todo).SetValue(form, preguntar, null);
+            System.Windows.Forms.Button guardar = Campo<System.Windows.Forms.Button>(form, "GuardarBut");
+
+            // Se confirmó reemplazar HUELLA_DANIELA, pero otro puesto guardó otra mientras se capturaba.
+            OtroPuesto("UPDATE dbo.Miembros SET huella = N'HUELLA_DANIELA_OTRO' WHERE id = " + id + ";");
+            Completar(form, "_captura", "HUELLA_DANIELA_NUEVA");
+            guardar.PerformClick();
+            Bombear();
+            bool conservada = preguntas == 1 && form.Visible && HuellaDe("Daniela Uribe") == "HUELLA_DANIELA_OTRO";
+            respuesta = true;
+            guardar.PerformClick();
+            Bombear();
+            Comprobar("Si la huella confirmada cambió en otro puesto, vuelve a preguntar y solo la reemplaza si se confirma otra vez",
+                conservada && preguntas == 2 && form.DialogResult == System.Windows.Forms.DialogResult.OK && HuellaDe("Daniela Uribe") == "HUELLA_DANIELA_NUEVA",
+                "conservada=" + conservada + ", preguntas=" + preguntas + ", huella=" + HuellaDe("Daniela Uribe"));
+        }
+    }
+
+    private static void ProbarOtroPuesto()
+    {
+        long sofia = Escalar("SELECT id FROM dbo.Miembros WHERE nombre = N'Sofía Ramírez';");
+        bool antes = Lectura("HUELLA_SOFIA") == sofia && BiometricCache.EstaCargada;
+        long consultas = BiometricCache.TotalConsultasBd;
+        bool sinRecargar = Lectura("HUELLA_SOFIA") == sofia && BiometricCache.TotalConsultasBd == consultas;
+        OtroPuesto("UPDATE dbo.Miembros SET huella = N'HUELLA_SOFIA_2' WHERE id = " + sofia + ";");
+        long? retirada = Lectura("HUELLA_SOFIA");
+        long? nueva = Lectura("HUELLA_SOFIA_2");
+        Comprobar("Un reemplazo hecho en otro puesto se aplica en la siguiente lectura: el dedo retirado ya no entra y el nuevo sí",
+            antes && sinRecargar && retirada == null && nueva == sofia, "antes=" + antes + ", sin recargar=" + sinRecargar + ", retirada=" + retirada + ", nueva=" + nueva);
+    }
+
+    // Camino completo del operador: filtrar, abrir la ficha, Registrar, capturar y guardar en la ventana modal.
+    private static void ProbarGuardarDesdeFicha(MiembrosView vista, DataGrid tabla, Border ficha, Button huella)
+    {
+        tabla.SelectedItem = Fila(tabla, "Maximiliano Alejandro Fernández de la Garza y Montemayor");
+        Bombear();
+        int posicionAntes = tabla.Items.IndexOf(Fila(tabla, "Irene Valdés"));
+        RadioButton sinHuella = Campo<RadioButton>(vista, "chipSinHuella");
+        sinHuella.IsChecked = true;
+        sinHuella.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent, sinHuella));
+        Campo<TextBox>(vista, "txtSearch").Text = "Irene";
+        Bombear();
+        bool fichaOculta = ficha.Visibility == Visibility.Collapsed;
+        tabla.SelectedItem = Fila(tabla, "Irene Valdés");
+        Bombear();
+        int posicion = tabla.SelectedIndex;
+
+        string otras = Resto("Irene Valdés");
+        string aviso = "no se abrió la captura";
+        DispatcherTimer capturar = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(150) };
+        capturar.Tick += (s, e) =>
+        {
+            FormHuella form = System.Windows.Forms.Application.OpenForms.OfType<FormHuella>().FirstOrDefault(f => f.Visible);
+            if (form == null || typeof(FormHuella).GetField("_captura", Todo).GetValue(form) == null) return;
+            capturar.Stop();
+            Completar(form, "_captura", "HUELLA_IRENE");
+            Campo<System.Windows.Forms.Button>(form, "GuardarBut").PerformClick();
+            aviso = Campo<System.Windows.Forms.Label>(form, "lblEstadoGuardado").Text;
+            if (form.Visible) form.Close();
+        };
+        capturar.Start();
+        Pulsar(huella);
+        capturar.Stop();
+        Bombear();
+        Comprobar("Guardar desde la ficha con la lista filtrada escribe en el socio de la ficha y en ningún otro",
+            fichaOculta && posicion == 0 && posicionAntes != 0 && HuellaDe("Irene Valdés") == "HUELLA_IRENE" && Resto("Irene Valdés") == otras,
+            "ficha oculta al salir del filtro=" + fichaOculta + ", posición " + posicionAntes + " -> " + posicion + ", huella=" + HuellaDe("Irene Valdés") + ", aviso=" + aviso);
+        Campo<TextBox>(vista, "txtSearch").Text = "";
+        Bombear();
+    }
+
+    private static string Resto(string excepto)
+    {
+        using (SqlConnection conn = new SqlConnection(_cs))
+        using (SqlCommand cmd = new SqlCommand("SELECT ISNULL((SELECT CONCAT(id, N'=', huella, N';') FROM dbo.Miembros WHERE nombre <> @n ORDER BY id FOR XML PATH('')), N'');", conn))
+        {
+            cmd.Parameters.AddWithValue("@n", excepto);
+            conn.Open();
+            return (string)cmd.ExecuteScalar();
+        }
     }
 
     // ---------- Utilidades ----------
@@ -339,9 +472,53 @@ public sealed class PruebaFicha : MarshalByRefObject
 
     private static void Pulsar(Button boton) { boton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent, boton)); }
 
-    private static void Tecla(Visual raiz, UIElement destino, Key tecla)
+    // Entra por el gestor de entrada de WPF, como una pulsación: la recibe el elemento con foco de teclado, primero como
+    // PreviewKeyDown y, si nadie la atiende, como KeyDown.
+    private static string Teclear(Key tecla)
     {
-        destino.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(raiz), Environment.TickCount, tecla) { RoutedEvent = Keyboard.PreviewKeyDownEvent });
+        Visual enfocado = Keyboard.FocusedElement as Visual;
+        if (enfocado == null) return "ninguno";
+        InputManager.Current.ProcessInput(new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(enfocado), Environment.TickCount, tecla) { RoutedEvent = Keyboard.PreviewKeyDownEvent });
+        Bombear();
+        return enfocado.GetType().Name;
+    }
+
+    private static Fmd Plantilla(string texto) { return BiometricCache.CrearFmdMock(Encoding.UTF8.GetBytes(texto)); }
+
+    // Deja la captura completa con una plantilla sintética en un formulario con «Huella»/«_captura» y el seam de serialización.
+    private static void Completar(System.Windows.Forms.Form form, string campoCaptura, string plantilla)
+    {
+        Func<Fmd, string> serializar = f => Encoding.UTF8.GetString(f.Bytes);
+        form.GetType().GetProperty("SerializarPlantilla", Todo).SetValue(form, serializar, null);
+        typeof(frmDBEnrollment).GetProperty("TemplateHuellaFinal").GetSetMethod(true).Invoke(Campo<frmDBEnrollment>(form, campoCaptura), new object[] { Plantilla(plantilla) });
+    }
+
+    private static string HuellaDe(string nombre)
+    {
+        using (SqlConnection conn = new SqlConnection(_cs))
+        using (SqlCommand cmd = new SqlCommand("SELECT huella FROM dbo.Miembros WHERE nombre = @n;", conn))
+        {
+            cmd.Parameters.AddWithValue("@n", nombre);
+            conn.Open();
+            return cmd.ExecuteScalar() as string;
+        }
+    }
+
+    // Otro puesto: escribe en la base sin pasar por este proceso, así que nadie invalida la caché de aquí.
+    private static void OtroPuesto(string sql)
+    {
+        using (SqlConnection conn = new SqlConnection(_cs))
+        using (SqlCommand cmd = new SqlCommand(sql, conn))
+        {
+            conn.Open();
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    private static long? Lectura(string plantilla)
+    {
+        BiometricMatchResult r = BiometricCache.Identificar(Plantilla(plantilla));
+        return r.Exitoso ? r.IdMiembro : (long?)null;
     }
 
     private static void Bombear()
@@ -517,9 +694,9 @@ DECLARE @p BIGINT, @hoy DATE = CAST(GETDATE() AS DATE);
 INSERT INTO dbo.Membresias (nombre, duracion, precio, unidadDuracion) VALUES (N'Premium', 1, 600, N'Meses');
 SET @p = SCOPE_IDENTITY();
 INSERT INTO dbo.Miembros (nombre, telefono, direccion, edad, estado, fechaRegistro, fechaInicio, fechaFin, idMembresia, huella) VALUES
-(N'Sofía Ramírez', N'55 2233 9810', N'Av. Juárez 120, Centro', 29, N'Activo', '2025-03-12', DATEADD(DAY, -28, @hoy), DATEADD(DAY, 2, @hoy), @p, N'HUELLA_SINTETICA'),
+(N'Sofía Ramírez', N'55 2233 9810', N'Av. Juárez 120, Centro', 29, N'Activo', '2025-03-12', DATEADD(DAY, -28, @hoy), DATEADD(DAY, 2, @hoy), @p, N'HUELLA_SOFIA'),
 (N'Nicolás Martínez', N'55 1234 5678', N'Morelos 77', 34, N'Activo', '2025-06-21', DATEADD(DAY, -10, @hoy), DATEADD(DAY, 20, @hoy), @p, NULL),
-(N'Daniela Uribe', N'55 4455 6677', N'Hidalgo 5', 31, N'Inactivo', '2025-01-08', DATEADD(DAY, -45, @hoy), DATEADD(DAY, -15, @hoy), @p, N'HUELLA_SINTETICA'),
+(N'Daniela Uribe', N'55 4455 6677', N'Hidalgo 5', 31, N'Inactivo', '2025-01-08', DATEADD(DAY, -45, @hoy), DATEADD(DAY, -15, @hoy), @p, N'HUELLA_DANIELA'),
 (N'Irene Valdés', NULL, NULL, NULL, N'Activo', '2026-01-02', NULL, NULL, NULL, NULL),
 (N'Maximiliano Alejandro Fernández de la Garza y Montemayor', N'+52 55 1100 2299 x44', N'Privada de los Cedros Poniente 1450, Interior 12-B, Colonia Lomas de San Ángel Inn', 41, N'Activo', '2026-01-03', DATEADD(DAY, -5, @hoy), DATEADD(DAY, 25, @hoy), @p, NULL);
 "@
@@ -544,7 +721,7 @@ INSERT INTO dbo.Miembros (nombre, telefono, direccion, edad, estado, fechaRegist
         $partes = $linea -split "`t", 3
         Assert-Check $partes[1] ($partes[0] -eq "PASS") $partes[2]
     }
-    Assert-Check "Se ejecutaron todas las comprobaciones de la ficha" ($passedChecks + $failedChecks -ge 15) "$($passedChecks + $failedChecks) comprobaciones"
+    Assert-Check "Se ejecutaron todas las comprobaciones de la ficha" ($passedChecks + $failedChecks -ge 20) "$($passedChecks + $failedChecks) comprobaciones"
 } catch {
     Assert-Check "Prueba de la ficha de Miembros" $false $_.Exception.Message
 } finally {

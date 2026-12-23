@@ -550,7 +550,7 @@ sequenceDiagram
 ```
 
 ### 5.1. Beneficios Operativos
-- **Cero recargas de plantillas por escaneo:** Tras la precarga inicial, el lector compara en memoria contra la lista de plantillas, sin volver a leer ni deserializar huellas de SQL Server durante el acceso continuo.
+- **Cero recargas de plantillas por escaneo:** Tras la precarga inicial, el lector compara en memoria contra la lista de plantillas. Cada lectura consulta solo la fila de `dbo.VersionHuellas`; las plantillas se vuelven a leer únicamente si cambió, por ejemplo porque otro puesto registró, reemplazó o eliminó una huella.
 - **La caché solo identifica:** desde la issue #9 el nombre, plan y vigencia guardados en la caché ya no deciden el acceso. Tras identificar al socio, `ServicioAsistencia` hace una consulta breve a SQL Server para tomar la decisión con datos vigentes y registrar la asistencia (ver [ASISTENCIA.md](ASISTENCIA.md)).
 - **Inmutabilidad Thread-Safe:** El matching opera sobre una instantánea inmutable copy-on-write, previniendo condiciones de carrera con la recepción.
 

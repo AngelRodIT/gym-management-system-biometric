@@ -347,9 +347,11 @@ namespace Sistema_Gimnasio.Views
                     return;
                 }
 
+                long id = (long)fila.Row["id"];
                 string nombre = fila.Row["nombre"].ToString();
-                bool reemplazar = (bool)fila.Row["TieneHuella"];
-                if (reemplazar && System.Windows.MessageBox.Show(
+                // La lista puede estar desactualizada: se confirma sobre la huella que hay ahora en la base.
+                string marcaActual = new HuellaMiembro_conexion().ObtenerMarca(id);
+                if (marcaActual != null && System.Windows.MessageBox.Show(
                     nombre + " ya tiene una huella registrada. ¿Quieres reemplazarla?\n\nLa huella actual sigue funcionando hasta que guardes la nueva.",
                     "Reemplazar huella",
                     MessageBoxButton.YesNo,
@@ -360,7 +362,7 @@ namespace Sistema_Gimnasio.Views
                 }
 
                 bool guardada;
-                using (FormHuella formHuella = new FormHuella((long)fila.Row["id"], nombre, reemplazar))
+                using (FormHuella formHuella = new FormHuella(id, nombre, marcaActual))
                 {
                     guardada = formHuella.ShowDialog() == System.Windows.Forms.DialogResult.OK;
                 }

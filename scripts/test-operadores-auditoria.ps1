@@ -820,7 +820,8 @@ namespace Gym_System.Tests
 
                 AssertLanza<AutorizacionException>(fallos, "Sin sesión bloquea Miembro_Conexion.ObtenerMiembros", () => connMiembros.ObtenerMiembros());
                 AssertLanza<AutorizacionException>(fallos, "Sin sesión bloquea Miembro_Conexion.EliminarUsuario", () => connMiembros.EliminarUsuario(1));
-                AssertLanza<AutorizacionException>(fallos, "Sin sesión bloquea HuellaMiembro_conexion.Guardar (#81)", () => new HuellaMiembro_conexion(connNoSql).Guardar(1, "PLANTILLA_SINTETICA", true));
+                AssertLanza<AutorizacionException>(fallos, "Sin sesión bloquea HuellaMiembro_conexion.Guardar (#81)", () => new HuellaMiembro_conexion(connNoSql).Guardar(1, "PLANTILLA_SINTETICA", null, 1));
+                AssertLanza<AutorizacionException>(fallos, "Sin sesión bloquea HuellaMiembro_conexion.ObtenerMarca (#81)", () => new HuellaMiembro_conexion(connNoSql).ObtenerMarca(1));
                 AssertLanza<AutorizacionException>(fallos, "Sin sesión bloquea Miembro_Conexion.ActualizarEstadosMasivo (Sol r2 #5)", () => connMiembros.ActualizarEstadosMasivo(relojActual));
                 AssertLanza<AutorizacionException>(fallos, "Sin sesión bloquea Miembro_Conexion.RegistrarPago", () => connMiembros.RegistrarPago(1, 1));
                 AssertLanza<AutorizacionException>(fallos, "Sin sesión bloquea Miembro_Conexion.RegistrarPagoHistorial", () => connMiembros.RegistrarPagoHistorial(1, relojActual, 500m));
@@ -1289,6 +1290,8 @@ using System;
 using System.Collections.Generic;
 using System.Data.SqlClient;
 using System.Globalization;
+using System.Reflection;
+using System.Threading;
 using System.Threading.Tasks;
 using Gym_System.Core;
 
@@ -1297,42 +1300,42 @@ namespace Gym_System.Tests
     public static class HuellaSocioSqlTest
     {
         private const string Usuario = "recep.huella81";
+        private const string OtroUsuario = "recep2.huella81";
         private const string Hash = "HASH_HUELLA81";
         // Textos sintéticos: ninguna prueba usa datos biométricos.
         private const string PlantillaA = "PLANTILLA_SINTETICA_A";
         private const string PlantillaB = "PLANTILLA_SINTETICA_B";
+        private const string PlantillaC = "PLANTILLA_SINTETICA_C";
 
-        /// <summary>Devuelve nombre de la prueba -> null si pasó, o el motivo del fallo.</summary>
-        public static List<KeyValuePair<string, string>> Ejecutar(string adminCs, string runtimeCs, string usuarioRuntime)
+        /// <summary>
+        /// Devuelve nombre de la prueba -> null si pasó, o el motivo del fallo. <paramref name="otroPuesto"/> es GuardarComo de
+        /// OTRA copia cargada de este ensamblado: sus estáticos son independientes, así que tiene su propia sesión de operador.
+        /// </summary>
+        public static List<KeyValuePair<string, string>> Ejecutar(string adminCs, string runtimeCs, string usuarioRuntime, MethodInfo otroPuesto)
         {
             List<KeyValuePair<string, string>> resultados = new List<KeyValuePair<string, string>>();
             Operadores_conexion operadores = new Operadores_conexion(adminCs);
-            NoQuery(adminCs, "INSERT INTO dbo.Operadores (usuario, nombreCompleto, rol, claveHash, claveSal) VALUES (N'" + Usuario + "', N'Recepcion Huella 81', N'recepcion', N'" + Hash + "', N'SAL_HUELLA81');");
-            long idOp = Escalar(adminCs, "SELECT id FROM dbo.Operadores WHERE usuario = N'" + Usuario + "';");
+            foreach (string usuario in new[] { Usuario, OtroUsuario })
+            {
+                NoQuery(adminCs, "INSERT INTO dbo.Operadores (usuario, nombreCompleto, rol, claveHash, claveSal) VALUES (N'" + usuario + "', N'Recepcion Huella 81', N'recepcion', N'" + Hash + "', N'SAL_HUELLA81');");
+            }
+            long idOp = IdOperador(adminCs, Usuario);
             long socio = NuevoSocio(adminCs, "Socio Importado 81");
 
-            Action<byte[]> cerradorPrev = SesionOperador.CerradorSesionServidor;
-            Func<byte[], bool> renovadorPrev = SesionOperador.RenovadorSesionServidor;
             Action notificadorPrev = NotificadorCambioMiembro.OnMiembroModificado;
             int avisos = 0;
-            SesionOperador.CerradorSesionServidor = t => operadores.CerrarSesionServidor(t);
-            SesionOperador.RenovadorSesionServidor = t => operadores.RenovarSesionServidor(t);
             NotificadorCambioMiembro.OnMiembroModificado = () => avisos++;
-            Autorizacion.ConfigurarValidadorOperador(id => new OperadorResumen(id, Usuario, "Recepcion Huella 81", RolOperador.Recepcion, true, false, DateTime.UtcNow));
-
-            // Mismo rol de mínimos privilegios que la app (EXECUTE AS USER, sin pool).
-            HuellaMiembro_conexion huellas = new HuellaMiembro_conexion(runtimeCs, conn =>
-            {
-                using (SqlCommand cmd = new SqlCommand("EXECUTE AS USER = N'" + usuarioRuntime + "';", conn)) cmd.ExecuteNonQuery();
-            });
+            ConfigurarSesion(operadores, idOp, Usuario);
+            HuellaMiembro_conexion huellas = Huellas(runtimeCs, usuarioRuntime);
 
             try
             {
                 Probar(resultados, "recepción registra la primera huella: guarda, audita SOCIO_REGISTRAR_HUELLA con el operador y avisa a la caché", () =>
                 {
-                    using (SesionOperador.UsarContextoTemporal(Abrir(operadores, idOp)))
+                    using (SesionOperador.UsarContextoTemporal(Abrir(operadores, idOp, Usuario)))
                     {
-                        if (huellas.Guardar(socio, PlantillaA, false)) throw new Exception("informó un reemplazo.");
+                        if (huellas.ObtenerMarca(socio) != null) throw new Exception("informó una huella que no existe.");
+                        if (huellas.Guardar(socio, PlantillaA, null, Version(adminCs))) throw new Exception("informó un reemplazo.");
                     }
                     ExigirEstado(adminCs, socio, PlantillaA, 1, 0);
                     if (Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'SOCIO_REGISTRAR_HUELLA' AND categoria = N'SOCIO' AND resultado = N'EXITOSO' AND operadorId = " + Num(idOp) + " AND entidadId = " + Num(socio) + ";") != 1)
@@ -1340,14 +1343,28 @@ namespace Gym_System.Tests
                     if (avisos != 1) throw new Exception("avisos a la caché: " + avisos + " (esperado 1).");
                 });
 
-                Probar(resultados, "sin confirmar el reemplazo se rechaza: conserva la huella, no audita ni avisa a la caché", () =>
+                Probar(resultados, "si se confirmó «sin huella» y ya tiene una, se rechaza: la conserva, no audita ni avisa a la caché", () =>
                 {
-                    using (SesionOperador.UsarContextoTemporal(Abrir(operadores, idOp)))
+                    using (SesionOperador.UsarContextoTemporal(Abrir(operadores, idOp, Usuario)))
                     {
-                        Exigir<HuellaYaRegistradaException>(() => huellas.Guardar(socio, PlantillaB, false));
+                        HuellaCambioException ex = Exigir<HuellaCambioException>(() => huellas.Guardar(socio, PlantillaB, null, Version(adminCs)));
+                        if (ex.MarcaActual == null || ex.MarcaActual != huellas.ObtenerMarca(socio)) throw new Exception("no devolvió la marca de la huella actual.");
                     }
                     ExigirEstado(adminCs, socio, PlantillaA, 1, 0);
                     if (avisos != 1) throw new Exception("avisó a la caché sin guardar.");
+                });
+
+                Probar(resultados, "confirmación obsoleta: si otro puesto reemplazó la huella confirmada, no se pisa la nueva y hay que volver a confirmar", () =>
+                {
+                    using (SesionOperador.UsarContextoTemporal(Abrir(operadores, idOp, Usuario)))
+                    {
+                        string confirmada = huellas.ObtenerMarca(socio);
+                        NoQuery(adminCs, "UPDATE dbo.Miembros SET huella = N'" + PlantillaC + "' WHERE id = " + Num(socio) + ";");
+                        HuellaCambioException ex = Exigir<HuellaCambioException>(() => huellas.Guardar(socio, PlantillaB, confirmada, Version(adminCs)));
+                        ExigirEstado(adminCs, socio, PlantillaC, 1, 0);
+                        if (ex.MarcaActual == confirmada) throw new Exception("la marca no distingue la huella nueva de la confirmada.");
+                    }
+                    NoQuery(adminCs, "UPDATE dbo.Miembros SET huella = N'" + PlantillaA + "' WHERE id = " + Num(socio) + ";");
                 });
 
                 Probar(resultados, "si la auditoría falla, la huella anterior se conserva (misma transacción)", () =>
@@ -1355,9 +1372,9 @@ namespace Gym_System.Tests
                     NoQuery(adminCs, "ALTER TABLE dbo.AuditoriaOperaciones WITH NOCHECK ADD CONSTRAINT CK_Prueba81 CHECK (operacion <> N'SOCIO_REEMPLAZAR_HUELLA');");
                     try
                     {
-                        using (SesionOperador.UsarContextoTemporal(Abrir(operadores, idOp)))
+                        using (SesionOperador.UsarContextoTemporal(Abrir(operadores, idOp, Usuario)))
                         {
-                            Exigir<SqlException>(() => huellas.Guardar(socio, PlantillaB, true));
+                            Exigir<SqlException>(() => huellas.Guardar(socio, PlantillaB, huellas.ObtenerMarca(socio), Version(adminCs)));
                         }
                     }
                     finally
@@ -1369,11 +1386,12 @@ namespace Gym_System.Tests
 
                 Probar(resultados, "con el token revocado en el servidor se rechaza, cierra la sesión local y conserva la huella", () =>
                 {
-                    OperadorAutenticado op = Abrir(operadores, idOp);
+                    OperadorAutenticado op = Abrir(operadores, idOp, Usuario);
                     using (SesionOperador.UsarContextoTemporal(op))
                     {
+                        string marca = huellas.ObtenerMarca(socio);
                         operadores.CerrarSesionServidor(op.TokenSesionServidor);
-                        Exigir<AutorizacionException>(() => huellas.Guardar(socio, PlantillaB, true));
+                        Exigir<AutorizacionException>(() => huellas.Guardar(socio, PlantillaB, marca, Version(adminCs)));
                         if (SesionOperador.Actual != null) throw new Exception("la sesión local siguió abierta.");
                     }
                     ExigirEstado(adminCs, socio, PlantillaA, 1, 0);
@@ -1381,58 +1399,136 @@ namespace Gym_System.Tests
 
                 Probar(resultados, "con el reemplazo confirmado guarda la nueva y audita SOCIO_REEMPLAZAR_HUELLA", () =>
                 {
-                    using (SesionOperador.UsarContextoTemporal(Abrir(operadores, idOp)))
+                    using (SesionOperador.UsarContextoTemporal(Abrir(operadores, idOp, Usuario)))
                     {
-                        if (!huellas.Guardar(socio, PlantillaB, true)) throw new Exception("no informó el reemplazo.");
+                        if (!huellas.Guardar(socio, PlantillaB, huellas.ObtenerMarca(socio), Version(adminCs))) throw new Exception("no informó el reemplazo.");
                     }
                     ExigirEstado(adminCs, socio, PlantillaB, 1, 1);
                 });
 
                 Probar(resultados, "socio inexistente y captura vacía: error claro sin auditoría", () =>
                 {
-                    using (SesionOperador.UsarContextoTemporal(Abrir(operadores, idOp)))
+                    using (SesionOperador.UsarContextoTemporal(Abrir(operadores, idOp, Usuario)))
                     {
-                        Exigir<InvalidOperationException>(() => huellas.Guardar(socio + 1000, PlantillaA, false));
-                        Exigir<ArgumentException>(() => huellas.Guardar(socio, "  ", true));
+                        Exigir<InvalidOperationException>(() => huellas.Guardar(socio + 1000, PlantillaA, null, Version(adminCs)));
+                        Exigir<InvalidOperationException>(() => huellas.ObtenerMarca(socio + 1000));
+                        Exigir<ArgumentException>(() => huellas.Guardar(socio, "  ", null, Version(adminCs)));
                     }
                     ExigirEstado(adminCs, socio, PlantillaB, 1, 1);
                 });
 
-                Probar(resultados, "dos puestos registran a la vez la primera huella: solo uno guarda y el otro debe confirmar", () =>
+                Probar(resultados, "si otro puesto registra una huella tras comprobar que la nueva no está repetida, ni la ficha ni el alta la guardan", () =>
                 {
-                    for (int i = 0; i < 5; i++)
+                    using (SesionOperador.UsarContextoTemporal(Abrir(operadores, idOp, Usuario)))
                     {
-                        long nuevo = NuevoSocio(adminCs, "Socio Simultaneo " + i);
-                        int guardadas = 0, rechazadas = 0;
-                        using (SesionOperador.UsarContextoTemporal(Abrir(operadores, idOp)))
-                        {
-                            Action<string> puesto = plantilla =>
-                            {
-                                try { huellas.Guardar(nuevo, plantilla, false); System.Threading.Interlocked.Increment(ref guardadas); }
-                                catch (HuellaYaRegistradaException) { System.Threading.Interlocked.Increment(ref rechazadas); }
-                            };
-                            Task.WaitAll(Task.Run(() => puesto(PlantillaA)), Task.Run(() => puesto(PlantillaB)));
-                        }
-                        if (guardadas != 1 || rechazadas != 1) throw new Exception("guardadas=" + guardadas + ", rechazadas=" + rechazadas + ".");
+                        long comparada = Version(adminCs);
+                        NoQuery(adminCs, "UPDATE dbo.Miembros SET huella = N'" + PlantillaC + "' WHERE id = " + Num(NuevoSocio(adminCs, "Socio Otro Puesto")) + ";");
+                        Exigir<HuellasCambiaronException>(() => huellas.Guardar(socio, PlantillaA, huellas.ObtenerMarca(socio), comparada));
+                        ExigirEstado(adminCs, socio, PlantillaB, 1, 1);
+
+                        MiembrosRegistroServicio alta = new MiembrosRegistroServicio(new Miembro_Conexion(adminCs));
+                        Exigir<HuellasCambiaronException>(() => alta.RegistrarAlta("Socio Alta Huella 81", "5550000081", "Calle 81", "30", PlantillaA, versionHuellasComparada: comparada));
+                        if (alta.AltaConfirmada || Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.Miembros WHERE nombre = N'Socio Alta Huella 81';") != 0) throw new Exception("el alta quedó registrada.");
+                        // Tras volver a comprobar, el mismo formulario puede confirmar el alta.
+                        MiembroGuardadoResultado res = alta.RegistrarAlta("Socio Alta Huella 81", "5550000081", "Calle 81", "30", PlantillaA, versionHuellasComparada: Version(adminCs));
+                        if (!res.Exito) throw new Exception("el alta no se confirmó al repetir: " + res.ErrorPersistencia);
                     }
                 });
 
-                Probar(resultados, "la auditoría nunca contiene la plantilla", () =>
+                Probar(resultados, "la versión de huellas cambia al registrar, reemplazar o eliminar una huella y no con cobros ni ediciones; el rol de la app no puede escribirla", () =>
                 {
-                    if (Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE CONCAT(entidad, N'|', motivo, N'|', detalle) LIKE N'%PLANTILLA[_]SINTETICA%';") != 0)
-                        throw new Exception("la plantilla apareció en dbo.AuditoriaOperaciones.");
+                    long id = NuevoSocio(adminCs, "Socio Version 81");
+                    ExigirSalto(adminCs, "alta sin huella", 0, "INSERT INTO dbo.Miembros (nombre, fechaRegistro) VALUES (N'Sin huella', SYSDATETIME());");
+                    ExigirSalto(adminCs, "registrar", 1, "UPDATE dbo.Miembros SET huella = N'X1' WHERE id = " + Num(id) + ";");
+                    ExigirSalto(adminCs, "editar y cobrar", 0, "UPDATE dbo.Miembros SET nombre = N'Otro', estado = N'Activo', fechaFin = SYSDATETIME() WHERE id = " + Num(id) + ";");
+                    ExigirSalto(adminCs, "quitar", 1, "UPDATE dbo.Miembros SET huella = NULL WHERE id = " + Num(id) + ";");
+                    ExigirSalto(adminCs, "eliminar sin huella", 0, "DELETE FROM dbo.Miembros WHERE id = " + Num(id) + ";");
+                    ExigirSalto(adminCs, "alta con huella", 1, "INSERT INTO dbo.Miembros (nombre, fechaRegistro, huella) VALUES (N'Con huella 81', SYSDATETIME(), N'X2');");
+                    ExigirSalto(adminCs, "eliminar con huella (login de la app)", 1, "EXECUTE AS USER = N'" + usuarioRuntime + "'; DELETE FROM dbo.Miembros WHERE nombre = N'Con huella 81'; REVERT;");
+                    SqlException ex = Exigir<SqlException>(() => NoQuery(runtimeCs, "EXECUTE AS USER = N'" + usuarioRuntime + "'; UPDATE dbo.VersionHuellas SET Version = 1;"));
+                    if (ex.Number != 229) throw new Exception("error inesperado al escribir la versión: " + ex.Number);
+                });
+
+                Probar(resultados, "dos operadores con sesiones distintas registran a la vez la primera huella: el segundo espera al primero y debe confirmar", () =>
+                {
+                    long nuevo = NuevoSocio(adminCs, "Socio Simultaneo 81");
+                    long version = Version(adminCs);
+                    using (ManualResetEventSlim primeroLeyo = new ManualResetEventSlim())
+                    using (ManualResetEventSlim segundoLeyo = new ManualResetEventSlim())
+                    {
+                        bool leyeronAmbos = false;
+                        // El primero se detiene entre leer «sin huella» y escribir, hasta que el segundo queda bloqueado (o lee también,
+                        // que es lo que ocurriría sin UPDLOCK en dbo.Miembros: sus sesiones son distintas y no se esperan entre sí).
+                        Task<string> primero = Task.Run(() => GuardarComo(adminCs, runtimeCs, usuarioRuntime, Usuario, nuevo, PlantillaA + "_1", version, () =>
+                        {
+                            primeroLeyo.Set();
+                            DateTime limite = DateTime.UtcNow.AddSeconds(20);
+                            while (!segundoLeyo.IsSet && Escalar(adminCs, "SELECT COUNT_BIG(*) FROM sys.dm_exec_requests WHERE blocking_session_id <> 0 AND database_id = DB_ID();") == 0)
+                            {
+                                if (DateTime.UtcNow > limite) throw new Exception("el segundo puesto ni leyó ni quedó esperando.");
+                                Thread.Sleep(25);
+                            }
+                            leyeronAmbos = segundoLeyo.IsSet;
+                        }));
+                        if (!primeroLeyo.Wait(TimeSpan.FromSeconds(20))) throw new Exception("el primer puesto no llegó a leer: " + (primero.IsCompleted ? primero.Result : "sin respuesta") + ".");
+                        Action alLeer = () => segundoLeyo.Set();
+                        Task<string> segundo = Task.Run(() => (string)otroPuesto.Invoke(null, new object[] { adminCs, runtimeCs, usuarioRuntime, OtroUsuario, nuevo, PlantillaB + "_2", version, alLeer }));
+                        if (!Task.WaitAll(new Task[] { primero, segundo }, TimeSpan.FromSeconds(40))) throw new Exception("los guardados no terminaron.");
+
+                        if (leyeronAmbos || primero.Result != "GUARDADA" || segundo.Result != "HuellaCambioException")
+                            throw new Exception("leyeron ambos=" + leyeronAmbos + ", primero=" + primero.Result + ", segundo=" + segundo.Result + ".");
+                    }
+                    ExigirEstado(adminCs, nuevo, PlantillaA + "_1", 1, 0);
+                });
+
+                Probar(resultados, "la auditoría nunca contiene la plantilla ni su marca", () =>
+                {
+                    if (Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones a WHERE CONCAT(a.entidad, N'|', a.motivo, N'|', a.detalle) LIKE N'%PLANTILLA[_]SINTETICA%' OR EXISTS (SELECT 1 FROM dbo.Miembros m WHERE m.huella IS NOT NULL AND CHARINDEX(CONVERT(CHAR(64), HASHBYTES('SHA2_256', m.huella), 2), a.detalle) > 0);") != 0)
+                        throw new Exception("la plantilla o su marca aparecieron en dbo.AuditoriaOperaciones.");
                 });
             }
             finally
             {
                 SesionOperador.Cerrar();
-                SesionOperador.CerradorSesionServidor = cerradorPrev;
-                SesionOperador.RenovadorSesionServidor = renovadorPrev;
+                SesionOperador.CerradorSesionServidor = null;
+                SesionOperador.RenovadorSesionServidor = null;
                 NotificadorCambioMiembro.OnMiembroModificado = notificadorPrev;
                 Autorizacion.RestablecerValidadorPorDefecto();
             }
 
             return resultados;
+        }
+
+        /// <summary>Un puesto con su propia sesión de operador. Devuelve GUARDADA, REEMPLAZADA o el nombre de la excepción.</summary>
+        public static string GuardarComo(string adminCs, string runtimeCs, string usuarioRuntime, string usuario, long socio, string plantilla, long version, Action trasLeer)
+        {
+            Operadores_conexion operadores = new Operadores_conexion(adminCs);
+            long idOp = IdOperador(adminCs, usuario);
+            ConfigurarSesion(operadores, idOp, usuario);
+            HuellaMiembro_conexion huellas = Huellas(runtimeCs, usuarioRuntime);
+            huellas.TrasLeerHuellaActual = trasLeer;
+            using (SesionOperador.UsarContextoTemporal(Abrir(operadores, idOp, usuario)))
+            {
+                try { return huellas.Guardar(socio, plantilla, null, version) ? "REEMPLAZADA" : "GUARDADA"; }
+                catch (HuellaCambioException ex) { return ex.GetType().Name; }
+                catch (Exception ex) { return ex.GetType().Name + ": " + ex.Message; }
+            }
+        }
+
+        // Mismo rol de mínimos privilegios que la app (EXECUTE AS USER, sin pool).
+        private static HuellaMiembro_conexion Huellas(string runtimeCs, string usuarioRuntime)
+        {
+            return new HuellaMiembro_conexion(runtimeCs, conn =>
+            {
+                using (SqlCommand cmd = new SqlCommand("EXECUTE AS USER = N'" + usuarioRuntime + "';", conn)) cmd.ExecuteNonQuery();
+            });
+        }
+
+        private static void ConfigurarSesion(Operadores_conexion operadores, long idOp, string usuario)
+        {
+            SesionOperador.CerradorSesionServidor = t => operadores.CerrarSesionServidor(t);
+            SesionOperador.RenovadorSesionServidor = t => operadores.RenovarSesionServidor(t);
+            Autorizacion.ConfigurarValidadorOperador(id => new OperadorResumen(id, usuario, "Recepcion Huella 81", RolOperador.Recepcion, true, false, DateTime.UtcNow));
         }
 
         private static void Probar(List<KeyValuePair<string, string>> resultados, string nombre, Action prueba)
@@ -1443,17 +1539,17 @@ namespace Gym_System.Tests
             resultados.Add(new KeyValuePair<string, string>(nombre, fallo));
         }
 
-        private static OperadorAutenticado Abrir(Operadores_conexion operadores, long idOp)
+        private static OperadorAutenticado Abrir(Operadores_conexion operadores, long idOp, string usuario)
         {
-            byte[] token = operadores.AbrirSesionServidor(Usuario, Hash);
+            byte[] token = operadores.AbrirSesionServidor(usuario, Hash);
             if (token == null || token.Length != 32) throw new Exception("no se abrió la sesión de servidor.");
-            return new OperadorAutenticado(idOp, Usuario, "Recepcion Huella 81", RolOperador.Recepcion, DateTime.UtcNow, false, token);
+            return new OperadorAutenticado(idOp, usuario, "Recepcion Huella 81", RolOperador.Recepcion, DateTime.UtcNow, false, token);
         }
 
-        private static void Exigir<T>(Action accion) where T : Exception
+        private static T Exigir<T>(Action accion) where T : Exception
         {
             try { accion(); }
-            catch (T) { return; }
+            catch (T ex) { return ex; }
             throw new Exception("se esperaba " + typeof(T).Name + ".");
         }
 
@@ -1465,6 +1561,18 @@ namespace Gym_System.Tests
             if (igual != 1 || reg != registros || rem != reemplazos)
                 throw new Exception("huella esperada=" + (igual == 1) + ", registros auditados=" + reg + "/" + registros + ", reemplazos auditados=" + rem + "/" + reemplazos + ".");
         }
+
+        private static void ExigirSalto(string cs, string caso, long esperado, string sql)
+        {
+            long antes = Version(cs);
+            NoQuery(cs, sql);
+            long salto = Version(cs) - antes;
+            if (salto != esperado) throw new Exception(caso + ": la versión avanzó " + salto + " (esperado " + esperado + ").");
+        }
+
+        private static long Version(string cs) { return Escalar(cs, "SELECT Version FROM dbo.VersionHuellas WHERE id = 1;"); }
+
+        private static long IdOperador(string cs, string usuario) { return Escalar(cs, "SELECT id FROM dbo.Operadores WHERE usuario = N'" + usuario + "';"); }
 
         private static long NuevoSocio(string cs, string nombre)
         {
@@ -1520,6 +1628,8 @@ namespace Gym_System.Tests
         if (Test-Path -LiteralPath $tempDll) {
             $bytes = [System.IO.File]::ReadAllBytes($tempDll)
             $compiledAssembly = [System.Reflection.Assembly]::Load($bytes)
+            # Segunda copia con sus propios estáticos (sesión de operador): hace de otro puesto en la sección 5.
+            $otroPuestoAssembly = [System.Reflection.Assembly]::Load($bytes)
             Assert-Check "Compilación en fresco de Gym_System.Core completo + Seguridad" $true "Compilado con $cscExe"
         } else {
             Assert-Check "Compilación en fresco de Gym_System.Core completo + Seguridad" $false "Error de compilación: $($compileOut -join '; ')"
@@ -2133,14 +2243,27 @@ if (-not [string]::IsNullOrWhiteSpace($SqlServerInstance) -and $null -ne $compil
         Invoke-LotesSql $admin81.ConnectionString $esquema81
         # La 008 aporta dbo.usp_SesionOperador_VerificarVigente: sin ella no se revalida la sesión dentro de la transacción.
         Invoke-LotesSql $admin81.ConnectionString (Get-Content -LiteralPath (Join-Path $RepoRoot "database\migrations\008_sesiones_autorizacion_transaccional.sql") -Raw -Encoding UTF8)
+        # La 011 sobre la instalación limpia, dos veces: idempotente y sin perder la versión en curso.
+        Invoke-LotesSql $admin81.ConnectionString "UPDATE dbo.VersionHuellas SET Version = 41 WHERE id = 1;"
+        $mig011 = Get-Content -LiteralPath (Join-Path $RepoRoot "database\migrations\011_version_huellas.sql") -Raw -Encoding UTF8
+        Invoke-LotesSql $admin81.ConnectionString $mig011
+        Invoke-LotesSql $admin81.ConnectionString $mig011
+        $conn81 = New-Object System.Data.SqlClient.SqlConnection($admin81.ConnectionString)
+        $conn81.Open()
+        try {
+            $cmd81 = $conn81.CreateCommand()
+            $cmd81.CommandText = "SELECT CASE WHEN (SELECT COUNT(*) FROM dbo.VersionHuellas) = 1 AND (SELECT Version FROM dbo.VersionHuellas) = 41 AND EXISTS (SELECT 1 FROM sys.triggers WHERE name = N'TR_Miembros_VersionHuellas' AND parent_id = OBJECT_ID(N'dbo.Miembros') AND is_disabled = 0) THEN 1 ELSE 0 END;"
+            Assert-Check "SQL huella (#81) - la migración 011 es idempotente y conserva la versión" ([int]$cmd81.ExecuteScalar() -eq 1) "Aplicada dos veces sobre SistemaGimnasio.sql"
+        } finally { $conn81.Dispose() }
         Invoke-LotesSql $admin81.ConnectionString (Get-Content -LiteralPath $leastPrivPath -Raw -Encoding UTF8).Replace('$(AppSqlUser)', $login81)
 
         $resultados81 = $compiledAssembly.GetType("Gym_System.Tests.HuellaSocioSqlTest").GetMethod("Ejecutar").Invoke($null, @(
-            $admin81.ConnectionString, $runtime81.ConnectionString, $login81))
+            $admin81.ConnectionString, $runtime81.ConnectionString, $login81,
+            $otroPuestoAssembly.GetType("Gym_System.Tests.HuellaSocioSqlTest").GetMethod("GuardarComo")))
         foreach ($r in $resultados81) {
             Assert-Check "SQL huella (#81) - $($r.Key)" ($null -eq $r.Value) $(if ($null -eq $r.Value) { "OK" } else { $r.Value })
         }
-        Assert-Check "SQL huella (#81) - se ejecutaron los 8 escenarios" ($resultados81.Count -eq 8) "$($resultados81.Count) escenarios"
+        Assert-Check "SQL huella (#81) - se ejecutaron los 11 escenarios" ($resultados81.Count -eq 11) "$($resultados81.Count) escenarios"
     } catch {
         $inner = $_.Exception
         while ($null -ne $inner.InnerException) { $inner = $inner.InnerException }

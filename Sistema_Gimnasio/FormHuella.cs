@@ -16,8 +16,9 @@ namespace Sistema_Gimnasio
     public sealed class FormHuella : Form
     {
         private readonly long _idMiembro;
-        private readonly Func<long, string, bool, bool> _guardar;
-        private bool _reemplazoConfirmado;
+        private readonly HuellaMiembro_conexion _huellas = new HuellaMiembro_conexion();
+        // Huella que el operador confirmó reemplazar; null si confirmó que el socio no tenía.
+        private string _marcaConfirmada;
         private bool _guardandoEnCurso;
         private frmDBEnrollment _captura;
 
@@ -28,34 +29,29 @@ namespace Sistema_Gimnasio
         private readonly Button RecapturarBut = DisenoMiembro.Boton("Repetir captura");
         private readonly Panel panelEstadoGuardado;
 
-        /// <summary>Pregunta si se reemplaza la huella que otro puesto registró durante la captura (seam de pruebas).</summary>
+        /// <summary>Vuelve a preguntar cuando la huella del socio cambió durante la captura (seam de pruebas).</summary>
         internal Func<bool> PreguntarReemplazo { get; set; }
 
         /// <summary>Convierte la captura en el XML que se guarda (seam de pruebas: el SDK necesita el runtime nativo del lector).</summary>
         internal Func<Fmd, string> SerializarPlantilla { get; set; } = Fmd.SerializeXml;
 
-        /// <param name="reemplazoConfirmado">true si el operador ya confirmó que se reemplaza la huella anterior.</param>
-        public FormHuella(long idMiembro, string nombreSocio, bool reemplazoConfirmado)
-            : this(idMiembro, nombreSocio, reemplazoConfirmado,
-                (id, plantilla, reemplazar) => new HuellaMiembro_conexion().Guardar(id, plantilla, reemplazar))
-        {
-        }
-
-        internal FormHuella(long idMiembro, string nombreSocio, bool reemplazoConfirmado, Func<long, string, bool, bool> guardar)
+        /// <param name="marcaConfirmada">
+        /// Marca (<see cref="HuellaMiembro_conexion.ObtenerMarca"/>) de la huella que el operador confirmó reemplazar; null si no tenía.
+        /// </param>
+        public FormHuella(long idMiembro, string nombreSocio, string marcaConfirmada)
         {
             _idMiembro = idMiembro;
-            _reemplazoConfirmado = reemplazoConfirmado;
-            _guardar = guardar ?? throw new ArgumentNullException(nameof(guardar));
+            _marcaConfirmada = marcaConfirmada;
             PreguntarReemplazo = () => MessageBox.Show(
                 this,
-                "Este socio ya tiene una huella: se registró mientras capturabas. ¿Quieres reemplazarla por la que acabas de capturar?",
-                "Reemplazar huella",
+                "La huella de este socio cambió en otro puesto mientras capturabas. ¿Quieres guardar de todos modos la que acabas de capturar?",
+                "La huella cambió",
                 MessageBoxButtons.YesNo,
                 MessageBoxIcon.Warning,
                 MessageBoxDefaultButton.Button2) == DialogResult.Yes;
 
             SuspendLayout();
-            var raiz = DisenoMiembro.Ventana(this, reemplazoConfirmado ? "Reemplazar huella" : "Registrar huella",
+            var raiz = DisenoMiembro.Ventana(this, marcaConfirmada != null ? "Reemplazar huella" : "Registrar huella",
                 DisenoMiembro.Etiqueta("Miembro #" + idMiembro, 10, true));
             var cancelar = DisenoMiembro.Boton("Cancelar");
             cancelar.DialogResult = DialogResult.Cancel;
@@ -118,20 +114,24 @@ namespace Sistema_Gimnasio
             try
             {
                 string plantillaXml = SerializarPlantilla(plantilla);
-                try
+                while (true)
                 {
-                    _guardar(_idMiembro, plantillaXml, _reemplazoConfirmado);
-                }
-                catch (HuellaYaRegistradaException)
-                {
-                    if (!PreguntarReemplazo())
+                    try
                     {
-                        MostrarEstado("No se guardó: el socio conserva la huella que ya tenía.", false);
-                        return;
+                        GuardadoHuella.Guardar(plantilla, _idMiembro, version => _huellas.Guardar(_idMiembro, plantillaXml, _marcaConfirmada, version));
+                        break;
                     }
+                    catch (HuellaCambioException ex)
+                    {
+                        // Lo confirmado ya no es lo que hay: se pregunta otra vez, y de nuevo si vuelve a cambiar.
+                        if (!PreguntarReemplazo())
+                        {
+                            MostrarEstado("No se guardó: el socio queda con la huella que se registró en el otro puesto.", false);
+                            return;
+                        }
 
-                    _reemplazoConfirmado = true;
-                    _guardar(_idMiembro, plantillaXml, true);
+                        _marcaConfirmada = ex.MarcaActual;
+                    }
                 }
 
                 // El siguiente intento de acceso ya compara contra la huella nueva.
@@ -139,8 +139,9 @@ namespace Sistema_Gimnasio
                 DialogResult = DialogResult.OK;
                 Close();
             }
-            catch (AutorizacionException ex)
+            catch (Exception ex) when (ex is AutorizacionException || ex is HuellaDuplicadaException || ex is EsquemaIncompletoException)
             {
+                // Reintentar con la misma captura no cambiaría nada.
                 MostrarEstado(ex.Message, false);
             }
             catch (Exception ex)

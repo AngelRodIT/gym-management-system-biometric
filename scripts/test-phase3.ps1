@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string]$RepoRoot
 )
@@ -359,6 +359,215 @@ if (-not $cscExe) {
         (Join-Path $RepoRoot "BiometricApp\BiometricApp\BiometricApp\frmDBEnrollment.Designer.cs")
     )
 
+    # Huellas entre puestos, huella repetida e intento de captura (#81): se compila junto a los controles para usar sus seams.
+    $huellasHarnessCode = @'
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+using System.Threading;
+using System.Threading.Tasks;
+using BiometricApp;
+using DPUruNet;
+
+namespace BiometricApp.Tests
+{
+    public static class HuellasPuestosTest
+    {
+        /// <summary>Devuelve nombre de la prueba -> null si pasó, o el motivo del fallo.</summary>
+        public static List<KeyValuePair<string, string>> Ejecutar()
+        {
+            List<KeyValuePair<string, string>> resultados = new List<KeyValuePair<string, string>>();
+            try
+            {
+                Probar(resultados, "un reemplazo hecho en otro puesto deja de admitir el dedo retirado sin invalidar la caché local", () =>
+                {
+                    long version = 7;
+                    BiometricRecord[] registros = { Registro(1, 10) };
+                    Preparar(() => version, () => registros);
+                    Exigir(Id(10) == 1, "no identificó el dedo vigente");
+                    long consultas = BiometricCache.TotalConsultasBd;
+                    Exigir(Id(10) == 1 && BiometricCache.TotalConsultasBd == consultas, "sin cambios recargó las plantillas");
+
+                    // Otro puesto reemplaza la huella: aquí solo cambia lo que responde la base.
+                    registros = new[] { Registro(1, 20) };
+                    version = 8;
+                    Exigir(Id(10) == null, "siguió admitiendo el dedo retirado");
+                    Exigir(Id(20) == 1, "no reconoció el dedo nuevo");
+                });
+
+                Probar(resultados, "si no se puede consultar la versión, no identifica con huellas que pueden estar retiradas", () =>
+                {
+                    bool caida = false;
+                    Preparar(() => { if (caida) throw new InvalidOperationException("SQL caído"); return 1; }, () => new[] { Registro(1, 10) });
+                    Exigir(Id(10) == 1, "no identificó");
+                    caida = true;
+                    BiometricMatchResult r = BiometricCache.Identificar(Dedo(10));
+                    Exigir(!r.Exitoso && r.DatosNoDisponibles, "admitió sin poder comprobar la vigencia");
+                });
+
+                Probar(resultados, "una base sin versión (sin migración 011) recarga en cada lectura en vez de confiar en la caché", () =>
+                {
+                    BiometricRecord[] registros = { Registro(1, 10) };
+                    Preparar(() => null, () => registros);
+                    Exigir(Id(10) == 1, "no identificó");
+                    registros = new BiometricRecord[0];
+                    Exigir(Id(10) == null, "siguió admitiendo una huella eliminada");
+                });
+
+                Probar(resultados, "una huella nueva que ya es de otro socio se detecta con el comparador del lector; la propia no cuenta", () =>
+                {
+                    long version = 3;
+                    BiometricRecord[] registros = { Registro(1, 10), Registro(2, 20) };
+                    Preparar(() => version, () => registros);
+                    Exigir(BiometricCache.ComprobarHuellaNueva(Dedo(10), 2).Duplicada, "no detectó que el dedo es del socio 1");
+                    Exigir(BiometricCache.ComprobarHuellaNueva(Dedo(10), null).Duplicada, "no lo detectó en un alta");
+                    Exigir(!BiometricCache.ComprobarHuellaNueva(Dedo(20), 2).Duplicada, "rechazó volver a registrar el propio dedo");
+                    ComprobacionHuella libre = BiometricCache.ComprobarHuellaNueva(Dedo(30), 2);
+                    Exigir(!libre.Duplicada && !libre.DatosNoDisponibles && libre.VersionHuellas == 3, "un dedo libre no quedó comprobado con la versión 3");
+
+                    // Otro puesto registra ese dedo a un tercero: la siguiente comprobación ya lo ve.
+                    registros = new[] { Registro(1, 10), Registro(2, 20), Registro(3, 30) };
+                    version = 4;
+                    Exigir(BiometricCache.ComprobarHuellaNueva(Dedo(30), 2).Duplicada, "comparó contra huellas anteriores");
+                });
+
+                Probar(resultados, "si no se pueden consultar las huellas vigentes, la comprobación no da la nueva por buena", () =>
+                {
+                    Preparar(() => 1, () => { throw new InvalidOperationException("SQL caído"); });
+                    ComprobacionHuella r = BiometricCache.ComprobarHuellaNueva(Dedo(30), 2);
+                    Exigir(r.DatosNoDisponibles && !r.VersionHuellas.HasValue, "dio la huella por comprobada");
+                });
+
+                Probar(resultados, "repetir la captura mientras se procesa la cuarta lectura descarta la plantilla anterior", () => RepetirDurante(m => m.IniciarEnrolamiento(), FingerprintManager.Modo.Enrolamiento));
+                Probar(resultados, "detener la captura mientras se procesa la cuarta lectura no publica la plantilla", () => RepetirDurante(m => m.Detener(), FingerprintManager.Modo.Ninguno));
+            }
+            finally
+            {
+                BiometricCache.SeamVersionHuellas = null;
+                BiometricCache.SeamCargadorDatos = null;
+                BiometricCache.SeamComparador = null;
+                BiometricCache.Limpiar();
+                FingerprintManager.ResetearParaPruebas();
+            }
+
+            return resultados;
+        }
+
+        // La cuarta lectura queda procesándose en el hilo del lector mientras otro hilo (la interfaz) ejecuta la acción.
+        private static void RepetirDurante(Action<FingerprintManager> accion, FingerprintManager.Modo modoEsperado)
+        {
+            FingerprintManager lector = LectorAbierto();
+            List<Fmd> publicadas = new List<Fmd>();
+            lector.EnrolamientoCompleto += (s, plantilla) => publicadas.Add(plantilla);
+            Fmd vieja = Dedo(1), nueva = Dedo(2);
+            using (ManualResetEventSlim procesando = new ManualResetEventSlim())
+            using (ManualResetEventSlim continuar = new ManualResetEventSlim())
+            {
+                lector.SeamCrearPlantilla = capturas => { procesando.Set(); continuar.Wait(10000); return vieja; };
+                lector.IniciarEnrolamiento();
+                Task lecturas = Task.Run(() => Capturar(lector, 4));
+                Exigir(procesando.Wait(10000), "no llegó a la cuarta lectura");
+                Task repetir = Task.Run(() => accion(lector));
+                Exigir(repetir.Wait(5000), "la interfaz quedó bloqueada mientras el lector procesaba");
+                continuar.Set();
+                Exigir(lecturas.Wait(10000), "la lectura no terminó");
+            }
+
+            Exigir(publicadas.Count == 0, "publicó la plantilla descartada");
+            Exigir(lector.ModoActual == modoEsperado, "el lector quedó en modo " + lector.ModoActual);
+
+            // El intento nuevo empieza de cero y termina con su propia plantilla.
+            lector.SeamCrearPlantilla = capturas => capturas.Count() == 4 ? nueva : null;
+            lector.IniciarEnrolamiento();
+            Capturar(lector, 3);
+            Exigir(publicadas.Count == 0, "contó lecturas del intento anterior");
+            Capturar(lector, 1);
+            Exigir(publicadas.Count == 1 && ReferenceEquals(publicadas[0], nueva), "el intento nuevo no publicó su plantilla");
+        }
+
+        internal static FingerprintManager LectorAbierto()
+        {
+            FingerprintManager.ResetearParaPruebas();
+            FingerprintManager lector = FingerprintManager.Instance;
+            typeof(FingerprintManager).GetField("_isOpen", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(lector, true);
+            return lector;
+        }
+
+        internal static void Capturar(FingerprintManager lector, int veces)
+        {
+            for (int i = 0; i < veces; i++) lector.SimularHuellaCapturada(Dedo(99));
+        }
+
+        // El comparador simulado da por iguales dos plantillas con el mismo primer byte.
+        private static void Preparar(Func<long?> version, Func<BiometricRecord[]> registros)
+        {
+            BiometricCache.Limpiar();
+            BiometricCache.SeamVersionHuellas = version;
+            BiometricCache.SeamCargadorDatos = () => registros();
+            BiometricCache.SeamComparador = (a, b) => new CompareResult(Constants.ResultCode.DP_SUCCESS, a.Bytes[0] == b.Bytes[0] ? 0 : int.MaxValue);
+        }
+
+        private static long? Id(byte dedo)
+        {
+            BiometricMatchResult r = BiometricCache.Identificar(Dedo(dedo));
+            return r != null && r.Exitoso ? r.IdMiembro : (long?)null;
+        }
+
+        internal static Fmd Dedo(byte dedo) { return BiometricCache.CrearFmdMock(new byte[] { dedo, 0, 0 }); }
+
+        private static BiometricRecord Registro(long id, byte dedo) { return new BiometricRecord(id, "Socio " + id, "Plan", DateTime.Today, Dedo(dedo)); }
+
+        internal static void Exigir(bool condicion, string fallo) { if (!condicion) throw new Exception(fallo + "."); }
+
+        internal static void Probar(List<KeyValuePair<string, string>> resultados, string nombre, Action prueba)
+        {
+            string fallo = null;
+            try { prueba(); }
+            catch (Exception ex) { fallo = ex.GetBaseException().GetType().Name + ": " + ex.GetBaseException().Message; }
+            resultados.Add(new KeyValuePair<string, string>(nombre, fallo));
+        }
+    }
+
+    // El control de captura real (sin ventana): lo que FormAgregar y FormHuella leen al guardar.
+    public static class CapturaRepetidaTest
+    {
+        public static List<KeyValuePair<string, string>> Ejecutar()
+        {
+            List<KeyValuePair<string, string>> resultados = new List<KeyValuePair<string, string>>();
+            HuellasPuestosTest.Probar(resultados, "«Repetir captura» durante la cuarta lectura no deja en el formulario la plantilla descartada", () =>
+            {
+                FingerprintManager lector = HuellasPuestosTest.LectorAbierto();
+                using (frmDBEnrollment captura = new frmDBEnrollment())
+                using (ManualResetEventSlim procesando = new ManualResetEventSlim())
+                using (ManualResetEventSlim continuar = new ManualResetEventSlim())
+                {
+                    Fmd vieja = HuellasPuestosTest.Dedo(1), nueva = HuellasPuestosTest.Dedo(2);
+                    lector.SeamCrearPlantilla = c => { procesando.Set(); continuar.Wait(10000); return vieja; };
+                    typeof(frmDBEnrollment).GetMethod("frmDBEnrollment_Load", BindingFlags.Instance | BindingFlags.NonPublic).Invoke(captura, new object[] { captura, EventArgs.Empty });
+                    Task lecturas = Task.Run(() => HuellasPuestosTest.Capturar(lector, 4));
+                    HuellasPuestosTest.Exigir(procesando.Wait(10000), "no llegó a la cuarta lectura");
+                    captura.ReiniciarEnrolamiento();
+                    continuar.Set();
+                    HuellasPuestosTest.Exigir(lecturas.Wait(10000), "la lectura no terminó");
+                    HuellasPuestosTest.Exigir(captura.TemplateHuellaFinal == null, "quedó la plantilla descartada lista para guardar");
+
+                    lector.SeamCrearPlantilla = c => nueva;
+                    HuellasPuestosTest.Capturar(lector, 4);
+                    HuellasPuestosTest.Exigir(ReferenceEquals(captura.TemplateHuellaFinal, nueva), "el intento nuevo no dejó su plantilla");
+                    captura.ReiniciarEnrolamiento();
+                    HuellasPuestosTest.Exigir(captura.TemplateHuellaFinal == null, "repetir tras completar conservó la plantilla");
+                }
+            });
+            FingerprintManager.ResetearParaPruebas();
+            return resultados;
+        }
+    }
+}
+'@
+    $huellasHarnessPath = [System.IO.Path]::ChangeExtension($tempDll, ".HuellasPuestosTest.cs")
+    [System.IO.File]::WriteAllText($huellasHarnessPath, $huellasHarnessCode, (New-Object System.Text.UTF8Encoding($false)))
+
     $compileArgs = @(
         "/nologo",
         "/target:library",
@@ -370,9 +579,10 @@ if (-not $cscExe) {
         "/reference:System.Configuration.dll",
         "/reference:System.Drawing.dll",
         "/reference:System.Windows.Forms.dll"
-    ) + $sourceFiles
+    ) + $sourceFiles + @($huellasHarnessPath)
 
     $compileOutput = & $cscExe $compileArgs 2>&1
+    Remove-Item -LiteralPath $huellasHarnessPath -Force -ErrorAction SilentlyContinue
     $compileSucceeded = (Test-Path -LiteralPath $tempDll)
 
     Assert-Check "Fresh Roslyn in-memory compilation (no stale DLL fallback)" $compileSucceeded `
@@ -921,6 +1131,14 @@ if (-not $cscExe) {
             Assert-Check "Delegate disposes bitmap within critical section if control is disposed and avoids assignment" $lateDisposedSeamPassed `
                 $(if ($lateDisposedSeamPassed) { "Verified: Delegate safely detected disposed control in critical section, disposed bitmap immediately, and prevented assignment" } else { "Disposed critical section check failed: disposedInSeam=$script:disposedInSeam, bmp4Disposed=$bmp4Disposed" })
 
+
+            # --- Huellas entre puestos, huella repetida e intento de captura (#81) ---
+            $huellasResultados = @($bioAsm.GetType('BiometricApp.Tests.HuellasPuestosTest').GetMethod('Ejecutar').Invoke($null, @())) +
+                @($bioAsm.GetType('BiometricApp.Tests.CapturaRepetidaTest').GetMethod('Ejecutar').Invoke($null, @()))
+            foreach ($r in $huellasResultados) {
+                Assert-Check "Huellas (#81): $($r.Key)" ($null -eq $r.Value) $(if ($null -eq $r.Value) { "OK" } else { $r.Value })
+            }
+            Assert-Check "Huellas (#81): se ejecutaron los 8 escenarios" ($huellasResultados.Count -eq 8) "$($huellasResultados.Count) escenarios"
 
             # Clean up cache state
             $limpiarMethod.Invoke($null, @())
