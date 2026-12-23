@@ -2131,6 +2131,8 @@ if (-not [string]::IsNullOrWhiteSpace($SqlServerInstance) -and $null -ne $compil
         $esquema81 = [regex]::Replace($esquema81, '(?is)IF\s+DB_ID\s*\(\s*''SistemaGimnasio''\s*\)\s*IS\s*NULL\s*BEGIN\s*CREATE\s+DATABASE\s+SistemaGimnasio;\s*END', '')
         $esquema81 = [regex]::Replace($esquema81, '(?im)^\s*USE\s+SistemaGimnasio\s*;', "USE [$db81];")
         Invoke-LotesSql $admin81.ConnectionString $esquema81
+        # La 008 aporta dbo.usp_SesionOperador_VerificarVigente: sin ella no se revalida la sesión dentro de la transacción.
+        Invoke-LotesSql $admin81.ConnectionString (Get-Content -LiteralPath (Join-Path $RepoRoot "database\migrations\008_sesiones_autorizacion_transaccional.sql") -Raw -Encoding UTF8)
         Invoke-LotesSql $admin81.ConnectionString (Get-Content -LiteralPath $leastPrivPath -Raw -Encoding UTF8).Replace('$(AppSqlUser)', $login81)
 
         $resultados81 = $compiledAssembly.GetType("Gym_System.Tests.HuellaSocioSqlTest").GetMethod("Ejecutar").Invoke($null, @(

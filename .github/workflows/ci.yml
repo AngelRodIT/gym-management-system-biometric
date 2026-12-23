@@ -78,26 +78,6 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Ensayo de instalación, actualización y reversión (SQL LocalDB)
-        id: test_paquete
-        run: |
-          $sqllocaldb = $null
-          $cmdLocalDb = Get-Command sqllocaldb.exe -ErrorAction SilentlyContinue
-          if ($null -ne $cmdLocalDb) {
-            $sqllocaldb = $cmdLocalDb.Source
-          } else {
-            $foundLocalDb = Get-ChildItem -Path "C:\Program Files\Microsoft SQL Server\*\Tools\Binn\SqlLocalDB.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
-            if ($null -ne $foundLocalDb) { $sqllocaldb = $foundLocalDb.FullName }
-          }
-          if ($null -eq $sqllocaldb) {
-            Write-Error "SqlLocalDB.exe no encontrado en windows-latest; no se pudo ejecutar el ensayo SQL."
-            exit 1
-          }
-          $sqlcmd = Get-Command sqlcmd.exe -ErrorAction SilentlyContinue
-          if ($null -ne $sqlcmd) { Write-Host "sqlcmd: $($sqlcmd.Source)"; & $sqlcmd.Source -? | Select-Object -First 2 }
-          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-paquete.ps1 -PackagePath $env:PACKAGE_ZIP -RequireSql
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
       - name: Ficha superpuesta de Miembros sobre la aplicación compilada (Issues #56 y #81, SQL LocalDB)
         id: test_miembros_ficha
         run: |
@@ -121,6 +101,26 @@ jobs:
           name: ficha-miembros-capturas
           path: ${{ runner.temp }}/ficha-miembros
           if-no-files-found: warn
+
+      - name: Ensayo de instalación, actualización y reversión (SQL LocalDB)
+        id: test_paquete
+        run: |
+          $sqllocaldb = $null
+          $cmdLocalDb = Get-Command sqllocaldb.exe -ErrorAction SilentlyContinue
+          if ($null -ne $cmdLocalDb) {
+            $sqllocaldb = $cmdLocalDb.Source
+          } else {
+            $foundLocalDb = Get-ChildItem -Path "C:\Program Files\Microsoft SQL Server\*\Tools\Binn\SqlLocalDB.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+            if ($null -ne $foundLocalDb) { $sqllocaldb = $foundLocalDb.FullName }
+          }
+          if ($null -eq $sqllocaldb) {
+            Write-Error "SqlLocalDB.exe no encontrado en windows-latest; no se pudo ejecutar el ensayo SQL."
+            exit 1
+          }
+          $sqlcmd = Get-Command sqlcmd.exe -ErrorAction SilentlyContinue
+          if ($null -ne $sqlcmd) { Write-Host "sqlcmd: $($sqlcmd.Source)"; & $sqlcmd.Source -? | Select-Object -First 2 }
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-paquete.ps1 -PackagePath $env:PACKAGE_ZIP -RequireSql
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Registrar resumen del paquete
         if: always()
