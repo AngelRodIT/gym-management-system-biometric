@@ -249,7 +249,7 @@
              Se cierra con la X o Esc; desde la tabla, Enter lleva el foco a la ficha. -->
         <Border x:Name="fichaPanel" Width="400" HorizontalAlignment="Right" Margin="0,0,10,16" Padding="16,14,6,14"
                 Style="{StaticResource FloatPanel}" Visibility="Collapsed"
-                KeyboardNavigation.TabNavigation="Local" AutomationProperties.Name="Ficha del miembro">
+                KeyboardNavigation.TabNavigation="Local">
             <DockPanel>
                 <Grid DockPanel.Dock="Top" Margin="4,0,14,0">
                     <TextBlock Style="{StaticResource SectionLabel}" VerticalAlignment="Center">

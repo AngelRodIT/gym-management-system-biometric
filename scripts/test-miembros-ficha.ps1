@@ -442,7 +442,7 @@ INSERT INTO dbo.Miembros (nombre, telefono, direccion, edad, estado, fechaRegist
 (N'Nicolás Martínez', N'55 1234 5678', N'Morelos 77', 34, N'Activo', '2025-06-21', DATEADD(DAY, -10, @hoy), DATEADD(DAY, 20, @hoy), @p, NULL),
 (N'Daniela Uribe', N'55 4455 6677', N'Hidalgo 5', 31, N'Inactivo', '2025-01-08', DATEADD(DAY, -45, @hoy), DATEADD(DAY, -15, @hoy), @p, N'HUELLA_SINTETICA'),
 (N'Irene Valdés', NULL, NULL, NULL, N'Activo', '2026-01-02', NULL, NULL, NULL, NULL),
-(N'Maximiliano Alejandro Fernández de la Garza y Montemayor', N'+52 55 1100 2299 ext 4', N'Privada de los Cedros Poniente 1450, Interior 12-B, Colonia Lomas de San Ángel Inn', 41, N'Activo', '2026-01-03', DATEADD(DAY, -5, @hoy), DATEADD(DAY, 25, @hoy), @p, NULL);
+(N'Maximiliano Alejandro Fernández de la Garza y Montemayor', N'+52 55 1100 2299 x44', N'Privada de los Cedros Poniente 1450, Interior 12-B, Colonia Lomas de San Ángel Inn', 41, N'Activo', '2026-01-03', DATEADD(DAY, -5, @hoy), DATEADD(DAY, 25, @hoy), @p, NULL);
 "@
 
     $configPath = Join-Path $tempDir "PruebaFicha.ui.config"
