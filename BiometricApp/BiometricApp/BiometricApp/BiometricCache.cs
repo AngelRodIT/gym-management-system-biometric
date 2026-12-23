@@ -88,7 +88,7 @@ namespace BiometricApp
         /// <summary>Coincide con la huella de otro socio (no se indica cuál).</summary>
         public bool Duplicada { get; internal set; }
 
-        /// <summary>No se pudieron consultar las huellas vigentes: no se sabe si está repetida y no debe guardarse.</summary>
+        /// <summary>No se pudieron consultar todas las huellas vigentes o comparar con alguna: no se sabe si está repetida y no debe guardarse.</summary>
         public bool DatosNoDisponibles { get; internal set; }
 
         public string MensajeError { get; internal set; }
@@ -343,12 +343,19 @@ namespace BiometricApp
         /// </summary>
         public static void CargarPlantillas(bool forzarRecarga = false)
         {
+            CargarPlantillasInterno(forzarRecarga);
+        }
+
+        // true solo si ESTA llamada consultó y publicó las huellas. false si ya estaban cargadas, si las cargó otro hilo mientras
+        // se esperaba (pueden ser anteriores a esta llamada) o si no se pudo.
+        private static bool CargarPlantillasInterno(bool forzarRecarga)
+        {
             // Verificación rápida bajo _syncLock
             lock (_syncLock)
             {
                 if (!forzarRecarga && !_necesitaRecarga && _estaCargada)
                 {
-                    return;
+                    return false;
                 }
             }
 
@@ -365,13 +372,13 @@ namespace BiometricApp
                     {
                         if (!forzarRecarga && !_necesitaRecarga && _estaCargada)
                         {
-                            return;
+                            return false;
                         }
 
                         // Si estamos en cooldown por fallo previo y no es un seam de prueba, abortar sin consultar SQL
                         if (EnCooldown && SeamCargadorDatos == null)
                         {
-                            return;
+                            return false;
                         }
 
                         versionCapturada = _version;
@@ -427,7 +434,7 @@ namespace BiometricApp
                             RegistrarFalloCarga(detalleError);
                             _necesitaRecarga = true;
                             _estaCargada = false;
-                            return;
+                            return false;
                         }
 
                         // Publicar ÚNICAMENTE si la versión capturada coincide exactamente
@@ -438,7 +445,7 @@ namespace BiometricApp
                             _necesitaRecarga = false;
                             _estaCargada = true;
                             _ultimoErrorCarga = null;
-                            return;
+                            return true;
                         }
                         else
                         {
@@ -452,6 +459,8 @@ namespace BiometricApp
                     }
                 }
             }
+
+            return false;
         }
 
         private sealed class PlantillasBd
@@ -495,6 +504,12 @@ namespace BiometricApp
             return connStr;
         }
 
+        /// <summary>
+        /// Espera máxima al conectar y al consultar la versión. Hay alguien con el dedo en el lector: si la base no responde pronto se
+        /// muestra «datos no disponibles» en vez de esperar los 30 s habituales.
+        /// </summary>
+        private const int EsperaVersionSegundos = 3;
+
         // null = la base no tiene la migración 011 (error 208): sin versión no se puede saber si la caché sigue vigente.
         private static long? LeerVersionHuellas(SqlConnection conn)
         {
@@ -502,6 +517,7 @@ namespace BiometricApp
             {
                 using (SqlCommand cmd = new SqlCommand("SELECT Version FROM dbo.VersionHuellas WHERE id = 1;", conn))
                 {
+                    cmd.CommandTimeout = EsperaVersionSegundos;
                     object valor = cmd.ExecuteScalar();
                     return valor == null || valor == DBNull.Value ? (long?)null : Convert.ToInt64(valor);
                 }
@@ -535,7 +551,8 @@ namespace BiometricApp
                     return;
                 }
 
-                using (SqlConnection conn = new SqlConnection(connStr))
+                SqlConnectionStringBuilder rapida = new SqlConnectionStringBuilder(connStr) { ConnectTimeout = EsperaVersionSegundos };
+                using (SqlConnection conn = new SqlConnection(rapida.ConnectionString))
                 {
                     conn.Open();
                     actual = LeerVersionHuellas(conn);
@@ -586,27 +603,29 @@ namespace BiometricApp
                         if (string.IsNullOrWhiteSpace(huellaXml))
                             continue;
 
+                        int idxId = reader.GetOrdinal("Id");
+                        int idxNombre = reader.GetOrdinal("Nombre");
+                        int idxMembresia = reader.GetOrdinal("Membresia");
+                        int idxFechaFin = reader.GetOrdinal("FechaFin");
+
+                        long id = reader.GetInt64(idxId);
+                        string nombre = reader.IsDBNull(idxNombre) ? string.Empty : reader.GetString(idxNombre);
+                        string membresia = reader.IsDBNull(idxMembresia) ? "Sin membresía" : reader.GetString(idxMembresia);
+                        DateTime fechaFin = reader.IsDBNull(idxFechaFin) ? DateTime.MinValue : reader.GetDateTime(idxFechaFin);
+
+                        Fmd fmd = null;
                         try
                         {
-                            Fmd fmd = SeamDeserializador != null ? SeamDeserializador(huellaXml) : Fmd.DeserializeXml(huellaXml);
+                            fmd = SeamDeserializador != null ? SeamDeserializador(huellaXml) : Fmd.DeserializeXml(huellaXml);
                             Interlocked.Increment(ref _totalDeserializacionesXml);
-
-                            int idxId = reader.GetOrdinal("Id");
-                            int idxNombre = reader.GetOrdinal("Nombre");
-                            int idxMembresia = reader.GetOrdinal("Membresia");
-                            int idxFechaFin = reader.GetOrdinal("FechaFin");
-
-                            long id = reader.GetInt64(idxId);
-                            string nombre = reader.IsDBNull(idxNombre) ? string.Empty : reader.GetString(idxNombre);
-                            string membresia = reader.IsDBNull(idxMembresia) ? "Sin membresía" : reader.GetString(idxMembresia);
-                            DateTime fechaFin = reader.IsDBNull(idxFechaFin) ? DateTime.MinValue : reader.GetDateTime(idxFechaFin);
-
-                            nuevaLista.Add(new BiometricRecord(id, nombre, membresia, fechaFin, fmd));
                         }
                         catch (Exception exXml)
                         {
+                            // Se conserva sin plantilla: no identifica a nadie, pero ComprobarHuellaNueva sabe que no pudo compararla.
                             System.Diagnostics.Debug.WriteLine("Error al deserializar huella XML del miembro: " + exXml.Message);
                         }
+
+                        nuevaLista.Add(new BiometricRecord(id, nombre, membresia, fechaFin, fmd));
                     }
                 }
             }
@@ -614,11 +633,35 @@ namespace BiometricApp
             return resultado;
         }
 
-        // Deja la caché cargada y vigente. Devuelve null, o el motivo por el que no se pudo.
+        // Deja la caché cargada y vigente AL MENOS desde que empezó esta llamada. Devuelve null, o el motivo por el que no se pudo.
         private static string AsegurarHuellasVigentes()
         {
-            if (_estaCargada && !_necesitaRecarga && _cachedRecords != null)
+            for (int intento = 0; intento < 3; intento++)
             {
+                if (!CacheUtilizable)
+                {
+                    if (EnCooldown)
+                    {
+                        return "Base de datos en cooldown tras error: " + (UltimoErrorCarga ?? "Conexión rechazada");
+                    }
+
+                    if (CargarPlantillasInterno(false))
+                    {
+                        return null;
+                    }
+
+                    if (EnCooldown)
+                    {
+                        return "Error al conectar con la base de datos: " + (UltimoErrorCarga ?? "Fallo de conexión");
+                    }
+
+                    if (!CacheUtilizable)
+                    {
+                        continue;
+                    }
+                }
+
+                // Cargada antes de esta llamada, o por una precarga que ya estaba en curso: su versión puede haber quedado atrás.
                 try
                 {
                     DescartarSiCambioOtroPuesto();
@@ -628,39 +671,49 @@ namespace BiometricApp
                     RegistrarFalloCarga(ex.Message);
                     return "Error al conectar con la base de datos: " + ex.Message;
                 }
-            }
 
-            if (!_estaCargada || _necesitaRecarga || _cachedRecords == null)
-            {
-                if (EnCooldown)
+                if (CacheUtilizable)
                 {
-                    return "Base de datos en cooldown tras error: " + (UltimoErrorCarga ?? "Conexión rechazada");
-                }
-
-                CargarPlantillas();
-
-                if (EnCooldown)
-                {
-                    return "Error al conectar con la base de datos: " + (UltimoErrorCarga ?? "Fallo de conexión");
+                    return null;
                 }
             }
 
-            return null;
+            return "Las huellas registradas están cambiando en este momento. Vuelve a intentarlo.";
         }
 
-        private static BiometricRecord BuscarCoincidencia(Fmd huella, List<BiometricRecord> registros, int threshold, long? idExcluido, out int score)
+        private static bool CacheUtilizable
+        {
+            get
+            {
+                lock (_syncLock)
+                {
+                    return _estaCargada && !_necesitaRecarga && _cachedRecords != null;
+                }
+            }
+        }
+
+        // sinComparar recibe los socios cuya huella no se pudo leer o comparar (null si a quien llama no le importa).
+        private static BiometricRecord BuscarCoincidencia(Fmd huella, List<BiometricRecord> registros, int threshold, long? idExcluido, List<long> sinComparar, out int score)
         {
             foreach (BiometricRecord record in registros)
             {
-                if (record.TemplateFmd == null || record.IdMiembro == idExcluido) continue;
+                if (record.IdMiembro == idExcluido) continue;
 
-                CompareResult compare = SeamComparador != null
-                    ? SeamComparador(huella, record.TemplateFmd)
-                    : Comparison.Compare(huella, 0, record.TemplateFmd, 0);
+                CompareResult compare = null;
+                if (record.TemplateFmd != null)
+                {
+                    compare = SeamComparador != null
+                        ? SeamComparador(huella, record.TemplateFmd)
+                        : Comparison.Compare(huella, 0, record.TemplateFmd, 0);
+                }
 
-                if (compare != null &&
-                    compare.ResultCode == Constants.ResultCode.DP_SUCCESS &&
-                    compare.Score < threshold)
+                if (compare == null || compare.ResultCode != Constants.ResultCode.DP_SUCCESS)
+                {
+                    sinComparar?.Add(record.IdMiembro);
+                    continue;
+                }
+
+                if (compare.Score < threshold)
                 {
                     score = compare.Score;
                     return record;
@@ -695,11 +748,33 @@ namespace BiometricApp
             }
 
             int score;
-            return new ComprobacionHuella
+            List<long> sinComparar = new List<long>();
+            if (BuscarCoincidencia(huella, snapshot, threshold, idMiembroPropio, sinComparar, out score) != null)
             {
-                Duplicada = BuscarCoincidencia(huella, snapshot, threshold, idMiembroPropio, out score) != null,
-                VersionHuellas = versionHuellas
-            };
+                return new ComprobacionHuella { Duplicada = true, VersionHuellas = versionHuellas };
+            }
+
+            // «Sin coincidencia» solo vale si se comparó con todas: si alguna falló, la nueva podría ser precisamente esa.
+            if (sinComparar.Count > 0)
+            {
+                return new ComprobacionHuella { DatosNoDisponibles = true, MensajeError = MensajeSinComparar(sinComparar, snapshot, idMiembroPropio) };
+            }
+
+            return new ComprobacionHuella { VersionHuellas = versionHuellas };
+        }
+
+        private static string MensajeSinComparar(List<long> sinComparar, List<BiometricRecord> registros, long? idMiembroPropio)
+        {
+            if (sinComparar.Count > 1 && sinComparar.Count == registros.FindAll(r => r.IdMiembro != idMiembroPropio).Count)
+            {
+                return "La huella capturada no se pudo comparar con ninguna de las registradas. Repite la captura.";
+            }
+
+            // Se nombra al socio con el registro dañado (no a un posible duplicado) porque hay que arreglarlo para poder seguir.
+            const int maximo = 5;
+            string ids = string.Join(", ", sinComparar.GetRange(0, Math.Min(maximo, sinComparar.Count)).ConvertAll(id => "#" + id));
+            return "No se pudo comparar con la huella registrada de: miembro " + ids + (sinComparar.Count > maximo ? " y otros" : string.Empty) +
+                ". Si se repite, reemplázala desde su ficha.";
         }
 
         /// <summary>Puntuación por debajo de la cual dos huellas se consideran la misma (1 falsa coincidencia en 100 000).</summary>
@@ -735,7 +810,7 @@ namespace BiometricApp
             }
 
             int score;
-            BiometricRecord coincidencia = BuscarCoincidencia(fingerFmd, snapshot, threshold, null, out score);
+            BiometricRecord coincidencia = BuscarCoincidencia(fingerFmd, snapshot, threshold, null, null, out score);
             if (coincidencia != null)
             {
                 return new BiometricMatchResult

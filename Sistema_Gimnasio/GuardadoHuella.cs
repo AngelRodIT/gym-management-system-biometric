@@ -5,6 +5,15 @@ using Gym_System.Core;
 
 namespace Sistema_Gimnasio
 {
+    /// <summary>No se pudo saber si la huella ya es de otro socio, así que no se guardó. Se puede reintentar con la misma captura.</summary>
+    internal sealed class HuellaSinComprobarException : InvalidOperationException
+    {
+        internal HuellaSinComprobarException(string motivo)
+            : base("No se guardó: no se pudo comprobar si la huella ya está registrada con otro socio. " + motivo)
+        {
+        }
+    }
+
     /// <summary>
     /// Guarda una huella nueva solo si no pertenece ya a otro socio (alta y ficha). El lector identifica al primer socio que
     /// coincide, así que el mismo dedo en dos socios dejaría entrar a uno a nombre del otro.
@@ -24,7 +33,7 @@ namespace Sistema_Gimnasio
                 ComprobacionHuella comprobacion = BiometricCache.ComprobarHuellaNueva(plantilla, idMiembroPropio);
                 if (comprobacion.DatosNoDisponibles)
                 {
-                    throw new InvalidOperationException("No se pudo comprobar si la huella ya está registrada. " + comprobacion.MensajeError);
+                    throw new HuellaSinComprobarException(comprobacion.MensajeError);
                 }
 
                 if (!comprobacion.VersionHuellas.HasValue)

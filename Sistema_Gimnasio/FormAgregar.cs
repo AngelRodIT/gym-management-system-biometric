@@ -380,6 +380,10 @@ namespace Sistema_Gimnasio
                 // No se escribió nada: se conservan los datos para repetir la captura con otro dedo o registrarlo sin huella.
                 MostrarBannerEstado(ex.Message, true, false);
             }
+            catch (HuellaSinComprobarException ex)
+            {
+                MostrarBannerEstado(ex.Message, true, true);
+            }
             catch (Exception ex)
             {
                 string mensaje = MiembrosRegistroServicio.MensajeFalloConfirmacionAlta + " Detalle: " + ex.Message;

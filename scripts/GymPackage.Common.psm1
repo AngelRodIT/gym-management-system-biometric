@@ -2173,6 +2173,7 @@ SELECT DB_NAME() AS baseDatos,
        CASE WHEN EXISTS (SELECT 1 FROM sys.parameters WHERE object_id = OBJECT_ID(N'dbo.usp_ReferenciaCobro_Emitir', N'P') AND name = N'@TokenSesion')
              AND EXISTS (SELECT 1 FROM sys.parameters WHERE object_id = OBJECT_ID(N'dbo.usp_ReferenciaCobro_Anular', N'P') AND name = N'@TokenSesion') THEN 1 ELSE 0 END AS migracion010,
        CASE WHEN OBJECT_ID(N'dbo.VersionHuellas', N'U') IS NOT NULL THEN 1 ELSE 0 END AS migracion011,
+       CASE WHEN EXISTS (SELECT 1 FROM sys.triggers WHERE name = N'TR_Miembros_VersionHuellas' AND parent_id = OBJECT_ID(N'dbo.Miembros') AND is_disabled = 0) THEN 1 ELSE 0 END AS triggerHuellas,
        CASE WHEN DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime') IS NOT NULL THEN 1 ELSE 0 END AS rolRuntime,
        CAST(IS_SRVROLEMEMBER(N'sysadmin') AS INT) AS esSysadmin,
        CAST(IS_ROLEMEMBER(N'db_owner') AS INT) AS esDbOwner;
@@ -2193,6 +2194,10 @@ SELECT DB_NAME() AS baseDatos,
             if ([int]$schema.migracion010 -eq 1) { $migrations += "010" }
             if ([int]$schema.migracion011 -eq 1) { $migrations += "011" }
             Add-Diag "Migraciones detectadas" $(if ($migrations.Count -eq 7) { "OK" } else { "ERROR" }) ("Presentes: " + $(if ($migrations.Count -gt 0) { $migrations -join ", " } else { "ninguna" }))
+            # Con el trigger ausente o deshabilitado la versión no cambia y los demás puestos seguirían aceptando huellas retiradas.
+            if ([int]$schema.migracion011 -eq 1) {
+                Add-Diag "Aviso de cambios de huella entre puestos" $(if ([int]$schema.triggerHuellas -eq 1) { "OK" } else { "ERROR" }) $(if ([int]$schema.triggerHuellas -eq 1) { "Trigger TR_Miembros_VersionHuellas activo" } else { "El trigger TR_Miembros_VersionHuellas falta o está deshabilitado: otros puestos seguirían aceptando huellas retiradas. Reaplique database/migrations/011_version_huellas.sql y reinicie la aplicación en todos los puestos." })
+            }
             Add-Diag "Rol rl_GymAppRuntime" $(if ([int]$schema.rolRuntime -eq 1) { "OK" } else { "AVISO" }) $(if ([int]$schema.rolRuntime -eq 1) { "Rol de privilegios mínimos presente" } else { "Aplique scripts/Configure-SqlLeastPrivilege.sql (-AppSqlUser)" })
             $privileged = ([int]$schema.esSysadmin -eq 1) -or ([int]$schema.esDbOwner -eq 1)
             Add-Diag "Privilegios de la cuenta que ejecuta el diagnóstico" $(if ($privileged) { "AVISO" } else { "OK" }) $(if ($privileged) { "La cuenta actual es sysadmin/db_owner: correcto para instalar, NUNCA para operar la recepción." } else { "Cuenta sin sysadmin/db_owner" })

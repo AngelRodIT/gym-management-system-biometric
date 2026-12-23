@@ -340,7 +340,17 @@ public sealed class PruebaFicha : MarshalByRefObject
             form.Visible && estado.Text.Contains("ya está registrada con otro socio") && !estado.Text.Contains("Sof") && HuellaDe("Nicolás Martínez") == null
                 && Escalar("SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE entidadId = " + id + ";") == 0, "aviso: " + estado.Text);
 
+        // El comparador falla con una huella registrada: no se sabe si la nueva es esa, así que no se guarda.
+        Func<Fmd, Fmd, CompareResult> comparador = BiometricCache.SeamComparador;
+        BiometricCache.SeamComparador = (a, b) => b.Bytes.SequenceEqual(Plantilla("HUELLA_DANIELA").Bytes) ? new CompareResult(Constants.ResultCode.DP_FAILURE, 0) : comparador(a, b);
         Completar(form, "_captura", "HUELLA_NICOLAS");
+        guardar.PerformClick();
+        Bombear();
+        Comprobar("Si no se puede comparar con una huella registrada, no guarda, lo explica y permite reintentar",
+            form.Visible && estado.Text.StartsWith("No se guardó") && estado.Text.Contains("miembro #") && Campo<System.Windows.Forms.Button>(form, "ReintentarBut").Visible && HuellaDe("Nicolás Martínez") == null,
+            "aviso: " + estado.Text);
+        BiometricCache.SeamComparador = comparador;
+
         long version = BiometricCache.Version;
         guardar.PerformClick();
         Bombear();
@@ -417,6 +427,23 @@ public sealed class PruebaFicha : MarshalByRefObject
         long? nueva = Lectura("HUELLA_SOFIA_2");
         Comprobar("Un reemplazo hecho en otro puesto se aplica en la siguiente lectura: el dedo retirado ya no entra y el nuevo sí",
             antes && sinRecargar && retirada == null && nueva == sofia, "antes=" + antes + ", sin recargar=" + sinRecargar + ", retirada=" + retirada + ", nueva=" + nueva);
+
+        // Otro puesto se queda a mitad de guardar una huella: el lector no puede esperar los 30 s de SQL con alguien delante.
+        using (SqlConnection conn = new SqlConnection(_cs))
+        {
+            conn.Open();
+            using (SqlTransaction tx = conn.BeginTransaction())
+            {
+                using (SqlCommand cmd = new SqlCommand("UPDATE dbo.VersionHuellas SET Version = Version + 1 WHERE id = 1;", conn, tx)) cmd.ExecuteNonQuery();
+                System.Diagnostics.Stopwatch espera = System.Diagnostics.Stopwatch.StartNew();
+                BiometricMatchResult r = BiometricCache.Identificar(Plantilla("HUELLA_SOFIA_2"));
+                espera.Stop();
+                tx.Rollback();
+                BiometricCache.ResetearCooldown();
+                Comprobar("Si la versión de huellas no responde, el lector avisa en segundos y no identifica a nadie; al volver, funciona",
+                    !r.Exitoso && r.DatosNoDisponibles && espera.ElapsedMilliseconds < 8000 && Lectura("HUELLA_SOFIA_2") == sofia, "espera=" + espera.ElapsedMilliseconds + " ms, aviso=" + r.MensajeError);
+            }
+        }
     }
 
     // Camino completo del operador: filtrar, abrir la ficha, Registrar, capturar y guardar en la ventana modal.
@@ -739,7 +766,7 @@ INSERT INTO dbo.Miembros (nombre, telefono, direccion, edad, estado, fechaRegist
         $partes = $linea -split "`t", 3
         Assert-Check $partes[1] ($partes[0] -eq "PASS") $partes[2]
     }
-    Assert-Check "Se ejecutaron todas las comprobaciones de la ficha" ($passedChecks + $failedChecks -ge 20) "$($passedChecks + $failedChecks) comprobaciones"
+    Assert-Check "Se ejecutaron todas las comprobaciones de la ficha" ($passedChecks + $failedChecks -ge 22) "$($passedChecks + $failedChecks) comprobaciones"
 } catch {
     Assert-Check "Prueba de la ficha de Miembros" $false $_.Exception.Message
 } finally {

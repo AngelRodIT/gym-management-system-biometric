@@ -1456,6 +1456,18 @@ SELECT CASE WHEN COL_LENGTH(N'dbo.Membresias', N'activa') IS NOT NULL AND OBJECT
                 if ($null -ne $proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue; Start-Sleep -Seconds 2 }
             }
 
+            # #81: el diagnóstico distingue el trigger de huellas activo, deshabilitado y reparado al reaplicar la 011.
+            $diagTrigger = {
+                $d = Invoke-GymDiagnostics -AppDirectory $appDir -Manifest $manifestV1
+                foreach ($c in $d.comprobaciones) { if ($c.comprobacion -eq "Aviso de cambios de huella entre puestos") { [string]$c.estado } }
+            }
+            $trgActivo = & $diagTrigger
+            Invoke-SqlNonQuery $testInstance $dbName "DISABLE TRIGGER dbo.TR_Miembros_VersionHuellas ON dbo.Miembros;"
+            $trgDeshabilitado = & $diagTrigger
+            [void](Invoke-GymSqlcmd -SqlcmdExe $sqlcmdExe -ServerInstance $testInstance -Database $dbName -InputFile (Join-Path $RepoRoot "database\migrations\011_version_huellas.sql") -Description "011 reaplicada")
+            $trgReparado = & $diagTrigger
+            Assert-Check "El diagnóstico detecta el trigger de versión de huellas deshabilitado y la 011 lo reactiva (#81)" (($trgActivo -eq "OK") -and ($trgDeshabilitado -eq "ERROR") -and ($trgReparado -eq "OK")) "activo=$trgActivo; deshabilitado=$trgDeshabilitado; tras la 011=$trgReparado"
+
             # ---------- 3c. Actualización simulada, config cifrada, alineación de instancia y compensación ----------
             Invoke-SqlNonQuery $testInstance $dbName "INSERT INTO dbo.Membresias (nombre, duracion, precio, unidadDuracion) VALUES (N'Plan Ensayo Reversion', 1, 100.00, N'Meses');"
             $custom = @{ GymDbConnection = @{ connectionString = "$expectedConn;Application Name=EnsayoGym"; providerName = "System.Data.SqlClient" } }

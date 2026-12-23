@@ -163,10 +163,13 @@ Cuando se registra un pago en `PagoButWindow.xaml.cs` o se edita un miembro en `
 3. La caché incrementa su contador interno de versión (`_version++`) y marca `_necesitaRecarga = true`.
 4. En el siguiente escaneo físico en la puerta, la caché detecta el cambio de versión y recarga el registro desde la base de datos de manera atómica.
 
-Los cambios de huella hechos en **otro puesto** llegan por la base: cada lectura compara `dbo.VersionHuellas` (migración 011) y recarga si cambió. Si no puede consultarla, no identifica a nadie y muestra «datos no disponibles».
+Los cambios de huella hechos en **otro puesto** llegan por la base: cada lectura compara `dbo.VersionHuellas` (migración 011) y recarga si cambió. Si no puede consultarla en unos 3 segundos, no identifica a nadie y muestra «datos no disponibles».
 
 #### Al registrar una huella aparece «ya está registrada con otro socio»
 El dedo coincide con la huella de otro socio. Use otro dedo. Si el socio tiene un registro duplicado, administración debe revisar y eliminar el sobrante; la pantalla no indica de quién es.
+
+#### Al registrar una huella aparece «No se pudo comparar con la huella registrada de: miembro #…»
+La huella guardada de ese socio está dañada. Sin compararla no se puede descartar que la nueva sea la misma, así que no se guarda ninguna otra. Reemplace la huella de ese socio desde su ficha y repita el registro. Si el aviso pide repetir la captura, el problema es la huella recién capturada.
 
 #### Diagnóstico ante Retrasos
 - **¿Ocurrió un error transitorio de red SQL?**
@@ -281,6 +284,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Install-Gym.ps1 -Dia
 | `Otro puesto está instalando, actualizando o revirtiendo la base` | Hay otra operación del instalador en curso sobre la misma base. Espere a que termine y vuelva a intentarlo. No se cambió nada. |
 | Error SQL `50110` | Un paquete o script anterior intentó reinstalar los procedimientos de cobro sin sesión y la base lo rechazó. Use un paquete igual o más reciente. |
 | `Migraciones detectadas` | La base no tiene 001..005, la 010 (sin ella no se puede cobrar ni anular) o la 011 (sin ella no se pueden registrar huellas). Reinstale con el paquete o aplique `database/migrations` en orden. |
+| `Aviso de cambios de huella entre puestos` | El trigger `TR_Miembros_VersionHuellas` falta o está deshabilitado y otros puestos seguirían aceptando huellas retiradas. Reaplique `database/migrations/011_version_huellas.sql` y reinicie la aplicación en todos los puestos. |
 | `Privilegios de la cuenta que ejecuta el diagnóstico` en `AVISO` | Es lo esperado al instalar como DBA. La recepción **nunca** debe operar con esa cuenta. |
 
 ### 6.4. Reversión (`-Rollback`) y recuperación tras interrupción (`-RecoverOnly`)

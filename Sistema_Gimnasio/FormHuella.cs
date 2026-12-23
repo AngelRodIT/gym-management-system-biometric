@@ -144,6 +144,10 @@ namespace Sistema_Gimnasio
                 // Reintentar con la misma captura no cambiaría nada.
                 MostrarEstado(ex.Message, false);
             }
+            catch (HuellaSinComprobarException ex)
+            {
+                MostrarEstado(ex.Message, true);
+            }
             catch (Exception ex)
             {
                 MostrarEstado("No se pudo confirmar el guardado de la huella. La captura se conserva; pulsa Reintentar. Detalle: " + ex.Message, true);

@@ -2,6 +2,7 @@ using DPUruNet;
 using System;
 using System.Collections.Generic;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace BiometricApp
 {
@@ -51,6 +52,10 @@ namespace BiometricApp
         // Intento de enrolamiento vigente (protegido por _enrollFmds). Cambia al empezar, repetir o detener: lo que quede en
         // curso de un intento anterior se descarta en vez de publicarse como si fuera del nuevo.
         private int _intentoEnrolamiento = 0;
+        // Intento para el que se pidió la muestra que el SDK tiene pendiente. El callback no dice a qué petición responde: solo hay
+        // una pendiente a la vez (_capturandoFlag) y no se pide otra hasta que esa termina.
+        private int _intentoSolicitado = 0;
+        private const int EsperaCancelacionMs = 1000;
         public const int CAPTURAS_REQUERIDAS = 4;
 
         public bool IsOpen => _isOpen;
@@ -65,6 +70,11 @@ namespace BiometricApp
 
         /// <summary>Seam para combinar las capturas en la plantilla final sin el SDK nativo.</summary>
         public Func<System.Collections.Generic.IEnumerable<Fmd>, Fmd> SeamCrearPlantilla { get; set; }
+
+        /// <summary>Seams para sustituir las llamadas nativas del lector y probar el recorrido del callback del SDK.</summary>
+        internal Func<Constants.ResultCode> SeamPedirMuestra { get; set; }
+        internal Action SeamCancelarMuestra { get; set; }
+        internal Func<Fid, Fmd> SeamExtraerCaracteristicas { get; set; }
 
         #endregion
 
@@ -215,11 +225,16 @@ namespace BiometricApp
         public void IniciarVerificacion()
         {
             if (!_isOpen) return;
-            CambiarModo(Modo.Verificacion);
+            if (_modoActual != Modo.Verificacion)
+            {
+                CambiarModo(Modo.Verificacion);
+            }
+
             IniciarCaptura();
         }
 
-        // Todo cambio de modo descarta el intento de enrolamiento en curso.
+        // Todo cambio de modo (y repetir el enrolamiento) empieza un intento nuevo: descarta el enrolamiento en curso y cancela la
+        // muestra que el SDK tenga pendiente del anterior, para que el primer toque ya cuente en el nuevo.
         private void CambiarModo(Modo modo)
         {
             lock (_enrollFmds)
@@ -228,6 +243,39 @@ namespace BiometricApp
                 _enrollCount = 0;
                 _intentoEnrolamiento++;
                 _modoActual = modo;
+            }
+
+            CancelarMuestraAnterior();
+        }
+
+        // La petición sigue ocupada hasta que llega su callback (cancelado o con una muestra ya tomada): OnCaptured la descarta por
+        // ser de otro intento y pide la del vigente. Si el SDK no avisa de la cancelación, se libera pasada la espera.
+        private void CancelarMuestraAnterior()
+        {
+            if (!EstaCapturando) return;
+
+            CancelarEnLector();
+            Task.Delay(EsperaCancelacionMs).ContinueWith(t =>
+            {
+                if (EstaCapturando && Volatile.Read(ref _intentoSolicitado) != IntentoEnrolamiento)
+                {
+                    CancelarEnLector();
+                    Interlocked.Exchange(ref _capturandoFlag, 0);
+                    IniciarCaptura();
+                }
+            });
+        }
+
+        private void CancelarEnLector()
+        {
+            try
+            {
+                if (SeamCancelarMuestra != null) SeamCancelarMuestra();
+                else _reader?.CancelCapture();
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine("No se pudo cancelar la captura pendiente: " + ex.Message);
             }
         }
 
@@ -250,8 +298,6 @@ namespace BiometricApp
         public void Detener()
         {
             CambiarModo(Modo.Ninguno);
-            try { _reader?.CancelCapture(); } catch { }
-            Interlocked.Exchange(ref _capturandoFlag, 0);
         }
 
         #endregion
@@ -271,16 +317,18 @@ namespace BiometricApp
             }
             catch { }
 
-            if (!_isOpen || _reader == null || _modoActual == Modo.Ninguno) return;
+            if (!_isOpen || (_reader == null && SeamPedirMuestra == null) || _modoActual == Modo.Ninguno) return;
 
             // Evitar doble llamada simultánea con Interlocked (seguro entre hilos)
             if (Interlocked.CompareExchange(ref _capturandoFlag, 1, 0) != 0) return;
+            Volatile.Write(ref _intentoSolicitado, IntentoEnrolamiento);
 
             try
             {
-                if (_reader.Capabilities == null ||
+                if (SeamPedirMuestra == null &&
+                    (_reader.Capabilities == null ||
                     _reader.Capabilities.Resolutions == null ||
-                    _reader.Capabilities.Resolutions.Length == 0)
+                    _reader.Capabilities.Resolutions.Length == 0))
                 {
                     Interlocked.Exchange(ref _capturandoFlag, 0);
                     _isOpen = false;
@@ -291,10 +339,12 @@ namespace BiometricApp
                     return;
                 }
 
-                var result = _reader.CaptureAsync(
-                    Constants.Formats.Fid.ANSI,
-                    Constants.CaptureProcessing.DP_IMG_PROC_DEFAULT,
-                    _reader.Capabilities.Resolutions[0]);
+                var result = SeamPedirMuestra != null
+                    ? SeamPedirMuestra()
+                    : _reader.CaptureAsync(
+                        Constants.Formats.Fid.ANSI,
+                        Constants.CaptureProcessing.DP_IMG_PROC_DEFAULT,
+                        _reader.Capabilities.Resolutions[0]);
 
                 if (result != Constants.ResultCode.DP_SUCCESS)
                 {
@@ -326,14 +376,24 @@ namespace BiometricApp
         {
             try
             {
+                // La muestra es del intento que la pidió, no del que esté vigente al llegar. Se lee antes de liberar la bandera.
+                int intento = Volatile.Read(ref _intentoSolicitado);
+
                 // Liberar la bandera — ya concluyó el intento de captura
                 Interlocked.Exchange(ref _capturandoFlag, 0);
 
                 // Si se detuvo el modo mientras esperábamos, ignorar
                 if (_modoActual == Modo.Ninguno) return;
 
-                // La captura pertenece al intento vigente ahora; extraer sus características puede tardar.
-                int intento = IntentoEnrolamiento;
+                bool lectorPerdido = captureResult != null &&
+                    (captureResult.ResultCode == Constants.ResultCode.DP_DEVICE_FAILURE ||
+                     captureResult.ResultCode == Constants.ResultCode.DP_INVALID_DEVICE);
+                if (intento != IntentoEnrolamiento && !lectorPerdido)
+                {
+                    // Pedida antes de repetir o cambiar de modo: se descarta (también si trae una huella) y se pide la vigente.
+                    IniciarCaptura();
+                    return;
+                }
 
                 if (captureResult == null)
                 {
@@ -343,8 +403,7 @@ namespace BiometricApp
                 }
 
                 // Manejo seguro ante desconexión física del hardware en caliente
-                if (captureResult.ResultCode == Constants.ResultCode.DP_DEVICE_FAILURE ||
-                    captureResult.ResultCode == Constants.ResultCode.DP_INVALID_DEVICE)
+                if (lectorPerdido)
                 {
                     _isOpen = false;
                     _modoActual = Modo.Ninguno;
@@ -381,18 +440,14 @@ namespace BiometricApp
                 }
 
                 // Extraer características minucias (FMD)
-                var conversionResult = FeatureExtraction.CreateFmdFromFid(
-                    captureResult.Data,
-                    Constants.Formats.Fmd.ANSI);
+                Fmd fmd = ExtraerCaracteristicas(captureResult.Data);
 
-                if (conversionResult.ResultCode != Constants.ResultCode.DP_SUCCESS || conversionResult.Data == null)
+                if (fmd == null)
                 {
                     NotificarCapturaDescartada("No se pudieron extraer las características de la huella. Vuelva a colocar el dedo.");
                     IniciarCaptura();
                     return;
                 }
-
-                Fmd fmd = conversionResult.Data;
 
                 if (_modoActual == Modo.Verificacion)
                 {
@@ -407,6 +462,18 @@ namespace BiometricApp
             {
                 NotificarErrorLector("Excepción al procesar captura biométrica: " + ex.Message);
             }
+        }
+
+        // null si la imagen no permite extraer características.
+        private Fmd ExtraerCaracteristicas(Fid imagen)
+        {
+            if (SeamExtraerCaracteristicas != null)
+            {
+                return SeamExtraerCaracteristicas(imagen);
+            }
+
+            DataResult<Fmd> resultado = FeatureExtraction.CreateFmdFromFid(imagen, Constants.Formats.Fmd.ANSI);
+            return resultado.ResultCode == Constants.ResultCode.DP_SUCCESS ? resultado.Data : null;
         }
 
         /// <summary>
