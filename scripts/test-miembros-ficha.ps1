@@ -282,13 +282,16 @@ public sealed class PruebaFicha : MarshalByRefObject
             bmp.Save(Path.Combine(_salida, "registrar-huella.png"), System.Drawing.Imaging.ImageFormat.Png);
         }
 
-        // Plantilla sintética en lugar de la captura física: valida serialización, guardado, auditoría y caché.
+        // Plantilla sintética en lugar de la captura física: valida guardado, auditoría y caché. Serializar una real exige el
+        // runtime nativo de DigitalPersona, que no está en el runner: queda para la validación con el lector.
+        Func<Fmd, string> serializar = plantilla => "HUELLA_SINTETICA_NUEVA";
+        typeof(FormHuella).GetProperty("SerializarPlantilla", Todo).SetValue(form, serializar, null);
         frmDBEnrollment captura = Campo<frmDBEnrollment>(form, "_captura");
         typeof(frmDBEnrollment).GetProperty("TemplateHuellaFinal").GetSetMethod(true).Invoke(captura, new object[] { BiometricCache.CrearFmdMock(new byte[] { 1, 2, 3 }) });
         long version = BiometricCache.Version;
         guardar.PerformClick();
         Bombear();
-        long guardada = Escalar("SELECT COUNT_BIG(*) FROM dbo.Miembros WHERE id = " + id + " AND LEN(huella) > 0;");
+        long guardada = Escalar("SELECT COUNT_BIG(*) FROM dbo.Miembros WHERE id = " + id + " AND huella = N'HUELLA_SINTETICA_NUEVA';");
         long auditada = Escalar("SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'SOCIO_REGISTRAR_HUELLA' AND entidadId = " + id + ";");
         Comprobar("Con la captura completa guarda, audita, invalida la caché biométrica y cierra",
             form.DialogResult == System.Windows.Forms.DialogResult.OK && guardada == 1 && auditada == 1 && BiometricCache.Version > version && BiometricCache.NecesitaRecarga,

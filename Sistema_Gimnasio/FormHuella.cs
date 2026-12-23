@@ -31,6 +31,9 @@ namespace Sistema_Gimnasio
         /// <summary>Pregunta si se reemplaza la huella que otro puesto registró durante la captura (seam de pruebas).</summary>
         internal Func<bool> PreguntarReemplazo { get; set; }
 
+        /// <summary>Convierte la captura en el XML que se guarda (seam de pruebas: el SDK necesita el runtime nativo del lector).</summary>
+        internal Func<Fmd, string> SerializarPlantilla { get; set; } = Fmd.SerializeXml;
+
         /// <param name="reemplazoConfirmado">true si el operador ya confirmó que se reemplaza la huella anterior.</param>
         public FormHuella(long idMiembro, string nombreSocio, bool reemplazoConfirmado)
             : this(idMiembro, nombreSocio, reemplazoConfirmado,
@@ -114,7 +117,7 @@ namespace Sistema_Gimnasio
             GuardarBut.Enabled = RecapturarBut.Enabled = ReintentarBut.Enabled = false;
             try
             {
-                string plantillaXml = Fmd.SerializeXml(plantilla);
+                string plantillaXml = SerializarPlantilla(plantilla);
                 try
                 {
                     _guardar(_idMiembro, plantillaXml, _reemplazoConfirmado);
