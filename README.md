@@ -227,6 +227,7 @@ Para profundizar en los procedimientos de instalación, mantenimiento continuo y
 - 📙 [Manual de Operación, Respaldos y Mantenimiento (Docs/OPERATIONS.md)](Docs/OPERATIONS.md): Justificación y configuración del modelo de recuperación `SIMPLE`, automatización de respaldos con [scripts/Backup-Database.ps1](scripts/Backup-Database.ps1) y [scripts/backup-database.sql](scripts/backup-database.sql), simulacro seguro de restauración aislada con [scripts/restore-drill.sql](scripts/restore-drill.sql), retención rotativa y cuidados físicos del sensor óptico.
 - 📕 [Guía de Resolución de Problemas (Docs/TROUBLESHOOTING.md)](Docs/TROUBLESHOOTING.md): Árboles de diagnóstico para caídas de conexión SQL (Errores 26, 40, 18456), detección del hardware biométrico (`DP_DEVICE_FAILURE`, `DP_INVALID_DEVICE`), mitigación de factores dérmicos y prisma sucio, comportamiento del cooldown en `BiometricCache` y resolución de incidencias en compilación MSBuild.
 - [Próximos vencimientos y recordatorios (Docs/VENCIMIENTOS.md)](Docs/VENCIMIENTOS.md): intervalo configurable, decisiones pendientes y prototipo del flujo de avisos.
+- [Carga inicial de socios (Docs/CARGA_INICIAL.md)](Docs/CARGA_INICIAL.md): evaluación, decisiones pendientes y simulador sin escritura en la base.
 - 🗄️ [Script DDL de Base de Datos (database/SistemaGimnasio.sql)](database/SistemaGimnasio.sql): Estructura relacional completa en formato UTF-8 estricto.
 - 📄 [Licencia del Software (LICENSE)](LICENSE): Términos legales bajo licencia libre y permisiva MIT.
 
