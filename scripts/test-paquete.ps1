@@ -351,7 +351,22 @@ function Get-SchemaLines([string]$Instance, [string]$Database) {
     )
     $all = New-Object System.Collections.Generic.List[string]
     foreach ($q in $queries) { foreach ($row in (Get-SqlRows $Instance $Database $q)) { $all.Add($row) } }
+    foreach ($name in (Get-SqlRows $Instance $Database "SELECT ISNULL(OBJECT_NAME(m.object_id), t.name) FROM sys.sql_modules m LEFT JOIN sys.triggers t ON t.object_id = m.object_id;")) {
+        $all.Add("MOD|$name|" + (Get-TextSha256 (Get-NormalizedModule (Get-ModuleDefinition $Instance $Database $name))))
+    }
     return ,(@($all) | Sort-Object)
+}
+
+function Get-ModuleDefinition([string]$Instance, [string]$Database, [string]$Name) {
+    # Un trigger de base no está en sys.objects: OBJECT_ID/OBJECT_NAME no lo resuelven. Deshabilitado no protege, así que cuenta como diferencia.
+    return [string](Invoke-SqlScalar $Instance $Database "SELECT m.definition + CASE WHEN t.is_disabled = 1 THEN N' /* DESHABILITADO */' ELSE N'' END FROM sys.sql_modules m LEFT JOIN sys.triggers t ON t.object_id = m.object_id WHERE ISNULL(OBJECT_NAME(m.object_id), t.name) = N'$Name';")
+}
+
+function Get-NormalizedModule([string]$Definition) {
+    # Solo se iguala lo que no forma parte del objeto: comentarios del script antes de CREATE, CRLF/LF y espacios al final de
+    # línea o del texto. Sangría, espacios interiores, comentarios, mayúsculas y acentos del cuerpo sí cuentan.
+    $text = $Definition.Substring([Math]::Max(0, $Definition.IndexOf("CREATE ", [System.StringComparison]::Ordinal)))
+    return [regex]::Replace($text.Replace("`r`n", "`n"), '[ \t]+(?=\n|$)', '').TrimEnd()
 }
 
 function Get-DataLines([string]$Instance, [string]$Database) {
@@ -882,10 +897,16 @@ try {
             (Test-Path -LiteralPath (Join-Path $extractV1 "scripts\Install-Gym.ps1")) -and (Test-Path -LiteralPath (Join-Path $extractV1 "scripts\Backup-Database.ps1"))
         )
         $repoMigrations = @(Get-ChildItem -LiteralPath (Join-Path $RepoRoot "database\migrations") -Filter "*.sql" | Sort-Object Name | ForEach-Object { $_.Name })
-        Assert-Check "Paquete incluye esquema inicial y migraciones 001..005 en orden" (
+        $sqlSinBom = @(@(Get-ChildItem -LiteralPath (Join-Path $extractV1 "database") -Filter "*.sql" -File -Recurse) + @(Get-Item -LiteralPath (Join-Path $extractV1 "scripts\Configure-SqlLeastPrivilege.sql")) | Where-Object {
+            $b = [System.IO.File]::ReadAllBytes($_.FullName)
+            (@($b | Where-Object { $_ -gt 127 }).Count -gt 0) -and -not ($b[0] -eq 0xEF -and $b[1] -eq 0xBB -and $b[2] -eq 0xBF)
+        } | ForEach-Object { $_.Name })
+        Assert-Check "Los .sql de esquema, migraciones y privilegios con acentos llevan BOM UTF-8 (sqlcmd.exe los lee bien) (#69)" ($sqlSinBom.Count -eq 0) "sin BOM: [$($sqlSinBom -join ', ')]"
+        Assert-Check "Paquete incluye esquema inicial y migraciones 001..010 en orden" (
             (Test-Path -LiteralPath (Join-Path $extractV1 "database\SistemaGimnasio.sql")) -and
             ($repoMigrations -contains "004_asistencia.sql") -and
             ($repoMigrations -contains "005_comprobantes.sql") -and
+            ($repoMigrations -contains "010_referencias_cobro_con_sesion.sql") -and
             ((@($manifestV1.migraciones) -join ",") -eq ($repoMigrations -join ","))
         ) (@($manifestV1.migraciones) -join ", ")
         $forbidden = @(Get-ChildItem -LiteralPath $extractV1 -Recurse -File -Force | Where-Object { $_.Extension -in @(".pdb", ".bak", ".mdf", ".ldf", ".user") })
@@ -1079,6 +1100,7 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visita Sintética', '2
 "@
             $migrationFiles = @(Get-ChildItem -LiteralPath (Join-Path $RepoRoot "database\migrations") -Filter "*.sql" | Sort-Object Name)
             $histFirst = $null; $curFirst = $null
+            $curSinMigrar = Get-SchemaLines $testInstance $curDb
             foreach ($pass in 1..2) {
                 foreach ($db in @($histDb, $curDb)) {
                     $okAll = $true; $err = ""
@@ -1101,6 +1123,31 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visita Sintética', '2
             $curSchema = Get-SchemaLines $testInstance $curDb
             $schemaDiff = Compare-Lines $curSchema $histSchema
             Assert-Check "Convergencia: base inicial v1 + migraciones = SistemaGimnasio.sql + migraciones" ([string]::IsNullOrEmpty($schemaDiff)) $(if ($schemaDiff) { "Diferencias: $schemaDiff" } else { "$($curSchema.Count) elementos de esquema idénticos" })
+            $difLimpio = Compare-Lines $curSinMigrar $curSchema
+            Assert-Check "Paridad: SistemaGimnasio.sql ya contiene todo lo que crean las migraciones, incluido el texto de los procedimientos (#69)" ([string]::IsNullOrEmpty($difLimpio)) $(if ($difLimpio) { "Diferencias: $difLimpio" } else { "sin cambios al migrar" })
+            # Control de la comparación: ignora los finales de línea y detecta cambios mínimos del cuerpo (lógica, espacios en un literal, acentos).
+            $moduloControl = "usp_SesionOperador_VerificarVigente"
+            $defControl = Get-ModuleDefinition $testInstance $curDb $moduloControl
+            $alterControl = { param([string]$Texto) Invoke-SqlNonQuery $testInstance $curDb ([regex]::Replace($Texto, 'CREATE\s+(OR\s+ALTER\s+)?PROCEDURE', 'CREATE OR ALTER PROCEDURE')) }
+            $variantes = [ordered]@{
+                "finales de línea" = @{ Texto = $(if ($defControl.Contains("`r`n")) { $defControl.Replace("`r`n", "`n") } else { $defControl.Replace("`n", "`r`n") }); Difiere = $false }
+                "lógica" = @{ Texto = $defControl.Replace("@Expira <= @Ahora", "@Expira < @Ahora"); Difiere = $true }
+                "espacio en un literal" = @{ Texto = $defControl.Replace("cuenta inactiva", "cuenta  inactiva"); Difiere = $true }
+                "acento" = @{ Texto = $defControl.Replace("sesión", "sesion"); Difiere = $true }
+            }
+            $controlFallos = @()
+            foreach ($v in $variantes.Keys) {
+                if ($variantes[$v].Texto -ceq $defControl) { $controlFallos += "$v (la variante no cambia nada)"; continue }
+                & $alterControl $variantes[$v].Texto
+                $esquemaVariante = Get-SchemaLines $testInstance $curDb
+                $difVariante = @(Compare-Object -ReferenceObject @($curSchema) -DifferenceObject @($esquemaVariante))
+                $esperadas = if ($variantes[$v].Difiere) { 2 } else { 0 }
+                if ($difVariante.Count -ne $esperadas -or @($difVariante | Where-Object { $_.InputObject -notlike "MOD|$moduloControl|*" }).Count -ne 0) { $controlFallos += "$v (diferencias=$($difVariante.Count), esperadas=$esperadas)" }
+            }
+            & $alterControl $defControl
+            $esquemaRestaurado = Get-SchemaLines $testInstance $curDb
+            $restaurado = [string]::IsNullOrEmpty((Compare-Lines $curSchema $esquemaRestaurado))
+            Assert-Check "Control de paridad: los finales de línea no cuentan y un cambio real del cuerpo (lógica, espacio en literal, acento) se detecta (#69)" (($controlFallos.Count -eq 0) -and $restaurado) $(if ($controlFallos.Count) { $controlFallos -join '; ' } else { "$($variantes.Count) variantes de $moduloControl" })
             $dataKept = Get-SqlRows $testInstance $histDb "SELECT CAST((SELECT COUNT(*) FROM dbo.Membresias) AS VARCHAR(10)) + '|' + CAST((SELECT COUNT(*) FROM dbo.Miembros) AS VARCHAR(10)) + '|' + CAST((SELECT COUNT(*) FROM dbo.Pagos) AS VARCHAR(10)) + '|' + CAST((SELECT COUNT(*) FROM dbo.Visitas) AS VARCHAR(10)) + '|' + CAST((SELECT SUM(Monto) FROM dbo.Pagos) AS VARCHAR(20));"
             Assert-Check "Migraciones conservan los datos de la base inicial" ($dataKept[0] -eq "2|1|2|1|3550.00") "Membresias|Miembros|Pagos|Visitas|SumaPagos = $($dataKept[0])"
 
@@ -1266,10 +1313,18 @@ SELECT FolioComprobante FROM dbo.Pagos WHERE id = SCOPE_IDENTITY();
 SELECT CASE WHEN COL_LENGTH(N'dbo.Membresias', N'activa') IS NOT NULL AND OBJECT_ID(N'dbo.Operadores') IS NOT NULL AND COL_LENGTH(N'dbo.Pagos', N'ReferenciaOperacion') IS NOT NULL
  AND OBJECT_ID(N'dbo.Asistencias', N'U') IS NOT NULL AND OBJECT_ID(N'dbo.usp_Asistencia_RegistrarContingencia', N'P') IS NOT NULL AND OBJECT_ID(N'dbo.TR_Asistencias_ContingenciaSoloPorProcedimiento', N'TR') IS NOT NULL
  AND COL_LENGTH(N'dbo.Pagos', N'MedioPago') IS NOT NULL AND COL_LENGTH(N'dbo.Pagos', N'FolioComprobante') IS NOT NULL AND OBJECT_ID(N'dbo.ReferenciasCobroAnuladas', N'U') IS NOT NULL
+ AND (SELECT COUNT(*) FROM sys.parameters AS p INNER JOIN sys.database_permissions AS dp ON dp.major_id = p.object_id AND dp.class = 1
+      AND dp.permission_name = N'EXECUTE' AND dp.state = 'G' AND dp.grantee_principal_id = DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime')
+      WHERE p.name = N'@TokenSesion' AND p.object_id IN (OBJECT_ID(N'dbo.usp_ReferenciaCobro_Emitir'), OBJECT_ID(N'dbo.usp_ReferenciaCobro_Anular'))) = 2
+ AND NOT EXISTS (SELECT 1 FROM sys.parameters WHERE name = N'@OperadorId' AND object_id IN (OBJECT_ID(N'dbo.usp_ReferenciaCobro_Emitir'), OBJECT_ID(N'dbo.usp_ReferenciaCobro_Anular')))
  AND DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime') IS NOT NULL AND IS_ROLEMEMBER(N'rl_GymAppRuntime', N'$runtimeLogin') = 1
  AND ISNULL(IS_ROLEMEMBER(N'db_datawriter', N'$runtimeLogin'), 0) = 0 AND ISNULL(IS_ROLEMEMBER(N'db_owner', N'$runtimeLogin'), 0) = 0 THEN 1 ELSE 0 END;
 "@)
-            Assert-Check "Base creada, migrada (001..005) y con rl_GymAppRuntime para la cuenta de operación" ($dbChecks -eq 1) "Login $runtimeLogin solo en rl_GymAppRuntime"
+            # sqlcmd.exe lee un .sql UTF-8 sin BOM con la página de códigos del sistema: «sesión» se instalaría como «sesiÃ³n» o «sesi├│n».
+            $modulosMal = Get-SqlRows $testInstance $dbName "SELECT OBJECT_NAME(object_id) FROM sys.sql_modules WHERE CHARINDEX(NCHAR(195) COLLATE Latin1_General_100_BIN2, definition) > 0 OR CHARINDEX(NCHAR(9500) COLLATE Latin1_General_100_BIN2, definition) > 0 OR CHARINDEX(NCHAR(65533) COLLATE Latin1_General_100_BIN2, definition) > 0;"
+            $modulosAcento = [int](Invoke-SqlScalar $testInstance $dbName "SELECT COUNT(*) FROM sys.sql_modules WHERE CHARINDEX(N'sesi' + NCHAR(243) + N'n' COLLATE Latin1_General_100_BIN2, definition) > 0;")
+            Assert-Check "Los procedimientos instalados conservan los acentos de sus mensajes (#69)" (($modulosMal.Count -eq 0) -and ($modulosAcento -ge 5)) "con texto corrupto: [$($modulosMal -join ', ')]; con 'sesión' correcto: $modulosAcento"
+            Assert-Check "Base creada, migrada (001..010, referencias de cobro con sesión) y con rl_GymAppRuntime para la cuenta de operación" ($dbChecks -eq 1) "Login $runtimeLogin solo en rl_GymAppRuntime"
 
             $r = Invoke-ChildScript $installScript ($baseArgs + @("-PackagePath", $zipV1, "-BackupDirectory", $backupDir))
             Assert-Check "Misma versión sin -Force: no hace cambios" (($r.ExitCode -eq 0) -and ($r.Output -match 'ya est. activa')) "código $($r.ExitCode)"
@@ -1442,6 +1497,96 @@ GO
             $zipV2 = @(Get-ChildItem -LiteralPath (Join-Path $workRoot "artefactos-v2") -Filter "*.zip" -File -ErrorAction SilentlyContinue) | Select-Object -First 1 -ExpandProperty FullName
             Assert-Check "Paquete v2 de ensayo generado (binario y migración nuevos)" (($r.ExitCode -eq 0) -and $zipV2) $(if ($zipV2) { [System.IO.Path]::GetFileName($zipV2) } else { "sin paquete" })
             if ($r.ExitCode -ne 0) { Show-ChildOutput $r "Build-Package.ps1 v2" }
+
+            # #69: un paquete anterior a la 010 no puede migrar una base que ya la tiene (su 007 reinstalaría los procedimientos que
+            # aceptan un operador sin sesión). Se rechaza antes de respaldar o migrar, conste o no el registro del instalador.
+            $migAnterior = Join-Path $workRoot "migraciones-anteriores"
+            Copy-Item -LiteralPath (Join-Path $RepoRoot "database\migrations") -Destination $migAnterior -Recurse
+            Remove-Item -LiteralPath (Join-Path $migAnterior "010_referencias_cobro_con_sesion.sql")
+            Copy-Item -LiteralPath (Join-Path $RepoRoot "scripts\fixtures\007_anulacion_titularidad_historica.sql") -Destination (Join-Path $migAnterior "007_anulacion_titularidad.sql") -Force
+            $r = Invoke-ChildScript $buildScript @("-RepoRoot", $RepoRoot, "-BinDirectory", $bin2, "-MigrationsDirectory", $migAnterior, "-OutputDirectory", (Join-Path $workRoot "artefactos-anterior"), "-Version", (([string]$manifestV1.versionBase) + "-anterior"), "-Commit", [string]$manifestV1.commit)
+            $zipAnterior = @(Get-ChildItem -LiteralPath (Join-Path $workRoot "artefactos-anterior") -Filter "*.zip" -File -ErrorAction SilentlyContinue) | Select-Object -First 1 -ExpandProperty FullName
+            $nivelRepo = Get-GymPackageMigrationNumber -MigrationsDirectory (Join-Path $RepoRoot "database\migrations")
+            $propNivelSql = "SELECT ISNULL((SELECT CAST(value AS NVARCHAR(20)) FROM sys.extended_properties WHERE class = 0 AND name = N'GymMigracionAplicada'), N'');"
+            Assert-Check "El instalador registra en la base la última migración aplicada (#69)" (
+                ([string](Invoke-SqlScalar $testInstance $dbName $propNivelSql) -eq [string]$nivelRepo) -and
+                ((Get-GymDatabaseMigrationNumber -SqlcmdExe $sqlcmdExe -ServerInstance $testInstance -Database $dbName) -eq $nivelRepo)
+            ) "GymMigracionAplicada=$(Invoke-SqlScalar $testInstance $dbName $propNivelSql); repositorio=$nivelRepo"
+            foreach ($conRegistro in @($true, $false)) {
+                if (-not $conRegistro) { Invoke-SqlNonQuery $testInstance $dbName "EXEC sys.sp_dropextendedproperty @name = N'GymMigracionAplicada';" }
+                $dbAntes = Get-DbFingerprint $testInstance $dbName
+                $appAntes = Get-DirFingerprint $appDir
+                $estadoAntes = Get-Content -LiteralPath $stateFile -Raw -Encoding UTF8
+                $bakAntes = @(Get-ChildItem -LiteralPath $backupDir -Filter "*.bak" -File).Count
+                $r = Invoke-ChildScript $installScript ($baseArgs + @("-PackagePath", $zipAnterior, "-BackupDirectory", $backupDir))
+                Assert-Check "Falla cerrada: paquete anterior a las migraciones de la base, $(if ($conRegistro) { 'con' } else { 'sin' }) registro del instalador: sin cambios en base, aplicación, estado ni respaldos (#69)" (
+                    $zipAnterior -and ($r.ExitCode -eq 1) -and ($r.Output -match 'paquete es anterior a la base') -and
+                    ((Get-DbFingerprint $testInstance $dbName) -eq $dbAntes) -and ((Get-DirFingerprint $appDir) -eq $appAntes) -and
+                    ((Get-Content -LiteralPath $stateFile -Raw -Encoding UTF8) -eq $estadoAntes) -and
+                    (@(Get-ChildItem -LiteralPath $backupDir -Filter "*.bak" -File).Count -eq $bakAntes) -and
+                    -not (Test-Path -LiteralPath (Join-Path $installRoot "app.nueva"))
+                ) "código $($r.ExitCode)"
+                if ($r.ExitCode -ne 1) { Show-ChildOutput $r "Install-Gym (paquete anterior)" }
+            }
+            Set-GymDatabaseMigrationNumber -SqlcmdExe $sqlcmdExe -ServerInstance $testInstance -Database $dbName -Number $nivelRepo
+
+            # #69: el instalador que viaja en un paquete antiguo no tiene esa comprobación ni el bloqueo. Se reproduce quitándoselos a
+            # una copia: su 007 histórica debe chocar con el trigger de la base y la operación, compensarse.
+            $scriptsAntiguos = Join-Path $workRoot "instalador-antiguo"
+            Copy-Item -LiteralPath (Split-Path -Parent $installScript) -Destination $scriptsAntiguos -Recurse
+            $instaladorAntiguo = Join-Path $scriptsAntiguos "Install-Gym.ps1"
+            $textoNuevo = Get-Content -LiteralPath $instaladorAntiguo -Raw -Encoding UTF8
+            $textoAntiguo = [regex]::Replace($textoNuevo, '(?m)^(\s+)(if \(\$sqlInfo\.DatabaseExists\) \{ )?Assert-PackageMigrationsNotOlder -PackageRoot \$packageRoot( \})?\s*$', '$1# (sin comprobación)')
+            $textoAntiguo = [regex]::Replace($textoAntiguo, '(?m)^(\s+)Enter-MigrationLock\b.*$', '$1# (sin bloqueo)').Replace('if (-not (Test-GymMigrationLock -Connection $script:MigrationLock -Database $script:DatabaseName)) {', 'if ($false) {')
+            Write-Utf8File $instaladorAntiguo $textoAntiguo $true
+            $dbAntes = Get-DbFingerprint $testInstance $dbName
+            $appAntes = Get-DirFingerprint $appDir
+            $r = Invoke-ChildScript $instaladorAntiguo ($baseArgs + @("-PackagePath", $zipAnterior, "-BackupDirectory", $backupDir))
+            $stAntiguo = Get-Content -LiteralPath $stateFile -Raw -Encoding UTF8 | ConvertFrom-Json
+            Assert-Check "Protección en el servidor: un instalador antiguo con la 007 histórica falla en el trigger de la base y se compensa (base con la 010 y aplicación intactas) (#69)" (
+                ($r.ExitCode -eq 1) -and ($r.Output -match 'Aplicando migraci.n 007') -and ($r.Output -match '50110') -and ($r.Output -notmatch 'Aplicando migraci.n 008') -and
+                ((Get-DbFingerprint $testInstance $dbName) -eq $dbAntes) -and ((Get-DirFingerprint $appDir) -eq $appAntes) -and ($null -eq $stAntiguo.operacionEnCurso)
+            ) "código $($r.ExitCode)"
+            if (($r.ExitCode -ne 1) -or ($r.Output -notmatch '50110')) { Show-ChildOutput $r "Install-Gym (instalador antiguo simulado)" }
+
+            # #69: dos puestos sobre la misma base. El primero (aquí, el ensayo) tiene el bloqueo de migración; el segundo no toca nada.
+            $dbAntes = Get-DbFingerprint $testInstance $dbName
+            $estadoAntes = Get-Content -LiteralPath $stateFile -Raw -Encoding UTF8
+            $bloqueo = Enter-GymMigrationLock -ServerInstance $testInstance -Database $dbName
+            try { $r = Invoke-ChildScript $installScript ($baseArgs + @("-PackagePath", $zipV2, "-BackupDirectory", $backupDir)) } finally { $bloqueo.Dispose() }
+            Assert-Check "Exclusión entre puestos: con otra migración en curso sobre la base, el instalador espera y cancela sin cambios (#69)" (
+                ($r.ExitCode -eq 1) -and ($r.Output -match 'Otro puesto est. instalando') -and ((Get-DbFingerprint $testInstance $dbName) -eq $dbAntes) -and
+                ((Get-Content -LiteralPath $stateFile -Raw -Encoding UTF8) -eq $estadoAntes) -and -not (Test-Path -LiteralPath (Join-Path $installRoot "app.nueva"))
+            ) "código $($r.ExitCode)"
+            if ($r.ExitCode -ne 1) { Show-ChildOutput $r "Install-Gym (bloqueo de migración ocupado)" }
+
+            # Carrera determinista: la base está en la 009 cuando el puesto con el paquete antiguo queda esperando el bloqueo; el primero
+            # confirma la 010 y lo suelta. El segundo debe volver a leer la versión DENTRO del bloqueo y rechazar su paquete.
+            Invoke-SqlNonQuery $testInstance $dbName "DROP TRIGGER TR_GymReferenciasCobro_ExigirSesion ON DATABASE; DROP PROCEDURE dbo.usp_ReferenciaCobro_Emitir, dbo.usp_ReferenciaCobro_Anular; EXEC sys.sp_dropextendedproperty @name = N'GymMigracionAplicada';"
+            $nivelInicial = Get-GymDatabaseMigrationNumber -SqlcmdExe $sqlcmdExe -ServerInstance $testInstance -Database $dbName
+            $carreraOut = Join-Path $workRoot "carrera.out.txt"; $carreraErr = Join-Path $workRoot "carrera.err.txt"
+            $carreraArgs = @(@("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $installScript) + $baseArgs + @("-PackagePath", $zipAnterior, "-BackupDirectory", $backupDir) | ForEach-Object { if ([string]$_ -match '\s') { '"' + [string]$_ + '"' } else { [string]$_ } })
+            $enEspera = $false
+            $bloqueo = Enter-GymMigrationLock -ServerInstance $testInstance -Database $dbName
+            try {
+                $carrera = Start-Process -FilePath "powershell.exe" -ArgumentList $carreraArgs -PassThru -NoNewWindow -RedirectStandardOutput $carreraOut -RedirectStandardError $carreraErr
+                $null = $carrera.Handle
+                $limiteCarrera = (Get-Date).AddSeconds(180)
+                while (-not $enEspera -and -not $carrera.HasExited -and (Get-Date) -lt $limiteCarrera) {
+                    $enEspera = ([int](Invoke-SqlScalar $testInstance "master" "SELECT COUNT(*) FROM sys.dm_tran_locks WHERE resource_type = N'APPLICATION' AND request_status = N'WAIT';") -ge 1)
+                    if (-not $enEspera) { Start-Sleep -Milliseconds 200 }
+                }
+                [void](Invoke-GymSqlcmd -SqlcmdExe $sqlcmdExe -ServerInstance $testInstance -Database $dbName -InputFile (Join-Path $RepoRoot "database\migrations\010_referencias_cobro_con_sesion.sql") -Description "010 confirmada por el primer puesto")
+                Set-GymDatabaseMigrationNumber -SqlcmdExe $sqlcmdExe -ServerInstance $testInstance -Database $dbName -Number $nivelRepo
+            } finally { $bloqueo.Dispose() }
+            $carreraTermino = $carrera.WaitForExit(300000)
+            if (-not $carreraTermino) { $carrera.Kill() } else { $carrera.WaitForExit() }
+            $carreraTexto = [string](Get-Content -LiteralPath $carreraOut -Raw)
+            Assert-Check "Carrera entre dos puestos: el paquete antiguo que esperaba con la base en la 009 se rechaza al confirmarse la 010 (#69)" (
+                $enEspera -and ($nivelInicial -lt 10) -and $carreraTermino -and ($carrera.ExitCode -eq 1) -and ($carreraTexto -match 'paquete es anterior a la base') -and
+                ($carreraTexto -notmatch 'Aplicando migraci') -and ((Get-DbFingerprint $testInstance $dbName) -eq $dbAntes) -and ((Get-DirFingerprint $appDir) -eq $appAntes)
+            ) "en espera=$enEspera; nivel inicial=$nivelInicial; código=$($carrera.ExitCode)"
+            if ($carreraTexto -notmatch 'paquete es anterior a la base') { Write-Host $carreraTexto -ForegroundColor DarkGray }
 
             # Item 4: -ServerInstance B -InitializeDatabase con la app apuntando a A se rechaza ANTES de crear nada en B
             $otherDbBefore = [int](Invoke-SqlScalar $otherInstance "master" "SELECT CASE WHEN DB_ID(N'$dbName') IS NULL THEN 0 ELSE 1 END;")

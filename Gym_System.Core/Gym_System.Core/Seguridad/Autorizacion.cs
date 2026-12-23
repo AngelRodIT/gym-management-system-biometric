@@ -31,6 +31,22 @@ namespace Gym_System.Core
     }
 
     /// <summary>
+    /// La base de datos no tiene completo el esquema que exige la operación (por ejemplo, una actualización
+    /// parcial con la migración 005 aplicada pero sin la 007 de titularidad de referencias). La operación se
+    /// rechaza sin escribir nada en lugar de continuar sin la validación de titularidad.
+    /// </summary>
+    public sealed class EsquemaIncompletoException : InvalidOperationException
+    {
+        public string MigracionRequerida { get; }
+
+        public EsquemaIncompletoException(string migracionRequerida, string message)
+            : base(message)
+        {
+            MigracionRequerida = migracionRequerida;
+        }
+    }
+
+    /// <summary>
     /// Punto central de autorización en Core. Todas las operaciones restringidas deben invocar
     /// <see cref="Exigir(PermisoOperacion, string)"/> independientemente de la visibilidad de botones en UI.
     /// Verifica sesión activa, caducidad por inactividad (10 min) y estado/rol vigente en dbo.Operadores.
@@ -298,8 +314,9 @@ namespace Gym_System.Core
         }
 
         /// <summary>
-        /// Mantiene el bloqueo local de sesión durante la comprobación final y la confirmación (<paramref name="confirmar"/>,
-        /// típicamente <c>tx.Commit()</c>) para eliminar la carrera entre <see cref="SesionOperador.Cerrar"/> y el COMMIT (#47/#68).
+        /// Ejecuta la comprobación final y la confirmación (<paramref name="confirmar"/>, típicamente <c>tx.Commit()</c>) sin que
+        /// <see cref="SesionOperador.Cerrar"/>, un inicio de sesión o un cambio de rol puedan colarse en medio (#47/#68): esos
+        /// cambios esperan al COMMIT, mientras que leer la sesión y registrar actividad no se bloquean.
         /// Si la sesión dejó de ser válida, ejecuta <paramref name="alRevertirAntesDeCerrar"/> antes de revocar en servidor para
         /// liberar los bloqueos SQL de la transacción y evitar bloqueos propios o interbloqueos.
         /// </summary>
@@ -365,6 +382,11 @@ namespace Gym_System.Core
         /// (bloqueando dbo.Operadores -> dbo.SesionesOperador con UPDLOCK, HOLDLOCK en el orden canónico).
         /// Debe invocarse al inicio de la transacción, ANTES de bloquear dbo.Miembros u otras tablas de negocio.
         /// Ante rechazo del servidor (50097/50078), revierte primero la transacción antes de cerrar la sesión local.
+        /// <para>
+        /// Falla cerrado (#69): si falta el procedimiento lanza <see cref="EsquemaIncompletoException"/>, y un operador sin sesión
+        /// de servidor se rechaza. Solo una base anterior a la migración 006, que no emite sesiones y por tanto no tiene nada que
+        /// revocar en el servidor, continúa con la comprobación local.
+        /// </para>
         /// </summary>
         internal static void VerificarSesionServidorEnTransaccion(
             SqlConnection conn,
@@ -377,13 +399,12 @@ namespace Gym_System.Core
             bool cerrarSesionSiRechazada = true,
             bool mensajeContingencia = false)
         {
-            if (operador == null || !operador.TieneSesionServidor)
+            if (operador == null)
             {
-                return;
+                throw new ArgumentNullException(nameof(operador));
             }
 
-            byte[] token = operador.TokenSesionServidor;
-            if (token == null || token.Length != 32)
+            if (!operador.TieneSesionServidor && !BaseEmiteSesiones(conn, tx))
             {
                 return;
             }
@@ -393,14 +414,56 @@ namespace Gym_System.Core
                 using (SqlCommand cmd = new SqlCommand("dbo.usp_SesionOperador_VerificarVigente", conn, tx))
                 {
                     cmd.CommandType = CommandType.StoredProcedure;
-                    cmd.Parameters.Add("@TokenSesion", SqlDbType.VarBinary, 32).Value = token;
                     cmd.Parameters.Add("@Renovar", SqlDbType.Bit).Value = renovarEnServidor;
-                    cmd.ExecuteNonQuery();
+                    EjecutarConTokenSesion(cmd, operador, permiso, generacionSesion, alRevertirAntesDeCerrar, cerrarSesionSiRechazada, mensajeContingencia);
                 }
             }
             catch (SqlException ex) when (ex.Number == 2812)
             {
-                // Base aún sin migración 008: la comprobación local ya verificó que la sesión sigue abierta.
+                if (alRevertirAntesDeCerrar != null)
+                {
+                    alRevertirAntesDeCerrar();
+                }
+
+                throw new EsquemaIncompletoException(
+                    "008_sesiones_autorizacion_transaccional.sql",
+                    "Esquema incompleto: la base de datos no puede comprobar si la sesión del operador sigue vigente " +
+                    "(falta dbo.usp_SesionOperador_VerificarVigente). Aplica las migraciones de database/migrations en orden, " +
+                    "desde la 008; no se guardó nada.");
+            }
+        }
+
+        private static bool BaseEmiteSesiones(SqlConnection conn, SqlTransaction tx)
+        {
+            using (SqlCommand cmd = new SqlCommand(
+                "SELECT CASE WHEN OBJECT_ID(N'dbo.usp_SesionOperador_Abrir', N'P') IS NOT NULL " +
+                "OR OBJECT_ID(N'dbo.usp_SesionOperador_VerificarVigente', N'P') IS NOT NULL THEN 1 ELSE 0 END;",
+                conn,
+                tx))
+            {
+                return Convert.ToInt32(cmd.ExecuteScalar()) == 1;
+            }
+        }
+
+        /// <summary>
+        /// Ejecuta un procedimiento que valida por sí mismo la sesión del operador (parámetro @TokenSesion) dentro de la
+        /// transacción de <paramref name="cmd"/>. Sin sesión de servidor envía NULL y el procedimiento la rechaza: la identidad
+        /// nunca se declara. Ante rechazo (50097/50078), revierte primero la transacción antes de cerrar la sesión local.
+        /// </summary>
+        internal static void EjecutarConTokenSesion(
+            SqlCommand cmd,
+            OperadorAutenticado operador,
+            PermisoOperacion permiso,
+            long generacionSesion,
+            Action alRevertirAntesDeCerrar = null,
+            bool cerrarSesionSiRechazada = true,
+            bool mensajeContingencia = false)
+        {
+            byte[] token = operador.TokenSesionServidor;
+            try
+            {
+                cmd.Parameters.Add("@TokenSesion", SqlDbType.VarBinary, 32).Value = (object)token ?? DBNull.Value;
+                cmd.ExecuteNonQuery();
             }
             catch (SqlException ex) when (ex.Number == 50097 || ex.Number == 50078)
             {
@@ -424,7 +487,10 @@ namespace Gym_System.Core
             }
             finally
             {
-                Array.Clear(token, 0, token.Length);
+                if (token != null)
+                {
+                    Array.Clear(token, 0, token.Length);
+                }
             }
         }
 

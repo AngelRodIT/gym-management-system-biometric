@@ -1,4 +1,4 @@
-/*
+﻿/*
 ================================================================================
  Gym System - Migración 005: Medio de pago y comprobante interno en dbo.Pagos
  Archivo: database/migrations/005_comprobantes.sql

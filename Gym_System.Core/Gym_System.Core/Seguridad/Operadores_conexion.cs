@@ -1124,8 +1124,8 @@ namespace Gym_System.Core
                 }
                 catch (SqlException ex) when (ex.Number == 2812)
                 {
-                    // Base aún sin migración 008: nunca invocar usp_SesionOperador_Renovar desde ValidarSinRenovar.
-                    return true;
+                    // Sin el procedimiento (falta la migración 008) no puede comprobarse la vigencia: falla cerrado (#69).
+                    return false;
                 }
             }
         }

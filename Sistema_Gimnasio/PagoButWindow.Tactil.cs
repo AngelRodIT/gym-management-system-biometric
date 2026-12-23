@@ -98,7 +98,7 @@ namespace Sistema_Gimnasio
             string estado = string.Empty;
             try
             {
-                DataTable dt = new Miembro_Conexion().ObtenerUsuarioPorId(_idMiembro);
+                DataTable dt = _crearMiembroConexion().ObtenerUsuarioPorId(_idMiembro);
                 if (dt != null && dt.Rows.Count > 0)
                 {
                     DataRow fila = dt.Rows[0];

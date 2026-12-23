@@ -522,6 +522,19 @@ namespace Sistema_Gimnasio
                 _coordinador.RegistrarResultadoIncierto(referenciaPendiente, ex.Message, verificadoNoExiste: false);
                 _mostrarMensaje(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
+            catch (ConflictoReferenciaOperacionException ex)
+            {
+                // El servidor sí respondió: la referencia es de otro socio (o no está vinculada a este) y no se anuló nada.
+                // Reintentar daría siempre el mismo resultado, así que se libera la pendiente como en verificar y cobrar.
+                _controlReintento.DescartarPendiente(
+                    clavePendiente.IdMiembro,
+                    clavePendiente.IdMembresia,
+                    clavePendiente.FechaPago,
+                    clavePendiente.Monto);
+                _coordinador.RegistrarRechazoLimpio(ex.Message);
+                ActualizarInterfazEstado();
+                _mostrarMensaje(ex.Message, "Conflicto de operación", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
             catch (Exception ex)
             {
                 // La pendiente se conserva: sin confirmación del servidor no se permite un cobro nuevo.

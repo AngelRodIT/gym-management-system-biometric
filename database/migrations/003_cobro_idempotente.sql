@@ -1,4 +1,4 @@
-/*
+﻿/*
 ================================================================================
  Gym System - Migración 003: Cobros vinculados a socio y reintentos idempotentes
  Archivo: database/migrations/003_cobro_idempotente.sql
