@@ -735,9 +735,10 @@ namespace Sistema_Gimnasio.Views
             bool focoEnFicha = FocoEnFicha();
             membersDataGrid.SelectedItem = null;
 
-            // El foco vuelve a la fila de la que salió la ficha, no al principio de la ventana.
-            if (focoEnFicha)
+            // El foco vuelve a la fila de la que salió la ficha, no al principio de la ventana; Enter la abre de nuevo.
+            if (focoEnFicha && fila != null)
             {
+                membersDataGrid.CurrentCell = new DataGridCellInfo(fila, membersDataGrid.Columns[0]);
                 DataGridRow contenedor = membersDataGrid.ItemContainerGenerator.ContainerFromItem(fila) as DataGridRow;
                 if (contenedor == null || !contenedor.MoveFocus(new TraversalRequest(FocusNavigationDirection.First)))
                 {
