@@ -1,4 +1,4 @@
-/*
+﻿/*
 ================================================================================
  Gym System - Migración 006: Asistencia endurecida y operadores por procedimiento
  Archivo: database/migrations/006_asistencia_endurecida.sql

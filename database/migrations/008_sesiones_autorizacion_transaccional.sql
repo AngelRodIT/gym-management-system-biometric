@@ -1,4 +1,4 @@
-/*
+﻿/*
 ================================================================================
  Gym System - Migración 008: Autorización de operador dentro de la transacción y login sin enumeración
  Archivo: database/migrations/008_sesiones_autorizacion_transaccional.sql

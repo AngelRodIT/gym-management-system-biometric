@@ -1,4 +1,4 @@
-/*
+﻿/*
 ================================================================================
  Gym System - Migración 007: Titularidad de referencias de cobro emitidas
  Archivo: database/migrations/007_anulacion_titularidad.sql

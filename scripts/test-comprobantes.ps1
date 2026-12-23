@@ -110,6 +110,26 @@ VALUES ($OperadorId, HASHBYTES('SHA2_256', $(ConvertTo-SqlHex $token)), DATEADD(
     return ,$token
 }
 
+# Huella de esquema: la consulta indicada más el SHA-256 de cada módulo. En los módulos solo se iguala lo que no forma parte del
+# objeto (comentarios del script antes de CREATE, CRLF/LF y espacios al final de línea o del texto); el resto del cuerpo cuenta.
+function Get-HuellaEsquema([System.Data.SqlClient.SqlConnection]$Connection, [string]$Sql) {
+    $lineas = @(([string](Invoke-SqlScalar -Connection $Connection -Sql $Sql)).Split('~') | Where-Object { $_ })
+    $modulos = New-Object System.Collections.Generic.List[object]
+    $cmd = $Connection.CreateCommand()
+    $cmd.CommandText = "SELECT OBJECT_NAME(object_id), definition FROM sys.sql_modules;"
+    $lector = $cmd.ExecuteReader()
+    try { while ($lector.Read()) { $modulos.Add(@($lector.GetString(0), $lector.GetString(1))) } } finally { $lector.Close() }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        foreach ($m in $modulos) {
+            $texto = $m[1].Substring([Math]::Max(0, $m[1].IndexOf("CREATE ", [System.StringComparison]::Ordinal))).Replace("`r`n", "`n")
+            $texto = [regex]::Replace($texto, '[ \t]+(?=\n|$)', '').TrimEnd()
+            $lineas += "MOD $($m[0]) " + [System.BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($texto))).Replace("-", "")
+        }
+    } finally { $sha.Dispose() }
+    return $lineas
+}
+
 function ConvertTo-SqlHex([byte[]]$Bytes) {
     return "0x" + [System.BitConverter]::ToString($Bytes).Replace("-", "")
 }
@@ -3565,7 +3585,6 @@ SELECT @Ok;
                     Assert-Check "SQL (#69): SistemaGimnasio.sql crea todos los procedimientos que invoca Core y el rol puede ejecutarlos" (($procsCore.Count -ge 15) -and ($procsAusentes.Count -eq 0)) `
                         "$($procsCore.Count) procedimientos en Core; ausentes o sin EXECUTE: [$($procsAusentes -join ', ')]"
 
-                    # Los módulos se comparan sin espacios ni lo que precede a CREATE (la sangría y los comentarios externos no son parte del objeto).
                     $huellaEsquemaSql = @"
 SELECT (SELECT l + N'~' FROM (
     SELECT N'COL ' + t.name + N'.' + c.name + N' ' + ty.name + N' ' + CONCAT(c.max_length, N',', c.precision, N',', c.scale, N',', c.is_nullable, N',', c.is_identity) AS l
@@ -3575,15 +3594,13 @@ SELECT (SELECT l + N'~' FROM (
     UNION ALL SELECT N'CK ' + OBJECT_NAME(parent_object_id) + N' ' + definition FROM sys.check_constraints
     UNION ALL SELECT N'DF ' + OBJECT_NAME(parent_object_id) + N'.' + COL_NAME(parent_object_id, parent_column_id) + N' ' + definition FROM sys.default_constraints
     UNION ALL SELECT N'PER ' + OBJECT_NAME(major_id) + N' ' + permission_name + N' ' + state_desc FROM sys.database_permissions WHERE class = 1 AND grantee_principal_id = DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime') AND major_id > 0
-    UNION ALL SELECT N'MOD ' + OBJECT_NAME(object_id) + N' ' + CONVERT(NVARCHAR(64), HASHBYTES('SHA2_256', REPLACE(REPLACE(REPLACE(REPLACE(
-        SUBSTRING(definition, CHARINDEX(N'CREATE ', definition), LEN(definition)), CHAR(13), N''), CHAR(10), N''), CHAR(9), N''), N' ', N'')), 2) FROM sys.sql_modules
 ) AS x ORDER BY l COLLATE Latin1_General_100_BIN2 FOR XML PATH(''), TYPE).value('.', 'NVARCHAR(MAX)');
 "@
-                    $lineasLimpia = @(([string](Invoke-SqlScalar -Connection $cleanConn -Sql $huellaEsquemaSql)).Split('~'))
+                    $lineasLimpia = @(Get-HuellaEsquema $cleanConn $huellaEsquemaSql)
                     foreach ($mig in @(Get-ChildItem -LiteralPath (Join-Path $RepoRoot "database\migrations") -Filter "*.sql" -File | Sort-Object Name)) {
                         Invoke-SqlBatches -Connection $cleanConn -SqlScript (Get-Content -LiteralPath $mig.FullName -Raw -Encoding UTF8)
                     }
-                    $lineasMigrada = @(([string](Invoke-SqlScalar -Connection $cleanConn -Sql $huellaEsquemaSql)).Split('~'))
+                    $lineasMigrada = @(Get-HuellaEsquema $cleanConn $huellaEsquemaSql)
                     $difEsquema = @(Compare-Object -ReferenceObject $lineasLimpia -DifferenceObject $lineasMigrada)
                     Assert-Check "SQL (#69): paridad: aplicar todas las migraciones sobre SistemaGimnasio.sql no cambia tablas, restricciones, módulos ni permisos" (($lineasLimpia.Count -gt 200) -and ($difEsquema.Count -eq 0)) `
                         "$($lineasLimpia.Count) elementos; diferencias: $((@($difEsquema | Select-Object -First 10 | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" })) -join '; ')"
@@ -3591,7 +3608,7 @@ SELECT (SELECT l + N'~' FROM (
                     # Reejecutar la 006 o la 008 después de la 010 no devuelve la lectura de la hora anterior a los bloqueos.
                     Invoke-SqlBatches -Connection $cleanConn -SqlScript $mig006Text
                     Invoke-SqlBatches -Connection $cleanConn -SqlScript $mig008Text
-                    $difReejecucion = @(Compare-Object -ReferenceObject $lineasMigrada -DifferenceObject @(([string](Invoke-SqlScalar -Connection $cleanConn -Sql $huellaEsquemaSql)).Split('~')))
+                    $difReejecucion = @(Compare-Object -ReferenceObject $lineasMigrada -DifferenceObject @(Get-HuellaEsquema $cleanConn $huellaEsquemaSql))
                     Assert-Check "SQL (#69): reejecutar la 006 y la 008 tras la 010 conserva los procedimientos de sesión corregidos" ($difReejecucion.Count -eq 0) "Diferencias: $($difReejecucion.Count)"
 
                     # #69 (a): la función canónica no depende del nivel de compatibilidad (TRANSLATE exigía SQL Server 2017 en adelante).

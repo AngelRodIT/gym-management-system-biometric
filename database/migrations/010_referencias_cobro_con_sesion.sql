@@ -1,4 +1,4 @@
-/*
+﻿/*
 ================================================================================
  Gym System - Migración 010: Emisión y anulación de referencias de cobro con sesión de operador (#69)
  Archivo: database/migrations/010_referencias_cobro_con_sesion.sql

@@ -347,12 +347,25 @@ function Get-SchemaLines([string]$Instance, [string]$Database) {
         "SELECT 'IX', OBJECT_NAME(i.object_id), i.name, i.is_unique, ISNULL(i.filter_definition, N'') FROM sys.indexes i JOIN sys.tables t ON t.object_id = i.object_id WHERE i.name IS NOT NULL AND i.is_primary_key = 0 AND t.is_ms_shipped = 0;",
         "SELECT 'CK', OBJECT_NAME(ck.parent_object_id), ck.name FROM sys.check_constraints ck;",
         "SELECT 'DF', OBJECT_NAME(dc.parent_object_id), COL_NAME(dc.parent_object_id, dc.parent_column_id), dc.definition FROM sys.default_constraints dc;",
-        "SELECT 'OBJ', o.type, SCHEMA_NAME(o.schema_id), o.name FROM sys.objects o WHERE o.is_ms_shipped = 0 AND o.type IN ('U', 'V', 'P', 'FN', 'IF', 'TF', 'TR');",
-        "SELECT 'MOD', OBJECT_NAME(m.object_id), CONVERT(VARCHAR(64), HASHBYTES('SHA2_256', REPLACE(REPLACE(REPLACE(REPLACE(SUBSTRING(m.definition, CHARINDEX(N'CREATE ', m.definition), LEN(m.definition)), CHAR(13), N''), CHAR(10), N''), CHAR(9), N''), N' ', N'')), 2) FROM sys.sql_modules m;"
+        "SELECT 'OBJ', o.type, SCHEMA_NAME(o.schema_id), o.name FROM sys.objects o WHERE o.is_ms_shipped = 0 AND o.type IN ('U', 'V', 'P', 'FN', 'IF', 'TF', 'TR');"
     )
     $all = New-Object System.Collections.Generic.List[string]
     foreach ($q in $queries) { foreach ($row in (Get-SqlRows $Instance $Database $q)) { $all.Add($row) } }
+    foreach ($name in (Get-SqlRows $Instance $Database "SELECT OBJECT_NAME(object_id) FROM sys.sql_modules;")) {
+        $all.Add("MOD|$name|" + (Get-TextSha256 (Get-NormalizedModule (Get-ModuleDefinition $Instance $Database $name))))
+    }
     return ,(@($all) | Sort-Object)
+}
+
+function Get-ModuleDefinition([string]$Instance, [string]$Database, [string]$Name) {
+    return [string](Invoke-SqlScalar $Instance $Database "SELECT definition FROM sys.sql_modules WHERE object_id = OBJECT_ID(N'dbo.$Name');")
+}
+
+function Get-NormalizedModule([string]$Definition) {
+    # Solo se iguala lo que no forma parte del objeto: comentarios del script antes de CREATE, CRLF/LF y espacios al final de
+    # línea o del texto. Sangría, espacios interiores, comentarios, mayúsculas y acentos del cuerpo sí cuentan.
+    $text = $Definition.Substring([Math]::Max(0, $Definition.IndexOf("CREATE ", [System.StringComparison]::Ordinal)))
+    return [regex]::Replace($text.Replace("`r`n", "`n"), '[ \t]+(?=\n|$)', '').TrimEnd()
 }
 
 function Get-DataLines([string]$Instance, [string]$Database) {
@@ -883,6 +896,11 @@ try {
             (Test-Path -LiteralPath (Join-Path $extractV1 "scripts\Install-Gym.ps1")) -and (Test-Path -LiteralPath (Join-Path $extractV1 "scripts\Backup-Database.ps1"))
         )
         $repoMigrations = @(Get-ChildItem -LiteralPath (Join-Path $RepoRoot "database\migrations") -Filter "*.sql" | Sort-Object Name | ForEach-Object { $_.Name })
+        $sqlSinBom = @(@(Get-ChildItem -LiteralPath (Join-Path $extractV1 "database") -Filter "*.sql" -File -Recurse) + @(Get-Item -LiteralPath (Join-Path $extractV1 "scripts\Configure-SqlLeastPrivilege.sql")) | Where-Object {
+            $b = [System.IO.File]::ReadAllBytes($_.FullName)
+            (@($b | Where-Object { $_ -gt 127 }).Count -gt 0) -and -not ($b[0] -eq 0xEF -and $b[1] -eq 0xBB -and $b[2] -eq 0xBF)
+        } | ForEach-Object { $_.Name })
+        Assert-Check "Los .sql de esquema, migraciones y privilegios con acentos llevan BOM UTF-8 (sqlcmd.exe los lee bien) (#69)" ($sqlSinBom.Count -eq 0) "sin BOM: [$($sqlSinBom -join ', ')]"
         Assert-Check "Paquete incluye esquema inicial y migraciones 001..010 en orden" (
             (Test-Path -LiteralPath (Join-Path $extractV1 "database\SistemaGimnasio.sql")) -and
             ($repoMigrations -contains "004_asistencia.sql") -and
@@ -1106,6 +1124,29 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visita Sintética', '2
             Assert-Check "Convergencia: base inicial v1 + migraciones = SistemaGimnasio.sql + migraciones" ([string]::IsNullOrEmpty($schemaDiff)) $(if ($schemaDiff) { "Diferencias: $schemaDiff" } else { "$($curSchema.Count) elementos de esquema idénticos" })
             $difLimpio = Compare-Lines $curSinMigrar $curSchema
             Assert-Check "Paridad: SistemaGimnasio.sql ya contiene todo lo que crean las migraciones, incluido el texto de los procedimientos (#69)" ([string]::IsNullOrEmpty($difLimpio)) $(if ($difLimpio) { "Diferencias: $difLimpio" } else { "sin cambios al migrar" })
+            # Control de la comparación: ignora los finales de línea y detecta cambios mínimos del cuerpo (lógica, espacios en un literal, acentos).
+            $moduloControl = "usp_SesionOperador_VerificarVigente"
+            $defControl = Get-ModuleDefinition $testInstance $curDb $moduloControl
+            $alterControl = { param([string]$Texto) Invoke-SqlNonQuery $testInstance $curDb ([regex]::Replace($Texto, 'CREATE\s+(OR\s+ALTER\s+)?PROCEDURE', 'CREATE OR ALTER PROCEDURE')) }
+            $variantes = [ordered]@{
+                "finales de línea" = @{ Texto = $(if ($defControl.Contains("`r`n")) { $defControl.Replace("`r`n", "`n") } else { $defControl.Replace("`n", "`r`n") }); Difiere = $false }
+                "lógica" = @{ Texto = $defControl.Replace("@Expira <= @Ahora", "@Expira < @Ahora"); Difiere = $true }
+                "espacio en un literal" = @{ Texto = $defControl.Replace("cuenta inactiva", "cuenta  inactiva"); Difiere = $true }
+                "acento" = @{ Texto = $defControl.Replace("sesión", "sesion"); Difiere = $true }
+            }
+            $controlFallos = @()
+            foreach ($v in $variantes.Keys) {
+                if ($variantes[$v].Texto -ceq $defControl) { $controlFallos += "$v (la variante no cambia nada)"; continue }
+                & $alterControl $variantes[$v].Texto
+                $esquemaVariante = Get-SchemaLines $testInstance $curDb
+                $difVariante = @(Compare-Object -ReferenceObject @($curSchema) -DifferenceObject @($esquemaVariante))
+                $esperadas = if ($variantes[$v].Difiere) { 2 } else { 0 }
+                if ($difVariante.Count -ne $esperadas -or @($difVariante | Where-Object { $_.InputObject -notlike "MOD|$moduloControl|*" }).Count -ne 0) { $controlFallos += "$v (diferencias=$($difVariante.Count), esperadas=$esperadas)" }
+            }
+            & $alterControl $defControl
+            $esquemaRestaurado = Get-SchemaLines $testInstance $curDb
+            $restaurado = [string]::IsNullOrEmpty((Compare-Lines $curSchema $esquemaRestaurado))
+            Assert-Check "Control de paridad: los finales de línea no cuentan y un cambio real del cuerpo (lógica, espacio en literal, acento) se detecta (#69)" (($controlFallos.Count -eq 0) -and $restaurado) $(if ($controlFallos.Count) { $controlFallos -join '; ' } else { "$($variantes.Count) variantes de $moduloControl" })
             $dataKept = Get-SqlRows $testInstance $histDb "SELECT CAST((SELECT COUNT(*) FROM dbo.Membresias) AS VARCHAR(10)) + '|' + CAST((SELECT COUNT(*) FROM dbo.Miembros) AS VARCHAR(10)) + '|' + CAST((SELECT COUNT(*) FROM dbo.Pagos) AS VARCHAR(10)) + '|' + CAST((SELECT COUNT(*) FROM dbo.Visitas) AS VARCHAR(10)) + '|' + CAST((SELECT SUM(Monto) FROM dbo.Pagos) AS VARCHAR(20));"
             Assert-Check "Migraciones conservan los datos de la base inicial" ($dataKept[0] -eq "2|1|2|1|3550.00") "Membresias|Miembros|Pagos|Visitas|SumaPagos = $($dataKept[0])"
 
@@ -1278,6 +1319,10 @@ SELECT CASE WHEN COL_LENGTH(N'dbo.Membresias', N'activa') IS NOT NULL AND OBJECT
  AND DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime') IS NOT NULL AND IS_ROLEMEMBER(N'rl_GymAppRuntime', N'$runtimeLogin') = 1
  AND ISNULL(IS_ROLEMEMBER(N'db_datawriter', N'$runtimeLogin'), 0) = 0 AND ISNULL(IS_ROLEMEMBER(N'db_owner', N'$runtimeLogin'), 0) = 0 THEN 1 ELSE 0 END;
 "@)
+            # sqlcmd.exe lee un .sql UTF-8 sin BOM con la página de códigos del sistema: «sesión» se instalaría como «sesiÃ³n» o «sesi├│n».
+            $modulosMal = Get-SqlRows $testInstance $dbName "SELECT OBJECT_NAME(object_id) FROM sys.sql_modules WHERE CHARINDEX(NCHAR(195) COLLATE Latin1_General_100_BIN2, definition) > 0 OR CHARINDEX(NCHAR(9500) COLLATE Latin1_General_100_BIN2, definition) > 0 OR CHARINDEX(NCHAR(65533) COLLATE Latin1_General_100_BIN2, definition) > 0;"
+            $modulosAcento = [int](Invoke-SqlScalar $testInstance $dbName "SELECT COUNT(*) FROM sys.sql_modules WHERE CHARINDEX(N'sesi' + NCHAR(243) + N'n' COLLATE Latin1_General_100_BIN2, definition) > 0;")
+            Assert-Check "Los procedimientos instalados conservan los acentos de sus mensajes (#69)" (($modulosMal.Count -eq 0) -and ($modulosAcento -ge 5)) "con texto corrupto: [$($modulosMal -join ', ')]; con 'sesión' correcto: $modulosAcento"
             Assert-Check "Base creada, migrada (001..010, referencias de cobro con sesión) y con rl_GymAppRuntime para la cuenta de operación" ($dbChecks -eq 1) "Login $runtimeLogin solo en rl_GymAppRuntime"
 
             $r = Invoke-ChildScript $installScript ($baseArgs + @("-PackagePath", $zipV1, "-BackupDirectory", $backupDir))

@@ -1,4 +1,4 @@
-/*
+﻿/*
 ================================================================================
  Gym System - Endurecimiento de privilegios mínimos SQL para el login de la app
  Archivo: scripts/Configure-SqlLeastPrivilege.sql
