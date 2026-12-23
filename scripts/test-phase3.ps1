@@ -186,7 +186,11 @@ $clearsEventsOnDispose = $managerContent -match 'HuellaParaVerificar\s*=\s*null'
 Assert-Check "FingerprintManager clears event handlers on Dispose" $clearsEventsOnDispose `
     $(if ($clearsEventsOnDispose) { "FingerprintManager clears all event subscriptions on Dispose to prevent leaks" } else { "Missing event handler cleanup in FingerprintManager.Dispose" })
 
-$disposesReader = $managerContent -match '_reader\.Dispose\(\)'
+# Los tres cierres (Dispose, falla y reapertura) pasan por CerrarLector, que libera el Reader.
+$disposesReader = $managerContent -match 'void\s+CerrarLector\(Reader\s+reader\)\s*\{\s*try\s*\{\s*reader\?\.Dispose\(\);' -and
+    $managerContent -match 'public\s+void\s+Dispose\(\)[\s\S]{0,1400}?CerrarLector\(reader\);' -and
+    $managerContent -match 'void\s+CerrarPorFalla\([^)]*\)[\s\S]{0,900}?CerrarLector\(reader\);' -and
+    $managerContent -match 'string\s+ReabrirLector\([^)]*\)\s*\{\s*CerrarLector\(anterior\);'
 Assert-Check "FingerprintManager disposes _reader" $disposesReader `
     $(if ($disposesReader) { "FingerprintManager disposes Reader hardware resource" } else { "Missing _reader.Dispose() in FingerprintManager" })
 
@@ -204,7 +208,7 @@ $onCapturedTryCatch = $managerContent -match 'private\s+void\s+OnCaptured\s*\([^
 Assert-Check "OnCaptured is protected with try-catch" $onCapturedTryCatch `
     $(if ($onCapturedTryCatch) { "OnCaptured callback is fully protected against unhandled exceptions" } else { "OnCaptured lacks enclosing try-catch block" })
 
-$guardsCapabilities = $managerContent -match '_reader\.Capabilities\.Resolutions' -and $managerContent -match '_reader\.Capabilities\s*=='
+$guardsCapabilities = $managerContent -match '\breader\.Capabilities\.Resolutions' -and $managerContent -match '\breader\.Capabilities\s*=='
 Assert-Check "FingerprintManager guards reader Capabilities" $guardsCapabilities `
     $(if ($guardsCapabilities) { "Capabilities and Resolutions are validated before CaptureAsync" } else { "Capabilities null-guard missing in FingerprintManager" })
 
@@ -502,12 +506,29 @@ namespace BiometricApp.Tests
                     ComprobacionHuella r = BiometricCache.ComprobarHuellaNueva(Dedo(30), 2);
                     Exigir(r.DatosNoDisponibles && r.MensajeError.Contains("#7") && r.MensajeError.Contains("#8") && !r.MensajeError.Contains("Repite la captura"), "todas ilegibles: " + r.MensajeError);
                     // Reemplazar la del 7 se detiene en la del 8 y viceversa: mandar a la ficha no llevaría a ninguna parte.
-                    Exigir(BiometricCache.ComprobarHuellaNueva(Dedo(30), 7).DatosNoDisponibles && r.MensajeError.Contains("administración") && !r.MensajeError.Contains("ficha"), "varias ilegibles: " + r.MensajeError);
+                    Exigir(r.MensajeError.Contains("administración") && !r.MensajeError.Contains("ficha"), "varias ilegibles: " + r.MensajeError);
+                    ComprobacionHuella reemplazo = BiometricCache.ComprobarHuellaNueva(Dedo(30), 7);
+                    Exigir(reemplazo.DatosNoDisponibles && reemplazo.MensajeError.Contains("#8") && !reemplazo.MensajeError.Contains("#7"), "reemplazar una de dos ilegibles: " + reemplazo.MensajeError);
 
                     registros = new[] { Registro(1, 10), ilegible(7) };
                     Preparar(() => 1, () => registros);
                     r = BiometricCache.ComprobarHuellaNueva(Dedo(30), 2);
                     Exigir(r.MensajeError.Contains("#7") && !r.MensajeError.Contains("#1") && r.MensajeError.Contains("ficha") && !r.MensajeError.Contains("Repite la captura"), "una ilegible: " + r.MensajeError);
+
+                    // Una ilegible y una legible que falla al comparar: solo la primera está dañada.
+                    registros = new[] { Registro(1, 10), Registro(8, 80), ilegible(7) };
+                    Preparar(() => 1, () => registros);
+                    Func<Fmd, Fmd, CompareResult> fallaCon8 = (a, b) => new CompareResult(b.Bytes[0] == 80 ? Constants.ResultCode.DP_FAILURE : Constants.ResultCode.DP_SUCCESS, int.MaxValue);
+                    BiometricCache.SeamComparador = fallaCon8;
+                    r = BiometricCache.ComprobarHuellaNueva(Dedo(30), 2);
+                    Exigir(r.MensajeError.Contains("#7") && !r.MensajeError.Contains("#8") && r.MensajeError.Contains("ficha"), "ilegible y fallo de comparación: " + r.MensajeError);
+
+                    // Sin ilegibles, el fallo de comparación no señala un registro dañado ni manda reemplazarlo.
+                    registros = new[] { Registro(1, 10), Registro(8, 80) };
+                    Preparar(() => 1, () => registros);
+                    BiometricCache.SeamComparador = fallaCon8;
+                    r = BiometricCache.ComprobarHuellaNueva(Dedo(30), 2);
+                    Exigir(r.DatosNoDisponibles && r.MensajeError.Contains("#8") && !r.MensajeError.Contains("ficha"), "fallo de comparación: " + r.MensajeError);
 
                     // Si además falla con todas las legibles, sí es la recién capturada.
                     registros = new[] { Registro(1, 10), Registro(2, 20), ilegible(7) };
@@ -596,6 +617,18 @@ namespace BiometricApp.Tests
                     ExigirAviso("detenida y reanudada al extraer", sdk => { sdk.Lector.SeamExtraerCaracteristicas = f => { reanudar(sdk); return Dedo(10); }; sdk.Tocar(); });
                     // Imagen recibida en el acceso; el alta se abre mientras se extraen las características y el SDK no saca ninguna (#85).
                     ExigirAviso("sin características con el alta ya abierta", sdk => { sdk.Lector.SeamExtraerCaracteristicas = f => { sdk.Lector.IniciarEnrolamiento(); return null; }; sdk.Tocar(); Exigir(sdk.Progreso == 0, "contó para el alta"); });
+                    // Abrir el alta no convierte en cancelación una lectura a medias: ante la duda, se invalida (#85).
+                    ExigirAviso("incompleta con el alta ya abierta", sdk => { sdk.Lector.IniciarEnrolamiento(); sdk.Responder(incompleta); Exigir(sdk.Progreso == 0, "contó para el alta"); });
+                    ExigirAviso("sin resultado con el alta ya abierta", sdk => { sdk.Lector.IniciarEnrolamiento(); sdk.Responder(null); });
+                    ExigirAviso("incompleta con el alta ya cerrada", sdk => { sdk.Lector.IniciarEnrolamiento(); sdk.Lector.Detener(); sdk.Responder(incompleta); sdk.Lector.IniciarVerificacion(); });
+                    ExigirAviso("huella que llega tarde, con el lector ya reabierto para el alta", sdk =>
+                    {
+                        sdk.Lector.IniciarEnrolamiento();
+                        Action<CaptureResult> tardio = sdk.Retener();
+                        Exigir(SpinWait.SpinUntil(() => sdk.Pendientes == 1, 10000), "el lector quedó sin pedir muestras");
+                        tardio(SdkSimulado.Toque());
+                        Exigir(sdk.Progreso == 0, "contó para el alta");
+                    });
                     ExigirAviso("sin características, detenida y reanudada al extraer", sdk => { sdk.Lector.SeamExtraerCaracteristicas = f => { reanudar(sdk); return null; }; sdk.Tocar(); });
                     // Pedida por el acceso y entregada con el alta ya abierta o tras «Repetir captura» en ella.
                     ExigirAviso("huella al abrir el alta", sdk => { sdk.Lector.IniciarEnrolamiento(); sdk.Tocar(); Exigir(sdk.Progreso == 0, "contó para el alta"); });
@@ -645,13 +678,114 @@ namespace BiometricApp.Tests
                     sdk.CompletarIntento();
                 });
 
+                Probar(resultados, "callback tardío: tras la espera, con otra petición ya aceptada, no la consume ni cuenta en el intento nuevo (#85)", () =>
+                {
+                    CaptureResult cancelada = SdkSimulado.Cancelada(), fallida = new CaptureResult(Constants.ResultCode.DP_INVALID_DEVICE, Constants.CaptureQuality.DP_QUALITY_CANCELED, 0, null);
+                    foreach (CaptureResult respuesta in new[] { SdkSimulado.Toque(), cancelada, fallida, null })
+                    {
+                        SdkSimulado sdk = new SdkSimulado();
+                        sdk.Lector.IniciarEnrolamiento();
+                        sdk.Lector.IniciarEnrolamiento();
+                        Action<CaptureResult> tardio = sdk.Retener();
+                        Exigir(SpinWait.SpinUntil(() => sdk.Pendientes == 1, 10000), "el lector quedó sin pedir muestras");
+                        Exigir(sdk.Reaperturas == 1, "pidió otra muestra sin reabrir el lector");
+                        int peticiones = sdk.Peticiones;
+                        tardio(respuesta);
+                        Exigir(sdk.Progreso == 0, "la muestra descartada contó en el intento nuevo");
+                        Exigir(sdk.Pendientes == 1 && sdk.Lector.EstaCapturando && sdk.Peticiones == peticiones && sdk.Lector.IsOpen, "el callback tardío consumió la petición nueva");
+                        sdk.CompletarIntento();
+                    }
+                });
+
+                Probar(resultados, "cada apertura usa su propio Reader del SDK: lo que llega por el anterior no cuenta (#85)", () =>
+                {
+                    Reader detectado = new Reader { Description = (Reader.ReaderDescription)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(Reader.ReaderDescription)) };
+                    Reader a = FingerprintManager.CrearLectorPropio(detectado), b = FingerprintManager.CrearLectorPropio(detectado);
+                    Exigir(!ReferenceEquals(a, detectado) && !ReferenceEquals(a, b) && ReferenceEquals(a.Description, detectado.Description), "dos aperturas compartieron el objeto del SDK");
+                    FieldInfo evento = typeof(Reader).GetField("On_Captured", BindingFlags.Instance | BindingFlags.NonPublic);
+                    Action<Reader> tocar = r => ((Delegate)evento.GetValue(r)).DynamicInvoke(SdkSimulado.Toque());
+                    SdkSimulado sdk = new SdkSimulado();
+                    sdk.Lector.SeamPedirMuestra = callback => Constants.ResultCode.DP_SUCCESS;
+                    sdk.Lector.RegistrarApertura(a);
+                    sdk.Lector.IniciarEnrolamiento();
+                    tocar(a);
+                    Exigir(sdk.Progreso == 1, "no contó la lectura del lector abierto");
+                    sdk.Lector.RegistrarApertura(b);
+                    tocar(a);
+                    Exigir(sdk.Progreso == 1 && sdk.Lector.EstaCapturando, "contó una lectura de la apertura anterior");
+                    tocar(b);
+                    Exigir(sdk.Progreso == 2, "no contó la lectura de la apertura vigente");
+                });
+
+                Probar(resultados, "si no se puede reabrir el lector, avisa y deja de dar por abierto uno que no responde (#85)", () =>
+                {
+                    SdkSimulado sdk = new SdkSimulado();
+                    string aviso = null;
+                    sdk.Lector.ErrorLector += (s, m) => aviso = m;
+                    sdk.Lector.SeamReabrirLector = () => "Error al abrir lector: DP_DEVICE_FAILURE";
+                    sdk.Lector.IniciarEnrolamiento();
+                    sdk.Lector.IniciarEnrolamiento();
+                    sdk.Olvidar();
+                    Exigir(SpinWait.SpinUntil(() => Volatile.Read(ref aviso) != null, 10000), "no avisó");
+                    Exigir(!sdk.Lector.IsOpen && !sdk.Lector.EstaCapturando && sdk.Pendientes == 0, "siguió dándolo por abierto");
+                });
+
+                Probar(resultados, "lector ocupado sin fin: el enrolamiento deja de reintentar, avisa una vez y «Repetir captura» vuelve a intentarlo (#85)", () =>
+                {
+                    SdkSimulado sdk = new SdkSimulado();
+                    Func<Action<CaptureResult>, Constants.ResultCode> pedir = sdk.Lector.SeamPedirMuestra;
+                    int peticiones = 0, avisos = 0, erroresLector = 0;
+                    sdk.Lector.SeamPedirMuestra = callback => { Interlocked.Increment(ref peticiones); return Constants.ResultCode.DP_DEVICE_BUSY; };
+                    sdk.Lector.EnrolamientoError += (s, m) => { if (m.Contains("ocupado")) Interlocked.Increment(ref avisos); };
+                    sdk.Lector.ErrorLector += (s, m) => erroresLector++;
+                    sdk.Lector.IniciarEnrolamiento();
+                    Exigir(SpinWait.SpinUntil(() => Volatile.Read(ref avisos) > 0, 15000), "no avisó tras " + peticiones + " peticiones");
+                    int alAvisar = peticiones;
+                    Thread.Sleep(2500);
+                    Exigir(peticiones == alAvisar && avisos == 1, "siguió reintentando: " + alAvisar + " -> " + peticiones + ", avisos " + avisos);
+                    Exigir(erroresLector == 0, "borró la decisión de la vista de acceso sin que nadie tocara el lector");
+                    sdk.Lector.SeamPedirMuestra = pedir;
+                    sdk.Lector.IniciarEnrolamiento();
+                    sdk.CompletarIntento();
+                });
+
+                Probar(resultados, "lector ocupado: tras detener o cerrar no se vuelve a llamar al SDK (#85)", () =>
+                {
+                    foreach (Action<FingerprintManager> terminar in new Action<FingerprintManager>[] { m => m.Detener(), m => m.Dispose() })
+                    {
+                        SdkSimulado sdk = new SdkSimulado();
+                        int peticiones = 0;
+                        sdk.Lector.SeamPedirMuestra = callback => { Interlocked.Increment(ref peticiones); return Constants.ResultCode.DP_DEVICE_BUSY; };
+                        sdk.Lector.IniciarEnrolamiento();
+                        Exigir(peticiones == 1, "preparación: " + peticiones);
+                        terminar(sdk.Lector);
+                        Thread.Sleep(1500);
+                        Exigir(peticiones == 1, "volvió a pedir una muestra después de terminar");
+                        sdk.Lector.IniciarVerificacion();
+                        Exigir(peticiones == (sdk.Lector.IsOpen ? 2 : 1), "un lector cerrado admitió otra petición");
+                    }
+                });
+
+                Probar(resultados, "detener mientras el SDK acepta la petición la cancela después de aceptada, no antes (#85)", () =>
+                {
+                    SdkSimulado sdk = new SdkSimulado();
+                    Func<Action<CaptureResult>, Constants.ResultCode> pedir = sdk.Lector.SeamPedirMuestra;
+                    int pendientesAlCancelar = -1;
+                    sdk.Lector.SeamCancelarMuestra = () => pendientesAlCancelar = sdk.Pendientes;
+                    sdk.Lector.SeamPedirMuestra = callback => { sdk.Lector.Detener(); return pedir(callback); };
+                    sdk.Lector.IniciarEnrolamiento();
+                    Exigir(pendientesAlCancelar == 1, "la petición quedó viva con la captura cerrada (pendientes al cancelar: " + pendientesAlCancelar + ")");
+                    sdk.EntregarCancelacion();
+                    Exigir(!sdk.Lector.EstaCapturando && sdk.Peticiones == 1, "volvió a pedir con la captura cerrada");
+                });
+
                 Probar(resultados, "«Repetir captura»: si el lector sigue ocupado tras cancelar, se vuelve a pedir la muestra (#85)", () =>
                 {
                     SdkSimulado sdk = new SdkSimulado();
-                    Func<Constants.ResultCode> pedir = sdk.Lector.SeamPedirMuestra;
+                    Func<Action<CaptureResult>, Constants.ResultCode> pedir = sdk.Lector.SeamPedirMuestra;
                     sdk.Lector.IniciarEnrolamiento();
                     int rechazos = 0;
-                    sdk.Lector.SeamPedirMuestra = () => Interlocked.Increment(ref rechazos) <= 2 ? Constants.ResultCode.DP_DEVICE_BUSY : pedir();
+                    sdk.Lector.SeamPedirMuestra = callback => Interlocked.Increment(ref rechazos) <= 2 ? Constants.ResultCode.DP_DEVICE_BUSY : pedir(callback);
                     sdk.Lector.IniciarEnrolamiento();
                     sdk.EntregarCancelacion();
                     Exigir(sdk.Pendientes == 0, "preparación: el lector no estaba ocupado");
@@ -684,20 +818,26 @@ namespace BiometricApp.Tests
             Exigir(sdk.Pendientes == 1, caso + ": el lector no volvió a pedir una muestra");
         }
 
-        // SDK mínimo: una petición pendiente a la vez, y las respuestas entran por FingerprintManager.OnCaptured, el manejador real
-        // de Reader.On_Captured.
+        // SDK mínimo: una petición pendiente a la vez; la respuesta entra por el manejador real de Reader.On_Captured de la apertura
+        // que la aceptó.
         internal sealed class SdkSimulado
         {
-            private static readonly MethodInfo Callback = typeof(FingerprintManager).GetMethod("OnCaptured", BindingFlags.Instance | BindingFlags.NonPublic);
-            private int _pendientes;
+            private Action<CaptureResult> _pendiente;
             public readonly FingerprintManager Lector = LectorAbierto();
             public readonly List<Fmd> Publicadas = new List<Fmd>();
             public int Cancelaciones;
+            public int Peticiones;
+            public int Reaperturas;
             public int Progreso;
 
             public SdkSimulado()
             {
-                Lector.SeamPedirMuestra = () => Interlocked.CompareExchange(ref _pendientes, 1, 0) == 0 ? Constants.ResultCode.DP_SUCCESS : Constants.ResultCode.DP_DEVICE_BUSY;
+                Lector.SeamPedirMuestra = callback =>
+                {
+                    Interlocked.Increment(ref Peticiones);
+                    return Interlocked.CompareExchange(ref _pendiente, callback, null) == null ? Constants.ResultCode.DP_SUCCESS : Constants.ResultCode.DP_DEVICE_BUSY;
+                };
+                Lector.SeamReabrirLector = () => { Interlocked.Increment(ref Reaperturas); Olvidar(); return null; };
                 Lector.SeamCancelarMuestra = () => Cancelaciones++;
                 Lector.SeamExtraerCaracteristicas = f => Dedo(99);
                 Lector.SeamCrearPlantilla = capturas => capturas.Count() == 4 ? Dedo(50) : null;
@@ -705,13 +845,25 @@ namespace BiometricApp.Tests
                 Lector.EnrolamientoCompleto += (s, p) => Publicadas.Add(p);
             }
 
-            public int Pendientes { get { return Volatile.Read(ref _pendientes); } }
+            public int Pendientes { get { return Volatile.Read(ref _pendiente) != null ? 1 : 0; } }
 
-            public void Olvidar() { Interlocked.Exchange(ref _pendientes, 0); }
+            public void Olvidar() { Interlocked.Exchange(ref _pendiente, null); }
 
-            public void Tocar() { Responder(new CaptureResult(Constants.ResultCode.DP_SUCCESS, Constants.CaptureQuality.DP_QUALITY_GOOD, 0, (Fid)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(Fid)))); }
+            // El SDK deja libre el lector pero todavía no ha entregado la respuesta: se entrega después con lo que devuelve.
+            public Action<CaptureResult> Retener()
+            {
+                Action<CaptureResult> callback = Interlocked.Exchange(ref _pendiente, null);
+                Exigir(callback != null, "el lector no había pedido ninguna muestra");
+                return callback;
+            }
 
-            public void EntregarCancelacion() { Responder(new CaptureResult(Constants.ResultCode.DP_SUCCESS, Constants.CaptureQuality.DP_QUALITY_CANCELED, 0, null)); }
+            public static CaptureResult Toque() { return new CaptureResult(Constants.ResultCode.DP_SUCCESS, Constants.CaptureQuality.DP_QUALITY_GOOD, 0, (Fid)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(Fid))); }
+
+            public static CaptureResult Cancelada() { return new CaptureResult(Constants.ResultCode.DP_SUCCESS, Constants.CaptureQuality.DP_QUALITY_CANCELED, 0, null); }
+
+            public void Tocar() { Responder(Toque()); }
+
+            public void EntregarCancelacion() { Responder(Cancelada()); }
 
             // El intento vigente necesita exactamente cuatro toques.
             public void CompletarIntento()
@@ -725,11 +877,7 @@ namespace BiometricApp.Tests
                 Exigir(Publicadas.Count == 1, "el intento nuevo no publicó su plantilla");
             }
 
-            public void Responder(CaptureResult resultado)
-            {
-                Exigir(Interlocked.CompareExchange(ref _pendientes, 0, 1) == 1, "el lector no había pedido ninguna muestra");
-                Callback.Invoke(Lector, new object[] { resultado });
-            }
+            public void Responder(CaptureResult resultado) { Retener()(resultado); }
         }
 
         // La cuarta lectura queda procesándose en el hilo del lector mientras otro hilo (la interfaz) ejecuta la acción.
@@ -1432,7 +1580,7 @@ namespace BiometricApp.Tests
             foreach ($r in $huellasResultados) {
                 Assert-Check "Huellas (#81): $($r.Key)" ($null -eq $r.Value) $(if ($null -eq $r.Value) { "OK" } else { $r.Value })
             }
-            Assert-Check "Huellas (#81): se ejecutaron los 21 escenarios" ($huellasResultados.Count -eq 21) "$($huellasResultados.Count) escenarios"
+            Assert-Check "Huellas (#81): se ejecutaron los 27 escenarios" ($huellasResultados.Count -eq 27) "$($huellasResultados.Count) escenarios"
 
             # Clean up cache state
             $limpiarMethod.Invoke($null, @())

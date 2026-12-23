@@ -512,7 +512,8 @@ namespace BiometricApp
 
         /// <summary>
         /// Espera máxima de la consulta que recarga todas las plantillas: más holgada que la de la versión porque son muchas filas, pero
-        /// acotada porque también puede haber alguien con el dedo en el lector.
+        /// acotada porque también puede haber alguien con el dedo en el lector. No es un tope de toda la carga: se suman la conexión y la
+        /// lectura de la versión (hasta <see cref="EsperaVersionSegundos"/> cada una) y se repite si las huellas cambian entretanto.
         /// </summary>
         private const int EsperaPlantillasSegundos = 10;
 
@@ -790,16 +791,18 @@ namespace BiometricApp
                     ". Repetir la captura no lo resuelve: avisa a administración para que revise esos registros.";
             }
 
-            if (ilegibles.Count == 1 && sinComparar.Count == 1)
+            if (ilegibles.Count == 1)
             {
                 return "No se puede leer la huella guardada de: miembro " + ListarMiembros(ilegibles) +
                     ". Repetir la captura no lo resuelve: reemplázala desde su ficha.";
             }
 
-            return "No se pudo comparar con la huella registrada de: miembro " + ListarMiembros(sinComparar) + ". Si se repite, reemplázala desde su ficha.";
+            // La plantilla se lee bien y falló la comparación: no consta que el registro esté dañado, así que no se manda reemplazarlo.
+            return "No se pudo completar la comparación con la huella de: miembro " + ListarMiembros(sinComparar) +
+                ". Repite la captura; si vuelve a pasar, avisa a administración.";
         }
 
-        // Se nombra al socio con el registro dañado (no a un posible duplicado) porque hay que arreglarlo para poder seguir.
+        // Se nombra al socio cuya huella impide seguir (no a un posible duplicado) para que se pueda revisar.
         private static string ListarMiembros(List<BiometricRecord> registros)
         {
             const int maximo = 5;

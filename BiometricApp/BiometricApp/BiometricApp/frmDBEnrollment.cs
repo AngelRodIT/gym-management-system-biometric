@@ -131,9 +131,11 @@ namespace BiometricApp
         {
             // Primero el intento nuevo y después la plantilla: si la cuarta lectura del anterior se publica justo ahora, se borra
             // aquí; si aún se está procesando, el lector la descarta por ser de otro intento.
+            // Si el lector se desconectó o no se pudo reabrir, se busca otra vez; de seguir sin él, Inicializar ya muestra el motivo.
+            bool disponible = FingerprintManager.Instance.Inicializar();
             FingerprintManager.Instance.IniciarEnrolamiento();
             TemplateHuellaFinal = null;
-            ActualizarLabel($"Coloque su dedo (1/{FingerprintManager.CAPTURAS_REQUERIDAS})...", Color.FromArgb(70, 92, 46));
+            if (disponible) ActualizarLabel($"Coloque su dedo (1/{FingerprintManager.CAPTURAS_REQUERIDAS})...", Color.FromArgb(70, 92, 46));
         }
 
         private void OnError(object sender, string mensaje)

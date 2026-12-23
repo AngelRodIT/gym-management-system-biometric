@@ -531,6 +531,8 @@ try {
         ($fingerprintMgrText -match 'intento\s*!=\s*IntentoEnrolamiento\s*&&\s*!lectorPerdido\)\s*\{\s*DescartarMuestraAnterior\(') -and
         ($fingerprintMgrText -match 'if\s*\(intento\s*!=\s*IntentoEnrolamiento\)\s*\{[^{}]{0,200}DescartarMuestraAnterior\(modoSolicitado,\s*true\);\s*\}\s*else\s+if\s*\(modoSolicitado\s*==\s*Modo\.Verificacion\)') -and
         ($fingerprintMgrText -match 'void\s+DescartarMuestraAnterior\([^)]*\)\s*\{\s*if\s*\(_modoActual\s*==\s*Modo\.Verificacion[^{]*\{\s*EmitirCapturaDescartada\([\s\S]{0,150}IniciarCaptura\(\);') -and
+        # Respuesta tardía de una petición abandonada: avisa si pudo ser un toque y no pide otra.
+        ($fingerprintMgrText -match 'if\s*\(!pendiente\)\s*\{[^{}]*if\s*\(PuedeSerToque\(captureResult\)\)\s*\{\s*NotificarCapturaDescartada\([^;]*modoSolicitado\);\s*\}\s*return;') -and
         ($ucVerifyText -match 'CapturaDescartada\s*\+=\s*OnCapturaDescartada') -and
         ($ucVerifyText -match 'CapturaDescartada\s*-=\s*OnCapturaDescartada') -and
         ($ucVerifyText -match 'OnCapturaDescartada[\s\S]{0,500}NotificarLecturaNoIdentificada')
