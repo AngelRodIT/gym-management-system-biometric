@@ -1,4 +1,4 @@
-/*
+﻿/*
 ================================================================================
  Gym System - Endurecimiento de privilegios mínimos SQL para el login de la app
  Archivo: scripts/Configure-SqlLeastPrivilege.sql
@@ -30,6 +30,8 @@
    las altas pasan únicamente por dbo.usp_ReferenciaCobro_Anular (WITH EXECUTE AS OWNER), acotadas también por FK_ReferenciaAnulada_Emision.
  - dbo.ReferenciasCobroEmitidas (migración 007): solo SELECT directo y DENY INSERT, UPDATE, DELETE;
    las altas pasan únicamente por dbo.usp_ReferenciaCobro_Emitir (WITH EXECUTE AS OWNER).
+   Ambos procedimientos (migración 010) exigen el token de una sesión vigente y obtienen de él el operador; el
+   EXECUTE no se concede sobre una versión anterior que no lo exija.
  - dbo.SesionesOperador (migración 006): sin acceso directo; solo EXECUTE de los procedimientos de sesión y operadores.
    dbo.ConfiguracionGimnasio: solo SELECT (la zona horaria y la reparación de 004 son solo DBA).
  - dbo.AuditoriaLoginRechazado (migración 008): sin acceso directo (cuenta real de los logins rechazados, solo DBA);
@@ -136,14 +138,28 @@ BEGIN TRY
             DENY INSERT, UPDATE, DELETE ON dbo.ReferenciasCobroEmitidas TO [rl_GymAppRuntime];';
     END;
 
+    -- Emisión y anulación (migración 010): EXECUTE solo si el procedimiento exige el token de la sesión. La versión anterior
+    -- aceptaba el operador como parámetro; mientras siga instalada se retira el permiso (la 010 lo vuelve a conceder).
     IF OBJECT_ID(N'dbo.usp_ReferenciaCobro_Emitir', N'P') IS NOT NULL
     BEGIN
-        EXEC sp_executesql N'GRANT EXECUTE ON dbo.usp_ReferenciaCobro_Emitir TO [rl_GymAppRuntime];';
+        IF EXISTS (SELECT 1 FROM sys.parameters WHERE object_id = OBJECT_ID(N'dbo.usp_ReferenciaCobro_Emitir') AND name = N'@TokenSesion')
+            EXEC sp_executesql N'GRANT EXECUTE ON dbo.usp_ReferenciaCobro_Emitir TO [rl_GymAppRuntime];';
+        ELSE
+        BEGIN
+            EXEC sp_executesql N'REVOKE EXECUTE ON dbo.usp_ReferenciaCobro_Emitir FROM [rl_GymAppRuntime];';
+            PRINT N'AVISO: dbo.usp_ReferenciaCobro_Emitir no exige la sesión del operador; aplica database/migrations/010_referencias_cobro_con_sesion.sql.';
+        END;
     END;
 
     IF OBJECT_ID(N'dbo.usp_ReferenciaCobro_Anular', N'P') IS NOT NULL
     BEGIN
-        EXEC sp_executesql N'GRANT EXECUTE ON dbo.usp_ReferenciaCobro_Anular TO [rl_GymAppRuntime];';
+        IF EXISTS (SELECT 1 FROM sys.parameters WHERE object_id = OBJECT_ID(N'dbo.usp_ReferenciaCobro_Anular') AND name = N'@TokenSesion')
+            EXEC sp_executesql N'GRANT EXECUTE ON dbo.usp_ReferenciaCobro_Anular TO [rl_GymAppRuntime];';
+        ELSE
+        BEGIN
+            EXEC sp_executesql N'REVOKE EXECUTE ON dbo.usp_ReferenciaCobro_Anular FROM [rl_GymAppRuntime];';
+            PRINT N'AVISO: dbo.usp_ReferenciaCobro_Anular no exige la sesión del operador; aplica database/migrations/010_referencias_cobro_con_sesion.sql.';
+        END;
     END;
 
     GRANT SELECT, INSERT ON dbo.Visitas TO [rl_GymAppRuntime];

@@ -143,6 +143,7 @@ try {
     $mig007Path = Join-Path $RepoRoot "database\migrations\007_anulacion_titularidad.sql"
     $mig008Path = Join-Path $RepoRoot "database\migrations\008_sesiones_autorizacion_transaccional.sql"
     $mig009Path = Join-Path $RepoRoot "database\migrations\009_auditoria_rechazo_huella.sql"
+    $mig010Path = Join-Path $RepoRoot "database\migrations\010_referencias_cobro_con_sesion.sql"
     $fingerprintMgrPath = Join-Path $RepoRoot "BiometricApp\BiometricApp\BiometricApp\FingerprintManager.cs"
     $leastPrivPath = Join-Path $RepoRoot "scripts\Configure-SqlLeastPrivilege.sql"
     $asistenciaPath = Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core\Asistencia.cs"
@@ -168,6 +169,7 @@ try {
         @{ Label = "database/migrations/006_asistencia_endurecida.sql"; Path = $mig006Path },
         @{ Label = "database/migrations/008_sesiones_autorizacion_transaccional.sql"; Path = $mig008Path },
         @{ Label = "database/migrations/009_auditoria_rechazo_huella.sql"; Path = $mig009Path },
+        @{ Label = "database/migrations/010_referencias_cobro_con_sesion.sql"; Path = $mig010Path },
         @{ Label = "database/SistemaGimnasio.sql"; Path = $schemaPath },
         @{ Label = "scripts/Configure-SqlLeastPrivilege.sql"; Path = $leastPrivPath },
         @{ Label = "Gym_System.Core/Asistencia.cs"; Path = $asistenciaPath },
@@ -198,6 +200,7 @@ try {
     $mig006Text = Get-Content -LiteralPath $mig006Path -Raw -Encoding UTF8
     $mig007Text = Get-Content -LiteralPath $mig007Path -Raw -Encoding UTF8
     $mig008Text = Get-Content -LiteralPath $mig008Path -Raw -Encoding UTF8
+    $mig010Text = Get-Content -LiteralPath $mig010Path -Raw -Encoding UTF8
     $mig009Text = if (Test-Path -LiteralPath $mig009Path) { Get-Content -LiteralPath $mig009Path -Raw -Encoding UTF8 } else { "" }
     $fingerprintMgrText = Get-Content -LiteralPath $fingerprintMgrPath -Raw -Encoding UTF8
     $leastPrivText = Get-Content -LiteralPath $leastPrivPath -Raw -Encoding UTF8
@@ -2995,8 +2998,9 @@ namespace Gym_System.Tests
                             cerroAntesDeCommit = tareaCerrar4b.Wait(250);
                             sesionSeguiaAbiertaAlCommit = SesionOperador.Actual != null;
                             // Un COMMIT detenido (SQL cortado) no debe congelar la UI: otro hilo sigue leyendo la sesión y registrando actividad.
-                            uiLibreDuranteCommit = Task.Run(() =>
-                                SesionOperador.EstaAutenticado && !SesionOperador.EstaInactiva() && SesionOperador.RegistrarActividad()).Wait(2000);
+                            Task<bool> lecturaUi = Task.Run(() =>
+                                SesionOperador.EstaAutenticado && !SesionOperador.EstaInactiva() && SesionOperador.RegistrarActividad());
+                            uiLibreDuranteCommit = lecturaUi.Wait(2000) && lecturaUi.Result;
                         };
                         ServicioAsistencia svc4b = new ServicioAsistencia(repo4b, TimeSpan.FromMinutes(5));
                         using (SesionOperador.UsarContextoTemporal(op4b, relojUtc))
@@ -3010,7 +3014,7 @@ namespace Gym_System.Tests
                         if (cerroAntesDeCommit || !sesionSeguiaAbiertaAlCommit)
                             throw new Exception("4b: carrera abierta — Cerrar() logró cerrar la sesión entre la comprobación final y tx.Commit() (cerroAntes=" + cerroAntesDeCommit + ", abiertaAlCommit=" + sesionSeguiaAbiertaAlCommit + ").");
                         if (!uiLibreDuranteCommit)
-                            throw new Exception("4b: leer la sesión o registrar actividad desde otro hilo quedó bloqueado mientras duraba el COMMIT.");
+                            throw new Exception("4b: leer la sesión o registrar actividad desde otro hilo quedó bloqueado o devolvió false mientras duraba el COMMIT.");
                         if (Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.SesionesOperador WHERE TokenHash = " + hash4bHex + " AND CerradaUtc IS NOT NULL;") != 1)
                             throw new Exception("4b: la sesión no quedó revocada en SQL tras el COMMIT.");
                     }
@@ -3234,12 +3238,15 @@ namespace Gym_System.Tests
 
                         // 2a) RegistrarPagoIdempotente frente a restablecimiento remoto en curso: espera a Operadores,
                         //     tras el COMMIT del reset recibe 50097 -> AutorizacionException, 0 pagos, vigencia intacta.
+                        //     La referencia se emite antes con la misma instancia, así que quien espera es la transacción del cobro
+                        //     y no la de la emisión (que tiene su propia prueba, «emis47»).
                         byte[] tokPagoA = operadoresSql.AbrirSesionServidor("recep.pago47a", "HASH_PAGO47A");
                         OperadorAutenticado opPagoA = new OperadorAutenticado(idOpPagoA, "recep.pago47a", "Recepcion Pago 47A", RolOperador.Recepcion, relojUtc, false, tokPagoA);
                         using (SesionOperador.UsarContextoTemporal(opPagoA, relojUtc))
                         {
                             ResumenCobro resumenA = caja.PrepararResumenCobro(idSocioPagoA, idPlanBase, fechaPago);
                             SolicitudCobro solA = SolicitudCobro.CrearConfirmada(resumenA, "Efectivo", CobroReferencia.GenerarNueva());
+                            caja.RegistrarReferenciaPendiente(idSocioPagoA, solA.ReferenciaOperacion);
 
                             using (SqlConnection connReset = new SqlConnection(adminCs))
                             {
@@ -3316,6 +3323,7 @@ namespace Gym_System.Tests
                         {
                             ResumenCobro resumenB = caja.PrepararResumenCobro(idSocioPagoB, idPlanBase, fechaPago);
                             SolicitudCobro solB = SolicitudCobro.CrearConfirmada(resumenB, "Efectivo", CobroReferencia.GenerarNueva());
+                            caja.RegistrarReferenciaPendiente(idSocioPagoB, solB.ReferenciaOperacion); // la transacción que espera es la del cobro
                             using (SqlConnection connLockM = new SqlConnection(adminCs))
                             {
                                 connLockM.Open();
@@ -4904,6 +4912,8 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Sintetico', 
                 Invoke-SqlBatches -Connection $adminConn -SqlScript $mig008Text
                 Invoke-SqlBatches -Connection $adminConn -SqlScript $mig008Text
                 Invoke-SqlBatches -Connection $adminConn -SqlScript $mig006Text
+                # 010 (#69): emisión y anulación de referencias con el token de la sesión; sin ella Core no cobra ni anula.
+                Invoke-SqlBatches -Connection $adminConn -SqlScript $mig010Text
                 $mig006Ok = ([int](Invoke-SqlScalar -Connection $adminConn -Sql @"
 SELECT CASE WHEN OBJECT_ID(N'dbo.SesionesOperador', N'U') IS NOT NULL AND OBJECT_ID(N'dbo.ConfiguracionGimnasio', N'U') IS NOT NULL
     AND EXISTS (SELECT 1 FROM sys.parameters WHERE object_id = OBJECT_ID(N'dbo.usp_Asistencia_RegistrarContingencia') AND name = N'@TokenSesion')

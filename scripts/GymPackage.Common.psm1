@@ -1076,6 +1076,110 @@ EXEC @proc N'SELECT CAST(rs.family_guid AS NVARCHAR(64)) AS FamilyGuid, CAST(rs.
     return Read-RecoveryIdentityRow -Command $cmd
 }
 
+function Get-GymPackageMigrationNumber {
+    <#
+    .SYNOPSIS
+        Número de la migración más alta de una carpeta database\migrations (NNN_nombre.sql). 0 si no hay ninguna.
+    #>
+    param([Parameter(Mandatory = $true)][string]$MigrationsDirectory)
+    $max = 0
+    foreach ($f in @(Get-ChildItem -LiteralPath $MigrationsDirectory -Filter "*.sql" -File)) {
+        if ($f.Name -match '^(\d{3})_') { $max = [Math]::Max($max, [int]$Matches[1]) }
+    }
+    return $max
+}
+
+function Get-GymDatabaseMigrationNumber {
+    <#
+    .SYNOPSIS
+        Número de la migración más alta que consta aplicada en la base (0 si no consta ninguna).
+    .DESCRIPTION
+        Usa la propiedad extendida GymMigracionAplicada, que registra el instalador al terminar de migrar. Una base migrada
+        a mano no la tiene: la 010 se reconoce además por sus objetos (procedimientos de referencias de cobro con @TokenSesion),
+        porque una 007 anterior los reemplazaría por los que aceptan un operador declarado (#69).
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$SqlcmdExe,
+        [Parameter(Mandatory = $true)][string]$ServerInstance,
+        [Parameter(Mandatory = $true)][string]$Database
+    )
+    $query = "DECLARE @n INT = ISNULL((SELECT TRY_CAST(CAST(value AS NVARCHAR(20)) AS INT) FROM sys.extended_properties WHERE class = 0 AND name = N'GymMigracionAplicada'), 0); " +
+        "IF @n < 10 AND EXISTS (SELECT 1 FROM sys.parameters WHERE name = N'@TokenSesion' AND object_id IN (OBJECT_ID(N'dbo.usp_ReferenciaCobro_Emitir', N'P'), OBJECT_ID(N'dbo.usp_ReferenciaCobro_Anular', N'P'))) SET @n = 10; " +
+        "SELECT N'GYM_MIGRACION=' + CAST(@n AS NVARCHAR(10));"
+    $value = Get-GymSqlScalar -SqlcmdExe $SqlcmdExe -ServerInstance $ServerInstance -Database $Database -Query $query
+    if ($value -notmatch '^GYM_MIGRACION=(\d+)$') { throw "No se pudo determinar la última migración aplicada en [$Database] (respuesta: '$value')." }
+    return [int]$Matches[1]
+}
+
+function Set-GymDatabaseMigrationNumber {
+    param(
+        [Parameter(Mandatory = $true)][string]$SqlcmdExe,
+        [Parameter(Mandatory = $true)][string]$ServerInstance,
+        [Parameter(Mandatory = $true)][string]$Database,
+        [Parameter(Mandatory = $true)][int]$Number
+    )
+    $query = "SET NOCOUNT ON; IF EXISTS (SELECT 1 FROM sys.extended_properties WHERE class = 0 AND name = N'GymMigracionAplicada') " +
+        "EXEC sys.sp_updateextendedproperty @name = N'GymMigracionAplicada', @value = N'$Number'; " +
+        "ELSE EXEC sys.sp_addextendedproperty @name = N'GymMigracionAplicada', @value = N'$Number';"
+    [void](Invoke-GymSqlcmd -SqlcmdExe $SqlcmdExe -ServerInstance $ServerInstance -Database $Database -Query $query -Description "Registro de la última migración aplicada")
+}
+
+function Enter-GymMigrationLock {
+    <#
+    .SYNOPSIS
+        Toma el bloqueo exclusivo de migración de una base y devuelve la conexión que lo mantiene (se libera al cerrarla).
+    .DESCRIPTION
+        El mutex del puesto no ve a otros equipos. sp_getapplock sí es común a todos los que usan la instancia. Se toma en
+        master, con el nombre de la base en el recurso, porque la base puede no existir aún (-InitializeDatabase) y porque una
+        compensación la pone en SINGLE_USER WITH ROLLBACK IMMEDIATE, que cortaría una conexión abierta en ella.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$ServerInstance,
+        [Parameter(Mandatory = $true)][string]$Database,
+        [int]$TimeoutSeconds = 30
+    )
+    $b = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
+    $b["Data Source"] = $ServerInstance
+    $b["Initial Catalog"] = "master"
+    $b["Integrated Security"] = $true
+    $b["Pooling"] = $false
+    $b["Connect Timeout"] = 15
+    $conn = New-Object System.Data.SqlClient.SqlConnection($b.ConnectionString)
+    try {
+        $conn.Open()
+        $cmd = $conn.CreateCommand()
+        $cmd.CommandTimeout = $TimeoutSeconds + 15
+        $cmd.CommandText = "DECLARE @r INT; EXEC @r = sys.sp_getapplock @Resource = @Recurso, @LockMode = 'Exclusive', @LockOwner = 'Session', @LockTimeout = @Espera; SELECT @r;"
+        [void]$cmd.Parameters.AddWithValue("@Recurso", (Get-GymMigrationLockName -Database $Database))
+        [void]$cmd.Parameters.AddWithValue("@Espera", $TimeoutSeconds * 1000)
+        $result = [int]$cmd.ExecuteScalar()
+        if ($result -lt 0) {
+            throw "Otro puesto está instalando, actualizando o revirtiendo la base [$Database] en '$ServerInstance' (esperado: $TimeoutSeconds s; sp_getapplock=$result). Espere a que termine y vuelva a intentarlo. Operación cancelada sin cambios."
+        }
+        return $conn
+    } catch {
+        $conn.Dispose()
+        throw
+    }
+}
+
+function Get-GymMigrationLockName {
+    param([Parameter(Mandatory = $true)][string]$Database)
+    return "GymMigracion:" + $Database.ToLowerInvariant()
+}
+
+function Test-GymMigrationLock {
+    param($Connection, [Parameter(Mandatory = $true)][string]$Database)
+    if ($null -eq $Connection -or $Connection.State -ne [System.Data.ConnectionState]::Open) { return $false }
+    try {
+        $cmd = $Connection.CreateCommand()
+        $cmd.CommandTimeout = 15
+        $cmd.CommandText = "SELECT APPLOCK_MODE('public', @Recurso, 'Session');"
+        [void]$cmd.Parameters.AddWithValue("@Recurso", (Get-GymMigrationLockName -Database $Database))
+        return ([string]$cmd.ExecuteScalar() -eq "Exclusive")
+    } catch { return $false }
+}
+
 function Get-GymSqlInstanceInfo {
     <#
     .SYNOPSIS
@@ -2066,6 +2170,8 @@ SELECT DB_NAME() AS baseDatos,
        CASE WHEN COL_LENGTH(N'dbo.Pagos', N'ReferenciaOperacion') IS NOT NULL THEN 1 ELSE 0 END AS migracion003,
        CASE WHEN OBJECT_ID(N'dbo.Asistencias', N'U') IS NOT NULL AND OBJECT_ID(N'dbo.usp_Asistencia_RegistrarContingencia', N'P') IS NOT NULL THEN 1 ELSE 0 END AS migracion004,
        CASE WHEN COL_LENGTH(N'dbo.Pagos', N'MedioPago') IS NOT NULL AND COL_LENGTH(N'dbo.Pagos', N'FolioComprobante') IS NOT NULL AND OBJECT_ID(N'dbo.ReferenciasCobroAnuladas', N'U') IS NOT NULL THEN 1 ELSE 0 END AS migracion005,
+       CASE WHEN EXISTS (SELECT 1 FROM sys.parameters WHERE object_id = OBJECT_ID(N'dbo.usp_ReferenciaCobro_Emitir', N'P') AND name = N'@TokenSesion')
+             AND EXISTS (SELECT 1 FROM sys.parameters WHERE object_id = OBJECT_ID(N'dbo.usp_ReferenciaCobro_Anular', N'P') AND name = N'@TokenSesion') THEN 1 ELSE 0 END AS migracion010,
        CASE WHEN DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime') IS NOT NULL THEN 1 ELSE 0 END AS rolRuntime,
        CAST(IS_SRVROLEMEMBER(N'sysadmin') AS INT) AS esSysadmin,
        CAST(IS_ROLEMEMBER(N'db_owner') AS INT) AS esDbOwner;
@@ -2083,7 +2189,8 @@ SELECT DB_NAME() AS baseDatos,
             if ([int]$schema.migracion003 -eq 1) { $migrations += "003" }
             if ([int]$schema.migracion004 -eq 1) { $migrations += "004" }
             if ([int]$schema.migracion005 -eq 1) { $migrations += "005" }
-            Add-Diag "Migraciones detectadas" $(if ($migrations.Count -eq 5) { "OK" } else { "ERROR" }) ("Presentes: " + $(if ($migrations.Count -gt 0) { $migrations -join ", " } else { "ninguna" }))
+            if ([int]$schema.migracion010 -eq 1) { $migrations += "010" }
+            Add-Diag "Migraciones detectadas" $(if ($migrations.Count -eq 6) { "OK" } else { "ERROR" }) ("Presentes: " + $(if ($migrations.Count -gt 0) { $migrations -join ", " } else { "ninguna" }))
             Add-Diag "Rol rl_GymAppRuntime" $(if ([int]$schema.rolRuntime -eq 1) { "OK" } else { "AVISO" }) $(if ([int]$schema.rolRuntime -eq 1) { "Rol de privilegios mínimos presente" } else { "Aplique scripts/Configure-SqlLeastPrivilege.sql (-AppSqlUser)" })
             $privileged = ([int]$schema.esSysadmin -eq 1) -or ([int]$schema.esDbOwner -eq 1)
             Add-Diag "Privilegios de la cuenta que ejecuta el diagnóstico" $(if ($privileged) { "AVISO" } else { "OK" }) $(if ($privileged) { "La cuenta actual es sysadmin/db_owner: correcto para instalar, NUNCA para operar la recepción." } else { "Cuenta sin sysadmin/db_owner" })

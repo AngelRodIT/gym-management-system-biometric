@@ -1,4 +1,4 @@
-/*
+﻿/*
 ================================================================================
  Gym System - Migración 001: Retiro de planes sin perder pagos ni vigencias
  Archivo: database/migrations/001_retiro_planes.sql

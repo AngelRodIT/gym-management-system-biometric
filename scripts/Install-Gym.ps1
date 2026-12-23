@@ -129,6 +129,7 @@ $script:InstallMutexOwned = $false
 $script:LockFileStream = $null
 $script:LockFilePath = ""
 $script:PackageStream = $null
+$script:MigrationLock = $null
 
 function Write-Step([string]$Message) { Write-Host "`n==> $Message" -ForegroundColor Cyan }
 
@@ -451,6 +452,7 @@ function Invoke-PreMigrationBackup([string]$Reason, $SqlInfo) {
 }
 
 function Restore-DatabaseFromBackup($Backup, [switch]$AllowNonOnlineTarget) {
+    Enter-MigrationLock # también desde -RecoverOnly, que no pasa por las comprobaciones de instalación o reversión
     $sqlInfo = Get-GymSqlInstanceInfo -ServerInstance $ServerInstance -Database $script:DatabaseName
     Assert-GymBackupMatchesTarget -Backup $Backup -SqlInfo $sqlInfo -ServerInstance $ServerInstance -DatabaseName $script:DatabaseName -AllowNonOnlineTarget:$AllowNonOnlineTarget
     $file = [string]$Backup.archivo
@@ -633,7 +635,31 @@ function Invoke-Migrations([string]$PackageRoot) {
         [void](Invoke-GymSqlcmd -SqlcmdExe $script:SqlcmdExe -ServerInstance $ServerInstance -Database $script:DatabaseName -InputFile $m.FullName -Description "Migración $($m.Name)")
         $applied += $m.Name
     }
+    Set-GymDatabaseMigrationNumber -SqlcmdExe $script:SqlcmdExe -ServerInstance $ServerInstance -Database $script:DatabaseName -Number (Get-GymPackageMigrationNumber -MigrationsDirectory $migDir)
     return $applied
+}
+
+function Enter-MigrationLock {
+    # Se mantiene hasta que termina el proceso (o su conexión): cubre comprobación, respaldo, migración y compensación.
+    if (Test-GymMigrationLock -Connection $script:MigrationLock -Database $script:DatabaseName) { return }
+    Exit-MigrationLock
+    $script:MigrationLock = Enter-GymMigrationLock -ServerInstance $ServerInstance -Database $script:DatabaseName
+}
+
+function Exit-MigrationLock {
+    if ($null -ne $script:MigrationLock) { try { $script:MigrationLock.Dispose() } catch { Write-Warning "No se pudo cerrar el bloqueo de migración: $($_.Exception.Message)" } }
+    $script:MigrationLock = $null
+}
+
+function Assert-PackageMigrationsNotOlder([string]$PackageRoot) {
+    # Las migraciones se reejecutan completas en cada instalación: las de un paquete anterior a la base reinstalarían versiones
+    # antiguas de sus procedimientos (#69: la 007 anterior a la 010 aceptaba un operador sin sesión).
+    $packageNumber = Get-GymPackageMigrationNumber -MigrationsDirectory (Join-Path $PackageRoot "database\migrations")
+    $databaseNumber = Get-GymDatabaseMigrationNumber -SqlcmdExe $script:SqlcmdExe -ServerInstance $ServerInstance -Database $script:DatabaseName
+    if ($packageNumber -lt $databaseNumber) {
+        throw ("El paquete es anterior a la base [{0}]: llega hasta la migración {1:000} y la base ya tiene la {2:000}. Aplicarlo devolvería procedimientos antiguos. Instale un paquete igual o más reciente, o use -Rollback para volver a la versión previa con su respaldo. Operación cancelada sin cambios." -f $script:DatabaseName, $packageNumber, $databaseNumber)
+    }
+    Write-Host ("  [OK] Migraciones del paquete ({0:000}) no anteriores a las de la base ({1:000})" -f $packageNumber, $databaseNumber) -ForegroundColor Green
 }
 
 function Copy-VendorSdk([string]$TargetAppDir, [string[]]$SourceDirs) {
@@ -1333,6 +1359,7 @@ function Invoke-GymInstallMain {
             if ((Test-GymIsRemoteSqlInstance -ServerInstance $ServerInstance) -and -not [string]::IsNullOrWhiteSpace($BackupDirectory) -and -not (Test-GymUncPath -Path $BackupDirectory)) {
                 throw "En modo red (instancia remota '$ServerInstance'), -BackupDirectory debe ser una ruta UNC compartida (\\servidor\recurso\...) accesible por el servicio SQL Server y por este puesto. Ruta local rechazada: '$BackupDirectory'."
             }
+            Enter-MigrationLock
             $sqlInfo = Get-GymSqlInstanceInfo -ServerInstance $ServerInstance -Database $script:DatabaseName
             if (-not $sqlInfo.DatabaseExists) {
                 throw "La base [$($script:DatabaseName)] no existe en '$ServerInstance'; reversión cancelada."
@@ -1541,6 +1568,8 @@ function Invoke-GymInstallMain {
                 if ($isRemotePre -and -not [string]::IsNullOrWhiteSpace($BackupDirectory) -and -not (Test-GymUncPath -Path $BackupDirectory)) {
                     throw "En modo red (instancia remota '$ServerInstance'), -BackupDirectory debe ser una ruta UNC compartida (\\servidor\recurso\...) accesible por el servicio SQL Server y por este puesto. Ruta local rechazada: '$BackupDirectory'."
                 }
+                # Desde aquí ningún otro puesto con este instalador puede migrar ni restaurar la base: lo que se comprueba sigue siendo cierto al migrar.
+                Enter-MigrationLock
                 $sqlInfo = Get-GymSqlInstanceInfo -ServerInstance $ServerInstance -Database $script:DatabaseName
                 if ($isUpdate) {
                     # Siempre (también con -InitializeDatabase y base inexistente en el destino): la app conservada y la
@@ -1559,6 +1588,7 @@ function Invoke-GymInstallMain {
                     if (-not $sqlInfo.DatabaseStatus.Equals("ONLINE", [System.StringComparison]::OrdinalIgnoreCase)) {
                         throw "La base [$($script:DatabaseName)] en '$($sqlInfo.ServerName)' está en estado '$($sqlInfo.DatabaseStatus)' (se requiere ONLINE). Si hubo una operación interrumpida, ejecute con -RecoverOnly."
                     }
+                    Assert-PackageMigrationsNotOlder -PackageRoot $packageRoot
                     [void](Assert-BackupDirectoryReady -SqlInfo $sqlInfo -Reason "migrar a $newVersion" -CheckSharedAccess)
                 }
             }
@@ -1629,6 +1659,11 @@ function Invoke-GymInstallMain {
                 } else {
                     $op["baseNueva"] = $true
                 }
+                # Última comprobación antes de migrar, todavía sin nada que compensar: el bloqueo sigue siendo nuestro y la base no avanzó.
+                if (-not (Test-GymMigrationLock -Connection $script:MigrationLock -Database $script:DatabaseName)) {
+                    throw "Se perdió el bloqueo de migración de la base (conexión con '$ServerInstance' interrumpida). Operación cancelada sin cambios en la base; vuelva a intentarlo."
+                }
+                if ($sqlInfo.DatabaseExists) { Assert-PackageMigrationsNotOlder -PackageRoot $packageRoot }
             }
             $state.operacionEnCurso = $op
             $opPersisted = $true
@@ -1776,6 +1811,7 @@ try {
         try { $script:PackageStream.Dispose() } catch { Write-Warning "No se pudo cerrar el paquete: $($_.Exception.Message)" }
         $script:PackageStream = $null
     }
+    Exit-MigrationLock
     try {
         Exit-InstallRootLock
     } catch {

@@ -91,6 +91,50 @@ function Invoke-SqlScalar {
     return $cmd.ExecuteScalar()
 }
 
+# Sesión de operador emitida como DBA (equivale a dbo.usp_SesionOperador_Abrir sin pasar por la contraseña). Devuelve el token.
+function New-SesionOperadorPrueba {
+    param(
+        [System.Data.SqlClient.SqlConnection]$Connection,
+        [long]$OperadorId,
+        [ValidateSet("Vigente", "Caducada", "Cerrada")][string]$Estado = "Vigente"
+    )
+    $token = New-Object byte[] 32
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($token) } finally { $rng.Dispose() }
+    $expira = if ($Estado -eq "Caducada") { "DATEADD(MINUTE, -5, SYSUTCDATETIME())" } else { "DATEADD(HOUR, 6, SYSUTCDATETIME())" }
+    $cerrada = if ($Estado -eq "Cerrada") { "SYSUTCDATETIME()" } else { "NULL" }
+    [void](Invoke-SqlScalar -Connection $Connection -Sql @"
+INSERT INTO dbo.SesionesOperador (OperadorId, TokenHash, EmitidaUtc, UltimaActividadUtc, ExpiraUtc, ExpiracionAbsolutaUtc, CerradaUtc)
+VALUES ($OperadorId, HASHBYTES('SHA2_256', $(ConvertTo-SqlHex $token)), DATEADD(MINUTE, -30, SYSUTCDATETIME()), DATEADD(MINUTE, -30, SYSUTCDATETIME()), $expira, DATEADD(HOUR, 6, SYSUTCDATETIME()), $cerrada);
+"@)
+    return ,$token
+}
+
+# Huella de esquema: la consulta indicada más el SHA-256 de cada módulo. En los módulos solo se iguala lo que no forma parte del
+# objeto (comentarios del script antes de CREATE, CRLF/LF y espacios al final de línea o del texto); el resto del cuerpo cuenta.
+function Get-HuellaEsquema([System.Data.SqlClient.SqlConnection]$Connection, [string]$Sql) {
+    $lineas = @(([string](Invoke-SqlScalar -Connection $Connection -Sql $Sql)).Split('~') | Where-Object { $_ })
+    $modulos = New-Object System.Collections.Generic.List[object]
+    $cmd = $Connection.CreateCommand()
+    # OBJECT_NAME no resuelve los triggers de base (parent_class = 0).
+    $cmd.CommandText = "SELECT ISNULL(OBJECT_NAME(m.object_id), t.name + CASE WHEN t.is_disabled = 1 THEN N' (deshabilitado)' ELSE N'' END), m.definition FROM sys.sql_modules m LEFT JOIN sys.triggers t ON t.object_id = m.object_id;"
+    $lector = $cmd.ExecuteReader()
+    try { while ($lector.Read()) { $modulos.Add(@($lector.GetString(0), $lector.GetString(1))) } } finally { $lector.Close() }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        foreach ($m in $modulos) {
+            $texto = $m[1].Substring([Math]::Max(0, $m[1].IndexOf("CREATE ", [System.StringComparison]::Ordinal))).Replace("`r`n", "`n")
+            $texto = [regex]::Replace($texto, '[ \t]+(?=\n|$)', '').TrimEnd()
+            $lineas += "MOD $($m[0]) " + [System.BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($texto))).Replace("-", "")
+        }
+    } finally { $sha.Dispose() }
+    return $lineas
+}
+
+function ConvertTo-SqlHex([byte[]]$Bytes) {
+    return "0x" + [System.BitConverter]::ToString($Bytes).Replace("-", "")
+}
+
 try {
     if ([string]::IsNullOrWhiteSpace($RepoRoot)) {
         if ($PSScriptRoot) {
@@ -118,11 +162,17 @@ try {
     $mig003Path = Join-Path $RepoRoot "database\migrations\003_cobro_idempotente.sql"
     $mig004Path = Join-Path $RepoRoot "database\migrations\004_asistencia.sql"
     $mig005Path = Join-Path $RepoRoot "database\migrations\005_comprobantes.sql"
+    $mig006Path = Join-Path $RepoRoot "database\migrations\006_asistencia_endurecida.sql"
     $mig007Path = Join-Path $RepoRoot "database\migrations\007_anulacion_titularidad.sql"
+    $mig008Path = Join-Path $RepoRoot "database\migrations\008_sesiones_autorizacion_transaccional.sql"
+    $mig007HistPath = Join-Path $RepoRoot "scripts\fixtures\007_anulacion_titularidad_historica.sql"
+    $mig010Path = Join-Path $RepoRoot "database\migrations\010_referencias_cobro_con_sesion.sql"
     $leastPrivPath = Join-Path $RepoRoot "scripts\Configure-SqlLeastPrivilege.sql"
     $miembrosConnPath = Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core\Miembros_Conexion.cs"
     $pagoButXamlPath = Join-Path $RepoRoot "Sistema_Gimnasio\PagoButWindow.xaml"
     $pagoButCsPath = Join-Path $RepoRoot "Sistema_Gimnasio\PagoButWindow.xaml.cs"
+    $pagoTactilCsPath = Join-Path $RepoRoot "Sistema_Gimnasio\PagoButWindow.Tactil.cs"
+    $vigenciaVistaCsPath = Join-Path $RepoRoot "Sistema_Gimnasio\VigenciaVista.cs"
     $docBuilderPath = Join-Path $RepoRoot "Sistema_Gimnasio\ComprobanteDocumentoBuilder.cs"
     $compWinXamlPath = Join-Path $RepoRoot "Sistema_Gimnasio\ComprobanteWindow.xaml"
     $compWinCsPath = Join-Path $RepoRoot "Sistema_Gimnasio\ComprobanteWindow.xaml.cs"
@@ -138,6 +188,7 @@ try {
     $requiredFiles = @(
         @{ Label = "database/migrations/005_comprobantes.sql"; Path = $mig005Path },
         @{ Label = "database/migrations/007_anulacion_titularidad.sql"; Path = $mig007Path },
+        @{ Label = "database/migrations/010_referencias_cobro_con_sesion.sql"; Path = $mig010Path },
         @{ Label = "database/SistemaGimnasio.sql"; Path = $schemaPath },
         @{ Label = "scripts/Configure-SqlLeastPrivilege.sql"; Path = $leastPrivPath },
         @{ Label = "Gym_System.Core/Miembros_Conexion.cs"; Path = $miembrosConnPath },
@@ -174,9 +225,14 @@ try {
     $mig003Text = Get-Content -LiteralPath $mig003Path -Raw -Encoding UTF8
     $mig004Text = Get-Content -LiteralPath $mig004Path -Raw -Encoding UTF8
     $mig005Text = Get-Content -LiteralPath $mig005Path -Raw -Encoding UTF8
+    $mig006Text = Get-Content -LiteralPath $mig006Path -Raw -Encoding UTF8
     $mig007Text = Get-Content -LiteralPath $mig007Path -Raw -Encoding UTF8
+    $mig008Text = Get-Content -LiteralPath $mig008Path -Raw -Encoding UTF8
+    $mig007HistText = Get-Content -LiteralPath $mig007HistPath -Raw -Encoding UTF8
+    $mig010Text = Get-Content -LiteralPath $mig010Path -Raw -Encoding UTF8
     $leastPrivText = Get-Content -LiteralPath $leastPrivPath -Raw -Encoding UTF8
     $miembrosConnText = Get-Content -LiteralPath $miembrosConnPath -Raw -Encoding UTF8
+    $autorizacionText = Get-Content -LiteralPath (Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core\Seguridad\Autorizacion.cs") -Raw -Encoding UTF8
     $pagoButXamlText = Get-Content -LiteralPath $pagoButXamlPath -Raw -Encoding UTF8
     $pagoButCsText = Get-Content -LiteralPath $pagoButCsPath -Raw -Encoding UTF8
     $docBuilderText = Get-Content -LiteralPath $docBuilderPath -Raw -Encoding UTF8
@@ -217,7 +273,7 @@ try {
         ($leastPrivText -match 'DENY\s+INSERT,\s*UPDATE,\s*DELETE\s+ON\s+dbo\.ReferenciasCobroAnuladas\s+TO\s+\[rl_GymAppRuntime\]')
     ) "Anulación definitiva de referencias en 005, instalación limpia y privilegios mínimos sin degradar 007"
 
-    Assert-Check "Migración 007 crea dbo.ReferenciasCobroEmitidas, procedimientos validados y DENY INSERT directo en ambas tablas (#43 r2)" (
+    Assert-Check "Migración 007 crea dbo.ReferenciasCobroEmitidas y DENY INSERT directo en ambas tablas; la 010 crea los procedimientos validados (#43 r2, #69)" (
         ($mig007Text -match 'SET\s+ANSI_NULLS\s+ON') -and
         ($mig007Text -match 'SET\s+QUOTED_IDENTIFIER\s+ON') -and
         ($mig007Text -match 'SET\s+XACT_ABORT\s+ON') -and
@@ -227,12 +283,12 @@ try {
         ($mig007Text -match 'UX_ReferenciasCobroEmitidas_Referencia\s+UNIQUE\s*\(\s*ReferenciaOperacion\s*\)') -and
         ($mig007Text -match 'CK_ReferenciasCobroEmitidas_IdMiembro') -and
         ($mig007Text -match 'FK_ReferenciaEmitida_Operador') -and
-        ($mig007Text -match 'CREATE\s+OR\s+ALTER\s+PROCEDURE\s+dbo\.usp_ReferenciaCobro_Emitir[\s\S]*?WITH\s+EXECUTE\s+AS\s+OWNER') -and
-        ($mig007Text -match 'CREATE\s+OR\s+ALTER\s+PROCEDURE\s+dbo\.usp_ReferenciaCobro_Anular[\s\S]*?WITH\s+EXECUTE\s+AS\s+OWNER') -and
+        ($mig010Text -match 'CREATE\s+OR\s+ALTER\s+PROCEDURE\s+dbo\.usp_ReferenciaCobro_Emitir[\s\S]*?WITH\s+EXECUTE\s+AS\s+OWNER') -and
+        ($mig010Text -match 'CREATE\s+OR\s+ALTER\s+PROCEDURE\s+dbo\.usp_ReferenciaCobro_Anular[\s\S]*?WITH\s+EXECUTE\s+AS\s+OWNER') -and
         ($mig007Text -match 'DENY\s+INSERT,\s*UPDATE,\s*DELETE\s+ON\s+dbo\.ReferenciasCobroEmitidas\s+TO\s+\[rl_GymAppRuntime\]') -and
         ($mig007Text -match 'DENY\s+INSERT,\s*UPDATE,\s*DELETE\s+ON\s+dbo\.ReferenciasCobroAnuladas\s+TO\s+\[rl_GymAppRuntime\]') -and
-        ($mig007Text -match 'GRANT\s+EXECUTE\s+ON\s+dbo\.usp_ReferenciaCobro_Emitir\s+TO\s+\[rl_GymAppRuntime\]') -and
-        ($mig007Text -match 'GRANT\s+EXECUTE\s+ON\s+dbo\.usp_ReferenciaCobro_Anular\s+TO\s+\[rl_GymAppRuntime\]') -and
+        ($mig010Text -match 'GRANT\s+EXECUTE\s+ON\s+dbo\.usp_ReferenciaCobro_Emitir\s+TO\s+\[rl_GymAppRuntime\]') -and
+        ($mig010Text -match 'GRANT\s+EXECUTE\s+ON\s+dbo\.usp_ReferenciaCobro_Anular\s+TO\s+\[rl_GymAppRuntime\]') -and
         ($schemaText -match 'CREATE\s+TABLE\s+dbo\.ReferenciasCobroEmitidas') -and
         ($schemaText -match 'UX_ReferenciasCobroEmitidas_Referencia') -and
         ($schemaText -match 'CREATE\s+OR\s+ALTER\s+PROCEDURE\s+dbo\.usp_ReferenciaCobro_Emitir') -and
@@ -240,10 +296,10 @@ try {
         ($leastPrivText -match 'DENY\s+INSERT,\s*UPDATE,\s*DELETE\s+ON\s+dbo\.ReferenciasCobroEmitidas\s+TO\s+\[rl_GymAppRuntime\]') -and
         ($leastPrivText -match 'GRANT\s+EXECUTE\s+ON\s+dbo\.usp_ReferenciaCobro_Emitir\s+TO\s+\[rl_GymAppRuntime\]') -and
         ($leastPrivText -match 'GRANT\s+EXECUTE\s+ON\s+dbo\.usp_ReferenciaCobro_Anular\s+TO\s+\[rl_GymAppRuntime\]')
-    ) "Titularidad y altas por procedimiento validado en 007, SistemaGimnasio.sql y Configure-SqlLeastPrivilege.sql"
+    ) "Titularidad y altas por procedimiento validado en 007/010, SistemaGimnasio.sql y Configure-SqlLeastPrivilege.sql"
 
     $idxAnulPagoCheck = $miembrosConnText.IndexOf('SELECT CASE WHEN EXISTS (SELECT 1 FROM dbo.Pagos WITH (UPDLOCK, HOLDLOCK) WHERE ReferenciaOperacion = @Ref) THEN 1 ELSE 0 END;')
-    $idxAnulSin007Check = $miembrosConnText.IndexOf('throw new EsquemaIncompletoException(')
+    $idxAnulSin007Check = $miembrosConnText.IndexOf('"007_anulacion_titularidad.sql",')
     Assert-Check "Migración 007 refuerza titularidad en servidor, excluye referencias ya pagadas del backfill y Anular consulta Pagos antes de exigir 007 (#43 r2)" (
         ($mig007Text -match 'UX_ReferenciasCobroEmitidas_ReferenciaMiembro\s+UNIQUE\s*\(\s*ReferenciaOperacion\s*,\s*IdMiembro\s*\)') -and
         ($mig007Text -match 'FK_ReferenciaAnulada_Emision\s+FOREIGN\s+KEY\s*\(\s*ReferenciaOperacion\s*,\s*IdMiembro\s*\)\s*REFERENCES\s+dbo\.ReferenciasCobroEmitidas\s*\(\s*ReferenciaOperacion\s*,\s*IdMiembro\s*\)') -and
@@ -253,7 +309,7 @@ try {
         ($schemaText -match 'UX_ReferenciasCobroEmitidas_ReferenciaMiembro\s+UNIQUE\s*\(\s*ReferenciaOperacion\s*,\s*IdMiembro\s*\)') -and
         ($schemaText -match 'FK_ReferenciaAnulada_Emision\s+FOREIGN\s+KEY\s*\(\s*ReferenciaOperacion\s*,\s*IdMiembro\s*\)') -and
         ($schemaText -match 'CK_ReferenciasCobroAnuladas_IdMiembroAlta') -and
-        ($miembrosConnText -match 'class\s+EsquemaIncompletoException') -and
+        ($autorizacionText -match 'class\s+EsquemaIncompletoException') -and
         ($miembrosConnText -match 'dbo\.usp_ReferenciaCobro_Emitir') -and
         ($miembrosConnText -match 'dbo\.usp_ReferenciaCobro_Anular') -and
         ($idxAnulPagoCheck -ge 0) -and ($idxAnulSin007Check -gt $idxAnulPagoCheck)
@@ -265,9 +321,33 @@ try {
     $fnSchema = [regex]::Match($schemaText, $patronFnCanonica).Value
     Assert-Check "fn_ReferenciaCobro_Canonica es idéntica en 007 y SistemaGimnasio.sql y la usan Emitir y Anular (#35)" (
         ($fnSchema.Length -gt 0) -and ($fnMig007 -ceq $fnSchema) -and
-        ([regex]::Matches($mig007Text, 'dbo\.fn_ReferenciaCobro_Canonica\(@PagoRef\)').Count -eq 2) -and
+        (-not ($mig007Text -match 'TRANSLATE\s*\(')) -and
+        ([regex]::Matches($mig010Text, 'dbo\.fn_ReferenciaCobro_Canonica\(@PagoRef\)').Count -eq 2) -and
         ([regex]::Matches($schemaText, 'dbo\.fn_ReferenciaCobro_Canonica\(@PagoRef\)').Count -eq 2)
     ) "Una sola regla de comparación entre Pagos.ReferenciaOperacion y el detalle de auditoría"
+
+    # #69: una sola definición de cada procedimiento, sin operador declarado, en la 010 y en la instalación limpia; la 007 no los crea.
+    $extraerProc = {
+        param($Texto, $Nombre)
+        [regex]::Match($Texto, "(?s)CREATE OR ALTER PROCEDURE dbo\.$Nombre\b.*?\nEND(?=';|\r?\nGO)").Value
+    }
+    $procsIguales = $true
+    foreach ($nombreProc in @('usp_ReferenciaCobro_Emitir', 'usp_ReferenciaCobro_Anular')) {
+        $procMig = (& $extraerProc $mig010Text $nombreProc).Replace("''", "'")
+        $procSchema = & $extraerProc $schemaText $nombreProc
+        $procsIguales = $procsIguales -and ($procSchema.Length -gt 0) -and ($procMig -ceq $procSchema) -and
+            ($procSchema -match '@TokenSesion VARBINARY\(32\),') -and
+            (-not ($procSchema -match '(?m)^    @Operador(Id|Usuario)\b[^=]*,\s*$')) -and
+            ($procSchema.IndexOf('usp_SesionOperador_ValidarEnTransaccion') -gt 0) -and
+            ($procSchema.IndexOf('usp_SesionOperador_ValidarEnTransaccion') -lt $procSchema.IndexOf('FROM dbo.Miembros'))
+    }
+    $valMig010 = (& $extraerProc $mig010Text 'usp_SesionOperador_ValidarEnTransaccion').Replace("''", "'")
+    Assert-Check "Emitir y Anular exigen el token de la sesión y son idénticos en 010 y SistemaGimnasio.sql; la 007 no los crea ni concede EXECUTE (#69)" (
+        $procsIguales -and
+        ($valMig010.Length -gt 0) -and ($valMig010 -ceq (& $extraerProc $schemaText 'usp_SesionOperador_ValidarEnTransaccion')) -and
+        (-not ($mig007Text -match 'PROCEDURE\s+dbo\.usp_ReferenciaCobro_')) -and
+        (-not ($mig007Text -match 'GRANT\s+EXECUTE'))
+    ) "Ninguna versión del repositorio instala procedimientos que acepten un operador declarado"
 
     Assert-Check "PagoButWindow protege todos los manejadores async void y vincula referencia antes del cobro (#43)" (
         ($pagoButCsText -match 'btnVerificarCobro_Click[\s\S]{0,200}try[\s\S]{0,200}EjecutarVerificacionCobroAsync[\s\S]{0,200}catch\s*\(\s*Exception\s+ex\s*\)[\s\S]{0,120}ManejarErrorInesperadoAsync') -and
@@ -311,6 +391,28 @@ try {
         ($leastPrivText -match 'GRANT\s+SELECT,\s*INSERT\s+ON\s+dbo\.Pagos\s+TO\s+\[rl_GymAppRuntime\]') -and
         ($leastPrivText -match 'DENY\s+UPDATE,\s*DELETE\s+ON\s+dbo\.Pagos\s+TO\s+\[rl_GymAppRuntime\]')
     ) "rl_GymAppRuntime no puede modificar ni borrar pagos/comprobantes"
+
+    # La 007 histórica es la que se publicó en main antes de la 010 (commit 7ec5854): se comprueba con su identificador de blob de git.
+    $bytesHist = [System.Text.Encoding]::UTF8.GetBytes($mig007HistText.Replace("`r`n", "`n"))
+    $shaBlob = [System.Security.Cryptography.SHA1]::Create()
+    try { $blobHist = [System.BitConverter]::ToString($shaBlob.ComputeHash([byte[]]([System.Text.Encoding]::ASCII.GetBytes("blob $($bytesHist.Length)`0") + $bytesHist))).Replace("-", "").ToLowerInvariant() } finally { $shaBlob.Dispose() }
+    Assert-Check "El ensayo usa la 007 histórica real (#69)" ($blobHist -eq '9b1d7a6a59cbbabeb001bbc7cf7d0dcc5f6ea45e') "blob $blobHist"
+
+    # El arnés WPF declara el panel táctil a mano: cada botón debe seguir conectado en el XAML al mismo manejador.
+    $botonesTactiles = @{
+        btnTactilVolver = 'TactilVolver_Click'
+        btnTactilCobrar = 'TactilCobrar_Click'
+        btnTactilModificar = 'TactilModificar_Click'
+        btnTactilConfirmar = 'TactilConfirmar_Click'
+        btnTactilVerificar = 'TactilVerificar_Click'
+        btnTactilReintentar = 'TactilReintentar_Click'
+        btnTactilAnular = 'TactilAnular_Click'
+    }
+    $botonesDesalineados = @($botonesTactiles.Keys | Where-Object {
+        -not [regex]::IsMatch($pagoButXamlText, "<Button\b[^>]*x:Name=""$_""[^>]*Click=""$($botonesTactiles[$_])""")
+    })
+    Assert-Check "El panel táctil de PagoButWindow.xaml conecta sus botones a los manejadores que prueba el arnés (#69)" ($botonesDesalineados.Count -eq 0) `
+        $(if ($botonesDesalineados.Count -eq 0) { "$($botonesTactiles.Count) botones táctiles alineados" } else { "Desalineados: $($botonesDesalineados -join ', ')" })
 
     Assert-Check "PagoButWindow persiste instantánea del plan al reabrir, bloquea descarte incierto y usa verificación bloqueante" (
         ($pagoButXamlText -match 'x:Name="cmbMedioPago"') -and
@@ -480,8 +582,107 @@ namespace Sistema_Gimnasio
         internal Button btnImprimirComprobante;
         internal Button btnCerrarConfirmado;
 
+        // Panel táctil (PagoButWindow.Tactil.cs): mismos nombres, tipos y manejadores que PagoButWindow.xaml.
+        internal Grid vistaClasica;
+        internal Grid panelTactil;
+        internal TextBlock txtTactilVence;
+        internal TextBlock txtTactilNueva;
+        internal Button btnTactilVolver;
+        internal TextBlock txtTactilIniciales;
+        internal TextBlock txtTactilNombre;
+        internal TextBlock txtTactilEstadoSocio;
+        internal Border tactilAviso;
+        internal TextBlock txtTactilAviso;
+        internal Grid tactilSeleccion;
+        internal ItemsControl icTactilPlanes;
+        internal Button btnTactilCobrar;
+        internal ItemsControl icTactilMedios;
+        internal TextBlock txtTactilTotal;
+        internal StackPanel panelEfectivo;
+        internal TextBlock txtTactilRecibido;
+        internal Border bdTactilDiferencia;
+        internal TextBlock txtTactilDiferenciaEtiqueta;
+        internal TextBlock txtTactilDiferencia;
+        internal Border tactilResumen;
+        internal TextBlock txtTactilResPlan;
+        internal TextBlock txtTactilResMonto;
+        internal TextBlock txtTactilResMedio;
+        internal TextBlock txtTactilResVigencia;
+        internal TextBlock txtTactilResEfectivoEtiqueta;
+        internal TextBlock txtTactilResEfectivo;
+        internal ProgressBar pbTactil;
+        internal TextBlock txtTactilResEstado;
+        internal Button btnTactilModificar;
+        internal Button btnTactilConfirmar;
+        internal Border tactilIncierto;
+        internal TextBlock txtTactilInciertoDetalle;
+        internal TextBlock txtTactilInciertoReferencia;
+        internal ProgressBar pbTactilIncierto;
+        internal Button btnTactilVerificar;
+        internal Button btnTactilReintentar;
+        internal Button btnTactilAnular;
+        internal Border tactilConfirmado;
+        internal TextBlock txtTactilPasa;
+        internal TextBlock txtTactilConfirmadoDetalle;
+        internal TextBlock txtTactilCambio;
+        internal TextBlock txtTactilFolio;
+
+        internal void TocarPlan(Membresias_agregar plan) { TactilPlan_Click(new Button { Tag = plan }, new RoutedEventArgs()); }
+        internal void TocarMedio(string medio) { TactilMedio_Click(new Button { Tag = medio }, new RoutedEventArgs()); }
+        internal void TocarBillete(string valor) { TactilBillete_Click(new Button { Tag = valor }, new RoutedEventArgs()); }
+
         public void InitializeComponent()
         {
+            vistaClasica = new Grid();
+            panelTactil = new Grid();
+            txtTactilVence = new TextBlock();
+            txtTactilNueva = new TextBlock();
+            btnTactilVolver = new Button();
+            btnTactilVolver.Click += TactilVolver_Click;
+            txtTactilIniciales = new TextBlock();
+            txtTactilNombre = new TextBlock();
+            txtTactilEstadoSocio = new TextBlock();
+            tactilAviso = new Border();
+            txtTactilAviso = new TextBlock();
+            tactilSeleccion = new Grid();
+            icTactilPlanes = new ItemsControl();
+            btnTactilCobrar = new Button();
+            btnTactilCobrar.Click += TactilCobrar_Click;
+            icTactilMedios = new ItemsControl();
+            txtTactilTotal = new TextBlock();
+            panelEfectivo = new StackPanel();
+            txtTactilRecibido = new TextBlock();
+            bdTactilDiferencia = new Border();
+            txtTactilDiferenciaEtiqueta = new TextBlock();
+            txtTactilDiferencia = new TextBlock();
+            tactilResumen = new Border();
+            txtTactilResPlan = new TextBlock();
+            txtTactilResMonto = new TextBlock();
+            txtTactilResMedio = new TextBlock();
+            txtTactilResVigencia = new TextBlock();
+            txtTactilResEfectivoEtiqueta = new TextBlock();
+            txtTactilResEfectivo = new TextBlock();
+            pbTactil = new ProgressBar();
+            txtTactilResEstado = new TextBlock();
+            btnTactilModificar = new Button();
+            btnTactilModificar.Click += TactilModificar_Click;
+            btnTactilConfirmar = new Button();
+            btnTactilConfirmar.Click += TactilConfirmar_Click;
+            tactilIncierto = new Border();
+            txtTactilInciertoDetalle = new TextBlock();
+            txtTactilInciertoReferencia = new TextBlock();
+            pbTactilIncierto = new ProgressBar();
+            btnTactilVerificar = new Button();
+            btnTactilVerificar.Click += TactilVerificar_Click;
+            btnTactilReintentar = new Button();
+            btnTactilReintentar.Click += TactilReintentar_Click;
+            btnTactilAnular = new Button();
+            btnTactilAnular.Click += TactilAnular_Click;
+            tactilConfirmado = new Border();
+            txtTactilPasa = new TextBlock();
+            txtTactilConfirmadoDetalle = new TextBlock();
+            txtTactilCambio = new TextBlock();
+            txtTactilFolio = new TextBlock();
             txtSocioEncabezado = new TextBlock();
             txtVigenciaActual = new TextBlock();
             bannerEstado = new Border();
@@ -1041,6 +1242,145 @@ namespace Gym_System.Tests
             return resultados;
         }
 
+        /// <summary>
+        /// #69: base creada solo con SistemaGimnasio.sql. El cobro, posterior a la emisión, se rechaza si otro puesto revocó la
+        /// sesión o si falta el procedimiento que la verifica; con sesión vigente se registra.
+        /// </summary>
+        public static List<ComprobanteTestResultado> EjecutarPruebasInstalacionLimpia(
+            string adminConnectionString,
+            string runtimeConnectionString,
+            long operadorId,
+            byte[] tokenRevocable,
+            byte[] tokenVigente)
+        {
+            List<ComprobanteTestResultado> resultados = new List<ComprobanteTestResultado>();
+            DateTime relojUtc = new DateTime(2026, 8, 10, 16, 0, 0, DateTimeKind.Utc);
+            SesionOperador.ConfigurarRelojUtc(() => relojUtc);
+            Autorizacion.ConfigurarValidadorOperador(id =>
+                new OperadorResumen(id, "recep.limpia", "Recepcion Limpia", RolOperador.Recepcion, true, false, relojUtc));
+            Func<byte[], OperadorAutenticado> operador = token => new OperadorAutenticado(
+                operadorId, "recep.limpia", "Recepcion Limpia", RolOperador.Recepcion, relojUtc, false, token);
+            try
+            {
+                using (SqlConnection conn = new SqlConnection(adminConnectionString))
+                {
+                    conn.Open();
+                    long idSocio = EjecutarEscalarLong(conn, "INSERT INTO dbo.Miembros (nombre, estado, fechaRegistro) OUTPUT INSERTED.id VALUES (N'Socio Cobro Limpio', N'Sin Membresía', '2026-01-01');");
+                    long idPlan = EjecutarEscalarLong(conn, "INSERT INTO dbo.Membresias (nombre, duracion, precio, unidadDuracion) OUTPUT INSERTED.id VALUES (N'Plan Limpio', 1, 300.00, N'Meses');");
+                    Func<long> pagos = () => EjecutarEscalarLong(conn, "SELECT COUNT_BIG(*) FROM dbo.Pagos WHERE IdMiembro = @S;", new SqlParameter("@S", idSocio));
+                    Miembro_Conexion miembros = new Miembro_Conexion(runtimeConnectionString);
+
+                    Ejecutar(resultados, "SQL (#69): en una instalación limpia, un cobro tras la revocación remota de la sesión se rechaza sin pago", () =>
+                    {
+                        using (SesionOperador.UsarContextoTemporal(operador(tokenRevocable), relojUtc))
+                        {
+                            ResumenCobro resumen = miembros.PrepararResumenCobro(idSocio, idPlan, new DateTime(2026, 8, 10, 9, 0, 0));
+                            string referencia = CobroReferencia.GenerarNueva();
+                            miembros.RegistrarReferenciaPendiente(idSocio, referencia);
+                            EjecutarEscalarObj(conn, "EXEC dbo.usp_SesionOperador_Cerrar @TokenSesion = @T;", new SqlParameter("@T", SqlDbType.VarBinary, 32) { Value = tokenRevocable });
+                            AssertLanza<AutorizacionException>(() => miembros.RegistrarPagoIdempotente(SolicitudCobro.CrearConfirmada(resumen, "Efectivo", referencia)));
+                        }
+                        if (pagos() != 0)
+                            throw new Exception("Se registró un pago con la sesión revocada.");
+                    });
+
+                    Ejecutar(resultados, "SQL (#69): si falta dbo.usp_SesionOperador_VerificarVigente, el cobro y la visita fallan cerrados (EsquemaIncompletoException) y con el procedimiento se registran", () =>
+                    {
+                        using (SesionOperador.UsarContextoTemporal(operador(tokenVigente), relojUtc))
+                        {
+                            ResumenCobro resumen = miembros.PrepararResumenCobro(idSocio, idPlan, new DateTime(2026, 8, 10, 9, 5, 0));
+                            string referencia = CobroReferencia.GenerarNueva();
+                            miembros.RegistrarReferenciaPendiente(idSocio, referencia);
+                            Visitas_agregar visita = new Visitas_agregar { Nombre = "Visita Limpia", Fecha = new DateTime(2026, 8, 10, 9, 0, 0), Precio = 50m };
+                            Visitas_conexion visitas = new Visitas_conexion(runtimeConnectionString);
+                            EjecutarEscalarObj(conn, "EXEC sp_rename N'dbo.usp_SesionOperador_VerificarVigente', N'usp_SesionOperador_VerificarVigente_oculto';");
+                            try
+                            {
+                                AssertLanza<EsquemaIncompletoException>(() => miembros.RegistrarPagoIdempotente(SolicitudCobro.CrearConfirmada(resumen, "Efectivo", referencia)));
+                                AssertLanza<EsquemaIncompletoException>(() => visitas.InsertarVisita(visita));
+                            }
+                            finally
+                            {
+                                EjecutarEscalarObj(conn, "EXEC sp_rename N'dbo.usp_SesionOperador_VerificarVigente_oculto', N'usp_SesionOperador_VerificarVigente';");
+                            }
+                            if (pagos() != 0 || EjecutarEscalarLong(conn, "SELECT COUNT_BIG(*) FROM dbo.Visitas;") != 0)
+                                throw new Exception("Se guardó un pago o una visita sin poder verificar la sesión.");
+                            if (!miembros.RegistrarPagoIdempotente(SolicitudCobro.CrearConfirmada(resumen, "Efectivo", referencia)).Exitoso || pagos() != 1)
+                                throw new Exception("Con la sesión vigente el cobro no se registró.");
+                        }
+                    });
+                }
+            }
+            finally
+            {
+                SesionOperador.RestablecerRelojPorDefecto();
+                Autorizacion.RestablecerValidadorPorDefecto();
+            }
+
+            return resultados;
+        }
+
+        /// <summary>
+        /// #69: base con la 007 y procedimientos ausentes o de la versión anterior (operador declarado). Ni se cobra ni se
+        /// anula: falla con EsquemaIncompletoException que pide la 010, sin escribir nada.
+        /// </summary>
+        public static List<ComprobanteTestResultado> EjecutarPruebasEsquemaSin010(
+            string adminConnectionString,
+            string runtimeConnectionString,
+            long operadorId,
+            long idSocio,
+            string escenario)
+        {
+            List<ComprobanteTestResultado> resultados = new List<ComprobanteTestResultado>();
+            DateTime relojUtc = new DateTime(2026, 8, 10, 16, 0, 0, DateTimeKind.Utc);
+            SesionOperador.ConfigurarRelojUtc(() => relojUtc);
+            Autorizacion.ConfigurarValidadorOperador(id =>
+                new OperadorResumen(id, "recep.upg005", "Recepcion Upgrade 005", RolOperador.Recepcion, true, false, relojUtc));
+            OperadorAutenticado op = new OperadorAutenticado(
+                operadorId, "recep.upg005", "Recepcion Upgrade 005", RolOperador.Recepcion, relojUtc);
+            try
+            {
+                using (SesionOperador.UsarContextoTemporal(op, relojUtc))
+                {
+                    Ejecutar(resultados, "SQL (#69): con la 007 y " + escenario + ", emitir, cobrar y anular fallan con EsquemaIncompletoException (010) sin escribir nada", () =>
+                    {
+                        const string sqlFilas = "SELECT (SELECT COUNT_BIG(*) FROM dbo.ReferenciasCobroEmitidas) + (SELECT COUNT_BIG(*) FROM dbo.ReferenciasCobroAnuladas) + (SELECT COUNT_BIG(*) FROM dbo.Pagos) + (SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones);";
+                        Miembro_Conexion miembros = new Miembro_Conexion(runtimeConnectionString);
+                        ResumenCobro resumen = miembros.PrepararResumenCobro(idSocio, 1, new DateTime(2026, 8, 10, 9, 0, 0));
+                        using (SqlConnection conn = new SqlConnection(adminConnectionString))
+                        {
+                            conn.Open();
+                            long antes = EjecutarEscalarLong(conn, sqlFilas);
+                            Action[] operaciones = new Action[]
+                            {
+                                () => miembros.RegistrarReferenciaPendiente(idSocio, CobroReferencia.GenerarNueva()),
+                                () => miembros.RegistrarPagoIdempotente(SolicitudCobro.CrearConfirmada(resumen, "Efectivo", CobroReferencia.GenerarNueva())),
+                                () => miembros.AnularReferenciaPendiente(idSocio, CobroReferencia.GenerarNueva(), "Anulacion sin 010")
+                            };
+                            for (int i = 0; i < operaciones.Length; i++)
+                            {
+                                EsquemaIncompletoException error = null;
+                                try { operaciones[i](); }
+                                catch (EsquemaIncompletoException ex) { error = ex; }
+                                if (error == null || error.MigracionRequerida != "010_referencias_cobro_con_sesion.sql")
+                                    throw new Exception("La operación " + i + " no pidió la migración 010 (" + (error == null ? "sin excepción" : error.Message) + ").");
+                            }
+                            long despues = EjecutarEscalarLong(conn, sqlFilas);
+                            if (despues != antes)
+                                throw new Exception("Con el esquema incompleto se escribieron filas (" + antes + " -> " + despues + ").");
+                        }
+                    });
+                }
+            }
+            finally
+            {
+                SesionOperador.RestablecerRelojPorDefecto();
+                Autorizacion.RestablecerValidadorPorDefecto();
+            }
+
+            return resultados;
+        }
+
         public static List<ComprobanteTestResultado> EjecutarPruebasSqlEnVivo(
             string adminConnectionString,
             string runtimeConnectionString,
@@ -1048,7 +1388,10 @@ namespace Gym_System.Tests
             string rcsiRuntimeConnectionString,
             long adminOperadorId,
             long recepcionOperadorId,
-            long rcsiOperadorId)
+            long rcsiOperadorId,
+            byte[] tokenAdmin,
+            byte[] tokenRecepcion,
+            byte[] tokenRcsi)
         {
             List<ComprobanteTestResultado> resultados = new List<ComprobanteTestResultado>();
             DateTime relojUtc = new DateTime(2026, 8, 10, 16, 0, 0, DateTimeKind.Utc);
@@ -1072,11 +1415,11 @@ namespace Gym_System.Tests
             }
 
             OperadorAutenticado opAdmin = new OperadorAutenticado(
-                adminOperadorId, "admin.sql.comp", "Admin SQL Comprobantes", RolOperador.Admin, relojUtc);
+                adminOperadorId, "admin.sql.comp", "Admin SQL Comprobantes", RolOperador.Admin, relojUtc, false, tokenAdmin);
             OperadorAutenticado opRecep = new OperadorAutenticado(
-                recepcionOperadorId, "recep.sql.comp", "Recepcion SQL Comprobantes", RolOperador.Recepcion, relojUtc);
+                recepcionOperadorId, "recep.sql.comp", "Recepcion SQL Comprobantes", RolOperador.Recepcion, relojUtc, false, tokenRecepcion);
             OperadorAutenticado opRcsi = new OperadorAutenticado(
-                rcsiOperadorId, "recep.sql.comp", "Recepcion SQL Comprobantes", RolOperador.Recepcion, relojUtc);
+                rcsiOperadorId, "recep.sql.comp", "Recepcion SQL Comprobantes", RolOperador.Recepcion, relojUtc, false, tokenRcsi);
 
             using (SesionOperador.UsarContextoTemporal(opRecep, relojUtc))
             {
@@ -1818,7 +2161,8 @@ namespace Gym_System.Tests
                                     using (SqlTransaction txHold = holdPlanConn.BeginTransaction())
                                     {
                                         // Bloquea SOLO dbo.Membresias: el cobro real toma primero UPDLOCK en dbo.Miembros y se detiene
-                                        // aquí ANTES de insertar en dbo.Pagos. Si perdiera UPDLOCK en Miembros, Anular no se bloquearía.
+                                        // aquí ANTES de insertar en dbo.Pagos. Como ambos usan la misma sesión, Anular ya espera en la fila del
+                                        // operador; el UPDLOCK de Miembros (el que serializa a dos puestos distintos) se comprueba aparte.
                                         using (SqlCommand cmdHold = new SqlCommand("SELECT id FROM dbo.Membresias WITH (XLOCK, ROWLOCK) WHERE id = @P;", holdPlanConn, txHold))
                                         {
                                             cmdHold.Parameters.AddWithValue("@P", idPlanRcsi);
@@ -1853,6 +2197,7 @@ namespace Gym_System.Tests
                                         }
 
                                         long spidCobro = EsperarSpidBloqueadoPor(rcsiAdminConnectionString, spidHoldPlan, tareaCobro, camino + " pausado en Membresias bajo RCSI");
+                                        ExigirSocioBloqueado(rcsiAdminConnectionString, idSocioRcsi, camino);
 
                                         tareaAnular = Task.Run(() => rcsiClient.AnularReferenciaPendiente(idSocioRcsi, refC, "Cambio a otro medio (" + camino + ")"));
                                         EsperarSpidBloqueadoPor(rcsiAdminConnectionString, spidCobro, tareaAnular, "AnularReferenciaPendiente esperando UPDLOCK de " + camino + " bajo RCSI");
@@ -1923,6 +2268,7 @@ namespace Gym_System.Tests
 
                                         tareaAnular = Task.Run(() => rcsiClient.AnularReferenciaPendiente(idSocioRcsi, refD, "Anulación real concurrente (" + camino + ")"));
                                         long spidAnular = EsperarSpidBloqueadoPor(rcsiAdminConnectionString, spidHoldAudit, tareaAnular, "AnularReferenciaPendiente pausada en AuditoriaOperaciones");
+                                        ExigirSocioBloqueado(rcsiAdminConnectionString, idSocioRcsi, "AnularReferenciaPendiente");
 
                                         if (camino == "RegistrarPago")
                                         {
@@ -2533,6 +2879,262 @@ namespace Gym_System.Tests
                             exigirConflicto(winB, ctrlB, idSocioNuevo, "Reintentar con pago ajeno");
                         });
                     });
+
+                    // SQL 24 (#69 punto 1): la identidad sale del token; sin sesión de servidor Core no emite, cobra ni anula
+                    Ejecutar(resultados, "SQL (#69 punto 1): Core sin sesión de servidor no emite, cobra ni anula; con sesión, emisión y anulación quedan a nombre del operador del token", () =>
+                    {
+                        long idSocio69 = crearSocio("Socio Sin Sesion 69");
+                        ResumenCobro resumen69 = miembrosRuntime.PrepararResumenCobro(idSocio69, idPlanQuincenal, new DateTime(2026, 8, 10, 18, 0, 0));
+                        string refEmitida = CobroReferencia.GenerarNueva();
+                        miembrosRuntime.RegistrarReferenciaPendiente(idSocio69, refEmitida);
+
+                        // Declara el id y usuario reales de recepción, pero no tiene token.
+                        OperadorAutenticado opSinSesion = new OperadorAutenticado(
+                            recepcionOperadorId, "recep.sql.comp", "Recepcion SQL Comprobantes", RolOperador.Recepcion, relojUtc);
+                        string refSinSesion = CobroReferencia.GenerarNueva();
+                        Action[] intentos = new Action[]
+                        {
+                            () => miembrosRuntime.RegistrarReferenciaPendiente(idSocio69, refSinSesion),
+                            () => miembrosRuntime.RegistrarPagoIdempotente(SolicitudCobro.CrearConfirmada(resumen69, "Efectivo", refSinSesion)),
+                            // La referencia ya la emitió esta misma instancia: el cobro no repite la emisión y su transacción debe rechazarlo sola.
+                            () => miembrosRuntime.RegistrarPagoIdempotente(SolicitudCobro.CrearConfirmada(resumen69, "Efectivo", refEmitida)),
+                            () => miembrosRuntime.RegistrarPagoHistorial(idPlanQuincenal, resumen69.FechaPago, resumen69.PrecioPlan, idSocio69, refEmitida, "Efectivo"),
+                            () => miembrosRuntime.AnularReferenciaPendiente(idSocio69, refEmitida, "Anulacion sin sesion")
+                        };
+                        foreach (Action intento in intentos)
+                        {
+                            using (SesionOperador.UsarContextoTemporal(opSinSesion, relojUtc))
+                            {
+                                AssertLanza<AutorizacionException>(intento);
+                            }
+                        }
+
+                        ResultadoAnulacionReferencia anulada;
+                        using (SesionOperador.UsarContextoTemporal(opAdmin, relojUtc))
+                        {
+                            anulada = miembrosRuntime.AnularReferenciaPendiente(idSocio69, refEmitida, "Anulacion con sesion admin");
+                        }
+
+                        using (SqlConnection conn = new SqlConnection(adminConnectionString))
+                        {
+                            conn.Open();
+                            if (EjecutarEscalarLong(conn, "SELECT (SELECT COUNT_BIG(*) FROM dbo.ReferenciasCobroEmitidas WHERE ReferenciaOperacion = @R) + (SELECT COUNT_BIG(*) FROM dbo.Pagos WHERE ReferenciaOperacion IN (@R, @E));", new SqlParameter("@R", refSinSesion), new SqlParameter("@E", refEmitida)) != 0)
+                                throw new Exception("Sin sesión de servidor quedó una emisión o un pago.");
+                            if (EjecutarEscalarLong(conn, "SELECT OperadorId FROM dbo.ReferenciasCobroEmitidas WHERE ReferenciaOperacion = @R;", new SqlParameter("@R", refEmitida)) != recepcionOperadorId)
+                                throw new Exception("La emisión no quedó a nombre del operador del token.");
+                            if (EjecutarEscalarLong(conn, @"SELECT COUNT_BIG(*) FROM dbo.ReferenciasCobroAnuladas AS a
+                                INNER JOIN dbo.AuditoriaOperaciones AS au ON au.operacion = N'COBRO_ANULAR_REFERENCIA' AND au.entidadId = a.id
+                                WHERE a.id = @Id AND a.OperadorId = @Op AND a.OperadorUsuario = N'admin.sql.comp' AND au.operadorId = @Op AND au.operadorRol = N'admin';",
+                                new SqlParameter("@Id", anulada.IdAnulacion.Value), new SqlParameter("@Op", adminOperadorId)) != 1)
+                                throw new Exception("La anulación o su auditoría no quedaron a nombre del operador del token.");
+                        }
+                    });
+
+                    // SQL 24b (#69): la hora se lee después de esperar los bloqueos; una sesión que caduca en la espera no autoriza ni se renueva
+                    Ejecutar(resultados, "SQL (#69): una sesión que caduca mientras espera el bloqueo no autoriza la emisión, la verificación ni la renovación", () =>
+                    {
+                        long idSocioCad = crearSocio("Socio Sesion Caduca");
+                        string refCad = CobroReferencia.GenerarNueva();
+                        string[] nombres = new[] { "emisión", "verificación", "renovación" };
+                        for (int i = 0; i < nombres.Length; i++)
+                        {
+                            byte[] token = Guid.NewGuid().ToByteArray().Concat(Guid.NewGuid().ToByteArray()).ToArray();
+                            using (SqlConnection hold = new SqlConnection(adminConnectionString))
+                            {
+                                hold.Open();
+                                EjecutarEscalarLong(hold, @"INSERT INTO dbo.SesionesOperador (OperadorId, TokenHash, ExpiraUtc, ExpiracionAbsolutaUtc)
+                                    OUTPUT INSERTED.id VALUES (@Op, HASHBYTES('SHA2_256', @T), DATEADD(SECOND, 6, SYSUTCDATETIME()), DATEADD(HOUR, 1, SYSUTCDATETIME()));",
+                                    new SqlParameter("@Op", recepcionOperadorId), new SqlParameter("@T", SqlDbType.VarBinary, 32) { Value = token });
+                                long spidHold = EjecutarEscalarLong(hold, "SELECT CAST(@@SPID AS BIGINT);");
+                                Task<string> tarea;
+                                using (SqlTransaction tx = hold.BeginTransaction())
+                                {
+                                    using (SqlCommand cmd = new SqlCommand("UPDATE dbo.SesionesOperador SET EmitidaUtc = EmitidaUtc WHERE TokenHash = HASHBYTES('SHA2_256', @T);", hold, tx))
+                                    {
+                                        cmd.Parameters.Add("@T", SqlDbType.VarBinary, 32).Value = token;
+                                        cmd.ExecuteNonQuery();
+                                    }
+
+                                    int caso = i;
+                                    tarea = Task.Run(() => EjecutarProcedimientoConToken(runtimeConnectionString, caso, token, idSocioCad, refCad));
+                                    EsperarSpidBloqueadoPor(adminConnectionString, spidHold, tarea, nombres[i] + " esperando la fila de la sesión");
+                                    // La llamada ya espera el bloqueo y la sesión sigue vigente: lo que se prueba es la caducidad DURANTE la espera.
+                                    using (SqlCommand cmd = new SqlCommand(@"
+                                        DECLARE @Expira DATETIME2(3) = (SELECT ExpiraUtc FROM dbo.SesionesOperador WHERE TokenHash = HASHBYTES('SHA2_256', @T));
+                                        DECLARE @Vigente INT = CASE WHEN @Expira > SYSUTCDATETIME() THEN 1 ELSE 0 END;
+                                        WHILE SYSUTCDATETIME() <= DATEADD(MILLISECOND, 200, @Expira) WAITFOR DELAY '00:00:00.100';
+                                        SELECT @Vigente;", hold, tx))
+                                    {
+                                        cmd.Parameters.Add("@T", SqlDbType.VarBinary, 32).Value = token;
+                                        if (Convert.ToInt32(cmd.ExecuteScalar()) != 1)
+                                            throw new Exception(nombres[i] + ": la sesión caducó antes de que la llamada quedara en espera; la prueba no demuestra nada.");
+                                    }
+                                    tx.Rollback();
+                                }
+
+                                if (!tarea.Wait(15000))
+                                    throw new Exception(nombres[i] + ": no terminó tras soltar el bloqueo.");
+                                if (tarea.Result != "RECHAZADA")
+                                    throw new Exception(nombres[i] + ": la sesión caducada durante la espera se aceptó (" + tarea.Result + ").");
+                            }
+                        }
+                        using (SqlConnection conn = new SqlConnection(adminConnectionString))
+                        {
+                            conn.Open();
+                            if (EjecutarEscalarLong(conn, "SELECT COUNT_BIG(*) FROM dbo.ReferenciasCobroEmitidas WHERE ReferenciaOperacion = @R;", new SqlParameter("@R", refCad)) != 0)
+                                throw new Exception("La sesión caducada durante la espera emitió la referencia.");
+                        }
+                    });
+
+                    // SQL 25 (#75): la ventana emite la referencia y cobra con la misma instancia; el cobro no repite la emisión
+                    Ejecutar(resultados, "SQL (#75): el cobro no repite la transacción de emisión que la misma instancia acaba de confirmar", () =>
+                    {
+                        long idSocio75 = crearSocio("Socio Una Emision 75");
+                        ResumenCobro resumen75 = miembrosRuntime.PrepararResumenCobro(idSocio75, idPlanQuincenal, new DateTime(2026, 8, 10, 18, 10, 0));
+                        string ref75 = CobroReferencia.GenerarNueva();
+                        miembrosRuntime.RegistrarReferenciaPendiente(idSocio75, ref75);
+                        using (SqlConnection hold = new SqlConnection(adminConnectionString))
+                        {
+                            hold.Open();
+                            using (SqlTransaction tx = hold.BeginTransaction())
+                            {
+                                // Solo la emisión lee la fila emitida: si el cobro la repitiera, esperaría aquí.
+                                using (SqlCommand cmd = new SqlCommand("SELECT id FROM dbo.ReferenciasCobroEmitidas WITH (XLOCK, HOLDLOCK) WHERE ReferenciaOperacion = @R;", hold, tx))
+                                {
+                                    cmd.Parameters.AddWithValue("@R", ref75);
+                                    if (cmd.ExecuteScalar() == null)
+                                        throw new Exception("La referencia no quedó emitida.");
+                                }
+
+                                Task<ResultadoRegistroPago> cobro = Task.Run(() => miembrosRuntime.RegistrarPagoIdempotente(SolicitudCobro.CrearConfirmada(resumen75, "Efectivo", ref75)));
+                                bool termino = cobro.Wait(10000);
+                                tx.Rollback();
+                                if (!termino)
+                                {
+                                    cobro.Wait(30000);
+                                    throw new Exception("El cobro repitió la emisión de la referencia.");
+                                }
+                                if (!cobro.Result.Exitoso)
+                                    throw new Exception("El cobro no se registró.");
+                            }
+                        }
+                    });
+
+                    // SQL 26 (#69): panel táctil real (PagoButWindow.Tactil.cs) contra SQL
+                    Ejecutar(resultados, "SQL (#69): el panel táctil de PagoButWindow anula el pendiente, vuelve a la selección y cobra en efectivo", () =>
+                    {
+                        long idSocioT = crearSocio("Socio Tactil");
+                        EjecutarEnStaConDispatcher((registrarErrorNoControlado) =>
+                        {
+                            DateTime fechaT = new DateTime(2026, 8, 10, 18, 20, 0);
+                            ControlReintentoCobro ctrl = new ControlReintentoCobro(new RegistroReferenciasCobroPendientes());
+                            ResumenCobro resumen = miembrosRuntime.PrepararResumenCobro(idSocioT, idPlanQuincenal, fechaT);
+                            bool eraPendiente;
+                            string refT = ctrl.ObtenerOReutilizarReferenciaUnicaPorSocio(idSocioT, idPlanQuincenal, fechaT, resumen.PrecioPlan, out eraPendiente);
+                            ctrl.GuardarContextoPendiente(idSocioT, idPlanQuincenal, fechaT, resumen.PrecioPlan, "Efectivo", resumen.CrearInstantaneaPlan());
+                            miembrosRuntime.RegistrarReferenciaPendiente(idSocioT, refT);
+
+                            PagoButWindow win = new PagoButWindow(
+                                idSocioT,
+                                ctrl,
+                                () => new Miembro_Conexion(runtimeConnectionString),
+                                () => new Membresias_conexion(runtimeConnectionString),
+                                (msg, title, btn, img) => btn == MessageBoxButton.YesNo ? MessageBoxResult.Yes : MessageBoxResult.OK,
+                                modoTactil: true);
+
+                            if (win.panelTactil.Visibility != Visibility.Visible || win.vistaClasica.Visibility != Visibility.Collapsed ||
+                                win.NombreSocio != "Socio Tactil" ||
+                                win.tactilIncierto.Visibility != Visibility.Visible || win.tactilSeleccion.Visibility != Visibility.Collapsed ||
+                                !win.btnTactilAnular.IsEnabled || !win.btnTactilVerificar.IsEnabled || win.btnTactilReintentar.Visibility != Visibility.Collapsed)
+                                throw new Exception("Con un cobro pendiente el panel táctil no abrió en resultado incierto con anulación habilitada (Estado=" + win.Coordinador.EstadoActual + ").");
+
+                            win.btnTactilAnular.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                            if (!win.CobroEnCurso || win.btnTactilAnular.IsEnabled || win.btnTactilVolver.IsEnabled ||
+                                win.tactilIncierto.Visibility != Visibility.Visible || win.pbTactilIncierto.Visibility != Visibility.Visible)
+                                throw new Exception("Al anular, el panel táctil no mostró el progreso con los botones bloqueados.");
+                            EsperarFinCobroEnDispatcher(win, 15000);
+                            if (win.Coordinador.EstadoActual != EstadoInterfazCobro.Seleccion || win.tactilSeleccion.Visibility != Visibility.Visible ||
+                                win.tactilIncierto.Visibility != Visibility.Collapsed || win.tactilAviso.Visibility != Visibility.Visible ||
+                                !win.btnTactilVolver.IsEnabled || win.btnTactilCobrar.IsEnabled)
+                                throw new Exception("Tras anular, el panel táctil no volvió a la selección con aviso (Estado=" + win.Coordinador.EstadoActual + ", " + win.Coordinador.MensajeEstado + ").");
+
+                            List<Membresias_agregar> planes = win.cmbMembresias.ItemsSource as List<Membresias_agregar>;
+                            win.TocarPlan(planes.Find(p => p.id == idPlanQuincenal));
+                            win.TocarMedio("Efectivo");
+                            if (win.panelEfectivo.Visibility != Visibility.Visible || win.btnTactilCobrar.IsEnabled)
+                                throw new Exception("En efectivo no debe poder cobrarse antes de cubrir el importe.");
+                            win.TocarBillete("E");
+                            if (!win.btnTactilCobrar.IsEnabled)
+                                throw new Exception("Con el importe exacto debía habilitarse el cobro (" + win.btnTactilCobrar.Content + ").");
+                            win.btnTactilCobrar.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                            if (win.tactilResumen.Visibility != Visibility.Visible || !win.btnTactilConfirmar.IsEnabled)
+                                throw new Exception("El panel táctil no mostró el resumen confirmable.");
+                            win.btnTactilConfirmar.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                            EsperarFinCobroEnDispatcher(win, 15000);
+                            if (!win.CobroConfirmado || win.tactilConfirmado.Visibility != Visibility.Visible || win.tactilResumen.Visibility != Visibility.Collapsed ||
+                                win.Coordinador.ComprobanteConfirmado.ReferenciaOperacion == refT)
+                                throw new Exception("El cobro táctil no quedó confirmado con una referencia nueva (Estado=" + win.Coordinador.EstadoActual + ", " + win.Coordinador.MensajeEstado + ").");
+
+                            using (SqlConnection conn = new SqlConnection(adminConnectionString))
+                            {
+                                conn.Open();
+                                if (EjecutarEscalarLong(conn, "SELECT COUNT_BIG(*) FROM dbo.ReferenciasCobroAnuladas WHERE ReferenciaOperacion = @R AND IdMiembro = @S;", new SqlParameter("@R", refT), new SqlParameter("@S", idSocioT)) != 1 ||
+                                    EjecutarEscalarLong(conn, "SELECT COUNT_BIG(*) FROM dbo.Pagos WHERE IdMiembro = @S AND MedioPago = N'Efectivo';", new SqlParameter("@S", idSocioT)) != 1)
+                                    throw new Exception("SQL no refleja una anulación y un único pago del socio.");
+                            }
+                        });
+                    });
+
+                    // SQL 27 (#69): anular una referencia que el servidor atribuye a otro socio es un conflicto claro, no un resultado incierto
+                    Ejecutar(resultados, "SQL (#69): PagoButWindow muestra el conflicto al anular una referencia de otro socio y libera la pendiente, en las dos vistas", () =>
+                    {
+                        long idTitular = crearSocio("Socio Titular Conflicto");
+                        long idAjeno = crearSocio("Socio Ajeno Conflicto");
+                        EjecutarEnStaConDispatcher((registrarErrorNoControlado) =>
+                        {
+                            DateTime fechaC = new DateTime(2026, 8, 10, 18, 30, 0);
+                            foreach (bool tactil in new[] { false, true })
+                            {
+                                string refC = CobroReferencia.GenerarNueva();
+                                miembrosRuntime.RegistrarReferenciaPendiente(idTitular, refC);
+                                ControlReintentoCobro ctrl = new ControlReintentoCobro(new RegistroReferenciasCobroPendientes(() => refC));
+                                ResumenCobro resumen = miembrosRuntime.PrepararResumenCobro(idAjeno, idPlanQuincenal, fechaC);
+                                bool eraPendiente;
+                                ctrl.ObtenerOReutilizarReferenciaUnicaPorSocio(idAjeno, idPlanQuincenal, fechaC, resumen.PrecioPlan, out eraPendiente);
+                                ctrl.GuardarContextoPendiente(idAjeno, idPlanQuincenal, fechaC, resumen.PrecioPlan, "Efectivo", resumen.CrearInstantaneaPlan());
+
+                                List<string> avisos = new List<string>();
+                                PagoButWindow win = new PagoButWindow(
+                                    idAjeno,
+                                    ctrl,
+                                    () => new Miembro_Conexion(runtimeConnectionString),
+                                    () => new Membresias_conexion(runtimeConnectionString),
+                                    (msg, title, btn, img) =>
+                                    {
+                                        if (btn == MessageBoxButton.YesNo) return MessageBoxResult.Yes;
+                                        avisos.Add(title);
+                                        return MessageBoxResult.OK;
+                                    },
+                                    modoTactil: tactil);
+                                (tactil ? win.btnTactilAnular : win.btnAnularPendiente).RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                                EsperarFinCobroEnDispatcher(win, 15000);
+
+                                ClaveOperacionCobro clave;
+                                string pendiente;
+                                if (win.CobroEnCurso || win.Coordinador.EstadoActual != EstadoInterfazCobro.Seleccion ||
+                                    avisos.Count != 1 || avisos[0] != "Conflicto de operación" ||
+                                    ctrl.TryObtenerPendientePorSocio(idAjeno, out clave, out pendiente))
+                                    throw new Exception("tactil=" + tactil + ": estado " + win.Coordinador.EstadoActual + ", avisos [" + string.Join(",", avisos) + "], " + win.Coordinador.MensajeEstado);
+
+                                using (SqlConnection conn = new SqlConnection(adminConnectionString))
+                                {
+                                    conn.Open();
+                                    if (EjecutarEscalarLong(conn, "SELECT COUNT_BIG(*) FROM dbo.ReferenciasCobroAnuladas WHERE ReferenciaOperacion = @R;", new SqlParameter("@R", refC)) != 0)
+                                        throw new Exception("tactil=" + tactil + ": se anuló la referencia de otro socio.");
+                                }
+                            }
+                        });
+                    });
                 }
                 finally
                 {
@@ -2668,6 +3270,63 @@ namespace Gym_System.Tests
             throw new Exception(descripcion + ": no se observó en sys.dm_exec_requests una espera LCK_* bloqueada por la sesión " + spidBloqueador + ".");
         }
 
+        /// <summary>0 = emisión, 1 = verificación en transacción, 2 = renovación. Devuelve RECHAZADA o ACEPTADA.</summary>
+        private static string EjecutarProcedimientoConToken(string connectionString, int caso, byte[] token, long idSocio, string referencia)
+        {
+            using (SqlConnection conn = new SqlConnection(connectionString))
+            {
+                conn.Open();
+                using (SqlTransaction tx = conn.BeginTransaction())
+                using (SqlCommand cmd = new SqlCommand(
+                    caso == 0 ? "dbo.usp_ReferenciaCobro_Emitir" : caso == 1 ? "dbo.usp_SesionOperador_VerificarVigente" : "dbo.usp_SesionOperador_Renovar", conn, tx))
+                {
+                    cmd.CommandType = CommandType.StoredProcedure;
+                    cmd.Parameters.Add("@TokenSesion", SqlDbType.VarBinary, 32).Value = token;
+                    SqlParameter vigente = null;
+                    if (caso == 0)
+                    {
+                        cmd.Parameters.Add("@ReferenciaOperacion", SqlDbType.NVarChar, 64).Value = referencia;
+                        cmd.Parameters.Add("@IdMiembro", SqlDbType.BigInt).Value = idSocio;
+                    }
+                    else if (caso == 2)
+                    {
+                        vigente = cmd.Parameters.Add("@Vigente", SqlDbType.Bit);
+                        vigente.Direction = ParameterDirection.Output;
+                        cmd.Parameters.Add("@ExpiraUtc", SqlDbType.DateTime2).Direction = ParameterDirection.Output;
+                    }
+
+                    try
+                    {
+                        cmd.ExecuteNonQuery();
+                    }
+                    catch (SqlException ex) when (ex.Number == 50097)
+                    {
+                        return "RECHAZADA";
+                    }
+
+                    tx.Commit();
+                    return vigente != null && !Convert.ToBoolean(vigente.Value) ? "RECHAZADA" : "ACEPTADA";
+                }
+            }
+        }
+
+        private static void ExigirSocioBloqueado(string adminConnectionString, long idSocio, string quien)
+        {
+            using (SqlConnection conn = new SqlConnection(adminConnectionString))
+            {
+                conn.Open();
+                try
+                {
+                    EjecutarEscalarLong(conn, "SELECT id FROM dbo.Miembros WITH (UPDLOCK, ROWLOCK, NOWAIT) WHERE id = @Id;", new SqlParameter("@Id", idSocio));
+                }
+                catch (SqlException ex) when (ex.Number == 1222)
+                {
+                    return;
+                }
+            }
+            throw new Exception(quien + " no mantiene el UPDLOCK del socio en dbo.Miembros.");
+        }
+
         private static void AssertLanza<TException>(Action accion)
             where TException : Exception
         {
@@ -2726,7 +3385,9 @@ namespace Gym_System.Tests
             (Join-Path $coreDir "Pagos_conexion.cs"),
             (Join-Path $coreDir "VigenciaCalculador.cs"),
             (Join-Path $coreDir "NotificadorCambioMiembro.cs"),
-            $pagoButCsPath
+            $pagoButCsPath,
+            $pagoTactilCsPath,
+            $vigenciaVistaCsPath
         ) + $segFiles + @($harnessPath)
 
         try {
@@ -2898,6 +3559,107 @@ THEN 1 ELSE 0 END;
 "@) -eq 1)
                     Assert-Check "SQL: Instalación limpia de database/SistemaGimnasio.sql incluye esquemas 005 y 007" $cleanOk `
                         "dbo.Pagos, dbo.ReferenciasCobroAnuladas, dbo.ReferenciasCobroEmitidas y procedimientos validados creados"
+
+                    # #69: SistemaGimnasio.sql por sí solo (sin migraciones) ya exige la sesión y atribuye la emisión al operador del token.
+                    $cleanOpId = [long](Invoke-SqlScalar -Connection $cleanConn -Sql "INSERT INTO dbo.Operadores (usuario, nombreCompleto, rol, claveHash, claveSal) OUTPUT INSERTED.id VALUES (N'recep.limpia', N'Recepcion Limpia', N'recepcion', N'HASH_LIM', N'SAL_LIM');")
+                    $cleanSocioId = [long](Invoke-SqlScalar -Connection $cleanConn -Sql "INSERT INTO dbo.Miembros (nombre, estado, fechaRegistro) OUTPUT INSERTED.id VALUES (N'Socio Limpia', N'Sin Membresía', '2026-01-01');")
+                    $cleanTok = ConvertTo-SqlHex (New-SesionOperadorPrueba -Connection $cleanConn -OperadorId $cleanOpId)
+                    $cleanSesionOk = ([int](Invoke-SqlScalar -Connection $cleanConn -Sql @"
+SET NOCOUNT ON;
+DECLARE @Ok INT = 0, @Estado NVARCHAR(30), @IdAnul BIGINT;
+BEGIN TRY EXEC dbo.usp_ReferenciaCobro_Emitir @TokenSesion = NULL, @ReferenciaOperacion = N'ref-limpia-sin', @IdMiembro = $cleanSocioId; END TRY
+BEGIN CATCH IF ERROR_NUMBER() = 50097 SET @Ok += 1; END CATCH;
+EXEC dbo.usp_ReferenciaCobro_Emitir @TokenSesion = $cleanTok, @ReferenciaOperacion = N'ref-limpia', @IdMiembro = $cleanSocioId, @Estado = @Estado OUTPUT;
+IF @Estado = N'EMITIDA' SET @Ok += 1;
+BEGIN TRY EXEC dbo.usp_ReferenciaCobro_Anular @TokenSesion = NULL, @ReferenciaOperacion = N'ref-limpia', @IdMiembro = $cleanSocioId, @Motivo = N'Sin sesion'; END TRY
+BEGIN CATCH IF ERROR_NUMBER() = 50097 SET @Ok += 1; END CATCH;
+EXEC dbo.usp_ReferenciaCobro_Anular @TokenSesion = $cleanTok, @ReferenciaOperacion = N'ref-limpia', @IdMiembro = $cleanSocioId, @Motivo = N'Con sesion', @IdAnulacion = @IdAnul OUTPUT, @Estado = @Estado OUTPUT;
+IF @Estado = N'ANULADA' SET @Ok += 1;
+IF (SELECT COUNT(*) FROM dbo.ReferenciasCobroEmitidas) = 1
+    AND EXISTS (SELECT 1 FROM dbo.ReferenciasCobroAnuladas WHERE id = @IdAnul AND OperadorId = $cleanOpId AND OperadorUsuario = N'recep.limpia') SET @Ok += 1;
+SELECT @Ok;
+"@) -eq 5)
+                    Assert-Check "SQL (#69): la instalación limpia sin migraciones exige la sesión del operador en emisión y anulación" $cleanSesionOk "sin token 50097 en ambos; con token, a nombre del operador de la sesión"
+
+                    # #69: Core sobre la instalación limpia (login restringido), paridad con las migraciones y objetos que Core invoca.
+                    Invoke-SqlBatches -Connection $cleanConn -SqlScript $leastPrivText.Replace('$(AppSqlUser)', $runtimeLogin)
+                    $cleanRuntimeBuilder = New-Object System.Data.SqlClient.SqlConnectionStringBuilder($runtimeDbBuilder.ConnectionString)
+                    $cleanRuntimeBuilder["Initial Catalog"] = $cleanDbName
+                    $limpiaResults = @()
+                    if ($null -ne $compiledAssembly) {
+                        $limpiaResults = @($compiledAssembly.GetType("Gym_System.Tests.ComprobantesSuiteRunner").GetMethod("EjecutarPruebasInstalacionLimpia").Invoke($null, @(
+                            $cleanDbBuilder.ConnectionString,
+                            $(if ($isIntegratedOnly) { $cleanDbBuilder.ConnectionString } else { $cleanRuntimeBuilder.ConnectionString }),
+                            [long]$cleanOpId,
+                            [byte[]](New-SesionOperadorPrueba -Connection $cleanConn -OperadorId $cleanOpId),
+                            [byte[]](New-SesionOperadorPrueba -Connection $cleanConn -OperadorId $cleanOpId))))
+                        foreach ($r in $limpiaResults) { Assert-Check $r.Nombre ([bool]$r.Exito) $r.Detalle }
+                    }
+                    Assert-Check "SQL (#69): las pruebas C# sobre la instalación limpia se ejecutaron" ($limpiaResults.Count -eq 2) "Casos: $($limpiaResults.Count)"
+
+                    $coreCs = @(Get-ChildItem -LiteralPath (Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core") -Filter "*.cs" -File -Recurse | Where-Object { $_.FullName -notmatch '[\\/](obj|bin)[\\/]' })
+                    $procsCore = @($coreCs | ForEach-Object { [regex]::Matches((Get-Content -LiteralPath $_.FullName -Raw -Encoding UTF8), '"dbo\.(usp_\w+)"') } | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+                    $procsAusentes = @($procsCore | Where-Object { [int](Invoke-SqlScalar -Connection $cleanConn -Sql "SELECT COUNT(*) FROM sys.database_permissions WHERE major_id = OBJECT_ID(N'dbo.$_', N'P') AND grantee_principal_id = DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime') AND permission_name = N'EXECUTE' AND state = 'G';") -ne 1 })
+                    Assert-Check "SQL (#69): SistemaGimnasio.sql crea todos los procedimientos que invoca Core y el rol puede ejecutarlos" (($procsCore.Count -ge 15) -and ($procsAusentes.Count -eq 0)) `
+                        "$($procsCore.Count) procedimientos en Core; ausentes o sin EXECUTE: [$($procsAusentes -join ', ')]"
+
+                    $huellaEsquemaSql = @"
+SELECT (SELECT l + N'~' FROM (
+    SELECT N'COL ' + t.name + N'.' + c.name + N' ' + ty.name + N' ' + CONCAT(c.max_length, N',', c.precision, N',', c.scale, N',', c.is_nullable, N',', c.is_identity) AS l
+        FROM sys.tables t JOIN sys.columns c ON c.object_id = t.object_id JOIN sys.types ty ON ty.user_type_id = c.user_type_id
+    UNION ALL SELECT N'FK ' + name + N' ' + OBJECT_NAME(parent_object_id) + N' ' + delete_referential_action_desc FROM sys.foreign_keys
+    UNION ALL SELECT N'IX ' + OBJECT_NAME(i.object_id) + N'.' + i.name + CONCAT(N' ', i.is_unique, N' ', i.filter_definition) FROM sys.indexes i JOIN sys.tables t ON t.object_id = i.object_id WHERE i.name IS NOT NULL AND i.is_primary_key = 0
+    UNION ALL SELECT N'CK ' + OBJECT_NAME(parent_object_id) + N' ' + definition FROM sys.check_constraints
+    UNION ALL SELECT N'DF ' + OBJECT_NAME(parent_object_id) + N'.' + COL_NAME(parent_object_id, parent_column_id) + N' ' + definition FROM sys.default_constraints
+    UNION ALL SELECT N'PER ' + OBJECT_NAME(major_id) + N' ' + permission_name + N' ' + state_desc FROM sys.database_permissions WHERE class = 1 AND grantee_principal_id = DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime') AND major_id > 0
+) AS x ORDER BY l COLLATE Latin1_General_100_BIN2 FOR XML PATH(''), TYPE).value('.', 'NVARCHAR(MAX)');
+"@
+                    $lineasLimpia = @(Get-HuellaEsquema $cleanConn $huellaEsquemaSql)
+                    foreach ($mig in @(Get-ChildItem -LiteralPath (Join-Path $RepoRoot "database\migrations") -Filter "*.sql" -File | Sort-Object Name)) {
+                        Invoke-SqlBatches -Connection $cleanConn -SqlScript (Get-Content -LiteralPath $mig.FullName -Raw -Encoding UTF8)
+                    }
+                    $lineasMigrada = @(Get-HuellaEsquema $cleanConn $huellaEsquemaSql)
+                    $difEsquema = @(Compare-Object -ReferenceObject $lineasLimpia -DifferenceObject $lineasMigrada)
+                    Assert-Check "SQL (#69): paridad: aplicar todas las migraciones sobre SistemaGimnasio.sql no cambia tablas, restricciones, módulos ni permisos" (($lineasLimpia.Count -gt 200) -and ($difEsquema.Count -eq 0)) `
+                        "$($lineasLimpia.Count) elementos; diferencias: $((@($difEsquema | Select-Object -First 10 | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" })) -join '; ')"
+
+                    # Reejecutar la 006 o la 008 después de la 010 no devuelve la lectura de la hora anterior a los bloqueos.
+                    Invoke-SqlBatches -Connection $cleanConn -SqlScript $mig006Text
+                    Invoke-SqlBatches -Connection $cleanConn -SqlScript $mig008Text
+                    $difReejecucion = @(Compare-Object -ReferenceObject $lineasMigrada -DifferenceObject @(Get-HuellaEsquema $cleanConn $huellaEsquemaSql))
+                    Assert-Check "SQL (#69): reejecutar la 006 y la 008 tras la 010 conserva los procedimientos de sesión corregidos" ($difReejecucion.Count -eq 0) "Diferencias: $($difReejecucion.Count)"
+
+                    # #69: protección en el servidor. La 007 histórica real (la que instalaba los procedimientos sin sesión) falla y se
+                    # revierte entera sobre una base con la 010, aunque la ejecute un instalador antiguo o el DBA a mano.
+                    $filasSql = "SELECT CONCAT((SELECT COUNT_BIG(*) FROM dbo.ReferenciasCobroEmitidas), N'|', (SELECT COUNT_BIG(*) FROM dbo.ReferenciasCobroAnuladas), N'|', (SELECT COUNT_BIG(*) FROM dbo.Pagos), N'|', @@TRANCOUNT);"
+                    $antesHist = @(Get-HuellaEsquema $cleanConn $huellaEsquemaSql); $filasAntesHist = [string](Invoke-SqlScalar -Connection $cleanConn -Sql $filasSql)
+                    $errorHist = ""
+                    try { Invoke-SqlBatches -Connection $cleanConn -SqlScript $mig007HistText } catch { $errorHist = $_.Exception.Message }
+                    $despuesHist = @(Get-HuellaEsquema $cleanConn $huellaEsquemaSql)
+                    $difHist = @(Compare-Object -ReferenceObject $antesHist -DifferenceObject $despuesHist)
+                    Assert-Check "SQL (#69): la 007 histórica sobre una base con la 010 falla y se revierte sin cambiar esquema, permisos ni datos" (
+                        ($errorHist -match 'ya tiene la migraci.n 010') -and ($difHist.Count -eq 0) -and ([string](Invoke-SqlScalar -Connection $cleanConn -Sql $filasSql) -eq $filasAntesHist)
+                    ) "error: $errorHist; diferencias=$($difHist.Count)"
+
+                    # Cada procedimiento por separado, con CREATE OR ALTER y con ALTER; una versión nueva que sí exige la sesión se admite.
+                    $ddlRechazados = 0
+                    foreach ($ddl in @(
+                        "CREATE OR ALTER PROCEDURE dbo.usp_ReferenciaCobro_Emitir @OperadorId BIGINT AS SELECT 1;",
+                        "ALTER PROCEDURE dbo.usp_ReferenciaCobro_Anular @OperadorId BIGINT AS SELECT 1;",
+                        "ALTER PROCEDURE dbo.usp_ReferenciaCobro_Anular @TokenSesion VARBINARY(32), @OperadorId BIGINT AS SELECT 1;"
+                    )) { try { [void](Invoke-SqlScalar -Connection $cleanConn -Sql $ddl) } catch { if ($_.Exception.Message -match 'ya tiene la migraci.n 010') { $ddlRechazados++ } } }
+                    $ddlAdmitido = $true
+                    try {
+                        [void](Invoke-SqlScalar -Connection $cleanConn -Sql "BEGIN TRANSACTION; EXEC(N'ALTER PROCEDURE dbo.usp_ReferenciaCobro_Anular @TokenSesion VARBINARY(32), @Nuevo INT = 0 AS SELECT 1;'); ROLLBACK;")
+                        [void](Invoke-SqlScalar -Connection $cleanConn -Sql "BEGIN TRANSACTION; EXEC(N'CREATE PROCEDURE dbo.usp_AjenoEnsayo @OperadorId BIGINT AS SELECT 1;'); ROLLBACK;")
+                    } catch { $ddlAdmitido = $false }
+                    $difDdl = @(Compare-Object -ReferenceObject $antesHist -DifferenceObject @(Get-HuellaEsquema $cleanConn $huellaEsquemaSql))
+                    Assert-Check "SQL (#69): el trigger de base rechaza cualquier Emitir/Anular sin sesión y admite versiones nuevas con token y procedimientos ajenos" (($ddlRechazados -eq 3) -and $ddlAdmitido -and ($difDdl.Count -eq 0)) "rechazados=$ddlRechazados/3; admitidos=$ddlAdmitido; diferencias=$($difDdl.Count)"
+
+                    # #69 (a): la función canónica no depende del nivel de compatibilidad (TRANSLATE exigía SQL Server 2017 en adelante).
+                    [void](Invoke-SqlScalar -Connection $cleanConn -Sql "ALTER DATABASE [$cleanDbName] SET COMPATIBILITY_LEVEL = 120;")
+                    $canonica120 = [string](Invoke-SqlScalar -Connection $cleanConn -Sql "SELECT dbo.fn_ReferenciaCobro_Canonica(N' OP  CAJA' + NCHAR(160) + NCHAR(8195) + N'7' + NCHAR(9) + N'x  ');")
+                    Assert-Check "SQL (#69): fn_ReferenciaCobro_Canonica funciona con COMPATIBILITY_LEVEL = 120" ($canonica120 -ceq 'OP CAJA 7 x') "resultado='$canonica120'"
                 } finally {
                     $cleanConn.Close()
                     $cleanConn.Dispose()
@@ -3078,7 +3840,7 @@ VALUES (N'ref-upg005-anul-pre', 1, N'Anulada antes de 007', $upgOpId, N'recep.up
        (N'ref-upg005-anul-null', NULL, N'Anulada sin socio antes de 007', $upgOpId, N'recep.upg005');
 "@)
 
-                    # Aplicar 007 (dos veces)
+                    # Aplicar 007 (dos veces). No crea los procedimientos: hasta la 010 no se puede emitir, cobrar ni anular (#69).
                     Invoke-SqlBatches -Connection $upgConn -SqlScript $mig007Text
                     Invoke-SqlBatches -Connection $upgConn -SqlScript $mig007Text
 
@@ -3161,6 +3923,54 @@ THEN 1 ELSE 0 END;
                     Assert-Check "SQL (#69 punto 2): reaplicar 007 repara emisiones erróneas del backfill anterior que contradicen pagos existentes y conserva FK activa" $repair007Ok `
                         "ref-upg005-comp-1 y ref-upg007-pagada-null retiradas de ReferenciasCobroEmitidas; emisiones válidas, pagos (4) y anulaciones (6) intactos; FK_ReferenciaAnulada_Emision habilitada"
 
+                    # #69: sin los procedimientos de la 010, o con los de la 007 anterior (operador declarado), Core falla cerrado;
+                    # Configure-SqlLeastPrivilege.sql retira el EXECUTE sobre la versión anterior.
+                    $probarSin010 = {
+                        param([string]$Escenario)
+                        if ($null -eq $compiledAssembly) { return @() }
+                        $csSin010 = if ($isIntegratedOnly) { $upgrade005DbBuilder.ConnectionString } else { $upgrade005RuntimeDbBuilder.ConnectionString }
+                        return @($compiledAssembly.GetType("Gym_System.Tests.ComprobantesSuiteRunner").GetMethod("EjecutarPruebasEsquemaSin010").Invoke($null, @(
+                            $upgrade005DbBuilder.ConnectionString, $csSin010, [long]$upgOpId, [long]1, $Escenario)))
+                    }
+                    $sinProcs = ([int](Invoke-SqlScalar -Connection $upgConn -Sql "SELECT COUNT(*) FROM sys.procedures WHERE name LIKE N'usp[_]ReferenciaCobro[_]%';") -eq 0)
+                    $sin010Results = @(& $probarSin010 "sin procedimientos")
+                    [void](Invoke-SqlScalar -Connection $upgConn -Sql @"
+EXEC(N'CREATE PROCEDURE dbo.usp_ReferenciaCobro_Emitir @ReferenciaOperacion NVARCHAR(64), @IdMiembro BIGINT, @OperadorId BIGINT, @OperadorUsuario NVARCHAR(50), @ExigirSocioExistente BIT = 1, @Estado NVARCHAR(30) = NULL OUTPUT WITH EXECUTE AS OWNER AS
+INSERT INTO dbo.ReferenciasCobroEmitidas (ReferenciaOperacion, IdMiembro, OperadorId, OperadorUsuario) VALUES (@ReferenciaOperacion, @IdMiembro, @OperadorId, @OperadorUsuario);');
+EXEC(N'CREATE PROCEDURE dbo.usp_ReferenciaCobro_Anular @ReferenciaOperacion NVARCHAR(64), @IdMiembro BIGINT, @Motivo NVARCHAR(250), @OperadorId BIGINT, @OperadorUsuario NVARCHAR(50), @IdAnulacion BIGINT = NULL OUTPUT, @Estado NVARCHAR(30) = NULL OUTPUT WITH EXECUTE AS OWNER AS
+INSERT INTO dbo.ReferenciasCobroAnuladas (ReferenciaOperacion, IdMiembro, Motivo, OperadorId, OperadorUsuario) VALUES (@ReferenciaOperacion, @IdMiembro, @Motivo, @OperadorId, @OperadorUsuario);');
+GRANT EXECUTE ON dbo.usp_ReferenciaCobro_Emitir TO [rl_GymAppRuntime];
+GRANT EXECUTE ON dbo.usp_ReferenciaCobro_Anular TO [rl_GymAppRuntime];
+"@)
+                    $sin010Results += @(& $probarSin010 "los procedimientos anteriores")
+                    foreach ($r in $sin010Results) { Assert-Check $r.Nombre ([bool]$r.Exito) $r.Detalle }
+                    $grantsProcSql = "SELECT COUNT(*) FROM sys.database_permissions WHERE major_id IN (OBJECT_ID(N'dbo.usp_ReferenciaCobro_Emitir'), OBJECT_ID(N'dbo.usp_ReferenciaCobro_Anular')) AND grantee_principal_id = DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime') AND permission_name = N'EXECUTE' AND state = 'G';"
+                    $grantsAntes = [int](Invoke-SqlScalar -Connection $upgConn -Sql $grantsProcSql)
+                    Invoke-SqlBatches -Connection $upgConn -SqlScript $lpUpg
+                    $grantsTrasPrivilegios = [int](Invoke-SqlScalar -Connection $upgConn -Sql $grantsProcSql)
+
+                    # 010 sin la 008 falla cerrado y no toca nada; con ella (dos veces) sustituye la versión anterior.
+                    $mig010SinPrereq = $false
+                    try { Invoke-SqlBatches -Connection $upgConn -SqlScript $mig010Text } catch { $mig010SinPrereq = $_.Exception.Message -match '008' }
+                    Invoke-SqlBatches -Connection $upgConn -SqlScript $mig006Text
+                    Invoke-SqlBatches -Connection $upgConn -SqlScript $mig008Text
+                    Invoke-SqlBatches -Connection $upgConn -SqlScript $mig010Text
+                    Invoke-SqlBatches -Connection $upgConn -SqlScript $mig010Text
+                    $firmaProcsSql = @"
+SELECT CONVERT(VARCHAR(64), HASHBYTES('SHA2_256', OBJECT_DEFINITION(OBJECT_ID(N'dbo.usp_ReferenciaCobro_Emitir')) + OBJECT_DEFINITION(OBJECT_ID(N'dbo.usp_ReferenciaCobro_Anular'))), 2)
+    + N'|' + (SELECT STRING_AGG(CAST(OBJECT_NAME(object_id) + name AS NVARCHAR(MAX)), N',') WITHIN GROUP (ORDER BY object_id, parameter_id) FROM sys.parameters
+       WHERE object_id IN (OBJECT_ID(N'dbo.usp_ReferenciaCobro_Emitir'), OBJECT_ID(N'dbo.usp_ReferenciaCobro_Anular')));
+"@
+                    $firma010 = [string](Invoke-SqlScalar -Connection $upgConn -Sql $firmaProcsSql)
+                    Invoke-SqlBatches -Connection $upgConn -SqlScript $mig007Text
+                    $firmaTras007 = [string](Invoke-SqlScalar -Connection $upgConn -Sql $firmaProcsSql)
+                    Assert-Check "SQL (#69): la 010 exige la 008, sustituye los procedimientos con operador declarado y reejecutar la 007 no los reinstala" (
+                        $sinProcs -and $mig010SinPrereq -and ($grantsAntes -eq 2) -and ($grantsTrasPrivilegios -eq 0) -and
+                        ([int](Invoke-SqlScalar -Connection $upgConn -Sql $grantsProcSql) -eq 2) -and
+                        ($firma010 -match '@TokenSesion') -and (-not ($firma010 -match '@Operador')) -and ($firmaTras007 -ceq $firma010)
+                    ) "007 sin procedimientos=$sinProcs; 010 sin 008 rechazada=$mig010SinPrereq; EXECUTE versión anterior $grantsAntes -> $grantsTrasPrivilegios; firma tras 007 igual=$($firmaTras007 -ceq $firma010)"
+                    Assert-Check "SQL (#69): las pruebas C# sobre la 007 sin la 010 se ejecutaron" ($sin010Results.Count -eq 2) "Casos: $($sin010Results.Count)"
+
                     $postUpgSchemaOk = ([int](Invoke-SqlScalar -Connection $upgConn -Sql @"
 SELECT CASE WHEN OBJECT_ID(N'dbo.ReferenciasCobroAnuladas', N'U') IS NOT NULL
     AND OBJECT_ID(N'dbo.ReferenciasCobroEmitidas', N'U') IS NOT NULL
@@ -3178,10 +3988,12 @@ THEN 1 ELSE 0 END;
 
                     # Verificar que rl_GymAppRuntime ya configurado recibió automáticamente DENY INSERT/UPDATE/DELETE directos
                     # y GRANT EXECUTE sobre los procedimientos validados (sin re-ejecutar Configure-SqlLeastPrivilege.sql)
+                    $upgTok = ConvertTo-SqlHex (New-SesionOperadorPrueba -Connection $upgConn -OperadorId $upgOpId)
                     $upgPermSql = @"
 SET NOCOUNT ON;
 DECLARE @Ok INT = 0;
 DECLARE @IdOp BIGINT = $upgOpId;
+DECLARE @Tok VARBINARY(32) = $upgTok;
 DECLARE @Estado NVARCHAR(30) = NULL;
 DECLARE @IdAnul BIGINT = NULL;
 
@@ -3202,8 +4014,7 @@ BEGIN TRY DELETE FROM dbo.ReferenciasCobroAnuladas; END TRY BEGIN CATCH IF ERROR
 EXEC dbo.usp_ReferenciaCobro_Emitir
     @ReferenciaOperacion = N'ref-upg-rt-001',
     @IdMiembro = 1,
-    @OperadorId = @IdOp,
-    @OperadorUsuario = N'recep.upg005',
+    @TokenSesion = @Tok,
     @ExigirSocioExistente = 1,
     @Estado = @Estado OUTPUT;
 IF @Estado = N'EMITIDA' AND EXISTS (SELECT 1 FROM dbo.ReferenciasCobroEmitidas WHERE ReferenciaOperacion = N'ref-upg-rt-001' AND IdMiembro = 1) SET @Ok += 1;
@@ -3213,8 +4024,7 @@ BEGIN TRY
         @ReferenciaOperacion = N'ref-upg-rt-001',
         @IdMiembro = $upgSocioB,
         @Motivo = N'Cruzada tras upgrade',
-        @OperadorId = @IdOp,
-        @OperadorUsuario = N'recep.upg005',
+        @TokenSesion = @Tok,
         @IdAnulacion = @IdAnul OUTPUT,
         @Estado = @Estado OUTPUT;
 END TRY BEGIN CATCH IF ERROR_NUMBER() = 50075 SET @Ok += 1; END CATCH;
@@ -3223,8 +4033,7 @@ EXEC dbo.usp_ReferenciaCobro_Anular
     @ReferenciaOperacion = N'ref-upg-rt-001',
     @IdMiembro = 1,
     @Motivo = N'Upgrade 005 verificado',
-    @OperadorId = @IdOp,
-    @OperadorUsuario = N'recep.upg005',
+    @TokenSesion = @Tok,
     @IdAnulacion = @IdAnul OUTPUT,
     @Estado = @Estado OUTPUT;
 IF @Estado = N'ANULADA' AND @IdAnul IS NOT NULL AND EXISTS (SELECT 1 FROM dbo.ReferenciasCobroAnuladas WHERE ReferenciaOperacion = N'ref-upg-rt-001' AND IdMiembro = 1) SET @Ok += 1;
@@ -3248,7 +4057,8 @@ SELECT @Ok;
                         "pre=$preUpgOk, postSchemaYComprobantes=$postUpgSchemaOk, permisosAutomaticosRlGymAppRuntime=$upgPermOk (9/9 sin re-ejecutar Configure-SqlLeastPrivilege)"
 
                     # #35 r1: la reparación de la 007 solo retira emisiones positivamente contradichas. Cada caso es una emisión
-                    # con su anulación y un pago huérfano de la misma referencia; Eventos = resultado|socio|ref en la auditoría.
+                    # con su anulación y un pago huérfano de la misma referencia; Eventos = resultado|socio|ref en la auditoría (y, si
+                    # hay cuarto campo, el prefijo tal como lo compara Core, que distingue mayúsculas).
                     $casosReparacion = @(
                         @{ Ref = 'ref-r1-legitimo';       Socio = 9101; Conserva = $true;  Eventos = @('EXITOSO|9101|ref-r1-legitimo', 'ERROR|9101|ref-r1-legitimo') },
                         @{ Ref = 'ref-r1-error-ajeno';    Socio = 9102; Conserva = $true;  Eventos = @('EXITOSO|9102|ref-r1-error-ajeno', 'ERROR|9999|ref-r1-error-ajeno') },
@@ -3258,13 +4068,15 @@ SELECT @Ok;
                         @{ Ref = 'ref-r1-otra-ref';       Socio = 9106; Conserva = $true;  Eventos = @('EXITOSO|9999|otra-referencia') },
                         @{ Ref = 'ref  r1   espacios';    Socio = 9107; Conserva = $true;  Eventos = @('EXITOSO|9107|ref r1 espacios') },
                         @{ Ref = 'ref-r1-contradicha';    Socio = 9108; Conserva = $false; Eventos = @('EXITOSO|9999|ref-r1-contradicha', 'ERROR|9108|ref-r1-contradicha') },
+                        @{ Ref = 'ref-r1-prefijo';        Socio = 9110; Conserva = $true;  Eventos = @('EXITOSO|9999|ref-r1-prefijo|socioid') },
                         @{ Ref = 'ref  r1   contradicha'; Socio = 9109; Conserva = $false; Eventos = @('EXITOSO|9999|ref r1 contradicha') }
                     )
                     foreach ($caso in $casosReparacion) {
                         $sqlEventos = ''
                         foreach ($evento in $caso.Eventos) {
                             $partes = $evento.Split('|')
-                            $sqlEventos += "INSERT INTO dbo.AuditoriaOperaciones (operadorId, operadorUsuario, operadorRol, categoria, operacion, entidad, entidadId, detalle, resultado, trimestre) VALUES ($upgOpId, N'recep.upg005', N'recepcion', N'COBRO', N'COBRO_PLAN', N'Pago', @Pago, N'SocioId=$($partes[1]); PlanId=1; Ref=$($partes[2]); MedioPago=Efectivo', N'$($partes[0])', N'2026-Q3');`n"
+                            $prefijo = if ($partes.Count -gt 3) { $partes[3] } else { 'SocioId' }
+                            $sqlEventos += "INSERT INTO dbo.AuditoriaOperaciones (operadorId, operadorUsuario, operadorRol, categoria, operacion, entidad, entidadId, detalle, resultado, trimestre) VALUES ($upgOpId, N'recep.upg005', N'recepcion', N'COBRO', N'COBRO_PLAN', N'Pago', @Pago, N'$prefijo=$($partes[1]); PlanId=1; Ref=$($partes[2]); MedioPago=Efectivo', N'$($partes[0])', N'2026-Q3');`n"
                         }
                         [void](Invoke-SqlScalar -Connection $upgConn -Sql @"
 DECLARE @Pago BIGINT;
@@ -3344,6 +4156,10 @@ SELECT @Ok;
 INSERT INTO dbo.Membresias (nombre, duracion, precio, unidadDuracion) VALUES (N'Plan RCSI', 1, 500.00, N'Meses');
 INSERT INTO dbo.Miembros (nombre, estado, fechaRegistro) VALUES (N'Socio RCSI', N'Sin Membresía', '2026-01-01');
 "@)
+                    # Como en el instalador: esquema inicial y después las migraciones que redefinen los procedimientos de sesión y cobro.
+                    Invoke-SqlBatches -Connection $rcsiConn -SqlScript $mig008Text
+                    Invoke-SqlBatches -Connection $rcsiConn -SqlScript $mig010Text
+                    $rcsiToken = New-SesionOperadorPrueba -Connection $rcsiConn -OperadorId $rcsiOpId
                     $lpRcsi = $leastPrivText.Replace('$(AppSqlUser)', $runtimeLogin)
                     Invoke-SqlBatches -Connection $rcsiConn -SqlScript $lpRcsi
                 } finally {
@@ -3351,7 +4167,7 @@ INSERT INTO dbo.Miembros (nombre, estado, fechaRegistro) VALUES (N'Socio RCSI', 
                     $rcsiConn.Dispose()
                 }
 
-                # 3d. Base legada -> migraciones 001 + 002 + 003 + 004 + 005 (x2) + 007 (x2) + privilegios + suite C#
+                # 3d. Base legada -> migraciones 001 + 002 + 003 + 004 + 005 (x2) + 006 + 007 (x2) + 008 + 010 (x2) + privilegios + suite C#
                 $adminConn = New-Object System.Data.SqlClient.SqlConnection($adminDbBuilder.ConnectionString)
                 $adminConn.Open()
                 $adminOpId = 0L
@@ -3387,8 +4203,12 @@ INSERT INTO dbo.Pagos (IdMembresia, Fecha, Monto) VALUES
                     Invoke-SqlBatches -Connection $adminConn -SqlScript $mig004Text
                     Invoke-SqlBatches -Connection $adminConn -SqlScript $mig005Text
                     Invoke-SqlBatches -Connection $adminConn -SqlScript $mig005Text
+                    Invoke-SqlBatches -Connection $adminConn -SqlScript $mig006Text
                     Invoke-SqlBatches -Connection $adminConn -SqlScript $mig007Text
                     Invoke-SqlBatches -Connection $adminConn -SqlScript $mig007Text
+                    Invoke-SqlBatches -Connection $adminConn -SqlScript $mig008Text
+                    Invoke-SqlBatches -Connection $adminConn -SqlScript $mig010Text
+                    Invoke-SqlBatches -Connection $adminConn -SqlScript $mig010Text
 
                     $migOk = ([int](Invoke-SqlScalar -Connection $adminConn -Sql @"
 SELECT CASE WHEN (SELECT COUNT(*) FROM dbo.Pagos) = 2
@@ -3406,6 +4226,10 @@ THEN 1 ELSE 0 END;
 
                     $adminOpId = [long](Invoke-SqlScalar -Connection $adminConn -Sql "INSERT INTO dbo.Operadores (usuario, nombreCompleto, rol, claveHash, claveSal) OUTPUT INSERTED.id VALUES (N'admin.sql.comp', N'Admin SQL Comprobantes', N'admin', N'HASH_COMP_ADM', N'SAL_COMP_ADM');")
                     $recepOpId = [long](Invoke-SqlScalar -Connection $adminConn -Sql "INSERT INTO dbo.Operadores (usuario, nombreCompleto, rol, claveHash, claveSal) OUTPUT INSERTED.id VALUES (N'recep.sql.comp', N'Recepcion SQL Comprobantes', N'recepcion', N'HASH_COMP_REC', N'SAL_COMP_REC');")
+
+                    $adminToken = New-SesionOperadorPrueba -Connection $adminConn -OperadorId $adminOpId
+                    $recepToken = New-SesionOperadorPrueba -Connection $adminConn -OperadorId $recepOpId
+                    $tokRecepHex = ConvertTo-SqlHex $recepToken
 
                     $lpRendered = $leastPrivText.Replace('$(AppSqlUser)', $runtimeLogin)
                     Invoke-SqlBatches -Connection $adminConn -SqlScript $lpRendered
@@ -3471,7 +4295,7 @@ SELECT @Ok;
                     # Anulación y titularidad con el rol restringido (#43 r2 b):
                     # - DENY INSERT, UPDATE, DELETE directo (229) en ReferenciasCobroEmitidas y ReferenciasCobroAnuladas
                     # - Altas únicamente vía dbo.usp_ReferenciaCobro_Emitir y dbo.usp_ReferenciaCobro_Anular con validación en servidor
-                    #   (socio existente, operador activo/coincidente, sin pago previo, sin anulación/emisión cruzada, auditoría atómica)
+                    #   (socio existente, sesión vigente de un operador activo, sin pago previo, sin anulación/emisión cruzada, auditoría atómica)
                     $idOpInactivo = [long](Invoke-SqlScalar -Connection $adminConn -Sql "INSERT INTO dbo.Operadores (usuario, nombreCompleto, rol, claveHash, claveSal, activo) OUTPUT INSERTED.id VALUES (N'op.inactivo.perm', N'Operador Inactivo Perm', N'recepcion', N'HASH_INAC', N'SAL_INAC', 0);")
                     [void](Invoke-SqlScalar -Connection $adminConn -Sql @"
 DECLARE @IdPlanPerm BIGINT = (SELECT TOP 1 id FROM dbo.Membresias WHERE nombre = N'Plan Mensual Comp');
@@ -3480,13 +4304,15 @@ INSERT INTO dbo.Pagos (IdMembresia, IdMiembro, Fecha, Monto, ReferenciaOperacion
 VALUES (@IdPlanPerm, @IdSocioPerm, '2026-08-03', 500.00, N'ref-perm-pagada', N'Socio Nuevo Comp', N'Plan Mensual Comp', 500.00, 1, N'Meses', N'Efectivo', $idOpComp, N'recep.sql.comp', N'Recepcion SQL Comprobantes');
 "@)
 
+                    $tokInactivoHex = ConvertTo-SqlHex (New-SesionOperadorPrueba -Connection $adminConn -OperadorId $idOpInactivo)
                     $anulPermSql = @"
 SET NOCOUNT ON;
 DECLARE @Ok INT = 0;
 DECLARE @IdSocio BIGINT = (SELECT TOP 1 id FROM dbo.Miembros WHERE nombre = N'Socio Nuevo Comp');
 DECLARE @IdSocioB BIGINT = (SELECT TOP 1 id FROM dbo.Miembros WHERE nombre = N'Socio Anticipado Comp');
 DECLARE @IdOp BIGINT = $idOpComp;
-DECLARE @IdOpInactivo BIGINT = $idOpInactivo;
+DECLARE @Tok VARBINARY(32) = $tokRecepHex;
+DECLARE @TokInactivo VARBINARY(32) = $tokInactivoHex;
 DECLARE @Estado NVARCHAR(30) = NULL;
 DECLARE @IdAnul BIGINT = NULL;
 DECLARE @IdAnulDup BIGINT = NULL;
@@ -3509,8 +4335,7 @@ BEGIN TRY DELETE FROM dbo.ReferenciasCobroAnuladas; END TRY BEGIN CATCH IF ERROR
 EXEC dbo.usp_ReferenciaCobro_Emitir
     @ReferenciaOperacion = N'ref-anul-perm-001',
     @IdMiembro = @IdSocio,
-    @OperadorId = @IdOp,
-    @OperadorUsuario = N'recep.sql.comp',
+    @TokenSesion = @Tok,
     @ExigirSocioExistente = 1,
     @Estado = @Estado OUTPUT;
 IF @Estado = N'EMITIDA' AND EXISTS (SELECT 1 FROM dbo.ReferenciasCobroEmitidas WITH (READCOMMITTEDLOCK) WHERE ReferenciaOperacion = N'ref-anul-perm-001' AND IdMiembro = @IdSocio) SET @Ok += 1;
@@ -3518,8 +4343,7 @@ IF @Estado = N'EMITIDA' AND EXISTS (SELECT 1 FROM dbo.ReferenciasCobroEmitidas W
 EXEC dbo.usp_ReferenciaCobro_Emitir
     @ReferenciaOperacion = N'ref-anul-perm-001',
     @IdMiembro = @IdSocio,
-    @OperadorId = @IdOp,
-    @OperadorUsuario = N'recep.sql.comp',
+    @TokenSesion = @Tok,
     @ExigirSocioExistente = 1,
     @Estado = @Estado OUTPUT;
 IF @Estado = N'YA_EMITIDA' SET @Ok += 1;
@@ -3528,8 +4352,7 @@ BEGIN TRY
     EXEC dbo.usp_ReferenciaCobro_Emitir
         @ReferenciaOperacion = N'ref-anul-perm-001',
         @IdMiembro = @IdSocioB,
-        @OperadorId = @IdOp,
-        @OperadorUsuario = N'recep.sql.comp',
+        @TokenSesion = @Tok,
         @ExigirSocioExistente = 1,
         @Estado = @Estado OUTPUT;
 END TRY BEGIN CATCH IF ERROR_NUMBER() = 50075 SET @Ok += 1; END CATCH;
@@ -3538,8 +4361,7 @@ BEGIN TRY
     EXEC dbo.usp_ReferenciaCobro_Emitir
         @ReferenciaOperacion = N'ref-perm-pagada',
         @IdMiembro = @IdSocioB,
-        @OperadorId = @IdOp,
-        @OperadorUsuario = N'recep.sql.comp',
+        @TokenSesion = @Tok,
         @ExigirSocioExistente = 1,
         @Estado = @Estado OUTPUT;
 END TRY BEGIN CATCH IF ERROR_NUMBER() = 50075 SET @Ok += 1; END CATCH;
@@ -3548,8 +4370,7 @@ BEGIN TRY
     EXEC dbo.usp_ReferenciaCobro_Emitir
         @ReferenciaOperacion = N'ref-socio-inexistente',
         @IdMiembro = 99999999,
-        @OperadorId = @IdOp,
-        @OperadorUsuario = N'recep.sql.comp',
+        @TokenSesion = @Tok,
         @ExigirSocioExistente = 1,
         @Estado = @Estado OUTPUT;
 END TRY BEGIN CATCH IF ERROR_NUMBER() = 50074 SET @Ok += 1; END CATCH;
@@ -3558,11 +4379,10 @@ BEGIN TRY
     EXEC dbo.usp_ReferenciaCobro_Emitir
         @ReferenciaOperacion = N'ref-op-inactivo',
         @IdMiembro = @IdSocio,
-        @OperadorId = @IdOpInactivo,
-        @OperadorUsuario = N'op.inactivo.perm',
+        @TokenSesion = @TokInactivo,
         @ExigirSocioExistente = 1,
         @Estado = @Estado OUTPUT;
-END TRY BEGIN CATCH IF ERROR_NUMBER() = 50073 SET @Ok += 1; END CATCH;
+END TRY BEGIN CATCH IF ERROR_NUMBER() = 50097 SET @Ok += 1; END CATCH;
 
 -- 13..19: Validaciones de dbo.usp_ReferenciaCobro_Anular
 BEGIN TRY
@@ -3570,8 +4390,7 @@ BEGIN TRY
         @ReferenciaOperacion = N'ref-anul-perm-001',
         @IdMiembro = @IdSocioB,
         @Motivo = N'Cruzada por procedimiento',
-        @OperadorId = @IdOp,
-        @OperadorUsuario = N'recep.sql.comp',
+        @TokenSesion = @Tok,
         @IdAnulacion = @IdAnul OUTPUT,
         @Estado = @Estado OUTPUT;
 END TRY BEGIN CATCH IF ERROR_NUMBER() = 50075 SET @Ok += 1; END CATCH;
@@ -3581,8 +4400,7 @@ BEGIN TRY
         @ReferenciaOperacion = N'ref-anul-perm-noemit',
         @IdMiembro = @IdSocioB,
         @Motivo = N'Referencia no emitida',
-        @OperadorId = @IdOp,
-        @OperadorUsuario = N'recep.sql.comp',
+        @TokenSesion = @Tok,
         @IdAnulacion = @IdAnul OUTPUT,
         @Estado = @Estado OUTPUT;
 END TRY BEGIN CATCH IF ERROR_NUMBER() = 50077 SET @Ok += 1; END CATCH;
@@ -3592,8 +4410,7 @@ BEGIN TRY
         @ReferenciaOperacion = N'ref-perm-pagada',
         @IdMiembro = @IdSocioB,
         @Motivo = N'Anular pago de otro socio',
-        @OperadorId = @IdOp,
-        @OperadorUsuario = N'recep.sql.comp',
+        @TokenSesion = @Tok,
         @IdAnulacion = @IdAnul OUTPUT,
         @Estado = @Estado OUTPUT;
 END TRY BEGIN CATCH IF ERROR_NUMBER() = 50075 SET @Ok += 1; END CATCH;
@@ -3602,8 +4419,7 @@ EXEC dbo.usp_ReferenciaCobro_Anular
     @ReferenciaOperacion = N'ref-perm-pagada',
     @IdMiembro = @IdSocio,
     @Motivo = N'Anular pago ya registrado',
-    @OperadorId = @IdOp,
-    @OperadorUsuario = N'recep.sql.comp',
+    @TokenSesion = @Tok,
     @IdAnulacion = @IdAnul OUTPUT,
     @Estado = @Estado OUTPUT;
 IF @Estado = N'YA_REGISTRADO' AND @IdAnul IS NULL AND NOT EXISTS (SELECT 1 FROM dbo.ReferenciasCobroAnuladas WHERE ReferenciaOperacion = N'ref-perm-pagada') SET @Ok += 1;
@@ -3613,18 +4429,16 @@ BEGIN TRY
         @ReferenciaOperacion = N'ref-anul-perm-001',
         @IdMiembro = @IdSocio,
         @Motivo = N'Operador inactivo',
-        @OperadorId = @IdOpInactivo,
-        @OperadorUsuario = N'op.inactivo.perm',
+        @TokenSesion = @TokInactivo,
         @IdAnulacion = @IdAnul OUTPUT,
         @Estado = @Estado OUTPUT;
-END TRY BEGIN CATCH IF ERROR_NUMBER() = 50073 SET @Ok += 1; END CATCH;
+END TRY BEGIN CATCH IF ERROR_NUMBER() = 50097 SET @Ok += 1; END CATCH;
 
 EXEC dbo.usp_ReferenciaCobro_Anular
     @ReferenciaOperacion = N'ref-anul-perm-001',
     @IdMiembro = @IdSocio,
     @Motivo = N'Prueba de permisos',
-    @OperadorId = @IdOp,
-    @OperadorUsuario = N'recep.sql.comp',
+    @TokenSesion = @Tok,
     @IdAnulacion = @IdAnul OUTPUT,
     @Estado = @Estado OUTPUT;
 IF @Estado = N'ANULADA' AND @IdAnul IS NOT NULL
@@ -3636,8 +4450,7 @@ EXEC dbo.usp_ReferenciaCobro_Anular
     @ReferenciaOperacion = N'ref-anul-perm-001',
     @IdMiembro = @IdSocio,
     @Motivo = N'Prueba de permisos',
-    @OperadorId = @IdOp,
-    @OperadorUsuario = N'recep.sql.comp',
+    @TokenSesion = @Tok,
     @IdAnulacion = @IdAnulDup OUTPUT,
     @Estado = @Estado OUTPUT;
 IF @Estado = N'YA_ANULADA' AND @IdAnulDup = @IdAnul SET @Ok += 1;
@@ -3657,6 +4470,58 @@ SELECT @Ok;
                     } else {
                         $anulPermOk = ([int](Invoke-SqlScalar -Connection $adminConn -Sql "EXECUTE AS USER = N'$runtimeLogin';`n$anulPermSql`nREVERT;") -eq 19)
                     }
+
+                    # #69 punto 1: el login restringido que conoce el id y el usuario de una cuenta activa, pero no tiene una sesión vigente,
+                    # no puede emitir ni anular a su nombre (antes bastaban @OperadorId y @OperadorUsuario).
+                    $idOpClavePend = [long](Invoke-SqlScalar -Connection $adminConn -Sql "INSERT INTO dbo.Operadores (usuario, nombreCompleto, rol, claveHash, claveSal, requiereCambioClave) OUTPUT INSERTED.id VALUES (N'op.clavepend.perm', N'Operador Clave Pendiente', N'recepcion', N'HASH_CP', N'SAL_CP', 1);")
+                    [void](Invoke-SqlScalar -Connection $adminConn -Sql "INSERT INTO dbo.ReferenciasCobroEmitidas (ReferenciaOperacion, IdMiembro, OperadorId, OperadorUsuario) SELECT TOP 1 N'ref-sesion-emitida', id, $idOpComp, N'recep.sql.comp' FROM dbo.Miembros WHERE nombre = N'Socio Nuevo Comp';")
+                    $aleatorio = New-Object byte[] 32
+                    $rngSesion = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+                    try { $rngSesion.GetBytes($aleatorio) } finally { $rngSesion.Dispose() }
+                    $casosSesion = @(
+                        @{ Nombre = 'sin token';          Token = 'NULL'; Error = 50097 },
+                        @{ Nombre = 'token corto';        Token = '0x01'; Error = 50097 },
+                        @{ Nombre = 'token inventado';    Token = (ConvertTo-SqlHex $aleatorio); Error = 50097 },
+                        @{ Nombre = 'sesión cerrada';     Token = (ConvertTo-SqlHex (New-SesionOperadorPrueba -Connection $adminConn -OperadorId $idOpComp -Estado Cerrada)); Error = 50097 },
+                        @{ Nombre = 'sesión caducada';    Token = (ConvertTo-SqlHex (New-SesionOperadorPrueba -Connection $adminConn -OperadorId $idOpComp -Estado Caducada)); Error = 50097 },
+                        @{ Nombre = 'cuenta inactiva';    Token = $tokInactivoHex; Error = 50097 },
+                        @{ Nombre = 'cambio de clave pendiente'; Token = (ConvertTo-SqlHex (New-SesionOperadorPrueba -Connection $adminConn -OperadorId $idOpClavePend)); Error = 50078 }
+                    )
+                    $sinSesionSql = "SET NOCOUNT ON;`nDECLARE @Err NVARCHAR(MAX) = N'';`nDECLARE @S BIGINT = (SELECT TOP 1 id FROM dbo.Miembros WHERE nombre = N'Socio Nuevo Comp');`n"
+                    $erroresEsperados = ""
+                    foreach ($caso in $casosSesion) {
+                        $sinSesionSql += @"
+BEGIN TRY EXEC dbo.usp_ReferenciaCobro_Emitir @TokenSesion = $($caso.Token), @ReferenciaOperacion = N'ref-sin-sesion', @IdMiembro = @S; SET @Err += N'0,'; END TRY
+BEGIN CATCH SET @Err += CAST(ERROR_NUMBER() AS NVARCHAR(10)) + N','; END CATCH;
+BEGIN TRY EXEC dbo.usp_ReferenciaCobro_Anular @TokenSesion = $($caso.Token), @ReferenciaOperacion = N'ref-sesion-emitida', @IdMiembro = @S, @Motivo = N'Suplantacion'; SET @Err += N'0,'; END TRY
+BEGIN CATCH SET @Err += CAST(ERROR_NUMBER() AS NVARCHAR(10)) + N','; END CATCH;
+
+"@
+                        $erroresEsperados += "$($caso.Error),$($caso.Error),"
+                    }
+                    # La llamada de la versión anterior (operador declarado) ya no existe: 201 (falta @TokenSesion) u 8145 (parámetro desconocido).
+                    $sinSesionSql += @"
+BEGIN TRY EXEC dbo.usp_ReferenciaCobro_Emitir @ReferenciaOperacion = N'ref-sin-sesion', @IdMiembro = @S, @OperadorId = $idOpComp, @OperadorUsuario = N'recep.sql.comp'; SET @Err += N'0,'; END TRY
+BEGIN CATCH SET @Err += CASE WHEN ERROR_NUMBER() IN (201, 8145) THEN N'FIRMA,' ELSE CAST(ERROR_NUMBER() AS NVARCHAR(10)) + N',' END; END CATCH;
+BEGIN TRY EXEC dbo.usp_ReferenciaCobro_Anular @ReferenciaOperacion = N'ref-sesion-emitida', @IdMiembro = @S, @Motivo = N'Suplantacion', @OperadorId = $idOpComp, @OperadorUsuario = N'recep.sql.comp'; SET @Err += N'0,'; END TRY
+BEGIN CATCH SET @Err += CASE WHEN ERROR_NUMBER() IN (201, 8145) THEN N'FIRMA,' ELSE CAST(ERROR_NUMBER() AS NVARCHAR(10)) + N',' END; END CATCH;
+SELECT @Err;
+"@
+                    $erroresEsperados += "FIRMA,FIRMA,"
+                    if (-not $isIntegratedOnly) {
+                        $rtSesion = New-Object System.Data.SqlClient.SqlConnection($runtimeDbBuilder.ConnectionString)
+                        $rtSesion.Open()
+                        try { $erroresSinSesion = [string](Invoke-SqlScalar -Connection $rtSesion -Sql $sinSesionSql) } finally { $rtSesion.Close(); $rtSesion.Dispose() }
+                    } else {
+                        $erroresSinSesion = [string](Invoke-SqlScalar -Connection $adminConn -Sql "EXECUTE AS USER = N'$runtimeLogin';`n$sinSesionSql`nREVERT;")
+                    }
+                    $filasSinSesion = [int](Invoke-SqlScalar -Connection $adminConn -Sql @"
+SELECT (SELECT COUNT(*) FROM dbo.ReferenciasCobroEmitidas WHERE ReferenciaOperacion = N'ref-sin-sesion')
+     + (SELECT COUNT(*) FROM dbo.ReferenciasCobroAnuladas WHERE ReferenciaOperacion = N'ref-sesion-emitida')
+     + (SELECT COUNT(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'COBRO_ANULAR_REFERENCIA' AND detalle LIKE N'%ref-sesion-emitida%');
+"@)
+                    Assert-Check "SQL (#69 punto 1): el login restringido sin sesión vigente no emite ni anula a nombre de una cuenta activa" (($erroresSinSesion -ceq $erroresEsperados) -and ($filasSinSesion -eq 0)) `
+                        "casos: $(@($casosSesion | ForEach-Object { $_.Nombre }) -join ', ') y firma anterior; errores=$erroresSinSesion (esperados $erroresEsperados); filas escritas=$filasSinSesion"
 
                     # Defensa en profundidad: incluso con conexión dbo, FK_ReferenciaAnulada_Emision y CK_ReferenciasCobroAnuladas_IdMiembroAlta
                     # rechazan (547) un INSERT directo cruzado, no emitido o sin socio.
@@ -3689,7 +4554,9 @@ DELETE FROM dbo.AuditoriaOperaciones WHERE operacion = N'COBRO_ANULAR_REFERENCIA
 DELETE FROM dbo.ReferenciasCobroAnuladas WHERE ReferenciaOperacion IN (N'ref-anul-perm-001', N'ref-anul-perm-002', N'ref-anul-perm-noemit', N'ref-perm-pagada');
 DELETE FROM dbo.ReferenciasCobroEmitidas WHERE ReferenciaOperacion IN (N'ref-anul-perm-001', N'ref-anul-perm-002', N'ref-perm-pagada', N'ref-socio-inexistente', N'ref-op-inactivo');
 DELETE FROM dbo.Pagos WHERE ReferenciaOperacion = N'ref-perm-pagada';
-DELETE FROM dbo.Operadores WHERE id = $idOpInactivo;
+DELETE FROM dbo.ReferenciasCobroEmitidas WHERE ReferenciaOperacion = N'ref-sesion-emitida';
+DELETE FROM dbo.SesionesOperador WHERE OperadorId IN ($idOpInactivo, $idOpClavePend);
+DELETE FROM dbo.Operadores WHERE id IN ($idOpInactivo, $idOpClavePend);
 "@)
 
                     $modoAuth = if ($isIntegratedOnly) { "EXECUTE AS USER [$runtimeLogin] (LocalDB/Windows Auth)" } else { "login SQL dedicado [$runtimeLogin]" }
@@ -3726,12 +4593,14 @@ SELECT @IdPagoH;
 DECLARE @IdPlanH BIGINT = (SELECT TOP 1 id FROM dbo.Membresias WHERE nombre = N'Plan Mensual Comp');
 INSERT INTO dbo.Pagos (IdMembresia, IdMiembro, Fecha, Monto, ReferenciaOperacion, NombreSocioHistorico, NombrePlanHistorico, PrecioPlanHistorico, DuracionPlanHistorico, UnidadDuracionHistorico, MedioPago, OperadorId, OperadorUsuario, OperadorNombreHistorico)
 VALUES (@IdPlanH, NULL, '2026-08-04', 500.00, N'ref  perm   espacios', N'Socio Baja Proc 3', N'Plan Mensual Comp', 500.00, 1, N'Meses', N'Efectivo', $idOpComp, N'recep.sql.comp', N'Recepcion SQL Comprobantes'),
-       (@IdPlanH, NULL, '2026-08-04', 500.00, N'ref-perm-caso', N'Socio Baja Proc 4', N'Plan Mensual Comp', 500.00, 1, N'Meses', N'Efectivo', $idOpComp, N'recep.sql.comp', N'Recepcion SQL Comprobantes');
+       (@IdPlanH, NULL, '2026-08-04', 500.00, N'ref-perm-caso', N'Socio Baja Proc 4', N'Plan Mensual Comp', 500.00, 1, N'Meses', N'Efectivo', $idOpComp, N'recep.sql.comp', N'Recepcion SQL Comprobantes'),
+       (@IdPlanH, NULL, '2026-08-04', 500.00, N'ref-perm-prefijo', N'Socio Baja Proc 5', N'Plan Mensual Comp', 500.00, 1, N'Meses', N'Efectivo', $idOpComp, N'recep.sql.comp', N'Recepcion SQL Comprobantes');
 INSERT INTO dbo.AuditoriaOperaciones (operadorId, operadorUsuario, operadorRol, categoria, operacion, entidad, entidadId, detalle, resultado, trimestre)
 SELECT $idOpComp, N'recep.sql.comp', N'recepcion', N'COBRO', N'COBRO_PLAN', N'Pago', id,
-    CASE ReferenciaOperacion WHEN N'ref-perm-caso' THEN N'SocioId=888804; Ref=REF-PERM-CASO; MedioPago=Efectivo' ELSE N'SocioId=888803; Ref=ref perm espacios; MedioPago=Efectivo' END,
+    CASE ReferenciaOperacion WHEN N'ref-perm-caso' THEN N'SocioId=888804; Ref=REF-PERM-CASO; MedioPago=Efectivo'
+        WHEN N'ref-perm-prefijo' THEN N'socioid=888805; Ref=ref-perm-prefijo; MedioPago=Efectivo' ELSE N'SocioId=888803; Ref=ref perm espacios; MedioPago=Efectivo' END,
     N'EXITOSO', N'2026-Q3'
-FROM dbo.Pagos WHERE ReferenciaOperacion IN (N'ref  perm   espacios', N'ref-perm-caso');
+FROM dbo.Pagos WHERE ReferenciaOperacion IN (N'ref  perm   espacios', N'ref-perm-caso', N'ref-perm-prefijo');
 "@)
                     $proc35Sql = @"
 SET NOCOUNT ON;
@@ -3744,8 +4613,7 @@ BEGIN TRY
     EXEC dbo.usp_ReferenciaCobro_Emitir
         @ReferenciaOperacion = N'ref-perm-huerfano-refmal',
         @IdMiembro = 888801,
-        @OperadorId = $idOpComp,
-        @OperadorUsuario = N'recep.sql.comp',
+        @TokenSesion = $tokRecepHex,
         @ExigirSocioExistente = 0,
         @Estado = @Estado OUTPUT;
 END TRY BEGIN CATCH IF ERROR_NUMBER() = 50075 SET @Ok += 1; END CATCH;
@@ -3755,8 +4623,7 @@ BEGIN TRY
         @ReferenciaOperacion = N'ref-perm-huerfano-refmal',
         @IdMiembro = 888801,
         @Motivo = N'Ref distinta en auditoria',
-        @OperadorId = $idOpComp,
-        @OperadorUsuario = N'recep.sql.comp',
+        @TokenSesion = $tokRecepHex,
         @IdAnulacion = @IdAnul OUTPUT,
         @Estado = @Estado OUTPUT;
 END TRY BEGIN CATCH IF ERROR_NUMBER() = 50075 SET @Ok += 1; END CATCH;
@@ -3765,8 +4632,7 @@ END TRY BEGIN CATCH IF ERROR_NUMBER() = 50075 SET @Ok += 1; END CATCH;
 EXEC dbo.usp_ReferenciaCobro_Emitir
     @ReferenciaOperacion = N'ref-perm-huerfano-ok',
     @IdMiembro = 888802,
-    @OperadorId = $idOpComp,
-    @OperadorUsuario = N'recep.sql.comp',
+    @TokenSesion = $tokRecepHex,
     @ExigirSocioExistente = 0,
     @Estado = @Estado OUTPUT;
 IF @Estado = N'YA_PAGADA' SET @Ok += 1;
@@ -3775,8 +4641,7 @@ EXEC dbo.usp_ReferenciaCobro_Anular
     @ReferenciaOperacion = N'ref-perm-huerfano-ok',
     @IdMiembro = 888802,
     @Motivo = N'Pago huerfano valido',
-    @OperadorId = $idOpComp,
-    @OperadorUsuario = N'recep.sql.comp',
+    @TokenSesion = $tokRecepHex,
     @IdAnulacion = @IdAnul OUTPUT,
     @Estado = @Estado OUTPUT;
 IF @Estado = N'YA_REGISTRADO' AND @IdAnul IS NULL SET @Ok += 1;
@@ -3784,21 +4649,31 @@ IF @Estado = N'YA_REGISTRADO' AND @IdAnul IS NULL SET @Ok += 1;
 -- 5..6: Referencia con espacios repetidos: mismo resultado que Core
 BEGIN TRY
     EXEC dbo.usp_ReferenciaCobro_Emitir @ReferenciaOperacion = N'ref  perm   espacios', @IdMiembro = 888803,
-        @OperadorId = $idOpComp, @OperadorUsuario = N'recep.sql.comp', @ExigirSocioExistente = 0, @Estado = @Estado OUTPUT;
+        @TokenSesion = $tokRecepHex, @ExigirSocioExistente = 0, @Estado = @Estado OUTPUT;
     IF @Estado = N'YA_PAGADA' SET @Ok += 1;
     EXEC dbo.usp_ReferenciaCobro_Anular @ReferenciaOperacion = N'ref  perm   espacios', @IdMiembro = 888803, @Motivo = N'Espacios repetidos',
-        @OperadorId = $idOpComp, @OperadorUsuario = N'recep.sql.comp', @IdAnulacion = @IdAnul OUTPUT, @Estado = @Estado OUTPUT;
+        @TokenSesion = $tokRecepHex, @IdAnulacion = @IdAnul OUTPUT, @Estado = @Estado OUTPUT;
     IF @Estado = N'YA_REGISTRADO' AND @IdAnul IS NULL SET @Ok += 1;
 END TRY BEGIN CATCH SET @Ok -= 100; END CATCH;
 
 -- 7..8: La auditoría nombra la referencia con otra capitalización: Core compara ordinal, SQL también -> 50075
 BEGIN TRY
     EXEC dbo.usp_ReferenciaCobro_Emitir @ReferenciaOperacion = N'ref-perm-caso', @IdMiembro = 888804,
-        @OperadorId = $idOpComp, @OperadorUsuario = N'recep.sql.comp', @ExigirSocioExistente = 0, @Estado = @Estado OUTPUT;
+        @TokenSesion = $tokRecepHex, @ExigirSocioExistente = 0, @Estado = @Estado OUTPUT;
 END TRY BEGIN CATCH IF ERROR_NUMBER() = 50075 SET @Ok += 1; END CATCH;
 BEGIN TRY
     EXEC dbo.usp_ReferenciaCobro_Anular @ReferenciaOperacion = N'ref-perm-caso', @IdMiembro = 888804, @Motivo = N'Otra capitalizacion',
-        @OperadorId = $idOpComp, @OperadorUsuario = N'recep.sql.comp', @IdAnulacion = @IdAnul OUTPUT, @Estado = @Estado OUTPUT;
+        @TokenSesion = $tokRecepHex, @IdAnulacion = @IdAnul OUTPUT, @Estado = @Estado OUTPUT;
+END TRY BEGIN CATCH IF ERROR_NUMBER() = 50075 SET @Ok += 1; END CATCH;
+
+-- 9..10 (#69): el prefijo del socio también distingue mayúsculas, como Core -> 50075
+BEGIN TRY
+    EXEC dbo.usp_ReferenciaCobro_Emitir @ReferenciaOperacion = N'ref-perm-prefijo', @IdMiembro = 888805,
+        @TokenSesion = $tokRecepHex, @ExigirSocioExistente = 0, @Estado = @Estado OUTPUT;
+END TRY BEGIN CATCH IF ERROR_NUMBER() = 50075 SET @Ok += 1; END CATCH;
+BEGIN TRY
+    EXEC dbo.usp_ReferenciaCobro_Anular @ReferenciaOperacion = N'ref-perm-prefijo', @IdMiembro = 888805, @Motivo = N'Prefijo en minusculas',
+        @TokenSesion = $tokRecepHex, @IdAnulacion = @IdAnul OUTPUT, @Estado = @Estado OUTPUT;
 END TRY BEGIN CATCH IF ERROR_NUMBER() = 50075 SET @Ok += 1; END CATCH;
 
 SELECT @Ok;
@@ -3807,9 +4682,9 @@ SELECT @Ok;
                     if (-not $isIntegratedOnly) {
                         $rtConn3 = New-Object System.Data.SqlClient.SqlConnection($runtimeDbBuilder.ConnectionString)
                         $rtConn3.Open()
-                        try { $proc35Part1Ok = ([int](Invoke-SqlScalar -Connection $rtConn3 -Sql $proc35Sql) -eq 8) } finally { $rtConn3.Close(); $rtConn3.Dispose() }
+                        try { $proc35Part1Ok = ([int](Invoke-SqlScalar -Connection $rtConn3 -Sql $proc35Sql) -eq 10) } finally { $rtConn3.Close(); $rtConn3.Dispose() }
                     } else {
-                        $proc35Part1Ok = ([int](Invoke-SqlScalar -Connection $adminConn -Sql "EXECUTE AS USER = N'$runtimeLogin';`n$proc35Sql`nREVERT;") -eq 8)
+                        $proc35Part1Ok = ([int](Invoke-SqlScalar -Connection $adminConn -Sql "EXECUTE AS USER = N'$runtimeLogin';`n$proc35Sql`nREVERT;") -eq 10)
                     }
 
                     # Agregar un evento ERROR contradictorio sobre ref-perm-huerfano-ok -> ambos procedimientos fallan cerrado (50075)
@@ -3827,8 +4702,7 @@ BEGIN TRY
     EXEC dbo.usp_ReferenciaCobro_Emitir
         @ReferenciaOperacion = N'ref-perm-huerfano-ok',
         @IdMiembro = 888802,
-        @OperadorId = $idOpComp,
-        @OperadorUsuario = N'recep.sql.comp',
+        @TokenSesion = $tokRecepHex,
         @ExigirSocioExistente = 0,
         @Estado = @Estado OUTPUT;
 END TRY BEGIN CATCH IF ERROR_NUMBER() = 50075 SET @Ok += 1; END CATCH;
@@ -3838,8 +4712,7 @@ BEGIN TRY
         @ReferenciaOperacion = N'ref-perm-huerfano-ok',
         @IdMiembro = 888802,
         @Motivo = N'Auditoria contradictoria ERROR',
-        @OperadorId = $idOpComp,
-        @OperadorUsuario = N'recep.sql.comp',
+        @TokenSesion = $tokRecepHex,
         @IdAnulacion = @IdAnul OUTPUT,
         @Estado = @Estado OUTPUT;
 END TRY BEGIN CATCH IF ERROR_NUMBER() = 50075 SET @Ok += 1; END CATCH;
@@ -3857,11 +4730,11 @@ SELECT @Ok;
 
                     [void](Invoke-SqlScalar -Connection $adminConn -Sql @"
 DELETE FROM dbo.AuditoriaOperaciones WHERE operacion = N'COBRO_PLAN' AND entidad = N'Pago' AND entidadId IN
-    (SELECT id FROM dbo.Pagos WHERE id IN ($idPagoHuerfanoRefMal, $idPagoHuerfanoOk) OR ReferenciaOperacion IN (N'ref  perm   espacios', N'ref-perm-caso'));
-DELETE FROM dbo.Pagos WHERE id IN ($idPagoHuerfanoRefMal, $idPagoHuerfanoOk) OR ReferenciaOperacion IN (N'ref  perm   espacios', N'ref-perm-caso');
+    (SELECT id FROM dbo.Pagos WHERE id IN ($idPagoHuerfanoRefMal, $idPagoHuerfanoOk) OR ReferenciaOperacion IN (N'ref  perm   espacios', N'ref-perm-caso', N'ref-perm-prefijo'));
+DELETE FROM dbo.Pagos WHERE id IN ($idPagoHuerfanoRefMal, $idPagoHuerfanoOk) OR ReferenciaOperacion IN (N'ref  perm   espacios', N'ref-perm-caso', N'ref-perm-prefijo');
 "@)
                     Assert-Check "SQL (#35): usp_ReferenciaCobro_Emitir y usp_ReferenciaCobro_Anular exigen único COBRO_PLAN EXITOSO con mismo socio y misma Ref en pagos huérfanos y fallan cerrado ante ERROR (50075)" ($proc35Part1Ok -and $proc35Part2Ok) `
-                        "Verificado con ${modoAuth}: ref-distinta+ok+espacios+capitalización(8/8)=$proc35Part1Ok, contradiccion-ERROR(2/2)=$proc35Part2Ok"
+                        "Verificado con ${modoAuth}: ref-distinta+ok+espacios+capitalización(10/10)=$proc35Part1Ok, contradiccion-ERROR(2/2)=$proc35Part2Ok"
                 } finally {
                     $adminConn.Close()
                     $adminConn.Dispose()
@@ -3869,7 +4742,7 @@ DELETE FROM dbo.Pagos WHERE id IN ($idPagoHuerfanoRefMal, $idPagoHuerfanoOk) OR 
 
                 $effectiveRuntimeCs = if ($isIntegratedOnly) { $adminDbBuilder.ConnectionString } else { $runtimeDbBuilder.ConnectionString }
                 $effectiveRcsiRuntimeCs = if ($isIntegratedOnly) { $rcsiDbBuilder.ConnectionString } else { $rcsiRuntimeDbBuilder.ConnectionString }
-                $minSqlCases = 23
+                $minSqlCases = 28
                 if ($null -ne $compiledAssembly) {
                     $runnerType = $compiledAssembly.GetType("Gym_System.Tests.ComprobantesSuiteRunner")
                     $sqlResults = @($runnerType.GetMethod("EjecutarPruebasSqlEnVivo").Invoke($null, @(
@@ -3879,7 +4752,10 @@ DELETE FROM dbo.Pagos WHERE id IN ($idPagoHuerfanoRefMal, $idPagoHuerfanoOk) OR 
                         $effectiveRcsiRuntimeCs,
                         [long]$adminOpId,
                         [long]$recepOpId,
-                        [long]$rcsiOpId
+                        [long]$rcsiOpId,
+                        [byte[]]$adminToken,
+                        [byte[]]$recepToken,
+                        [byte[]]$rcsiToken
                     )))
                     foreach ($r in $sqlResults) {
                         Assert-Check $r.Nombre ([bool]$r.Exito) $r.Detalle
@@ -3928,7 +4804,7 @@ DELETE FROM dbo.Pagos WHERE id IN ($idPagoHuerfanoRefMal, $idPagoHuerfanoOk) OR 
 
 Write-Host "`n======================================================================" -ForegroundColor Cyan
 Write-Host " Comprobaciones ejecutadas: $($script:totalChecks) (Pasaron: $($script:passedChecks), Fallaron: $($script:failedChecks))" -ForegroundColor Cyan
-$minTotalChecks = if ($RequireSql) { 108 } else { 53 }
+$minTotalChecks = if ($RequireSql) { 134 } else { 53 }
 if ($script:totalChecks -lt $minTotalChecks) {
     Write-Host " Validación Issue #13: FALLO (se esperaban al menos $minTotalChecks comprobaciones, ejecutadas: $($script:totalChecks))" -ForegroundColor Red
     Write-Host "======================================================================" -ForegroundColor Cyan
