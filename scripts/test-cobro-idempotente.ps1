@@ -379,6 +379,17 @@ namespace Gym_System.Tests
                     AssertLanza<ArgumentException>(() => new SolicitudCobro(1, 1, CobroReferencia.GenerarNueva(), reloj, 100000000.00m));
                     AssertLanza<ArgumentException>(() => new SolicitudCobro(1, 1, CobroReferencia.GenerarNueva(), reloj, -100000000.00m));
 
+                    // #78: ningún importe negativo es un cobro; 0.00 (cortesía) sí.
+                    foreach (decimal negativo in new[] { -0.01m, -500.00m, -99999999.99m })
+                    {
+                        AssertLanza<ArgumentException>(() => CobroReferencia.ValidarMonto(negativo));
+                        AssertLanza<ArgumentException>(() => new SolicitudCobro(1, 1, CobroReferencia.GenerarNueva(), reloj, negativo));
+                        AssertLanza<ArgumentException>(() => new InstantaneaPlanMostrado("Plan", negativo, 1, "Meses"));
+                        AssertLanza<ArgumentException>(() => new ResumenCobro(1, "Socio", 1, "Plan", negativo, 1, "Meses", reloj, null, null, reloj, reloj.AddMonths(1)));
+                    }
+                    if (new SolicitudCobro(1, 1, CobroReferencia.GenerarNueva(), reloj, 0m).Monto != 0m || new InstantaneaPlanMostrado("Cortesía", 0m, 1, "Meses").PrecioPlan != 0m)
+                        throw new Exception("El importe 0.00 (cortesía) debía aceptarse.");
+
                     SolicitudCobro valida = new SolicitudCobro(10, 2, "OP-VALIDA-1", reloj, 500.00m);
                     if (valida.IdMiembro != 10 || valida.IdMembresia != 2 || valida.ReferenciaOperacion != "OP-VALIDA-1" || valida.Monto != 500.00m)
                         throw new Exception("SolicitudCobro no conservó los valores validados.");
@@ -590,6 +601,8 @@ namespace Gym_System.Tests
                         AssertLanza<ArgumentOutOfRangeException>(() => conn.RegistrarPago(0, 1, reloj, 500m, "REF-1"));
                         AssertLanza<ArgumentOutOfRangeException>(() => conn.RegistrarPago(1, 0, reloj, 500m, "REF-1"));
                         AssertLanza<ArgumentException>(() => conn.RegistrarPago(1, 1, reloj, 100.555m, "REF-1"));
+                        AssertLanza<ArgumentException>(() => conn.RegistrarPago(1, 1, reloj, -0.01m, "REF-1"));
+                        AssertLanza<ArgumentException>(() => conn.RegistrarPagoHistorial(1, reloj, -500m, 1, "REF-H1"));
                         AssertLanza<ArgumentNullException>(() => conn.RegistrarPagoIdempotente(null));
                         AssertLanza<ArgumentException>(() => conn.RegistrarPagoHistorial(1, reloj, 500m, null, "REF-H1"));
                         AssertLanza<ArgumentException>(() => conn.RegistrarPagoHistorial(1, reloj, 500m, 0, "REF-H1"));

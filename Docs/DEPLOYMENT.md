@@ -622,3 +622,9 @@ La base se protege además a sí misma, sin depender del instalador: la 010 crea
 sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/007_anulacion_titularidad.sql"
 sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/010_referencias_cobro_con_sesion.sql"
 ```
+
+Por último aplique [database/migrations/011_importes_no_negativos.sql](../database/migrations/011_importes_no_negativos.sql) (#78), que rechaza importes negativos en planes, cobros y visitas (0 se admite como cortesía). No modifica datos; si muestra un `AVISO`, hay importes negativos anteriores que conviene revisar ([COMPROBANTES.md](COMPROBANTES.md), sección 2):
+
+```powershell
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/011_importes_no_negativos.sql"
+```

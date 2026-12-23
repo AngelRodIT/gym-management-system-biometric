@@ -231,6 +231,11 @@ namespace Sistema_Gimnasio.Views
                     MessageBox.Show("El precio debe ser un número válido.");
                     return;
                 }
+                if (precio < Membresias_conexion.PrecioMinimo)
+                {
+                    MessageBox.Show("El precio no puede ser negativo. Usa 0 para un plan de cortesía.");
+                    return;
+                }
                 membresia.Precio = precio;
 
                 ComboBoxItem unidadSeleccionada = cbUnidadTiempo.SelectedItem as ComboBoxItem;

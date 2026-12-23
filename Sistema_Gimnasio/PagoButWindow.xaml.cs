@@ -237,6 +237,11 @@ namespace Sistema_Gimnasio
             }
         }
 
+        private static bool TienePrecioInvalido(Membresias_agregar plan)
+        {
+            return plan.Precio < CobroReferencia.MontoMinimo;
+        }
+
         private void datePickerPago_SelectedDateChanged(object sender, SelectionChangedEventArgs e)
         {
             // Reservado para mantener sincronía si el operador cambia la fecha en estado Selección.
@@ -264,6 +269,17 @@ namespace Sistema_Gimnasio
             if (seleccionada == null)
             {
                 _mostrarMensaje("Selecciona una membresía.", "Advertencia", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            // Plan anterior a la migración 011 con precio negativo: no se cobra hasta corregirlo (#78).
+            if (TienePrecioInvalido(seleccionada))
+            {
+                _mostrarMensaje(
+                    "El plan «" + seleccionada.Nombre + "» tiene un precio negativo y no se puede cobrar. Un administrador debe corregirlo en Membresías.",
+                    "Precio inválido",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Warning);
                 return;
             }
 

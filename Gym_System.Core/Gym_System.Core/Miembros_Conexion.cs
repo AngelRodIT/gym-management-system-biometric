@@ -17,7 +17,8 @@ namespace Gym_System.Core
     public static class CobroReferencia
     {
         public const int LongitudMaxima = 64;
-        public const decimal MontoMinimo = -99999999.99m;
+        /// <summary>0.00 es válido: es el cobro de un plan de cortesía. Un importe negativo no es un cobro (#78).</summary>
+        public const decimal MontoMinimo = 0m;
         public const decimal MontoMaximo = 99999999.99m;
 
         public static string GenerarNueva()
@@ -71,7 +72,7 @@ namespace Gym_System.Core
             if (monto < MontoMinimo || monto > MontoMaximo)
             {
                 throw new ArgumentException(
-                    "El importe del cobro está fuera del rango permitido para DECIMAL(10,2) (-99999999.99 a 99999999.99).",
+                    "El importe del cobro no puede ser negativo ni superar 99999999.99 (DECIMAL(10,2)). Usa 0.00 para una cortesía.",
                     nameof(monto));
             }
 
@@ -4549,6 +4550,7 @@ namespace Gym_System.Core
                         string nombrePlanHistorico = string.IsNullOrWhiteSpace(nombreMembresia) ? "Plan #" + solicitud.IdMembresia : nombreMembresia.Trim();
                         string unidadDuracionHistorico = string.IsNullOrWhiteSpace(unidadDuracion) ? "Meses" : unidadDuracion.Trim();
                         decimal montoFinal = solicitud.Monto.Value;
+                        CobroReferencia.ValidarMonto(precioMembresia);
 
                         long idPago = 0L;
                         string folioComprobante = null;

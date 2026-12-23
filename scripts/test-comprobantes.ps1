@@ -167,6 +167,7 @@ try {
     $mig008Path = Join-Path $RepoRoot "database\migrations\008_sesiones_autorizacion_transaccional.sql"
     $mig007HistPath = Join-Path $RepoRoot "scripts\fixtures\007_anulacion_titularidad_historica.sql"
     $mig010Path = Join-Path $RepoRoot "database\migrations\010_referencias_cobro_con_sesion.sql"
+    $mig011Path = Join-Path $RepoRoot "database\migrations\011_importes_no_negativos.sql"
     $leastPrivPath = Join-Path $RepoRoot "scripts\Configure-SqlLeastPrivilege.sql"
     $miembrosConnPath = Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core\Miembros_Conexion.cs"
     $pagoButXamlPath = Join-Path $RepoRoot "Sistema_Gimnasio\PagoButWindow.xaml"
@@ -189,6 +190,7 @@ try {
         @{ Label = "database/migrations/005_comprobantes.sql"; Path = $mig005Path },
         @{ Label = "database/migrations/007_anulacion_titularidad.sql"; Path = $mig007Path },
         @{ Label = "database/migrations/010_referencias_cobro_con_sesion.sql"; Path = $mig010Path },
+        @{ Label = "database/migrations/011_importes_no_negativos.sql"; Path = $mig011Path },
         @{ Label = "database/SistemaGimnasio.sql"; Path = $schemaPath },
         @{ Label = "scripts/Configure-SqlLeastPrivilege.sql"; Path = $leastPrivPath },
         @{ Label = "Gym_System.Core/Miembros_Conexion.cs"; Path = $miembrosConnPath },
@@ -230,6 +232,7 @@ try {
     $mig008Text = Get-Content -LiteralPath $mig008Path -Raw -Encoding UTF8
     $mig007HistText = Get-Content -LiteralPath $mig007HistPath -Raw -Encoding UTF8
     $mig010Text = Get-Content -LiteralPath $mig010Path -Raw -Encoding UTF8
+    $mig011Text = Get-Content -LiteralPath $mig011Path -Raw -Encoding UTF8
     $leastPrivText = Get-Content -LiteralPath $leastPrivPath -Raw -Encoding UTF8
     $miembrosConnText = Get-Content -LiteralPath $miembrosConnPath -Raw -Encoding UTF8
     $autorizacionText = Get-Content -LiteralPath (Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core\Seguridad\Autorizacion.cs") -Raw -Encoding UTF8
@@ -3135,6 +3138,82 @@ namespace Gym_System.Tests
                             }
                         });
                     });
+
+                    // SQL 28 (#78): un plan anterior con precio negativo no se cobra por ninguna vía; uno de cortesía (0) sí
+                    Ejecutar(resultados, "SQL (#78): un plan con precio negativo no se cobra en Core ni en las dos vistas de PagoButWindow, y uno de cortesía (0) sí", () =>
+                    {
+                        long idSocioImp = crearSocio("Socio Importes");
+                        long idPlanNeg;
+                        long idPlanCero;
+                        using (SqlConnection conn = new SqlConnection(adminConnectionString))
+                        {
+                            conn.Open();
+                            const string altaPlan = "INSERT INTO dbo.Membresias (nombre, duracion, precio, unidadDuracion) OUTPUT INSERTED.id VALUES (@N, 1, @P, N'Meses');";
+                            EjecutarEscalarObj(conn, "ALTER TABLE dbo.Membresias NOCHECK CONSTRAINT CK_Membresias_Precio_NoNegativo;");
+                            idPlanNeg = EjecutarEscalarLong(conn, altaPlan, new SqlParameter("@N", "Plan Negativo Previo"), new SqlParameter("@P", -10m));
+                            EjecutarEscalarObj(conn, "ALTER TABLE dbo.Membresias CHECK CONSTRAINT CK_Membresias_Precio_NoNegativo;");
+                            idPlanCero = EjecutarEscalarLong(conn, altaPlan, new SqlParameter("@N", "Plan Cortesia"), new SqlParameter("@P", 0m));
+                        }
+
+                        DateTime fechaI = new DateTime(2026, 8, 10, 19, 0, 0);
+                        AssertLanza<ArgumentException>(() => miembrosRuntime.PrepararResumenCobro(idSocioImp, idPlanNeg, fechaI));
+                        AssertLanza<ArgumentException>(() => miembrosRuntime.RegistrarPago(idSocioImp, idPlanNeg, fechaI, null, CobroReferencia.GenerarNueva(), "Efectivo",
+                            new InstantaneaPlanMostrado("Plan Negativo Previo", 10m, 1, "Meses")));
+                        AssertLanza<ArgumentException>(() => miembrosRuntime.RegistrarPagoHistorial(idPlanNeg, fechaI, 10m, idSocioImp, CobroReferencia.GenerarNueva(), "Efectivo"));
+
+                        EjecutarEnStaConDispatcher((registrarErrorNoControlado) =>
+                        {
+                            foreach (bool tactil in new[] { false, true })
+                            {
+                                List<string> avisos = new List<string>();
+                                PagoButWindow win = new PagoButWindow(
+                                    idSocioImp,
+                                    new ControlReintentoCobro(new RegistroReferenciasCobroPendientes()),
+                                    () => new Miembro_Conexion(runtimeConnectionString),
+                                    () => new Membresias_conexion(runtimeConnectionString),
+                                    (msg, title, btn, img) => { avisos.Add(title); return MessageBoxResult.OK; },
+                                    modoTactil: tactil);
+                                List<Membresias_agregar> planes = win.cmbMembresias.ItemsSource as List<Membresias_agregar>;
+                                Action<long> elegir = idPlan =>
+                                {
+                                    if (tactil)
+                                    {
+                                        win.TocarPlan(planes.Find(p => p.id == idPlan));
+                                        win.TocarMedio("Efectivo");
+                                    }
+                                    else
+                                    {
+                                        win.cmbMembresias.SelectedItem = planes.Find(p => p.id == idPlan);
+                                        win.cmbMedioPago.SelectedItem = "Efectivo";
+                                    }
+                                };
+
+                                elegir(idPlanNeg);
+                                if (tactil && win.btnTactilCobrar.IsEnabled)
+                                    throw new Exception("El panel táctil habilitó cobrar un plan negativo (" + win.btnTactilCobrar.Content + ").");
+                                win.btnRevisarResumen.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                                if (win.Coordinador.EstadoActual != EstadoInterfazCobro.Seleccion || avisos.Count != 1 || avisos[0] != "Precio inválido")
+                                    throw new Exception("tactil=" + tactil + ": el plan negativo no se rechazó (Estado=" + win.Coordinador.EstadoActual + ", avisos [" + string.Join(",", avisos) + "]).");
+
+                                elegir(idPlanCero);
+                                if (tactil && !win.btnTactilCobrar.IsEnabled)
+                                    throw new Exception("El panel táctil no permitió la cortesía (" + win.btnTactilCobrar.Content + ").");
+                                (tactil ? win.btnTactilCobrar : win.btnRevisarResumen).RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                                (tactil ? win.btnTactilConfirmar : win.btnConfirmarCobro).RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                                EsperarFinCobroEnDispatcher(win, 15000);
+                                if (!win.CobroConfirmado || win.Coordinador.ComprobanteConfirmado.Monto != 0m)
+                                    throw new Exception("tactil=" + tactil + ": la cortesía no se confirmó (Estado=" + win.Coordinador.EstadoActual + ", " + win.Coordinador.MensajeEstado + ").");
+                            }
+                        });
+
+                        using (SqlConnection conn = new SqlConnection(adminConnectionString))
+                        {
+                            conn.Open();
+                            if (EjecutarEscalarLong(conn, "SELECT COUNT_BIG(*) FROM dbo.Pagos WHERE IdMembresia = @P;", new SqlParameter("@P", idPlanNeg)) != 0 ||
+                                EjecutarEscalarLong(conn, "SELECT COUNT_BIG(*) FROM dbo.Pagos WHERE IdMiembro = @S AND IdMembresia = @P AND Monto = 0;", new SqlParameter("@S", idSocioImp), new SqlParameter("@P", idPlanCero)) != 2)
+                                throw new Exception("SQL no refleja cero cobros del plan negativo y dos cortesías.");
+                        }
+                    });
                 }
                 finally
                 {
@@ -3655,6 +3734,73 @@ SELECT (SELECT l + N'~' FROM (
                     } catch { $ddlAdmitido = $false }
                     $difDdl = @(Compare-Object -ReferenceObject $antesHist -DifferenceObject @(Get-HuellaEsquema $cleanConn $huellaEsquemaSql))
                     Assert-Check "SQL (#69): el trigger de base rechaza cualquier Emitir/Anular sin sesión y admite versiones nuevas con token y procedimientos ajenos" (($ddlRechazados -eq 3) -and $ddlAdmitido -and ($difDdl.Count -eq 0)) "rechazados=$ddlRechazados/3; admitidos=$ddlAdmitido; diferencias=$($difDdl.Count)"
+
+                    # #78: importes no negativos. Las altas se prueban con las restricciones de SistemaGimnasio.sql y con las de la 011
+                    # creadas sobre una base que ya tenía negativos (se conservan y no estorban a retirar el plan ni a dar de baja al socio).
+                    $ckImportes = "N'CK_Membresias_Precio_NoNegativo', N'CK_Pagos_Monto_NoNegativo', N'CK_Pagos_PrecioPlanHistorico_NoNegativo', N'CK_Visitas_Precio_NoNegativo'"
+                    $estadoCkSql = "SELECT CONCAT(COUNT(*), N'|', SUM(CAST(is_disabled AS INT)), N'|', SUM(CAST(is_not_trusted AS INT))) FROM sys.check_constraints WHERE name IN ($ckImportes);"
+                    $altasImporteSql = @"
+SET NOCOUNT ON;
+SET XACT_ABORT OFF; -- la conexión hereda el ON de las migraciones, que anularía la transacción al primer 547
+DECLARE @Ok INT = 0, @Plan BIGINT;
+BEGIN TRANSACTION;
+INSERT INTO dbo.Membresias (nombre, duracion, precio, unidadDuracion) VALUES (N'Cortesia 78', 1, 0, N'Meses'); SET @Plan = SCOPE_IDENTITY();
+INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Cortesia 78', '2026-08-01', 0);
+INSERT INTO dbo.Pagos (IdMembresia, Fecha, Monto, PrecioPlanHistorico, MedioPago, OperadorId, OperadorUsuario) VALUES (@Plan, '2026-08-01', 0, 0, N'Efectivo', $cleanOpId, N'recep.limpia');
+SET @Ok += 1;
+BEGIN TRY INSERT INTO dbo.Membresias (nombre, duracion, precio, unidadDuracion) VALUES (N'Neg 78', 1, -0.01, N'Meses'); END TRY
+BEGIN CATCH IF ERROR_NUMBER() = 547 AND ERROR_MESSAGE() LIKE N'%CK[_]Membresias[_]Precio[_]NoNegativo%' SET @Ok += 1; END CATCH;
+BEGIN TRY UPDATE dbo.Membresias SET precio = -1 WHERE id = @Plan; END TRY
+BEGIN CATCH IF ERROR_NUMBER() = 547 SET @Ok += 1; END CATCH;
+BEGIN TRY INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Neg 78', '2026-08-01', -0.01); END TRY
+BEGIN CATCH IF ERROR_NUMBER() = 547 AND ERROR_MESSAGE() LIKE N'%CK[_]Visitas[_]Precio[_]NoNegativo%' SET @Ok += 1; END CATCH;
+BEGIN TRY INSERT INTO dbo.Pagos (IdMembresia, Fecha, Monto, MedioPago, OperadorId, OperadorUsuario) VALUES (@Plan, '2026-08-01', -0.01, N'Efectivo', $cleanOpId, N'recep.limpia'); END TRY
+BEGIN CATCH IF ERROR_NUMBER() = 547 AND ERROR_MESSAGE() LIKE N'%CK[_]Pagos[_]Monto[_]NoNegativo%' SET @Ok += 1; END CATCH;
+BEGIN TRY INSERT INTO dbo.Pagos (IdMembresia, Fecha, Monto, PrecioPlanHistorico, MedioPago, OperadorId, OperadorUsuario) VALUES (@Plan, '2026-08-01', 1, -0.01, N'Efectivo', $cleanOpId, N'recep.limpia'); END TRY
+BEGIN CATCH IF ERROR_NUMBER() = 547 AND ERROR_MESSAGE() LIKE N'%CK[_]Pagos[_]PrecioPlanHistorico[_]NoNegativo%' SET @Ok += 1; END CATCH;
+ROLLBACK;
+SELECT @Ok;
+"@
+                    $ckLimpia = [string](Invoke-SqlScalar -Connection $cleanConn -Sql $estadoCkSql)
+                    $altasLimpia = [int](Invoke-SqlScalar -Connection $cleanConn -Sql $altasImporteSql)
+                    Assert-Check "SQL (#78): la instalación limpia rechaza importes negativos en planes, cobros y visitas y admite 0 (cortesía)" (($ckLimpia -eq '4|0|0') -and ($altasLimpia -eq 6)) "restricciones|deshabilitadas|sin verificar=$ckLimpia; comprobaciones=$altasLimpia/6"
+
+                    $socio78 = [long](Invoke-SqlScalar -Connection $cleanConn -Sql @"
+SET NOCOUNT ON;
+ALTER TABLE dbo.Membresias DROP CONSTRAINT CK_Membresias_Precio_NoNegativo;
+ALTER TABLE dbo.Pagos DROP CONSTRAINT CK_Pagos_Monto_NoNegativo, CK_Pagos_PrecioPlanHistorico_NoNegativo;
+ALTER TABLE dbo.Visitas DROP CONSTRAINT CK_Visitas_Precio_NoNegativo;
+DECLARE @Socio BIGINT, @Plan BIGINT;
+INSERT INTO dbo.Miembros (nombre, estado, fechaRegistro) VALUES (N'Socio Previo 78', N'Activo', '2026-01-01'); SET @Socio = SCOPE_IDENTITY();
+INSERT INTO dbo.Membresias (nombre, duracion, precio, unidadDuracion) VALUES (N'Previo 78', 1, -50, N'Meses'); SET @Plan = SCOPE_IDENTITY();
+INSERT INTO dbo.Pagos (IdMembresia, IdMiembro, Fecha, Monto, PrecioPlanHistorico, MedioPago, OperadorId, OperadorUsuario) VALUES (@Plan, @Socio, '2026-07-01', -50, -50, N'Efectivo', $cleanOpId, N'recep.limpia');
+INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Previo 78', '2026-07-01', -20);
+SELECT @Socio;
+"@)
+                    $datos78Sql = "SELECT CONCAT((SELECT CONCAT(COUNT(*), N'/', SUM(precio)) FROM dbo.Membresias), N'|', (SELECT CONCAT(COUNT(*), N'/', SUM(Monto), N'/', SUM(PrecioPlanHistorico)) FROM dbo.Pagos), N'|', (SELECT CONCAT(COUNT(*), N'/', SUM(precio)) FROM dbo.Visitas));"
+                    $datosAntes78 = [string](Invoke-SqlScalar -Connection $cleanConn -Sql $datos78Sql)
+                    Invoke-SqlBatches -Connection $cleanConn -SqlScript $mig011Text
+                    $ckPrevios = [string](Invoke-SqlScalar -Connection $cleanConn -Sql $estadoCkSql)
+                    [void](Invoke-SqlScalar -Connection $cleanConn -Sql "ALTER TABLE dbo.Pagos NOCHECK CONSTRAINT CK_Pagos_Monto_NoNegativo;")
+                    Invoke-SqlBatches -Connection $cleanConn -SqlScript $mig011Text
+                    $ckReejecutada = [string](Invoke-SqlScalar -Connection $cleanConn -Sql $estadoCkSql)
+                    $datosDespues78 = [string](Invoke-SqlScalar -Connection $cleanConn -Sql $datos78Sql)
+                    $altasMigrada = [int](Invoke-SqlScalar -Connection $cleanConn -Sql $altasImporteSql)
+                    Assert-Check "SQL (#78): la 011 (dos ejecuciones) conserva los importes negativos anteriores, reactiva una restricción deshabilitada y rechaza los nuevos" (
+                        ($ckPrevios -eq '4|0|4') -and ($ckReejecutada -eq '4|0|4') -and ($datosAntes78 -match '-50') -and ($datosDespues78 -ceq $datosAntes78) -and ($altasMigrada -eq 6)
+                    ) "restricciones=$ckPrevios -> $ckReejecutada; datos $datosAntes78 -> $datosDespues78; comprobaciones=$altasMigrada/6"
+
+                    $gestion78 = ""
+                    try {
+                        $gestion78 = [string](Invoke-SqlScalar -Connection $cleanConn -Sql @"
+SET NOCOUNT ON;
+UPDATE dbo.Membresias SET activa = 0, fechaRetiro = GETDATE() WHERE nombre = N'Previo 78';
+DELETE FROM dbo.Miembros WHERE id = $socio78;
+UPDATE dbo.Membresias SET precio = 50 WHERE nombre = N'Previo 78';
+SELECT CONCAT((SELECT COUNT(*) FROM dbo.Pagos WHERE Monto = -50 AND IdMiembro IS NULL), N'|', (SELECT COUNT(*) FROM dbo.Membresias WHERE nombre = N'Previo 78' AND activa = 0 AND precio = 50));
+"@)
+                    } catch { $gestion78 = $_.Exception.Message }
+                    Assert-Check "SQL (#78): con la 011, un plan negativo anterior se puede retirar y corregir, y su socio darse de baja sin perder el pago" ($gestion78 -eq '1|1') "resultado: $gestion78"
 
                     # #69 (a): la función canónica no depende del nivel de compatibilidad (TRANSLATE exigía SQL Server 2017 en adelante).
                     [void](Invoke-SqlScalar -Connection $cleanConn -Sql "ALTER DATABASE [$cleanDbName] SET COMPATIBILITY_LEVEL = 120;")
@@ -4209,6 +4355,8 @@ INSERT INTO dbo.Pagos (IdMembresia, Fecha, Monto) VALUES
                     Invoke-SqlBatches -Connection $adminConn -SqlScript $mig008Text
                     Invoke-SqlBatches -Connection $adminConn -SqlScript $mig010Text
                     Invoke-SqlBatches -Connection $adminConn -SqlScript $mig010Text
+                    Invoke-SqlBatches -Connection $adminConn -SqlScript $mig011Text
+                    Invoke-SqlBatches -Connection $adminConn -SqlScript $mig011Text
 
                     $migOk = ([int](Invoke-SqlScalar -Connection $adminConn -Sql @"
 SELECT CASE WHEN (SELECT COUNT(*) FROM dbo.Pagos) = 2
@@ -4742,7 +4890,7 @@ DELETE FROM dbo.Pagos WHERE id IN ($idPagoHuerfanoRefMal, $idPagoHuerfanoOk) OR 
 
                 $effectiveRuntimeCs = if ($isIntegratedOnly) { $adminDbBuilder.ConnectionString } else { $runtimeDbBuilder.ConnectionString }
                 $effectiveRcsiRuntimeCs = if ($isIntegratedOnly) { $rcsiDbBuilder.ConnectionString } else { $rcsiRuntimeDbBuilder.ConnectionString }
-                $minSqlCases = 28
+                $minSqlCases = 29
                 if ($null -ne $compiledAssembly) {
                     $runnerType = $compiledAssembly.GetType("Gym_System.Tests.ComprobantesSuiteRunner")
                     $sqlResults = @($runnerType.GetMethod("EjecutarPruebasSqlEnVivo").Invoke($null, @(
@@ -4804,7 +4952,7 @@ DELETE FROM dbo.Pagos WHERE id IN ($idPagoHuerfanoRefMal, $idPagoHuerfanoOk) OR 
 
 Write-Host "`n======================================================================" -ForegroundColor Cyan
 Write-Host " Comprobaciones ejecutadas: $($script:totalChecks) (Pasaron: $($script:passedChecks), Fallaron: $($script:failedChecks))" -ForegroundColor Cyan
-$minTotalChecks = if ($RequireSql) { 134 } else { 53 }
+$minTotalChecks = if ($RequireSql) { 138 } else { 53 }
 if ($script:totalChecks -lt $minTotalChecks) {
     Write-Host " Validación Issue #13: FALLO (se esperaban al menos $minTotalChecks comprobaciones, ejecutadas: $($script:totalChecks))" -ForegroundColor Red
     Write-Host "======================================================================" -ForegroundColor Cyan

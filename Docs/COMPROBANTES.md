@@ -64,6 +64,17 @@ La migración crea además `dbo.ReferenciasCobroAnuladas` (append-only, `UX_Refe
 sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/010_referencias_cobro_con_sesion.sql"
 ```
 
+- **Importes no negativos (migración 011, #78):** ejecutar [database/migrations/011_importes_no_negativos.sql](../database/migrations/011_importes_no_negativos.sql) tras la 010. Ningún plan, cobro ni visita admite un importe negativo:
+  - **0 sí se admite: es una cortesía.** El sistema ya lo permitía (las visitas aceptan 0 y los planes pueden tener precio 0) y se conserva. El cobro de un plan de precio 0 sigue el mismo flujo: exige medio de pago y operador, extiende la vigencia, emite comprobante y queda auditado con importe 0.00.
+  - **Core:** `CobroReferencia.ValidarMonto` (resumen, `RegistrarPago`, `RegistrarPagoIdempotente` y `RegistrarPagoHistorial`), `Membresias_conexion.ValidarMembresiaParaAlta` (alta y edición de planes, porque el importe del cobro es el precio del plan) y `VisitasValidador`.
+  - **Interfaz:** el formulario de planes y el de visitas rechazan el negativo; `PagoButWindow` no permite revisar ni cobrar un plan con precio negativo, ni en la ventana clásica ni en la táctil.
+  - **SQL (error 547):** `CK_Membresias_Precio_NoNegativo`, `CK_Pagos_Monto_NoNegativo`, `CK_Pagos_PrecioPlanHistorico_NoNegativo` y `CK_Visitas_Precio_NoNegativo`.
+  - **Datos existentes:** la migración no modifica filas. Si una columna ya tiene negativos, crea su restricción `WITH NOCHECK`, los conserva y muestra un `AVISO` con cuántos son. Un plan así debe corregirse o retirarse en Membresías.
+
+```powershell
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/011_importes_no_negativos.sql"
+```
+
 ---
 
 ## 3. Permisos SQL y de Operadores
@@ -77,7 +88,7 @@ sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/010_re
 
 ## 4. Verificación Automatizada y Validación en Recepción
 
-Suite automatizada (estáticas, en memoria y SQL Server en vivo con migraciones 001–008 y 010, y rol restringido):
+Suite automatizada (estáticas, en memoria y SQL Server en vivo con migraciones 001–008, 010 y 011, y rol restringido):
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-comprobantes.ps1 -SqlServerInstance "(localdb)\MSSQLLocalDB" -RequireSql
