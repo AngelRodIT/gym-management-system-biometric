@@ -3150,9 +3150,9 @@ namespace Gym_System.Tests
                             conn.Open();
                             const string altaPlan = "INSERT INTO dbo.Membresias (nombre, duracion, precio, unidadDuracion) OUTPUT INSERTED.id VALUES (@N, 1, @P, N'Meses');";
                             EjecutarEscalarObj(conn, "ALTER TABLE dbo.Membresias NOCHECK CONSTRAINT CK_Membresias_Precio_NoNegativo;");
-                            idPlanNeg = EjecutarEscalarLong(conn, altaPlan, new SqlParameter("@N", "Plan Negativo Previo"), new SqlParameter("@P", -10m));
+                            idPlanNeg = EjecutarEscalarLong(conn, altaPlan, new SqlParameter("@N", "Plan Negativo Previo"), new SqlParameter("@P", SqlDbType.Decimal) { Value = -10m });
                             EjecutarEscalarObj(conn, "ALTER TABLE dbo.Membresias CHECK CONSTRAINT CK_Membresias_Precio_NoNegativo;");
-                            idPlanCero = EjecutarEscalarLong(conn, altaPlan, new SqlParameter("@N", "Plan Cortesia"), new SqlParameter("@P", 0m));
+                            idPlanCero = EjecutarEscalarLong(conn, altaPlan, new SqlParameter("@N", "Plan Cortesia"), new SqlParameter("@P", SqlDbType.Decimal) { Value = 0m });
                         }
 
                         DateTime fechaI = new DateTime(2026, 8, 10, 19, 0, 0);
@@ -3778,6 +3778,7 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Previo 78', '2026-07-0
 SELECT @Socio;
 "@)
                     $datos78Sql = "SELECT CONCAT((SELECT CONCAT(COUNT(*), N'/', SUM(precio)) FROM dbo.Membresias), N'|', (SELECT CONCAT(COUNT(*), N'/', SUM(Monto), N'/', SUM(PrecioPlanHistorico)) FROM dbo.Pagos), N'|', (SELECT CONCAT(COUNT(*), N'/', SUM(precio)) FROM dbo.Visitas));"
+                    $negativos78Sql = "SELECT CONCAT((SELECT COUNT(*) FROM dbo.Membresias WHERE precio = -50), N'|', (SELECT COUNT(*) FROM dbo.Pagos WHERE Monto = -50 AND PrecioPlanHistorico = -50), N'|', (SELECT COUNT(*) FROM dbo.Visitas WHERE precio = -20));"
                     $datosAntes78 = [string](Invoke-SqlScalar -Connection $cleanConn -Sql $datos78Sql)
                     Invoke-SqlBatches -Connection $cleanConn -SqlScript $mig011Text
                     $ckPrevios = [string](Invoke-SqlScalar -Connection $cleanConn -Sql $estadoCkSql)
@@ -3785,10 +3786,11 @@ SELECT @Socio;
                     Invoke-SqlBatches -Connection $cleanConn -SqlScript $mig011Text
                     $ckReejecutada = [string](Invoke-SqlScalar -Connection $cleanConn -Sql $estadoCkSql)
                     $datosDespues78 = [string](Invoke-SqlScalar -Connection $cleanConn -Sql $datos78Sql)
+                    $negativos78 = [string](Invoke-SqlScalar -Connection $cleanConn -Sql $negativos78Sql)
                     $altasMigrada = [int](Invoke-SqlScalar -Connection $cleanConn -Sql $altasImporteSql)
                     Assert-Check "SQL (#78): la 011 (dos ejecuciones) conserva los importes negativos anteriores, reactiva una restricción deshabilitada y rechaza los nuevos" (
-                        ($ckPrevios -eq '4|0|4') -and ($ckReejecutada -eq '4|0|4') -and ($datosAntes78 -match '-50') -and ($datosDespues78 -ceq $datosAntes78) -and ($altasMigrada -eq 6)
-                    ) "restricciones=$ckPrevios -> $ckReejecutada; datos $datosAntes78 -> $datosDespues78; comprobaciones=$altasMigrada/6"
+                        ($ckPrevios -eq '4|0|4') -and ($ckReejecutada -eq '4|0|4') -and ($negativos78 -eq '1|1|1') -and ($datosDespues78 -ceq $datosAntes78) -and ($altasMigrada -eq 6)
+                    ) "restricciones=$ckPrevios -> $ckReejecutada; datos $datosAntes78 -> $datosDespues78; negativos conservados=$negativos78; comprobaciones=$altasMigrada/6"
 
                     $gestion78 = ""
                     try {
