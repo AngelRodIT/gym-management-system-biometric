@@ -31,13 +31,9 @@ namespace BiometricApp
             EmpezarEnrolamiento();
         }
 
-        // Cambia con cada intento de conexión y al cerrar: el resultado de uno anterior ya no vale (solo se usa en la interfaz).
-        private int _conexion;
-
         // Si el lector no está abierto (o se desconectó) lo busca fuera del hilo de la interfaz, porque puede tardar.
         private void EmpezarEnrolamiento()
         {
-            int conexion = ++_conexion;
             FingerprintManager lector = FingerprintManager.Instance;
             if (lector.IsOpen)
             {
@@ -45,17 +41,21 @@ namespace BiometricApp
                 return;
             }
 
+            // «Repetir captura», «Regresar» y cerrar la ventana empiezan otro turno: lo que termine de abrirse para este ya no hace nada.
+            int turno = lector.Detener();
+            TemplateHuellaFinal = null;
             ActualizarLabel("Conectando con el lector…", Color.FromArgb(70, 92, 46));
-            Task.Run(() =>
+            lector.AbrirAsync().ContinueWith(apertura =>
             {
-                // De fallar, Inicializar notifica el motivo y OnErrorLector lo muestra.
-                if (!lector.Inicializar()) return;
-
                 try
                 {
                     BeginInvoke((Action)(() =>
                     {
-                        if (!IsDisposed && conexion == _conexion) PedirPrimeraLectura(lector);
+                        if (IsDisposed || turno != lector.Turno) return;
+
+                        // El motivo solo se muestra en esta ventana: la recepción no ha leído nada.
+                        if (apertura.Result != null) OnErrorLector(this, apertura.Result);
+                        else PedirPrimeraLectura(lector, turno);
                     }));
                 }
                 catch (InvalidOperationException)
@@ -65,18 +65,17 @@ namespace BiometricApp
             });
         }
 
-        private void PedirPrimeraLectura(FingerprintManager lector)
+        private void PedirPrimeraLectura(FingerprintManager lector, int? turno = null)
         {
-            // Primero el intento nuevo y después la plantilla: si la cuarta lectura del anterior se publica justo ahora, se borra
-            // aquí; si aún se está procesando, el lector la descarta por ser de otro intento.
-            lector.IniciarEnrolamiento();
+            // Primero el turno nuevo y después la plantilla: si la cuarta lectura del anterior se publica justo ahora, se borra
+            // aquí; si aún se está procesando, el lector la descarta por ser de otro turno.
+            if (!lector.IniciarEnrolamiento(turno)) return;
             TemplateHuellaFinal = null;
             ActualizarLabel($"Coloque su dedo (1/{FingerprintManager.CAPTURAS_REQUERIDAS})...", Color.FromArgb(70, 92, 46));
         }
 
         private void frmDBEnrollment_FormClosing(object sender, FormClosingEventArgs e)
         {
-            _conexion++;
             DesuscribirEventos();
             DrenarBitmapsPendientes();
 
@@ -123,13 +122,10 @@ namespace BiometricApp
 
         private void OnProgreso(object sender, int count)
         {
-            int intento = FingerprintManager.Instance.IntentoEnrolamiento;
             ActualizarLabel(
                 $"Huella {count}/{FingerprintManager.CAPTURAS_REQUERIDAS} capturada. " +
                 (count < FingerprintManager.CAPTURAS_REQUERIDAS ? "Continúe..." : "Procesando..."),
-                Color.FromArgb(70, 92, 46),
-                // El aviso puede llegar a la interfaz después de pulsar «Repetir captura».
-                () => intento == FingerprintManager.Instance.IntentoEnrolamiento);
+                Color.FromArgb(70, 92, 46));
         }
 
         private void OnCompleto(object sender, Fmd template)
@@ -182,13 +178,15 @@ namespace BiometricApp
 
         #region UI HELPERS
 
-        private void ActualizarLabel(string texto, Color color, Func<bool> vigente = null)
+        private void ActualizarLabel(string texto, Color color)
         {
             if (!IsHandleCreated || IsDisposed) return;
 
+            // El aviso puede llegar a la interfaz después de pulsar «Repetir captura».
+            int turno = FingerprintManager.Instance.Turno;
             Action accion = () =>
             {
-                if (!IsDisposed && lblPlaceFinger != null && (vigente == null || vigente()))
+                if (!IsDisposed && lblPlaceFinger != null && turno == FingerprintManager.Instance.Turno)
                 {
                     lblPlaceFinger.Text = texto;
                     lblPlaceFinger.ForeColor = color;

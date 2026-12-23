@@ -63,7 +63,10 @@ namespace Sistema_Gimnasio
             ReintentarBut.Visible = false;
             panelEstadoGuardado.Visible = false;
 
+            // El lector es del alta desde que se abre, no solo en el paso de la huella: mientras tanto la recepción no registra entradas.
+            Load += (s, e) => FingerprintManager.Instance.Reservar(this);
             this.FormClosing += (s, e) => LimpiarControlHuella();
+            Disposed += (s, e) => FingerprintManager.Instance.Liberar(this);
         }
 
         private MiembrosRegistroServicio ObtenerServicioRegistro()
@@ -226,7 +229,7 @@ namespace Sistema_Gimnasio
             AcceptButton = ContinuarBut;
             NombreText.Focus();
 
-            // Si se regresa a datos personales, pausar la captura del lector
+            // Si se regresa a datos personales, pausar la captura del lector (también si aún se estaba abriendo)
             FingerprintManager.Instance.Detener();
         }
 

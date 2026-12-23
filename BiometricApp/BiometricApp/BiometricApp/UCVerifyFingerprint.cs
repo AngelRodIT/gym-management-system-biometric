@@ -91,19 +91,22 @@ namespace BiometricApp
                 }
             });
 
-            if (!FingerprintManager.Instance.Inicializar())
+            // Abrir el dispositivo puede tardar y la interfaz no lo espera. Si entretanto se cierra la recepción o empieza un alta, el turno
+            // cambia y no se verifica. Un fallo solo se muestra aquí: nadie ha tocado el lector, así que no invalida ninguna decisión.
+            FingerprintManager lector = FingerprintManager.Instance;
+            int turno = lector.Turno;
+            ActualizarTexto("Conectando con el lector…", lblPlaceFinger.ForeColor);
+            lector.AbrirAsync().ContinueWith(apertura =>
             {
-                if (!IsDisposed && IsHandleCreated)
+                if (apertura.Result != null)
                 {
-                    lblPlaceFinger.Text = "Lector no disponible.";
-                    lblPlaceFinger.ForeColor = Color.Red;
+                    ActualizarTexto("Lector no disponible.", Color.Red);
+                    return;
                 }
-                return;
-            }
 
-            MostrarListo();
-
-            FingerprintManager.Instance.IniciarVerificacion();
+                MostrarListo();
+                lector.IniciarVerificacion(turno);
+            });
         }
 
         /// <summary>Quita el último aviso de error: el lector vuelve a leer. Se puede llamar desde cualquier hilo.</summary>
@@ -435,9 +438,16 @@ namespace BiometricApp
             try
             {
                 // Identificación 1:N optimizada utilizando la caché en memoria
+                FingerprintManager lector = FingerprintManager.Instance;
+                int turno = lector.Turno;
                 var match = BiometricCache.Identificar(fingerFmd);
 
-                if (match != null && match.Exitoso)
+                if (!lector.SigueEnRecepcion(turno))
+                {
+                    // Mientras se identificaba (puede esperar a SQL) empezó un alta o se detuvo la recepción: no se registra la entrada.
+                    NotificarLecturaNoIdentificada("La lectura se interrumpió. Vuelva a colocar el dedo.");
+                }
+                else if (match != null && match.Exitoso)
                 {
                     if (!IsDisposed)
                     {
@@ -484,7 +494,7 @@ namespace BiometricApp
             FingerprintManager.Instance.ErrorLector -= OnErrorLectorDispositivo;
             FingerprintManager.Instance.ImagenCapturada -= OnImagenCapturada;
             FingerprintManager.Instance.CapturaDescartada -= OnCapturaDescartada;
-            FingerprintManager.Instance.Detener();
+            FingerprintManager.Instance.DetenerVerificacion();
         }
 
         protected override void Dispose(bool disposing)

@@ -1,6 +1,4 @@
 using System;
-using System.Threading;
-using System.Threading.Tasks;
 
 namespace BiometricApp
 {
@@ -18,7 +16,6 @@ namespace BiometricApp
         private int _ticsSinCaptura;
         private int _espera = 2;
         private int _ticsHastaReintento;
-        private int _reabriendo = 0; // 0 = no, 1 = sí (Interlocked)
         private volatile bool _detenido = false;
 
         /// <param name="alRecuperar">Se invoca, fuera del hilo de la interfaz, al volver a abrir un lector que se había cerrado.</param>
@@ -37,13 +34,13 @@ namespace BiometricApp
             _ticsHastaReintento = 0;
         }
 
-        /// <summary>La recepción se cierra: una reapertura en curso ya no debe poner el lector a verificar.</summary>
+        /// <summary>La recepción se cierra: no se vuelve a intentar.</summary>
         public void Detener()
         {
             _detenido = true;
         }
 
-        /// <summary>Un tic del reloj de la recepción. permitido = false mientras el lector es de otra pantalla (alta en curso).</summary>
+        /// <summary>Un tic del reloj de la recepción. No toca el lector mientras lo tenga una ventana de alta o de huella.</summary>
         public void Tic(bool permitido)
         {
             FingerprintManager lector = FingerprintManager.Instance;
@@ -52,7 +49,7 @@ namespace BiometricApp
             _ticsSinCaptura = verificacion && !lector.EstaCapturando ? _ticsSinCaptura + 1 : 0;
 
             // Un lector que nunca se abrió en este puesto no se busca solo: puede no haberlo.
-            bool parado = permitido && !_detenido
+            bool parado = permitido && !_detenido && !lector.Reservado
                 && (abierto
                     ? lector.ModoActual == FingerprintManager.Modo.Ninguno || SinCaptura
                     : lector.SeHabiaAbierto);
@@ -72,29 +69,14 @@ namespace BiometricApp
             else Reabrir(lector);
         }
 
-        // Abrir el dispositivo puede tardar: fuera del hilo de la interfaz y de uno en uno. No avisa en cada fallo, porque un error del
-        // lector borra la decisión de la vista de acceso y aquí nadie lo ha tocado; el fallo original ya se mostró.
+        // No avisa en cada fallo, porque un error del lector borra la decisión de la vista de acceso y aquí nadie lo ha tocado; el fallo
+        // original ya se mostró. Si mientras se abre empieza un alta o se cierra la recepción, el turno cambia y no se verifica.
         private void Reabrir(FingerprintManager lector)
         {
-            if (Interlocked.CompareExchange(ref _reabriendo, 1, 0) != 0) return;
-
-            Task.Run(() =>
+            int turno = lector.Turno;
+            lector.AbrirAsync().ContinueWith(apertura =>
             {
-                try
-                {
-                    if (lector.Inicializar(avisar: false) && lector.ReanudarVerificacion(() => !_detenido))
-                    {
-                        _alRecuperar?.Invoke();
-                    }
-                }
-                catch (Exception ex)
-                {
-                    System.Diagnostics.Debug.WriteLine("No se pudo reabrir el lector de huellas: " + ex.Message);
-                }
-                finally
-                {
-                    Interlocked.Exchange(ref _reabriendo, 0);
-                }
+                if (apertura.Result == null && lector.IniciarVerificacion(turno)) _alRecuperar?.Invoke();
             });
         }
     }

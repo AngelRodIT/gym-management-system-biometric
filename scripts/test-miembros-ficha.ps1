@@ -389,6 +389,7 @@ public sealed class PruebaFicha : MarshalByRefObject
         acceso.Show();
         Esperar(() => Campo<ItemsControl>(acceso, "icPorVencer").Items.Count > 0);
         CapturarVentana(acceso, "09-acceso");
+        ProbarLecturaConAltaAbierta(acceso);
 
         Leer(acceso, "Sofía Ramírez", "Pago reciente");
         CapturarVentana(acceso, "10-acceso-permitido");
@@ -417,6 +418,36 @@ public sealed class PruebaFicha : MarshalByRefObject
         // Se oculta en vez de cerrarse: cerrar el modo acceso pide iniciar sesión de nuevo.
         modo.Hide();
         RecorrerAccesoBajo();
+    }
+
+    // «Nuevo socio» desde la recepción, en el paso de datos personales: una huella que ya estaba en camino no da paso a nadie (#88).
+    private static void ProbarLecturaConAltaAbierta(SistemaAcceso acceso)
+    {
+        FingerprintManager lector = FingerprintManager.Instance;
+        long previas = Escalar("SELECT COUNT_BIG(*) FROM dbo.Asistencias;");
+        bool reservado = false, reanudo = true;
+        string aviso = "no se abrió el alta";
+        DispatcherTimer conAlta = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(150) };
+        conAlta.Tick += (s, e) =>
+        {
+            FormAgregar alta = System.Windows.Forms.Application.OpenForms.OfType<FormAgregar>().FirstOrDefault(f => f.Visible);
+            if (alta == null) return;
+            conAlta.Stop();
+            reservado = lector.Reservado;
+            EnviarLectura(acceso, "Sofía Ramírez", "Pago reciente");
+            Esperar(() => Campo<TextBlock>(acceso, "txtMotivoDecision").Text.Contains("interrumpió"));
+            reanudo = lector.IniciarVerificacion() || lector.ModoActual != FingerprintManager.Modo.Ninguno;
+            aviso = Campo<TextBlock>(acceso, "txtMotivoDecision").Text;
+            alta.Close();
+        };
+        conAlta.Start();
+        Pulsar(Campo<Button>(acceso, "btnNuevoSocio"));
+        conAlta.Stop();
+        Bombear();
+        long nuevas = Escalar("SELECT COUNT_BIG(*) FROM dbo.Asistencias;") - previas;
+        Comprobar("Con «Nuevo socio» abierto, una huella ya leída no registra la entrada y nada reanuda la verificación hasta cerrarlo",
+            reservado && !reanudo && nuevas == 0 && aviso.Contains("interrumpió") && !lector.Reservado,
+            "reservado=" + reservado + ", reanudó=" + reanudo + ", entradas nuevas=" + nuevas + ", sigue reservado=" + lector.Reservado + ", aviso=" + aviso);
     }
 
     // 1280×720 al 150 % deja 853×480: con el lector averiado, la recepción depende de estos formularios.
@@ -579,11 +610,16 @@ public sealed class PruebaFicha : MarshalByRefObject
     // Lectura de huella ya identificada: entra por el mismo despachador que usa el lector y decide con los datos de SQL.
     private static void Leer(SistemaAcceso acceso, string nombre, string plan)
     {
-        long id = Escalar("SELECT id FROM dbo.Miembros WHERE nombre = N'" + nombre + "';");
         int eventos = Campo<ItemsControl>(acceso, "icEntradasHoy").Items.Count;
+        EnviarLectura(acceso, nombre, plan);
+        Esperar(() => Campo<TextBlock>(acceso, "txtNombre").Text == nombre && Campo<ItemsControl>(acceso, "icEntradasHoy").Items.Count > eventos);
+    }
+
+    private static void EnviarLectura(SistemaAcceso acceso, string nombre, string plan)
+    {
+        long id = Escalar("SELECT id FROM dbo.Miembros WHERE nombre = N'" + nombre + "';");
         object despachador = Campo<object>(acceso, "_despachadorLecturas");
         despachador.GetType().GetMethod("Verificador_HuellaVerificada", Todo).Invoke(despachador, new object[] { null, new UCVerifyFingerprint.HuellaVerificadaEventArgs(id, nombre, plan, DateTime.Today) });
-        Esperar(() => Campo<TextBlock>(acceso, "txtNombre").Text == nombre && Campo<ItemsControl>(acceso, "icEntradasHoy").Items.Count > eventos);
     }
 
     private static void Navegar(MainWindow ventana, string manejador)
