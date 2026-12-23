@@ -612,7 +612,7 @@ Para cobrar y anular cobros pendientes hacen falta además la 007 y, después, [
 
 Los `.sql` de `database/` y `Configure-SqlLeastPrivilege.sql` están en UTF-8 **con BOM**; consérvelo al editarlos. Sin él, `sqlcmd.exe` los lee con la página de códigos de Windows e instala los mensajes con los acentos corruptos (`sesiÃ³n`). Una base que ya los tenga así se corrige al reaplicar las migraciones; los textos de auditoría ya escritos no se modifican.
 
-El instalador registra en la base la última migración aplicada (propiedad extendida `GymMigracionAplicada`) y **rechaza, antes de respaldar o migrar, un paquete cuyas migraciones sean anteriores**: reejecutarlas devolvería procedimientos antiguos, como los de referencias de cobro sin sesión. Una base migrada a mano no tiene ese registro, pero la 010 se reconoce por sus procedimientos. Para volver a una versión previa use `-Rollback`.
+El instalador registra en la base la última migración aplicada (propiedad extendida `GymMigracionAplicada`) y **rechaza, antes de respaldar o migrar, un paquete cuyas migraciones sean anteriores**: reejecutarlas devolvería procedimientos antiguos, como los de referencias de cobro sin sesión. Una base migrada a mano no tiene ese registro, pero la 010 se reconoce por sus procedimientos. Para volver a una versión previa use `-Rollback`. La comparación usa solo el número más alto, sin exigir que sean consecutivos, y cada instalación reejecuta todas las migraciones del paquete. Por eso una base que recibió la 012 sin la 011 acepta después un paquete con ambas y aplica la 011; uno que llegue solo hasta la 011 se rechaza.
 
 La base se protege además a sí misma, sin depender del instalador: la 010 crea el trigger `TR_GymReferenciasCobro_ExigirSesion`, que rechaza (error 50110) cualquier versión de `usp_ReferenciaCobro_Emitir` o `usp_ReferenciaCobro_Anular` que no exija la sesión. La 007 de un paquete antiguo, ejecutada por su propio instalador o a mano, falla y se revierte entera. No lo deshabilite.
 
@@ -621,4 +621,10 @@ La base se protege además a sí misma, sin depender del instalador: la 010 crea
 ```powershell
 sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/007_anulacion_titularidad.sql"
 sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/010_referencias_cobro_con_sesion.sql"
+```
+
+Por último aplique [database/migrations/012_importes_no_negativos.sql](../database/migrations/012_importes_no_negativos.sql) (#78), que rechaza importes negativos en planes, cobros y visitas (0 se admite como cortesía). No modifica datos; si muestra un `AVISO`, hay importes negativos anteriores que conviene revisar ([COMPROBANTES.md](COMPROBANTES.md), sección 2):
+
+```powershell
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/012_importes_no_negativos.sql"
 ```

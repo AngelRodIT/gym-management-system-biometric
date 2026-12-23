@@ -155,12 +155,12 @@ Assert-Check "No MessageBox or WinForms in Membresias_conexion" ((-not ($membres
 
 $hasAltaValidationCall = $membresiasConexionText -match 'InsertarMembresia\s*\(\s*Membresias_agregar\s+membresia\s*\)\s*\{[\s\S]*?ValidarMembresiaParaAlta\s*\(\s*membresia\s*\)\s*;[\s\S]*?new\s+SqlConnection'
 $hasAltaValidationRules = ($membresiasConexionText -match 'NombreLongitudMaxima\s*=\s*100') -and
-                          ($membresiasConexionText -match 'PrecioMinimo\s*=\s*-99999999\.99m') -and
+                          ($membresiasConexionText -match 'PrecioMinimo\s*=\s*0m') -and
                           ($membresiasConexionText -match 'PrecioMaximo\s*=\s*99999999\.99m') -and
                           ($membresiasConexionText -match 'decimal\.Round\s*\(\s*membresia\.Precio\s*,\s*2\s*\)\s*!=\s*membresia\.Precio') -and
                           ($membresiasConexionText -match 'UnidadDuracionLongitudMaxima\s*=\s*20')
 Assert-Check "InsertarMembresia validates before SQL (no silent truncation/rounding)" ($hasAltaValidationCall -and $hasAltaValidationRules) `
-    "InsertarMembresia invoca ValidarMembresiaParaAlta antes de abrir SQL y rechaza >100 chars, >2 decimales y fuera de DECIMAL(10,2) en ambos signos"
+    "InsertarMembresia invoca ValidarMembresiaParaAlta antes de abrir SQL y rechaza >100 chars, >2 decimales, negativos y fuera de DECIMAL(10,2)"
 
 # ---------------------------------------------------------
 # Test 3: UI Views (Explicit retire action + active billing filter)
@@ -362,7 +362,7 @@ namespace Gym_System.Tests
             $dtoPrecioNeg3Dec = [Activator]::CreateInstance($dtoType, @([long]0, "Plan Ajuste 3 Decimales", 1, $precioNeg3Dec, "Meses"))
             $resInsPrecioNeg3Dec = Test-ThrowsArgumentException { $insertarMethod.Invoke($connNoSql, [object[]]@($dtoPrecioNeg3Dec)) }
             $okPrecio499995 = $resValPrecio3Dec.Threw -and $resInsPrecio3Dec.Threw -and $resInsPrecioNeg3Dec.Threw -and
-                              ($resInsPrecio3Dec.Message -match '2 decimales') -and ($resInsPrecioNeg3Dec.Message -match '2 decimales')
+                              ($resInsPrecio3Dec.Message -match '2 decimales') -and ($resInsPrecioNeg3Dec.Message -match 'negativo')
             Assert-Check "InsertarMembresia rejects prices 499.995 and -499.995 before SQL" $okPrecio499995 `
                 $(if ($okPrecio499995) { "499.995 y -499.995 rechazados con ArgumentException antes de tocar SQL ($($resInsPrecio3Dec.Message))" } else { "Fallo validacion 3 decimales: val=$($resValPrecio3Dec.Type), pos=$($resInsPrecio3Dec.Type), neg=$($resInsPrecioNeg3Dec.Type)" })
 
@@ -387,6 +387,18 @@ namespace Gym_System.Tests
             Assert-Check "InsertarMembresia rejects out-of-range DECIMAL(10,2) prices (both signs) before SQL" $okPrecioRango `
                 $(if ($okPrecioRango) { "100000000.00 y -100000000.00 rechazados con ArgumentException antes de tocar SQL" } else { "Fallo validacion rango precio: alto=$($resInsPrecioAlto.Type), bajo=$($resInsPrecioBajo.Type)" })
 
+            # Caso 3b (#78): un precio negativo dentro de DECIMAL(10,2) se rechaza en alta y edicion antes de tocar SQL
+            $editarMethod = $connNoSql.GetType().GetMethod("EditarMembresia")
+            $negativosAceptados = @()
+            foreach ($txtNeg in @("-0.01", "-10.50", "-99999999.99")) {
+                $dtoNeg = [Activator]::CreateInstance($dtoType, @([long]1, "Plan Negativo", 1, [decimal]::Parse($txtNeg, $invCulture), "Meses"))
+                foreach ($metodo in @($insertarMethod, $editarMethod)) {
+                    $resNeg = Test-ThrowsArgumentException { $metodo.Invoke($connNoSql, [object[]]@($dtoNeg)) }
+                    if (-not ($resNeg.Threw -and ($resNeg.Message -match 'negativo'))) { $negativosAceptados += "$($metodo.Name) $txtNeg" }
+                }
+            }
+            Assert-Check "InsertarMembresia y EditarMembresia rechazan precios negativos antes de tocar SQL (#78)" ($negativosAceptados.Count -eq 0) "Aceptados: [$($negativosAceptados -join ', ')]"
+
             # Caso 4: Nombre vacio y UnidadDuracion > 20 caracteres / vacia rechazados antes de tocar SQL
             $dtoNombreVacio = [Activator]::CreateInstance($dtoType, @([long]0, "   ", 1, [decimal]::Parse("100.00", $invCulture), "Meses"))
             $resInsNombreVacio = Test-ThrowsArgumentException { $insertarMethod.Invoke($connNoSql, [object[]]@($dtoNombreVacio)) }
@@ -398,7 +410,7 @@ namespace Gym_System.Tests
             Assert-Check "InsertarMembresia rejects empty name and invalid UnidadDuracion before SQL" $okCamposObligatorios `
                 $(if ($okCamposObligatorios) { "Nombre vacio y UnidadDuracion vacia o >20 caracteres rechazados antes de tocar SQL" } else { "Fallo validacion campos obligatorios: nom=$($resInsNombreVacio.Type), u21=$($resInsUnidad21.Type), uv=$($resInsUnidadVacia.Type)" })
 
-            # Caso 5: Casos limite validos (incluyendo negativos dentro de DECIMAL(10,2)) aceptados sin modificar los datos ingresados
+            # Caso 5: Casos limite validos (incluyendo 0.00, cortesia) aceptados sin modificar los datos ingresados
             $validBoundaryOk = $true
             $validBoundaryError = ""
             try {
@@ -410,12 +422,6 @@ namespace Gym_System.Tests
 
                 $dtoMaxDecimal = [Activator]::CreateInstance($dtoType, @([long]0, "Plan Maximo", 12, [decimal]::Parse("99999999.99", $invCulture), "Meses"))
                 $validarMethod.Invoke($null, [object[]]@($dtoMaxDecimal)) | Out-Null
-
-                $dtoMinDecimal = [Activator]::CreateInstance($dtoType, @([long]0, "Plan Minimo", 12, [decimal]::Parse("-99999999.99", $invCulture), "Meses"))
-                $validarMethod.Invoke($null, [object[]]@($dtoMinDecimal)) | Out-Null
-
-                $dtoAjusteNeg = [Activator]::CreateInstance($dtoType, @([long]0, "Plan Ajuste", 1, [decimal]::Parse("-0.01", $invCulture), "Meses"))
-                $validarMethod.Invoke($null, [object[]]@($dtoAjusteNeg)) | Out-Null
 
                 $dtoCero = [Activator]::CreateInstance($dtoType, @([long]0, "Plan Cortesia", 7, [decimal]::Parse("0.00", $invCulture), "Dias"))
                 $validarMethod.Invoke($null, [object[]]@($dtoCero)) | Out-Null
@@ -431,8 +437,8 @@ namespace Gym_System.Tests
                 $validBoundaryOk = $false
                 $validBoundaryError = $_.Exception.Message
             }
-            Assert-Check "ValidarMembresiaParaAlta accepts valid boundaries (both signs) without mutating input" $validBoundaryOk `
-                $(if ($validBoundaryOk) { "Limites validos (100 chars, 499.99, 99999999.99, -99999999.99, -0.01, 0.00, 500.000, unidad 20 chars) aceptados sin alteracion" } else { "Fallo en limites validos: $validBoundaryError" })
+            Assert-Check "ValidarMembresiaParaAlta accepts valid boundaries (0.00 included) without mutating input" $validBoundaryOk `
+                $(if ($validBoundaryOk) { "Limites validos (100 chars, 499.99, 99999999.99, 0.00, 500.000, unidad 20 chars) aceptados sin alteracion" } else { "Fallo en limites validos: $validBoundaryError" })
             if ($null -ne $scopeAdmin) { $scopeAdmin.Dispose(); $scopeAdmin = $null }
         } else {
             Assert-Check "Roslyn compilation of Membresias seam" $false "Error compilando: $($compileOut -join '; ')"

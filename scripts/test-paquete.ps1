@@ -913,6 +913,7 @@ try {
         Assert-Check "Paquete sin símbolos de depuración, respaldos ni bases" ($forbidden.Count -eq 0) (($forbidden | ForEach-Object { $_.Name }) -join ", ")
         $pkgCredCheck = Test-GymConfigHasCredentials -ConfigPath (Join-Path $extractV1 "app\Sistema_Gimnasio.exe.config")
         Assert-Check "Configuración empaquetada sin credenciales" (-not $pkgCredCheck.HasCredentials)
+        Assert-Check "Paquete incluye la migración 012 de importes no negativos (#78)" (@($manifestV1.migraciones) -contains "012_importes_no_negativos.sql")
 
         # Item 7: Build-Package falla si .exe.config contiene Password/pwd
         $badBin = Join-Path $workRoot "bin-con-credenciales"
@@ -1169,6 +1170,32 @@ SELECT FolioComprobante FROM dbo.Pagos WHERE id = SCOPE_IDENTITY();
             Assert-Check "Migración 005 activa: rechaza pago nuevo sin MedioPago/OperadorId y genera FolioComprobante en pago válido (legados conservados)" (
                 $pago005Rejected -and ($folio005 -match '^COMP-\d{6}$') -and ($legacyNullFolios -eq 2)
             ) "rechazado=$pago005Rejected; folio=$folio005; legadosSinFolio=$legacyNullFolios"
+
+            # #78: hueco en la numeración. Con las funciones reales de Install-Gym.ps1, un paquete con la 012 y sin la 011 se aplica y
+            # registra 12; después se admite el que trae ambas y ejecuta la 011, y se rechaza el que solo llega a la 011.
+            $astInstalador = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot "scripts\Install-Gym.ps1"), [ref]$null, [ref]$null)
+            $funcionesHueco = @($astInstalador.FindAll({ param($n) ($n -is [System.Management.Automation.Language.FunctionDefinitionAst]) -and ($n.Name -in @("Invoke-Migrations", "Assert-PackageMigrationsNotOlder")) }, $true) | ForEach-Object { $_.Extent.Text })
+            $instaladorHueco = New-Module -ArgumentList $sqlcmdExe, $testInstance, $histDb -ScriptBlock ([scriptblock]::Create(
+                "param(`$Exe, `$Inst, `$Db)`n`$script:SqlcmdExe = `$Exe; `$script:ServerInstance = `$Inst; `$script:DatabaseName = `$Db`n" + ($funcionesHueco -join "`n")))
+            $paquetesHueco = @{}
+            foreach ($caso in @("sin011", "con011y012", "solo011")) {
+                $paquetesHueco[$caso] = Join-Path $workRoot "hueco-$caso"
+                $dirHueco = Join-Path $paquetesHueco[$caso] "database\migrations"
+                New-Item -ItemType Directory -Path $dirHueco -Force | Out-Null
+                $migrationFiles | Where-Object { ([int]$_.Name.Substring(0, 3) -le 10) -or (($_.Name -like "012_*") -and ($caso -ne "solo011")) } | Copy-Item -Destination $dirHueco
+                if ($caso -ne "sin011") { Write-Utf8File (Join-Path $dirHueco "011_ensayo_tardia.sql") "IF OBJECT_ID(N'dbo.EnsayoTardia') IS NULL CREATE TABLE dbo.EnsayoTardia (id INT NOT NULL);`nGO`n" $true }
+            }
+            $aplicarHueco = { param($Raiz) Assert-PackageMigrationsNotOlder -PackageRoot $Raiz; Invoke-Migrations -PackageRoot $Raiz }
+            $estadoHueco = { "$(Get-GymDatabaseMigrationNumber -SqlcmdExe $sqlcmdExe -ServerInstance $testInstance -Database $histDb)|$(Invoke-SqlScalar $testInstance $histDb "SELECT CASE WHEN OBJECT_ID(N'dbo.EnsayoTardia') IS NULL THEN 0 ELSE 1 END;")" }
+            $errorHueco = ""; $rechazoHueco = ""; $hueco1 = ""; $hueco2 = ""
+            try {
+                [void](& $instaladorHueco $aplicarHueco $paquetesHueco["sin011"]); $hueco1 = & $estadoHueco
+                [void](& $instaladorHueco $aplicarHueco $paquetesHueco["con011y012"]); $hueco2 = & $estadoHueco
+            } catch { $errorHueco = $_.Exception.Message }
+            try { [void](& $instaladorHueco $aplicarHueco $paquetesHueco["solo011"]) } catch { $rechazoHueco = $_.Exception.Message }
+            Assert-Check "Instalador: la 012 se aplica sin la 011, un paquete posterior con ambas aplica la 011 y uno que solo llega a la 011 se rechaza (#78)" (
+                ($funcionesHueco.Count -eq 2) -and ($hueco1 -eq "12|0") -and ($hueco2 -eq "12|1") -and ($rechazoHueco -match 'paquete es anterior a la base')
+            ) "nivel|011 aplicada: $hueco1 -> $hueco2; error=[$errorHueco]; rechazo=[$rechazoHueco]"
 
             # ---------- 3b. Instalación del paquete y guardrails ----------
             $installRoot = Join-Path $workRoot "instalacion"
@@ -1502,7 +1529,7 @@ GO
             # aceptan un operador sin sesión). Se rechaza antes de respaldar o migrar, conste o no el registro del instalador.
             $migAnterior = Join-Path $workRoot "migraciones-anteriores"
             Copy-Item -LiteralPath (Join-Path $RepoRoot "database\migrations") -Destination $migAnterior -Recurse
-            Remove-Item -LiteralPath (Join-Path $migAnterior "010_referencias_cobro_con_sesion.sql")
+            Get-ChildItem -LiteralPath $migAnterior -Filter "*.sql" | Where-Object { [int]$_.Name.Substring(0, 3) -ge 10 } | Remove-Item
             Copy-Item -LiteralPath (Join-Path $RepoRoot "scripts\fixtures\007_anulacion_titularidad_historica.sql") -Destination (Join-Path $migAnterior "007_anulacion_titularidad.sql") -Force
             $r = Invoke-ChildScript $buildScript @("-RepoRoot", $RepoRoot, "-BinDirectory", $bin2, "-MigrationsDirectory", $migAnterior, "-OutputDirectory", (Join-Path $workRoot "artefactos-anterior"), "-Version", (([string]$manifestV1.versionBase) + "-anterior"), "-Commit", [string]$manifestV1.commit)
             $zipAnterior = @(Get-ChildItem -LiteralPath (Join-Path $workRoot "artefactos-anterior") -Filter "*.zip" -File -ErrorAction SilentlyContinue) | Select-Object -First 1 -ExpandProperty FullName

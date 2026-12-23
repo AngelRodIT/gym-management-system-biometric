@@ -269,6 +269,10 @@ namespace Sistema_Gimnasio
             {
                 texto = "Elige un plan";
             }
+            else if (TienePrecioInvalido(elegido))
+            {
+                texto = "Precio del plan inválido";
+            }
             else if (string.IsNullOrWhiteSpace(medioElegido))
             {
                 texto = "Elige el método de pago";
