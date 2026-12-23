@@ -124,7 +124,7 @@ En la Fase 3 se incorporó tolerancia a desconexión en [FingerprintManager.cs](
 - La aplicación **no se bloquea ni se cierra**.
 - Se atrapa la excepción de hardware de forma segura.
 - Se cancela la captura en curso y se liberan los bitmaps GDI+ pendientes sin fugas de memoria.
-- Para restablecer el lector: simplemente desconecte y vuelva a conectar el cable USB; el sistema reanudará la captura al reabrir la ventana o presionar el botón de inicio del lector.
+- Para restablecer el lector: simplemente desconecte y vuelva a conectar el cable USB; la recepción lo vuelve a buscar sola (a los 2, 4, 8… y después cada 30 segundos) y reanuda la lectura. En un alta o en la huella de un socio, pulse el botón de repetir la captura. Si el lector no estaba conectado al abrir la recepción, ciérrela y vuelva a abrirla.
 
 ---
 
