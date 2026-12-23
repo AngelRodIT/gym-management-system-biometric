@@ -13,7 +13,7 @@ Las restricciones se aplican directamente en `Gym_System.Core` mediante `Autoriz
 | Consultar planes activos para cobro | `VerPlanesActivos` | Sí | Sí |
 | Cobrar plan de membresía (`RegistrarPago`, `RegistrarPagoHistorial`, `PrepararResumenCobro` y consulta/reimpresión de comprobantes internos) | `CobrarPlan` | Sí | Sí |
 | Cobrar visita / ver visitas | `CobrarVisita`, `VerVisitas` | Sí | Sí |
-| Consultar, dar de alta y editar socios | `VerSocios`, `AltaSocio`, `EditarSocio` | Sí | Sí |
+| Consultar, dar de alta y editar socios; registrar o reemplazar la huella de un socio existente (`HuellaMiembro_conexion.Guardar`) | `VerSocios`, `AltaSocio`, `EditarSocio` | Sí | Sí |
 | Operar acceso y registrar excepciones con motivo | `OperarAcceso`, `RegistrarExcepcionAcceso` | Sí | Sí |
 | Eliminar socios (`EliminarUsuario`) | `EliminarSocio` | No | Sí |
 | Ver reportes de ingresos, tablero e historial financiero por socio (`Pagos_conexion`, `ObtenerPagosPorMiembro`) | `VerReportesIngresos` | No | Sí |
@@ -129,7 +129,7 @@ Dado que el sistema opera como aplicación de escritorio WPF (.NET Framework 4.8
 ## 6. Auditoría Atómica y Retención Trimestral (Append-Only)
 
 - **Atomicidad:** Todas las escrituras auditadas (cobros de plan y visita, alta/edición/retiro de planes, alta/edición/eliminación de socios, excepciones de acceso y alta/edición/restablecimiento de operadores) insertan el registro de auditoría dentro de la **misma conexión y transacción SQL** que la operación de negocio. Si falla la auditoría, se revierte toda la operación (cero operaciones confirmadas sin auditoría y cero cobros duplicados por fallo post-commit).
-- **Sin huellas ni PII innecesaria:** `AuditoriaSanitizador` depura fragmentos XML biométricos (`<Fmd>`, `<Fid>`, `<Huella>`), bloques base64 extensos y patrones de credenciales. Las excepciones de acceso no copian texto libre de referencia de socio a `dbo.AuditoriaOperaciones` (solo `Decision` y `SocioId` si existe).
+- **Sin huellas ni PII innecesaria:** `AuditoriaSanitizador` depura fragmentos XML biométricos (`<Fmd>`, `<Fid>`, `<Huella>`), bloques base64 extensos y patrones de credenciales. Las excepciones de acceso no copian texto libre de referencia de socio a `dbo.AuditoriaOperaciones` (solo `Decision` y `SocioId` si existe). Registrar o reemplazar la huella de un socio existente se audita como `SOCIO_REGISTRAR_HUELLA` o `SOCIO_REEMPLAZAR_HUELLA`, solo con el `SocioId`.
 - **Retención trimestral sin borrado ni mutación:** `dbo.AuditoriaOperaciones` no se actualiza ni se elimina nunca. Al revisar un trimestre calendario (`YYYY-Q1` a `YYYY-Q4`), un administrador registra una entrada inmutable en `dbo.AuditoriaArchivoTrimestral` y un evento `AUDITORIA_ARCHIVAR_TRIMESTRE`.
 
 ---

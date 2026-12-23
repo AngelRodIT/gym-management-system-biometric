@@ -6,7 +6,7 @@
              xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
              xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
              mc:Ignorable="d" d:DesignHeight="600" d:DesignWidth="880"
-             FontSize="13" Language="es-MX" UseLayoutRounding="True">
+             FontSize="13" Language="es-MX" UseLayoutRounding="True" PreviewKeyDown="Vista_PreviewKeyDown">
     <UserControl.Resources>
         <!-- Valor de las filas de la ficha: texto a la derecha -->
         <Style x:Key="FichaValor" TargetType="TextBlock">
@@ -21,14 +21,54 @@
             <Setter Property="BorderThickness" Value="0,0,0,1"/>
             <Setter Property="Padding" Value="0,10"/>
         </Style>
+        <!-- Foco de teclado visible en la ficha (los botones compartidos no lo muestran) -->
+        <Style x:Key="FichaFoco">
+            <Setter Property="Control.Template">
+                <Setter.Value>
+                    <ControlTemplate>
+                        <Rectangle Margin="-3" RadiusX="12" RadiusY="12" Stroke="{DynamicResource Ink2}" StrokeThickness="1.5"/>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <!-- Menú «…» de la ficha: misma superficie que los desplegables del tema -->
+        <Style x:Key="FichaMenu" TargetType="ContextMenu">
+            <Setter Property="OverridesDefaultStyle" Value="True"/>
+            <Setter Property="Foreground" Value="{DynamicResource Ink}"/>
+            <Setter Property="FontSize" Value="13"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ContextMenu">
+                        <Border Background="{DynamicResource SheetBg}" BorderBrush="{DynamicResource Line}" BorderThickness="1"
+                                CornerRadius="12" Padding="4">
+                            <StackPanel IsItemsHost="True" KeyboardNavigation.DirectionalNavigation="Cycle"/>
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="FichaMenuItem" TargetType="MenuItem">
+            <Setter Property="OverridesDefaultStyle" Value="True"/>
+            <Setter Property="Foreground" Value="{DynamicResource Ink}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="MenuItem">
+                        <Border x:Name="Fondo" CornerRadius="8" Padding="12,8" Background="Transparent">
+                            <ContentPresenter ContentSource="Header" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsHighlighted" Value="True">
+                                <Setter TargetName="Fondo" Property="Background" Value="{DynamicResource Soft}"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
     </UserControl.Resources>
+    <!-- La ficha se superpone a la tabla: una sola celda, así que abrirla no cambia el ancho de nada -->
     <Grid>
-        <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="*"/>
-            <ColumnDefinition Width="Auto"/>
-        </Grid.ColumnDefinitions>
-
-        <Grid Grid.Column="0" Margin="24,16,24,20">
+        <Grid Margin="24,16,24,20">
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto"/>
                 <RowDefinition Height="Auto"/>
@@ -80,7 +120,7 @@
             <Border Grid.Row="2" Style="{StaticResource GlassCard}" Padding="3">
                 <Grid>
                     <DataGrid x:Name="membersDataGrid" Style="{StaticResource RecordsTable}" RowHeight="58"
-                              SelectionChanged="membersDataGrid_SelectionChanged">
+                              SelectionChanged="membersDataGrid_SelectionChanged" PreviewKeyDown="membersDataGrid_PreviewKeyDown">
                         <DataGrid.Columns>
                             <DataGridTextColumn Header="ID" Binding="{Binding id}" Width="Auto" MinWidth="54"
                                                 ElementStyle="{StaticResource TableText}" SortDirection="Descending"/>
@@ -205,143 +245,168 @@
             </TextBlock>
         </Grid>
 
-        <!-- Ficha lateral del socio seleccionado (su DataContext es la fila DataRowView) -->
-        <Border x:Name="fichaPanel" Grid.Column="1" Width="380" Margin="0,16,20,20" Padding="20,16"
-                Style="{StaticResource FloatPanel}" Visibility="Collapsed">
-            <ScrollViewer VerticalScrollBarVisibility="Auto">
-                <StackPanel>
-                    <Grid>
-                        <TextBlock Style="{StaticResource SectionLabel}" VerticalAlignment="Center">
-                            <Run Text="MIEMBRO · "/><Run Text="{Binding id, Mode=OneWay}"/>
-                        </TextBlock>
-                        <Button x:Name="btnCerrarFicha" Style="{StaticResource GhostAction}" Width="30" Height="30" Padding="0"
-                                HorizontalAlignment="Right" ToolTip="Cerrar ficha" Click="CerrarFicha_Click">
-                            <Icon:PackIconMaterial Kind="Close" Width="12" Height="12"/>
-                        </Button>
-                    </Grid>
+        <!-- Ficha del socio seleccionado, superpuesta a la derecha (su DataContext es la fila DataRowView).
+             Se cierra con la X o Esc; desde la tabla, Enter lleva el foco a la ficha. -->
+        <Border x:Name="fichaPanel" Width="400" HorizontalAlignment="Right" Margin="0,0,10,16" Padding="16,14,6,14"
+                Style="{StaticResource FloatPanel}" Visibility="Collapsed"
+                KeyboardNavigation.TabNavigation="Local" AutomationProperties.Name="Ficha del miembro">
+            <DockPanel>
+                <Grid DockPanel.Dock="Top" Margin="4,0,14,0">
+                    <TextBlock Style="{StaticResource SectionLabel}" VerticalAlignment="Center">
+                        <Run Text="MIEMBRO · "/><Run Text="{Binding id, Mode=OneWay}"/>
+                    </TextBlock>
+                    <Button x:Name="btnCerrarFicha" Style="{StaticResource GhostAction}" Width="30" Height="30" Padding="0"
+                            HorizontalAlignment="Right" ToolTip="Cerrar ficha (Esc)" AutomationProperties.Name="Cerrar ficha"
+                            FocusVisualStyle="{StaticResource FichaFoco}" Click="CerrarFicha_Click">
+                        <Icon:PackIconMaterial Kind="Close" Width="12" Height="12"/>
+                    </Button>
+                </Grid>
 
-                    <DockPanel Margin="0,14,0,0">
-                        <Border Style="{StaticResource Avatar}" Width="56" Height="56" CornerRadius="28" Margin="0,0,14,0">
-                            <TextBlock Text="{Binding Iniciales}" FontWeight="SemiBold" FontSize="18"
-                                       HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                <ScrollViewer x:Name="fichaScroll" VerticalScrollBarVisibility="Auto" Focusable="False" Margin="0,10,0,0">
+                    <StackPanel Margin="4,4,14,4">
+                        <DockPanel>
+                            <Border Style="{StaticResource Avatar}" Width="56" Height="56" CornerRadius="28" Margin="0,0,14,0">
+                                <TextBlock Text="{Binding Iniciales}" FontWeight="SemiBold" FontSize="18"
+                                           HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                            </Border>
+                            <StackPanel VerticalAlignment="Center">
+                                <TextBlock Text="{Binding nombre}" FontSize="19" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                                <Border x:Name="FichaBadge" Style="{StaticResource EstadoBadge}" Margin="0,5,0,0">
+                                    <StackPanel Orientation="Horizontal">
+                                        <Ellipse Width="6" Height="6" Margin="0,1,6,0" VerticalAlignment="Center"
+                                                 Fill="{Binding Foreground, ElementName=FichaStatus}"/>
+                                        <TextBlock x:Name="FichaStatus" Text="{Binding EstadoEtiqueta}" Foreground="{DynamicResource Muted}"
+                                                   FontSize="12" FontWeight="SemiBold"/>
+                                    </StackPanel>
+                                </Border>
+                            </StackPanel>
+                        </DockPanel>
+
+                        <Grid Margin="0,18,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <Button x:Name="btnPagoFicha" Style="{StaticResource PrimaryAction}" HorizontalAlignment="Stretch"
+                                    FocusVisualStyle="{StaticResource FichaFoco}" Click="payButton_Click">
+                                <StackPanel Orientation="Horizontal">
+                                    <Icon:PackIconMaterial Kind="Cash" Width="14" Height="14" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                    <TextBlock Text="Registrar pago"/>
+                                </StackPanel>
+                            </Button>
+                            <Button x:Name="btnEditarFicha" Grid.Column="1" Style="{StaticResource SecondaryAction}" Margin="8,0,0,0"
+                                    FocusVisualStyle="{StaticResource FichaFoco}" Click="editButton_Click">
+                                <StackPanel Orientation="Horizontal">
+                                    <Icon:PackIconMaterial Kind="PencilOutline" Width="14" Height="14" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                    <TextBlock Text="Editar"/>
+                                </StackPanel>
+                            </Button>
+                            <Button x:Name="btnMasFicha" Grid.Column="2" Style="{StaticResource SecondaryAction}" Width="38" Padding="0" Margin="8,0,0,0"
+                                    ToolTip="Más opciones" AutomationProperties.Name="Más opciones"
+                                    FocusVisualStyle="{StaticResource FichaFoco}" Click="btnMasFicha_Click">
+                                <Button.ContextMenu>
+                                    <ContextMenu x:Name="menuFicha" Style="{StaticResource FichaMenu}">
+                                        <MenuItem x:Name="receiptButton" Style="{StaticResource FichaMenuItem}" Click="receiptButton_Click"
+                                                  Header="Historial y comprobantes"/>
+                                    </ContextMenu>
+                                </Button.ContextMenu>
+                                <Icon:PackIconMaterial Kind="DotsHorizontal" Width="16" Height="16"/>
+                            </Button>
+                        </Grid>
+
+                        <!-- Plan y vigencia -->
+                        <Border Style="{StaticResource GlassCard}" Padding="16,14" Margin="0,18,0,0">
+                            <StackPanel>
+                                <DockPanel>
+                                    <TextBlock DockPanel.Dock="Right" Text="{Binding PlanDetalle}" Foreground="{DynamicResource Muted}" VerticalAlignment="Center"/>
+                                    <TextBlock Text="{Binding NombreMembresia, TargetNullValue=Sin membresía}" FontWeight="SemiBold" FontSize="15"
+                                               TextTrimming="CharacterEllipsis"/>
+                                </DockPanel>
+                                <ProgressBar x:Name="FichaBarra" Maximum="1" Value="{Binding Progreso, Mode=OneWay}" Height="7" Margin="0,12,0,0"/>
+                                <Grid Margin="0,10,0,0">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel>
+                                        <TextBlock Text="INICIO" Style="{StaticResource SectionLabel}"/>
+                                        <TextBlock Text="{Binding InicioTexto}" FontWeight="SemiBold"/>
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="1" HorizontalAlignment="Center">
+                                        <TextBlock Text="RESTAN" Style="{StaticResource SectionLabel}" HorizontalAlignment="Center"/>
+                                        <TextBlock x:Name="FichaRestan" Text="{Binding RestanTexto}" FontWeight="SemiBold" HorizontalAlignment="Center"/>
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="2" HorizontalAlignment="Right">
+                                        <TextBlock Text="FIN" Style="{StaticResource SectionLabel}" HorizontalAlignment="Right"/>
+                                        <TextBlock Text="{Binding FinTexto}" FontWeight="SemiBold" HorizontalAlignment="Right"/>
+                                    </StackPanel>
+                                </Grid>
+                                <Border x:Name="FichaAviso" CornerRadius="10" Padding="12,9" Margin="0,12,0,0" Visibility="Collapsed"
+                                        Background="{DynamicResource WarnBg}">
+                                    <TextBlock x:Name="FichaAvisoTexto" Text="{Binding AvisoPago}" TextWrapping="Wrap" FontSize="12"
+                                               Foreground="{DynamicResource Warn}"/>
+                                </Border>
+                            </StackPanel>
                         </Border>
-                        <StackPanel VerticalAlignment="Center">
-                            <TextBlock Text="{Binding nombre}" FontSize="18" FontWeight="SemiBold" TextWrapping="Wrap"/>
-                            <Border x:Name="FichaBadge" Style="{StaticResource EstadoBadge}" Margin="0,5,0,0">
-                                <TextBlock x:Name="FichaStatus" Text="{Binding EstadoEtiqueta}" Foreground="{DynamicResource Muted}"
-                                           FontSize="12" FontWeight="SemiBold"/>
-                            </Border>
-                        </StackPanel>
-                    </DockPanel>
 
-                    <Grid Margin="0,16,0,0">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="Auto"/>
-                        </Grid.ColumnDefinitions>
-                        <Button Style="{StaticResource PrimaryAction}" HorizontalAlignment="Stretch" Click="payButton_Click" Margin="0,0,8,0">
+                        <!-- Datos -->
+                        <Border Style="{StaticResource GlassCard}" Padding="16,4" Margin="0,12,0,0">
+                            <StackPanel>
+                                <Border Style="{StaticResource FichaFila}">
+                                    <DockPanel>
+                                        <Icon:PackIconMaterial Kind="Phone" Width="14" Height="14" Foreground="{DynamicResource Muted}" Margin="0,0,10,0" VerticalAlignment="Center"/>
+                                        <TextBlock Text="Teléfono" Foreground="{DynamicResource Muted}" VerticalAlignment="Center"/>
+                                        <TextBlock Text="{Binding TelefonoTexto}" Style="{StaticResource FichaValor}"/>
+                                    </DockPanel>
+                                </Border>
+                                <Border Style="{StaticResource FichaFila}">
+                                    <DockPanel>
+                                        <Icon:PackIconMaterial Kind="MapMarker" Width="14" Height="14" Foreground="{DynamicResource Muted}" Margin="0,0,10,0" VerticalAlignment="Center"/>
+                                        <TextBlock Text="Dirección" Foreground="{DynamicResource Muted}" VerticalAlignment="Center"/>
+                                        <TextBlock Text="{Binding DireccionTexto}" Style="{StaticResource FichaValor}" ToolTip="{Binding DireccionTexto}"/>
+                                    </DockPanel>
+                                </Border>
+                                <Border Style="{StaticResource FichaFila}">
+                                    <DockPanel>
+                                        <Icon:PackIconMaterial Kind="Account" Width="14" Height="14" Foreground="{DynamicResource Muted}" Margin="0,0,10,0" VerticalAlignment="Center"/>
+                                        <TextBlock Text="Edad" Foreground="{DynamicResource Muted}" VerticalAlignment="Center"/>
+                                        <TextBlock Text="{Binding EdadTexto}" Style="{StaticResource FichaValor}"/>
+                                    </DockPanel>
+                                </Border>
+                                <Border Style="{StaticResource FichaFila}">
+                                    <DockPanel>
+                                        <Icon:PackIconMaterial Kind="Calendar" Width="14" Height="14" Foreground="{DynamicResource Muted}" Margin="0,0,10,0" VerticalAlignment="Center"/>
+                                        <TextBlock Text="Registrado" Foreground="{DynamicResource Muted}" VerticalAlignment="Center"/>
+                                        <TextBlock Text="{Binding RegistroTexto}" Style="{StaticResource FichaValor}"/>
+                                    </DockPanel>
+                                </Border>
+                                <Border Style="{StaticResource FichaFila}" BorderThickness="0" Padding="0,7">
+                                    <DockPanel MinHeight="28">
+                                        <Icon:PackIconMaterial Kind="Fingerprint" Width="14" Height="14" Foreground="{DynamicResource Muted}" Margin="0,0,10,0" VerticalAlignment="Center"/>
+                                        <TextBlock Text="Huella" Foreground="{DynamicResource Muted}" VerticalAlignment="Center"/>
+                                        <!-- Registra o reemplaza la huella de un socio que ya existe (#81) -->
+                                        <Button x:Name="btnHuellaFicha" DockPanel.Dock="Right" Style="{StaticResource SecondaryAction}" Height="28" Padding="10,0"
+                                                Margin="10,0,0,0" FontSize="12" FocusVisualStyle="{StaticResource FichaFoco}" Click="btnHuellaFicha_Click"/>
+                                        <TextBlock x:Name="FichaHuella" Text="{Binding HuellaTexto}" Style="{StaticResource FichaValor}"
+                                                   Foreground="{DynamicResource Ok}" FontWeight="SemiBold"/>
+                                    </DockPanel>
+                                </Border>
+                            </StackPanel>
+                        </Border>
+
+                        <Button x:Name="btnEliminarFicha" Style="{StaticResource GhostAction}" HorizontalAlignment="Stretch" Margin="0,12,0,0"
+                                Foreground="{DynamicResource Bad}" FocusVisualStyle="{StaticResource FichaFoco}"
+                                Click="trashButton_Click" Loaded="trashButton_Loaded">
                             <StackPanel Orientation="Horizontal">
-                                <Icon:PackIconMaterial Kind="Cash" Width="14" Height="14" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                                <TextBlock Text="Registrar pago"/>
+                                <Icon:PackIconMaterial Kind="TrashCanOutline" Width="14" Height="14" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                <TextBlock Text="Eliminar miembro"/>
                             </StackPanel>
                         </Button>
-                        <Button Grid.Column="1" Style="{StaticResource SecondaryAction}" Click="editButton_Click">
-                            <StackPanel Orientation="Horizontal">
-                                <Icon:PackIconMaterial Kind="PencilOutline" Width="14" Height="14" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                                <TextBlock Text="Editar"/>
-                            </StackPanel>
-                        </Button>
-                    </Grid>
-
-                    <!-- Plan y vigencia -->
-                    <Border Style="{StaticResource GlassCard}" Padding="16,14" Margin="0,16,0,0">
-                        <StackPanel>
-                            <DockPanel>
-                                <TextBlock DockPanel.Dock="Right" Text="{Binding PlanDetalle}" Foreground="{DynamicResource Muted}"/>
-                                <TextBlock Text="{Binding NombreMembresia, TargetNullValue=Sin membresía}" FontWeight="SemiBold" FontSize="15"/>
-                            </DockPanel>
-                            <ProgressBar x:Name="FichaBarra" Maximum="1" Value="{Binding Progreso, Mode=OneWay}" Height="5" Margin="0,12,0,0"/>
-                            <Grid Margin="0,10,0,0">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*"/>
-                                    <ColumnDefinition Width="*"/>
-                                    <ColumnDefinition Width="*"/>
-                                </Grid.ColumnDefinitions>
-                                <StackPanel>
-                                    <TextBlock Text="INICIO" Style="{StaticResource SectionLabel}"/>
-                                    <TextBlock Text="{Binding InicioTexto}" FontWeight="SemiBold"/>
-                                </StackPanel>
-                                <StackPanel Grid.Column="1" HorizontalAlignment="Center">
-                                    <TextBlock Text="RESTAN" Style="{StaticResource SectionLabel}" HorizontalAlignment="Center"/>
-                                    <TextBlock Text="{Binding RestanTexto}" FontWeight="SemiBold" HorizontalAlignment="Center"/>
-                                </StackPanel>
-                                <StackPanel Grid.Column="2" HorizontalAlignment="Right">
-                                    <TextBlock Text="FIN" Style="{StaticResource SectionLabel}" HorizontalAlignment="Right"/>
-                                    <TextBlock Text="{Binding FinTexto}" FontWeight="SemiBold" HorizontalAlignment="Right"/>
-                                </StackPanel>
-                            </Grid>
-                            <Border x:Name="FichaAviso" CornerRadius="10" Padding="12,9" Margin="0,12,0,0" Visibility="Collapsed"
-                                    Background="{DynamicResource WarnBg}">
-                                <TextBlock x:Name="FichaAvisoTexto" Text="{Binding AvisoPago}" TextWrapping="Wrap" FontSize="12"
-                                           Foreground="{DynamicResource Warn}"/>
-                            </Border>
-                        </StackPanel>
-                    </Border>
-
-                    <!-- Datos -->
-                    <Border Style="{StaticResource GlassCard}" Padding="16,4" Margin="0,12,0,0">
-                        <StackPanel>
-                            <Border Style="{StaticResource FichaFila}">
-                                <DockPanel>
-                                    <Icon:PackIconMaterial Kind="Phone" Width="14" Height="14" Foreground="{DynamicResource Muted}" Margin="0,0,10,0" VerticalAlignment="Center"/>
-                                    <TextBlock Text="Teléfono" Foreground="{DynamicResource Muted}" VerticalAlignment="Center"/>
-                                    <TextBlock Text="{Binding TelefonoTexto}" Style="{StaticResource FichaValor}"/>
-                                </DockPanel>
-                            </Border>
-                            <Border Style="{StaticResource FichaFila}">
-                                <DockPanel>
-                                    <Icon:PackIconMaterial Kind="MapMarker" Width="14" Height="14" Foreground="{DynamicResource Muted}" Margin="0,0,10,0" VerticalAlignment="Center"/>
-                                    <TextBlock Text="Dirección" Foreground="{DynamicResource Muted}" VerticalAlignment="Center"/>
-                                    <TextBlock Text="{Binding DireccionTexto}" Style="{StaticResource FichaValor}" ToolTip="{Binding DireccionTexto}"/>
-                                </DockPanel>
-                            </Border>
-                            <Border Style="{StaticResource FichaFila}">
-                                <DockPanel>
-                                    <Icon:PackIconMaterial Kind="Account" Width="14" Height="14" Foreground="{DynamicResource Muted}" Margin="0,0,10,0" VerticalAlignment="Center"/>
-                                    <TextBlock Text="Edad" Foreground="{DynamicResource Muted}" VerticalAlignment="Center"/>
-                                    <TextBlock Text="{Binding EdadTexto}" Style="{StaticResource FichaValor}"/>
-                                </DockPanel>
-                            </Border>
-                            <Border Style="{StaticResource FichaFila}">
-                                <DockPanel>
-                                    <Icon:PackIconMaterial Kind="Calendar" Width="14" Height="14" Foreground="{DynamicResource Muted}" Margin="0,0,10,0" VerticalAlignment="Center"/>
-                                    <TextBlock Text="Registrado" Foreground="{DynamicResource Muted}" VerticalAlignment="Center"/>
-                                    <TextBlock Text="{Binding RegistroTexto}" Style="{StaticResource FichaValor}"/>
-                                </DockPanel>
-                            </Border>
-                            <Border Style="{StaticResource FichaFila}" BorderThickness="0">
-                                <DockPanel>
-                                    <Icon:PackIconMaterial Kind="Fingerprint" Width="14" Height="14" Foreground="{DynamicResource Muted}" Margin="0,0,10,0" VerticalAlignment="Center"/>
-                                    <TextBlock Text="Huella" Foreground="{DynamicResource Muted}" VerticalAlignment="Center"/>
-                                    <TextBlock x:Name="FichaHuella" Text="{Binding HuellaTexto}" Style="{StaticResource FichaValor}"
-                                               Foreground="{DynamicResource Ok}" FontWeight="SemiBold"/>
-                                </DockPanel>
-                            </Border>
-                        </StackPanel>
-                    </Border>
-
-                    <Button x:Name="receiptButton" Style="{StaticResource GhostAction}" HorizontalAlignment="Stretch" Margin="0,12,0,0" Click="receiptButton_Click">
-                        <TextBlock Text="Historial y comprobantes"/>
-                    </Button>
-                    <Button x:Name="btnEliminarFicha" Style="{StaticResource GhostAction}" HorizontalAlignment="Stretch" Margin="0,4,0,0"
-                            Foreground="{DynamicResource Bad}" Click="trashButton_Click" Loaded="trashButton_Loaded">
-                        <StackPanel Orientation="Horizontal">
-                            <Icon:PackIconMaterial Kind="TrashCanOutline" Width="14" Height="14" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                            <TextBlock Text="Eliminar miembro"/>
-                        </StackPanel>
-                    </Button>
-                </StackPanel>
-            </ScrollViewer>
+                    </StackPanel>
+                </ScrollViewer>
+            </DockPanel>
         </Border>
     </Grid>
 </UserControl>

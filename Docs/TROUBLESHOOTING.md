@@ -143,7 +143,7 @@ En la Fase 3 se incorporó tolerancia a desconexión en [FingerprintManager.cs](
 #### Causas de Software y Datos
 1. **Mala Calidad del Enrolamiento Original:**
    - Si durante el alta del socio en [frmDBEnrollment.cs](../BiometricApp/BiometricApp/BiometricApp/frmDBEnrollment.cs) el operador aceptó lecturas descentradas o apresuradas, la plantilla FMD consolidada tendrá pocas minucias.
-   - *Solución:* Ingrese a **Miembros** > Seleccione al socio > **Editar Miembro** ([FormEditar.cs](../Sistema_Gimnasio/FormEditar.cs)) y vuelva a enrolar la huella ejecutando con calma las 4 lecturas de confirmación requeridas.
+   - *Solución:* Ingrese a **Miembros** > Seleccione al socio > en la fila **Huella** de su ficha pulse **Reemplazar** ([FormHuella.cs](../Sistema_Gimnasio/FormHuella.cs)), confirme y ejecute con calma las 4 lecturas requeridas. La huella anterior sigue funcionando hasta que se guarda la nueva.
 2. **Socio Identificado pero Acceso Denegado:**
    - La pantalla muestra el nombre del socio pero indica "Acceso Denegado / Membresía Vencida".
    - *Explicación:* El reconocimiento biométrico 1:N fue **100% exitoso**, pero la regla de negocio evaluó que `estado != 'Activo'` o `fechaFin < DateTime.Now`.
