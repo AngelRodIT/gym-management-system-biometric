@@ -12,7 +12,7 @@
     CSV con el catálogo de planes activos: Nombre, Duracion, UnidadDuracion.
 .PARAMETER Existentes
     CSV opcional con los socios que ya están en el sistema: IdOrigen (puede ir vacío), Nombre, Telefono, Plan,
-    FechaInicio y FechaFin (yyyy-MM-dd; vacías si no tiene plan).
+    FechaInicio y FechaFin (yyyy-MM-dd; vacías si no tiene plan). La columna CeldasProtegidas solo la escribe el simulador.
     Para simular una segunda importación, usar el padron-simulado.csv de la primera.
 .PARAMETER FechaCorte
     Día al que corresponde el padrón, en formato yyyy-MM-dd. Por defecto, hoy.
@@ -119,7 +119,8 @@ namespace CargaInicial
 }
 
 # Excel ejecuta como fórmula una celda que empieza por estos caracteres. Se antepone un apóstrofo al escribir
-# y se quita al releer padron-simulado.csv, para que la comparación siga siendo exacta.
+# y se quita al releer solo en las filas que el simulador marcó con CeldasProtegidas = 1: en cualquier otro archivo
+# el apóstrofo es parte del dato.
 $InicioFormula = "[=+\-@\t\r\n\uFF1D\uFF0B\uFF0D\uFF20]"
 
 function Protect-Celda {
@@ -164,7 +165,7 @@ function Split-LineaCsv {
 
 function Read-ArchivoCsv {
     # Los mensajes no repiten el contenido: si falta el encabezado, la primera línea son datos personales.
-    param([string]$Ruta, [string]$Descripcion, [string[]]$Columnas)
+    param([string]$Ruta, [string]$Descripcion, [string[]]$Columnas, [string[]]$Opcionales = @())
 
     if (-not (Test-Path -LiteralPath $Ruta -PathType Leaf)) { throw "${Descripcion}: no se encontró el archivo." }
     $archivo = Get-Item -LiteralPath $Ruta
@@ -184,7 +185,7 @@ function Read-ArchivoCsv {
 
     $posicion = @{}
     for ($i = 0; $i -lt $encabezado.Count; $i++) {
-        $columna = $Columnas | Where-Object { $_ -eq $encabezado[$i] }
+        $columna = @($Columnas) + $Opcionales | Where-Object { $_ -eq $encabezado[$i] }
         if (-not $columna) {
             throw "${Descripcion}: la columna $($i + 1) no está en la plantilla. Solo se admiten: $($Columnas -join ', ')."
         }
@@ -199,16 +200,16 @@ function Read-ArchivoCsv {
         if ([string]::IsNullOrWhiteSpace($lineas[$n])) { continue }
         $campos = Split-LineaCsv $lineas[$n] $separador
         $fila = [ordered]@{ Linea = $n + 1; ErrorFormato = $null }
-        foreach ($c in $Columnas) { $fila[$c] = "" }
+        foreach ($c in @($Columnas) + $Opcionales) { $fila[$c] = "" }
         if ($null -eq $campos) {
             # Las líneas siguientes podrían ser parte de esta celda: evaluarlas crearía socios que no existen.
             throw "${Descripcion}: la línea $($n + 1) tiene comillas mal cerradas o un salto de línea dentro de una celda. Corregirla antes de simular."
         } elseif (($campos -join "").Length -eq 0) {
             continue
-        } elseif ($campos.Count -ne $Columnas.Count) {
+        } elseif ($campos.Count -ne $encabezado.Count) {
             $fila.ErrorFormato = "Número de columnas distinto al del encabezado"
         } else {
-            foreach ($c in $Columnas) { $fila[$c] = $campos[$posicion[$c]] }
+            foreach ($c in $posicion.Keys) { $fila[$c] = $campos[$posicion[$c]] }
         }
         $filas.Add([pscustomobject]$fila)
     }
@@ -269,7 +270,7 @@ function Invoke-Simulacion {
     $filasPlanes = Read-ArchivoCsv $Planes "Planes" @("Nombre", "Duracion", "UnidadDuracion")
     $previos = @()
     if (-not [string]::IsNullOrWhiteSpace($Existentes)) {
-        $previos = Read-ArchivoCsv $Existentes "Existentes" @("IdOrigen", "Nombre", "Telefono", "Plan", "FechaInicio", "FechaFin")
+        $previos = Read-ArchivoCsv $Existentes "Existentes" @("IdOrigen", "Nombre", "Telefono", "Plan", "FechaInicio", "FechaFin") @("CeldasProtegidas")
     }
 
     $catalogo = @{}
@@ -287,7 +288,11 @@ function Invoke-Simulacion {
     $previosPorPersona = @{}
     $previosPorNombre = @{}
     foreach ($p in $previos) {
-        foreach ($c in @("IdOrigen", "Nombre", "Telefono", "Plan")) { $p.$c = Unprotect-Celda $p.$c }
+        if ($p.CeldasProtegidas -eq "1") {
+            foreach ($c in @("IdOrigen", "Nombre", "Telefono", "Plan")) { $p.$c = Unprotect-Celda $p.$c }
+        } elseif ($p.CeldasProtegidas) {
+            throw "Existentes: la columna CeldasProtegidas de la línea $($p.Linea) solo admite 1 o vacío."
+        }
         if ($p.ErrorFormato -or [string]::IsNullOrWhiteSpace($p.Nombre)) { throw "Existentes: la línea $($p.Linea) no es válida." }
         foreach ($c in @("FechaInicio", "FechaFin")) {
             if ($p.$c -and $null -eq (Read-Fecha $p.$c "yyyy-MM-dd")) { throw "Existentes: la columna $c de la línea $($p.Linea) no cumple el formato yyyy-MM-dd." }
@@ -487,7 +492,8 @@ function Invoke-Simulacion {
     if ($rutaDetalle) {
         Write-ArchivoCsv $rutaDetalle @("Linea", "Estado", "Vigencia", "LineaPlan", "DiasRestantes", "Motivos", "Avisos") $resultados
         $simulado = @($previos) + @($porEstado["Aceptada"] | ForEach-Object { $_.Fila })
-        Write-ArchivoCsv $rutaSimulado @("IdOrigen", "Nombre", "Telefono", "Plan", "FechaInicio", "FechaFin") $simulado
+        foreach ($s in $simulado) { $s | Add-Member -NotePropertyName CeldasProtegidas -NotePropertyValue "1" -Force }
+        Write-ArchivoCsv $rutaSimulado @("IdOrigen", "Nombre", "Telefono", "Plan", "FechaInicio", "FechaFin", "CeldasProtegidas") $simulado
         Write-Host "`nResultados guardados. padron-simulado.csv contiene datos personales: borrarlo al terminar."
     }
 

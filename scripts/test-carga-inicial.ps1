@@ -157,6 +157,24 @@ try {
     Assert-Check "Fórmulas neutralizadas" ($x.Totales.Aceptadas -eq 5 -and $peligrosas.Count -eq 0 -and $celdas -contains "'=1+1" -and $celdas -contains "'+525550000001") "Ninguna celda de los dos archivos empieza por un carácter de fórmula"
     $y = Invoke-Simulador $formulas @{ Planes = $planesRaros; Existentes = (Join-Path $x.Salida "padron-simulado.csv") }
     Assert-Check "Ida y vuelta de celdas neutralizadas" ($y.Codigo -eq 0 -and $y.Totales.YaCargadas -eq 5) "La segunda importación reconoce a los 5"
+    Assert-Check "Celdas protegidas estables" ((Get-Content -LiteralPath (Join-Path $x.Salida "padron-simulado.csv") -Raw -Encoding UTF8) -ceq (Get-Content -LiteralPath (Join-Path $y.Salida "padron-simulado.csv") -Raw -Encoding UTF8)) "Releer y volver a escribir no añade apóstrofos"
+
+    # Existentes de otro origen: el apóstrofo es parte del dato.
+    $planesMas = New-Archivo @("Nombre,Duracion,UnidadDuracion", "+Plus Mensual,1,Meses")
+    $padronMas = New-Archivo @($encabezado, "A1,Socio Ficticio Uno,5550000001,Calle Inventada 1,30,+Plus Mensual,2026-01-01,2026-02-01")
+    $casos = @(
+        @("Apóstrofo externo", @($encabezadoExistentes, "A1,Socio Ficticio Uno,5550000001,'+Plus Mensual,2026-01-01,2026-02-01"), 1, "Con diferencias"),
+        @("Apóstrofo externo, marca vacía", @("$encabezadoExistentes,CeldasProtegidas", "A1,Socio Ficticio Uno,5550000001,'+Plus Mensual,2026-01-01,2026-02-01,"), 1, "Con diferencias"),
+        @("Apóstrofo del simulador", @("$encabezadoExistentes,CeldasProtegidas", "A1,Socio Ficticio Uno,5550000001,'+Plus Mensual,2026-01-01,2026-02-01,1"), 0, "Ya cargada"),
+        @("Externo sin apóstrofo", @($encabezadoExistentes, "A1,Socio Ficticio Uno,5550000001,+Plus Mensual,2026-01-01,2026-02-01"), 0, "Ya cargada")
+    )
+    foreach ($caso in $casos) {
+        $z = Invoke-Simulador $padronMas @{ Planes = $planesMas; Existentes = (New-Archivo $caso[1]) }
+        Assert-Check $caso[0] ($z.Codigo -eq $caso[2] -and (Get-Fila $z 2).Estado -eq $caso[3]) "Código $($z.Codigo), $((Get-Fila $z 2).Estado)"
+    }
+    $z = Invoke-Simulador $padronMas @{ Planes = $planesMas; Existentes = (New-Archivo @("$encabezadoExistentes,CeldasProtegidas", "A1,Socio Ficticio Uno,5550000001,,,,x")) }
+    Assert-Check "Marca no válida" ($z.Codigo -eq 2 -and $z.Texto -match "CeldasProtegidas de la línea 2") "Se rechaza"
+
     $texto = $x.Texto + (Get-Content -LiteralPath (Join-Path $x.Salida "detalle.csv") -Raw -Encoding UTF8)
     Assert-Check "Sin valores libres" ($texto -notmatch "Juan|Inventad|555|PLAN\(") "Ni el nombre del plan ni el IdOrigen llegan a la pantalla o a detalle.csv"
     Assert-Check "Plan por línea" ((Get-Fila $x 5).LineaPlan -eq "3" -and $x.Texto -match "Plan de la línea 3") "Se identifica por su línea en el catálogo"
@@ -210,7 +228,7 @@ try {
     }
     $x = Invoke-Simulador (Join-Path $fixtures "plantilla.csv")
     $cabeceras = foreach ($n in @("detalle.csv", "padron-simulado.csv")) { @(Get-Content -LiteralPath (Join-Path $x.Salida $n) -Encoding UTF8)[0] -replace '"', "" }
-    Assert-Check "Plantilla vacía" ($x.Codigo -eq 0 -and $x.Totales.Leidas -eq 0 -and $cabeceras[0] -ceq "Linea,Estado,Vigencia,LineaPlan,DiasRestantes,Motivos,Avisos" -and $cabeceras[1] -ceq $encabezadoExistentes) "Los dos archivos conservan el encabezado"
+    Assert-Check "Plantilla vacía" ($x.Codigo -eq 0 -and $x.Totales.Leidas -eq 0 -and $cabeceras[0] -ceq "Linea,Estado,Vigencia,LineaPlan,DiasRestantes,Motivos,Avisos" -and $cabeceras[1] -ceq "$encabezadoExistentes,CeldasProtegidas") "Los dos archivos conservan el encabezado"
 
     # Carpeta que simula un repositorio, sin tocar el real.
     $repoFalso = Join-Path $temporal "repo"

@@ -73,12 +73,13 @@ El nombre se compara sin acentos, mayúsculas ni espacios repetidos, y el teléf
 
 **Opciones**
 
+- `-FechaCorte`: día al que corresponde el padrón, en `yyyy-MM-dd` y entre los años 2000 y 2100. Por defecto, hoy. Fuera de ese rango, el código es 2.
 - `-Existentes`: CSV con `IdOrigen`, `Nombre`, `Telefono`, `Plan`, `FechaInicio` y `FechaFin` (`yyyy-MM-dd`) de los socios que ya están en el sistema. Sin él, el simulador no puede detectarlos. Un socio dado de alta a mano lleva `IdOrigen` vacío.
 - `-TotalEsperado` y `-VigentesEsperados`: los conteos hechos a mano sobre el padrón. Si no cuadran, el código es 1. Se comparan con las filas aceptadas y las ya cargadas con la misma vigencia.
 - `-DirectorioSalida`: carpeta vacía y fuera de Git, también si se llega por un enlace, para `detalle.csv` y `padron-simulado.csv`. El segundo contiene nombres, teléfonos y vigencias, y sirve como `-Existentes` para simular la segunda importación.
 - `-FormatoFecha dd/MM/yyyy`: para archivos guardados con ese formato.
 
-La pantalla y `detalle.csv` identifican las filas y los planes por su número de línea y no copian ningún valor de los archivos de entrada. En `padron-simulado.csv`, un texto que Excel tomaría por fórmula (por ejemplo, un teléfono que empieza por `+`) lleva un apóstrofo delante; el simulador lo quita al releerlo.
+La pantalla y `detalle.csv` identifican las filas y los planes por su número de línea y no copian ningún valor de los archivos de entrada. En `padron-simulado.csv`, un texto que Excel tomaría por fórmula (por ejemplo, un teléfono que empieza por `+`) lleva un apóstrofo delante. El simulador solo lo quita al releer filas con `CeldasProtegidas` en 1, columna que añade él mismo. En un CSV de otro origen no hay que incluirla: ahí el apóstrofo se compara como parte del dato.
 
 Una celda con salto de línea o con comillas mal cerradas detiene la simulación e indica la línea que hay que corregir. El simulador no va en el paquete de instalación. Con datos reales debe usarse solo en el equipo del gimnasio y después de resolver D12.
 
