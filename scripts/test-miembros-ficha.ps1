@@ -433,8 +433,12 @@ public sealed class PruebaFicha : MarshalByRefObject
         Comprobar("Modo acceso con 480 de alto: cabecera, lector, decisión y acciones dentro del área visible", fuera.Count == 0 && bajo.ActualHeight <= 480, "alto=" + N(bajo.ActualHeight) + ", fuera: " + string.Join(", ", fuera));
 
         fuera.Clear();
+        // El lector es una ventana nativa: si siguiera visible, taparía los formularios aunque WPF los dé por visibles.
+        IntPtr ventanaLector = Campo<System.Windows.Forms.Integration.WindowsFormsHost>(bajo, "winFormsHost").Child.Handle;
+        bool lectorAntes = IsWindowVisible(ventanaLector);
         Pulsar(opciones);
         Bombear();
+        bool lectorOculto = lectorAntes && !IsWindowVisible(ventanaLector);
         string[,] formularios =
         {
             { "txtManualSocioId", "txtManualMotivo", "btnRegistrarManual", "entrada-manual" },
@@ -454,9 +458,9 @@ public sealed class PruebaFicha : MarshalByRefObject
         }
         Pulsar(opciones);
         Bombear();
-        bool vuelve = Dentro(Campo<Border>(bajo, "tarjetaLector"), bajo) && !Campo<ScrollViewer>(bajo, "scrollFormularios").IsVisible;
+        bool vuelve = Dentro(Campo<Border>(bajo, "tarjetaLector"), bajo) && IsWindowVisible(ventanaLector) && !Campo<ScrollViewer>(bajo, "scrollFormularios").IsVisible;
         Comprobar("Modo acceso con 480 de alto: «Más opciones» abre entrada manual, contingencia y excepción con sus campos y su botón dentro del área visible",
-            fuera.Count == 0 && vuelve, "vuelve al lector=" + vuelve + ", fuera: " + string.Join(", ", fuera));
+            fuera.Count == 0 && lectorOculto && vuelve, "lector oculto=" + lectorOculto + ", vuelve al lector=" + vuelve + ", fuera: " + string.Join(", ", fuera));
         bajo.Hide();
     }
 
@@ -580,7 +584,7 @@ public sealed class PruebaFicha : MarshalByRefObject
         vista.Render(raiz);
         System.Windows.Forms.Integration.WindowsFormsHost lector = Descendientes<System.Windows.Forms.Integration.WindowsFormsHost>(raiz).FirstOrDefault();
         BitmapSource imagen = vista;
-        if (lector != null && lector.Child != null && lector.Child.Width > 0 && lector.Child.Height > 0)
+        if (lector != null && lector.IsVisible && lector.Child != null && lector.Child.Width > 0 && lector.Child.Height > 0)
         {
             Rect zona = lector.TransformToAncestor(raiz).TransformBounds(new Rect(lector.RenderSize));
             Anotar("Control del lector " + lector.Child.Size + ": " + string.Join("; ", lector.Child.Controls.Cast<System.Windows.Forms.Control>().Select(c => c.Name + " " + c.Bounds)));
