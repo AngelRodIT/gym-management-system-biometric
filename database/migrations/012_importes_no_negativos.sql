@@ -1,11 +1,11 @@
 ﻿/*
 ================================================================================
- Gym System - Migración 011: Importes no negativos en planes, cobros y visitas (#78)
- Archivo: database/migrations/011_importes_no_negativos.sql
+ Gym System - Migración 012: Importes no negativos en planes, cobros y visitas (#78)
+ Archivo: database/migrations/012_importes_no_negativos.sql
  Motor: Microsoft SQL Server 2019+ / 2022 / SQL Server Express
 
- USO VÍA SQLCMD (tras 001 a 010):
-   sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i database/migrations/011_importes_no_negativos.sql
+ USO VÍA SQLCMD (tras 001 a 010; no depende de la 011 y puede aplicarse antes o después de ella):
+   sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i database/migrations/012_importes_no_negativos.sql
 
  PROPÓSITO:
  - Rechaza en el servidor (error 547) cualquier alta o cambio con importe negativo en dbo.Membresias.precio,
@@ -81,7 +81,7 @@ BEGIN TRY
 
     COMMIT TRANSACTION;
 
-    PRINT N'OK: Migración 011 aplicada correctamente en [' + @DbName + N'] (importes no negativos).';
+    PRINT N'OK: Migración 012 aplicada correctamente en [' + @DbName + N'] (importes no negativos).';
 END TRY
 BEGIN CATCH
     IF @@TRANCOUNT > 0

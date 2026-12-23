@@ -57,7 +57,7 @@ CREATE TABLE dbo.Membresias
     CONSTRAINT CK_Membresias_Activa_FechaRetiro
         CHECK (activa = 0 OR fechaRetiro IS NULL),
 
-    -- Importes (migración 011): 0 es una cortesía; un importe negativo no es válido.
+    -- Importes (migración 012): 0 es una cortesía; un importe negativo no es válido.
     CONSTRAINT CK_Membresias_Precio_NoNegativo
         CHECK (precio >= 0)
 );

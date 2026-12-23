@@ -272,7 +272,7 @@ namespace Sistema_Gimnasio
                 return;
             }
 
-            // Plan anterior a la migración 011 con precio negativo: no se cobra hasta corregirlo (#78).
+            // Plan anterior a la migración 012 con precio negativo: no se cobra hasta corregirlo (#78).
             if (TienePrecioInvalido(seleccionada))
             {
                 _mostrarMensaje(

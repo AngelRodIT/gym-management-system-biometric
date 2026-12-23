@@ -167,7 +167,7 @@ try {
     $mig008Path = Join-Path $RepoRoot "database\migrations\008_sesiones_autorizacion_transaccional.sql"
     $mig007HistPath = Join-Path $RepoRoot "scripts\fixtures\007_anulacion_titularidad_historica.sql"
     $mig010Path = Join-Path $RepoRoot "database\migrations\010_referencias_cobro_con_sesion.sql"
-    $mig011Path = Join-Path $RepoRoot "database\migrations\011_importes_no_negativos.sql"
+    $mig012Path = Join-Path $RepoRoot "database\migrations\012_importes_no_negativos.sql"
     $leastPrivPath = Join-Path $RepoRoot "scripts\Configure-SqlLeastPrivilege.sql"
     $miembrosConnPath = Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core\Miembros_Conexion.cs"
     $pagoButXamlPath = Join-Path $RepoRoot "Sistema_Gimnasio\PagoButWindow.xaml"
@@ -190,7 +190,7 @@ try {
         @{ Label = "database/migrations/005_comprobantes.sql"; Path = $mig005Path },
         @{ Label = "database/migrations/007_anulacion_titularidad.sql"; Path = $mig007Path },
         @{ Label = "database/migrations/010_referencias_cobro_con_sesion.sql"; Path = $mig010Path },
-        @{ Label = "database/migrations/011_importes_no_negativos.sql"; Path = $mig011Path },
+        @{ Label = "database/migrations/012_importes_no_negativos.sql"; Path = $mig012Path },
         @{ Label = "database/SistemaGimnasio.sql"; Path = $schemaPath },
         @{ Label = "scripts/Configure-SqlLeastPrivilege.sql"; Path = $leastPrivPath },
         @{ Label = "Gym_System.Core/Miembros_Conexion.cs"; Path = $miembrosConnPath },
@@ -232,7 +232,7 @@ try {
     $mig008Text = Get-Content -LiteralPath $mig008Path -Raw -Encoding UTF8
     $mig007HistText = Get-Content -LiteralPath $mig007HistPath -Raw -Encoding UTF8
     $mig010Text = Get-Content -LiteralPath $mig010Path -Raw -Encoding UTF8
-    $mig011Text = Get-Content -LiteralPath $mig011Path -Raw -Encoding UTF8
+    $mig012Text = Get-Content -LiteralPath $mig012Path -Raw -Encoding UTF8
     $leastPrivText = Get-Content -LiteralPath $leastPrivPath -Raw -Encoding UTF8
     $miembrosConnText = Get-Content -LiteralPath $miembrosConnPath -Raw -Encoding UTF8
     $autorizacionText = Get-Content -LiteralPath (Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core\Seguridad\Autorizacion.cs") -Raw -Encoding UTF8
@@ -3735,7 +3735,7 @@ SELECT (SELECT l + N'~' FROM (
                     $difDdl = @(Compare-Object -ReferenceObject $antesHist -DifferenceObject @(Get-HuellaEsquema $cleanConn $huellaEsquemaSql))
                     Assert-Check "SQL (#69): el trigger de base rechaza cualquier Emitir/Anular sin sesión y admite versiones nuevas con token y procedimientos ajenos" (($ddlRechazados -eq 3) -and $ddlAdmitido -and ($difDdl.Count -eq 0)) "rechazados=$ddlRechazados/3; admitidos=$ddlAdmitido; diferencias=$($difDdl.Count)"
 
-                    # #78: importes no negativos. Las altas se prueban con las restricciones de SistemaGimnasio.sql y con las de la 011
+                    # #78: importes no negativos. Las altas se prueban con las restricciones de SistemaGimnasio.sql y con las de la 012
                     # creadas sobre una base que ya tenía negativos (se conservan y no estorban a retirar el plan ni a dar de baja al socio).
                     $ckImportes = "N'CK_Membresias_Precio_NoNegativo', N'CK_Pagos_Monto_NoNegativo', N'CK_Pagos_PrecioPlanHistorico_NoNegativo', N'CK_Visitas_Precio_NoNegativo'"
                     $estadoCkSql = "SELECT CONCAT(COUNT(*), N'|', SUM(CAST(is_disabled AS INT)), N'|', SUM(CAST(is_not_trusted AS INT))) FROM sys.check_constraints WHERE name IN ($ckImportes);"
@@ -3780,15 +3780,15 @@ SELECT @Socio;
                     $datos78Sql = "SELECT CONCAT((SELECT CONCAT(COUNT(*), N'/', SUM(precio)) FROM dbo.Membresias), N'|', (SELECT CONCAT(COUNT(*), N'/', SUM(Monto), N'/', SUM(PrecioPlanHistorico)) FROM dbo.Pagos), N'|', (SELECT CONCAT(COUNT(*), N'/', SUM(precio)) FROM dbo.Visitas));"
                     $negativos78Sql = "SELECT CONCAT((SELECT COUNT(*) FROM dbo.Membresias WHERE precio = -50), N'|', (SELECT COUNT(*) FROM dbo.Pagos WHERE Monto = -50 AND PrecioPlanHistorico = -50), N'|', (SELECT COUNT(*) FROM dbo.Visitas WHERE precio = -20));"
                     $datosAntes78 = [string](Invoke-SqlScalar -Connection $cleanConn -Sql $datos78Sql)
-                    Invoke-SqlBatches -Connection $cleanConn -SqlScript $mig011Text
+                    Invoke-SqlBatches -Connection $cleanConn -SqlScript $mig012Text
                     $ckPrevios = [string](Invoke-SqlScalar -Connection $cleanConn -Sql $estadoCkSql)
                     [void](Invoke-SqlScalar -Connection $cleanConn -Sql "ALTER TABLE dbo.Pagos NOCHECK CONSTRAINT CK_Pagos_Monto_NoNegativo;")
-                    Invoke-SqlBatches -Connection $cleanConn -SqlScript $mig011Text
+                    Invoke-SqlBatches -Connection $cleanConn -SqlScript $mig012Text
                     $ckReejecutada = [string](Invoke-SqlScalar -Connection $cleanConn -Sql $estadoCkSql)
                     $datosDespues78 = [string](Invoke-SqlScalar -Connection $cleanConn -Sql $datos78Sql)
                     $negativos78 = [string](Invoke-SqlScalar -Connection $cleanConn -Sql $negativos78Sql)
                     $altasMigrada = [int](Invoke-SqlScalar -Connection $cleanConn -Sql $altasImporteSql)
-                    Assert-Check "SQL (#78): la 011 (dos ejecuciones) conserva los importes negativos anteriores, reactiva una restricción deshabilitada y rechaza los nuevos" (
+                    Assert-Check "SQL (#78): la 012 (dos ejecuciones) conserva los importes negativos anteriores, reactiva una restricción deshabilitada y rechaza los nuevos" (
                         ($ckPrevios -eq '4|0|4') -and ($ckReejecutada -eq '4|0|4') -and ($negativos78 -eq '1|1|1') -and ($datosDespues78 -ceq $datosAntes78) -and ($altasMigrada -eq 6)
                     ) "restricciones=$ckPrevios -> $ckReejecutada; datos $datosAntes78 -> $datosDespues78; negativos conservados=$negativos78; comprobaciones=$altasMigrada/6"
 
@@ -3802,7 +3802,7 @@ UPDATE dbo.Membresias SET precio = 50 WHERE nombre = N'Previo 78';
 SELECT CONCAT((SELECT COUNT(*) FROM dbo.Pagos WHERE Monto = -50 AND IdMiembro IS NULL), N'|', (SELECT COUNT(*) FROM dbo.Membresias WHERE nombre = N'Previo 78' AND activa = 0 AND precio = 50));
 "@)
                     } catch { $gestion78 = $_.Exception.Message }
-                    Assert-Check "SQL (#78): con la 011, un plan negativo anterior se puede retirar y corregir, y su socio darse de baja sin perder el pago" ($gestion78 -eq '1|1') "resultado: $gestion78"
+                    Assert-Check "SQL (#78): con la 012, un plan negativo anterior se puede retirar y corregir, y su socio darse de baja sin perder el pago" ($gestion78 -eq '1|1') "resultado: $gestion78"
 
                     # #69 (a): la función canónica no depende del nivel de compatibilidad (TRANSLATE exigía SQL Server 2017 en adelante).
                     [void](Invoke-SqlScalar -Connection $cleanConn -Sql "ALTER DATABASE [$cleanDbName] SET COMPATIBILITY_LEVEL = 120;")
@@ -4357,8 +4357,8 @@ INSERT INTO dbo.Pagos (IdMembresia, Fecha, Monto) VALUES
                     Invoke-SqlBatches -Connection $adminConn -SqlScript $mig008Text
                     Invoke-SqlBatches -Connection $adminConn -SqlScript $mig010Text
                     Invoke-SqlBatches -Connection $adminConn -SqlScript $mig010Text
-                    Invoke-SqlBatches -Connection $adminConn -SqlScript $mig011Text
-                    Invoke-SqlBatches -Connection $adminConn -SqlScript $mig011Text
+                    Invoke-SqlBatches -Connection $adminConn -SqlScript $mig012Text
+                    Invoke-SqlBatches -Connection $adminConn -SqlScript $mig012Text
 
                     $migOk = ([int](Invoke-SqlScalar -Connection $adminConn -Sql @"
 SELECT CASE WHEN (SELECT COUNT(*) FROM dbo.Pagos) = 2
