@@ -67,12 +67,29 @@ namespace Gym_System.Core
             return limpia;
         }
 
+        /// <summary>Importe de un cargo NUEVO: dentro de DECIMAL(10,2) y no negativo (#78).</summary>
         public static void ValidarMonto(decimal monto)
         {
-            if (monto < MontoMinimo || monto > MontoMaximo)
+            ValidarFormatoMonto(monto);
+
+            if (monto < MontoMinimo)
             {
                 throw new ArgumentException(
-                    "El importe del cobro no puede ser negativo ni superar 99999999.99 (DECIMAL(10,2)). Usa 0.00 para una cortesía.",
+                    "El importe del cobro no puede ser negativo. Usa 0.00 para una cortesía.",
+                    nameof(monto));
+            }
+        }
+
+        /// <summary>
+        /// Solo el formato DECIMAL(10,2). Una solicitud puede ser el reintento de un pago negativo anterior a la migración 012, que
+        /// debe recuperarse por su referencia; el signo se comprueba con <see cref="ValidarMonto"/> al crear un cargo nuevo.
+        /// </summary>
+        internal static void ValidarFormatoMonto(decimal monto)
+        {
+            if (monto < -MontoMaximo || monto > MontoMaximo)
+            {
+                throw new ArgumentException(
+                    "El importe del cobro está fuera del rango permitido para DECIMAL(10,2) (máximo 99999999.99).",
                     nameof(monto));
             }
 
@@ -527,7 +544,7 @@ namespace Gym_System.Core
                 throw new ArgumentException("El nombre del plan mostrado es obligatorio.", nameof(nombrePlan));
             }
 
-            CobroReferencia.ValidarMonto(precioPlan);
+            CobroReferencia.ValidarFormatoMonto(precioPlan);
 
             if (duracionPlan <= 0)
             {
@@ -1099,7 +1116,7 @@ namespace Gym_System.Core
 
             if (monto.HasValue)
             {
-                CobroReferencia.ValidarMonto(monto.Value);
+                CobroReferencia.ValidarFormatoMonto(monto.Value);
             }
 
             string medioPagoNormalizado = null;
@@ -4550,6 +4567,7 @@ namespace Gym_System.Core
                         string nombrePlanHistorico = string.IsNullOrWhiteSpace(nombreMembresia) ? "Plan #" + solicitud.IdMembresia : nombreMembresia.Trim();
                         string unidadDuracionHistorico = string.IsNullOrWhiteSpace(unidadDuracion) ? "Meses" : unidadDuracion.Trim();
                         decimal montoFinal = solicitud.Monto.Value;
+                        CobroReferencia.ValidarMonto(montoFinal);
                         CobroReferencia.ValidarMonto(precioMembresia);
 
                         long idPago = 0L;

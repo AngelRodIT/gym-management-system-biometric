@@ -3214,6 +3214,64 @@ namespace Gym_System.Tests
                                 throw new Exception("SQL no refleja cero cobros del plan negativo y dos cortesías.");
                         }
                     });
+
+                    // SQL 29 (#78): un pago negativo confirmado antes de la 012 se recupera por su referencia; uno nuevo nunca se inserta
+                    Ejecutar(resultados, "SQL (#78): el reintento de un pago negativo anterior lo recupera por todas las vías, anularlo devuelve su comprobante y un negativo nuevo no se inserta", () =>
+                    {
+                        long idSocioPrevio = crearSocio("Socio Pago Previo");
+                        DateTime fechaP = new DateTime(2026, 7, 1, 10, 0, 0);
+                        const string refPrevia = "ref-negativo-previo";
+                        long idPagoPrevio;
+                        Func<long> pagosSocio = () =>
+                        {
+                            using (SqlConnection conn = new SqlConnection(adminConnectionString))
+                            {
+                                conn.Open();
+                                return EjecutarEscalarLong(conn, "SELECT COUNT_BIG(*) FROM dbo.Pagos WHERE IdMiembro = @S;", new SqlParameter("@S", idSocioPrevio));
+                            }
+                        };
+                        using (SqlConnection conn = new SqlConnection(adminConnectionString))
+                        {
+                            conn.Open();
+                            EjecutarEscalarObj(conn, "ALTER TABLE dbo.Pagos NOCHECK CONSTRAINT CK_Pagos_Monto_NoNegativo, CK_Pagos_PrecioPlanHistorico_NoNegativo;");
+                            idPagoPrevio = EjecutarEscalarLong(conn, @"
+                                INSERT INTO dbo.Pagos (IdMembresia, IdMiembro, Fecha, Monto, ReferenciaOperacion, NombreSocioHistorico, NombrePlanHistorico, PrecioPlanHistorico, DuracionPlanHistorico, UnidadDuracionHistorico, MedioPago, OperadorId, OperadorUsuario)
+                                OUTPUT INSERTED.id
+                                VALUES (@P, @S, @F, -10, @R, N'Socio Pago Previo', N'Plan Quincenal Comp', -10, 15, N'Días', N'Efectivo', @O, N'recep.sql.comp');",
+                                new SqlParameter("@P", idPlanQuincenal), new SqlParameter("@S", idSocioPrevio), new SqlParameter("@F", fechaP),
+                                new SqlParameter("@R", refPrevia), new SqlParameter("@O", recepcionOperadorId));
+                            EjecutarEscalarObj(conn, "ALTER TABLE dbo.Pagos CHECK CONSTRAINT CK_Pagos_Monto_NoNegativo, CK_Pagos_PrecioPlanHistorico_NoNegativo;");
+                        }
+
+                        InstantaneaPlanMostrado mostrado = new InstantaneaPlanMostrado("Plan Quincenal Comp", -10m, 15, "Días");
+                        Action<string, ResultadoRegistroPago> exigirRecuperado = (via, r) =>
+                        {
+                            if (r == null || !r.Exitoso || !r.FueReintentoIdempotente || r.IdPago != idPagoPrevio || pagosSocio() != 1)
+                                throw new Exception(via + " no recuperó el pago anterior.");
+                        };
+                        miembrosRuntime.RegistrarPago(idSocioPrevio, idPlanQuincenal, fechaP, -10m, refPrevia, "Efectivo", mostrado);
+                        exigirRecuperado("RegistrarPago", miembrosRuntime.UltimoResultadoPago);
+                        exigirRecuperado("RegistrarPagoIdempotente", miembrosRuntime.RegistrarPagoIdempotente(
+                            new SolicitudCobro(idSocioPrevio, idPlanQuincenal, refPrevia, fechaP, -10m, "Efectivo", mostrado)));
+                        miembrosRuntime.RegistrarPagoHistorial(idPlanQuincenal, fechaP, -10m, idSocioPrevio, refPrevia, "Efectivo");
+                        exigirRecuperado("RegistrarPagoHistorial", miembrosRuntime.UltimoResultadoPago);
+                        AssertLanza<ConflictoReferenciaOperacionException>(() =>
+                            miembrosRuntime.RegistrarPagoHistorial(idPlanQuincenal, fechaP, -11m, idSocioPrevio, refPrevia, "Efectivo"));
+
+                        ResultadoAnulacionReferencia anulacion = miembrosRuntime.AnularReferenciaPendiente(idSocioPrevio, refPrevia, "Pago previo negativo");
+                        if (anulacion.Estado != EstadoAnulacionReferencia.YaRegistrado || anulacion.Comprobante == null ||
+                            anulacion.Comprobante.IdPago != idPagoPrevio || anulacion.Comprobante.Monto != -10m)
+                            throw new Exception("Anular la referencia ya pagada no devolvió YaRegistrado con su comprobante (Estado=" + anulacion.Estado + ").");
+
+                        // ArgumentException (Core), no SqlException: el negativo nuevo no llega a la restricción de SQL.
+                        AssertLanza<ArgumentException>(() => miembrosRuntime.RegistrarPago(idSocioPrevio, idPlanQuincenal, fechaP, -0.01m, CobroReferencia.GenerarNueva(), "Efectivo",
+                            new InstantaneaPlanMostrado("Plan Quincenal Comp", -0.01m, 15, "Días")));
+                        AssertLanza<ArgumentException>(() => miembrosRuntime.RegistrarPagoIdempotente(
+                            new SolicitudCobro(idSocioPrevio, idPlanQuincenal, CobroReferencia.GenerarNueva(), fechaP, -10m, "Efectivo", mostrado)));
+                        AssertLanza<ArgumentException>(() => miembrosRuntime.RegistrarPagoHistorial(idPlanQuincenal, fechaP, -10m, idSocioPrevio, CobroReferencia.GenerarNueva(), "Efectivo"));
+                        if (pagosSocio() != 1)
+                            throw new Exception("Se insertó un pago negativo nuevo.");
+                    });
                 }
                 finally
                 {
@@ -3773,7 +3831,8 @@ ALTER TABLE dbo.Visitas DROP CONSTRAINT CK_Visitas_Precio_NoNegativo;
 DECLARE @Socio BIGINT, @Plan BIGINT;
 INSERT INTO dbo.Miembros (nombre, estado, fechaRegistro) VALUES (N'Socio Previo 78', N'Activo', '2026-01-01'); SET @Socio = SCOPE_IDENTITY();
 INSERT INTO dbo.Membresias (nombre, duracion, precio, unidadDuracion) VALUES (N'Previo 78', 1, -50, N'Meses'); SET @Plan = SCOPE_IDENTITY();
-INSERT INTO dbo.Pagos (IdMembresia, IdMiembro, Fecha, Monto, PrecioPlanHistorico, MedioPago, OperadorId, OperadorUsuario) VALUES (@Plan, @Socio, '2026-07-01', -50, -50, N'Efectivo', $cleanOpId, N'recep.limpia');
+INSERT INTO dbo.Pagos (IdMembresia, IdMiembro, Fecha, Monto, ReferenciaOperacion, NombreSocioHistorico, NombrePlanHistorico, PrecioPlanHistorico, DuracionPlanHistorico, UnidadDuracionHistorico, MedioPago, OperadorId, OperadorUsuario)
+VALUES (@Plan, @Socio, '2026-07-01', -50, N'ref-previo-78', N'Socio Previo 78', N'Previo 78', -50, 1, N'Meses', N'Efectivo', $cleanOpId, N'recep.limpia');
 INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Previo 78', '2026-07-01', -20);
 SELECT @Socio;
 "@)
@@ -3791,6 +3850,16 @@ SELECT @Socio;
                     Assert-Check "SQL (#78): la 012 (dos ejecuciones) conserva los importes negativos anteriores, reactiva una restricción deshabilitada y rechaza los nuevos" (
                         ($ckPrevios -eq '4|0|4') -and ($ckReejecutada -eq '4|0|4') -and ($negativos78 -eq '1|1|1') -and ($datosDespues78 -ceq $datosAntes78) -and ($altasMigrada -eq 6)
                     ) "restricciones=$ckPrevios -> $ckReejecutada; datos $datosAntes78 -> $datosDespues78; negativos conservados=$negativos78; comprobaciones=$altasMigrada/6"
+
+                    $tok78 = ConvertTo-SqlHex (New-SesionOperadorPrueba -Connection $cleanConn -OperadorId $cleanOpId)
+                    $anular78 = [string](Invoke-SqlScalar -Connection $cleanConn -Sql @"
+SET NOCOUNT ON;
+DECLARE @Emision NVARCHAR(30), @Anulacion NVARCHAR(30), @IdAnul BIGINT;
+EXEC dbo.usp_ReferenciaCobro_Emitir @TokenSesion = $tok78, @ReferenciaOperacion = N'ref-previo-78', @IdMiembro = $socio78, @Estado = @Emision OUTPUT;
+EXEC dbo.usp_ReferenciaCobro_Anular @TokenSesion = $tok78, @ReferenciaOperacion = N'ref-previo-78', @IdMiembro = $socio78, @Motivo = N'Pago previo negativo', @IdAnulacion = @IdAnul OUTPUT, @Estado = @Anulacion OUTPUT;
+SELECT CONCAT(@Emision, N'|', @Anulacion, N'|', (SELECT COUNT(*) FROM dbo.ReferenciasCobroAnuladas WHERE ReferenciaOperacion = N'ref-previo-78'), N'|', (SELECT FolioComprobante FROM dbo.Pagos WHERE ReferenciaOperacion = N'ref-previo-78'));
+"@)
+                    Assert-Check "SQL (#78): con la 012, la referencia de un pago negativo anterior sigue reconocida como pagada, conserva su folio y no se anula" ($anular78 -match '^YA_PAGADA\|YA_REGISTRADO\|0\|COMP-\d{6}$') "emisión|anulación|anuladas|folio: $anular78"
 
                     $gestion78 = ""
                     try {
@@ -4892,7 +4961,7 @@ DELETE FROM dbo.Pagos WHERE id IN ($idPagoHuerfanoRefMal, $idPagoHuerfanoOk) OR 
 
                 $effectiveRuntimeCs = if ($isIntegratedOnly) { $adminDbBuilder.ConnectionString } else { $runtimeDbBuilder.ConnectionString }
                 $effectiveRcsiRuntimeCs = if ($isIntegratedOnly) { $rcsiDbBuilder.ConnectionString } else { $rcsiRuntimeDbBuilder.ConnectionString }
-                $minSqlCases = 29
+                $minSqlCases = 30
                 if ($null -ne $compiledAssembly) {
                     $runnerType = $compiledAssembly.GetType("Gym_System.Tests.ComprobantesSuiteRunner")
                     $sqlResults = @($runnerType.GetMethod("EjecutarPruebasSqlEnVivo").Invoke($null, @(
@@ -4954,7 +5023,7 @@ DELETE FROM dbo.Pagos WHERE id IN ($idPagoHuerfanoRefMal, $idPagoHuerfanoOk) OR 
 
 Write-Host "`n======================================================================" -ForegroundColor Cyan
 Write-Host " Comprobaciones ejecutadas: $($script:totalChecks) (Pasaron: $($script:passedChecks), Fallaron: $($script:failedChecks))" -ForegroundColor Cyan
-$minTotalChecks = if ($RequireSql) { 138 } else { 53 }
+$minTotalChecks = if ($RequireSql) { 140 } else { 53 }
 if ($script:totalChecks -lt $minTotalChecks) {
     Write-Host " Validación Issue #13: FALLO (se esperaban al menos $minTotalChecks comprobaciones, ejecutadas: $($script:totalChecks))" -ForegroundColor Red
     Write-Host "======================================================================" -ForegroundColor Cyan
