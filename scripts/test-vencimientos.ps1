@@ -1,0 +1,437 @@
+﻿[CmdletBinding()]
+param(
+    [string]$RepoRoot,
+    [string]$SqlServerInstance = "",
+    [switch]$RequireSql
+)
+
+$ErrorActionPreference = "Stop"
+$script:totalChecks = 0
+$script:passedChecks = 0
+$script:failedChecks = 0
+
+function Assert-Check {
+    param(
+        [string]$Name,
+        [bool]$Success,
+        [string]$Message
+    )
+    $script:totalChecks++
+    if ($Success) {
+        $script:passedChecks++
+        Write-Host "[PASS] $($Name): $Message" -ForegroundColor Green
+    } else {
+        $script:failedChecks++
+        Write-Host "[FAIL] $($Name): $Message" -ForegroundColor Red
+    }
+}
+
+function Find-RoslynCsc {
+    if (-not [string]::IsNullOrWhiteSpace($env:ROSLYN_CSC_PATH) -and (Test-Path -LiteralPath $env:ROSLYN_CSC_PATH)) {
+        return $env:ROSLYN_CSC_PATH
+    }
+
+    $vsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+    if (Test-Path -LiteralPath $vsWhere) {
+        $installPaths = & $vsWhere -all -products * -requires Microsoft.Component.MSBuild -property installationPath 2>$null
+        foreach ($path in $installPaths) {
+            if ([string]::IsNullOrWhiteSpace($path)) { continue }
+            $candidate = Join-Path $path "MSBuild\Current\Bin\Roslyn\csc.exe"
+            if (Test-Path -LiteralPath $candidate) { return $candidate }
+        }
+    }
+
+    $candidates = @(
+        "${env:ProgramFiles}\Microsoft Visual Studio\18\Enterprise\MSBuild\Current\Bin\Roslyn\csc.exe",
+        "${env:ProgramFiles}\Microsoft Visual Studio\18\Professional\MSBuild\Current\Bin\Roslyn\csc.exe",
+        "${env:ProgramFiles}\Microsoft Visual Studio\18\Community\MSBuild\Current\Bin\Roslyn\csc.exe",
+        "${env:ProgramFiles(x86)}\Microsoft Visual Studio\18\BuildTools\MSBuild\Current\Bin\Roslyn\csc.exe",
+        "${env:ProgramFiles}\Microsoft Visual Studio\2022\Enterprise\MSBuild\Current\Bin\Roslyn\csc.exe",
+        "${env:ProgramFiles}\Microsoft Visual Studio\2022\Professional\MSBuild\Current\Bin\Roslyn\csc.exe",
+        "${env:ProgramFiles}\Microsoft Visual Studio\2022\Community\MSBuild\Current\Bin\Roslyn\csc.exe",
+        "${env:ProgramFiles(x86)}\Microsoft Visual Studio\2022\BuildTools\MSBuild\Current\Bin\Roslyn\csc.exe"
+    )
+    foreach ($candidate in $candidates) {
+        if (Test-Path -LiteralPath $candidate) { return $candidate }
+    }
+
+    $cmd = Get-Command "csc.exe" -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+
+    return $null
+}
+
+function Invoke-SqlBatches {
+    param(
+        [System.Data.SqlClient.SqlConnection]$Connection,
+        [string]$SqlScript
+    )
+    $batches = [System.Text.RegularExpressions.Regex]::Split($SqlScript, '(?im)^\s*GO\s*$')
+    foreach ($batch in $batches) {
+        if (-not [string]::IsNullOrWhiteSpace($batch)) {
+            $cmd = $Connection.CreateCommand()
+            $cmd.CommandTimeout = 60
+            $cmd.CommandText = $batch
+            [void]$cmd.ExecuteNonQuery()
+        }
+    }
+}
+
+try {
+    if ([string]::IsNullOrWhiteSpace($RepoRoot)) {
+        $RepoRoot = Split-Path -Parent $PSScriptRoot
+    }
+    $RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path
+
+    Write-Host "=================================================================" -ForegroundColor Cyan
+    Write-Host " Pruebas Automatizadas: Próximos Vencimientos (Issue #17)" -ForegroundColor Cyan
+    Write-Host " Repository Root: $RepoRoot" -ForegroundColor Cyan
+    Write-Host "=================================================================" -ForegroundColor Cyan
+
+    # ---------------------------------------------------------
+    # Sección 1: cableado de la interfaz que no se puede ejecutar sin escritorio
+    # ---------------------------------------------------------
+    Write-Host "`n--- Sección 1: Cableado de Inicio y configuración ---" -ForegroundColor Yellow
+
+    $inicioText = Get-Content -LiteralPath (Join-Path $RepoRoot "Sistema_Gimnasio\InicioView.xaml.cs") -Raw -Encoding UTF8
+    [xml]$appConfig = Get-Content -LiteralPath (Join-Path $RepoRoot "Sistema_Gimnasio\App.config") -Raw -Encoding UTF8
+    $claveDias = $appConfig.configuration.appSettings.add | Where-Object { $_.key -eq "DiasVencePronto" }
+
+    Assert-Check "App.config define DiasVencePronto con el valor por defecto" ($null -ne $claveDias -and $claveDias.value -eq "5") "Un solo valor para Inicio y Miembros"
+    Assert-Check "Inicio refresca la lista sin renovar la sesión y se detiene al salir de la vista" (
+        ($inicioText -match 'ObtenerSociosPorVencer\(hoy,\s*0,\s*VigenciaVista\.DiasVencePronto,\s*false\)') -and
+        ($inicioText -match 'Loaded\s*\+=[^;]*_refrescoPorVencer\.Start\(\)') -and
+        ($inicioText -match 'Unloaded\s*\+=[^;]*_refrescoPorVencer\.Stop\(\)')
+    ) "El refresco automático no cuenta como actividad del operador"
+    Assert-Check "Inicio descarta el refresco iniciado antes de mostrar una lista más reciente" (
+        ($inicioText -match 'int\s+version\s*=\s*_versionPorVencer\s*;') -and
+        ($inicioText -match 'version\s*==\s*_versionPorVencer') -and
+        ($inicioText -match '_versionPorVencer\+\+')
+    ) "Una consulta anterior al cobro no devuelve a la lista al socio que acaba de renovar"
+
+    # ---------------------------------------------------------
+    # Sección 2: Core y presentación compilados en fresco
+    # ---------------------------------------------------------
+    Write-Host "`n--- Sección 2: Intervalo y filas (en memoria) ---" -ForegroundColor Yellow
+
+    $harnessCode = @'
+using System;
+using System.Collections.Generic;
+using System.Configuration;
+using System.Data;
+using System.Data.SqlClient;
+using System.Globalization;
+using System.Linq;
+using Gym_System.Core;
+using Gym_System.Data;
+using Sistema_Gimnasio;
+
+namespace Gym_System.Tests
+{
+    public sealed class VencimientosResultado
+    {
+        public string Nombre { get; set; }
+        public bool Exito { get; set; }
+        public string Detalle { get; set; }
+    }
+
+    public static class VencimientosSuiteRunner
+    {
+        public static List<VencimientosResultado> EjecutarPruebasEnMemoria()
+        {
+            List<VencimientosResultado> resultados = new List<VencimientosResultado>();
+            DateTime hoy = new DateTime(2026, 7, 5);
+
+            Ejecutar(resultados, "Intervalo: entero de 1 a 60; ausente o inválido vuelve a 5", () =>
+            {
+                string[] invalidos = { null, "", "  ", "0", "61", "-3", "cinco", "5.5" };
+                foreach (string v in invalidos)
+                    Igual(5, VigenciaVista.LeerDiasVencePronto(v), "valor '" + v + "'");
+                Igual(1, VigenciaVista.LeerDiasVencePronto(" 1 "), "mínimo");
+                Igual(10, VigenciaVista.LeerDiasVencePronto("10"), "10");
+                Igual(60, VigenciaVista.LeerDiasVencePronto("60"), "máximo");
+            });
+
+            Ejecutar(resultados, "Intervalo: «Vence pronto» incluye hoy y el último día configurado, y sigue a la configuración", () =>
+            {
+                ConDias("5", () =>
+                {
+                    Igual("bad", Clave(hoy, -1), "ayer");
+                    Igual("warn", Clave(hoy, 0), "hoy");
+                    Igual("warn", Clave(hoy, 5), "día 5");
+                    Igual("ok", Clave(hoy, 6), "día 6");
+                });
+                ConDias("10", () =>
+                {
+                    Igual("warn", Clave(hoy, 10), "día 10 con 10");
+                    Igual("ok", Clave(hoy, 11), "día 11 con 10");
+                });
+            });
+
+            Ejecutar(resultados, "Lista: detecta cambios de socio, fecha u orden y no los inventa", () =>
+            {
+                Func<int, int, List<SocioPorVencer>> lista = (a, b) => ListaPorVencer.Construir(Tabla(hoy, a, b), hoy);
+                if (!ListaPorVencer.SonIguales(lista(1, 2), lista(1, 2))) throw new Exception("Dos listas idénticas se dieron por distintas.");
+                if (ListaPorVencer.SonIguales(lista(1, 2), lista(1, 3))) throw new Exception("No se detectó el cambio de vencimiento.");
+                if (ListaPorVencer.SonIguales(lista(1, 2), lista(1, 2).Take(1).ToList())) throw new Exception("No se detectó la salida de un socio.");
+                if (ListaPorVencer.SonIguales(null, lista(1, 2))) throw new Exception("Una lista fallida no equivale a una cargada.");
+            });
+
+            Ejecutar(resultados, "Permisos: sin sesión no se consultan vencimientos, ni a mano ni en el refresco", () =>
+            {
+                SesionOperador.Cerrar();
+                Miembro_Conexion conexion = new Miembro_Conexion("Server=127.0.0.1,1;Database=NoDebeAbrirSql;Integrated Security=True;Connection Timeout=1;");
+                foreach (bool renovar in new[] { true, false })
+                {
+                    try { conexion.ObtenerSociosPorVencer(hoy, 0, 5, renovar); }
+                    catch (AutorizacionException) { continue; }
+                    throw new Exception("Se permitió la consulta sin sesión (renovarSesion=" + renovar + ").");
+                }
+            });
+
+            return resultados;
+        }
+
+        public static List<VencimientosResultado> EjecutarPruebasSqlEnVivo(string cs)
+        {
+            List<VencimientosResultado> resultados = new List<VencimientosResultado>();
+            DateTime hoy = DateTime.Today;
+            DateTime relojUtc = DateTime.UtcNow;
+
+            long idOperador = Escalar(cs, "INSERT INTO dbo.Operadores (usuario, nombreCompleto, rol, claveHash, claveSal) OUTPUT INSERTED.id VALUES (N'recep.sql.venc', N'Recepcion Vencimientos', N'recepcion', N'HASH_VENC_TEST', N'SAL_VENC_TEST');");
+            long idMensual = Escalar(cs, "INSERT INTO dbo.Membresias (nombre, duracion, precio, unidadDuracion) OUTPUT INSERTED.id VALUES (N'Plan Mensual', 1, 349.50, N'Meses');");
+            long idCorto = Escalar(cs, "INSERT INTO dbo.Membresias (nombre, duracion, precio, unidadDuracion) OUTPUT INSERTED.id VALUES (N'Plan Tres Dias', 3, 90, N'Días');");
+            Sembrar(cs, "Vencido Ayer", hoy.AddDays(-30), hoy.AddDays(-1), idMensual);
+            Sembrar(cs, "Vence Hoy", hoy.AddDays(-30), hoy, idMensual);
+            Sembrar(cs, "Vence Dia 1", hoy.AddDays(-30), hoy.AddDays(1), idMensual);
+            Sembrar(cs, "Vence Dia 5", hoy.AddDays(-30), hoy.AddDays(5).AddHours(23).AddMinutes(59), idMensual);
+            Sembrar(cs, "Vence Dia 6", hoy.AddDays(-30), hoy.AddDays(6), idMensual);
+            Sembrar(cs, "Sin Plan", hoy.AddDays(-30), hoy.AddDays(2), null);
+            Sembrar(cs, "Inicia Manana", hoy.AddDays(1), hoy.AddDays(4), idMensual);
+
+            Autorizacion.ConfigurarValidadorOperador(id => new OperadorResumen(id, "recep.sql.venc", "Recepcion Vencimientos", RolOperador.Recepcion, true, false, relojUtc));
+            SesionOperador.ConfigurarRelojUtc(() => relojUtc);
+            try
+            {
+                byte[] token = new Operadores_conexion(cs).AbrirSesionServidor("recep.sql.venc", "HASH_VENC_TEST");
+                OperadorAutenticado operador = new OperadorAutenticado(idOperador, "recep.sql.venc", "Recepcion Vencimientos", RolOperador.Recepcion, relojUtc, false, token);
+                using (SesionOperador.UsarContextoTemporal(operador, relojUtc))
+                {
+                    // Puesto A muestra la lista; puesto B cobra con otra conexión.
+                    Miembro_Conexion puestoA = new Miembro_Conexion(cs);
+                    Miembro_Conexion puestoB = new Miembro_Conexion(new SqlConnectionStringBuilder(cs) { ApplicationName = "PuestoB" }.ConnectionString);
+
+                    Ejecutar(resultados, "SQL: la lista va de hoy al día 5 inclusive, por fecha, sin vencidos, sin plan ni inicio futuro", () =>
+                    {
+                        ConDias("5", () => Igual("Vence Hoy=Vence hoy|Vence Dia 1=Quedan 1 día|Vence Dia 5=Quedan 5 días", Listar(puestoA, hoy, true), "carga"));
+                        ConDias("5", () => Igual("Vence Hoy=Vence hoy|Vence Dia 1=Quedan 1 día|Vence Dia 5=Quedan 5 días", Listar(puestoA, hoy, false), "refresco automático"));
+                    });
+
+                    Ejecutar(resultados, "SQL: cambiar DiasVencePronto cambia la lista", () =>
+                    {
+                        ConDias("1", () => Igual("Vence Hoy=Vence hoy|Vence Dia 1=Quedan 1 día", Listar(puestoA, hoy, false), "1 día"));
+                        ConDias("6", () => Igual("Vence Hoy=Vence hoy|Vence Dia 1=Quedan 1 día|Vence Dia 5=Quedan 5 días|Vence Dia 6=Quedan 6 días", Listar(puestoA, hoy, false), "6 días"));
+                    });
+
+                    Ejecutar(resultados, "SQL: al renovar en otro puesto el socio sale de la lista en el siguiente refresco", () =>
+                    {
+                        Cobrar(puestoB, cs, "Vence Hoy", idMensual);
+                        ConDias("5", () => Igual("Vence Dia 1=Quedan 1 día|Vence Dia 5=Quedan 5 días", Listar(puestoA, hoy, false), "tras renovar"));
+                    });
+
+                    Ejecutar(resultados, "SQL: una renovación corta deja al socio en la lista con su nueva fecha", () =>
+                    {
+                        Cobrar(puestoB, cs, "Vence Dia 1", idCorto);
+                        ConDias("5", () => Igual("Vence Dia 1=Quedan 4 días|Vence Dia 5=Quedan 5 días", Listar(puestoA, hoy, false), "tras renovar 3 días"));
+                    });
+                }
+            }
+            finally
+            {
+                SesionOperador.Cerrar();
+                SesionOperador.RestablecerRelojPorDefecto();
+                Autorizacion.RestablecerValidadorPorDefecto();
+            }
+
+            return resultados;
+        }
+
+        private static string Listar(Miembro_Conexion conexion, DateTime hoy, bool renovarSesion)
+        {
+            DataTable tabla = conexion.ObtenerSociosPorVencer(hoy, 0, VigenciaVista.DiasVencePronto, renovarSesion);
+            return string.Join("|", ListaPorVencer.Construir(tabla, hoy).Select(s => s.Nombre + "=" + s.EstadoTexto));
+        }
+
+        private static void Cobrar(Miembro_Conexion caja, string cs, string nombre, long idPlan)
+        {
+            long id = Escalar(cs, "SELECT id FROM dbo.Miembros WHERE nombre = @P0;", nombre);
+            ResumenCobro resumen = caja.PrepararResumenCobro(id, idPlan, DateTime.Now);
+            ResultadoRegistroPago pago = caja.RegistrarPagoIdempotente(SolicitudCobro.CrearConfirmada(resumen, "Efectivo", CobroReferencia.GenerarNueva()));
+            if (!pago.Exitoso) throw new Exception("No se pudo cobrar a " + nombre + ": " + pago.MotivoFallo);
+        }
+
+        private static void Sembrar(string cs, string nombre, DateTime inicio, DateTime fin, long? idPlan)
+        {
+            Escalar(cs, "INSERT INTO dbo.Miembros (nombre, fechaRegistro, fechaInicio, fechaFin, idMembresia) OUTPUT INSERTED.id VALUES (@P0, @P1, @P1, @P2, @P3);",
+                nombre, inicio, fin, (object)idPlan ?? DBNull.Value);
+        }
+
+        private static long Escalar(string cs, string sql, params object[] valores)
+        {
+            using (SqlConnection conn = new SqlConnection(cs))
+            using (SqlCommand cmd = new SqlCommand(sql, conn))
+            {
+                for (int i = 0; i < valores.Length; i++)
+                    cmd.Parameters.AddWithValue("@P" + i.ToString(CultureInfo.InvariantCulture), valores[i]);
+                conn.Open();
+                return Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+            }
+        }
+
+        private static DataTable Tabla(DateTime hoy, params int[] dias)
+        {
+            DataTable t = new DataTable();
+            t.Columns.Add("id", typeof(long));
+            t.Columns.Add("nombre", typeof(string));
+            t.Columns.Add("fechaInicio", typeof(DateTime));
+            t.Columns.Add("fechaFin", typeof(DateTime));
+            t.Columns.Add("idMembresia", typeof(long));
+            t.Columns.Add("NombreMembresia", typeof(string));
+            t.Columns.Add("PrecioMembresia", typeof(decimal));
+            for (int i = 0; i < dias.Length; i++)
+                t.Rows.Add((long)i + 1, "Socio " + i, DBNull.Value, hoy.AddDays(dias[i]), 1L, "Mensual", 349.50m);
+            return t;
+        }
+
+        private static string Clave(DateTime hoy, int dias)
+        {
+            return VigenciaVista.Evaluar(hoy.AddDays(-30), hoy.AddDays(dias), hoy).Clave;
+        }
+
+        private static void ConDias(string valor, Action accion)
+        {
+            string previo = ConfigurationManager.AppSettings[VigenciaVista.ClaveConfigDiasVencePronto];
+            ConfigurationManager.AppSettings.Set(VigenciaVista.ClaveConfigDiasVencePronto, valor);
+            try { accion(); }
+            finally { ConfigurationManager.AppSettings.Set(VigenciaVista.ClaveConfigDiasVencePronto, previo); }
+        }
+
+        private static void Igual<T>(T esperado, T obtenido, string contexto)
+        {
+            if (!EqualityComparer<T>.Default.Equals(esperado, obtenido))
+                throw new Exception(contexto + ": esperado '" + esperado + "', obtenido '" + obtenido + "'.");
+        }
+
+        private static void Ejecutar(List<VencimientosResultado> resultados, string nombre, Action accion)
+        {
+            try
+            {
+                accion();
+                resultados.Add(new VencimientosResultado { Nombre = nombre, Exito = true, Detalle = "OK" });
+            }
+            catch (Exception ex)
+            {
+                resultados.Add(new VencimientosResultado { Nombre = nombre, Exito = false, Detalle = ex.GetType().Name + ": " + ex.Message });
+            }
+        }
+    }
+}
+'@
+
+    $runnerType = $null
+    $cscExe = Find-RoslynCsc
+    if (-not $cscExe) {
+        Assert-Check "Compilación en fresco con Roslyn csc.exe" $false "No se encontró csc.exe en Visual Studio/BuildTools ni en PATH"
+    } else {
+        $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("VencimientosTests_" + [System.Guid]::NewGuid().ToString("N"))
+        New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
+        try {
+            $harnessPath = Join-Path $tempDir "VencimientosHarness.cs"
+            $tempDll = Join-Path $tempDir "VencimientosTests.dll"
+            [System.IO.File]::WriteAllText($harnessPath, $harnessCode, (New-Object System.Text.UTF8Encoding($false)))
+
+            $coreDir = Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core"
+            $sourceFiles = @(Get-ChildItem -LiteralPath $coreDir -Filter "*.cs" -File | ForEach-Object { $_.FullName }) +
+                @(Get-ChildItem -LiteralPath (Join-Path $coreDir "Seguridad") -Filter "*.cs" -File | ForEach-Object { $_.FullName }) +
+                @(
+                    (Join-Path $RepoRoot "Sistema_Gimnasio\VigenciaVista.cs"),
+                    (Join-Path $RepoRoot "Sistema_Gimnasio\ListaPorVencer.cs"),
+                    $harnessPath
+                )
+            $cscArgs = @("/nologo", "/target:library", "/langversion:7.3", "/out:$tempDll", "/r:System.dll", "/r:System.Data.dll", "/r:System.Configuration.dll", "/r:System.Xml.dll", "/r:System.Core.dll") + $sourceFiles
+            $compileOut = & $cscExe @cscArgs 2>&1
+            $compilado = ($LASTEXITCODE -eq 0) -and (Test-Path -LiteralPath $tempDll)
+            Assert-Check "Compilación en fresco de Core + VigenciaVista + ListaPorVencer" $compilado $(if ($compilado) { "Compilado con $cscExe" } else { "Error compilando: $($compileOut -join '; ')" })
+            if ($compilado) {
+                $runnerType = [System.Reflection.Assembly]::Load([System.IO.File]::ReadAllBytes($tempDll)).GetType("Gym_System.Tests.VencimientosSuiteRunner")
+            }
+        } finally {
+            Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    if ($null -ne $runnerType) {
+        foreach ($r in $runnerType.GetMethod("EjecutarPruebasEnMemoria").Invoke($null, $null)) {
+            Assert-Check $r.Nombre ([bool]$r.Exito) $r.Detalle
+        }
+    }
+
+    # ---------------------------------------------------------
+    # Sección 3: consulta y renovación reales contra una base aislada
+    # ---------------------------------------------------------
+    Write-Host "`n--- Sección 3: SQL Server en vivo ---" -ForegroundColor Yellow
+
+    if ([string]::IsNullOrWhiteSpace($SqlServerInstance)) {
+        if ($RequireSql) {
+            Assert-Check "Parámetro -SqlServerInstance requerido" $false "Se indicó -RequireSql sin -SqlServerInstance."
+        } else {
+            Write-Host "[SKIP] Pruebas SQL en vivo omitidas (no se indicó -SqlServerInstance)." -ForegroundColor DarkYellow
+        }
+    } elseif ($null -ne $runnerType) {
+        $testDbName = "SistemaGimnasio_TestVenc_" + [System.Guid]::NewGuid().ToString("N").Substring(0, 8)
+        $builder = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
+        $builder["Data Source"] = $SqlServerInstance
+        $builder["Initial Catalog"] = "master"
+        $builder["Integrated Security"] = $true
+        $builder["Connect Timeout"] = 15
+        $builder["TrustServerCertificate"] = $true
+        $masterCs = $builder.ConnectionString
+        $builder["Initial Catalog"] = $testDbName
+        $testCs = $builder.ConnectionString
+
+        $masterConn = New-Object System.Data.SqlClient.SqlConnection($masterCs)
+        $masterConn.Open()
+        try {
+            Invoke-SqlBatches -Connection $masterConn -SqlScript "CREATE DATABASE [$testDbName];"
+
+            $schema = Get-Content -LiteralPath (Join-Path $RepoRoot "database\SistemaGimnasio.sql") -Raw -Encoding UTF8
+            $schema = [regex]::Replace($schema, '(?im)^\s*USE\s+master\s*;.*$', '')
+            $schema = [regex]::Replace($schema, '(?is)IF\s+DB_ID\s*\(\s*''SistemaGimnasio''\s*\)\s*IS\s*NULL\s*BEGIN\s*CREATE\s+DATABASE\s+SistemaGimnasio;\s*END', '')
+            $schema = [regex]::Replace($schema, '(?im)^\s*USE\s+SistemaGimnasio\s*;', "USE [$testDbName];")
+            $testConn = New-Object System.Data.SqlClient.SqlConnection($testCs)
+            $testConn.Open()
+            try {
+                Invoke-SqlBatches -Connection $testConn -SqlScript $schema
+            } finally {
+                $testConn.Dispose()
+            }
+
+            $sqlResults = @($runnerType.GetMethod("EjecutarPruebasSqlEnVivo").Invoke($null, @([string]$testCs)))
+            foreach ($r in $sqlResults) {
+                Assert-Check $r.Nombre ([bool]$r.Exito) $r.Detalle
+            }
+        } finally {
+            [System.Data.SqlClient.SqlConnection]::ClearAllPools()
+            Invoke-SqlBatches -Connection $masterConn -SqlScript "IF DB_ID(N'$testDbName') IS NOT NULL BEGIN ALTER DATABASE [$testDbName] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$testDbName]; END;"
+            $masterConn.Dispose()
+        }
+    }
+} catch {
+    Assert-Check "Excepción no controlada en test-vencimientos.ps1" $false "$($_.Exception.GetType().FullName): $($_.Exception.Message)"
+}
+
+Write-Host "`n=================================================================" -ForegroundColor Cyan
+Write-Host " Comprobaciones ejecutadas: $($script:totalChecks) (Pasaron: $($script:passedChecks), Fallaron: $($script:failedChecks))" -ForegroundColor Cyan
+Write-Host "=================================================================" -ForegroundColor Cyan
+if ($script:totalChecks -eq 0 -or $script:failedChecks -gt 0) { exit 1 }
+exit 0
