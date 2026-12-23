@@ -116,7 +116,8 @@ function Get-HuellaEsquema([System.Data.SqlClient.SqlConnection]$Connection, [st
     $lineas = @(([string](Invoke-SqlScalar -Connection $Connection -Sql $Sql)).Split('~') | Where-Object { $_ })
     $modulos = New-Object System.Collections.Generic.List[object]
     $cmd = $Connection.CreateCommand()
-    $cmd.CommandText = "SELECT OBJECT_NAME(object_id), definition FROM sys.sql_modules;"
+    # OBJECT_NAME no resuelve los triggers de base (parent_class = 0).
+    $cmd.CommandText = "SELECT ISNULL(OBJECT_NAME(m.object_id), t.name + CASE WHEN t.is_disabled = 1 THEN N' (deshabilitado)' ELSE N'' END), m.definition FROM sys.sql_modules m LEFT JOIN sys.triggers t ON t.object_id = m.object_id;"
     $lector = $cmd.ExecuteReader()
     try { while ($lector.Read()) { $modulos.Add(@($lector.GetString(0), $lector.GetString(1))) } } finally { $lector.Close() }
     $sha = [System.Security.Cryptography.SHA256]::Create()
@@ -164,6 +165,7 @@ try {
     $mig006Path = Join-Path $RepoRoot "database\migrations\006_asistencia_endurecida.sql"
     $mig007Path = Join-Path $RepoRoot "database\migrations\007_anulacion_titularidad.sql"
     $mig008Path = Join-Path $RepoRoot "database\migrations\008_sesiones_autorizacion_transaccional.sql"
+    $mig007HistPath = Join-Path $RepoRoot "scripts\fixtures\007_anulacion_titularidad_historica.sql"
     $mig010Path = Join-Path $RepoRoot "database\migrations\010_referencias_cobro_con_sesion.sql"
     $leastPrivPath = Join-Path $RepoRoot "scripts\Configure-SqlLeastPrivilege.sql"
     $miembrosConnPath = Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core\Miembros_Conexion.cs"
@@ -226,6 +228,7 @@ try {
     $mig006Text = Get-Content -LiteralPath $mig006Path -Raw -Encoding UTF8
     $mig007Text = Get-Content -LiteralPath $mig007Path -Raw -Encoding UTF8
     $mig008Text = Get-Content -LiteralPath $mig008Path -Raw -Encoding UTF8
+    $mig007HistText = Get-Content -LiteralPath $mig007HistPath -Raw -Encoding UTF8
     $mig010Text = Get-Content -LiteralPath $mig010Path -Raw -Encoding UTF8
     $leastPrivText = Get-Content -LiteralPath $leastPrivPath -Raw -Encoding UTF8
     $miembrosConnText = Get-Content -LiteralPath $miembrosConnPath -Raw -Encoding UTF8
@@ -388,6 +391,12 @@ try {
         ($leastPrivText -match 'GRANT\s+SELECT,\s*INSERT\s+ON\s+dbo\.Pagos\s+TO\s+\[rl_GymAppRuntime\]') -and
         ($leastPrivText -match 'DENY\s+UPDATE,\s*DELETE\s+ON\s+dbo\.Pagos\s+TO\s+\[rl_GymAppRuntime\]')
     ) "rl_GymAppRuntime no puede modificar ni borrar pagos/comprobantes"
+
+    # La 007 histórica es la que se publicó en main antes de la 010 (commit 7ec5854): se comprueba con su identificador de blob de git.
+    $bytesHist = [System.Text.Encoding]::UTF8.GetBytes($mig007HistText.Replace("`r`n", "`n"))
+    $shaBlob = [System.Security.Cryptography.SHA1]::Create()
+    try { $blobHist = [System.BitConverter]::ToString($shaBlob.ComputeHash([byte[]]([System.Text.Encoding]::ASCII.GetBytes("blob $($bytesHist.Length)`0") + $bytesHist))).Replace("-", "").ToLowerInvariant() } finally { $shaBlob.Dispose() }
+    Assert-Check "El ensayo usa la 007 histórica real (#69)" ($blobHist -eq '9b1d7a6a59cbbabeb001bbc7cf7d0dcc5f6ea45e') "blob $blobHist"
 
     # El arnés WPF declara el panel táctil a mano: cada botón debe seguir conectado en el XAML al mismo manejador.
     $botonesTactiles = @{
@@ -2934,7 +2943,7 @@ namespace Gym_System.Tests
                             {
                                 hold.Open();
                                 EjecutarEscalarLong(hold, @"INSERT INTO dbo.SesionesOperador (OperadorId, TokenHash, ExpiraUtc, ExpiracionAbsolutaUtc)
-                                    OUTPUT INSERTED.id VALUES (@Op, HASHBYTES('SHA2_256', @T), DATEADD(SECOND, 3, SYSUTCDATETIME()), DATEADD(HOUR, 1, SYSUTCDATETIME()));",
+                                    OUTPUT INSERTED.id VALUES (@Op, HASHBYTES('SHA2_256', @T), DATEADD(SECOND, 6, SYSUTCDATETIME()), DATEADD(HOUR, 1, SYSUTCDATETIME()));",
                                     new SqlParameter("@Op", recepcionOperadorId), new SqlParameter("@T", SqlDbType.VarBinary, 32) { Value = token });
                                 long spidHold = EjecutarEscalarLong(hold, "SELECT CAST(@@SPID AS BIGINT);");
                                 Task<string> tarea;
@@ -2949,8 +2958,17 @@ namespace Gym_System.Tests
                                     int caso = i;
                                     tarea = Task.Run(() => EjecutarProcedimientoConToken(runtimeConnectionString, caso, token, idSocioCad, refCad));
                                     EsperarSpidBloqueadoPor(adminConnectionString, spidHold, tarea, nombres[i] + " esperando la fila de la sesión");
-                                    using (SqlCommand cmd = new SqlCommand("WAITFOR DELAY '00:00:04';", hold, tx))
-                                        cmd.ExecuteNonQuery();
+                                    // La llamada ya espera el bloqueo y la sesión sigue vigente: lo que se prueba es la caducidad DURANTE la espera.
+                                    using (SqlCommand cmd = new SqlCommand(@"
+                                        DECLARE @Expira DATETIME2(3) = (SELECT ExpiraUtc FROM dbo.SesionesOperador WHERE TokenHash = HASHBYTES('SHA2_256', @T));
+                                        DECLARE @Vigente INT = CASE WHEN @Expira > SYSUTCDATETIME() THEN 1 ELSE 0 END;
+                                        WHILE SYSUTCDATETIME() <= DATEADD(MILLISECOND, 200, @Expira) WAITFOR DELAY '00:00:00.100';
+                                        SELECT @Vigente;", hold, tx))
+                                    {
+                                        cmd.Parameters.Add("@T", SqlDbType.VarBinary, 32).Value = token;
+                                        if (Convert.ToInt32(cmd.ExecuteScalar()) != 1)
+                                            throw new Exception(nombres[i] + ": la sesión caducó antes de que la llamada quedara en espera; la prueba no demuestra nada.");
+                                    }
                                     tx.Rollback();
                                 }
 
@@ -3610,6 +3628,33 @@ SELECT (SELECT l + N'~' FROM (
                     Invoke-SqlBatches -Connection $cleanConn -SqlScript $mig008Text
                     $difReejecucion = @(Compare-Object -ReferenceObject $lineasMigrada -DifferenceObject @(Get-HuellaEsquema $cleanConn $huellaEsquemaSql))
                     Assert-Check "SQL (#69): reejecutar la 006 y la 008 tras la 010 conserva los procedimientos de sesión corregidos" ($difReejecucion.Count -eq 0) "Diferencias: $($difReejecucion.Count)"
+
+                    # #69: protección en el servidor. La 007 histórica real (la que instalaba los procedimientos sin sesión) falla y se
+                    # revierte entera sobre una base con la 010, aunque la ejecute un instalador antiguo o el DBA a mano.
+                    $filasSql = "SELECT CONCAT((SELECT COUNT_BIG(*) FROM dbo.ReferenciasCobroEmitidas), N'|', (SELECT COUNT_BIG(*) FROM dbo.ReferenciasCobroAnuladas), N'|', (SELECT COUNT_BIG(*) FROM dbo.Pagos), N'|', @@TRANCOUNT);"
+                    $antesHist = @(Get-HuellaEsquema $cleanConn $huellaEsquemaSql); $filasAntesHist = [string](Invoke-SqlScalar -Connection $cleanConn -Sql $filasSql)
+                    $errorHist = ""
+                    try { Invoke-SqlBatches -Connection $cleanConn -SqlScript $mig007HistText } catch { $errorHist = $_.Exception.Message }
+                    $despuesHist = @(Get-HuellaEsquema $cleanConn $huellaEsquemaSql)
+                    $difHist = @(Compare-Object -ReferenceObject $antesHist -DifferenceObject $despuesHist)
+                    Assert-Check "SQL (#69): la 007 histórica sobre una base con la 010 falla y se revierte sin cambiar esquema, permisos ni datos" (
+                        ($errorHist -match 'ya tiene la migraci.n 010') -and ($difHist.Count -eq 0) -and ([string](Invoke-SqlScalar -Connection $cleanConn -Sql $filasSql) -eq $filasAntesHist)
+                    ) "error: $errorHist; diferencias=$($difHist.Count)"
+
+                    # Cada procedimiento por separado, con CREATE OR ALTER y con ALTER; una versión nueva que sí exige la sesión se admite.
+                    $ddlRechazados = 0
+                    foreach ($ddl in @(
+                        "CREATE OR ALTER PROCEDURE dbo.usp_ReferenciaCobro_Emitir @OperadorId BIGINT AS SELECT 1;",
+                        "ALTER PROCEDURE dbo.usp_ReferenciaCobro_Anular @OperadorId BIGINT AS SELECT 1;",
+                        "ALTER PROCEDURE dbo.usp_ReferenciaCobro_Anular @TokenSesion VARBINARY(32), @OperadorId BIGINT AS SELECT 1;"
+                    )) { try { [void](Invoke-SqlScalar -Connection $cleanConn -Sql $ddl) } catch { if ($_.Exception.Message -match 'ya tiene la migraci.n 010') { $ddlRechazados++ } } }
+                    $ddlAdmitido = $true
+                    try {
+                        [void](Invoke-SqlScalar -Connection $cleanConn -Sql "BEGIN TRANSACTION; EXEC(N'ALTER PROCEDURE dbo.usp_ReferenciaCobro_Anular @TokenSesion VARBINARY(32), @Nuevo INT = 0 AS SELECT 1;'); ROLLBACK;")
+                        [void](Invoke-SqlScalar -Connection $cleanConn -Sql "BEGIN TRANSACTION; EXEC(N'CREATE PROCEDURE dbo.usp_AjenoEnsayo @OperadorId BIGINT AS SELECT 1;'); ROLLBACK;")
+                    } catch { $ddlAdmitido = $false }
+                    $difDdl = @(Compare-Object -ReferenceObject $antesHist -DifferenceObject @(Get-HuellaEsquema $cleanConn $huellaEsquemaSql))
+                    Assert-Check "SQL (#69): el trigger de base rechaza cualquier Emitir/Anular sin sesión y admite versiones nuevas con token y procedimientos ajenos" (($ddlRechazados -eq 3) -and $ddlAdmitido -and ($difDdl.Count -eq 0)) "rechazados=$ddlRechazados/3; admitidos=$ddlAdmitido; diferencias=$($difDdl.Count)"
 
                     # #69 (a): la función canónica no depende del nivel de compatibilidad (TRANSLATE exigía SQL Server 2017 en adelante).
                     [void](Invoke-SqlScalar -Connection $cleanConn -Sql "ALTER DATABASE [$cleanDbName] SET COMPATIBILITY_LEVEL = 120;")
@@ -4759,7 +4804,7 @@ DELETE FROM dbo.Pagos WHERE id IN ($idPagoHuerfanoRefMal, $idPagoHuerfanoOk) OR 
 
 Write-Host "`n======================================================================" -ForegroundColor Cyan
 Write-Host " Comprobaciones ejecutadas: $($script:totalChecks) (Pasaron: $($script:passedChecks), Fallaron: $($script:failedChecks))" -ForegroundColor Cyan
-$minTotalChecks = if ($RequireSql) { 131 } else { 53 }
+$minTotalChecks = if ($RequireSql) { 134 } else { 53 }
 if ($script:totalChecks -lt $minTotalChecks) {
     Write-Host " Validación Issue #13: FALLO (se esperaban al menos $minTotalChecks comprobaciones, ejecutadas: $($script:totalChecks))" -ForegroundColor Red
     Write-Host "======================================================================" -ForegroundColor Cyan

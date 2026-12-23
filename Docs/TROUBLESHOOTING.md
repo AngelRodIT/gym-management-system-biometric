@@ -273,6 +273,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Install-Gym.ps1 -Dia
 | `Compatibilidad lector/arquitectura` en `AVISO` | No hay bibliotecas nativas (`dpfpdd.dll`, `dpfj.dll`) para los bits del proceso. `AnyCPU` en Windows x64 se ejecuta a 64 bits y necesita el RTE x64; `AnyCPU-32BitPreferred` o `x86` necesitan el RTE x86. |
 | `Conexión SQL con la cadena de la aplicación` | Ver secciones 1.1 y 1.2. La prueba usa exactamente la cadena de `Sistema_Gimnasio.exe.config`. |
 | `El paquete es anterior a la base` | La base ya tiene migraciones más recientes que las del paquete. Instale un paquete igual o más reciente, o use `-Rollback`. No se cambió nada. |
+| `Otro puesto está instalando, actualizando o revirtiendo la base` | Hay otra operación del instalador en curso sobre la misma base. Espere a que termine y vuelva a intentarlo. No se cambió nada. |
+| Error SQL `50110` | Un paquete o script anterior intentó reinstalar los procedimientos de cobro sin sesión y la base lo rechazó. Use un paquete igual o más reciente. |
 | `Migraciones detectadas` | La base no tiene 001..005 o la 010 (sin la 010 no se puede cobrar ni anular). Reinstale con el paquete o aplique `database/migrations` en orden. |
 | `Privilegios de la cuenta que ejecuta el diagnóstico` en `AVISO` | Es lo esperado al instalar como DBA. La recepción **nunca** debe operar con esa cuenta. |
 

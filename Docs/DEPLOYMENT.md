@@ -612,7 +612,11 @@ Para cobrar y anular cobros pendientes hacen falta además la 007 y, después, [
 
 Los `.sql` de `database/` y `Configure-SqlLeastPrivilege.sql` están en UTF-8 **con BOM**; consérvelo al editarlos. Sin él, `sqlcmd.exe` los lee con la página de códigos de Windows e instala los mensajes con los acentos corruptos (`sesiÃ³n`). Una base que ya los tenga así se corrige al reaplicar las migraciones; los textos de auditoría ya escritos no se modifican.
 
-El instalador registra en la base la última migración aplicada (propiedad extendida `GymMigracionAplicada`) y **rechaza, antes de respaldar o migrar, un paquete cuyas migraciones sean anteriores**: reejecutarlas devolvería procedimientos antiguos, como los de referencias de cobro sin sesión. Una base migrada a mano no tiene ese registro, pero la 010 se reconoce por sus procedimientos. Para volver a una versión previa use `-Rollback`. Ejecute siempre el `Install-Gym.ps1` más reciente: el que viene dentro de un paquete anterior a esta comprobación no la hace, y tampoco la hay al aplicar scripts sueltos con `sqlcmd`.
+El instalador registra en la base la última migración aplicada (propiedad extendida `GymMigracionAplicada`) y **rechaza, antes de respaldar o migrar, un paquete cuyas migraciones sean anteriores**: reejecutarlas devolvería procedimientos antiguos, como los de referencias de cobro sin sesión. Una base migrada a mano no tiene ese registro, pero la 010 se reconoce por sus procedimientos. Para volver a una versión previa use `-Rollback`.
+
+La base se protege además a sí misma, sin depender del instalador: la 010 crea el trigger `TR_GymReferenciasCobro_ExigirSesion`, que rechaza (error 50110) cualquier versión de `usp_ReferenciaCobro_Emitir` o `usp_ReferenciaCobro_Anular` que no exija la sesión. La 007 de un paquete antiguo, ejecutada por su propio instalador o a mano, falla y se revierte entera. No lo deshabilite.
+
+**Varios puestos:** el instalador toma un bloqueo exclusivo por base en la instancia SQL (`sp_getapplock`) desde antes de comprobar la versión hasta terminar, también al revertir o recuperar. Si otro puesto está migrando, espera 30 segundos y cancela sin cambios; vuelva a intentarlo cuando el otro termine. Un instalador antiguo no toma ese bloqueo: no lo ejecute mientras se actualiza otro puesto, porque al fallar restaura el respaldo que hizo al empezar.
 
 ```powershell
 sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/007_anulacion_titularidad.sql"

@@ -20,6 +20,8 @@
    esta ya puede estar aplicada: quien la tenga solo ejecuta la 010.
  - La comparación del socio en la auditoría de un pago huérfano distingue mayúsculas, igual que Core.
  - Única migración que crea estos dos procedimientos: reejecutar la 007 no devuelve la versión anterior.
+ - Crea el trigger de base TR_GymReferenciasCobro_ExigirSesion, que rechaza (50110) cualquier versión de los dos que no exija
+   la sesión. Protege también frente a la 007 histórica, que sí los creaba, sin depender de la versión del instalador.
  - Idempotente y atómica. No modifica filas.
 
  DESPLIEGUE: cambia la firma de los procedimientos. Actualiza la base y la aplicación de todos los puestos a la vez; una
@@ -639,15 +641,40 @@ END';
         ';
     END;
 
-    -- 5. Verificación final: ambos exigen el token y ninguno acepta un operador declarado
+    -- 5. Protección en el servidor: una 007 anterior (de un paquete antiguo, con su propio instalador, o ejecutada a mano)
+    --    falla y se revierte en vez de reinstalar los procedimientos sin sesión.
+    EXEC sp_executesql N'CREATE OR ALTER TRIGGER TR_GymReferenciasCobro_ExigirSesion
+ON DATABASE
+FOR CREATE_PROCEDURE, ALTER_PROCEDURE
+AS
+BEGIN
+    -- La versión de estos procedimientos se reconoce por su firma: todas las que exigen la sesión tienen @TokenSesion y las
+    -- anteriores a la 010 reciben el operador como parámetro. Se comprueba el resultado, venga del script que venga.
+    SET NOCOUNT ON;
+
+    IF EXISTS (
+        SELECT 1
+        FROM (VALUES (OBJECT_ID(N''dbo.usp_ReferenciaCobro_Emitir'', N''P'')), (OBJECT_ID(N''dbo.usp_ReferenciaCobro_Anular'', N''P''))) AS v(id)
+        WHERE v.id IS NOT NULL
+          AND (NOT EXISTS (SELECT 1 FROM sys.parameters AS p WHERE p.object_id = v.id AND p.name = N''@TokenSesion'')
+               OR EXISTS (SELECT 1 FROM sys.parameters AS p WHERE p.object_id = v.id AND p.name IN (N''@OperadorId'', N''@OperadorUsuario'')))
+    )
+    BEGIN
+        THROW 50110, N''Esta base ya tiene la migración 010: no se admite una versión de usp_ReferenciaCobro_Emitir o usp_ReferenciaCobro_Anular que no exija la sesión del operador. El paquete o el script es anterior a la base; usa uno igual o más reciente.'', 1;
+    END;
+END';
+    EXEC sp_executesql N'ENABLE TRIGGER TR_GymReferenciasCobro_ExigirSesion ON DATABASE;';
+
+    -- 6. Verificación final: ambos exigen el token y ninguno acepta un operador declarado
     IF (SELECT COUNT(*) FROM sys.parameters
         WHERE object_id IN (OBJECT_ID(N'dbo.usp_ReferenciaCobro_Emitir', N'P'), OBJECT_ID(N'dbo.usp_ReferenciaCobro_Anular', N'P'))
           AND name = N'@TokenSesion') <> 2
         OR EXISTS (SELECT 1 FROM sys.parameters
         WHERE object_id IN (OBJECT_ID(N'dbo.usp_ReferenciaCobro_Emitir', N'P'), OBJECT_ID(N'dbo.usp_ReferenciaCobro_Anular', N'P'))
           AND name IN (N'@OperadorId', N'@OperadorUsuario'))
+        OR NOT EXISTS (SELECT 1 FROM sys.triggers WHERE name = N'TR_GymReferenciasCobro_ExigirSesion' AND parent_class = 0 AND is_disabled = 0)
     BEGIN
-        THROW 50070, N'ERROR: La migración 010 no dejó los procedimientos de referencias de cobro con token de sesión. Se revierte la transacción.', 1;
+        THROW 50070, N'ERROR: La migración 010 no dejó los procedimientos de referencias de cobro con token de sesión y su protección. Se revierte la transacción.', 1;
     END;
 
     COMMIT TRANSACTION;

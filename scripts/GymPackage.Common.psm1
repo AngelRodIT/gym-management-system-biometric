@@ -1124,6 +1124,62 @@ function Set-GymDatabaseMigrationNumber {
     [void](Invoke-GymSqlcmd -SqlcmdExe $SqlcmdExe -ServerInstance $ServerInstance -Database $Database -Query $query -Description "Registro de la última migración aplicada")
 }
 
+function Enter-GymMigrationLock {
+    <#
+    .SYNOPSIS
+        Toma el bloqueo exclusivo de migración de una base y devuelve la conexión que lo mantiene (se libera al cerrarla).
+    .DESCRIPTION
+        El mutex del puesto no ve a otros equipos. sp_getapplock sí es común a todos los que usan la instancia. Se toma en
+        master, con el nombre de la base en el recurso, porque la base puede no existir aún (-InitializeDatabase) y porque una
+        compensación la pone en SINGLE_USER WITH ROLLBACK IMMEDIATE, que cortaría una conexión abierta en ella.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$ServerInstance,
+        [Parameter(Mandatory = $true)][string]$Database,
+        [int]$TimeoutSeconds = 30
+    )
+    $b = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
+    $b["Data Source"] = $ServerInstance
+    $b["Initial Catalog"] = "master"
+    $b["Integrated Security"] = $true
+    $b["Pooling"] = $false
+    $b["Connect Timeout"] = 15
+    $conn = New-Object System.Data.SqlClient.SqlConnection($b.ConnectionString)
+    try {
+        $conn.Open()
+        $cmd = $conn.CreateCommand()
+        $cmd.CommandTimeout = $TimeoutSeconds + 15
+        $cmd.CommandText = "DECLARE @r INT; EXEC @r = sys.sp_getapplock @Resource = @Recurso, @LockMode = 'Exclusive', @LockOwner = 'Session', @LockTimeout = @Espera; SELECT @r;"
+        [void]$cmd.Parameters.AddWithValue("@Recurso", (Get-GymMigrationLockName -Database $Database))
+        [void]$cmd.Parameters.AddWithValue("@Espera", $TimeoutSeconds * 1000)
+        $result = [int]$cmd.ExecuteScalar()
+        if ($result -lt 0) {
+            throw "Otro puesto está instalando, actualizando o revirtiendo la base [$Database] en '$ServerInstance' (esperado: $TimeoutSeconds s; sp_getapplock=$result). Espere a que termine y vuelva a intentarlo. Operación cancelada sin cambios."
+        }
+        return $conn
+    } catch {
+        $conn.Dispose()
+        throw
+    }
+}
+
+function Get-GymMigrationLockName {
+    param([Parameter(Mandatory = $true)][string]$Database)
+    return "GymMigracion:" + $Database.ToLowerInvariant()
+}
+
+function Test-GymMigrationLock {
+    param($Connection, [Parameter(Mandatory = $true)][string]$Database)
+    if ($null -eq $Connection -or $Connection.State -ne [System.Data.ConnectionState]::Open) { return $false }
+    try {
+        $cmd = $Connection.CreateCommand()
+        $cmd.CommandTimeout = 15
+        $cmd.CommandText = "SELECT APPLOCK_MODE('public', @Recurso, 'Session');"
+        [void]$cmd.Parameters.AddWithValue("@Recurso", (Get-GymMigrationLockName -Database $Database))
+        return ([string]$cmd.ExecuteScalar() -eq "Exclusive")
+    } catch { return $false }
+}
+
 function Get-GymSqlInstanceInfo {
     <#
     .SYNOPSIS

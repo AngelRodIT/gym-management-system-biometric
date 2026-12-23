@@ -351,14 +351,15 @@ function Get-SchemaLines([string]$Instance, [string]$Database) {
     )
     $all = New-Object System.Collections.Generic.List[string]
     foreach ($q in $queries) { foreach ($row in (Get-SqlRows $Instance $Database $q)) { $all.Add($row) } }
-    foreach ($name in (Get-SqlRows $Instance $Database "SELECT OBJECT_NAME(object_id) FROM sys.sql_modules;")) {
+    foreach ($name in (Get-SqlRows $Instance $Database "SELECT ISNULL(OBJECT_NAME(m.object_id), t.name) FROM sys.sql_modules m LEFT JOIN sys.triggers t ON t.object_id = m.object_id;")) {
         $all.Add("MOD|$name|" + (Get-TextSha256 (Get-NormalizedModule (Get-ModuleDefinition $Instance $Database $name))))
     }
     return ,(@($all) | Sort-Object)
 }
 
 function Get-ModuleDefinition([string]$Instance, [string]$Database, [string]$Name) {
-    return [string](Invoke-SqlScalar $Instance $Database "SELECT definition FROM sys.sql_modules WHERE object_id = OBJECT_ID(N'dbo.$Name');")
+    # Un trigger de base no está en sys.objects: OBJECT_ID/OBJECT_NAME no lo resuelven. Deshabilitado no protege, así que cuenta como diferencia.
+    return [string](Invoke-SqlScalar $Instance $Database "SELECT m.definition + CASE WHEN t.is_disabled = 1 THEN N' /* DESHABILITADO */' ELSE N'' END FROM sys.sql_modules m LEFT JOIN sys.triggers t ON t.object_id = m.object_id WHERE ISNULL(OBJECT_NAME(m.object_id), t.name) = N'$Name';")
 }
 
 function Get-NormalizedModule([string]$Definition) {
@@ -1502,14 +1503,7 @@ GO
             $migAnterior = Join-Path $workRoot "migraciones-anteriores"
             Copy-Item -LiteralPath (Join-Path $RepoRoot "database\migrations") -Destination $migAnterior -Recurse
             Remove-Item -LiteralPath (Join-Path $migAnterior "010_referencias_cobro_con_sesion.sql")
-            Write-Utf8File (Join-Path $migAnterior "007_anulacion_titularidad.sql") @"
-CREATE OR ALTER PROCEDURE dbo.usp_ReferenciaCobro_Emitir @ReferenciaOperacion NVARCHAR(64), @IdMiembro BIGINT, @OperadorId BIGINT, @OperadorUsuario NVARCHAR(50)
-WITH EXECUTE AS OWNER AS
-INSERT INTO dbo.ReferenciasCobroEmitidas (ReferenciaOperacion, IdMiembro, OperadorId, OperadorUsuario) VALUES (@ReferenciaOperacion, @IdMiembro, @OperadorId, @OperadorUsuario);
-GO
-GRANT EXECUTE ON dbo.usp_ReferenciaCobro_Emitir TO [rl_GymAppRuntime];
-GO
-"@ $true
+            Copy-Item -LiteralPath (Join-Path $RepoRoot "scripts\fixtures\007_anulacion_titularidad_historica.sql") -Destination (Join-Path $migAnterior "007_anulacion_titularidad.sql") -Force
             $r = Invoke-ChildScript $buildScript @("-RepoRoot", $RepoRoot, "-BinDirectory", $bin2, "-MigrationsDirectory", $migAnterior, "-OutputDirectory", (Join-Path $workRoot "artefactos-anterior"), "-Version", (([string]$manifestV1.versionBase) + "-anterior"), "-Commit", [string]$manifestV1.commit)
             $zipAnterior = @(Get-ChildItem -LiteralPath (Join-Path $workRoot "artefactos-anterior") -Filter "*.zip" -File -ErrorAction SilentlyContinue) | Select-Object -First 1 -ExpandProperty FullName
             $nivelRepo = Get-GymPackageMigrationNumber -MigrationsDirectory (Join-Path $RepoRoot "database\migrations")
@@ -1535,6 +1529,64 @@ GO
                 if ($r.ExitCode -ne 1) { Show-ChildOutput $r "Install-Gym (paquete anterior)" }
             }
             Set-GymDatabaseMigrationNumber -SqlcmdExe $sqlcmdExe -ServerInstance $testInstance -Database $dbName -Number $nivelRepo
+
+            # #69: el instalador que viaja en un paquete antiguo no tiene esa comprobación ni el bloqueo. Se reproduce quitándoselos a
+            # una copia: su 007 histórica debe chocar con el trigger de la base y la operación, compensarse.
+            $scriptsAntiguos = Join-Path $workRoot "instalador-antiguo"
+            Copy-Item -LiteralPath (Split-Path -Parent $installScript) -Destination $scriptsAntiguos -Recurse
+            $instaladorAntiguo = Join-Path $scriptsAntiguos "Install-Gym.ps1"
+            $textoNuevo = Get-Content -LiteralPath $instaladorAntiguo -Raw -Encoding UTF8
+            $textoAntiguo = [regex]::Replace($textoNuevo, '(?m)^(\s+)(if \(\$sqlInfo\.DatabaseExists\) \{ )?Assert-PackageMigrationsNotOlder -PackageRoot \$packageRoot( \})?\s*$', '$1# (sin comprobación)')
+            $textoAntiguo = [regex]::Replace($textoAntiguo, '(?m)^(\s+)Enter-MigrationLock\b.*$', '$1# (sin bloqueo)').Replace('if (-not (Test-GymMigrationLock -Connection $script:MigrationLock -Database $script:DatabaseName)) {', 'if ($false) {')
+            Write-Utf8File $instaladorAntiguo $textoAntiguo $true
+            $dbAntes = Get-DbFingerprint $testInstance $dbName
+            $appAntes = Get-DirFingerprint $appDir
+            $r = Invoke-ChildScript $instaladorAntiguo ($baseArgs + @("-PackagePath", $zipAnterior, "-BackupDirectory", $backupDir))
+            $stAntiguo = Get-Content -LiteralPath $stateFile -Raw -Encoding UTF8 | ConvertFrom-Json
+            Assert-Check "Protección en el servidor: un instalador antiguo con la 007 histórica falla en el trigger de la base y se compensa (base con la 010 y aplicación intactas) (#69)" (
+                ($r.ExitCode -eq 1) -and ($r.Output -match 'Aplicando migraci.n 007') -and ($r.Output -match '50110') -and ($r.Output -notmatch 'Aplicando migraci.n 008') -and
+                ((Get-DbFingerprint $testInstance $dbName) -eq $dbAntes) -and ((Get-DirFingerprint $appDir) -eq $appAntes) -and ($null -eq $stAntiguo.operacionEnCurso)
+            ) "código $($r.ExitCode)"
+            if (($r.ExitCode -ne 1) -or ($r.Output -notmatch '50110')) { Show-ChildOutput $r "Install-Gym (instalador antiguo simulado)" }
+
+            # #69: dos puestos sobre la misma base. El primero (aquí, el ensayo) tiene el bloqueo de migración; el segundo no toca nada.
+            $dbAntes = Get-DbFingerprint $testInstance $dbName
+            $estadoAntes = Get-Content -LiteralPath $stateFile -Raw -Encoding UTF8
+            $bloqueo = Enter-GymMigrationLock -ServerInstance $testInstance -Database $dbName
+            try { $r = Invoke-ChildScript $installScript ($baseArgs + @("-PackagePath", $zipV2, "-BackupDirectory", $backupDir)) } finally { $bloqueo.Dispose() }
+            Assert-Check "Exclusión entre puestos: con otra migración en curso sobre la base, el instalador espera y cancela sin cambios (#69)" (
+                ($r.ExitCode -eq 1) -and ($r.Output -match 'Otro puesto est. instalando') -and ((Get-DbFingerprint $testInstance $dbName) -eq $dbAntes) -and
+                ((Get-Content -LiteralPath $stateFile -Raw -Encoding UTF8) -eq $estadoAntes) -and -not (Test-Path -LiteralPath (Join-Path $installRoot "app.nueva"))
+            ) "código $($r.ExitCode)"
+            if ($r.ExitCode -ne 1) { Show-ChildOutput $r "Install-Gym (bloqueo de migración ocupado)" }
+
+            # Carrera determinista: la base está en la 009 cuando el puesto con el paquete antiguo queda esperando el bloqueo; el primero
+            # confirma la 010 y lo suelta. El segundo debe volver a leer la versión DENTRO del bloqueo y rechazar su paquete.
+            Invoke-SqlNonQuery $testInstance $dbName "DROP TRIGGER TR_GymReferenciasCobro_ExigirSesion ON DATABASE; DROP PROCEDURE dbo.usp_ReferenciaCobro_Emitir, dbo.usp_ReferenciaCobro_Anular; EXEC sys.sp_dropextendedproperty @name = N'GymMigracionAplicada';"
+            $nivelInicial = Get-GymDatabaseMigrationNumber -SqlcmdExe $sqlcmdExe -ServerInstance $testInstance -Database $dbName
+            $carreraOut = Join-Path $workRoot "carrera.out.txt"; $carreraErr = Join-Path $workRoot "carrera.err.txt"
+            $carreraArgs = @(@("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $installScript) + $baseArgs + @("-PackagePath", $zipAnterior, "-BackupDirectory", $backupDir) | ForEach-Object { if ([string]$_ -match '\s') { '"' + [string]$_ + '"' } else { [string]$_ } })
+            $enEspera = $false
+            $bloqueo = Enter-GymMigrationLock -ServerInstance $testInstance -Database $dbName
+            try {
+                $carrera = Start-Process -FilePath "powershell.exe" -ArgumentList $carreraArgs -PassThru -NoNewWindow -RedirectStandardOutput $carreraOut -RedirectStandardError $carreraErr
+                $null = $carrera.Handle
+                $limiteCarrera = (Get-Date).AddSeconds(180)
+                while (-not $enEspera -and -not $carrera.HasExited -and (Get-Date) -lt $limiteCarrera) {
+                    $enEspera = ([int](Invoke-SqlScalar $testInstance "master" "SELECT COUNT(*) FROM sys.dm_tran_locks WHERE resource_type = N'APPLICATION' AND request_status = N'WAIT';") -ge 1)
+                    if (-not $enEspera) { Start-Sleep -Milliseconds 200 }
+                }
+                [void](Invoke-GymSqlcmd -SqlcmdExe $sqlcmdExe -ServerInstance $testInstance -Database $dbName -InputFile (Join-Path $RepoRoot "database\migrations\010_referencias_cobro_con_sesion.sql") -Description "010 confirmada por el primer puesto")
+                Set-GymDatabaseMigrationNumber -SqlcmdExe $sqlcmdExe -ServerInstance $testInstance -Database $dbName -Number $nivelRepo
+            } finally { $bloqueo.Dispose() }
+            $carreraTermino = $carrera.WaitForExit(300000)
+            if (-not $carreraTermino) { $carrera.Kill() } else { $carrera.WaitForExit() }
+            $carreraTexto = [string](Get-Content -LiteralPath $carreraOut -Raw)
+            Assert-Check "Carrera entre dos puestos: el paquete antiguo que esperaba con la base en la 009 se rechaza al confirmarse la 010 (#69)" (
+                $enEspera -and ($nivelInicial -lt 10) -and $carreraTermino -and ($carrera.ExitCode -eq 1) -and ($carreraTexto -match 'paquete es anterior a la base') -and
+                ($carreraTexto -notmatch 'Aplicando migraci') -and ((Get-DbFingerprint $testInstance $dbName) -eq $dbAntes) -and ((Get-DirFingerprint $appDir) -eq $appAntes)
+            ) "en espera=$enEspera; nivel inicial=$nivelInicial; código=$($carrera.ExitCode)"
+            if ($carreraTexto -notmatch 'paquete es anterior a la base') { Write-Host $carreraTexto -ForegroundColor DarkGray }
 
             # Item 4: -ServerInstance B -InitializeDatabase con la app apuntando a A se rechaza ANTES de crear nada en B
             $otherDbBefore = [int](Invoke-SqlScalar $otherInstance "master" "SELECT CASE WHEN DB_ID(N'$dbName') IS NULL THEN 0 ELSE 1 END;")

@@ -2446,3 +2446,31 @@ BEGIN
     END CATCH;
 END
 GO
+
+
+/*==========================================================
+  TRIGGER DE BASE: versiones sin sesión de los procedimientos de referencias de cobro (migración 010)
+  - Va al final: rechaza que un script anterior los reemplace.
+==========================================================*/
+
+CREATE OR ALTER TRIGGER TR_GymReferenciasCobro_ExigirSesion
+ON DATABASE
+FOR CREATE_PROCEDURE, ALTER_PROCEDURE
+AS
+BEGIN
+    -- La versión de estos procedimientos se reconoce por su firma: todas las que exigen la sesión tienen @TokenSesion y las
+    -- anteriores a la 010 reciben el operador como parámetro. Se comprueba el resultado, venga del script que venga.
+    SET NOCOUNT ON;
+
+    IF EXISTS (
+        SELECT 1
+        FROM (VALUES (OBJECT_ID(N'dbo.usp_ReferenciaCobro_Emitir', N'P')), (OBJECT_ID(N'dbo.usp_ReferenciaCobro_Anular', N'P'))) AS v(id)
+        WHERE v.id IS NOT NULL
+          AND (NOT EXISTS (SELECT 1 FROM sys.parameters AS p WHERE p.object_id = v.id AND p.name = N'@TokenSesion')
+               OR EXISTS (SELECT 1 FROM sys.parameters AS p WHERE p.object_id = v.id AND p.name IN (N'@OperadorId', N'@OperadorUsuario')))
+    )
+    BEGIN
+        THROW 50110, N'Esta base ya tiene la migración 010: no se admite una versión de usp_ReferenciaCobro_Emitir o usp_ReferenciaCobro_Anular que no exija la sesión del operador. El paquete o el script es anterior a la base; usa uno igual o más reciente.', 1;
+    END;
+END
+GO
