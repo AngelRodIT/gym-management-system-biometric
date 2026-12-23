@@ -102,11 +102,17 @@
                     <Button x:Name="btnCobrarRenovacion" Style="{StaticResource TactilSecondary}" Margin="0,10,0,0" Content="Cobrar renovación"
                             Visibility="Collapsed" Click="CobrarRenovacion_Click"/>
                 </StackPanel>
-                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                <!-- Nombre y plan en una línea y veredicto fijo: por largos que sean los datos, solo se desplaza el detalle -->
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
                     <StackPanel>
                         <TextBlock Text="Datos del socio" FontSize="18" FontWeight="SemiBold"/>
                         <TextBlock Text="Nombre" Style="{StaticResource Etiqueta}" Margin="0,10,0,3"/>
-                        <TextBlock x:Name="txtNombre" Text="—" FontSize="22" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                        <TextBlock x:Name="txtNombre" Text="—" FontSize="22" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"
+                                   ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
                         <Grid Margin="0,10,0,14">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="2*"/>
@@ -114,28 +120,33 @@
                             </Grid.ColumnDefinitions>
                             <StackPanel Margin="0,0,12,0">
                                 <TextBlock Text="Membresía" Style="{StaticResource Etiqueta}"/>
-                                <TextBlock x:Name="txtMembresia" Text="—" FontSize="16" TextWrapping="Wrap"/>
+                                <TextBlock x:Name="txtMembresia" Text="—" FontSize="16" TextTrimming="CharacterEllipsis"
+                                           ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
                             </StackPanel>
                             <StackPanel Grid.Column="1">
                                 <TextBlock Text="Vigencia" Style="{StaticResource Etiqueta}"/>
                                 <TextBlock x:Name="txtFechaFin" Text="—" FontSize="16"/>
                             </StackPanel>
                         </Grid>
-                        <Border x:Name="bdDecision" Background="{DynamicResource Soft}" BorderBrush="{DynamicResource Line}" BorderThickness="1" CornerRadius="8" Padding="16,12">
-                            <StackPanel>
-                                <DockPanel x:Name="cabeceraLectura" Margin="0,0,0,4" Visibility="Collapsed">
-                                    <TextBlock x:Name="txtHoraLectura" DockPanel.Dock="Right" FontSize="13" Foreground="{DynamicResource Ink2}"/>
-                                    <TextBlock x:Name="txtIconoLectura" DockPanel.Dock="Left" FontSize="13" FontWeight="Bold" Margin="0,0,7,0"/>
-                                    <TextBlock x:Name="txtTituloLectura" FontSize="13" FontWeight="SemiBold"/>
-                                </DockPanel>
-                                <TextBlock x:Name="txtDecision" Text="Esperando lectura de huella…" FontSize="21" FontWeight="Bold" Foreground="{DynamicResource Ink2}" TextWrapping="Wrap"/>
-                                <TextBlock x:Name="txtMotivoDecision" TextWrapping="Wrap" Margin="0,4,0,0"/>
-                                <TextBlock x:Name="txtAccionDecision" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,4,0,0"/>
-                                <TextBlock x:Name="txtAsistencia" FontSize="13" Foreground="{DynamicResource Ink2}" TextWrapping="Wrap" Margin="0,4,0,0"/>
-                            </StackPanel>
-                        </Border>
                     </StackPanel>
-                </ScrollViewer>
+                    <Border x:Name="bdDecision" Grid.Row="1" VerticalAlignment="Top" Background="{DynamicResource Soft}" BorderBrush="{DynamicResource Line}" BorderThickness="1" CornerRadius="8" Padding="16,12">
+                        <DockPanel>
+                            <DockPanel x:Name="cabeceraLectura" DockPanel.Dock="Top" Margin="0,0,0,4" Visibility="Collapsed">
+                                <TextBlock x:Name="txtHoraLectura" DockPanel.Dock="Right" FontSize="13" Foreground="{DynamicResource Ink2}"/>
+                                <TextBlock x:Name="txtIconoLectura" DockPanel.Dock="Left" FontSize="13" FontWeight="Bold" Margin="0,0,7,0"/>
+                                <TextBlock x:Name="txtTituloLectura" FontSize="13" FontWeight="SemiBold"/>
+                            </DockPanel>
+                            <TextBlock x:Name="txtDecision" DockPanel.Dock="Top" Text="Esperando lectura de huella…" FontSize="21" FontWeight="Bold" Foreground="{DynamicResource Ink2}" TextWrapping="Wrap"/>
+                            <ScrollViewer VerticalScrollBarVisibility="Auto" PanningMode="VerticalOnly">
+                                <StackPanel>
+                                    <TextBlock x:Name="txtMotivoDecision" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                                    <TextBlock x:Name="txtAccionDecision" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                                    <TextBlock x:Name="txtAsistencia" FontSize="13" Foreground="{DynamicResource Ink2}" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                                </StackPanel>
+                            </ScrollViewer>
+                        </DockPanel>
+                    </Border>
+                </Grid>
             </DockPanel>
         </Border>
 
@@ -321,8 +332,8 @@
                     </Grid>
                     <Grid Margin="0,0,0,8">
                         <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="100"/>
-                            <ColumnDefinition Width="150"/>
+                            <ColumnDefinition Width="80"/>
+                            <ColumnDefinition Width="140"/>
                             <ColumnDefinition Width="*"/>
                         </Grid.ColumnDefinitions>
                         <StackPanel Grid.Column="0" Margin="0,0,8,0">
@@ -334,7 +345,7 @@
                             <TextBox x:Name="txtContFechaHora" Height="28" Padding="6,4" Margin="0,3,0,0"/>
                         </StackPanel>
                         <StackPanel Grid.Column="2">
-                            <TextBlock Text="Motivo (p. ej. hoja 3, folio 12)" FontSize="12" Foreground="{DynamicResource Ink2}"/>
+                            <TextBlock Text="Motivo (hoja y folio)" ToolTip="Por ejemplo: hoja 3, folio 12" FontSize="12" Foreground="{DynamicResource Ink2}"/>
                             <TextBox x:Name="txtContMotivo" Height="28" Padding="6,4" MaxLength="300" Margin="0,3,0,0"/>
                         </StackPanel>
                     </Grid>

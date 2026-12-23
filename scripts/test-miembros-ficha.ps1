@@ -439,29 +439,96 @@ public sealed class PruebaFicha : MarshalByRefObject
         Pulsar(opciones);
         Bombear();
         bool lectorOculto = lectorAntes && !IsWindowVisible(ventanaLector);
-        string[,] formularios =
-        {
-            { "txtManualSocioId", "txtManualMotivo", "btnRegistrarManual", "entrada-manual" },
-            { "txtContInicio", "txtContMotivo", "btnCargarContingencia", "contingencia" },
-            { "txtExcepcionSocioId", "txtMotivoExcepcion", "btnRegistrarExcepcion", "excepcion" }
-        };
         for (int i = 0; i < 3; i++)
         {
-            Expander formulario = Contenedor<Expander>(Campo<FrameworkElement>(bajo, formularios[i, 2]));
-            formulario.IsExpanded = true;
-            Bombear();
-            for (int j = 0; j < 3; j++) if (!Dentro(Campo<FrameworkElement>(bajo, formularios[i, j]), bajo)) fuera.Add(formularios[i, j]);
-            if (!Dentro(Campo<TextBlock>(bajo, "txtDecision"), bajo)) fuera.Add("decisión con " + formularios[i, 3]);
-            CapturarVentana(bajo, "12-modo-acceso-480-" + formularios[i, 3]);
+            Expander formulario = AbrirFormulario(bajo, i);
+            foreach (string n in CamposFormulario(i)) if (!Dentro(Campo<FrameworkElement>(bajo, n), bajo)) fuera.Add(n);
+            // Etiquetas recortadas: Dentro también falla si el texto no cabe en su columna.
+            fuera.AddRange(Descendientes<TextBlock>(formulario).Where(x => VisualTreeHelper.GetParent(x) is StackPanel && x.IsVisible && x.Text.Length > 0 && !Dentro(x, bajo)).Select(x => "«" + x.Text + "»"));
+            if (!VeredictoVisible(bajo)) fuera.Add("veredicto con el formulario " + (i + 1));
+            CapturarVentana(bajo, "12-modo-acceso-480-formulario-" + (i + 1));
             formulario.IsExpanded = false;
             Bombear();
         }
+        Comprobar("Modo acceso con 480 de alto: «Más opciones» abre entrada manual, contingencia y excepción con sus campos, etiquetas y botón dentro del área visible",
+            fuera.Count == 0 && lectorOculto, "lector oculto=" + lectorOculto + ", fuera: " + string.Join(", ", fuera));
+
+        // Lectura nueva con el panel abierto, con el nombre y el plan más largos que admite la base (100 caracteres).
+        string nombre = Relleno("Maximiliana Guadalupe Fernández de la Garza y Montemayor "), plan = Relleno("Plan familiar anual con acceso ilimitado ");
+        OtroPuesto("INSERT INTO dbo.Membresias (nombre, duracion, precio, unidadDuracion, activa) VALUES (N'" + plan + "', 1, 600, N'Meses', 0);"
+            + "INSERT INTO dbo.Miembros (nombre, estado, fechaRegistro, fechaInicio, fechaFin, idMembresia) VALUES (N'" + nombre + "', N'Inactivo', GETDATE(), DATEADD(DAY, -40, GETDATE()), DATEADD(DAY, -10, GETDATE()), SCOPE_IDENTITY());");
+        Pulsar(Campo<Button>(bajo, "btnNoPasa"));
+        Leer(bajo, nombre, plan);
+        CapturarVentana(bajo, "12-modo-acceso-480-textos-largos");
+        TextBlock txtPlan = Campo<TextBlock>(bajo, "txtMembresia");
+        bool largos = nombre.Length == 100 && Campo<TextBlock>(bajo, "txtNombre").Text == nombre && txtPlan.Text == plan
+            && Dentro(Campo<TextBlock>(bajo, "txtNombre"), bajo) && Dentro(txtPlan, bajo) && Dentro(Campo<TextBlock>(bajo, "txtFechaFin"), bajo);
+        bool veredicto = VeredictoVisible(bajo);
         Pulsar(opciones);
         Bombear();
-        bool vuelve = Dentro(Campo<Border>(bajo, "tarjetaLector"), bajo) && IsWindowVisible(ventanaLector) && !Campo<ScrollViewer>(bajo, "scrollFormularios").IsVisible;
-        Comprobar("Modo acceso con 480 de alto: «Más opciones» abre entrada manual, contingencia y excepción con sus campos y su botón dentro del área visible",
-            fuera.Count == 0 && lectorOculto && vuelve, "lector oculto=" + lectorOculto + ", vuelve al lector=" + vuelve + ", fuera: " + string.Join(", ", fuera));
+        bool vuelve = Dentro(Campo<Border>(bajo, "tarjetaLector"), bajo) && IsWindowVisible(ventanaLector) && !Campo<ScrollViewer>(bajo, "scrollFormularios").IsVisible && VeredictoVisible(bajo);
+        Comprobar("Con «Más opciones» abierto, una lectura nueva con nombre y plan de 100 caracteres muestra el veredicto y sus acciones",
+            largos && veredicto && vuelve, "datos=" + largos + ", veredicto=" + veredicto + " (" + Campo<TextBlock>(bajo, "txtDecision").Text + "), vuelve al lector=" + vuelve);
+
+        // A ambos lados del umbral: cada formulario se alcanza y el veredicto no se pierde.
+        fuera.Clear();
+        bajo.Width = 1040;
+        foreach (int alto in new[] { 480, 600, 719, 720, 721, 768 })
+        {
+            bajo.Height = alto;
+            Bombear();
+            bool compacta = alto < 720;
+            if (Math.Abs(bajo.ActualHeight - alto) > 0.5 || opciones.IsVisible != compacta || Campo<ScrollViewer>(bajo, "scrollFormularios").IsVisible == compacta) fuera.Add(alto + ": distribución");
+            if (compacta) { Pulsar(opciones); Bombear(); }
+            for (int i = 0; i < 3; i++)
+            {
+                string[] campos = CamposFormulario(i);
+                Expander formulario = AbrirFormulario(bajo, i);
+                if (!Dentro(Campo<FrameworkElement>(bajo, campos[0]), bajo)) fuera.Add(alto + ": " + campos[0]);
+                FrameworkElement boton = Campo<FrameworkElement>(bajo, campos[2]);
+                boton.BringIntoView();
+                Bombear();
+                if (!Dentro(boton, bajo)) fuera.Add(alto + ": " + campos[2]);
+                if (!VeredictoVisible(bajo)) fuera.Add(alto + ": veredicto");
+                formulario.IsExpanded = false;
+                Bombear();
+            }
+            if (alto == 720) CapturarVentana(bajo, "12-modo-acceso-720");
+            if (compacta) { Pulsar(opciones); Bombear(); }
+        }
+        Comprobar("De 480 a 768 de alto, a ambos lados del umbral de 720, se alcanzan los tres formularios y el veredicto sigue a la vista", fuera.Count == 0, "fuera: " + string.Join(", ", fuera));
         bajo.Hide();
+    }
+
+    private static string[] CamposFormulario(int i)
+    {
+        return new[]
+        {
+            new[] { "txtManualSocioId", "txtManualMotivo", "btnRegistrarManual" },
+            new[] { "txtContInicio", "txtContMotivo", "btnCargarContingencia" },
+            new[] { "txtExcepcionSocioId", "txtMotivoExcepcion", "btnRegistrarExcepcion" }
+        }[i];
+    }
+
+    private static Expander AbrirFormulario(SistemaAcceso acceso, int i)
+    {
+        Expander formulario = Contenedor<Expander>(Campo<FrameworkElement>(acceso, CamposFormulario(i)[2]));
+        formulario.IsExpanded = true;
+        Bombear();
+        return formulario;
+    }
+
+    private static bool VeredictoVisible(SistemaAcceso acceso)
+    {
+        TextBlock veredicto = Campo<TextBlock>(acceso, "txtDecision");
+        return veredicto.Text.StartsWith("NO ADMITIR", StringComparison.Ordinal)
+            && new FrameworkElement[] { veredicto, Campo<TextBlock>(acceso, "txtTituloLectura"), Campo<Button>(acceso, "btnCobrarYPasar"), Campo<Button>(acceso, "btnNoPasa") }.All(x => Dentro(x, acceso));
+    }
+
+    private static string Relleno(string texto)
+    {
+        while (texto.Length < 100) texto += texto;
+        return texto.Substring(0, 99).Replace("'", "") + "Z";
     }
 
     private static void RecorrerCobro()
@@ -1111,7 +1178,7 @@ INSERT INTO dbo.Miembros (nombre, telefono, direccion, edad, estado, fechaRegist
         $partes = $linea -split "`t", 3
         Assert-Check $partes[1] ($partes[0] -eq "PASS") $partes[2]
     }
-    Assert-Check "Se ejecutaron todas las comprobaciones de la ficha" ($passedChecks + $failedChecks -ge 33) "$($passedChecks + $failedChecks) comprobaciones"
+    Assert-Check "Se ejecutaron todas las comprobaciones de la ficha" ($passedChecks + $failedChecks -ge 35) "$($passedChecks + $failedChecks) comprobaciones"
 } catch {
     Assert-Check "Prueba de la ficha de Miembros" $false $_.Exception.Message
 } finally {
