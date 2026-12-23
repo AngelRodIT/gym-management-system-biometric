@@ -55,6 +55,7 @@ namespace BiometricApp
         // Intento para el que se pidió la muestra que el SDK tiene pendiente. El callback no dice a qué petición responde: solo hay
         // una pendiente a la vez (_capturandoFlag) y no se pide otra hasta que esa termina.
         private int _intentoSolicitado = 0;
+        private volatile Modo _modoSolicitado = Modo.Ninguno;
         private const int EsperaCancelacionMs = 1000;
         public const int CAPTURAS_REQUERIDAS = 4;
 
@@ -321,6 +322,8 @@ namespace BiometricApp
 
             // Evitar doble llamada simultánea con Interlocked (seguro entre hilos)
             if (Interlocked.CompareExchange(ref _capturandoFlag, 1, 0) != 0) return;
+            // El modo se lee antes que el intento: si cambia en medio, la muestra queda como anterior y se descarta avisando.
+            _modoSolicitado = _modoActual;
             Volatile.Write(ref _intentoSolicitado, IntentoEnrolamiento);
 
             try
@@ -378,6 +381,7 @@ namespace BiometricApp
             {
                 // La muestra es del intento que la pidió, no del que esté vigente al llegar. Se lee antes de liberar la bandera.
                 int intento = Volatile.Read(ref _intentoSolicitado);
+                Modo modoSolicitado = _modoSolicitado;
 
                 // Liberar la bandera — ya concluyó el intento de captura
                 Interlocked.Exchange(ref _capturandoFlag, 0);
@@ -390,8 +394,7 @@ namespace BiometricApp
                      captureResult.ResultCode == Constants.ResultCode.DP_INVALID_DEVICE);
                 if (intento != IntentoEnrolamiento && !lectorPerdido)
                 {
-                    // Pedida antes de repetir o cambiar de modo: se descarta (también si trae una huella) y se pide la vigente.
-                    IniciarCaptura();
+                    DescartarMuestraAnterior(modoSolicitado, captureResult != null && captureResult.Data != null);
                     return;
                 }
 
@@ -449,7 +452,12 @@ namespace BiometricApp
                     return;
                 }
 
-                if (_modoActual == Modo.Verificacion)
+                if (intento != IntentoEnrolamiento)
+                {
+                    // Se repitió o cambió de modo mientras se extraían las características.
+                    DescartarMuestraAnterior(modoSolicitado, true);
+                }
+                else if (_modoActual == Modo.Verificacion)
                 {
                     ProcesarVerificacion(fmd);
                 }
@@ -462,6 +470,20 @@ namespace BiometricApp
             {
                 NotificarErrorLector("Excepción al procesar captura biométrica: " + ex.Message);
             }
+        }
+
+        // Muestra pedida antes de repetir o cambiar de modo: se descarta (también si trae una huella) y se pide la vigente.
+        // En la vista de acceso, como toda captura descartada, invalida la decisión pendiente. Si se pidió allí y llega con otro modo
+        // (se abrió un alta), solo avisa si alguien puso el dedo: abrir el alta sin que nadie toque el lector no debe borrar la
+        // decisión de la persona anterior.
+        private void DescartarMuestraAnterior(Modo modoSolicitado, bool hayHuella)
+        {
+            if (_modoActual == Modo.Verificacion || (modoSolicitado == Modo.Verificacion && hayHuella))
+            {
+                EmitirCapturaDescartada("La lectura se interrumpió. Vuelva a colocar el dedo.");
+            }
+
+            IniciarCaptura();
         }
 
         // null si la imagen no permite extraer características.
@@ -505,6 +527,11 @@ namespace BiometricApp
         {
             if (_modoActual != Modo.Verificacion) return;
 
+            EmitirCapturaDescartada(motivo);
+        }
+
+        private void EmitirCapturaDescartada(string motivo)
+        {
             var handlers = CapturaDescartada;
             if (handlers == null) return;
 

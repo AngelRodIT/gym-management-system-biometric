@@ -549,6 +549,34 @@ namespace BiometricApp.Tests
                     sdk.CompletarIntento();
                 });
 
+                Probar(resultados, "callback del SDK en el lector de acceso: toda captura descartada avisa para invalidar la decisión pendiente", () =>
+                {
+                    CaptureResult incompleta = new CaptureResult(Constants.ResultCode.DP_FAILURE, Constants.CaptureQuality.DP_QUALITY_READER_FAILED, 0, null);
+                    ExigirAviso("sin resultado", sdk => sdk.Responder(null));
+                    ExigirAviso("incompleta", sdk => sdk.Responder(incompleta));
+                    ExigirAviso("sin características", sdk => { sdk.Lector.SeamExtraerCaracteristicas = f => null; sdk.Tocar(); });
+                    // Muestras de una petición anterior: la vista de acceso se detuvo y volvió a verificar (p. ej. al cerrar un alta).
+                    Action<SdkSimulado> reanudar = sdk => { sdk.Lector.Detener(); sdk.Lector.IniciarVerificacion(); };
+                    ExigirAviso("anterior con huella", sdk => { reanudar(sdk); sdk.Tocar(); });
+                    ExigirAviso("anterior cancelada", sdk => { reanudar(sdk); sdk.EntregarCancelacion(); });
+                    ExigirAviso("detenida y reanudada al extraer", sdk => { sdk.Lector.SeamExtraerCaracteristicas = f => { reanudar(sdk); return Dedo(10); }; sdk.Tocar(); });
+                    // Pedida por el acceso y entregada con el alta ya abierta o tras «Repetir captura» en ella.
+                    ExigirAviso("huella al abrir el alta", sdk => { sdk.Lector.IniciarEnrolamiento(); sdk.Tocar(); Exigir(sdk.Progreso == 0, "contó para el alta"); });
+                    ExigirAviso("huella al repetir en el alta", sdk => { sdk.Lector.IniciarEnrolamiento(); sdk.Lector.IniciarEnrolamiento(); sdk.Tocar(); Exigir(sdk.Progreso == 0, "contó para el alta"); });
+                });
+
+                Probar(resultados, "abrir un alta sin que nadie toque el lector no borra la decisión de la persona anterior", () =>
+                {
+                    int avisos = 0;
+                    SdkSimulado sdk = new SdkSimulado();
+                    sdk.Lector.CapturaDescartada += (s, m) => avisos++;
+                    sdk.Lector.IniciarVerificacion();
+                    sdk.Lector.IniciarEnrolamiento();
+                    sdk.EntregarCancelacion();
+                    Exigir(avisos == 0, "avisó de una captura que nadie hizo");
+                    sdk.CompletarIntento();
+                });
+
                 Probar(resultados, "si el SDK no avisa de la cancelación, el lector vuelve a pedir una muestra por sí solo", () =>
                 {
                     SdkSimulado sdk = new SdkSimulado();
@@ -571,9 +599,22 @@ namespace BiometricApp.Tests
             return resultados;
         }
 
+        private static void ExigirAviso(string caso, Action<SdkSimulado> descartar)
+        {
+            SdkSimulado sdk = new SdkSimulado();
+            int avisos = 0, identificaciones = 0;
+            sdk.Lector.CapturaDescartada += (s, motivo) => { if (!string.IsNullOrWhiteSpace(motivo)) avisos++; };
+            sdk.Lector.HuellaParaVerificar += (s, f) => identificaciones++;
+            sdk.Lector.IniciarVerificacion();
+            descartar(sdk);
+            Exigir(avisos == 1, caso + ": avisos " + avisos + " (esperado 1)");
+            Exigir(identificaciones == 0, caso + ": se usó para identificar");
+            Exigir(sdk.Pendientes == 1, caso + ": el lector no volvió a pedir una muestra");
+        }
+
         // SDK mínimo: una petición pendiente a la vez, y las respuestas entran por FingerprintManager.OnCaptured, el manejador real
         // de Reader.On_Captured.
-        private sealed class SdkSimulado
+        internal sealed class SdkSimulado
         {
             private static readonly MethodInfo Callback = typeof(FingerprintManager).GetMethod("OnCaptured", BindingFlags.Instance | BindingFlags.NonPublic);
             private int _pendientes;
@@ -612,7 +653,7 @@ namespace BiometricApp.Tests
                 Exigir(Publicadas.Count == 1, "el intento nuevo no publicó su plantilla");
             }
 
-            private void Responder(CaptureResult resultado)
+            public void Responder(CaptureResult resultado)
             {
                 Exigir(Interlocked.CompareExchange(ref _pendientes, 0, 1) == 1, "el lector no había pedido ninguna muestra");
                 Callback.Invoke(Lector, new object[] { resultado });
@@ -722,6 +763,22 @@ namespace BiometricApp.Tests
                     HuellasPuestosTest.Exigir(ReferenceEquals(captura.TemplateHuellaFinal, nueva), "el intento nuevo no dejó su plantilla");
                     captura.ReiniciarEnrolamiento();
                     HuellasPuestosTest.Exigir(captura.TemplateHuellaFinal == null, "repetir tras completar conservó la plantilla");
+                }
+            });
+            HuellasPuestosTest.Probar(resultados, "el control de acceso convierte una muestra de una petición anterior en «lectura no identificada»", () =>
+            {
+                HuellasPuestosTest.SdkSimulado sdk = new HuellasPuestosTest.SdkSimulado();
+                using (UCVerifyFingerprint acceso = new UCVerifyFingerprint())
+                {
+                    List<string> lecturas = new List<string>();
+                    acceso.LecturaNoIdentificada += (s, motivo) => lecturas.Add(motivo);
+                    sdk.Lector.CapturaDescartada += (EventHandler<string>)Delegate.CreateDelegate(typeof(EventHandler<string>), acceso,
+                        typeof(UCVerifyFingerprint).GetMethod("OnCapturaDescartada", BindingFlags.Instance | BindingFlags.NonPublic));
+                    sdk.Lector.IniciarVerificacion();
+                    sdk.Lector.Detener();
+                    sdk.Lector.IniciarVerificacion();
+                    sdk.Tocar();
+                    HuellasPuestosTest.Exigir(lecturas.Count == 1 && !string.IsNullOrWhiteSpace(lecturas[0]), "la vista de acceso no se enteró (avisos " + lecturas.Count + ")");
                 }
             });
             FingerprintManager.ResetearParaPruebas();
@@ -1303,7 +1360,7 @@ namespace BiometricApp.Tests
             foreach ($r in $huellasResultados) {
                 Assert-Check "Huellas (#81): $($r.Key)" ($null -eq $r.Value) $(if ($null -eq $r.Value) { "OK" } else { $r.Value })
             }
-            Assert-Check "Huellas (#81): se ejecutaron los 15 escenarios" ($huellasResultados.Count -eq 15) "$($huellasResultados.Count) escenarios"
+            Assert-Check "Huellas (#81): se ejecutaron los 18 escenarios" ($huellasResultados.Count -eq 18) "$($huellasResultados.Count) escenarios"
 
             # Clean up cache state
             $limpiarMethod.Invoke($null, @())
