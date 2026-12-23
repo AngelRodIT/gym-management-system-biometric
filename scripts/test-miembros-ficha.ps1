@@ -122,8 +122,8 @@ public sealed class PruebaFicha : MarshalByRefObject
         PruebaFicha prueba = (PruebaFicha)dominio.CreateInstanceAndUnwrap(typeof(PruebaFicha).Assembly.FullName, typeof(PruebaFicha).FullName);
         string[] lineas = prueba.Ejecutar(args[1], args[2]);
         File.WriteAllLines(Path.Combine(args[1], "resultados.txt"), lineas, new UTF8Encoding(true));
-        // Los hilos del SDK o de WPF no deben retener el proceso.
-        Environment.Exit(0);
+        // Con los resultados escritos se termina en seco: Environment.Exit puede esperar para siempre a los hilos de WPF o del SDK.
+        System.Diagnostics.Process.GetCurrentProcess().Kill();
         return 0;
     }
 
