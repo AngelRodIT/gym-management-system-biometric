@@ -102,6 +102,14 @@ jobs:
           path: ${{ runner.temp }}/ficha-miembros
           if-no-files-found: warn
 
+      - name: Publicar capturas de las vistas (diseño clásico, datos ficticios)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: diseno-clasico-capturas
+          path: ${{ runner.temp }}/ficha-miembros/vistas
+          if-no-files-found: warn
+
       - name: Ensayo de instalación, actualización y reversión (SQL LocalDB)
         id: test_paquete
         run: |

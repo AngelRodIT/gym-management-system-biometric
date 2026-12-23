@@ -416,7 +416,6 @@ namespace Sistema_Gimnasio
             txtNombre.Text = decision?.NombreSocio ?? "—";
             txtMembresia.Text = decision?.NombrePlan ?? "—";
             txtFechaFin.Text = decision?.FechaFin?.ToString("dd/MM/yyyy") ?? "—";
-            txtIniciales.Text = Iniciales(decision?.NombreSocio);
         }
 
         private void MostrarConsultando(string mensaje)

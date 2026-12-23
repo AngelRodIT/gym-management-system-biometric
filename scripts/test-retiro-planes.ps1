@@ -175,7 +175,7 @@ $membresiasXaml = Get-Content -LiteralPath $membresiasXamlPath -Raw
 $membresiasCs = Get-Content -LiteralPath $membresiasCsPath -Raw
 $pagoButCs = Get-Content -LiteralPath $pagoButCsPath -Raw
 
-Assert-Check "MembresiasWindow replaces TrashCan with explicit Retirar action" ((-not ($membresiasXaml -match 'TrashCanOutline')) -and ($membresiasXaml -match 'Text="Retirar"') -and ($membresiasXaml -match 'Text="\{Binding Estado\}"')) `
+Assert-Check "MembresiasWindow replaces TrashCan with explicit Retirar action" ((-not ($membresiasXaml -match 'TrashCanOutline')) -and ($membresiasXaml -match 'Text="Retirar"') -and ($membresiasXaml -match '(Text|Binding)="\{Binding Estado\}"')) `
     "MembresiasWindow presenta accion explicita Retirar y estado del plan"
 
 Assert-Check "MembresiasWindow informs about active members before retiring" (($membresiasCs -match 'ContarSociosVigentesPorMembresia') -and ($membresiasCs -match 'ConstruirMensajeConfirmacionRetiro') -and ($membresiasCs -match 'RetirarMembresia')) `

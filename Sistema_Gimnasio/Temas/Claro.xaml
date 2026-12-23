@@ -1,6 +1,6 @@
 ﻿<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
-    <!-- Tema claro: gris perla con tarjetas blancas translúcidas. Claves idénticas en Oscuro.xaml y Claro.xaml: cualquier clave nueva va en ambos. -->
+    <!-- Tema claro: gris perla con tarjetas blancas translúcidas. Claves idénticas en Clasico.xaml, Oscuro.xaml y Claro.xaml: cualquier clave nueva va en los tres. -->
 
     <!-- Colores auxiliares (para degradados y efectos, que necesitan Color y no Brush) -->
     <Color x:Key="LineColor">#14000000</Color>
@@ -43,4 +43,18 @@
     <SolidColorBrush x:Key="WarnBg" Color="#29FF9500"/>
     <SolidColorBrush x:Key="Bad" Color="#FFD0021B"/>
     <SolidColorBrush x:Key="BadBg" Color="#1FFF3B30"/>
+
+    <!-- Claves del tema clásico con los colores neutros de este tema -->
+    <SolidColorBrush x:Key="DialogBg" Color="#FFF5F5F7"/>
+    <SolidColorBrush x:Key="SidebarInk" Color="#BD0B0B0C"/>
+    <SolidColorBrush x:Key="SidebarHover" Color="#0B000000"/>
+    <SolidColorBrush x:Key="SidebarActive" Color="#0F000000"/>
+    <SolidColorBrush x:Key="SidebarOnActive" Color="#FF0B0B0C"/>
+    <SolidColorBrush x:Key="InputLine" Color="#14000000"/>
+    <SolidColorBrush x:Key="Accion" Color="#FF0B0B0C"/>
+    <SolidColorBrush x:Key="Info" Color="#FF0B0B0C"/>
+    <SolidColorBrush x:Key="InfoBg" Color="#0B000000"/>
+    <SolidColorBrush x:Key="InfoLine" Color="#14000000"/>
+    <SolidColorBrush x:Key="Grafico" Color="#BD0B0B0C"/>
+    <SolidColorBrush x:Key="Visitas" Color="#800B0B0C"/>
 </ResourceDictionary>
