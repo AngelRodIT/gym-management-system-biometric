@@ -529,7 +529,7 @@ try {
         ($fingerprintMgrText -match 'CreateFmdFromFid\([^;]*;\s*return\s+resultado\.ResultCode\s*==\s*Constants\.ResultCode\.DP_SUCCESS\s*\?\s*resultado\.Data\s*:\s*null;') -and
         # Muestra de una petición anterior (tras repetir, detener o cambiar de modo): también avisa antes de volver a capturar.
         ($fingerprintMgrText -match 'intento\s*!=\s*IntentoEnrolamiento\s*&&\s*!lectorPerdido\)\s*\{\s*DescartarMuestraAnterior\(') -and
-        ($fingerprintMgrText -match 'if\s*\(intento\s*!=\s*IntentoEnrolamiento\)\s*\{[^{}]{0,200}DescartarMuestraAnterior\(modoSolicitado,\s*true\);\s*\}\s*else\s+if\s*\(_modoActual\s*==\s*Modo\.Verificacion\)') -and
+        ($fingerprintMgrText -match 'if\s*\(intento\s*!=\s*IntentoEnrolamiento\)\s*\{[^{}]{0,200}DescartarMuestraAnterior\(modoSolicitado,\s*true\);\s*\}\s*else\s+if\s*\(modoSolicitado\s*==\s*Modo\.Verificacion\)') -and
         ($fingerprintMgrText -match 'void\s+DescartarMuestraAnterior\([^)]*\)\s*\{\s*if\s*\(_modoActual\s*==\s*Modo\.Verificacion[^{]*\{\s*EmitirCapturaDescartada\([\s\S]{0,150}IniciarCaptura\(\);') -and
         ($ucVerifyText -match 'CapturaDescartada\s*\+=\s*OnCapturaDescartada') -and
         ($ucVerifyText -match 'CapturaDescartada\s*-=\s*OnCapturaDescartada') -and
@@ -5325,6 +5325,38 @@ THEN 1 ELSE 0 END;
                 ))
                 foreach ($r in $sqlResults) {
                     Assert-Check $r.Nombre ([bool]$r.Exito) $r.Detalle
+                }
+
+                # 3d-bis. SQL conecta y responde la versión, pero la recarga de plantillas se queda esperando (#85): dbo.Miembros bloqueada
+                if ($null -ne $bioCacheType) {
+                    $bfLento = [System.Reflection.BindingFlags]'Public,Static'
+                    $pCadenaLento = $bioCacheType.GetProperty('SeamCadenaConexion', $bfLento)
+                    $connBloqueo = New-Object System.Data.SqlClient.SqlConnection($adminDbBuilder.ConnectionString)
+                    $connBloqueo.Open()
+                    $txBloqueo = $connBloqueo.BeginTransaction()
+                    try {
+                        $cmdBloqueo = $connBloqueo.CreateCommand()
+                        $cmdBloqueo.Transaction = $txBloqueo
+                        $cmdBloqueo.CommandText = "SELECT COUNT_BIG(*) FROM dbo.Miembros WITH (TABLOCKX, HOLDLOCK);"
+                        [void]$cmdBloqueo.ExecuteScalar()
+
+                        $bioCacheType.GetMethod('Limpiar', $bfLento).Invoke($null, @())
+                        $pCadenaLento.SetValue($null, $adminDbBuilder.ConnectionString)
+                        $pFmdLento = [object[]]::new(1); $pFmdLento[0] = [byte[]]@(10, 99)
+                        $fmdLento = $bioCacheType.GetMethod('CrearFmdMock', $bfLento).Invoke($null, $pFmdLento)
+                        $swLento = [System.Diagnostics.Stopwatch]::StartNew()
+                        $mLento = $bioCacheType.GetMethod('Identificar', $bfLento).Invoke($null, @($fmdLento, [int](0x7fffffff / 100000)))
+                        $swLento.Stop()
+                        # Mínimo de 5 s: demuestra que esperó por la consulta bloqueada y no falló antes por otra causa.
+                        Assert-Check "SQL lento (recarga de plantillas bloqueada): señala DatosNoDisponibles sin esperar los 30 s habituales" ((-not $mLento.Exitoso) -and $mLento.DatosNoDisponibles -and ($swLento.ElapsedMilliseconds -ge 5000) -and ($swLento.ElapsedMilliseconds -lt 20000)) "DatosNoDisponibles=$($mLento.DatosNoDisponibles), $($swLento.ElapsedMilliseconds) ms; $($mLento.MensajeError)"
+                    } finally {
+                        $txBloqueo.Rollback()
+                        $connBloqueo.Dispose()
+                        $pCadenaLento.SetValue($null, $null)
+                        $bioCacheType.GetMethod('Limpiar', $bfLento).Invoke($null, @())
+                    }
+                } else {
+                    Assert-Check "SQL lento (recarga de plantillas bloqueada)" $false "No se pudo compilar BiometricCache.cs"
                 }
 
                 # 3e. SQL caído real: base OFFLINE durante el acceso, luego ONLINE y sin filas nuevas

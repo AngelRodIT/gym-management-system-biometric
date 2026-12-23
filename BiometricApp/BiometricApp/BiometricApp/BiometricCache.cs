@@ -510,6 +510,17 @@ namespace BiometricApp
         /// </summary>
         private const int EsperaVersionSegundos = 3;
 
+        /// <summary>
+        /// Espera máxima de la consulta que recarga todas las plantillas: más holgada que la de la versión porque son muchas filas, pero
+        /// acotada porque también puede haber alguien con el dedo en el lector.
+        /// </summary>
+        private const int EsperaPlantillasSegundos = 10;
+
+        private static SqlConnection CrearConexionRapida(string connStr)
+        {
+            return new SqlConnection(new SqlConnectionStringBuilder(connStr) { ConnectTimeout = EsperaVersionSegundos }.ConnectionString);
+        }
+
         // null = la base no tiene la migración 011 (error 208): sin versión no se puede saber si la caché sigue vigente.
         private static long? LeerVersionHuellas(SqlConnection conn)
         {
@@ -551,8 +562,7 @@ namespace BiometricApp
                     return;
                 }
 
-                SqlConnectionStringBuilder rapida = new SqlConnectionStringBuilder(connStr) { ConnectTimeout = EsperaVersionSegundos };
-                using (SqlConnection conn = new SqlConnection(rapida.ConnectionString))
+                using (SqlConnection conn = CrearConexionRapida(connStr))
                 {
                     conn.Open();
                     actual = LeerVersionHuellas(conn);
@@ -579,7 +589,7 @@ namespace BiometricApp
                 return resultado;
             }
 
-            using (SqlConnection conn = new SqlConnection(connStr))
+            using (SqlConnection conn = CrearConexionRapida(connStr))
             {
                 conn.Open();
                 // Antes que las plantillas: si algo cambia entre ambas lecturas, la siguiente comprobación recarga.
@@ -590,7 +600,7 @@ namespace BiometricApp
                     LEFT JOIN Membresias mem ON m.IdMembresia = mem.Id
                     WHERE m.Huella IS NOT NULL";
 
-                using (SqlCommand cmd = new SqlCommand(query, conn))
+                using (SqlCommand cmd = new SqlCommand(query, conn) { CommandTimeout = EsperaPlantillasSegundos })
                 using (SqlDataReader reader = cmd.ExecuteReader())
                 {
                     while (reader.Read())
@@ -693,7 +703,7 @@ namespace BiometricApp
         }
 
         // sinComparar recibe los socios cuya huella no se pudo leer o comparar (null si a quien llama no le importa).
-        private static BiometricRecord BuscarCoincidencia(Fmd huella, List<BiometricRecord> registros, int threshold, long? idExcluido, List<long> sinComparar, out int score)
+        private static BiometricRecord BuscarCoincidencia(Fmd huella, List<BiometricRecord> registros, int threshold, long? idExcluido, List<BiometricRecord> sinComparar, out int score)
         {
             foreach (BiometricRecord record in registros)
             {
@@ -709,7 +719,7 @@ namespace BiometricApp
 
                 if (compare == null || compare.ResultCode != Constants.ResultCode.DP_SUCCESS)
                 {
-                    sinComparar?.Add(record.IdMiembro);
+                    sinComparar?.Add(record);
                     continue;
                 }
 
@@ -748,7 +758,7 @@ namespace BiometricApp
             }
 
             int score;
-            List<long> sinComparar = new List<long>();
+            List<BiometricRecord> sinComparar = new List<BiometricRecord>();
             if (BuscarCoincidencia(huella, snapshot, threshold, idMiembroPropio, sinComparar, out score) != null)
             {
                 return new ComprobacionHuella { Duplicada = true, VersionHuellas = versionHuellas };
@@ -763,18 +773,38 @@ namespace BiometricApp
             return new ComprobacionHuella { VersionHuellas = versionHuellas };
         }
 
-        private static string MensajeSinComparar(List<long> sinComparar, List<BiometricRecord> registros, long? idMiembroPropio)
+        private static string MensajeSinComparar(List<BiometricRecord> sinComparar, List<BiometricRecord> registros, long? idMiembroPropio)
         {
-            if (sinComparar.Count > 1 && sinComparar.Count == registros.FindAll(r => r.IdMiembro != idMiembroPropio).Count)
+            // Si falló con todas las que sí se pueden leer, la sospechosa es la recién capturada. Las ilegibles no dicen nada de ella.
+            int legibles = registros.FindAll(r => r.IdMiembro != idMiembroPropio && r.TienePlantilla).Count;
+            List<BiometricRecord> ilegibles = sinComparar.FindAll(r => !r.TienePlantilla);
+            if (legibles > 1 && sinComparar.Count - ilegibles.Count == legibles)
             {
                 return "La huella capturada no se pudo comparar con ninguna de las registradas. Repite la captura.";
             }
 
-            // Se nombra al socio con el registro dañado (no a un posible duplicado) porque hay que arreglarlo para poder seguir.
+            // Con dos o más ilegibles no sirve reemplazarlas desde la ficha: cada reemplazo se detiene en las demás.
+            if (ilegibles.Count > 1)
+            {
+                return "No se pueden leer las huellas guardadas de: miembro " + ListarMiembros(ilegibles) +
+                    ". Repetir la captura no lo resuelve: avisa a administración para que revise esos registros.";
+            }
+
+            if (ilegibles.Count == 1 && sinComparar.Count == 1)
+            {
+                return "No se puede leer la huella guardada de: miembro " + ListarMiembros(ilegibles) +
+                    ". Repetir la captura no lo resuelve: reemplázala desde su ficha.";
+            }
+
+            return "No se pudo comparar con la huella registrada de: miembro " + ListarMiembros(sinComparar) + ". Si se repite, reemplázala desde su ficha.";
+        }
+
+        // Se nombra al socio con el registro dañado (no a un posible duplicado) porque hay que arreglarlo para poder seguir.
+        private static string ListarMiembros(List<BiometricRecord> registros)
+        {
             const int maximo = 5;
-            string ids = string.Join(", ", sinComparar.GetRange(0, Math.Min(maximo, sinComparar.Count)).ConvertAll(id => "#" + id));
-            return "No se pudo comparar con la huella registrada de: miembro " + ids + (sinComparar.Count > maximo ? " y otros" : string.Empty) +
-                ". Si se repite, reemplázala desde su ficha.";
+            string ids = string.Join(", ", registros.GetRange(0, Math.Min(maximo, registros.Count)).ConvertAll(r => "#" + r.IdMiembro));
+            return ids + (registros.Count > maximo ? " y otros" : string.Empty);
         }
 
         /// <summary>Puntuación por debajo de la cual dos huellas se consideran la misma (1 falsa coincidencia en 100 000).</summary>

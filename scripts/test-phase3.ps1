@@ -483,6 +483,29 @@ namespace BiometricApp.Tests
                     Exigir(r.DatosNoDisponibles && !r.Duplicada && r.MensajeError.Contains("Repite la captura"), "trató el fallo de todas las comparaciones como resultado válido");
                 });
 
+                Probar(resultados, "si lo dañado son las huellas guardadas, el aviso señala esos registros y no manda repetir la captura (#85)", () =>
+                {
+                    Func<long, BiometricRecord> ilegible = id => new BiometricRecord(id, "Socio " + id, "Plan", DateTime.Today, null);
+                    BiometricRecord[] registros = { ilegible(7), ilegible(8) };
+                    Preparar(() => 1, () => registros);
+                    ComprobacionHuella r = BiometricCache.ComprobarHuellaNueva(Dedo(30), 2);
+                    Exigir(r.DatosNoDisponibles && r.MensajeError.Contains("#7") && r.MensajeError.Contains("#8") && !r.MensajeError.Contains("Repite la captura"), "todas ilegibles: " + r.MensajeError);
+                    // Reemplazar la del 7 se detiene en la del 8 y viceversa: mandar a la ficha no llevaría a ninguna parte.
+                    Exigir(BiometricCache.ComprobarHuellaNueva(Dedo(30), 7).DatosNoDisponibles && r.MensajeError.Contains("administración") && !r.MensajeError.Contains("ficha"), "varias ilegibles: " + r.MensajeError);
+
+                    registros = new[] { Registro(1, 10), ilegible(7) };
+                    Preparar(() => 1, () => registros);
+                    r = BiometricCache.ComprobarHuellaNueva(Dedo(30), 2);
+                    Exigir(r.MensajeError.Contains("#7") && !r.MensajeError.Contains("#1") && r.MensajeError.Contains("ficha") && !r.MensajeError.Contains("Repite la captura"), "una ilegible: " + r.MensajeError);
+
+                    // Si además falla con todas las legibles, sí es la recién capturada.
+                    registros = new[] { Registro(1, 10), Registro(2, 20), ilegible(7) };
+                    Preparar(() => 1, () => registros);
+                    BiometricCache.SeamComparador = (a, b) => new CompareResult(Constants.ResultCode.DP_FAILURE, 0);
+                    r = BiometricCache.ComprobarHuellaNueva(Dedo(30), null);
+                    Exigir(r.MensajeError.Contains("Repite la captura"), "captura defectuosa: " + r.MensajeError);
+                });
+
                 Probar(resultados, "si no se pueden consultar las huellas vigentes, la comprobación no da la nueva por buena", () =>
                 {
                     Preparar(() => 1, () => { throw new InvalidOperationException("SQL caído"); });
@@ -560,6 +583,9 @@ namespace BiometricApp.Tests
                     ExigirAviso("anterior con huella", sdk => { reanudar(sdk); sdk.Tocar(); });
                     ExigirAviso("anterior cancelada", sdk => { reanudar(sdk); sdk.EntregarCancelacion(); });
                     ExigirAviso("detenida y reanudada al extraer", sdk => { sdk.Lector.SeamExtraerCaracteristicas = f => { reanudar(sdk); return Dedo(10); }; sdk.Tocar(); });
+                    // Imagen recibida en el acceso; el alta se abre mientras se extraen las características y el SDK no saca ninguna (#85).
+                    ExigirAviso("sin características con el alta ya abierta", sdk => { sdk.Lector.SeamExtraerCaracteristicas = f => { sdk.Lector.IniciarEnrolamiento(); return null; }; sdk.Tocar(); Exigir(sdk.Progreso == 0, "contó para el alta"); });
+                    ExigirAviso("sin características, detenida y reanudada al extraer", sdk => { sdk.Lector.SeamExtraerCaracteristicas = f => { reanudar(sdk); return null; }; sdk.Tocar(); });
                     // Pedida por el acceso y entregada con el alta ya abierta o tras «Repetir captura» en ella.
                     ExigirAviso("huella al abrir el alta", sdk => { sdk.Lector.IniciarEnrolamiento(); sdk.Tocar(); Exigir(sdk.Progreso == 0, "contó para el alta"); });
                     ExigirAviso("huella al repetir en el alta", sdk => { sdk.Lector.IniciarEnrolamiento(); sdk.Lector.IniciarEnrolamiento(); sdk.Tocar(); Exigir(sdk.Progreso == 0, "contó para el alta"); });
@@ -584,6 +610,41 @@ namespace BiometricApp.Tests
                     sdk.Lector.IniciarEnrolamiento();
                     sdk.Olvidar();
                     Exigir(SpinWait.SpinUntil(() => sdk.Pendientes == 1, 10000), "el lector quedó sin pedir muestras");
+                    sdk.CompletarIntento();
+                });
+
+                Probar(resultados, "«Repetir captura»: la cancelación no cae sobre la muestra del intento nuevo aunque el SDK no avise (#85)", () =>
+                {
+                    SdkSimulado sdk = new SdkSimulado();
+                    int cancelaciones = 0;
+                    sdk.Lector.SeamCancelarMuestra = () =>
+                    {
+                        // El callback de la muestra anterior llega y termina justo antes de que el SDK aplique la cancelación.
+                        if (Interlocked.Increment(ref cancelaciones) == 1) Exigir(Task.Run(() => sdk.Tocar()).Wait(10000), "la cancelación bloqueó el callback del lector");
+                        // Cancela lo que haya pendiente en ese momento, sin callback.
+                        sdk.Olvidar();
+                    };
+                    sdk.Lector.IniciarEnrolamiento();
+                    sdk.Lector.IniciarEnrolamiento();
+                    Exigir(cancelaciones == 1, "repetir no canceló la muestra pendiente");
+                    Exigir(SpinWait.SpinUntil(() => sdk.Pendientes == 1, 5000), "el lector quedó colgado en 0/4");
+                    // Pasada la espera por el aviso de cancelación, la muestra buena sigue pedida.
+                    Thread.Sleep(1500);
+                    Exigir(cancelaciones == 1 && sdk.Pendientes == 1 && sdk.Lector.EstaCapturando, "se canceló la muestra del intento vigente");
+                    sdk.CompletarIntento();
+                });
+
+                Probar(resultados, "«Repetir captura»: si el lector sigue ocupado tras cancelar, se vuelve a pedir la muestra (#85)", () =>
+                {
+                    SdkSimulado sdk = new SdkSimulado();
+                    Func<Constants.ResultCode> pedir = sdk.Lector.SeamPedirMuestra;
+                    sdk.Lector.IniciarEnrolamiento();
+                    int rechazos = 0;
+                    sdk.Lector.SeamPedirMuestra = () => Interlocked.Increment(ref rechazos) <= 2 ? Constants.ResultCode.DP_DEVICE_BUSY : pedir();
+                    sdk.Lector.IniciarEnrolamiento();
+                    sdk.EntregarCancelacion();
+                    Exigir(sdk.Pendientes == 0, "preparación: el lector no estaba ocupado");
+                    Exigir(SpinWait.SpinUntil(() => sdk.Pendientes == 1, 10000), "el lector quedó colgado en 0/4");
                     sdk.CompletarIntento();
                 });
             }
@@ -1360,7 +1421,7 @@ namespace BiometricApp.Tests
             foreach ($r in $huellasResultados) {
                 Assert-Check "Huellas (#81): $($r.Key)" ($null -eq $r.Value) $(if ($null -eq $r.Value) { "OK" } else { $r.Value })
             }
-            Assert-Check "Huellas (#81): se ejecutaron los 18 escenarios" ($huellasResultados.Count -eq 18) "$($huellasResultados.Count) escenarios"
+            Assert-Check "Huellas (#81): se ejecutaron los 21 escenarios" ($huellasResultados.Count -eq 21) "$($huellasResultados.Count) escenarios"
 
             # Clean up cache state
             $limpiarMethod.Invoke($null, @())

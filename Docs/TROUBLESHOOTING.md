@@ -163,13 +163,21 @@ Cuando se registra un pago en `PagoButWindow.xaml.cs` o se edita un miembro en `
 3. La caché incrementa su contador interno de versión (`_version++`) y marca `_necesitaRecarga = true`.
 4. En el siguiente escaneo físico en la puerta, la caché detecta el cambio de versión y recarga el registro desde la base de datos de manera atómica.
 
-Los cambios de huella hechos en **otro puesto** llegan por la base: cada lectura compara `dbo.VersionHuellas` (migración 011) y recarga si cambió. Si no puede consultarla en unos 3 segundos, no identifica a nadie y muestra «datos no disponibles».
+Los cambios de huella hechos en **otro puesto** llegan por la base: cada lectura compara `dbo.VersionHuellas` (migración 011) y recarga si cambió. Si no puede consultarla en unos 3 segundos, no identifica a nadie y muestra «datos no disponibles». Cuando toca recargar las plantillas, esa consulta espera como máximo 10 segundos.
 
 #### Al registrar una huella aparece «ya está registrada con otro socio»
 El dedo coincide con la huella de otro socio. Use otro dedo. Si el socio tiene un registro duplicado, administración debe revisar y eliminar el sobrante; la pantalla no indica de quién es.
 
-#### Al registrar una huella aparece «No se pudo comparar con la huella registrada de: miembro #…»
-La huella guardada de ese socio está dañada. Sin compararla no se puede descartar que la nueva sea la misma, así que no se guarda ninguna otra. Reemplace la huella de ese socio desde su ficha y repita el registro. Si el aviso pide repetir la captura, el problema es la huella recién capturada.
+#### Al registrar una huella aparece «No se puede leer la huella guardada de: miembro #…» o «No se pudo comparar con la huella registrada de: miembro #…»
+La huella guardada de ese socio está dañada. Sin compararla no se puede descartar que la nueva sea la misma, así que no se guarda ninguna otra. Reemplace la huella de ese socio desde su ficha y repita el registro.
+
+Solo si el aviso dice «Repite la captura» el problema es la huella recién capturada.
+
+#### Al registrar una huella aparece «No se pueden leer las huellas guardadas de: miembro #…, #…»
+Hay varias huellas guardadas que no se pueden leer. Ni repetir la captura ni reemplazarlas una a una desde la ficha funciona: cada reemplazo se detiene en las demás. Administración debe:
+1. Probar el registro en otro puesto. Si allí funciona, falta o está dañado el runtime de DigitalPersona en este equipo: reinstálelo (sección 2).
+2. Si falla en todos los puestos, los registros están dañados en la base. Haga un respaldo y recupere esas huellas de uno anterior; si no es posible, quien administra SQL Server deja en `NULL` la columna `huella` de los socios que indica el aviso (y solo de esos). El aviso muestra cinco como máximo: si dice «y otros», repita hasta que desaparezca.
+3. Registre de nuevo la huella de esos socios desde su ficha.
 
 #### Diagnóstico ante Retrasos
 - **¿Ocurrió un error transitorio de red SQL?**
