@@ -165,12 +165,7 @@ public sealed class PruebaFicha : MarshalByRefObject
         NotificadorCambioMiembro.OnMiembroModificado = BiometricCache.Invalidar;
         BiometricCache.ValidadorCadenaConexion = ValidadorConexionSql.ExigirCifradoSiEsRed;
 
-        long idOp = Escalar("SELECT id FROM dbo.Operadores WHERE usuario = N'admin.ficha';");
-        Func<long, OperadorResumen> validador = id => new OperadorResumen(id, "admin.ficha", "Admin Ficha", RolOperador.Admin, true, false, DateTime.UtcNow);
-        typeof(Autorizacion).GetMethod("ConfigurarValidadorOperador", Todo).Invoke(null, new object[] { validador });
-        object operador = typeof(OperadorAutenticado).GetConstructors(Todo).First(c => c.GetParameters().Length == 7)
-            .Invoke(new object[] { idOp, "admin.ficha", "Admin Ficha", RolOperador.Admin, DateTime.UtcNow, false, null });
-        typeof(SesionOperador).GetMethod("UsarContextoTemporal", Todo).Invoke(null, new object[] { operador, null });
+        IniciarSesion();
 
         // Huellas sintéticas: el texto guardado son los bytes de la plantilla y dos plantillas coinciden si son iguales. El SDK real
         // (serializar, leer y comparar) necesita el runtime nativo de DigitalPersona, que no está en el runner: se valida con el lector.
@@ -292,6 +287,30 @@ public sealed class PruebaFicha : MarshalByRefObject
             Comprobar("No apareció ningún otro diálogo ni ventana modal",
                 Dialogos.Count == 3 && Dialogos[0].Contains("Reemplazar huella") && Dialogos[1].Contains("Registro confirmado") && Dialogos[2].Contains("Huella de Irene Valdés guardada"),
                 "diálogos: " + string.Join(" / ", Dialogos));
+        }
+    }
+
+    // Inicio de sesión real, como LoginWindow: el servidor emite el token que Core exige al guardar (sin él rechaza la operación y
+    // cierra la sesión).
+    private static void IniciarSesion()
+    {
+        string clave = "Ficha#" + Guid.NewGuid().ToString("N");
+        ClaveHashResultado hash = ClaveHasher.GenerarHash(clave);
+        using (SqlConnection conn = new SqlConnection(_cs))
+        using (SqlCommand cmd = new SqlCommand("INSERT INTO dbo.Operadores (usuario, nombreCompleto, rol, claveHash, claveSal, claveIteraciones, claveAlgoritmo) VALUES (N'admin.ficha', N'Admin Ficha', N'admin', @h, @s, @i, @a);", conn))
+        {
+            cmd.Parameters.AddWithValue("@h", hash.HashBase64);
+            cmd.Parameters.AddWithValue("@s", hash.SalBase64);
+            cmd.Parameters.AddWithValue("@i", hash.Iteraciones);
+            cmd.Parameters.AddWithValue("@a", hash.Algoritmo);
+            conn.Open();
+            cmd.ExecuteNonQuery();
+        }
+
+        ResultadoAutenticacion sesion = new ServicioOperadores().Autenticar("admin.ficha", clave);
+        if (!sesion.Exito || !SesionOperador.EstaAutenticado || !(bool)typeof(OperadorAutenticado).GetProperty("TieneSesionServidor", Todo).GetValue(SesionOperador.Actual, null))
+        {
+            throw new Exception("No se pudo iniciar sesión: " + sesion.MensajeError);
         }
     }
 
@@ -689,7 +708,6 @@ try {
     Invoke-LotesSql $testCs $esquema
     # Datos sintéticos: vence pronto con huella, activo sin huella, vencido, sin membresía y textos largos.
     Invoke-LotesSql $testCs @"
-INSERT INTO dbo.Operadores (usuario, nombreCompleto, rol, claveHash, claveSal) VALUES (N'admin.ficha', N'Admin Ficha', N'admin', N'HASH_FICHA', N'SAL_FICHA');
 DECLARE @p BIGINT, @hoy DATE = CAST(GETDATE() AS DATE);
 INSERT INTO dbo.Membresias (nombre, duracion, precio, unidadDuracion) VALUES (N'Premium', 1, 600, N'Meses');
 SET @p = SCOPE_IDENTITY();
