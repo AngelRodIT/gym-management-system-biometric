@@ -4391,12 +4391,13 @@ namespace Gym_System.Tests
                 uc.HuellaVerificada += despachador.Verificador_HuellaVerificada;
                 uc.IdentificacionNoDisponible += despachador.Verificador_IdentificacionNoDisponible;
                 uc.LecturaNoIdentificada += despachador.Verificador_LecturaNoIdentificada;
-                if (uc.Handle == IntPtr.Zero) throw new Exception("Sin ventana.");
-                // Con «sin SQL» la precarga del control no debe consumir el fallo: se carga al leer.
+                // Con «sin SQL» la precarga del control no debe consumir el fallo: se carga al leer. Se cambia antes de crear la ventana
+                // porque en Windows crearla ya puede ejecutar su Load.
                 Func<IEnumerable<BiometricRecord>> cargador = BiometricCache.SeamCargadorDatos;
                 BiometricCache.SeamCargadorDatos = () => new BiometricRecord[0];
+                if (uc.Handle == IntPtr.Zero) throw new Exception("Sin ventana.");
                 typeof(UCVerifyFingerprint).GetMethod("UCVerifyFingerprint_Load", BindingFlags.NonPublic | BindingFlags.Instance).Invoke(uc, new object[] { uc, EventArgs.Empty });
-                if (!SpinWait.SpinUntil(() => pendiente != null && BiometricCache.EstaCargada, 10000)) throw new Exception("La recepción no empezó a leer.");
+                if (!SpinWait.SpinUntil(() => pendiente != null && BiometricCache.EstaCargada, 10000)) throw new Exception(momento + ": la recepción no empezó a leer (muestra pedida: " + (pendiente != null) + ", plantillas cargadas: " + BiometricCache.EstaCargada + ", fallo: " + uc.UltimoFallo + ").");
                 BiometricCache.SeamCargadorDatos = cargador;
                 BiometricCache.Invalidar();
 
