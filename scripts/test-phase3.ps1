@@ -883,6 +883,17 @@ namespace BiometricApp.Tests
                     probar("sin respuesta y reabre", 0, 0, sdk => { sdk.Olvidar(); Exigir(SpinWait.SpinUntil(() => sdk.Pendientes == 1, 10000), "la recepción no volvió a leer"); });
                     probar("sin respuesta y no reabre", 0, 1, sdk => { sdk.FallarAlAbrir(); sdk.Olvidar(); });
                     probar("dedo", 1, 0, sdk => sdk.Tocar());
+
+                    // Con el alta abierta, un fallo de su propia captura tampoco es una lectura de la recepción.
+                    SdkSimulado enAlta = new SdkSimulado();
+                    int errores = 0, avisosAlta = 0;
+                    enAlta.Lector.ErrorLector += (s, e) => errores++;
+                    enAlta.Lector.CapturaDescartada += (s, e) => errores++;
+                    enAlta.Lector.AvisoLector += (s, e) => avisosAlta++;
+                    enAlta.Lector.Reservar(enAlta);
+                    enAlta.Lector.IniciarEnrolamiento();
+                    enAlta.Responder(perdido);
+                    Exigir(errores == 0 && avisosAlta == 1, "fallo en la captura del alta: invalidaciones " + errores + ", avisos " + avisosAlta);
                 });
 
                 Probar(resultados, "«Repetir captura» mientras el SDK tramita un reintento que luego rechaza: se pide la muestra del intento nuevo (#85)", () =>
