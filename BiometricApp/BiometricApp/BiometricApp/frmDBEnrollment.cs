@@ -55,7 +55,7 @@ namespace BiometricApp
                         if (IsDisposed || turno != lector.Turno) return;
 
                         // El motivo solo se muestra en esta ventana: la recepción no ha leído nada.
-                        if (apertura.Result != null) OnErrorLector(this, apertura.Result);
+                        if (apertura.Result != null) MostrarErrorLector(apertura.Result);
                         else PedirPrimeraLectura(lector, turno);
                     }));
                 }
@@ -171,7 +171,12 @@ namespace BiometricApp
             ActualizarLabel("Error: " + mensaje + " — Intente de nuevo.", Color.FromArgb(153, 27, 27));
         }
 
-        private void OnErrorLector(object sender, string mensaje)
+        private void OnErrorLector(object sender, AvisoLectorEventArgs e)
+        {
+            MostrarErrorLector(e.Mensaje);
+        }
+
+        private void MostrarErrorLector(string mensaje)
         {
             ActualizarLabel("Error del lector: " + mensaje, Color.FromArgb(153, 27, 27));
         }

@@ -94,6 +94,7 @@ powershell -ExecutionPolicy Bypass -File scripts/verify-reproducibility.ps1
 ```text
 Mensaje en UI: "Lector no conectado" o "No se encontraron lectores de huella compatibles."
 ```
+En la recepción, pase el ratón sobre «Lector no detectado» en la cabecera para ver el motivo completo (por ejemplo, `Unable to load DLL`).
 
 #### Árbol de Diagnóstico
 ```mermaid

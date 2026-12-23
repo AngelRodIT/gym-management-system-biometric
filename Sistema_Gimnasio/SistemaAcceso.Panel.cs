@@ -252,6 +252,8 @@ namespace Sistema_Gimnasio
             }
 
             txtEstadoLector.Text = !lectorAbierto ? "Lector no detectado" : (verificando ? "Lector conectado" : "Lector en pausa");
+            // El texto junto a la huella puede quedar recortado: el motivo completo se ve al pasar el ratón sobre el indicador.
+            txtEstadoLector.ToolTip = verificando ? null : verificador?.UltimoFallo;
             dotLector.SetResourceReference(
                 System.Windows.Shapes.Shape.FillProperty,
                 !lectorAbierto ? "Bad" : (verificando ? "Ok" : "Warn"));

@@ -389,6 +389,11 @@ public sealed class PruebaFicha : MarshalByRefObject
         acceso.Show();
         Esperar(() => Campo<ItemsControl>(acceso, "icPorVencer").Items.Count > 0);
         CapturarVentana(acceso, "09-acceso");
+        TextBlock indicador = Campo<TextBlock>(acceso, "txtEstadoLector");
+        Esperar(() => indicador.ToolTip != null);
+        Comprobar("Sin lector, el motivo completo se ve sobre el indicador de la cabecera y la tarjeta no rechaza a nadie",
+            indicador.Text == "Lector no detectado" && Convert.ToString(indicador.ToolTip).Length > 0 && Campo<TextBlock>(acceso, "txtDecision").Text.StartsWith("Esperando", StringComparison.Ordinal),
+            "indicador=" + indicador.Text + ", motivo=" + indicador.ToolTip + ", tarjeta=" + Campo<TextBlock>(acceso, "txtDecision").Text);
         ProbarLecturaConAltaAbierta(acceso);
 
         Leer(acceso, "Sofía Ramírez", "Pago reciente");
