@@ -5,7 +5,7 @@
         Height="680"
         Width="1060"
         WindowStartupLocation="CenterOwner"
-        Background="{DynamicResource WindowBg}" Foreground="{DynamicResource Ink}">
+        Background="{DynamicResource DialogBg}" Foreground="{DynamicResource Ink}">
     <Grid Margin="16">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
@@ -15,21 +15,21 @@
             <RowDefinition Height="*"/>
         </Grid.RowDefinitions>
 
-        <Border Grid.Row="0" Background="{DynamicResource CardBg}" BorderBrush="{DynamicResource CardBorder}" BorderThickness="1" CornerRadius="14" Padding="16,12" Margin="0,0,0,10">
+        <Border Grid.Row="0" Background="{DynamicResource SidebarBg}" CornerRadius="10" Padding="16,12" Margin="0,0,0,10">
             <StackPanel>
                 <TextBlock Text="Auditoría de operaciones"
-                           Foreground="{DynamicResource Ink}"
+                           Foreground="{DynamicResource SidebarInk}"
                            FontSize="19"
                            FontWeight="Bold"/>
                 <TextBlock Text="Registra quién, cuándo y qué operación se ejecutó (cobros, planes, excepciones de acceso y cuentas). Sin huellas biométricas ni borrado automático."
-                           Foreground="{DynamicResource Muted}"
+                           Foreground="{DynamicResource SidebarInk}" Opacity="0.88"
                            FontSize="12"
                            Margin="0,2,0,0"/>
             </StackPanel>
         </Border>
 
         <!-- Filtros -->
-        <Border Grid.Row="1" Background="{DynamicResource CardBg}" CornerRadius="14" BorderBrush="{DynamicResource CardBorder}" BorderThickness="1" Padding="12" Margin="0,0,0,10">
+        <Border Grid.Row="1" Background="{DynamicResource CardBg}" CornerRadius="8" BorderBrush="{DynamicResource CardBorder}" BorderThickness="1" Padding="12" Margin="0,0,0,10">
             <WrapPanel VerticalAlignment="Center">
                 <TextBlock Text="Categoría:" VerticalAlignment="Center" Margin="0,0,6,0" FontWeight="SemiBold"/>
                 <ComboBox x:Name="cmbCategoria" Width="140" Height="28" Margin="0,0,14,0" SelectedIndex="0">
@@ -64,7 +64,7 @@
         </Border>
 
         <!-- Eventos de auditoría -->
-        <Border Grid.Row="2" Background="{DynamicResource CardBg}" CornerRadius="14" BorderBrush="{DynamicResource CardBorder}" BorderThickness="1" Padding="10" Margin="0,0,0,10">
+        <Border Grid.Row="2" Background="{DynamicResource CardBg}" CornerRadius="8" BorderBrush="{DynamicResource CardBorder}" BorderThickness="1" Padding="10" Margin="0,0,0,10">
             <DataGrid x:Name="dgEventos" Style="{StaticResource RecordsTable}" RowHeight="38"
                       AutoGenerateColumns="False"
                       IsReadOnly="True"
@@ -98,7 +98,7 @@
                     DockPanel.Dock="Right"
                     Content="Marcar trimestre seleccionado como archivado/revisado"
                     Padding="12,5"
-                    Background="{DynamicResource Brand}"
+                    Background="{DynamicResource Accion}"
                     Foreground="{DynamicResource OnBrand}"
                     FontWeight="SemiBold"
                     BorderThickness="0"
@@ -106,7 +106,7 @@
                     Click="btnArchivarTrimestre_Click"/>
         </DockPanel>
 
-        <Border Grid.Row="4" Background="{DynamicResource CardBg}" CornerRadius="14" BorderBrush="{DynamicResource CardBorder}" BorderThickness="1" Padding="10">
+        <Border Grid.Row="4" Background="{DynamicResource CardBg}" CornerRadius="8" BorderBrush="{DynamicResource CardBorder}" BorderThickness="1" Padding="10">
             <DataGrid x:Name="dgTrimestres" Style="{StaticResource RecordsTable}" RowHeight="38"
                       AutoGenerateColumns="False"
                       IsReadOnly="True"

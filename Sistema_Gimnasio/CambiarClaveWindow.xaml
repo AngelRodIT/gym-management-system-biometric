@@ -6,7 +6,7 @@
         Width="420"
         ResizeMode="NoResize"
         WindowStartupLocation="CenterOwner"
-        Background="{DynamicResource WindowBg}" Foreground="{DynamicResource Ink}">
+        Background="{DynamicResource DialogBg}" Foreground="{DynamicResource Ink}">
     <Border Margin="16" Background="{DynamicResource CardBg}" CornerRadius="12" BorderBrush="{DynamicResource CardBorder}" BorderThickness="1" Padding="20">
         <Grid>
             <Grid.RowDefinitions>
@@ -62,7 +62,7 @@
                         Width="90"
                         Height="32"
                         Margin="0,0,8,0"
-                        Background="{DynamicResource Soft}"
+                        Background="{DynamicResource GrayBg}"
                         Foreground="{DynamicResource Ink}"
                         BorderThickness="0"
                         Cursor="Hand"

@@ -26,7 +26,7 @@
             <Setter Property="Control.Template">
                 <Setter.Value>
                     <ControlTemplate>
-                        <Rectangle Margin="-3" RadiusX="12" RadiusY="12" Stroke="{DynamicResource Ink2}" StrokeThickness="1.5"/>
+                        <Rectangle Margin="-3" RadiusX="9" RadiusY="9" Stroke="{DynamicResource Ink2}" StrokeThickness="1.5"/>
                     </ControlTemplate>
                 </Setter.Value>
             </Setter>
@@ -40,7 +40,7 @@
                 <Setter.Value>
                     <ControlTemplate TargetType="ContextMenu">
                         <Border Background="{DynamicResource SheetBg}" BorderBrush="{DynamicResource Line}" BorderThickness="1"
-                                CornerRadius="12" Padding="4">
+                                CornerRadius="8" Padding="4">
                             <StackPanel IsItemsHost="True" KeyboardNavigation.DirectionalNavigation="Cycle"/>
                         </Border>
                     </ControlTemplate>
@@ -53,7 +53,7 @@
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="MenuItem">
-                        <Border x:Name="Fondo" CornerRadius="8" Padding="12,8" Background="Transparent">
+                        <Border x:Name="Fondo" CornerRadius="6" Padding="12,8" Background="Transparent">
                             <ContentPresenter ContentSource="Header" VerticalAlignment="Center"/>
                         </Border>
                         <ControlTemplate.Triggers>
@@ -343,7 +343,7 @@
                                         <TextBlock Text="{Binding FinTexto}" FontWeight="SemiBold" HorizontalAlignment="Right"/>
                                     </StackPanel>
                                 </Grid>
-                                <Border x:Name="FichaAviso" CornerRadius="10" Padding="12,9" Margin="0,12,0,0" Visibility="Collapsed"
+                                <Border x:Name="FichaAviso" CornerRadius="8" Padding="12,9" Margin="0,12,0,0" Visibility="Collapsed"
                                         Background="{DynamicResource WarnBg}">
                                     <TextBlock x:Name="FichaAvisoTexto" Text="{Binding AvisoPago}" TextWrapping="Wrap" FontSize="12"
                                                Foreground="{DynamicResource Warn}"/>

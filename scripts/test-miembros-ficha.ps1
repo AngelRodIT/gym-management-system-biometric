@@ -7,7 +7,8 @@ param(
 )
 
 # Prueba de la ficha superpuesta de Miembros (#56, #81) sobre la aplicación compilada en Release: abre MainWindow con el
-# esquema real en una base aislada, comprueba el comportamiento de la ficha y guarda capturas de ambos temas.
+# esquema real en una base aislada, comprueba el comportamiento de la ficha y guarda capturas de los tres temas. Al final recorre
+# el resto de las vistas con datos ficticios y guarda sus capturas en la subcarpeta «vistas» (artefacto diseno-clasico-capturas).
 # No sustituye la validación manual en Windows 11 con el lector físico: aquí la captura de huella es sintética.
 
 if ([string]::IsNullOrWhiteSpace($RepoRoot)) { $RepoRoot = Split-Path -Parent $PSScriptRoot }
@@ -156,7 +157,7 @@ public sealed class PruebaFicha : MarshalByRefObject
         // Se cargan los mismos diccionarios que App.xaml y la sesión se abre abajo por el contexto de pruebas.
         Application.ResourceAssembly = typeof(App).Assembly;
         Application app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
-        foreach (string origen in new[] { "Temas/Oscuro.xaml", "Temas/Estilos.xaml" })
+        foreach (string origen in new[] { "Temas/Clasico.xaml", "Temas/Estilos.xaml" })
         {
             app.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri(origen, UriKind.Relative) });
         }
@@ -202,17 +203,18 @@ public sealed class PruebaFicha : MarshalByRefObject
         Comprobar("La ficha queda a la derecha y ocupa el alto de la vista",
             vista.ActualWidth - zona.Right <= 12 && zona.Top <= 1 && vista.ActualHeight - zona.Bottom <= 17, "ficha " + N(zona.Top) + ".." + N(zona.Bottom) + " de " + N(vista.ActualHeight));
         Comprobar("La fila Huella ofrece Reemplazar o Registrar según el socio", Equals(huella.Content, "Reemplazar") && huella.IsVisible, "con huella: " + huella.Content);
-        Capturar(ventana, "ficha-oscuro");
+        Capturar(ventana, "ficha-clasico");
 
-        // Ambos temas: la ficha usa los pinceles activos, no colores propios.
-        bool temas = ReferenceEquals(ficha.Background, app.Resources["SheetBg"]);
-        App.AplicarTema(App.TemaVisual.Claro);
-        Bombear();
-        temas = temas && ReferenceEquals(ficha.Background, app.Resources["SheetBg"]);
-        Capturar(ventana, "ficha-claro");
-        App.AplicarTema(App.TemaVisual.Oscuro);
-        Bombear();
-        Comprobar("La ficha toma los colores del tema activo (oscuro y claro)", temas, "Background = SheetBg del tema en ambos");
+        // Los tres temas: la ficha usa los pinceles activos, no colores propios.
+        bool temas = App.TemaActual == App.TemaVisual.Clasico && ReferenceEquals(ficha.Background, app.Resources["SheetBg"]);
+        foreach (App.TemaVisual tema in new[] { App.TemaVisual.Oscuro, App.TemaVisual.Claro, App.TemaVisual.Clasico })
+        {
+            App.AplicarTema(tema);
+            Bombear();
+            temas = temas && App.TemaActual == tema && ReferenceEquals(ficha.Background, app.Resources["SheetBg"]);
+            if (tema != App.TemaVisual.Clasico) Capturar(ventana, "ficha-" + tema.ToString().ToLowerInvariant());
+        }
+        Comprobar("La ficha toma los colores del tema activo (clásico, oscuro y claro)", temas, "Background = SheetBg del tema en los tres");
 
         tabla.SelectedItem = Fila(tabla, "Nicolás Martínez");
         Bombear();
@@ -288,6 +290,261 @@ public sealed class PruebaFicha : MarshalByRefObject
                 Dialogos.Count == 3 && Dialogos[0].Contains("Reemplazar huella") && Dialogos[1].Contains("Registro confirmado") && Dialogos[2].Contains("Huella de Irene Valdés guardada"),
                 "diálogos: " + string.Join(" / ", Dialogos));
         }
+
+        RecorrerVistas(ventana);
+    }
+
+    // ---------- Recorrido de vistas (diseño clásico) ----------
+
+    private static void RecorrerVistas(MainWindow ventana)
+    {
+        Directory.CreateDirectory(Path.Combine(_salida, "vistas"));
+        SembrarDatosDeMuestra();
+        ContentControl contenido = Campo<ContentControl>(ventana, "MainContent");
+
+        Navegar(ventana, "InicioButton_Click");
+        InicioView inicio = (InicioView)contenido.Content;
+        Thread.Sleep(500);
+        Bombear();
+        CapturarVentana(ventana, "01-inicio");
+        ScrollViewer menuLateral = Ancestro<ScrollViewer>(Campo<Button>(ventana, "atajoVisitaButton"));
+        Comprobar("Inicio muestra los cinco importes, los pagos recientes y los próximos vencimientos; el menú lateral cabe sin desplazarse",
+            new[] { "txtTotalPagado", "txtTotalPagadoDias", "txtTotalPagadoSemana", "txtTotalPagadoMes", "txtTotalEsperado" }.All(n => Campo<TextBlock>(inicio, n).Text.StartsWith("$", StringComparison.Ordinal))
+                && Campo<ItemsControl>(inicio, "icPagosRecientes").Items.Count > 0 && Campo<ItemsControl>(inicio, "icPorVencer").Items.Count > 0 && menuLateral.ScrollableHeight == 0,
+            "recientes=" + Campo<ItemsControl>(inicio, "icPagosRecientes").Items.Count + ", por vencer=" + Campo<ItemsControl>(inicio, "icPorVencer").Items.Count + ", desplazamiento del menú=" + N(menuLateral.ScrollableHeight));
+
+        Navegar(ventana, "miembrosButton_Click");
+        DataGrid miembros = Campo<DataGrid>(contenido.Content, "membersDataGrid");
+        CapturarVentana(ventana, "02-miembros");
+        miembros.SelectedItem = Fila(miembros, "Sofía Ramírez");
+        Bombear();
+        CapturarVentana(ventana, "03-miembros-ficha");
+
+        Navegar(ventana, "pagosButton_Click");
+        PagosView pagos = (PagosView)contenido.Content;
+        CapturarVentana(ventana, "04-pagos");
+        DataGrid desglose = Campo<DataGrid>(pagos, "Desglose");
+        DataGrid lista = Campo<DataGrid>(pagos, "ListaPagos");
+        int todosLosPagos = lista.Items.Count;
+        desglose.SelectedItem = desglose.Items.Cast<object>().First(d => Equals(d.GetType().GetProperty("Nombre").GetValue(d, null), "Premium"));
+        Pulsar(Campo<Button>(pagos, "VerPagos"));
+        Bombear();
+        int soloPremium = lista.Items.Count;
+        CapturarVentana(ventana, "05-pagos-lista-filtrada");
+        bool filtrada = lista.IsVisible && !desglose.IsVisible && soloPremium > 0 && soloPremium < todosLosPagos
+            && lista.Items.Cast<object>().All(f => Equals(f.GetType().GetProperty("NombreMembresia").GetValue(f, null), "Premium"));
+        Pulsar(Campo<Button>(pagos, "QuitarFiltroPlan"));
+        Bombear();
+        bool completa = lista.Items.Count == todosLosPagos;
+        Pulsar(Campo<Button>(pagos, "VerDesglose"));
+        Bombear();
+        Comprobar("Pagos: «Ver pagos» lista los del plan seleccionado, «Ver todos» quita el filtro y «Ver desglose» vuelve",
+            filtrada && completa && desglose.IsVisible && !lista.IsVisible, "todos=" + todosLosPagos + ", Premium=" + soloPremium);
+
+        Navegar(ventana, "membresiasButton_Click");
+        DataGrid planes = Campo<DataGrid>(contenido.Content, "membershipsDataGrid");
+        CapturarVentana(ventana, "06-membresias");
+        DataRowView premium = planes.Items.Cast<DataRowView>().First(f => (string)f["Nombre"] == "Premium");
+        Comprobar("Membresías muestra los planes en tabla con sus socios y su importe esperado",
+            planes.Items.Count == 5 && (string)premium["SociosTexto"] != "—" && ((string)premium["EsperadoTexto"]).StartsWith("$", StringComparison.Ordinal),
+            "planes=" + planes.Items.Count + ", Premium: socios=" + premium["SociosTexto"] + ", esperado=" + premium["EsperadoTexto"]);
+
+        Navegar(ventana, "visitasButton_Click");
+        VisitasView visitas = (VisitasView)contenido.Content;
+        Button rapido = Descendientes<Button>(visitas).First(b => Equals(b.Tag, "80.00"));
+        Pulsar(rapido);
+        CapturarVentana(ventana, "07-visitas");
+        Comprobar("Visitas conserva el precio rápido y los totales de hoy y del mes",
+            Campo<TextBox>(visitas, "txtPrecio").Text == "80.00" && Campo<TextBlock>(visitas, "txtTotalHoy").Text == "$160.00",
+            "precio=" + Campo<TextBox>(visitas, "txtPrecio").Text + ", hoy=" + Campo<TextBlock>(visitas, "txtTotalHoy").Text + ", mes=" + Campo<TextBlock>(visitas, "txtTotalMes").Text);
+
+        ToggleButton hamburguesa = Campo<ToggleButton>(ventana, "hamburguerMenu");
+        hamburguesa.IsChecked = false;
+        Bombear();
+        CapturarVentana(ventana, "08-menu-compacto");
+        hamburguesa.IsChecked = true;
+
+        RecorrerAcceso();
+        RecorrerCobro();
+
+        Window[] otras = { new LoginWindow(), new UsuariosWindow(), new AuditoriaWindow() };
+        string[] nombres = { "15-inicio-de-sesion", "16-usuarios", "17-auditoria" };
+        for (int i = 0; i < otras.Length; i++)
+        {
+            otras[i].WindowStartupLocation = WindowStartupLocation.CenterScreen;
+            otras[i].Show();
+            Bombear();
+            CapturarVentana(otras[i], nombres[i]);
+            otras[i].Hide();
+        }
+
+        lock (Dialogos) Comprobar("Las vistas se abren sin avisos de error", Dialogos.Count == 3, "diálogos: " + string.Join(" / ", Dialogos.Skip(3)));
+    }
+
+    private static void RecorrerAcceso()
+    {
+        SistemaAcceso acceso = new SistemaAcceso();
+        acceso.Show();
+        Esperar(() => Campo<ItemsControl>(acceso, "icPorVencer").Items.Count > 0);
+        CapturarVentana(acceso, "09-acceso");
+
+        Leer(acceso, "Sofía Ramírez", "Pago reciente");
+        CapturarVentana(acceso, "10-acceso-permitido");
+        bool permitido = Campo<TextBlock>(acceso, "txtTituloLectura").Text == "Acceso permitido" && Campo<Button>(acceso, "btnCobrarRenovacion").IsVisible;
+
+        Leer(acceso, "Daniela Uribe", "Vencido");
+        Button cobrar = Campo<Button>(acceso, "btnCobrarYPasar");
+        Button noPasa = Campo<Button>(acceso, "btnNoPasa");
+        CapturarVentana(acceso, "11-acceso-rechazado");
+        FrameworkElement raiz = (FrameworkElement)acceso.Content;
+        Rect zona = noPasa.TransformToAncestor(raiz).TransformBounds(new Rect(noPasa.RenderSize));
+        bool rechazo = Campo<TextBlock>(acceso, "txtTituloLectura").Text == "No puede pasar" && cobrar.IsVisible && noPasa.IsVisible && zona.Bottom <= raiz.ActualHeight && zona.Right <= raiz.ActualWidth;
+        bool intento = Campo<ItemsControl>(acceso, "icIntentaron").Items.Count == 1 && Campo<ItemsControl>(acceso, "icEntradasHoy").Items.Count >= 2;
+        string conteo = "intentaron=" + Campo<ItemsControl>(acceso, "icIntentaron").Items.Count + ", entradas y rechazos=" + Campo<ItemsControl>(acceso, "icEntradasHoy").Items.Count;
+        Pulsar(noPasa);
+        Bombear();
+        bool espera = !cobrar.IsVisible && Campo<TextBlock>(acceso, "txtDecision").Text.StartsWith("Esperando", StringComparison.Ordinal);
+        acceso.Close();
+        Comprobar("Acceso: la lectura admitida ofrece renovar; la rechazada, «Cobrar y dejar pasar» y «No pasa» a la vista, y queda en «Por cobrar» y «Entradas de hoy»",
+            permitido && rechazo && intento && espera, "permitido=" + permitido + ", rechazo=" + rechazo + ", espera=" + espera + ", " + conteo);
+
+        SistemaAcceso modo = new SistemaAcceso(true) { WindowState = WindowState.Normal, WindowStartupLocation = WindowStartupLocation.Manual, Left = 0, Top = 0, Width = 1366, Height = 768 };
+        modo.Show();
+        Esperar(() => Campo<ItemsControl>(modo, "icPorVencer").Items.Count > 0);
+        CapturarVentana(modo, "12-modo-acceso");
+        Comprobar("El modo acceso muestra desplegados «Por cobrar» y «Entradas de hoy», y la salida al panel",
+            Campo<ItemsControl>(modo, "icPorVencer").IsVisible && Campo<ItemsControl>(modo, "icEntradasHoy").IsVisible && Campo<Button>(modo, "btnSalirModoAcceso").IsVisible, "por vencer=" + Campo<ItemsControl>(modo, "icPorVencer").Items.Count);
+        // Se oculta en vez de cerrarse: cerrar el modo acceso pide iniciar sesión de nuevo.
+        modo.Hide();
+    }
+
+    private static void RecorrerCobro()
+    {
+        long id = Escalar("SELECT id FROM dbo.Miembros WHERE nombre = N'Daniela Uribe';");
+        PagoButWindow cobro = new PagoButWindow(id);
+        cobro.Show();
+        Bombear();
+        CapturarVentana(cobro, "13-cobro");
+        ElegirPlanYMedio(cobro);
+        Pulsar(Campo<Button>(cobro, "btnRevisarResumen"));
+        Esperar(() => Campo<Border>(cobro, "panelResumen").IsVisible);
+        CapturarVentana(cobro, "13-cobro-resumen");
+        bool resumen = Campo<Border>(cobro, "panelResumen").IsVisible && Campo<Button>(cobro, "btnConfirmarCobro").IsVisible;
+        cobro.Close();
+
+        PagoButWindow tactil = new PagoButWindow(id, true) { WindowState = WindowState.Normal, WindowStartupLocation = WindowStartupLocation.Manual, Left = 0, Top = 0, Width = 1366, Height = 768 };
+        tactil.Show();
+        Bombear();
+        ElegirPlanYMedio(tactil);
+        typeof(PagoButWindow).GetMethod("ActualizarSeleccionTactil", Todo).Invoke(tactil, null);
+        Bombear();
+        CapturarVentana(tactil, "14-cobro-tactil");
+        Comprobar("El cobro clásico llega al resumen con sus acciones a la vista y el cobro táctil sigue disponible",
+            resumen && Campo<ItemsControl>(tactil, "icTactilPlanes").Items.Count == 4 && Campo<StackPanel>(tactil, "panelEfectivo").IsVisible,
+            "resumen=" + resumen + ", planes táctiles=" + Campo<ItemsControl>(tactil, "icTactilPlanes").Items.Count);
+        tactil.Close();
+    }
+
+    private static void ElegirPlanYMedio(PagoButWindow cobro)
+    {
+        ComboBox planes = Campo<ComboBox>(cobro, "cmbMembresias");
+        planes.SelectedItem = planes.Items.Cast<Membresias_agregar>().First(p => p.Nombre == "Premium");
+        ComboBox medios = Campo<ComboBox>(cobro, "cmbMedioPago");
+        medios.SelectedItem = medios.Items.Cast<string>().First(m => m == "Efectivo");
+        Bombear();
+    }
+
+    // Lectura de huella ya identificada: entra por el mismo despachador que usa el lector y decide con los datos de SQL.
+    private static void Leer(SistemaAcceso acceso, string nombre, string plan)
+    {
+        long id = Escalar("SELECT id FROM dbo.Miembros WHERE nombre = N'" + nombre + "';");
+        int eventos = Campo<ItemsControl>(acceso, "icEntradasHoy").Items.Count;
+        object despachador = Campo<object>(acceso, "_despachadorLecturas");
+        despachador.GetType().GetMethod("Verificador_HuellaVerificada", Todo).Invoke(despachador, new object[] { null, new UCVerifyFingerprint.HuellaVerificadaEventArgs(id, nombre, plan, DateTime.Today) });
+        Esperar(() => Campo<TextBlock>(acceso, "txtNombre").Text == nombre && Campo<ItemsControl>(acceso, "icEntradasHoy").Items.Count > eventos);
+    }
+
+    private static void Navegar(MainWindow ventana, string manejador)
+    {
+        typeof(MainWindow).GetMethod(manejador, Todo).Invoke(ventana, new object[] { ventana, new RoutedEventArgs() });
+        Bombear();
+    }
+
+    private static void Esperar(Func<bool> condicion)
+    {
+        System.Diagnostics.Stopwatch reloj = System.Diagnostics.Stopwatch.StartNew();
+        while (!condicion() && reloj.ElapsedMilliseconds < 8000) Bombear();
+        Bombear();
+    }
+
+    private static IEnumerable<T> Descendientes<T>(DependencyObject nodo) where T : DependencyObject
+    {
+        for (int i = 0; i < VisualTreeHelper.GetChildrenCount(nodo); i++)
+        {
+            DependencyObject hijo = VisualTreeHelper.GetChild(nodo, i);
+            if (hijo is T) yield return (T)hijo;
+            foreach (T otro in Descendientes<T>(hijo)) yield return otro;
+        }
+    }
+
+    // La plantilla de la ventana incluye su fondo; el control WinForms del lector no lo dibuja WPF y se añade aparte.
+    private static void CapturarVentana(Window ventana, string nombre)
+    {
+        ventana.UpdateLayout();
+        FrameworkElement raiz = (FrameworkElement)VisualTreeHelper.GetChild(ventana, 0);
+        const double escala = 1.5;
+        PixelFormat formato = PixelFormats.Pbgra32;
+        int ancho = (int)Math.Ceiling(raiz.ActualWidth * escala), alto = (int)Math.Ceiling(raiz.ActualHeight * escala);
+        RenderTargetBitmap vista = new RenderTargetBitmap(ancho, alto, 96 * escala, 96 * escala, formato);
+        vista.Render(raiz);
+        System.Windows.Forms.Integration.WindowsFormsHost lector = Descendientes<System.Windows.Forms.Integration.WindowsFormsHost>(raiz).FirstOrDefault();
+        BitmapSource imagen = vista;
+        if (lector != null && lector.Child != null && lector.Child.Width > 0 && lector.Child.Height > 0)
+        {
+            Rect zona = lector.TransformToAncestor(raiz).TransformBounds(new Rect(lector.RenderSize));
+            DrawingVisual dibujo = new DrawingVisual();
+            using (System.Drawing.Bitmap bmp = new System.Drawing.Bitmap(lector.Child.Width, lector.Child.Height))
+            using (MemoryStream memoria = new MemoryStream())
+            {
+                lector.Child.DrawToBitmap(bmp, new System.Drawing.Rectangle(0, 0, bmp.Width, bmp.Height));
+                bmp.Save(memoria, System.Drawing.Imaging.ImageFormat.Png);
+                memoria.Position = 0;
+                BitmapFrame control = BitmapFrame.Create(memoria, BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
+                using (DrawingContext dc = dibujo.RenderOpen())
+                {
+                    dc.DrawImage(vista, new Rect(0, 0, raiz.ActualWidth, raiz.ActualHeight));
+                    dc.DrawImage(control, zona);
+                }
+            }
+            RenderTargetBitmap compuesta = new RenderTargetBitmap(ancho, alto, 96 * escala, 96 * escala, formato);
+            compuesta.Render(dibujo);
+            imagen = compuesta;
+        }
+        PngBitmapEncoder png = new PngBitmapEncoder();
+        png.Frames.Add(BitmapFrame.Create(imagen));
+        using (FileStream archivo = File.Create(Path.Combine(_salida, "vistas", nombre + ".png"))) png.Save(archivo);
+        Anotar("Captura " + nombre);
+    }
+
+    // Datos ficticios para que las vistas no salgan vacías: planes, socios, cobros y visitas de este mes y del anterior.
+    private static void SembrarDatosDeMuestra()
+    {
+        OtroPuesto(@"
+DECLARE @hoy DATETIME = CAST(CAST(GETDATE() AS DATE) AS DATETIME), @op BIGINT = (SELECT TOP (1) id FROM dbo.Operadores WHERE usuario = N'admin.ficha');
+INSERT INTO dbo.Membresias (nombre, duracion, precio, unidadDuracion, activa, fechaRetiro) VALUES
+(N'Estudiante', 1, 450, N'Meses', 1, NULL), (N'Semanal', 7, 180, N'Días', 1, NULL), (N'Anual', 12, 5500, N'Meses', 1, NULL), (N'Promoción de apertura', 1, 399.50, N'Meses', 0, DATEADD(DAY, -40, @hoy));
+INSERT INTO dbo.Miembros (nombre, telefono, direccion, edad, estado, fechaRegistro, fechaInicio, fechaFin, idMembresia)
+SELECT s.nombre, s.telefono, N'Calle Ficticia 100', s.edad, CASE WHEN s.fin < 0 THEN N'Inactivo' ELSE N'Activo' END, DATEADD(DAY, -200, @hoy), DATEADD(DAY, s.inicio, @hoy), DATEADD(DAY, s.fin, @hoy), m.id
+FROM (VALUES (N'Bruno Salgado', N'55 0000 0101', 27, -30, 0, N'Premium'), (N'Camila Ortega', N'55 0000 0102', 22, -29, 1, N'Estudiante'), (N'Diego Lozano', N'55 0000 0103', 35, -27, 3, N'Premium'),
+    (N'Elena Barrios', N'55 0000 0104', 41, -100, 265, N'Anual'), (N'Fabián Cordero', N'55 0000 0105', 19, -12, 18, N'Estudiante'), (N'Gabriela Núñez', N'55 0000 0106', 30, -3, 4, N'Semanal'),
+    (N'Héctor Pineda', N'55 0000 0107', 52, -60, -8, N'Premium')) AS s(nombre, telefono, edad, inicio, fin, plan_)
+JOIN dbo.Membresias m ON m.nombre = s.plan_;
+INSERT INTO dbo.Pagos (IdMembresia, IdMiembro, Fecha, Monto, NombreSocioHistorico, NombrePlanHistorico, MedioPago, OperadorId, OperadorUsuario)
+SELECT s.idMembresia, s.id, DATEADD(MINUTE, 540 + (s.id * 37) % 90, DATEADD(DAY, -d.dias, @hoy)), m.precio, s.nombre, m.nombre, CASE WHEN s.id % 2 = 0 THEN N'Efectivo' ELSE N'Tarjeta' END, @op, N'admin.ficha'
+FROM dbo.Miembros s JOIN dbo.Membresias m ON m.id = s.idMembresia CROSS JOIN (VALUES (0), (1), (2), (4), (7), (11), (16), (33)) AS d(dias)
+WHERE (s.id + d.dias) % 3 = 0 OR (d.dias = 0 AND m.nombre IN (N'Premium', N'Estudiante'));
+INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Uno', DATEADD(HOUR, 9, @hoy), 80), (N'Visitante Dos', DATEADD(HOUR, 8, @hoy), 80), (N'Visitante Tres', DATEADD(HOUR, -5, @hoy), 50),
+(N'Visitante Cuatro', DATEADD(HOUR, -7, @hoy), 80), (N'Visitante Cinco', DATEADD(HOUR, -54, @hoy), 100), (N'Visitante Seis', DATEADD(HOUR, -56, @hoy), 80);");
     }
 
     // Inicio de sesión real, como LoginWindow: el servidor emite el token que Core exige al guardar (sin él rechaza la operación y
@@ -673,7 +930,7 @@ public sealed class PruebaFicha : MarshalByRefObject
     // Si la prueba no acaba, deja la pantalla y la pila del hilo de interfaz antes de que el script mate el proceso.
     private static void ReportarBloqueo(Thread interfaz)
     {
-        Thread.Sleep(120000);
+        Thread.Sleep(240000);
         try
         {
             System.Drawing.Rectangle pantalla = System.Windows.Forms.SystemInformation.VirtualScreen;
@@ -690,7 +947,7 @@ public sealed class PruebaFicha : MarshalByRefObject
         try { pila = new System.Diagnostics.StackTrace(interfaz, false).ToString(); }
         finally { interfaz.Resume(); }
 #pragma warning restore 618
-        Anotar("Bloqueo a los 120 s. Pila del hilo de interfaz:" + Environment.NewLine + pila);
+        Anotar("Bloqueo a los 240 s. Pila del hilo de interfaz:" + Environment.NewLine + pila);
     }
 
     private delegate bool EnumProc(IntPtr h, IntPtr p);
@@ -723,8 +980,10 @@ try {
     Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Xaml
     $wpfRefs = @([System.Windows.Window], [System.Windows.UIElement], [System.Windows.DependencyObject], [System.Xaml.XamlReader]) |
         ForEach-Object { "/r:$($_.Assembly.Location)" } | Select-Object -Unique
+    Add-Type -AssemblyName WindowsFormsIntegration
+    $windowsFormsIntegration = [System.Windows.Forms.Integration.WindowsFormsHost].Assembly.Location
     $appRefs = @("Sistema_Gimnasio.exe", "BiometricApp.exe", "Gym_System.Core.dll", "DPUruNet.dll") | ForEach-Object { "/r:" + (Join-Path $tempDir $_) }
-    $compileOut = & $cscExe /nologo /target:exe "/out:$harnessExe" /r:System.dll /r:System.Core.dll /r:System.Data.dll /r:System.Xml.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll @wpfRefs @appRefs $harnessPath 2>&1
+    $compileOut = & $cscExe /nologo /target:exe "/out:$harnessExe" /r:System.dll /r:System.Core.dll /r:System.Data.dll /r:System.Xml.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:$windowsFormsIntegration @wpfRefs @appRefs $harnessPath 2>&1
     if (-not (Test-Path -LiteralPath $harnessExe)) { throw "No compiló el arnés: $($compileOut -join '; ')" }
 
     Invoke-LotesSql $masterCs "CREATE DATABASE [$dbName];"
@@ -755,18 +1014,18 @@ INSERT INTO dbo.Miembros (nombre, telefono, direccion, edad, estado, fechaRegist
     Remove-Item -LiteralPath $resultPath -Force -ErrorAction SilentlyContinue
     Add-Content -LiteralPath $progressPath -Value "Arnés compilado y base creada" -Encoding UTF8
     $proc = Start-Process -FilePath $harnessExe -ArgumentList "`"$configPath`" `"$OutputDirectory`" `"$testCs`"" -PassThru -NoNewWindow
-    if (-not $proc.WaitForExit(180000)) {
+    if (-not $proc.WaitForExit(300000)) {
         $proc.Kill()
         Write-Host "--- Avance del arnés ---" -ForegroundColor Yellow
         Get-Content -LiteralPath $progressPath -Encoding UTF8 -ErrorAction SilentlyContinue | Select-Object -First 80 | Out-Host
-        throw "El arnés no terminó en 180 s; ver el avance de arriba y el artefacto."
+        throw "El arnés no terminó en 300 s; ver el avance de arriba y el artefacto."
     }
     if (-not (Test-Path -LiteralPath $resultPath)) { throw "El arnés terminó sin resultados (código $($proc.ExitCode))." }
     foreach ($linea in Get-Content -LiteralPath $resultPath -Encoding UTF8) {
         $partes = $linea -split "`t", 3
         Assert-Check $partes[1] ($partes[0] -eq "PASS") $partes[2]
     }
-    Assert-Check "Se ejecutaron todas las comprobaciones de la ficha" ($passedChecks + $failedChecks -ge 22) "$($passedChecks + $failedChecks) comprobaciones"
+    Assert-Check "Se ejecutaron todas las comprobaciones de la ficha" ($passedChecks + $failedChecks -ge 30) "$($passedChecks + $failedChecks) comprobaciones"
 } catch {
     Assert-Check "Prueba de la ficha de Miembros" $false $_.Exception.Message
 } finally {

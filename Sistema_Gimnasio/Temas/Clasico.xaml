@@ -1,0 +1,55 @@
+﻿<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <!-- Tema clásico (predeterminado): fondo blanco, menú lateral verde y acciones verdes. Claves idénticas en Clasico.xaml, Oscuro.xaml y Claro.xaml: cualquier clave nueva va en los tres. -->
+
+    <!-- Superficies -->
+    <SolidColorBrush x:Key="WindowBg" Color="#FFFFFFFF"/>
+    <SolidColorBrush x:Key="DialogBg" Color="#FFF3F6F4"/>
+    <SolidColorBrush x:Key="SidebarBg" Color="#FF465C2E"/>
+    <SolidColorBrush x:Key="CardBg" Color="#FFFFFFFF"/>
+    <SolidColorBrush x:Key="FloatBg" Color="#FFFFFFFF"/>
+    <SolidColorBrush x:Key="SheetBg" Color="#FFFFFFFF"/>
+    <SolidColorBrush x:Key="InputBg" Color="#FFFFFFFF"/>
+    <SolidColorBrush x:Key="HeaderBg" Color="#FFF2F5EF"/>
+    <SolidColorBrush x:Key="CardBorder" Color="#FFDFE5DC"/>
+
+    <!-- Menú lateral: texto, elemento bajo el cursor y elemento activo -->
+    <SolidColorBrush x:Key="SidebarInk" Color="#FFFFFFFF"/>
+    <SolidColorBrush x:Key="SidebarHover" Color="#FF282E26"/>
+    <SolidColorBrush x:Key="SidebarActive" Color="#FFFFFFFF"/>
+    <SolidColorBrush x:Key="SidebarOnActive" Color="#FF465C2E"/>
+
+    <!-- Texto, líneas y relleno neutro -->
+    <SolidColorBrush x:Key="Ink" Color="#FF20271E"/>
+    <SolidColorBrush x:Key="Ink2" Color="#FF48573F"/>
+    <SolidColorBrush x:Key="Muted" Color="#FF63715D"/>
+    <SolidColorBrush x:Key="Line" Color="#FFDFE5DC"/>
+    <SolidColorBrush x:Key="InputLine" Color="#FFBCCAB4"/>
+    <SolidColorBrush x:Key="Soft" Color="#FFF3F6F0"/>
+    <SolidColorBrush x:Key="Hover" Color="#FFF5F8F2"/>
+    <SolidColorBrush x:Key="GrayBg" Color="#FFE5EDDF"/>
+    <SolidColorBrush x:Key="Track" Color="#FFEAF0E5"/>
+
+    <!-- Marca: verde -->
+    <SolidColorBrush x:Key="Brand" Color="#FF465C2E"/>
+    <SolidColorBrush x:Key="BrandSoft" Color="#FFE4EEDC"/>
+    <SolidColorBrush x:Key="OnBrand" Color="#FFFFFFFF"/>
+
+    <!-- Acciones de consulta (revisar, verificar, editar) y avisos informativos: azul -->
+    <SolidColorBrush x:Key="Accion" Color="#FF1575D7"/>
+    <SolidColorBrush x:Key="Info" Color="#FF1E40AF"/>
+    <SolidColorBrush x:Key="InfoBg" Color="#FFEFF6FF"/>
+    <SolidColorBrush x:Key="InfoLine" Color="#FF93C5FD"/>
+
+    <!-- Reportes: columnas de los gráficos y visitas en la distribución -->
+    <SolidColorBrush x:Key="Grafico" Color="#FF6F8F59"/>
+    <SolidColorBrush x:Key="Visitas" Color="#FFC29349"/>
+
+    <!-- Estado -->
+    <SolidColorBrush x:Key="Ok" Color="#FF166534"/>
+    <SolidColorBrush x:Key="OkBg" Color="#FFDCFCE7"/>
+    <SolidColorBrush x:Key="Warn" Color="#FF92400E"/>
+    <SolidColorBrush x:Key="WarnBg" Color="#FFFEF3C7"/>
+    <SolidColorBrush x:Key="Bad" Color="#FFB91C1C"/>
+    <SolidColorBrush x:Key="BadBg" Color="#FFFEE2E2"/>
+</ResourceDictionary>

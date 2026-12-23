@@ -1044,10 +1044,10 @@ namespace Sistema_Gimnasio
             switch (estado)
             {
                 case EstadoInterfazCobro.Seleccion:
-                    bannerEstado.SetResourceReference(Border.BackgroundProperty, "Soft");
-                    bannerEstado.SetResourceReference(Border.BorderBrushProperty, "Line");
-                    txtEstadoTitulo.SetResourceReference(TextBlock.ForegroundProperty, "Ink");
-                    txtEstadoDetalle.SetResourceReference(TextBlock.ForegroundProperty, "Ink2");
+                    bannerEstado.SetResourceReference(Border.BackgroundProperty, "InfoBg");
+                    bannerEstado.SetResourceReference(Border.BorderBrushProperty, "InfoLine");
+                    txtEstadoTitulo.SetResourceReference(TextBlock.ForegroundProperty, "Info");
+                    txtEstadoDetalle.SetResourceReference(TextBlock.ForegroundProperty, "Info");
                     txtEstadoTitulo.Text = "Paso 1: Selecciona plan, medio de pago y fecha";
                     txtEstadoDetalle.Text = string.IsNullOrWhiteSpace(_coordinador.MensajeEstado)
                         ? "Antes de cobrar se mostrará el resumen completo con la nueva vigencia."
@@ -1064,10 +1064,10 @@ namespace Sistema_Gimnasio
                     break;
 
                 case EstadoInterfazCobro.EnCurso:
-                    bannerEstado.SetResourceReference(Border.BackgroundProperty, "Soft");
-                    bannerEstado.SetResourceReference(Border.BorderBrushProperty, "Muted");
-                    txtEstadoTitulo.SetResourceReference(TextBlock.ForegroundProperty, "Ink");
-                    txtEstadoDetalle.SetResourceReference(TextBlock.ForegroundProperty, "Ink2");
+                    bannerEstado.SetResourceReference(Border.BackgroundProperty, "InfoBg");
+                    bannerEstado.SetResourceReference(Border.BorderBrushProperty, "Accion");
+                    txtEstadoTitulo.SetResourceReference(TextBlock.ForegroundProperty, "Info");
+                    txtEstadoDetalle.SetResourceReference(TextBlock.ForegroundProperty, "Info");
                     txtEstadoTitulo.Text = "En curso...";
                     txtEstadoDetalle.Text = _coordinador.MensajeEstado ?? "Guardando cobro en el servidor. Controles bloqueados.";
                     break;

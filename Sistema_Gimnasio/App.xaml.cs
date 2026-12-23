@@ -13,15 +13,16 @@ namespace Sistema_Gimnasio
         /// <summary>Temas visuales disponibles (diccionarios en Temas/).</summary>
         public enum TemaVisual
         {
+            Clasico,
             Oscuro,
             Claro
         }
 
-        /// <summary>Tema aplicado actualmente. El valor por defecto (Oscuro) coincide con App.xaml.</summary>
+        /// <summary>Tema aplicado actualmente. El valor por defecto (Clasico) coincide con App.xaml.</summary>
         public static TemaVisual TemaActual { get; private set; }
 
         /// <summary>
-        /// Cambia el tema en caliente reemplazando el diccionario de colores (Oscuro.xaml / Claro.xaml).
+        /// Cambia el tema en caliente reemplazando el diccionario de colores (Clasico.xaml / Oscuro.xaml / Claro.xaml).
         /// Los estilos usan DynamicResource, así que toda la interfaz se recolorea sin reabrir ventanas.
         /// </summary>
         public static void AplicarTema(TemaVisual tema)
@@ -40,7 +41,8 @@ namespace Sistema_Gimnasio
             for (int i = 0; i < fusionados.Count; i++)
             {
                 string origen = fusionados[i].Source == null ? string.Empty : fusionados[i].Source.OriginalString;
-                if (origen.EndsWith("Temas/Oscuro.xaml", StringComparison.OrdinalIgnoreCase)
+                if (origen.EndsWith("Temas/Clasico.xaml", StringComparison.OrdinalIgnoreCase)
+                    || origen.EndsWith("Temas/Oscuro.xaml", StringComparison.OrdinalIgnoreCase)
                     || origen.EndsWith("Temas/Claro.xaml", StringComparison.OrdinalIgnoreCase))
                 {
                     fusionados[i] = nuevo;

@@ -75,6 +75,19 @@ namespace Sistema_Gimnasio
             Desglose.SelectedItem = null;
         }
 
+        // Los pagos ocupan el lugar del desglose hasta volver con «Ver desglose»; el plan seleccionado se conserva.
+        private void VerPagos_Click(object sender, RoutedEventArgs e)
+        {
+            PanelDesglose.Visibility = Visibility.Collapsed;
+            PanelPagos.Visibility = Visibility.Visible;
+        }
+
+        private void VerDesglose_Click(object sender, RoutedEventArgs e)
+        {
+            PanelPagos.Visibility = Visibility.Collapsed;
+            PanelDesglose.Visibility = Visibility.Visible;
+        }
+
         // Lista los pagos del periodo; si hay un plan elegido en el desglose, solo los de ese plan.
         private void MostrarPagos(DesglosePlan plan)
         {
@@ -89,6 +102,7 @@ namespace Sistema_Gimnasio
             SinPagos.Visibility = visibles.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
             TituloPagos.Text = plan == null ? "Pagos del periodo" : "Pagos · " + plan.Nombre;
             QuitarFiltroPlan.Visibility = plan == null ? Visibility.Collapsed : Visibility.Visible;
+            VerPagos.Content = plan == null ? "Ver pagos del periodo →" : "Ver pagos de este plan →";
         }
 
         private void CargarDatos()

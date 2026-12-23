@@ -15,7 +15,7 @@ using System.Windows.Threading;
 namespace Sistema_Gimnasio
 {
     /// <summary>
-    /// Pantalla de recepción táctil: barra superior, tarjeta de última lectura, "Por cobrar" y "Entradas de hoy".
+    /// Pantalla de recepción: búsqueda, lector y reloj, última lectura, "Por cobrar" y "Entradas de hoy".
     /// Solo presentación y navegación: la decisión de acceso, el registro de entrada y el cobro siguen en
     /// ServicioAsistencia y PagoButWindow (sin lógica nueva de admisión).
     /// </summary>
@@ -73,7 +73,6 @@ namespace Sistema_Gimnasio
         {
             public long Id { get; set; }
             public string Nombre { get; set; }
-            public string Iniciales { get; set; }
             public string Subtitulo { get; set; }
             public string Clave { get; set; }
             public bool Urgente { get; set; }
@@ -121,6 +120,8 @@ namespace Sistema_Gimnasio
                 ResizeMode = ResizeMode.NoResize;
                 WindowState = WindowState.Maximized;
                 btnSalirModoAcceso.Visibility = Visibility.Visible;
+                expPorCobrar.IsExpanded = true;
+                expEntradasHoy.IsExpanded = true;
             }
         }
 
@@ -229,23 +230,14 @@ namespace Sistema_Gimnasio
 
         // ---- Tarjeta de última lectura -------------------------------------------------------------------
 
-        private static string Iniciales(string nombre)
-        {
-            if (string.IsNullOrWhiteSpace(nombre))
-            {
-                return string.Empty;
-            }
-
-            string[] palabras = nombre.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
-            return string.Concat(palabras.Take(2).Select(p => p.Substring(0, 1))).ToUpperInvariant();
-        }
-
         private void PintarCabeceraLectura(string titulo, string icono, string claveFondo, string claveTexto)
         {
             txtTituloLectura.Text = titulo;
             txtIconoLectura.Text = icono;
             txtHoraLectura.Text = AhoraLocal().ToString("HH:mm", Mexico);
-            bdCabeceraLectura.SetResourceReference(Border.BackgroundProperty, claveFondo);
+            cabeceraLectura.Visibility = titulo.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+            bdDecision.SetResourceReference(Border.BackgroundProperty, claveFondo);
+            bdDecision.SetResourceReference(Border.BorderBrushProperty, claveTexto == "Ink2" ? "Line" : claveTexto);
             txtTituloLectura.SetResourceReference(TextBlock.ForegroundProperty, claveTexto);
             txtIconoLectura.SetResourceReference(TextBlock.ForegroundProperty, claveTexto);
         }
@@ -263,9 +255,8 @@ namespace Sistema_Gimnasio
             _socioTarjeta = null;
             _origenTarjeta = null;
             bool esperando = mensaje != null && mensaje.StartsWith("Esperando", StringComparison.Ordinal);
-            PintarCabeceraLectura(esperando ? "Esperando lectura" : "Verificando…", "…", "Soft", "Ink2");
+            PintarCabeceraLectura(esperando ? string.Empty : "Verificando…", "…", "Soft", "Ink2");
             txtHoraLectura.Text = string.Empty;
-            txtIniciales.Text = string.Empty;
             OcultarAccionesTarjeta();
         }
 
@@ -275,7 +266,6 @@ namespace Sistema_Gimnasio
             DecisionAcceso decision = resultado.Decision;
             _socioTarjeta = decision.IdMiembro;
             _origenTarjeta = resultado.Origen;
-            txtIniciales.Text = Iniciales(decision.NombreSocio);
 
             if (decision.PuedeAdmitir)
             {
@@ -687,7 +677,6 @@ namespace Sistema_Gimnasio
                         {
                             Id = Convert.ToInt64(fila["id"], CultureInfo.InvariantCulture),
                             Nombre = nombre,
-                            Iniciales = Iniciales(nombre),
                             Subtitulo = plan + " · " + (fin.Date == hoy ? "vence hoy" : estado.Texto.ToLowerInvariant()),
                             Clave = fin.Date == hoy ? "warn" : "gray",
                             Urgente = false
@@ -741,7 +730,6 @@ namespace Sistema_Gimnasio
             {
                 Id = id,
                 Nombre = nombre,
-                Iniciales = Iniciales(nombre),
                 Subtitulo = estado.Clave == "gray" ? "sin membresía" : estado.Texto.ToLowerInvariant(),
                 Clave = "bad",
                 Urgente = true
@@ -960,7 +948,6 @@ namespace Sistema_Gimnasio
                     EstadoVigencia estado = VigenciaVista.Evaluar(inicio, fin, ConsultaActividadAcceso.HoyDelGimnasio(), tienePlan);
 
                     txtNombre.Text = nombre;
-                    txtIniciales.Text = Iniciales(nombre);
                     txtMembresia.Text = "—";
                     txtFechaFin.Text = fin.HasValue ? fin.Value.ToString("dd/MM/yyyy", Mexico) : "—";
                     txtDecision.Text = estado.Etiqueta;
@@ -986,7 +973,6 @@ namespace Sistema_Gimnasio
             _origenTarjeta = null;
             PintarCabeceraLectura("Consulta no disponible", "!", "WarnBg", "Warn");
             txtNombre.Text = "Socio no consultado";
-            txtIniciales.Text = "?";
             txtMembresia.Text = "—";
             txtFechaFin.Text = "—";
             txtDecision.Text = "Sin datos";
@@ -1007,12 +993,7 @@ namespace Sistema_Gimnasio
                 MessageBoxImage.Warning);
         }
 
-        // ---- Botones fijos y menú secundario ------------------------------------------------------------------------
-
-        private void MasOpciones_Click(object sender, RoutedEventArgs e)
-        {
-            panelMasOpciones.Visibility = panelMasOpciones.Visibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible;
-        }
+        // ---- Accesos directos ------------------------------------------------------------------------
 
         private void PaseDia_Click(object sender, RoutedEventArgs e)
         {

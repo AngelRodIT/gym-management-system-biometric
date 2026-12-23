@@ -172,10 +172,7 @@ namespace Sistema_Gimnasio
         {
             DateTime referencia = fechaReferencia.Date;
             var semana = ReportesPeriodoCalculador.CalcularSemanaLunesADomingo(referencia);
-            int hora = DateTime.Now.Hour;
-            SaludoTablero.Text = hora < 12 ? "Buenos días" : hora < 19 ? "Buenas tardes" : "Buenas noches";
-            FechaTablero.Text = char.ToUpper(referencia.ToString("D", Mexico)[0], Mexico) + referencia.ToString("D", Mexico).Substring(1)
-                + " · los números incluyen membresías y visitas";
+            FechaTablero.Text = referencia.ToString("D", Mexico);
             SemanaTablero.Text = $"{semana.Lunes:dd/MM} al {semana.Domingo:dd/MM} · Por día";
             MesTablero.Text = referencia.ToString("MMMM yyyy", Mexico) + " · Por semana";
             CargarGraficoSemanaActual(referencia);
@@ -213,7 +210,7 @@ namespace Sistema_Gimnasio
                 {
                     Title = "Ingresos",
                     Values = new ChartValues<double>(valores),
-                    Fill = TryFindResource("Ink2") as Brush ?? Brushes.Gray, // pincel del tema
+                    Fill = TryFindResource("Grafico") as Brush ?? Brushes.Gray, // pincel del tema
                     StrokeThickness = 0,
                     MaxColumnWidth = 42,
                     LabelPoint = p => p.Y.ToString("C2", Mexico)
@@ -241,7 +238,7 @@ namespace Sistema_Gimnasio
                 {
                     Title = "Ingresos",
                     Values = new ChartValues<double>(valores),
-                    Fill = TryFindResource("Ink2") as Brush ?? Brushes.Gray, // pincel del tema
+                    Fill = TryFindResource("Grafico") as Brush ?? Brushes.Gray, // pincel del tema
                     StrokeThickness = 0,
                     MaxColumnWidth = 42,
                     LabelPoint = p => p.Y.ToString("C2", Mexico)

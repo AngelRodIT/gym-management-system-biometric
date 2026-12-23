@@ -9,7 +9,7 @@
         MaxHeight="740"
         WindowStartupLocation="CenterScreen"
         ResizeMode="CanMinimize"
-        Background="{DynamicResource WindowBg}" Foreground="{DynamicResource Ink}"
+        Background="{DynamicResource DialogBg}" Foreground="{DynamicResource Ink}"
         Closing="Window_Closing">
 
     <Grid>
@@ -22,7 +22,7 @@
             <ScrollViewer VerticalScrollBarVisibility="Auto">
                 <StackPanel Margin="16">
                     <!-- Encabezado del socio -->
-                    <Border Background="{DynamicResource CardBg}" BorderBrush="{DynamicResource CardBorder}" BorderThickness="1" CornerRadius="14" Padding="12" Margin="0,0,0,12">
+                    <Border Background="{DynamicResource CardBg}" BorderBrush="{DynamicResource CardBorder}" BorderThickness="1" CornerRadius="6" Padding="12" Margin="0,0,0,12">
                         <StackPanel>
                             <TextBlock Text="Cobro de Membresía" FontSize="17" FontWeight="Bold" Foreground="{DynamicResource Ink}"/>
                             <TextBlock x:Name="txtSocioEncabezado" Text="Socio: cargando..." FontSize="13" FontWeight="SemiBold" Foreground="{DynamicResource Ink2}" Margin="0,4,0,0"/>
@@ -31,16 +31,16 @@
                     </Border>
 
                     <!-- Barra de estado visible en todo momento -->
-                    <Border x:Name="bannerEstado" Background="{DynamicResource Soft}" BorderBrush="{DynamicResource CardBorder}" BorderThickness="1" CornerRadius="14" Padding="10" Margin="0,0,0,12">
+                    <Border x:Name="bannerEstado" Background="{DynamicResource InfoBg}" BorderBrush="{DynamicResource InfoLine}" BorderThickness="1" CornerRadius="6" Padding="10" Margin="0,0,0,12">
                         <StackPanel>
-                            <TextBlock x:Name="txtEstadoTitulo" Text="Paso 1: Selecciona plan, medio de pago y fecha" FontWeight="Bold" FontSize="13" Foreground="{DynamicResource Ink2}"/>
-                            <TextBlock x:Name="txtEstadoDetalle" Text="Antes de cobrar se mostrará el resumen completo con la nueva vigencia." TextWrapping="Wrap" FontSize="12" Foreground="{DynamicResource Ink2}" Margin="0,2,0,0"/>
+                            <TextBlock x:Name="txtEstadoTitulo" Text="Paso 1: Selecciona plan, medio de pago y fecha" FontWeight="Bold" FontSize="13" Foreground="{DynamicResource Info}"/>
+                            <TextBlock x:Name="txtEstadoDetalle" Text="Antes de cobrar se mostrará el resumen completo con la nueva vigencia." TextWrapping="Wrap" FontSize="12" Foreground="{DynamicResource Info}" Margin="0,2,0,0"/>
                             <ProgressBar x:Name="pbGuardando" IsIndeterminate="True" Height="8" Margin="0,8,0,0" Visibility="Collapsed"/>
                         </StackPanel>
                     </Border>
 
                     <!-- Aviso específico cuando el plan cambió entre resumen y confirmación -->
-                    <Border x:Name="bannerPlanModificado" Background="{DynamicResource WarnBg}" BorderBrush="{DynamicResource Warn}" BorderThickness="1" CornerRadius="14" Padding="10" Margin="0,0,0,12" Visibility="Collapsed">
+                    <Border x:Name="bannerPlanModificado" Background="{DynamicResource WarnBg}" BorderBrush="{DynamicResource Warn}" BorderThickness="1" CornerRadius="6" Padding="10" Margin="0,0,0,12" Visibility="Collapsed">
                         <StackPanel>
                             <TextBlock Text="El plan cambió antes de confirmar" FontWeight="Bold" Foreground="{DynamicResource Warn}" FontSize="13"/>
                             <TextBlock x:Name="txtPlanModificadoDetalle" TextWrapping="Wrap" Foreground="{DynamicResource Warn}" FontSize="12" Margin="0,3,0,0"/>
@@ -48,7 +48,7 @@
                     </Border>
 
                     <!-- Panel de captura de datos (Selección) -->
-                    <Border x:Name="panelSeleccion" Background="{DynamicResource CardBg}" BorderBrush="{DynamicResource CardBorder}" BorderThickness="1" CornerRadius="14" Padding="12" Margin="0,0,0,12">
+                    <Border x:Name="panelSeleccion" Background="{DynamicResource CardBg}" BorderBrush="{DynamicResource CardBorder}" BorderThickness="1" CornerRadius="6" Padding="12" Margin="0,0,0,12">
                         <StackPanel>
                             <TextBlock Text="Membresía (solo planes activos):" FontWeight="SemiBold" Foreground="{DynamicResource Ink}"/>
                             <ComboBox x:Name="cmbMembresias" SelectionChanged="cmbMembresias_SelectionChanged" Margin="0,4,0,10" Height="28"/>
@@ -78,7 +78,7 @@
                                     Content="Revisar resumen de cobro"
                                     Click="btnRevisarResumen_Click"
                                     Height="34"
-                                    Background="{DynamicResource Brand}"
+                                    Background="{DynamicResource Accion}"
                                     Foreground="{DynamicResource OnBrand}"
                                     FontWeight="SemiBold"
                                     BorderThickness="0"/>
@@ -86,9 +86,9 @@
                     </Border>
 
                     <!-- Panel de resumen previo a confirmar -->
-                    <Border x:Name="panelResumen" Background="{DynamicResource CardBg}" BorderBrush="{DynamicResource Brand}" BorderThickness="1.5" CornerRadius="14" Padding="12" Margin="0,0,0,12" Visibility="Collapsed">
+                    <Border x:Name="panelResumen" Background="{DynamicResource CardBg}" BorderBrush="{DynamicResource Brand}" BorderThickness="1.5" CornerRadius="6" Padding="12" Margin="0,0,0,12" Visibility="Collapsed">
                         <StackPanel>
-                            <TextBlock Text="Resumen previo a confirmar" FontSize="15" FontWeight="Bold" Foreground="{DynamicResource Ink}" Margin="0,0,0,8"/>
+                            <TextBlock Text="Resumen previo a confirmar" FontSize="15" FontWeight="Bold" Foreground="{DynamicResource Brand}" Margin="0,0,0,8"/>
 
                             <Grid Margin="0,0,0,10">
                                 <Grid.ColumnDefinitions>
@@ -126,7 +126,7 @@
                     </Border>
 
                     <!-- Panel de resultado incierto (no permite cobrar de nuevo; ofrece verificar) -->
-                    <Border x:Name="panelIncierto" Background="{DynamicResource WarnBg}" BorderBrush="{DynamicResource Warn}" BorderThickness="1.5" CornerRadius="14" Padding="12" Margin="0,0,0,12" Visibility="Collapsed">
+                    <Border x:Name="panelIncierto" Background="{DynamicResource WarnBg}" BorderBrush="{DynamicResource Warn}" BorderThickness="1.5" CornerRadius="6" Padding="12" Margin="0,0,0,12" Visibility="Collapsed">
                         <StackPanel>
                             <TextBlock Text="Resultado incierto — Verificación requerida" FontSize="15" FontWeight="Bold" Foreground="{DynamicResource Warn}"/>
                             <TextBlock x:Name="txtInciertoDetalle"
@@ -165,7 +165,7 @@
                                         Content="Verificar estado del cobro"
                                         Click="btnVerificarCobro_Click"
                                         Padding="16,7"
-                                        Background="{DynamicResource Brand}"
+                                        Background="{DynamicResource Accion}"
                                         Foreground="{DynamicResource OnBrand}"
                                         FontWeight="Bold"
                                         BorderThickness="0"/>
@@ -174,7 +174,7 @@
                     </Border>
 
                     <!-- Panel de confirmado con comprobante interno -->
-                    <Border x:Name="panelConfirmado" Background="{DynamicResource OkBg}" BorderBrush="{DynamicResource Ok}" BorderThickness="1.5" CornerRadius="14" Padding="12" Visibility="Collapsed">
+                    <Border x:Name="panelConfirmado" Background="{DynamicResource OkBg}" BorderBrush="{DynamicResource Ok}" BorderThickness="1.5" CornerRadius="6" Padding="12" Visibility="Collapsed">
                         <StackPanel>
                             <TextBlock x:Name="txtConfirmadoTitulo" Text="Cobro confirmado — Comprobante interno" FontSize="15" FontWeight="Bold" Foreground="{DynamicResource Ok}"/>
                             <TextBlock Text="Comprobante interno (no fiscal) — Sin validez tributaria" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource Warn}" Margin="0,2,0,8"/>
@@ -226,7 +226,7 @@
                                         Click="btnVerComprobante_Click"
                                         Padding="12,7"
                                         Margin="0,0,8,0"
-                                        Background="{DynamicResource Brand}"
+                                        Background="{DynamicResource Accion}"
                                         Foreground="{DynamicResource OnBrand}"
                                         FontWeight="SemiBold"
                                         BorderThickness="0"/>
@@ -243,7 +243,7 @@
                                         Content="Cerrar"
                                         Click="btnCerrarConfirmado_Click"
                                         Padding="14,7"
-                                        Background="{DynamicResource Soft}"
+                                        Background="{DynamicResource GrayBg}"
                                         Foreground="{DynamicResource Ink}"
                                         BorderThickness="0"/>
                             </StackPanel>
@@ -259,7 +259,7 @@
                         Click="btnModificarResumen_Click"
                         Padding="14,7"
                         Margin="0,0,8,0"
-                        Background="{DynamicResource Soft}"
+                        Background="{DynamicResource GrayBg}"
                         Foreground="{DynamicResource Ink}"
                         BorderThickness="0"/>
                 <Button x:Name="btnConfirmarCobro"

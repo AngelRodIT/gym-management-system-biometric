@@ -236,6 +236,10 @@
     <Compile Include="VisitasView.xaml.cs">
       <DependentUpon>VisitasView.xaml</DependentUpon>
     </Compile>
+    <Page Include="Temas\Clasico.xaml">
+      <Generator>MSBuild:Compile</Generator>
+      <SubType>Designer</SubType>
+    </Page>
     <Page Include="Temas\Oscuro.xaml">
       <Generator>MSBuild:Compile</Generator>
       <SubType>Designer</SubType>
@@ -256,7 +260,6 @@
       <Generator>MSBuild:Compile</Generator>
       <SubType>Designer</SubType>
     </Page>
-    <Compile Include="ConvertidorMayusculas.cs" />
     <Compile Include="VigenciaVista.cs" />
     <Compile Include="ListaPorVencer.cs" />
     <Compile Include="DesglosePlan.cs" />

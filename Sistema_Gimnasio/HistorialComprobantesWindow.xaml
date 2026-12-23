@@ -7,7 +7,7 @@
         MinHeight="420"
         MinWidth="680"
         WindowStartupLocation="CenterScreen"
-        Background="{DynamicResource WindowBg}" Foreground="{DynamicResource Ink}">
+        Background="{DynamicResource DialogBg}" Foreground="{DynamicResource Ink}">
 
     <Grid Margin="16">
         <Grid.RowDefinitions>
@@ -46,7 +46,7 @@
                     Click="btnBuscarFolio_Click"
                     Margin="8,0,0,0"
                     Padding="12,5"
-                    Background="{DynamicResource Brand}"
+                    Background="{DynamicResource Accion}"
                     Foreground="{DynamicResource OnBrand}"
                     BorderThickness="0"/>
             <Button x:Name="btnActualizar"
@@ -54,7 +54,7 @@
                     Content="Actualizar lista"
                     Click="btnActualizar_Click"
                     Padding="12,5"
-                    Background="{DynamicResource Soft}"
+                    Background="{DynamicResource GrayBg}"
                     Foreground="{DynamicResource Ink}"
                     BorderThickness="0"/>
         </Grid>
@@ -104,7 +104,7 @@
                         Content="Cerrar"
                         Click="btnCerrar_Click"
                         Padding="14,7"
-                        Background="{DynamicResource Soft}"
+                        Background="{DynamicResource GrayBg}"
                         Foreground="{DynamicResource Ink}"
                         BorderThickness="0"/>
             </StackPanel>

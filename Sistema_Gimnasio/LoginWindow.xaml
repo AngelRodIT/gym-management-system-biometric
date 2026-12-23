@@ -6,8 +6,8 @@
         Width="440"
         ResizeMode="NoResize"
         WindowStartupLocation="CenterScreen"
-        Background="{DynamicResource WindowBg}" Foreground="{DynamicResource Ink}">
-    <Border Margin="18" Style="{StaticResource FloatPanel}" Padding="24">
+        Background="{DynamicResource DialogBg}" Foreground="{DynamicResource Ink}">
+    <Border Margin="18" Style="{StaticResource GlassCard}" CornerRadius="14" Padding="24">
         <Grid>
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto"/>
@@ -19,16 +19,16 @@
                 <RowDefinition Height="Auto"/>
             </Grid.RowDefinitions>
 
-            <Border Grid.Row="0" Background="{DynamicResource CardBg}" BorderBrush="{DynamicResource CardBorder}" BorderThickness="1" CornerRadius="14" Padding="14,12" Margin="0,0,0,16">
+            <Border Grid.Row="0" Background="{DynamicResource SidebarBg}" CornerRadius="8" Padding="14,12" Margin="0,0,0,16">
                 <StackPanel>
                     <TextBlock x:Name="txtTitulo"
                                Text="Gimnasio Zona Fitness"
-                               Foreground="{DynamicResource Ink}"
+                               Foreground="{DynamicResource SidebarInk}"
                                FontSize="19"
                                FontWeight="Bold"/>
                     <TextBlock x:Name="txtSubtitulo"
                                Text="Inicia sesión con tu cuenta de operador"
-                               Foreground="{DynamicResource Muted}"
+                               Foreground="{DynamicResource SidebarInk}" Opacity="0.88"
                                FontSize="12"
                                Margin="0,3,0,0"/>
                 </StackPanel>
@@ -39,7 +39,7 @@
                     Background="{DynamicResource WarnBg}"
                     BorderBrush="{DynamicResource Warn}"
                     BorderThickness="1"
-                    CornerRadius="14"
+                    CornerRadius="8"
                     Padding="10,8"
                     Margin="0,0,0,12"
                     Visibility="Collapsed">
@@ -91,7 +91,7 @@
                         Width="92"
                         Height="34"
                         Margin="0,0,8,0"
-                        Background="{DynamicResource Soft}"
+                        Background="{DynamicResource GrayBg}"
                         Foreground="{DynamicResource Ink}"
                         BorderThickness="0"
                         Cursor="Hand"
