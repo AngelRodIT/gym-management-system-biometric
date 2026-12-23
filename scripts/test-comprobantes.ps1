@@ -209,6 +209,7 @@ try {
     $mig010Text = Get-Content -LiteralPath $mig010Path -Raw -Encoding UTF8
     $leastPrivText = Get-Content -LiteralPath $leastPrivPath -Raw -Encoding UTF8
     $miembrosConnText = Get-Content -LiteralPath $miembrosConnPath -Raw -Encoding UTF8
+    $autorizacionText = Get-Content -LiteralPath (Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core\Seguridad\Autorizacion.cs") -Raw -Encoding UTF8
     $pagoButXamlText = Get-Content -LiteralPath $pagoButXamlPath -Raw -Encoding UTF8
     $pagoButCsText = Get-Content -LiteralPath $pagoButCsPath -Raw -Encoding UTF8
     $docBuilderText = Get-Content -LiteralPath $docBuilderPath -Raw -Encoding UTF8
@@ -285,7 +286,7 @@ try {
         ($schemaText -match 'UX_ReferenciasCobroEmitidas_ReferenciaMiembro\s+UNIQUE\s*\(\s*ReferenciaOperacion\s*,\s*IdMiembro\s*\)') -and
         ($schemaText -match 'FK_ReferenciaAnulada_Emision\s+FOREIGN\s+KEY\s*\(\s*ReferenciaOperacion\s*,\s*IdMiembro\s*\)') -and
         ($schemaText -match 'CK_ReferenciasCobroAnuladas_IdMiembroAlta') -and
-        ($miembrosConnText -match 'class\s+EsquemaIncompletoException') -and
+        ($autorizacionText -match 'class\s+EsquemaIncompletoException') -and
         ($miembrosConnText -match 'dbo\.usp_ReferenciaCobro_Emitir') -and
         ($miembrosConnText -match 'dbo\.usp_ReferenciaCobro_Anular') -and
         ($idxAnulPagoCheck -ge 0) -and ($idxAnulSin007Check -gt $idxAnulPagoCheck)
@@ -317,10 +318,10 @@ try {
             ($procSchema.IndexOf('usp_SesionOperador_ValidarEnTransaccion') -gt 0) -and
             ($procSchema.IndexOf('usp_SesionOperador_ValidarEnTransaccion') -lt $procSchema.IndexOf('FROM dbo.Miembros'))
     }
-    $valMig008 = (& $extraerProc $mig008Text 'usp_SesionOperador_ValidarEnTransaccion').Replace("''", "'")
+    $valMig010 = (& $extraerProc $mig010Text 'usp_SesionOperador_ValidarEnTransaccion').Replace("''", "'")
     Assert-Check "Emitir y Anular exigen el token de la sesión y son idénticos en 010 y SistemaGimnasio.sql; la 007 no los crea ni concede EXECUTE (#69)" (
         $procsIguales -and
-        ($valMig008.Length -gt 0) -and ($valMig008 -ceq (& $extraerProc $schemaText 'usp_SesionOperador_ValidarEnTransaccion')) -and
+        ($valMig010.Length -gt 0) -and ($valMig010 -ceq (& $extraerProc $schemaText 'usp_SesionOperador_ValidarEnTransaccion')) -and
         (-not ($mig007Text -match 'PROCEDURE\s+dbo\.usp_ReferenciaCobro_')) -and
         (-not ($mig007Text -match 'GRANT\s+EXECUTE'))
     ) "Ninguna versión del repositorio instala procedimientos que acepten un operador declarado"
@@ -1199,6 +1200,84 @@ namespace Gym_System.Tests
                             long auditDespues = EjecutarEscalarLong(conn, "SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'COBRO_ANULAR_REFERENCIA';");
                             if (anuladasDespues != anuladasAntes || auditDespues != auditAntes)
                                 throw new Exception("Con esquema incompleto se escribieron anulaciones (" + anuladasAntes + "->" + anuladasDespues + ") o auditoría (" + auditAntes + "->" + auditDespues + ").");
+                        }
+                    });
+                }
+            }
+            finally
+            {
+                SesionOperador.RestablecerRelojPorDefecto();
+                Autorizacion.RestablecerValidadorPorDefecto();
+            }
+
+            return resultados;
+        }
+
+        /// <summary>
+        /// #69: base creada solo con SistemaGimnasio.sql. El cobro, posterior a la emisión, se rechaza si otro puesto revocó la
+        /// sesión o si falta el procedimiento que la verifica; con sesión vigente se registra.
+        /// </summary>
+        public static List<ComprobanteTestResultado> EjecutarPruebasInstalacionLimpia(
+            string adminConnectionString,
+            string runtimeConnectionString,
+            long operadorId,
+            byte[] tokenRevocable,
+            byte[] tokenVigente)
+        {
+            List<ComprobanteTestResultado> resultados = new List<ComprobanteTestResultado>();
+            DateTime relojUtc = new DateTime(2026, 8, 10, 16, 0, 0, DateTimeKind.Utc);
+            SesionOperador.ConfigurarRelojUtc(() => relojUtc);
+            Autorizacion.ConfigurarValidadorOperador(id =>
+                new OperadorResumen(id, "recep.limpia", "Recepcion Limpia", RolOperador.Recepcion, true, false, relojUtc));
+            Func<byte[], OperadorAutenticado> operador = token => new OperadorAutenticado(
+                operadorId, "recep.limpia", "Recepcion Limpia", RolOperador.Recepcion, relojUtc, false, token);
+            try
+            {
+                using (SqlConnection conn = new SqlConnection(adminConnectionString))
+                {
+                    conn.Open();
+                    long idSocio = EjecutarEscalarLong(conn, "INSERT INTO dbo.Miembros (nombre, estado, fechaRegistro) OUTPUT INSERTED.id VALUES (N'Socio Cobro Limpio', N'Sin Membresía', '2026-01-01');");
+                    long idPlan = EjecutarEscalarLong(conn, "INSERT INTO dbo.Membresias (nombre, duracion, precio, unidadDuracion) OUTPUT INSERTED.id VALUES (N'Plan Limpio', 1, 300.00, N'Meses');");
+                    Func<long> pagos = () => EjecutarEscalarLong(conn, "SELECT COUNT_BIG(*) FROM dbo.Pagos WHERE IdMiembro = @S;", new SqlParameter("@S", idSocio));
+                    Miembro_Conexion miembros = new Miembro_Conexion(runtimeConnectionString);
+
+                    Ejecutar(resultados, "SQL (#69): en una instalación limpia, un cobro tras la revocación remota de la sesión se rechaza sin pago", () =>
+                    {
+                        using (SesionOperador.UsarContextoTemporal(operador(tokenRevocable), relojUtc))
+                        {
+                            ResumenCobro resumen = miembros.PrepararResumenCobro(idSocio, idPlan, new DateTime(2026, 8, 10, 9, 0, 0));
+                            string referencia = CobroReferencia.GenerarNueva();
+                            miembros.RegistrarReferenciaPendiente(idSocio, referencia);
+                            EjecutarEscalarObj(conn, "EXEC dbo.usp_SesionOperador_Cerrar @TokenSesion = @T;", new SqlParameter("@T", SqlDbType.VarBinary, 32) { Value = tokenRevocable });
+                            AssertLanza<AutorizacionException>(() => miembros.RegistrarPagoIdempotente(SolicitudCobro.CrearConfirmada(resumen, "Efectivo", referencia)));
+                        }
+                        if (pagos() != 0)
+                            throw new Exception("Se registró un pago con la sesión revocada.");
+                    });
+
+                    Ejecutar(resultados, "SQL (#69): si falta dbo.usp_SesionOperador_VerificarVigente, el cobro y la visita fallan cerrados (EsquemaIncompletoException) y con el procedimiento se registran", () =>
+                    {
+                        using (SesionOperador.UsarContextoTemporal(operador(tokenVigente), relojUtc))
+                        {
+                            ResumenCobro resumen = miembros.PrepararResumenCobro(idSocio, idPlan, new DateTime(2026, 8, 10, 9, 5, 0));
+                            string referencia = CobroReferencia.GenerarNueva();
+                            miembros.RegistrarReferenciaPendiente(idSocio, referencia);
+                            Visitas_agregar visita = new Visitas_agregar { Nombre = "Visita Limpia", Fecha = new DateTime(2026, 8, 10, 9, 0, 0), Precio = 50m };
+                            Visitas_conexion visitas = new Visitas_conexion(runtimeConnectionString);
+                            EjecutarEscalarObj(conn, "EXEC sp_rename N'dbo.usp_SesionOperador_VerificarVigente', N'usp_SesionOperador_VerificarVigente_oculto';");
+                            try
+                            {
+                                AssertLanza<EsquemaIncompletoException>(() => miembros.RegistrarPagoIdempotente(SolicitudCobro.CrearConfirmada(resumen, "Efectivo", referencia)));
+                                AssertLanza<EsquemaIncompletoException>(() => visitas.InsertarVisita(visita));
+                            }
+                            finally
+                            {
+                                EjecutarEscalarObj(conn, "EXEC sp_rename N'dbo.usp_SesionOperador_VerificarVigente_oculto', N'usp_SesionOperador_VerificarVigente';");
+                            }
+                            if (pagos() != 0 || EjecutarEscalarLong(conn, "SELECT COUNT_BIG(*) FROM dbo.Visitas;") != 0)
+                                throw new Exception("Se guardó un pago o una visita sin poder verificar la sesión.");
+                            if (!miembros.RegistrarPagoIdempotente(SolicitudCobro.CrearConfirmada(resumen, "Efectivo", referencia)).Exitoso || pagos() != 1)
+                                throw new Exception("Con la sesión vigente el cobro no se registró.");
                         }
                     });
                 }
@@ -2788,6 +2867,9 @@ namespace Gym_System.Tests
                         {
                             () => miembrosRuntime.RegistrarReferenciaPendiente(idSocio69, refSinSesion),
                             () => miembrosRuntime.RegistrarPagoIdempotente(SolicitudCobro.CrearConfirmada(resumen69, "Efectivo", refSinSesion)),
+                            // La referencia ya la emitió esta misma instancia: el cobro no repite la emisión y su transacción debe rechazarlo sola.
+                            () => miembrosRuntime.RegistrarPagoIdempotente(SolicitudCobro.CrearConfirmada(resumen69, "Efectivo", refEmitida)),
+                            () => miembrosRuntime.RegistrarPagoHistorial(idPlanQuincenal, resumen69.FechaPago, resumen69.PrecioPlan, idSocio69, refEmitida, "Efectivo"),
                             () => miembrosRuntime.AnularReferenciaPendiente(idSocio69, refEmitida, "Anulacion sin sesion")
                         };
                         foreach (Action intento in intentos)
@@ -2807,7 +2889,7 @@ namespace Gym_System.Tests
                         using (SqlConnection conn = new SqlConnection(adminConnectionString))
                         {
                             conn.Open();
-                            if (EjecutarEscalarLong(conn, "SELECT (SELECT COUNT_BIG(*) FROM dbo.ReferenciasCobroEmitidas WHERE ReferenciaOperacion = @R) + (SELECT COUNT_BIG(*) FROM dbo.Pagos WHERE ReferenciaOperacion = @R);", new SqlParameter("@R", refSinSesion)) != 0)
+                            if (EjecutarEscalarLong(conn, "SELECT (SELECT COUNT_BIG(*) FROM dbo.ReferenciasCobroEmitidas WHERE ReferenciaOperacion = @R) + (SELECT COUNT_BIG(*) FROM dbo.Pagos WHERE ReferenciaOperacion IN (@R, @E));", new SqlParameter("@R", refSinSesion), new SqlParameter("@E", refEmitida)) != 0)
                                 throw new Exception("Sin sesión de servidor quedó una emisión o un pago.");
                             if (EjecutarEscalarLong(conn, "SELECT OperadorId FROM dbo.ReferenciasCobroEmitidas WHERE ReferenciaOperacion = @R;", new SqlParameter("@R", refEmitida)) != recepcionOperadorId)
                                 throw new Exception("La emisión no quedó a nombre del operador del token.");
@@ -2816,6 +2898,53 @@ namespace Gym_System.Tests
                                 WHERE a.id = @Id AND a.OperadorId = @Op AND a.OperadorUsuario = N'admin.sql.comp' AND au.operadorId = @Op AND au.operadorRol = N'admin';",
                                 new SqlParameter("@Id", anulada.IdAnulacion.Value), new SqlParameter("@Op", adminOperadorId)) != 1)
                                 throw new Exception("La anulación o su auditoría no quedaron a nombre del operador del token.");
+                        }
+                    });
+
+                    // SQL 24b (#69): la hora se lee después de esperar los bloqueos; una sesión que caduca en la espera no autoriza ni se renueva
+                    Ejecutar(resultados, "SQL (#69): una sesión que caduca mientras espera el bloqueo no autoriza la emisión, la verificación ni la renovación", () =>
+                    {
+                        long idSocioCad = crearSocio("Socio Sesion Caduca");
+                        string refCad = CobroReferencia.GenerarNueva();
+                        string[] nombres = new[] { "emisión", "verificación", "renovación" };
+                        for (int i = 0; i < nombres.Length; i++)
+                        {
+                            byte[] token = Guid.NewGuid().ToByteArray().Concat(Guid.NewGuid().ToByteArray()).ToArray();
+                            using (SqlConnection hold = new SqlConnection(adminConnectionString))
+                            {
+                                hold.Open();
+                                EjecutarEscalarLong(hold, @"INSERT INTO dbo.SesionesOperador (OperadorId, TokenHash, ExpiraUtc, ExpiracionAbsolutaUtc)
+                                    OUTPUT INSERTED.id VALUES (@Op, HASHBYTES('SHA2_256', @T), DATEADD(SECOND, 3, SYSUTCDATETIME()), DATEADD(HOUR, 1, SYSUTCDATETIME()));",
+                                    new SqlParameter("@Op", recepcionOperadorId), new SqlParameter("@T", SqlDbType.VarBinary, 32) { Value = token });
+                                long spidHold = EjecutarEscalarLong(hold, "SELECT CAST(@@SPID AS BIGINT);");
+                                Task<string> tarea;
+                                using (SqlTransaction tx = hold.BeginTransaction())
+                                {
+                                    using (SqlCommand cmd = new SqlCommand("UPDATE dbo.SesionesOperador SET EmitidaUtc = EmitidaUtc WHERE TokenHash = HASHBYTES('SHA2_256', @T);", hold, tx))
+                                    {
+                                        cmd.Parameters.Add("@T", SqlDbType.VarBinary, 32).Value = token;
+                                        cmd.ExecuteNonQuery();
+                                    }
+
+                                    int caso = i;
+                                    tarea = Task.Run(() => EjecutarProcedimientoConToken(runtimeConnectionString, caso, token, idSocioCad, refCad));
+                                    EsperarSpidBloqueadoPor(adminConnectionString, spidHold, tarea, nombres[i] + " esperando la fila de la sesión");
+                                    using (SqlCommand cmd = new SqlCommand("WAITFOR DELAY '00:00:04';", hold, tx))
+                                        cmd.ExecuteNonQuery();
+                                    tx.Rollback();
+                                }
+
+                                if (!tarea.Wait(15000))
+                                    throw new Exception(nombres[i] + ": no terminó tras soltar el bloqueo.");
+                                if (tarea.Result != "RECHAZADA")
+                                    throw new Exception(nombres[i] + ": la sesión caducada durante la espera se aceptó (" + tarea.Result + ").");
+                            }
+                        }
+                        using (SqlConnection conn = new SqlConnection(adminConnectionString))
+                        {
+                            conn.Open();
+                            if (EjecutarEscalarLong(conn, "SELECT COUNT_BIG(*) FROM dbo.ReferenciasCobroEmitidas WHERE ReferenciaOperacion = @R;", new SqlParameter("@R", refCad)) != 0)
+                                throw new Exception("La sesión caducada durante la espera emitió la referencia.");
                         }
                     });
 
@@ -3103,6 +3232,46 @@ namespace Gym_System.Tests
             throw new Exception(descripcion + ": no se observó en sys.dm_exec_requests una espera LCK_* bloqueada por la sesión " + spidBloqueador + ".");
         }
 
+        /// <summary>0 = emisión, 1 = verificación en transacción, 2 = renovación. Devuelve RECHAZADA o ACEPTADA.</summary>
+        private static string EjecutarProcedimientoConToken(string connectionString, int caso, byte[] token, long idSocio, string referencia)
+        {
+            using (SqlConnection conn = new SqlConnection(connectionString))
+            {
+                conn.Open();
+                using (SqlTransaction tx = conn.BeginTransaction())
+                using (SqlCommand cmd = new SqlCommand(
+                    caso == 0 ? "dbo.usp_ReferenciaCobro_Emitir" : caso == 1 ? "dbo.usp_SesionOperador_VerificarVigente" : "dbo.usp_SesionOperador_Renovar", conn, tx))
+                {
+                    cmd.CommandType = CommandType.StoredProcedure;
+                    cmd.Parameters.Add("@TokenSesion", SqlDbType.VarBinary, 32).Value = token;
+                    SqlParameter vigente = null;
+                    if (caso == 0)
+                    {
+                        cmd.Parameters.Add("@ReferenciaOperacion", SqlDbType.NVarChar, 64).Value = referencia;
+                        cmd.Parameters.Add("@IdMiembro", SqlDbType.BigInt).Value = idSocio;
+                    }
+                    else if (caso == 2)
+                    {
+                        vigente = cmd.Parameters.Add("@Vigente", SqlDbType.Bit);
+                        vigente.Direction = ParameterDirection.Output;
+                        cmd.Parameters.Add("@ExpiraUtc", SqlDbType.DateTime2).Direction = ParameterDirection.Output;
+                    }
+
+                    try
+                    {
+                        cmd.ExecuteNonQuery();
+                    }
+                    catch (SqlException ex) when (ex.Number == 50097)
+                    {
+                        return "RECHAZADA";
+                    }
+
+                    tx.Commit();
+                    return vigente != null && !Convert.ToBoolean(vigente.Value) ? "RECHAZADA" : "ACEPTADA";
+                }
+            }
+        }
+
         private static void ExigirSocioBloqueado(string adminConnectionString, long idSocio, string quien)
         {
             using (SqlConnection conn = new SqlConnection(adminConnectionString))
@@ -3373,6 +3542,57 @@ IF (SELECT COUNT(*) FROM dbo.ReferenciasCobroEmitidas) = 1
 SELECT @Ok;
 "@) -eq 5)
                     Assert-Check "SQL (#69): la instalación limpia sin migraciones exige la sesión del operador en emisión y anulación" $cleanSesionOk "sin token 50097 en ambos; con token, a nombre del operador de la sesión"
+
+                    # #69: Core sobre la instalación limpia (login restringido), paridad con las migraciones y objetos que Core invoca.
+                    Invoke-SqlBatches -Connection $cleanConn -SqlScript $leastPrivText.Replace('$(AppSqlUser)', $runtimeLogin)
+                    $cleanRuntimeBuilder = New-Object System.Data.SqlClient.SqlConnectionStringBuilder($runtimeDbBuilder.ConnectionString)
+                    $cleanRuntimeBuilder["Initial Catalog"] = $cleanDbName
+                    $limpiaResults = @()
+                    if ($null -ne $compiledAssembly) {
+                        $limpiaResults = @($compiledAssembly.GetType("Gym_System.Tests.ComprobantesSuiteRunner").GetMethod("EjecutarPruebasInstalacionLimpia").Invoke($null, @(
+                            $cleanDbBuilder.ConnectionString,
+                            $(if ($isIntegratedOnly) { $cleanDbBuilder.ConnectionString } else { $cleanRuntimeBuilder.ConnectionString }),
+                            [long]$cleanOpId,
+                            [byte[]](New-SesionOperadorPrueba -Connection $cleanConn -OperadorId $cleanOpId),
+                            [byte[]](New-SesionOperadorPrueba -Connection $cleanConn -OperadorId $cleanOpId))))
+                        foreach ($r in $limpiaResults) { Assert-Check $r.Nombre ([bool]$r.Exito) $r.Detalle }
+                    }
+                    Assert-Check "SQL (#69): las pruebas C# sobre la instalación limpia se ejecutaron" ($limpiaResults.Count -eq 2) "Casos: $($limpiaResults.Count)"
+
+                    $coreCs = @(Get-ChildItem -LiteralPath (Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core") -Filter "*.cs" -File -Recurse | Where-Object { $_.FullName -notmatch '[\\/](obj|bin)[\\/]' })
+                    $procsCore = @($coreCs | ForEach-Object { [regex]::Matches((Get-Content -LiteralPath $_.FullName -Raw -Encoding UTF8), '"dbo\.(usp_\w+)"') } | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+                    $procsAusentes = @($procsCore | Where-Object { [int](Invoke-SqlScalar -Connection $cleanConn -Sql "SELECT COUNT(*) FROM sys.database_permissions WHERE major_id = OBJECT_ID(N'dbo.$_', N'P') AND grantee_principal_id = DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime') AND permission_name = N'EXECUTE' AND state = 'G';") -ne 1 })
+                    Assert-Check "SQL (#69): SistemaGimnasio.sql crea todos los procedimientos que invoca Core y el rol puede ejecutarlos" (($procsCore.Count -ge 15) -and ($procsAusentes.Count -eq 0)) `
+                        "$($procsCore.Count) procedimientos en Core; ausentes o sin EXECUTE: [$($procsAusentes -join ', ')]"
+
+                    # Los módulos se comparan sin espacios ni lo que precede a CREATE (la sangría y los comentarios externos no son parte del objeto).
+                    $huellaEsquemaSql = @"
+SELECT (SELECT l + N'~' FROM (
+    SELECT N'COL ' + t.name + N'.' + c.name + N' ' + ty.name + N' ' + CONCAT(c.max_length, N',', c.precision, N',', c.scale, N',', c.is_nullable, N',', c.is_identity) AS l
+        FROM sys.tables t JOIN sys.columns c ON c.object_id = t.object_id JOIN sys.types ty ON ty.user_type_id = c.user_type_id
+    UNION ALL SELECT N'FK ' + name + N' ' + OBJECT_NAME(parent_object_id) + N' ' + delete_referential_action_desc FROM sys.foreign_keys
+    UNION ALL SELECT N'IX ' + OBJECT_NAME(i.object_id) + N'.' + i.name + CONCAT(N' ', i.is_unique, N' ', i.filter_definition) FROM sys.indexes i JOIN sys.tables t ON t.object_id = i.object_id WHERE i.name IS NOT NULL AND i.is_primary_key = 0
+    UNION ALL SELECT N'CK ' + OBJECT_NAME(parent_object_id) + N' ' + definition FROM sys.check_constraints
+    UNION ALL SELECT N'DF ' + OBJECT_NAME(parent_object_id) + N'.' + COL_NAME(parent_object_id, parent_column_id) + N' ' + definition FROM sys.default_constraints
+    UNION ALL SELECT N'PER ' + OBJECT_NAME(major_id) + N' ' + permission_name + N' ' + state_desc FROM sys.database_permissions WHERE class = 1 AND grantee_principal_id = DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime') AND major_id > 0
+    UNION ALL SELECT N'MOD ' + OBJECT_NAME(object_id) + N' ' + CONVERT(NVARCHAR(64), HASHBYTES('SHA2_256', REPLACE(REPLACE(REPLACE(REPLACE(
+        SUBSTRING(definition, CHARINDEX(N'CREATE ', definition), LEN(definition)), CHAR(13), N''), CHAR(10), N''), CHAR(9), N''), N' ', N'')), 2) FROM sys.sql_modules
+) AS x ORDER BY l COLLATE Latin1_General_100_BIN2 FOR XML PATH(''), TYPE).value('.', 'NVARCHAR(MAX)');
+"@
+                    $lineasLimpia = @(([string](Invoke-SqlScalar -Connection $cleanConn -Sql $huellaEsquemaSql)).Split('~'))
+                    foreach ($mig in @(Get-ChildItem -LiteralPath (Join-Path $RepoRoot "database\migrations") -Filter "*.sql" -File | Sort-Object Name)) {
+                        Invoke-SqlBatches -Connection $cleanConn -SqlScript (Get-Content -LiteralPath $mig.FullName -Raw -Encoding UTF8)
+                    }
+                    $lineasMigrada = @(([string](Invoke-SqlScalar -Connection $cleanConn -Sql $huellaEsquemaSql)).Split('~'))
+                    $difEsquema = @(Compare-Object -ReferenceObject $lineasLimpia -DifferenceObject $lineasMigrada)
+                    Assert-Check "SQL (#69): paridad: aplicar todas las migraciones sobre SistemaGimnasio.sql no cambia tablas, restricciones, módulos ni permisos" (($lineasLimpia.Count -gt 200) -and ($difEsquema.Count -eq 0)) `
+                        "$($lineasLimpia.Count) elementos; diferencias: $((@($difEsquema | Select-Object -First 10 | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" })) -join '; ')"
+
+                    # Reejecutar la 006 o la 008 después de la 010 no devuelve la lectura de la hora anterior a los bloqueos.
+                    Invoke-SqlBatches -Connection $cleanConn -SqlScript $mig006Text
+                    Invoke-SqlBatches -Connection $cleanConn -SqlScript $mig008Text
+                    $difReejecucion = @(Compare-Object -ReferenceObject $lineasMigrada -DifferenceObject @(([string](Invoke-SqlScalar -Connection $cleanConn -Sql $huellaEsquemaSql)).Split('~')))
+                    Assert-Check "SQL (#69): reejecutar la 006 y la 008 tras la 010 conserva los procedimientos de sesión corregidos" ($difReejecucion.Count -eq 0) "Diferencias: $($difReejecucion.Count)"
 
                     # #69 (a): la función canónica no depende del nivel de compatibilidad (TRANSLATE exigía SQL Server 2017 en adelante).
                     [void](Invoke-SqlScalar -Connection $cleanConn -Sql "ALTER DATABASE [$cleanDbName] SET COMPATIBILITY_LEVEL = 120;")
@@ -4460,7 +4680,7 @@ DELETE FROM dbo.Pagos WHERE id IN ($idPagoHuerfanoRefMal, $idPagoHuerfanoOk) OR 
 
                 $effectiveRuntimeCs = if ($isIntegratedOnly) { $adminDbBuilder.ConnectionString } else { $runtimeDbBuilder.ConnectionString }
                 $effectiveRcsiRuntimeCs = if ($isIntegratedOnly) { $rcsiDbBuilder.ConnectionString } else { $rcsiRuntimeDbBuilder.ConnectionString }
-                $minSqlCases = 27
+                $minSqlCases = 28
                 if ($null -ne $compiledAssembly) {
                     $runnerType = $compiledAssembly.GetType("Gym_System.Tests.ComprobantesSuiteRunner")
                     $sqlResults = @($runnerType.GetMethod("EjecutarPruebasSqlEnVivo").Invoke($null, @(
@@ -4522,7 +4742,7 @@ DELETE FROM dbo.Pagos WHERE id IN ($idPagoHuerfanoRefMal, $idPagoHuerfanoOk) OR 
 
 Write-Host "`n======================================================================" -ForegroundColor Cyan
 Write-Host " Comprobaciones ejecutadas: $($script:totalChecks) (Pasaron: $($script:passedChecks), Fallaron: $($script:failedChecks))" -ForegroundColor Cyan
-$minTotalChecks = if ($RequireSql) { 124 } else { 53 }
+$minTotalChecks = if ($RequireSql) { 131 } else { 53 }
 if ($script:totalChecks -lt $minTotalChecks) {
     Write-Host " Validación Issue #13: FALLO (se esperaban al menos $minTotalChecks comprobaciones, ejecutadas: $($script:totalChecks))" -ForegroundColor Red
     Write-Host "======================================================================" -ForegroundColor Cyan

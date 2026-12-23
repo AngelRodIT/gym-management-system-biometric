@@ -347,7 +347,8 @@ function Get-SchemaLines([string]$Instance, [string]$Database) {
         "SELECT 'IX', OBJECT_NAME(i.object_id), i.name, i.is_unique, ISNULL(i.filter_definition, N'') FROM sys.indexes i JOIN sys.tables t ON t.object_id = i.object_id WHERE i.name IS NOT NULL AND i.is_primary_key = 0 AND t.is_ms_shipped = 0;",
         "SELECT 'CK', OBJECT_NAME(ck.parent_object_id), ck.name FROM sys.check_constraints ck;",
         "SELECT 'DF', OBJECT_NAME(dc.parent_object_id), COL_NAME(dc.parent_object_id, dc.parent_column_id), dc.definition FROM sys.default_constraints dc;",
-        "SELECT 'OBJ', o.type, SCHEMA_NAME(o.schema_id), o.name FROM sys.objects o WHERE o.is_ms_shipped = 0 AND o.type IN ('U', 'V', 'P', 'FN', 'IF', 'TF', 'TR');"
+        "SELECT 'OBJ', o.type, SCHEMA_NAME(o.schema_id), o.name FROM sys.objects o WHERE o.is_ms_shipped = 0 AND o.type IN ('U', 'V', 'P', 'FN', 'IF', 'TF', 'TR');",
+        "SELECT 'MOD', OBJECT_NAME(m.object_id), CONVERT(VARCHAR(64), HASHBYTES('SHA2_256', REPLACE(REPLACE(REPLACE(REPLACE(SUBSTRING(m.definition, CHARINDEX(N'CREATE ', m.definition), LEN(m.definition)), CHAR(13), N''), CHAR(10), N''), CHAR(9), N''), N' ', N'')), 2) FROM sys.sql_modules m;"
     )
     $all = New-Object System.Collections.Generic.List[string]
     foreach ($q in $queries) { foreach ($row in (Get-SqlRows $Instance $Database $q)) { $all.Add($row) } }
@@ -1080,6 +1081,7 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visita Sintética', '2
 "@
             $migrationFiles = @(Get-ChildItem -LiteralPath (Join-Path $RepoRoot "database\migrations") -Filter "*.sql" | Sort-Object Name)
             $histFirst = $null; $curFirst = $null
+            $curSinMigrar = Get-SchemaLines $testInstance $curDb
             foreach ($pass in 1..2) {
                 foreach ($db in @($histDb, $curDb)) {
                     $okAll = $true; $err = ""
@@ -1102,6 +1104,8 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visita Sintética', '2
             $curSchema = Get-SchemaLines $testInstance $curDb
             $schemaDiff = Compare-Lines $curSchema $histSchema
             Assert-Check "Convergencia: base inicial v1 + migraciones = SistemaGimnasio.sql + migraciones" ([string]::IsNullOrEmpty($schemaDiff)) $(if ($schemaDiff) { "Diferencias: $schemaDiff" } else { "$($curSchema.Count) elementos de esquema idénticos" })
+            $difLimpio = Compare-Lines $curSinMigrar $curSchema
+            Assert-Check "Paridad: SistemaGimnasio.sql ya contiene todo lo que crean las migraciones, incluido el texto de los procedimientos (#69)" ([string]::IsNullOrEmpty($difLimpio)) $(if ($difLimpio) { "Diferencias: $difLimpio" } else { "sin cambios al migrar" })
             $dataKept = Get-SqlRows $testInstance $histDb "SELECT CAST((SELECT COUNT(*) FROM dbo.Membresias) AS VARCHAR(10)) + '|' + CAST((SELECT COUNT(*) FROM dbo.Miembros) AS VARCHAR(10)) + '|' + CAST((SELECT COUNT(*) FROM dbo.Pagos) AS VARCHAR(10)) + '|' + CAST((SELECT COUNT(*) FROM dbo.Visitas) AS VARCHAR(10)) + '|' + CAST((SELECT SUM(Monto) FROM dbo.Pagos) AS VARCHAR(20));"
             Assert-Check "Migraciones conservan los datos de la base inicial" ($dataKept[0] -eq "2|1|2|1|3550.00") "Membresias|Miembros|Pagos|Visitas|SumaPagos = $($dataKept[0])"
 
@@ -1447,6 +1451,45 @@ GO
             $zipV2 = @(Get-ChildItem -LiteralPath (Join-Path $workRoot "artefactos-v2") -Filter "*.zip" -File -ErrorAction SilentlyContinue) | Select-Object -First 1 -ExpandProperty FullName
             Assert-Check "Paquete v2 de ensayo generado (binario y migración nuevos)" (($r.ExitCode -eq 0) -and $zipV2) $(if ($zipV2) { [System.IO.Path]::GetFileName($zipV2) } else { "sin paquete" })
             if ($r.ExitCode -ne 0) { Show-ChildOutput $r "Build-Package.ps1 v2" }
+
+            # #69: un paquete anterior a la 010 no puede migrar una base que ya la tiene (su 007 reinstalaría los procedimientos que
+            # aceptan un operador sin sesión). Se rechaza antes de respaldar o migrar, conste o no el registro del instalador.
+            $migAnterior = Join-Path $workRoot "migraciones-anteriores"
+            Copy-Item -LiteralPath (Join-Path $RepoRoot "database\migrations") -Destination $migAnterior -Recurse
+            Remove-Item -LiteralPath (Join-Path $migAnterior "010_referencias_cobro_con_sesion.sql")
+            Write-Utf8File (Join-Path $migAnterior "007_anulacion_titularidad.sql") @"
+CREATE OR ALTER PROCEDURE dbo.usp_ReferenciaCobro_Emitir @ReferenciaOperacion NVARCHAR(64), @IdMiembro BIGINT, @OperadorId BIGINT, @OperadorUsuario NVARCHAR(50)
+WITH EXECUTE AS OWNER AS
+INSERT INTO dbo.ReferenciasCobroEmitidas (ReferenciaOperacion, IdMiembro, OperadorId, OperadorUsuario) VALUES (@ReferenciaOperacion, @IdMiembro, @OperadorId, @OperadorUsuario);
+GO
+GRANT EXECUTE ON dbo.usp_ReferenciaCobro_Emitir TO [rl_GymAppRuntime];
+GO
+"@ $true
+            $r = Invoke-ChildScript $buildScript @("-RepoRoot", $RepoRoot, "-BinDirectory", $bin2, "-MigrationsDirectory", $migAnterior, "-OutputDirectory", (Join-Path $workRoot "artefactos-anterior"), "-Version", (([string]$manifestV1.versionBase) + "-anterior"), "-Commit", [string]$manifestV1.commit)
+            $zipAnterior = @(Get-ChildItem -LiteralPath (Join-Path $workRoot "artefactos-anterior") -Filter "*.zip" -File -ErrorAction SilentlyContinue) | Select-Object -First 1 -ExpandProperty FullName
+            $nivelRepo = Get-GymPackageMigrationNumber -MigrationsDirectory (Join-Path $RepoRoot "database\migrations")
+            $propNivelSql = "SELECT ISNULL((SELECT CAST(value AS NVARCHAR(20)) FROM sys.extended_properties WHERE class = 0 AND name = N'GymMigracionAplicada'), N'');"
+            Assert-Check "El instalador registra en la base la última migración aplicada (#69)" (
+                ([string](Invoke-SqlScalar $testInstance $dbName $propNivelSql) -eq [string]$nivelRepo) -and
+                ((Get-GymDatabaseMigrationNumber -SqlcmdExe $sqlcmdExe -ServerInstance $testInstance -Database $dbName) -eq $nivelRepo)
+            ) "GymMigracionAplicada=$(Invoke-SqlScalar $testInstance $dbName $propNivelSql); repositorio=$nivelRepo"
+            foreach ($conRegistro in @($true, $false)) {
+                if (-not $conRegistro) { Invoke-SqlNonQuery $testInstance $dbName "EXEC sys.sp_dropextendedproperty @name = N'GymMigracionAplicada';" }
+                $dbAntes = Get-DbFingerprint $testInstance $dbName
+                $appAntes = Get-DirFingerprint $appDir
+                $estadoAntes = Get-Content -LiteralPath $stateFile -Raw -Encoding UTF8
+                $bakAntes = @(Get-ChildItem -LiteralPath $backupDir -Filter "*.bak" -File).Count
+                $r = Invoke-ChildScript $installScript ($baseArgs + @("-PackagePath", $zipAnterior, "-BackupDirectory", $backupDir))
+                Assert-Check "Falla cerrada: paquete anterior a las migraciones de la base, $(if ($conRegistro) { 'con' } else { 'sin' }) registro del instalador: sin cambios en base, aplicación, estado ni respaldos (#69)" (
+                    $zipAnterior -and ($r.ExitCode -eq 1) -and ($r.Output -match 'paquete es anterior a la base') -and
+                    ((Get-DbFingerprint $testInstance $dbName) -eq $dbAntes) -and ((Get-DirFingerprint $appDir) -eq $appAntes) -and
+                    ((Get-Content -LiteralPath $stateFile -Raw -Encoding UTF8) -eq $estadoAntes) -and
+                    (@(Get-ChildItem -LiteralPath $backupDir -Filter "*.bak" -File).Count -eq $bakAntes) -and
+                    -not (Test-Path -LiteralPath (Join-Path $installRoot "app.nueva"))
+                ) "código $($r.ExitCode)"
+                if ($r.ExitCode -ne 1) { Show-ChildOutput $r "Install-Gym (paquete anterior)" }
+            }
+            Set-GymDatabaseMigrationNumber -SqlcmdExe $sqlcmdExe -ServerInstance $testInstance -Database $dbName -Number $nivelRepo
 
             # Item 4: -ServerInstance B -InitializeDatabase con la app apuntando a A se rechaza ANTES de crear nada en B
             $otherDbBefore = [int](Invoke-SqlScalar $otherInstance "master" "SELECT CASE WHEN DB_ID(N'$dbName') IS NULL THEN 0 ELSE 1 END;")

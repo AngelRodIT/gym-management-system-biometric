@@ -1076,6 +1076,54 @@ EXEC @proc N'SELECT CAST(rs.family_guid AS NVARCHAR(64)) AS FamilyGuid, CAST(rs.
     return Read-RecoveryIdentityRow -Command $cmd
 }
 
+function Get-GymPackageMigrationNumber {
+    <#
+    .SYNOPSIS
+        Número de la migración más alta de una carpeta database\migrations (NNN_nombre.sql). 0 si no hay ninguna.
+    #>
+    param([Parameter(Mandatory = $true)][string]$MigrationsDirectory)
+    $max = 0
+    foreach ($f in @(Get-ChildItem -LiteralPath $MigrationsDirectory -Filter "*.sql" -File)) {
+        if ($f.Name -match '^(\d{3})_') { $max = [Math]::Max($max, [int]$Matches[1]) }
+    }
+    return $max
+}
+
+function Get-GymDatabaseMigrationNumber {
+    <#
+    .SYNOPSIS
+        Número de la migración más alta que consta aplicada en la base (0 si no consta ninguna).
+    .DESCRIPTION
+        Usa la propiedad extendida GymMigracionAplicada, que registra el instalador al terminar de migrar. Una base migrada
+        a mano no la tiene: la 010 se reconoce además por sus objetos (procedimientos de referencias de cobro con @TokenSesion),
+        porque una 007 anterior los reemplazaría por los que aceptan un operador declarado (#69).
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$SqlcmdExe,
+        [Parameter(Mandatory = $true)][string]$ServerInstance,
+        [Parameter(Mandatory = $true)][string]$Database
+    )
+    $query = "DECLARE @n INT = ISNULL((SELECT TRY_CAST(CAST(value AS NVARCHAR(20)) AS INT) FROM sys.extended_properties WHERE class = 0 AND name = N'GymMigracionAplicada'), 0); " +
+        "IF @n < 10 AND EXISTS (SELECT 1 FROM sys.parameters WHERE name = N'@TokenSesion' AND object_id IN (OBJECT_ID(N'dbo.usp_ReferenciaCobro_Emitir', N'P'), OBJECT_ID(N'dbo.usp_ReferenciaCobro_Anular', N'P'))) SET @n = 10; " +
+        "SELECT N'GYM_MIGRACION=' + CAST(@n AS NVARCHAR(10));"
+    $value = Get-GymSqlScalar -SqlcmdExe $SqlcmdExe -ServerInstance $ServerInstance -Database $Database -Query $query
+    if ($value -notmatch '^GYM_MIGRACION=(\d+)$') { throw "No se pudo determinar la última migración aplicada en [$Database] (respuesta: '$value')." }
+    return [int]$Matches[1]
+}
+
+function Set-GymDatabaseMigrationNumber {
+    param(
+        [Parameter(Mandatory = $true)][string]$SqlcmdExe,
+        [Parameter(Mandatory = $true)][string]$ServerInstance,
+        [Parameter(Mandatory = $true)][string]$Database,
+        [Parameter(Mandatory = $true)][int]$Number
+    )
+    $query = "SET NOCOUNT ON; IF EXISTS (SELECT 1 FROM sys.extended_properties WHERE class = 0 AND name = N'GymMigracionAplicada') " +
+        "EXEC sys.sp_updateextendedproperty @name = N'GymMigracionAplicada', @value = N'$Number'; " +
+        "ELSE EXEC sys.sp_addextendedproperty @name = N'GymMigracionAplicada', @value = N'$Number';"
+    [void](Invoke-GymSqlcmd -SqlcmdExe $SqlcmdExe -ServerInstance $ServerInstance -Database $Database -Query $query -Description "Registro de la última migración aplicada")
+}
+
 function Get-GymSqlInstanceInfo {
     <#
     .SYNOPSIS

@@ -15,6 +15,9 @@
  - La sesión se valida DENTRO de la transacción con dbo.usp_SesionOperador_ValidarEnTransaccion (migración 008), antes de
    leer o bloquear datos de cobro: 50097 si falta el token o la sesión está cerrada, caducada o es de una cuenta inactiva;
    50078 si hay un cambio de clave pendiente. Una sesión válida renueva su ventana deslizante.
+ - dbo.usp_SesionOperador_ValidarEnTransaccion, dbo.usp_SesionOperador_VerificarVigente y dbo.usp_SesionOperador_Renovar
+   comparan la caducidad con la hora leída DESPUÉS de bloquear operador y sesión. Se corrige aquí y no en la 008 porque
+   esta ya puede estar aplicada: quien la tenga solo ejecuta la 010.
  - La comparación del socio en la auditoría de un pago huérfano distingue mayúsculas, igual que Core.
  - Única migración que crea estos dos procedimientos: reejecutar la 007 no devuelve la versión anterior.
  - Idempotente y atómica. No modifica filas.
@@ -51,7 +54,211 @@ END;
 BEGIN TRY
     BEGIN TRANSACTION;
 
-    -- 1. Emisión
+    -- 1. Sesión: la hora se toma después de esperar los bloqueos. La 008 (y la 006 en Renovar) la leía antes, así que una
+    --    sesión que caducaba durante la espera seguía autorizando. Reejecutar la 006 o la 008 después no la devuelve.
+    EXEC sp_executesql N'CREATE OR ALTER PROCEDURE dbo.usp_SesionOperador_ValidarEnTransaccion
+    @TokenSesion VARBINARY(32),
+    @ExigirAdmin BIT,
+    @PermitirCambioClavePendiente BIT,
+    @NumeroErrorSesion INT,
+    @MensajeErrorSesion NVARCHAR(400),
+    @SesionId BIGINT OUTPUT,
+    @OperadorId BIGINT OUTPUT,
+    @Usuario NVARCHAR(50) OUTPUT,
+    @Rol NVARCHAR(20) OUTPUT,
+    @ClaveHash NVARCHAR(256) OUTPUT
+AS
+BEGIN
+    -- Solo la invocan procedimientos WITH EXECUTE AS OWNER dentro de SU transacción (rl_GymAppRuntime: DENY EXECUTE).
+    -- Orden de bloqueo: fila del operador y después fila de la sesión (UPDLOCK, HOLDLOCK), el mismo que siguen
+    -- restablecer clave, editar perfil y cambiar la clave propia (operador -> sesiones). Así, un restablecimiento,
+    -- una desactivación o un cierre confirmados antes ya se ven aquí, y los posteriores esperan al COMMIT de la operación.
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    SET @SesionId = NULL;
+    SET @OperadorId = NULL;
+    SET @Usuario = NULL;
+    SET @Rol = NULL;
+    SET @ClaveHash = NULL;
+
+    IF @@TRANCOUNT = 0
+    BEGIN
+        THROW 50077, N''La validación de la sesión de operador debe ejecutarse dentro de la transacción de la operación.'', 1;
+    END;
+
+    DECLARE @Ahora DATETIME2(3), @Expira DATETIME2(3), @Cerrada DATETIME2(3);
+    DECLARE @TokenHash VARBINARY(32), @Candidato BIGINT, @Activo BIT, @ReqCambio BIT, @Absoluta DATETIME2(3);
+    DECLARE @OpId BIGINT, @OpUsuario NVARCHAR(50), @OpRol NVARCHAR(20), @OpHash NVARCHAR(256), @Sid BIGINT;
+
+    IF @TokenSesion IS NOT NULL AND DATALENGTH(@TokenSesion) = 32
+    BEGIN
+        SET @TokenHash = HASHBYTES(''SHA2_256'', @TokenSesion);
+        SELECT @Candidato = OperadorId FROM dbo.SesionesOperador WHERE TokenHash = @TokenHash;
+    END;
+
+    IF @Candidato IS NOT NULL
+    BEGIN
+        SELECT
+            @OpId = id,
+            @OpUsuario = usuario,
+            @OpRol = rol,
+            @OpHash = claveHash,
+            @Activo = activo,
+            @ReqCambio = requiereCambioClave
+        FROM dbo.Operadores WITH (UPDLOCK, HOLDLOCK)
+        WHERE id = @Candidato;
+
+        SELECT @Sid = id, @Absoluta = ExpiracionAbsolutaUtc, @Expira = ExpiraUtc, @Cerrada = CerradaUtc
+        FROM dbo.SesionesOperador WITH (UPDLOCK, HOLDLOCK)
+        WHERE TokenHash = @TokenHash
+          AND OperadorId = @Candidato;
+    END;
+
+    -- La hora se toma DESPUÉS de obtener los bloqueos (#69): una sesión que caduca mientras se espera ya no autoriza.
+    SET @Ahora = SYSUTCDATETIME();
+
+    IF @Sid IS NULL OR @Cerrada IS NOT NULL OR @Expira <= @Ahora OR @Absoluta <= @Ahora
+        OR @OpId IS NULL OR ISNULL(@Activo, 0) = 0 OR (@ExigirAdmin = 1 AND ISNULL(@OpRol, N'''') <> N''admin'')
+    BEGIN
+        THROW @NumeroErrorSesion, @MensajeErrorSesion, 1;
+    END;
+
+    IF ISNULL(@PermitirCambioClavePendiente, 0) = 0 AND @ReqCambio = 1
+    BEGIN
+        THROW 50078, N''Debes cambiar tu contraseña antes de ejecutar operaciones en el servidor.'', 1;
+    END;
+
+    UPDATE dbo.SesionesOperador
+    SET UltimaActividadUtc = @Ahora,
+        ExpiraUtc = CASE WHEN DATEADD(MINUTE, 12, @Ahora) < @Absoluta THEN DATEADD(MINUTE, 12, @Ahora) ELSE @Absoluta END
+    WHERE id = @Sid;
+
+    SET @SesionId = @Sid;
+    SET @OperadorId = @OpId;
+    SET @Usuario = @OpUsuario;
+    SET @Rol = @OpRol;
+    SET @ClaveHash = @OpHash;
+END';
+
+    EXEC sp_executesql N'CREATE OR ALTER PROCEDURE dbo.usp_SesionOperador_VerificarVigente
+    @TokenSesion VARBINARY(32),
+    @Renovar BIT = 0
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    IF @@TRANCOUNT = 0
+    BEGIN
+        THROW 50077, N''La verificación de la sesión de operador debe ejecutarse dentro de la transacción de la operación.'', 1;
+    END;
+
+    DECLARE @Ahora DATETIME2(3), @Expira DATETIME2(3), @Cerrada DATETIME2(3);
+    DECLARE @TokenHash VARBINARY(32), @Candidato BIGINT, @Activo BIT, @ReqCambio BIT, @Absoluta DATETIME2(3);
+    DECLARE @OpId BIGINT, @Sid BIGINT;
+
+    IF @TokenSesion IS NOT NULL AND DATALENGTH(@TokenSesion) = 32
+    BEGIN
+        SET @TokenHash = HASHBYTES(''SHA2_256'', @TokenSesion);
+        SELECT @Candidato = OperadorId FROM dbo.SesionesOperador WHERE TokenHash = @TokenHash;
+    END;
+
+    IF @Candidato IS NOT NULL
+    BEGIN
+        SELECT
+            @OpId = id,
+            @Activo = activo,
+            @ReqCambio = requiereCambioClave
+        FROM dbo.Operadores WITH (UPDLOCK, HOLDLOCK)
+        WHERE id = @Candidato;
+
+        SELECT @Sid = id, @Absoluta = ExpiracionAbsolutaUtc, @Expira = ExpiraUtc, @Cerrada = CerradaUtc
+        FROM dbo.SesionesOperador WITH (UPDLOCK, HOLDLOCK)
+        WHERE TokenHash = @TokenHash
+          AND OperadorId = @Candidato;
+    END;
+
+    -- La hora se toma DESPUÉS de obtener los bloqueos (#69): una sesión que caduca mientras se espera ya no autoriza.
+    SET @Ahora = SYSUTCDATETIME();
+
+    IF @Sid IS NULL OR @Cerrada IS NOT NULL OR @Expira <= @Ahora OR @Absoluta <= @Ahora
+        OR @OpId IS NULL OR ISNULL(@Activo, 0) = 0
+    BEGIN
+        THROW 50097, N''La sesión del operador ya no es válida en el servidor (cerrada, caducada o cuenta inactiva).'', 1;
+    END;
+
+    IF @ReqCambio = 1
+    BEGIN
+        THROW 50078, N''Debes cambiar tu contraseña antes de ejecutar operaciones en el servidor.'', 1;
+    END;
+
+    IF ISNULL(@Renovar, 0) = 1
+    BEGIN
+        UPDATE dbo.SesionesOperador
+        SET UltimaActividadUtc = @Ahora,
+            ExpiraUtc = CASE WHEN DATEADD(MINUTE, 12, @Ahora) < @Absoluta THEN DATEADD(MINUTE, 12, @Ahora) ELSE @Absoluta END
+        WHERE id = @Sid;
+    END;
+END';
+
+    EXEC sp_executesql N'CREATE OR ALTER PROCEDURE dbo.usp_SesionOperador_Renovar
+    @TokenSesion VARBINARY(32),
+    @Vigente BIT OUTPUT,
+    @ExpiraUtc DATETIME2(3) OUTPUT
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    SET @Vigente = 0;
+    SET @ExpiraUtc = NULL;
+
+    IF @TokenSesion IS NULL OR DATALENGTH(@TokenSesion) <> 32 RETURN;
+
+    DECLARE @TokenHash VARBINARY(32) = HASHBYTES(''SHA2_256'', @TokenSesion);
+    DECLARE @Candidato BIGINT, @Activo BIT, @SesionId BIGINT;
+    DECLARE @Expira DATETIME2(3), @Absoluta DATETIME2(3), @Cerrada DATETIME2(3), @Ahora DATETIME2(3), @NuevaExpira DATETIME2(3);
+
+    SELECT @Candidato = OperadorId FROM dbo.SesionesOperador WHERE TokenHash = @TokenHash;
+    IF @Candidato IS NULL RETURN;
+
+    -- Mismo orden de bloqueo que las demás operaciones (operador -> sesión), mantenido hasta escribir.
+    BEGIN TRANSACTION;
+
+    SELECT @Activo = activo
+    FROM dbo.Operadores WITH (UPDLOCK, HOLDLOCK)
+    WHERE id = @Candidato;
+
+    SELECT @SesionId = id, @Expira = ExpiraUtc, @Absoluta = ExpiracionAbsolutaUtc, @Cerrada = CerradaUtc
+    FROM dbo.SesionesOperador WITH (UPDLOCK, HOLDLOCK)
+    WHERE TokenHash = @TokenHash AND OperadorId = @Candidato;
+
+    -- La hora se toma DESPUÉS de obtener los bloqueos (#69): una sesión que caduca mientras se espera ya no autoriza.
+    SET @Ahora = SYSUTCDATETIME();
+
+    IF @SesionId IS NOT NULL AND @Activo = 1 AND @Cerrada IS NULL AND @Expira > @Ahora AND @Absoluta > @Ahora
+    BEGIN
+        SET @NuevaExpira = CASE
+            WHEN DATEADD(MINUTE, 12, @Ahora) < @Absoluta THEN DATEADD(MINUTE, 12, @Ahora)
+            ELSE @Absoluta
+        END;
+
+        UPDATE dbo.SesionesOperador
+        SET UltimaActividadUtc = @Ahora,
+            ExpiraUtc = @NuevaExpira
+        WHERE id = @SesionId;
+
+        SET @Vigente = 1;
+        SET @ExpiraUtc = @NuevaExpira;
+    END;
+
+    COMMIT TRANSACTION;
+END';
+
+    -- 2. Emisión
     EXEC sp_executesql N'CREATE OR ALTER PROCEDURE dbo.usp_ReferenciaCobro_Emitir
     @TokenSesion VARBINARY(32),
     @ReferenciaOperacion NVARCHAR(64),
@@ -230,7 +437,7 @@ BEGIN
     END CATCH;
 END';
 
-    -- 2. Anulación
+    -- 3. Anulación
     EXEC sp_executesql N'CREATE OR ALTER PROCEDURE dbo.usp_ReferenciaCobro_Anular
     @TokenSesion VARBINARY(32),
     @ReferenciaOperacion NVARCHAR(64),
@@ -420,17 +627,19 @@ BEGIN
     END CATCH;
 END';
 
-    -- 3. Permisos del rol de mínimos privilegios, si ya fue configurado
+    -- 4. Permisos del rol de mínimos privilegios, si ya fue configurado
     IF DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime') IS NOT NULL
     BEGIN
         EXEC sp_executesql N'
             GRANT EXECUTE ON dbo.usp_ReferenciaCobro_Emitir TO [rl_GymAppRuntime];
             GRANT EXECUTE ON dbo.usp_ReferenciaCobro_Anular TO [rl_GymAppRuntime];
             DENY EXECUTE ON dbo.usp_SesionOperador_ValidarEnTransaccion TO [rl_GymAppRuntime];
+            GRANT EXECUTE ON dbo.usp_SesionOperador_VerificarVigente TO [rl_GymAppRuntime];
+            GRANT EXECUTE ON dbo.usp_SesionOperador_Renovar TO [rl_GymAppRuntime];
         ';
     END;
 
-    -- 4. Verificación final: ambos exigen el token y ninguno acepta un operador declarado
+    -- 5. Verificación final: ambos exigen el token y ninguno acepta un operador declarado
     IF (SELECT COUNT(*) FROM sys.parameters
         WHERE object_id IN (OBJECT_ID(N'dbo.usp_ReferenciaCobro_Emitir', N'P'), OBJECT_ID(N'dbo.usp_ReferenciaCobro_Anular', N'P'))
           AND name = N'@TokenSesion') <> 2

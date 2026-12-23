@@ -193,22 +193,6 @@ namespace Gym_System.Core
         }
     }
 
-    /// <summary>
-    /// La base de datos no tiene completo el esquema que exige la operación (por ejemplo, una actualización
-    /// parcial con la migración 005 aplicada pero sin la 007 de titularidad de referencias). La operación se
-    /// rechaza sin escribir nada en lugar de continuar sin la validación de titularidad.
-    /// </summary>
-    public sealed class EsquemaIncompletoException : InvalidOperationException
-    {
-        public string MigracionRequerida { get; }
-
-        public EsquemaIncompletoException(string migracionRequerida, string message)
-            : base(message)
-        {
-            MigracionRequerida = migracionRequerida;
-        }
-    }
-
     public enum EstadoAnulacionReferencia
     {
         /// <summary>La referencia quedó anulada en esta operación.</summary>

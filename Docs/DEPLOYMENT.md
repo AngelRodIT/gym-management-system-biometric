@@ -610,6 +610,8 @@ sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/009_au
 
 Para cobrar y anular cobros pendientes hacen falta además la 007 y, después, [database/migrations/010_referencias_cobro_con_sesion.sql](../database/migrations/010_referencias_cobro_con_sesion.sql) (#69), que exige la sesión del operador en la emisión y la anulación de referencias. Aplíquela con la aplicación cerrada en todos los puestos y actualícelos a la vez: la versión anterior de la aplicación no puede cobrar contra una base con la 010, tampoco tras un `-Rollback -SkipDatabase` (el `-Rollback` normal restaura también la base).
 
+El instalador registra en la base la última migración aplicada (propiedad extendida `GymMigracionAplicada`) y **rechaza, antes de respaldar o migrar, un paquete cuyas migraciones sean anteriores**: reejecutarlas devolvería procedimientos antiguos, como los de referencias de cobro sin sesión. Una base migrada a mano no tiene ese registro, pero la 010 se reconoce por sus procedimientos. Para volver a una versión previa use `-Rollback`. Ejecute siempre el `Install-Gym.ps1` más reciente: el que viene dentro de un paquete anterior a esta comprobación no la hace, y tampoco la hay al aplicar scripts sueltos con `sqlcmd`.
+
 ```powershell
 sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/007_anulacion_titularidad.sql"
 sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/010_referencias_cobro_con_sesion.sql"
