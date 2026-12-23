@@ -219,7 +219,7 @@
                                 Style="{StaticResource menuButton}" Click="bloquearAccesoButton_Click">
                             <StackPanel Orientation="Horizontal">
                                 <Icon:PackIconMaterial Kind="LockOutline" Style="{StaticResource menuButtonIcon}"/>
-                                <TextBlock Text="Bloquear · modo acceso" FontSize="12"/>
+                                <TextBlock Text="Modo acceso"/>
                             </StackPanel>
                         </Button>
                     </StackPanel>

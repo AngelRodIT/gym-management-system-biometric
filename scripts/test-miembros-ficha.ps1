@@ -502,6 +502,7 @@ public sealed class PruebaFicha : MarshalByRefObject
         if (lector != null && lector.Child != null && lector.Child.Width > 0 && lector.Child.Height > 0)
         {
             Rect zona = lector.TransformToAncestor(raiz).TransformBounds(new Rect(lector.RenderSize));
+            Anotar("Control del lector " + lector.Child.Size + ": " + string.Join("; ", lector.Child.Controls.Cast<System.Windows.Forms.Control>().Select(c => c.Name + " " + c.Bounds)));
             DrawingVisual dibujo = new DrawingVisual();
             using (System.Drawing.Bitmap bmp = new System.Drawing.Bitmap(lector.Child.Width, lector.Child.Height))
             using (MemoryStream memoria = new MemoryStream())

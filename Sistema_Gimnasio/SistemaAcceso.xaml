@@ -37,7 +37,7 @@
     <Grid Margin="22,16">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
-            <RowDefinition Height="396"/>
+            <RowDefinition Height="420"/>
             <RowDefinition Height="*"/>
         </Grid.RowDefinitions>
 
@@ -66,8 +66,8 @@
             <Button x:Name="btnNuevoSocio" Grid.Column="5" Style="{StaticResource TactilAction}" MinHeight="44" FontSize="14" Padding="14,0"
                     Margin="8,0,0,0" Content="Nuevo socio" Click="NuevoSocio_Click"/>
             <Button x:Name="btnSalirModoAcceso" Grid.Column="6" Style="{StaticResource TactilSecondary}" MinHeight="44" FontSize="14" Padding="14,0"
-                    Margin="8,0,0,0" Content="Salir del modo acceso" Visibility="Collapsed" Click="SalirModoAcceso_Click"
-                    ToolTip="Pide la sesión de operador para volver al panel"/>
+                    Margin="8,0,0,0" Content="Salir" AutomationProperties.Name="Salir del modo acceso" Visibility="Collapsed" Click="SalirModoAcceso_Click"
+                    ToolTip="Salir del modo acceso: pide la sesión de operador para volver al panel"/>
         </Grid>
 
         <Grid Grid.Row="1">
