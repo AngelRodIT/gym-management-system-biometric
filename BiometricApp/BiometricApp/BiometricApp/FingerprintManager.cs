@@ -94,6 +94,9 @@ namespace BiometricApp
         // entregar una lectura sigue activo, y volver a pedirla devuelve DP_DEVICE_BUSY sin que haya ningún otro programa usándolo.
         // Apertura cuyo lector ya entregó una lectura y no se ha cancelado; 0 = ninguna (protegido por _peticion).
         private int _aperturaContinua = 0;
+        // Se canceló y el SDK aún no ha contestado a otra petición: un toque en vuelo que llegue ahora no prueba que siga capturando, así que
+        // un DP_DEVICE_BUSY posterior no se da por bueno. Uno que llegue después sí: la cancelación no surtió efecto (protegido por _peticion).
+        private bool _capturaCancelada = false;
 
         private const int MaxReintentosOcupado = 5;
         private int _reintentosOcupado = 0;
@@ -432,24 +435,45 @@ namespace BiometricApp
 
         // La petición sigue ocupada hasta que llega su callback (cancelado o con una muestra ya tomada): OnCaptured la descarta por
         // ser de otro intento y pide la del vigente. Si el SDK no contesta pasada la espera, se abre de nuevo el lector.
+        // Sin petición pendiente, el lector puede seguir activo por la captura continua (al terminar un alta o mientras se procesa un
+        // toque). También se cancela, y se ocupa la petición hasta que conteste o se reabra: así un toque en vuelo no cuenta en el turno nuevo.
         private void CancelarMuestraAnterior()
         {
             int numero;
+            bool sinPeticion;
             lock (_peticion)
             {
+                sinPeticion = !EstaCapturando;
                 // Si la pendiente ya es del intento vigente no hay nada que cancelar.
-                if (!EstaCapturando || _turnoSolicitado == Turno) return;
+                if ((sinPeticion && !SigueActivo) || _turnoSolicitado == Turno) return;
                 // El SDK aún no la ha aceptado: la cancela quien la está pidiendo, al volver de CaptureAsync.
                 if (_numeroPidiendo == _numeroPeticion) return;
+                if (sinPeticion)
+                {
+                    Interlocked.Exchange(ref _capturandoFlag, 1);
+                    // La lectura que pidió la recepción ya se entregó: reabrir el lector no pierde ninguna que haya que avisar.
+                    _modoSolicitado = Modo.Ninguno;
+                }
                 numero = _numeroPeticion;
                 _operacionesEnCurso++;
             }
 
+            // Sin petición pendiente puede haber un callback procesándose, incluso en este hilo. No consta que CancelCapture no lo espere,
+            // y quien llama puede ser la interfaz: no se espera por él.
+            if (sinPeticion) Task.Run(() => CancelarYReabrir(numero));
+            else CancelarYReabrir(numero);
+        }
+
+        private void CancelarYReabrir(int numero)
+        {
             CancelarEnLector();
             TerminarOperacion();
 
             Task.Delay(EsperaCancelacionMs).ContinueWith(t => ReabrirSiSiguePendiente(numero));
         }
+
+        // El lector abierto ya entregó una lectura y su captura continua no se ha cancelado. Con _peticion tomado.
+        private bool SigueActivo => _aperturaContinua != 0 && _aperturaContinua == _apertura;
 
         // Pide la muestra que se aplazó mientras se cancelaba o se reabría el lector, si la hay.
         private void TerminarOperacion()
@@ -525,7 +549,11 @@ namespace BiometricApp
 
         private void CancelarEnLector()
         {
-            lock (_peticion) { _aperturaContinua = 0; }
+            lock (_peticion)
+            {
+                _aperturaContinua = 0;
+                _capturaCancelada = true;
+            }
 
             try
             {
@@ -586,7 +614,8 @@ namespace BiometricApp
 
             Reader reader;
             Modo modo;
-            int turno, numero, apertura;
+            int turno, numero = 0, apertura = 0;
+            bool activoDeOtroTurno;
             lock (_peticion)
             {
                 // El modo, el cierre y la reserva se comprueban juntos: después de detener o cerrar ya no se reserva ninguna petición.
@@ -607,14 +636,25 @@ namespace BiometricApp
 
                 if (_reader == null) return;
 
-                // Evitar doble llamada simultánea con Interlocked (seguro entre hilos)
-                if (Interlocked.CompareExchange(ref _capturandoFlag, 1, 0) != 0) return;
-                _modoSolicitado = modo;
-                _turnoSolicitado = turno;
-                numero = ++_numeroPeticion;
-                _numeroPidiendo = numero;
-                apertura = _apertura;
+                // Una petición nueva no puede aprovechar la captura continua de otro turno: se cancela y se pide al terminar.
+                activoDeOtroTurno = !EstaCapturando && SigueActivo && _turnoSolicitado != turno;
                 reader = _reader;
+                if (!activoDeOtroTurno)
+                {
+                    // Evitar doble llamada simultánea con Interlocked (seguro entre hilos)
+                    if (Interlocked.CompareExchange(ref _capturandoFlag, 1, 0) != 0) return;
+                    _modoSolicitado = modo;
+                    _turnoSolicitado = turno;
+                    numero = ++_numeroPeticion;
+                    _numeroPidiendo = numero;
+                    apertura = _apertura;
+                }
+            }
+
+            if (activoDeOtroTurno)
+            {
+                CancelarMuestraAnterior();
+                return;
             }
 
             Constants.ResultCode result;
@@ -646,10 +686,12 @@ namespace BiometricApp
                 return;
             }
 
-            if (result == Constants.ResultCode.DP_DEVICE_BUSY)
+            lock (_peticion)
             {
-                // Es la captura continua de este mismo lector: el siguiente toque llegará a esta petición.
-                lock (_peticion) { if (_aperturaContinua == apertura) result = Constants.ResultCode.DP_SUCCESS; }
+                // Es la captura continua de este mismo lector: el siguiente toque llegará a esta petición. En cualquier otro caso
+                // (nunca leyó, se canceló o su última respuesta fue un error) se trata como ocupado: se reintenta y se avisa.
+                if (result == Constants.ResultCode.DP_DEVICE_BUSY && _aperturaContinua == apertura) result = Constants.ResultCode.DP_SUCCESS;
+                if (apertura == _apertura) _capturaCancelada = false;
             }
 
             // Si entretanto se cerró o se reabrió el lector, la respuesta ya no importa.
@@ -752,6 +794,9 @@ namespace BiometricApp
             try
             {
                 bool pendiente;
+                bool lectorPerdido = captureResult != null &&
+                    (captureResult.ResultCode == Constants.ResultCode.DP_DEVICE_FAILURE ||
+                     captureResult.ResultCode == Constants.ResultCode.DP_INVALID_DEVICE);
                 lock (_peticion)
                 {
                     if (_cerrado) return;
@@ -761,7 +806,7 @@ namespace BiometricApp
                     if (apertura != _apertura) return;
                     if (captureResult != null)
                     {
-                        _aperturaContinua = captureResult.ResultCode == Constants.ResultCode.DP_SUCCESS &&
+                        _aperturaContinua = !_capturaCancelada && captureResult.ResultCode == Constants.ResultCode.DP_SUCCESS &&
                             captureResult.Quality != Constants.CaptureQuality.DP_QUALITY_CANCELED ? apertura : 0;
                     }
 
@@ -771,6 +816,14 @@ namespace BiometricApp
 
                     // Liberar la bandera — ya concluyó el intento de captura
                     if (pendiente) Interlocked.Exchange(ref _capturandoFlag, 0);
+                }
+
+                // Desconexión física en caliente. La captura continua puede avisar también entre dos peticiones o con el lector detenido:
+                // si se ignorara, seguiría dándose por abierto.
+                if (lectorPerdido)
+                {
+                    CerrarPorFalla(apertura, turno, modoSolicitado, "El lector biométrico fue desconectado o presentó una falla de hardware.");
+                    return;
                 }
 
                 if (!pendiente)
@@ -783,10 +836,7 @@ namespace BiometricApp
                     return;
                 }
 
-                bool lectorPerdido = captureResult != null &&
-                    (captureResult.ResultCode == Constants.ResultCode.DP_DEVICE_FAILURE ||
-                     captureResult.ResultCode == Constants.ResultCode.DP_INVALID_DEVICE);
-                if (turno != Turno && !lectorPerdido)
+                if (turno != Turno)
                 {
                     DescartarMuestraAnterior(turno, modoSolicitado, PuedeSerToque(captureResult));
                     return;
@@ -799,13 +849,6 @@ namespace BiometricApp
                 {
                     NotificarCapturaDescartada("El lector no devolvió la captura.", turno, modoSolicitado);
                     IniciarCaptura();
-                    return;
-                }
-
-                // Manejo seguro ante desconexión física del hardware en caliente
-                if (lectorPerdido)
-                {
-                    CerrarPorFalla(apertura, turno, modoSolicitado, "El lector biométrico fue desconectado o presentó una falla de hardware.");
                     return;
                 }
 

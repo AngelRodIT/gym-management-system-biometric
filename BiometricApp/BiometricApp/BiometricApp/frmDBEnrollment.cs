@@ -173,7 +173,8 @@ namespace BiometricApp
 
         private void OnErrorLector(object sender, AvisoLectorEventArgs e)
         {
-            MostrarErrorLector(e.Mensaje);
+            // Con la huella ya completa, perder el lector no impide guardarla.
+            if (TemplateHuellaFinal == null) MostrarErrorLector(e.Mensaje);
         }
 
         private void MostrarErrorLector(string mensaje)
