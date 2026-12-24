@@ -56,13 +56,7 @@ namespace Sistema_Gimnasio.Views
             AplicarFiltros();
         }
 
-        /// <summary>Atajo "Nuevo miembro" del shell: abre el mismo alta de siempre (WinForms).</summary>
-        public void IniciarAlta()
-        {
-            addButton_Click(this, new RoutedEventArgs());
-        }
-
-        /// <summary>Atajo "Registrar pago": deja la búsqueda lista; el cobro se abre desde la ficha del socio.</summary>
+        /// <summary>"Registrar pago" de Inicio: deja la búsqueda lista; el cobro se abre desde la ficha del socio.</summary>
         public void PrepararCobro()
         {
             txtSearch.Focus();

@@ -177,7 +177,7 @@ public sealed class PruebaFicha : MarshalByRefObject
         app.MainWindow = ventana;
         ventana.Show();
         Anotar("Ventana principal visible");
-        typeof(MainWindow).GetMethod("AbrirMiembros", Todo).Invoke(ventana, new object[] { null, false, false, false });
+        typeof(MainWindow).GetMethod("AbrirMiembros", Todo).Invoke(ventana, new object[] { null, false, false });
         Bombear();
         Anotar("Miembros abierto");
 
@@ -307,13 +307,14 @@ public sealed class PruebaFicha : MarshalByRefObject
         Thread.Sleep(500);
         Bombear();
         CapturarVentana(ventana, "01-inicio");
-        ScrollViewer menuLateral = Ancestro<ScrollViewer>(Campo<Button>(ventana, "atajoVisitaButton"));
-        Button paseDia = Campo<Button>(ventana, "atajoVisitaButton");
-        double margenMenu = ventana.ActualHeight - paseDia.TransformToAncestor(ventana).Transform(new Point(0, paseDia.ActualHeight)).Y;
+        ScrollViewer menuLateral = Ancestro<ScrollViewer>(Campo<Button>(ventana, "auditoriaButton"));
+        Button ultimoBoton = Campo<Button>(ventana, "auditoriaButton");
+        double margenMenu = ventana.ActualHeight - ultimoBoton.TransformToAncestor(ventana).Transform(new Point(0, ultimoBoton.ActualHeight)).Y;
         Comprobar("Inicio muestra los cinco importes, los pagos recientes y los próximos vencimientos; el menú lateral cabe entero, con margen abajo",
             new[] { "txtTotalPagado", "txtTotalPagadoDias", "txtTotalPagadoSemana", "txtTotalPagadoMes", "txtTotalEsperado" }.All(n => Campo<TextBlock>(inicio, n).Text.StartsWith("$", StringComparison.Ordinal))
-                && Campo<ItemsControl>(inicio, "icPagosRecientes").Items.Count > 0 && Campo<ItemsControl>(inicio, "icPorVencer").Items.Count > 0 && menuLateral.ScrollableHeight == 0 && Dentro(paseDia, ventana) && margenMenu >= 12,
-            "recientes=" + Campo<ItemsControl>(inicio, "icPagosRecientes").Items.Count + ", por vencer=" + Campo<ItemsControl>(inicio, "icPorVencer").Items.Count + ", margen bajo «Pase de día»=" + N(margenMenu));
+                && Campo<ItemsControl>(inicio, "icPagosRecientes").Items.Count > 0 && Campo<ItemsControl>(inicio, "icPorVencer").Items.Count > 0 && menuLateral.ScrollableHeight == 0 && Dentro(ultimoBoton, ventana) && margenMenu >= 12,
+            "recientes=" + Campo<ItemsControl>(inicio, "icPagosRecientes").Items.Count + ", por vencer=" + Campo<ItemsControl>(inicio, "icPorVencer").Items.Count + ", margen bajo «Auditoría»=" + N(margenMenu));
+        ProbarTecladoEInicio(ventana, contenido, inicio, menuLateral);
 
         Navegar(ventana, "miembrosButton_Click");
         DataGrid miembros = Campo<DataGrid>(contenido.Content, "membersDataGrid");
@@ -381,6 +382,40 @@ public sealed class PruebaFicha : MarshalByRefObject
         }
 
         lock (Dialogos) Comprobar("Las vistas se abren sin avisos de error", Dialogos.Count == 3, "diálogos: " + string.Join(" / ", Dialogos.Skip(3)));
+    }
+
+    // El menú ya no tiene atajos de cobro, alta ni pase de día; se conservan Ctrl+K y «Registrar pago» de Inicio.
+    private static void ProbarTecladoEInicio(MainWindow ventana, ContentControl contenido, InicioView inicio, ScrollViewer menuLateral)
+    {
+        string[] retirados = { "Registrar pago", "Nuevo miembro", "Pase de día" };
+        bool sinBotones = !Descendientes<TextBlock>(menuLateral).Any(t => retirados.Contains(t.Text));
+        Campo<Button>(ventana, "InicioButton").Focus();
+        bool control = true, sinEfecto = true;
+        foreach (Key tecla in new[] { Key.P, Key.N, Key.D })
+        {
+            control &= TeclearConControl(tecla);
+            sinEfecto &= ReferenceEquals(contenido.Content, inicio);
+        }
+        Comprobar("El menú lateral no tiene los atajos retirados y Ctrl+P, Ctrl+N y Ctrl+D no cambian de vista",
+            sinBotones && control && sinEfecto, "sin botones=" + sinBotones + ", Ctrl pulsado=" + control + ", sigue en Inicio=" + sinEfecto);
+
+        TextBox busqueda = Campo<TextBox>(ventana, "txtBusquedaGlobal");
+        control = TeclearConControl(Key.K);
+        bool enfocada = busqueda.IsKeyboardFocused;
+        busqueda.Text = "Sofía Ramírez";
+        Teclear(Key.Enter);
+        MiembrosView encontrados = contenido.Content as MiembrosView;
+        int filas = encontrados == null ? -1 : Campo<DataGrid>(encontrados, "membersDataGrid").Items.Count;
+        busqueda.Clear();
+        Comprobar("Ctrl+K enfoca la búsqueda global y Enter abre Miembros filtrado", control && enfocada && filas == 1,
+            "Ctrl pulsado=" + control + ", enfocada=" + enfocada + ", socios=" + filas);
+
+        Navegar(ventana, "InicioButton_Click");
+        Pulsar(Descendientes<Button>((InicioView)contenido.Content).First(b => Equals(b.Content, "Registrar pago")));
+        Bombear();
+        MiembrosView cobro = contenido.Content as MiembrosView;
+        bool lista = cobro != null && Campo<TextBox>(cobro, "txtSearch").IsKeyboardFocused;
+        Comprobar("«Registrar pago» de Inicio abre Miembros con la búsqueda enfocada", lista, "vista=" + contenido.Content.GetType().Name + ", búsqueda enfocada=" + lista);
     }
 
     private static void RecorrerAcceso()
@@ -1004,6 +1039,25 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Uno', DATEAD
         return enfocado.GetType().Name;
     }
 
+    // WPF lee los modificadores del estado de teclado del hilo: se marca Ctrl ahí. Devuelve si WPF lo vio pulsado.
+    private static bool TeclearConControl(Key tecla)
+    {
+        byte[] previo = new byte[256];
+        GetKeyboardState(previo);
+        byte[] conControl = (byte[])previo.Clone();
+        conControl[0x11] = conControl[0xA2] = 0x80; // VK_CONTROL y VK_LCONTROL
+        SetKeyboardState(conControl);
+        try
+        {
+            bool pulsado = Keyboard.Modifiers == ModifierKeys.Control;
+            return Teclear(tecla) != "ninguno" && pulsado;
+        }
+        finally
+        {
+            SetKeyboardState(previo);
+        }
+    }
+
     private static Fmd Plantilla(string texto) { return BiometricCache.CrearFmdMock(Encoding.UTF8.GetBytes(texto)); }
 
     // Deja la captura completa con una plantilla sintética en un formulario con «Huella»/«_captura» y el seam de serialización.
@@ -1177,6 +1231,8 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Uno', DATEAD
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr FindWindowEx(IntPtr padre, IntPtr hijo, string clase, string titulo);
     [DllImport("user32.dll")] private static extern IntPtr GetDlgItem(IntPtr h, int id);
+    [DllImport("user32.dll")] private static extern bool GetKeyboardState(byte[] estado);
+    [DllImport("user32.dll")] private static extern bool SetKeyboardState(byte[] estado);
     [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
 }
 '@
