@@ -357,7 +357,7 @@ namespace Sistema_Gimnasio
         }
 
         /// <summary>Abre Miembros (con permiso) y aplica búsqueda, filtro "vencen pronto" o prepara el cobro.</summary>
-        internal void AbrirMiembros(string busqueda, bool vencenPronto, bool prepararCobro, bool nuevoMiembro = false)
+        internal void AbrirMiembros(string busqueda, bool vencenPronto, bool prepararCobro)
         {
             EjecutarConPermiso(PermisoOperacion.VerSocios, "Ver socios", () =>
             {
@@ -366,27 +366,10 @@ namespace Sistema_Gimnasio
                 if (!string.IsNullOrWhiteSpace(busqueda)) vista.AplicarBusqueda(busqueda);
                 if (vencenPronto) vista.MostrarVencenPronto();
                 if (prepararCobro) vista.PrepararCobro();
-                if (nuevoMiembro) vista.IniciarAlta();
             });
         }
 
-        // Atajos del menú lateral: registrar pago, nuevo miembro (alta WinForms de siempre) y pase de día.
-        private void atajoPago_Click(object sender, RoutedEventArgs e)
-        {
-            AbrirMiembros(null, false, true);
-        }
-
-        private void atajoMiembro_Click(object sender, RoutedEventArgs e)
-        {
-            AbrirMiembros(null, false, false, true);
-        }
-
-        private void atajoVisita_Click(object sender, RoutedEventArgs e)
-        {
-            visitasButton_Click(sender, e);
-        }
-
-        // Ctrl+K enfoca la búsqueda global (expande el menú si estaba compacto); Ctrl+P, Ctrl+N y Ctrl+D lanzan los atajos.
+        // Ctrl+K enfoca la búsqueda global.
         private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
         {
             if (Keyboard.Modifiers != ModifierKeys.Control || MainContent == null)
@@ -400,15 +383,6 @@ namespace Sistema_Gimnasio
                     // La búsqueda vive en la barra superior: no hace falta expandir el menú lateral.
                     txtBusquedaGlobal.Focus();
                     txtBusquedaGlobal.SelectAll();
-                    break;
-                case Key.P:
-                    atajoPago_Click(this, new RoutedEventArgs());
-                    break;
-                case Key.N:
-                    atajoMiembro_Click(this, new RoutedEventArgs());
-                    break;
-                case Key.D:
-                    atajoVisita_Click(this, new RoutedEventArgs());
                     break;
                 default:
                     return;
