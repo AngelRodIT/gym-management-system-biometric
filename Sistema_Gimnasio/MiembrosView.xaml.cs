@@ -59,7 +59,24 @@ namespace Sistema_Gimnasio.Views
         /// <summary>"Registrar pago" de Inicio: deja la búsqueda lista; el cobro se abre desde la ficha del socio.</summary>
         public void PrepararCobro()
         {
-            txtSearch.Focus();
+            if (IsLoaded)
+            {
+                txtSearch.Focus();
+                return;
+            }
+
+            // Recién creada, la vista aún no puede recibir el foco: se pide al cargarse, una sola vez. Si antes se
+            // cambia de vista, esta no llega a cargarse y no quita el foco a la nueva.
+            Loaded += EnfocarBusquedaAlCargar;
+        }
+
+        private void EnfocarBusquedaAlCargar(object sender, RoutedEventArgs e)
+        {
+            Loaded -= EnfocarBusquedaAlCargar;
+            if (IsLoaded)
+            {
+                txtSearch.Focus();
+            }
         }
 
         private void CargarMiembros()

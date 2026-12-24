@@ -416,6 +416,31 @@ public sealed class PruebaFicha : MarshalByRefObject
         MiembrosView cobro = contenido.Content as MiembrosView;
         bool lista = cobro != null && Campo<TextBox>(cobro, "txtSearch").IsKeyboardFocused;
         Comprobar("«Registrar pago» de Inicio abre Miembros con la búsqueda enfocada", lista, "vista=" + contenido.Content.GetType().Name + ", búsqueda enfocada=" + lista);
+
+        // El foco se pide una sola vez: si la misma vista vuelve a cargarse, no se lo quita a quien lo tenga.
+        contenido.Content = null;
+        Bombear();
+        busqueda.Focus();
+        contenido.Content = cobro;
+        Bombear();
+        bool respeta = busqueda.IsKeyboardFocused;
+
+        // Cambio de vista antes de que Miembros llegue a cargarse, sin atender la cola entre medias.
+        MethodInfo abrir = typeof(MainWindow).GetMethod("AbrirMiembros", Todo);
+        abrir.Invoke(ventana, new object[] { null, false, true });
+        MiembrosView abandonada = (MiembrosView)contenido.Content;
+        Navegar(ventana, "visitasButton_Click");
+        bool sinRobo = contenido.Content is VisitasView && busqueda.IsKeyboardFocused && !Campo<TextBox>(abandonada, "txtSearch").IsKeyboardFocusWithin;
+
+        // Visitas posteriores: por el menú no se mueve el foco; al pedir otro cobro, sí.
+        Navegar(ventana, "miembrosButton_Click");
+        bool menuNoMueve = contenido.Content is MiembrosView && busqueda.IsKeyboardFocused;
+        abrir.Invoke(ventana, new object[] { null, false, true });
+        Bombear();
+        bool segunda = Campo<TextBox>(contenido.Content, "txtSearch").IsKeyboardFocused;
+        Comprobar("Preparar el cobro no quita el foco al recargar la vista ni si ya se cambió a otra, y vuelve a enfocar en la siguiente visita",
+            respeta && sinRobo && menuNoMueve && segunda,
+            "al recargar=" + respeta + ", tras cambiar de vista=" + sinRobo + ", por el menú=" + menuNoMueve + ", segundo cobro=" + segunda);
     }
 
     private static void RecorrerAcceso()
