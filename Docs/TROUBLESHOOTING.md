@@ -179,9 +179,11 @@ Las huellas guardadas se leen bien, pero falló la comparación con la recién c
 El lector rechazó varios intentos seguidos de pedir la captura.
 
 1. **Si la captura se queda siempre en 1/4** con el lector U.are.U 4500, la causa puede ser la propia aplicación: en las versiones anteriores al arreglo de la issue #91, tras el primer toque trataba su propia captura como si fuera de otro programa. Desconectar el lector o cerrar programas no lo resuelve; actualice la aplicación.
-2. En una versión con ese arreglo, el aviso indica que el lector está ocupado de verdad: otro programa lo usa o no terminó de cancelar la captura anterior. Cierre otros programas que lo usen o desconéctelo y vuelva a conectarlo, y repita la captura.
+2. En una versión con ese arreglo, el aviso indica que el lector está ocupado de verdad: otro programa lo usa o el dispositivo no quedó libre. Cierre otros programas que lo usen o desconéctelo y vuelva a conectarlo, y repita la captura.
 
-Al repetir la captura, o al volver a la recepción después de un alta, espere un par de segundos antes de poner el dedo: la aplicación cancela la captura anterior y vuelve a abrir el lector, y un toque en ese intervalo no cuenta.
+Al repetir la captura, o al volver a la recepción después de un alta, espere un par de segundos antes de poner el dedo: la aplicación cierra la captura anterior y vuelve a abrir el lector, y un toque en ese intervalo no cuenta.
+
+Si en cambio aparece «El lector no terminó de cerrarse», el dispositivo o su controlador no responden: desconéctelo y vuelva a conectarlo. La recepción vuelve a leer sola; en un alta, pulse «Repetir captura».
 
 #### Al registrar una huella aparece «No se pueden leer las huellas guardadas de: miembro #…, #…»
 Hay varias huellas guardadas que no se pueden leer. Ni repetir la captura ni reemplazarlas una a una desde la ficha funciona: cada reemplazo se detiene en las demás. Administración debe:
