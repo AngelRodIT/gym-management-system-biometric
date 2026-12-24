@@ -78,7 +78,9 @@ namespace BiometricApp
         // Orden de candados: _peticion y después _enrollFmds.
         private readonly object _peticion = new object();
         private int _numeroPeticion = 0;
-        private int _numeroPidiendo = 0; // Petición cuya llamada a CaptureAsync aún no ha vuelto (0 = ninguna)
+        // Llamadas de captura que aún no han vuelto, por lector. Pueden ser varias: un toque entregado antes de que vuelva la primera ya pide
+        // la siguiente. Mientras quede alguna no se cancela ni se cierra ese lector.
+        private readonly Dictionary<Reader, int> _dentroDelSdk = new Dictionary<Reader, int>();
         private volatile bool _cerrado = false;
         // El callback del SDK no dice a qué petición responde, pero sí llega al lector que la aceptó. Cada apertura usa su propio objeto
         // Reader y sirve a un solo turno: el SDK captura de forma continua y cancelar no garantiza que pare, así que para otro turno se cierra
@@ -88,8 +90,12 @@ namespace BiometricApp
         // Cierre del último lector, siempre en segundo plano: el SDK puede esperar a que termine su callback, que quizá sea quien lo cierra.
         // No se abre otro hasta que acaba.
         private Task _cierre;
+        // Llamada nativa que abre el lector. Si no vuelve a tiempo se deja de esperar, pero no se lanza otra hasta que acaba.
+        private Task<string> _aperturaNativa;
         // El SDK nativo guarda un puntero al callback de cada lector al que se le pidió una muestra: no deben recogerse aunque ya estén
-        // cerrados. Los que no llegaron a pedir ninguna no se guardan.
+        // cerrados. Los que no llegaron a pedir ninguna no se guardan. Crece en uno por cada apertura usada hasta que se cierra la aplicación:
+        // el SDK no dice cuándo deja de usar ese puntero, y llamarlo tras recogerlo cierra el proceso. Cada uno, ya cerrado, solo conserva
+        // objetos pequeños (descripción, capacidades y el callback), sin imágenes.
         private static readonly HashSet<Reader> _lectoresConCallback = new HashSet<Reader>();
 
         // El SDK captura de forma continua: con un solo CaptureAsync avisa en cada toque hasta que se cancela o se cierra el lector. Tras
@@ -118,7 +124,7 @@ namespace BiometricApp
         private int _turnoSolicitado = 0;
         private Modo _modoSolicitado = Modo.Ninguno;
         private const int EsperaReintentoMs = 1000;
-        private const int EsperaCierreMs = 5000;
+        private const int EsperaSdkMs = 5000; // Para cerrar y para abrir el lector
         private const int MargenCierreMs = 150;
         public const int CAPTURAS_REQUERIDAS = 4;
 
@@ -243,6 +249,26 @@ namespace BiometricApp
             string cierre = EsperarCierre();
             if (cierre != null) return cierre;
 
+            Task<string> apertura;
+            lock (_peticion)
+            {
+                // Una apertura que había dejado de esperarse terminó entretanto.
+                if (_isOpen && _reader != null) return null;
+                if (_aperturaNativa == null || _aperturaNativa.IsCompleted) _aperturaNativa = Task.Run(() => AbrirDispositivo());
+                apertura = _aperturaNativa;
+            }
+
+            return apertura.Wait(EsperaSdkMs) ? apertura.Result : "El lector no terminó de abrirse. Desconéctelo y vuelva a conectarlo.";
+        }
+
+        private bool Abriendo
+        {
+            get { lock (_peticion) { return _aperturaNativa != null && !_aperturaNativa.IsCompleted; } }
+        }
+
+        // Si termina cuando ya nadie espera, el lector queda abierto y detenido: la recepción lo retoma (VigilanteLector) y el alta, al repetir.
+        private string AbrirDispositivo()
+        {
             Reader reader = null;
             try
             {
@@ -309,6 +335,11 @@ namespace BiometricApp
         {
             _cierre = Task.Run(() =>
             {
+                lock (_peticion)
+                {
+                    while (_dentroDelSdk.ContainsKey(reader)) Monitor.Wait(_peticion);
+                }
+
                 try
                 {
                     if (SeamCancelarMuestra != null) SeamCancelarMuestra();
@@ -331,7 +362,7 @@ namespace BiometricApp
         {
             Task cierre;
             lock (_peticion) { cierre = _cierre; }
-            return cierre == null || cierre.Wait(EsperaCierreMs) ? null : "El lector no terminó de cerrarse. Desconéctelo y vuelva a conectarlo.";
+            return cierre == null || cierre.Wait(EsperaSdkMs) ? null : "El lector no terminó de cerrarse. Desconéctelo y vuelva a conectarlo.";
         }
 
         // El lector dejó de responder o se desconectó. No hace nada si esa apertura ya no es la vigente.
@@ -342,7 +373,6 @@ namespace BiometricApp
                 if (_cerrado || apertura != _apertura) return;
                 _apertura++;
                 _isOpen = false;
-                _numeroPidiendo = 0;
                 Interlocked.Exchange(ref _capturandoFlag, 0);
                 if (_reader != null) CerrarEnSegundoPlano(_reader);
                 _reader = null;
@@ -364,7 +394,6 @@ namespace BiometricApp
                 _cerrado = true;
                 _isOpen = false;
                 _apertura++;
-                _numeroPidiendo = 0;
                 Interlocked.Exchange(ref _capturandoFlag, 0);
                 reader = _reader;
                 _reader = null;
@@ -483,8 +512,6 @@ namespace BiometricApp
             {
                 // Sin lector: ya está cerrado, o abriéndose y quien lo abre pedirá la muestra vigente.
                 if (_cerrado || _reader == null || _turnoSolicitado == 0 || _turnoSolicitado == Turno) return;
-                // El SDK aún la está tramitando: lo hace quien la pidió, al volver de CaptureAsync.
-                if (_numeroPidiendo == _numeroPeticion) return;
 
                 anterior = new Abandono
                 {
@@ -495,7 +522,6 @@ namespace BiometricApp
                 };
                 _abandono = anterior;
                 _apertura++;
-                _numeroPidiendo = 0;
                 Interlocked.Exchange(ref _capturandoFlag, 0);
                 CerrarEnSegundoPlano(_reader);
                 _reader = null;
@@ -523,7 +549,7 @@ namespace BiometricApp
             if (error == null)
             {
                 error = AbrirLector();
-                for (int intento = 1; error != null && intento < 3 && !_cerrado; intento++)
+                for (int intento = 1; error != null && intento < 3 && !_cerrado && !Abriendo; intento++)
                 {
                     Thread.Sleep(500);
                     error = AbrirLector();
@@ -537,14 +563,21 @@ namespace BiometricApp
             }
 
             // Deja de darse por abierto: la recepción lo reintenta (VigilanteLector) y el alta, al repetir la captura.
+            bool abierto;
             lock (_peticion)
             {
                 if (_cerrado) return;
-                _isOpen = false;
-                lock (_enrollFmds) { _modoActual = Modo.Ninguno; }
+                // Terminó de abrirse justo al dejar de esperarlo.
+                abierto = _reader != null;
+                if (!abierto)
+                {
+                    _isOpen = false;
+                    lock (_enrollFmds) { _modoActual = Modo.Ninguno; }
+                }
             }
 
-            NotificarFallo(error, anterior.Turno, anterior.Modo, false);
+            if (abierto) IniciarCaptura();
+            else NotificarFallo(error, anterior.Turno, anterior.Modo, false);
         }
 
         /// <summary>
@@ -620,8 +653,10 @@ namespace BiometricApp
                     _modoSolicitado = modo;
                     _turnoSolicitado = turno;
                     numero = ++_numeroPeticion;
-                    _numeroPidiendo = numero;
                     apertura = _apertura;
+                    int dentro;
+                    _dentroDelSdk.TryGetValue(reader, out dentro);
+                    _dentroDelSdk[reader] = dentro + 1;
                 }
             }
 
@@ -659,6 +694,14 @@ namespace BiometricApp
                 }
                 return;
             }
+            finally
+            {
+                lock (_peticion)
+                {
+                    if (--_dentroDelSdk[reader] == 0) _dentroDelSdk.Remove(reader);
+                    Monitor.PulseAll(_peticion);
+                }
+            }
 
             if (result == Constants.ResultCode.DP_DEVICE_BUSY)
             {
@@ -669,13 +712,10 @@ namespace BiometricApp
             // Si entretanto se cerró o se reabrió el lector, la respuesta ya no importa.
             if (!TerminarPeticion(apertura, numero, result == Constants.ResultCode.DP_SUCCESS)) return;
 
-            if (result == Constants.ResultCode.DP_SUCCESS)
-            {
-                // Se repitió, se detuvo o cambió de modo mientras el SDK aceptaba la petición.
-                CambiarLectorDeTurno();
-            }
-            else if (result == Constants.ResultCode.DP_DEVICE_FAILURE ||
-                     result == Constants.ResultCode.DP_INVALID_DEVICE)
+            if (result == Constants.ResultCode.DP_SUCCESS) return;
+
+            if (result == Constants.ResultCode.DP_DEVICE_FAILURE ||
+                result == Constants.ResultCode.DP_INVALID_DEVICE)
             {
                 CerrarPorFalla(apertura, turno, modo, "El dispositivo biométrico fue desconectado.");
             }
@@ -709,7 +749,6 @@ namespace BiometricApp
             lock (_peticion)
             {
                 if (_cerrado || apertura != _apertura) return false;
-                if (_numeroPidiendo == numero) _numeroPidiendo = 0;
                 if (aceptada) _reintentosOcupado = 0;
                 else if (_numeroPeticion == numero) Interlocked.Exchange(ref _capturandoFlag, 0);
                 return true;

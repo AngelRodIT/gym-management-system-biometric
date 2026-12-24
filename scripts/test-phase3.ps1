@@ -1081,6 +1081,73 @@ namespace BiometricApp.Tests
                     }
                 });
 
+                Probar(resultados, "si abrir el lector se atasca tras un cambio de turno, hay plazo, aviso y recuperación, y no se lanza otra apertura (#91)", () =>
+                {
+                    foreach (bool enAlta in new[] { false, true })
+                    {
+                        string caso = enAlta ? "alta: " : "recepción: ";
+                        SdkSimulado sdk = new SdkSimulado();
+                        int avisos = 0, llamadas = 0;
+                        sdk.Lector.AvisoLector += (s, e) => { if (e.Mensaje.Contains("abrirse")) Interlocked.Increment(ref avisos); };
+                        sdk.Lector.IniciarEnrolamiento();
+                        for (int i = 0; i < 4; i++) sdk.Tocar();
+                        using (ManualResetEventSlim abrir = new ManualResetEventSlim())
+                        {
+                            Func<Reader, Constants.ResultCode> normal = sdk.Lector.SeamAbrirLector;
+                            sdk.Lector.SeamAbrirLector = lector => { Interlocked.Increment(ref llamadas); abrir.Wait(30000); return normal(lector); };
+                            if (enAlta) sdk.Lector.IniciarEnrolamiento(); else sdk.Lector.IniciarVerificacion();
+                            Exigir(SpinWait.SpinUntil(() => !sdk.Lector.IsOpen && Volatile.Read(ref avisos) == 1, 15000), caso + "se quedó esperando sin aviso");
+
+                            // Mientras siga atascada, volver a intentarlo termina a tiempo y no llama otra vez al SDK.
+                            VigilanteLector vigilante = new VigilanteLector();
+                            if (enAlta) Exigir(sdk.Lector.AbrirAsync().Wait(10000), caso + "repetir se quedó esperando");
+                            else for (int tic = 0; tic < 2; tic++) Tic(vigilante, sdk, true);
+                            Exigir(llamadas == 1 && !sdk.Lector.IsOpen, caso + "lanzó " + llamadas + " aperturas");
+
+                            abrir.Set();
+                            Exigir(SpinWait.SpinUntil(() => sdk.Lector.IsOpen, 5000), caso + "no recuperó la apertura que terminó tarde");
+                            if (enAlta) sdk.Lector.IniciarEnrolamiento();
+                            else for (int tic = 0; tic < 4; tic++) Tic(vigilante, sdk, true);
+                            sdk.EsperarLector();
+                        }
+                        Exigir(llamadas == 1 && sdk.Lector.ModoActual == (enAlta ? FingerprintManager.Modo.Enrolamiento : FingerprintManager.Modo.Verificacion), caso + "no volvió a leer");
+                    }
+                });
+
+                Probar(resultados, "un toque de la apertura vigente entregado antes de que vuelva CaptureAsync no deja cerrar el lector con esa llamada dentro (#91)", () =>
+                {
+                    SdkSimulado sdk = new SdkSimulado();
+                    Func<Reader, Constants.ResultCode> pedir = sdk.Lector.SeamPedirMuestra;
+                    Action cancelar = sdk.Lector.SeamCancelarMuestra;
+                    Action<Reader> cerrar = sdk.Lector.SeamCerrarLector;
+                    int llamadas = 0, dentro = 0, invasiones = 0;
+                    sdk.Lector.SeamCancelarMuestra = () => { if (Volatile.Read(ref dentro) > 0) Interlocked.Increment(ref invasiones); cancelar(); };
+                    sdk.Lector.SeamCerrarLector = lector => { if (Volatile.Read(ref dentro) > 0) Interlocked.Increment(ref invasiones); cerrar(lector); };
+                    sdk.Lector.SeamPedirMuestra = lector =>
+                    {
+                        Interlocked.Increment(ref dentro);
+                        try
+                        {
+                            Constants.ResultCode resultado = pedir(lector);
+                            if (Interlocked.Increment(ref llamadas) == 1)
+                            {
+                                // El rearme pide otra muestra y vuelve antes que esta llamada; después se repite la captura.
+                                sdk.Tocar();
+                                Exigir(sdk.Progreso == 1 && sdk.Peticiones == 2 && sdk.Lector.EstaCapturando, "preparación: el toque no rearmó la captura");
+                                Exigir(Task.Run(() => sdk.Lector.IniciarEnrolamiento()).Wait(2000), "la interfaz esperó a CaptureAsync");
+                                Thread.Sleep(1000);
+                            }
+                            return resultado;
+                        }
+                        finally { Interlocked.Decrement(ref dentro); }
+                    };
+                    sdk.Lector.IniciarEnrolamiento();
+                    sdk.EsperarLector();
+                    Exigir(invasiones == 0, "canceló o cerró el lector con una llamada de captura dentro del SDK");
+                    Exigir(sdk.Cancelaciones == 1 && sdk.Reaperturas == 1, "no cerró el lector del turno anterior al volver la llamada");
+                    sdk.CompletarIntento();
+                });
+
                 Probar(resultados, "«ocupado» sin captura propia activa se avisa aunque el lector ya hubiera leído (#91)", () =>
                 {
                     foreach (bool cambioTurno in new[] { true, false })
@@ -2358,7 +2425,7 @@ namespace BiometricApp.Tests
             foreach ($r in $huellasResultados) {
                 Assert-Check "Huellas (#81): $($r.Key)" ($null -eq $r.Value) $(if ($null -eq $r.Value) { "OK" } else { $r.Value })
             }
-            Assert-Check "Huellas (#81): se ejecutaron los 48 escenarios" ($huellasResultados.Count -eq 48) "$($huellasResultados.Count) escenarios"
+            Assert-Check "Huellas (#81): se ejecutaron los 50 escenarios" ($huellasResultados.Count -eq 50) "$($huellasResultados.Count) escenarios"
 
             # Clean up cache state
             $limpiarMethod.Invoke($null, @())
