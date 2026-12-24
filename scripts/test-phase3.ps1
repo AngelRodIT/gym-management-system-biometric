@@ -938,6 +938,43 @@ namespace BiometricApp.Tests
                     sdk.CompletarIntento();
                 });
 
+                Probar(resultados, "captura continua del SDK real: una sola petición entrega todos los toques y «ocupado» no es un error", () =>
+                {
+                    SdkSimulado sdk = new SdkSimulado();
+                    Reader activo = null;
+                    int avisos = 0, identificadas = 0;
+                    sdk.Lector.EnrolamientoError += (s, m) => Interlocked.Increment(ref avisos);
+                    sdk.Lector.HuellaParaVerificar += (s, h) => identificadas++;
+                    sdk.Lector.SeamPedirMuestra = lector =>
+                    {
+                        if (activo != null) return Constants.ResultCode.DP_DEVICE_BUSY;
+                        activo = lector;
+                        return Constants.ResultCode.DP_SUCCESS;
+                    };
+                    // El lector real sigue activo tras cada toque: solo lo detiene cancelar.
+                    sdk.Lector.SeamCancelarMuestra = () => activo = null;
+                    Action tocar = () => sdk.Tocar(activo);
+
+                    sdk.Lector.IniciarEnrolamiento();
+                    for (int i = 1; i <= 4; i++)
+                    {
+                        tocar();
+                        Exigir(sdk.Progreso == i, "tras " + i + " toques el progreso es " + sdk.Progreso);
+                    }
+                    Exigir(sdk.Publicadas.Count == 1, "no publicó la plantilla");
+
+                    // Terminado el alta, el lector sigue activo: la recepción y otra alta deben poder usarlo.
+                    sdk.Lector.IniciarVerificacion();
+                    tocar();
+                    tocar();
+                    Exigir(identificadas == 2, "la recepción leyó " + identificadas + " de 2 toques");
+                    sdk.Lector.IniciarEnrolamiento();
+                    Exigir(SpinWait.SpinUntil(() => activo != null, 5000), "el alta no volvió a pedir captura tras cancelar la recepción");
+                    for (int i = 1; i <= 4; i++) tocar();
+                    Exigir(sdk.Publicadas.Count == 2, "la segunda alta no publicó su plantilla");
+                    Exigir(avisos == 0, "avisó de lector ocupado");
+                });
+
                 Probar(resultados, "lector ocupado: tras detener o cerrar no se vuelve a llamar al SDK (#85)", () =>
                 {
                     foreach (Action<FingerprintManager> terminar in new Action<FingerprintManager>[] { m => m.Detener(), m => m.Dispose() })
@@ -1145,6 +1182,9 @@ namespace BiometricApp.Tests
             public static CaptureResult Cancelada() { return new CaptureResult(Constants.ResultCode.DP_SUCCESS, Constants.CaptureQuality.DP_QUALITY_CANCELED, 0, null); }
 
             public void Tocar() { Responder(Toque()); }
+
+            // Un toque en captura continua: no consume la petición.
+            public void Tocar(Reader lector) { ((Delegate)Evento.GetValue(lector)).DynamicInvoke(Toque()); }
 
             public void EntregarCancelacion() { Responder(Cancelada()); }
 
@@ -2117,7 +2157,7 @@ namespace BiometricApp.Tests
             foreach ($r in $huellasResultados) {
                 Assert-Check "Huellas (#81): $($r.Key)" ($null -eq $r.Value) $(if ($null -eq $r.Value) { "OK" } else { $r.Value })
             }
-            Assert-Check "Huellas (#81): se ejecutaron los 42 escenarios" ($huellasResultados.Count -eq 42) "$($huellasResultados.Count) escenarios"
+            Assert-Check "Huellas (#81): se ejecutaron los 43 escenarios" ($huellasResultados.Count -eq 43) "$($huellasResultados.Count) escenarios"
 
             # Clean up cache state
             $limpiarMethod.Invoke($null, @())

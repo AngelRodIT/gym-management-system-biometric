@@ -90,6 +90,11 @@ namespace BiometricApp
         // cerrados. Los que no llegaron a pedir ninguna no se guardan.
         private static readonly HashSet<Reader> _lectoresConCallback = new HashSet<Reader>();
 
+        // El SDK captura de forma continua: con un solo CaptureAsync avisa en cada toque hasta que se cancela o se cierra el lector. Tras
+        // entregar una lectura sigue activo, y volver a pedirla devuelve DP_DEVICE_BUSY sin que haya ningún otro programa usándolo.
+        // Apertura cuyo lector ya entregó una lectura y no se ha cancelado; 0 = ninguna (protegido por _peticion).
+        private int _aperturaContinua = 0;
+
         private const int MaxReintentosOcupado = 5;
         private int _reintentosOcupado = 0;
         private int _turnoOcupado = 0;
@@ -520,6 +525,8 @@ namespace BiometricApp
 
         private void CancelarEnLector()
         {
+            lock (_peticion) { _aperturaContinua = 0; }
+
             try
             {
                 if (SeamCancelarMuestra != null) SeamCancelarMuestra();
@@ -639,6 +646,12 @@ namespace BiometricApp
                 return;
             }
 
+            if (result == Constants.ResultCode.DP_DEVICE_BUSY)
+            {
+                // Es la captura continua de este mismo lector: el siguiente toque llegará a esta petición.
+                lock (_peticion) { if (_aperturaContinua == apertura) result = Constants.ResultCode.DP_SUCCESS; }
+            }
+
             // Si entretanto se cerró o se reabrió el lector, la respuesta ya no importa.
             if (!TerminarPeticion(apertura, numero, result == Constants.ResultCode.DP_SUCCESS)) return;
 
@@ -746,6 +759,12 @@ namespace BiometricApp
                     // La muestra es del intento que la pidió, no del que esté vigente al llegar.
                     // Si es de un lector ya cerrado, al cerrarlo se invalidó la decisión: no consume la petición vigente ni pide otra.
                     if (apertura != _apertura) return;
+                    if (captureResult != null)
+                    {
+                        _aperturaContinua = captureResult.ResultCode == Constants.ResultCode.DP_SUCCESS &&
+                            captureResult.Quality != Constants.CaptureQuality.DP_QUALITY_CANCELED ? apertura : 0;
+                    }
+
                     pendiente = EstaCapturando;
                     turno = _turnoSolicitado;
                     modoSolicitado = _modoSolicitado;
