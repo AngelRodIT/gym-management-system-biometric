@@ -529,7 +529,7 @@ try {
         ($fingerprintMgrText -match 'else\s+if\s*\(fmd\s*==\s*null\)\s*\{\s*NotificarCapturaDescartada\([^;]*turno,\s*modoSolicitado\);\s*IniciarCaptura\(\);') -and
         ($fingerprintMgrText -match 'CreateFmdFromFid\([^;]*;\s*return\s+resultado\.ResultCode\s*==\s*Constants\.ResultCode\.DP_SUCCESS\s*\?\s*resultado\.Data\s*:\s*null;') -and
         # Muestra de una petición anterior (tras repetir, detener o cambiar de modo): también avisa antes de volver a capturar.
-        ($fingerprintMgrText -match 'turno\s*!=\s*Turno\s*&&\s*!lectorPerdido\)\s*\{\s*DescartarMuestraAnterior\(') -and
+        ($fingerprintMgrText -match 'if\s*\(turno\s*!=\s*Turno\)\s*\{\s*DescartarMuestraAnterior\(') -and
         ($fingerprintMgrText -match 'if\s*\(turno\s*!=\s*Turno\)\s*\{[^{}]{0,200}DescartarMuestraAnterior\(turno,\s*modoSolicitado,\s*true\);\s*\}\s*else\s+if\s*\(fmd\s*==\s*null\)\s*\{[^{}]*\}\s*else\s+if\s*\(modoSolicitado\s*==\s*Modo\.Verificacion\)') -and
         ($fingerprintMgrText -match 'void\s+DescartarMuestraAnterior\([^)]*\)\s*\{\s*if\s*\(_modoActual\s*==\s*Modo\.Verificacion[^{]*\{\s*EmitirCapturaDescartada\([^;]*,\s*turno\);[\s\S]{0,60}IniciarCaptura\(\);') -and
         # Respuesta tardía de una petición abandonada: avisa si pudo ser un toque y no pide otra.
