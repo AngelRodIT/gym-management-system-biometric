@@ -902,13 +902,14 @@ try {
             (@($b | Where-Object { $_ -gt 127 }).Count -gt 0) -and -not ($b[0] -eq 0xEF -and $b[1] -eq 0xBB -and $b[2] -eq 0xBF)
         } | ForEach-Object { $_.Name })
         Assert-Check "Los .sql de esquema, migraciones y privilegios con acentos llevan BOM UTF-8 (sqlcmd.exe los lee bien) (#69)" ($sqlSinBom.Count -eq 0) "sin BOM: [$($sqlSinBom -join ', ')]"
-        Assert-Check "Paquete incluye esquema inicial y migraciones 001..012 en orden" (
+        Assert-Check "Paquete incluye esquema inicial y migraciones 001..013 en orden" (
             (Test-Path -LiteralPath (Join-Path $extractV1 "database\SistemaGimnasio.sql")) -and
             ($repoMigrations -contains "004_asistencia.sql") -and
             ($repoMigrations -contains "005_comprobantes.sql") -and
             ($repoMigrations -contains "010_referencias_cobro_con_sesion.sql") -and
             ($repoMigrations -contains "011_version_huellas.sql") -and
             ($repoMigrations -contains "012_importes_no_negativos.sql") -and
+            ($repoMigrations -contains "013_configuracion_limpieza.sql") -and
             ((@($manifestV1.migraciones) -join ",") -eq ($repoMigrations -join ","))
         ) (@($manifestV1.migraciones) -join ", ")
         $forbidden = @(Get-ChildItem -LiteralPath $extractV1 -Recurse -File -Force | Where-Object { $_.Extension -in @(".pdb", ".bak", ".mdf", ".ldf", ".user") })

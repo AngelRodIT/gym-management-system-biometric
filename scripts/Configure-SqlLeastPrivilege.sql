@@ -244,6 +244,16 @@ BEGIN TRY
         EXEC sp_executesql N'GRANT EXECUTE ON dbo.usp_Pago_ObtenerNombreOperador TO [rl_GymAppRuntime];';
     END;
 
+    -- Migración 013: plazo de limpieza y respaldo previo; ambos exigen el token de un administrador.
+    IF OBJECT_ID(N'dbo.usp_Configuracion_FijarMesesLimpieza', N'P') IS NOT NULL
+    BEGIN
+        EXEC sp_executesql N'GRANT EXECUTE ON dbo.usp_Configuracion_FijarMesesLimpieza TO [rl_GymAppRuntime];';
+    END;
+    IF OBJECT_ID(N'dbo.usp_Limpieza_Respaldar', N'P') IS NOT NULL
+    BEGIN
+        EXEC sp_executesql N'GRANT EXECUTE ON dbo.usp_Limpieza_Respaldar TO [rl_GymAppRuntime];';
+    END;
+
     -- dbo.Operadores: prohibida toda lectura directa (usuarios, roles, estados y credenciales) y toda escritura directa.
     -- Cuentas solo por procedimiento con token (migración 006). El primer administrador lo da de alta el DBA
     -- (scripts/Initialize-FirstAdmin.ps1).

@@ -636,3 +636,5 @@ Por último aplique [database/migrations/012_importes_no_negativos.sql](../datab
 ```powershell
 sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/012_importes_no_negativos.sql"
 ```
+
+Después aplique [database/migrations/013_configuracion_limpieza.sql](../database/migrations/013_configuracion_limpieza.sql): índices por fecha y procedimientos de la pantalla Configuración ([CONFIGURACION.md](CONFIGURACION.md)). No modifica datos.

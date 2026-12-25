@@ -58,6 +58,8 @@
     <Compile Include="NotificadorCambioMiembro.cs" />
     <Compile Include="Asistencia.cs" />
     <Compile Include="ActividadAcceso.cs" />
+    <Compile Include="LimpiezaSocios.cs" />
+    <Compile Include="ExportacionTrimestral.cs" />
     <Compile Include="Seguridad\RolOperador.cs" />
     <Compile Include="Seguridad\PermisoOperacion.cs" />
     <Compile Include="Seguridad\OperadorCuenta.cs" />

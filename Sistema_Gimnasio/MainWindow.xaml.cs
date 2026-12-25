@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Input;
 using System.Windows.Controls;
@@ -53,13 +54,13 @@ namespace Sistema_Gimnasio
             bool puedeVerReportes = Autorizacion.TienePermisoActual(PermisoOperacion.VerReportesIngresos);
             bool puedeGestionarPlanes = Autorizacion.TienePermisoActual(PermisoOperacion.VerCatalogoPlanes);
             bool puedeGestionarUsuarios = Autorizacion.TienePermisoActual(PermisoOperacion.GestionarOperadores);
-            bool puedeVerAuditoria = Autorizacion.TienePermisoActual(PermisoOperacion.VerAuditoria);
 
             InicioButton.Visibility = puedeVerReportes ? Visibility.Visible : Visibility.Collapsed;
             pagosButton.Visibility = puedeVerReportes ? Visibility.Visible : Visibility.Collapsed;
             membresiasButton.Visibility = puedeGestionarPlanes ? Visibility.Visible : Visibility.Collapsed;
             usuariosButton.Visibility = puedeGestionarUsuarios ? Visibility.Visible : Visibility.Collapsed;
-            auditoriaButton.Visibility = puedeVerAuditoria ? Visibility.Visible : Visibility.Collapsed;
+            configuracionButton.Visibility = Autorizacion.TienePermisoActual(PermisoOperacion.ConfigurarSistema) ? Visibility.Visible : Visibility.Collapsed;
+            ActualizarAvisoLimpieza();
             accesoButton.Visibility = Autorizacion.TienePermisoActual(PermisoOperacion.OperarAcceso) ? Visibility.Visible : Visibility.Collapsed;
             bloquearAccesoButton.Visibility = Autorizacion.TienePermisoActual(PermisoOperacion.OperarAcceso) ? Visibility.Visible : Visibility.Collapsed;
         }
@@ -535,12 +536,36 @@ namespace Sistema_Gimnasio
             });
         }
 
-        private void auditoriaButton_Click(object sender, RoutedEventArgs e)
+        private void configuracionButton_Click(object sender, RoutedEventArgs e)
         {
-            EjecutarConPermiso(PermisoOperacion.VerAuditoria, "Consultar auditoría de operaciones", () =>
+            EjecutarConPermiso(PermisoOperacion.ConfigurarSistema, "Abrir configuración", () =>
             {
-                AuditoriaWindow ventana = new AuditoriaWindow { Owner = this };
-                ventana.ShowDialog();
+                ConfiguracionView vista = new ConfiguracionView();
+                vista.LimpiezaCambiada += (s, args) => ActualizarAvisoLimpieza();
+                MostrarVista(configuracionButton, vista);
+            });
+        }
+
+        // «Configuración (3)»: aviso, sin interrumpir, de que hay socios vencidos por revisar. Se consulta en segundo plano al iniciar
+        // sesión; si falla, el menú queda sin número y la propia vista mostrará el error al abrirla.
+        private void ActualizarAvisoLimpieza()
+        {
+            txtConfiguracion.Text = "Configuración";
+            configuracionButton.ToolTip = "Configuración";
+            if (!Autorizacion.TienePermisoActual(PermisoOperacion.ConfigurarSistema)) return;
+
+            OperadorAutenticado operador = SesionOperador.Actual;
+            Task.Run(() => new LimpiezaSocios().ContarPropuestos()).ContinueWith(t =>
+            {
+                // Leer la excepción la marca como observada.
+                int total = t.Exception == null ? t.Result : 0;
+                if (total == 0 || Dispatcher.HasShutdownStarted) return;
+                Dispatcher.BeginInvoke((Action)(() =>
+                {
+                    if (SesionOperador.Actual == null || SesionOperador.Actual.Id != operador.Id) return;
+                    txtConfiguracion.Text = "Configuración (" + total + ")";
+                    configuracionButton.ToolTip = "Configuración · socios vencidos por revisar: " + total;
+                }));
             });
         }
 

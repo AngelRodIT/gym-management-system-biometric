@@ -185,6 +185,7 @@ public sealed class PruebaFicha : MarshalByRefObject
         DataGrid tabla = Campo<DataGrid>(vista, "membersDataGrid");
         Border ficha = Campo<Border>(vista, "fichaPanel");
         Button huella = Campo<Button>(vista, "btnHuellaFicha");
+        ProbarFiltroInicial(vista, tabla);
         Button pago = Campo<Button>(vista, "btnPagoFicha");
         ContextMenu menu = Campo<ContextMenu>(vista, "menuFicha");
 
@@ -294,6 +295,67 @@ public sealed class PruebaFicha : MarshalByRefObject
         RecorrerVistas(ventana);
     }
 
+    // Miembros abre en «Activos»; quien busca a un vencido debe enterarse de que existe.
+    private static void ProbarFiltroInicial(MiembrosView vista, DataGrid tabla)
+    {
+        Button fuera = Campo<Button>(vista, "btnFueraFiltro");
+        List<string> alAbrir = tabla.Items.Cast<DataRowView>().Select(f => (string)f["nombre"]).ToList();
+        Comprobar("Miembros abre en «Activos», sin vencidos ni socios sin membresía", Campo<RadioButton>(vista, "chipActivos").IsChecked == true && alAbrir.Contains("Sofía Ramírez")
+            && !alAbrir.Contains("Daniela Uribe") && !alAbrir.Contains("Irene Valdés") && fuera.Visibility == Visibility.Collapsed, string.Join(", ", alAbrir));
+
+        Campo<TextBox>(vista, "txtSearch").Text = "Daniela";
+        Bombear();
+        bool avisa = tabla.Items.Count == 0 && fuera.Visibility == Visibility.Visible;
+        string texto = Convert.ToString(fuera.Content);
+        fuera.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent, fuera));
+        Bombear();
+        Comprobar("Buscar a un vencido desde «Activos» avisa y lo muestra con un clic", avisa && tabla.Items.Count == 1 && fuera.Visibility == Visibility.Collapsed
+            && Campo<RadioButton>(vista, "chipTodos").IsChecked == true, texto);
+        Campo<TextBox>(vista, "txtSearch").Text = "";
+        Bombear();
+    }
+
+    private static void RecorrerConfiguracion(MainWindow ventana, ContentControl contenido)
+    {
+        using (SqlConnection conn = new SqlConnection(_cs))
+        using (SqlCommand cmd = new SqlCommand("INSERT INTO dbo.Miembros (nombre, estado, fechaRegistro, fechaInicio, fechaFin) VALUES (N'Vencida Antigua', N'Inactivo', '20200101', '20200101', '20200201'), (N'Vencido Conservado', N'Inactivo', '20200101', '20200101', '20200301');", conn))
+        {
+            conn.Open();
+            cmd.ExecuteNonQuery();
+        }
+
+        typeof(MainWindow).GetMethod("ActualizarAvisoLimpieza", Todo).Invoke(ventana, null);
+        TextBlock menu = Campo<TextBlock>(ventana, "txtConfiguracion");
+        Esperar(() => menu.Text != "Configuración");
+        Navegar(ventana, "configuracionButton_Click");
+        ConfiguracionView vista = (ConfiguracionView)contenido.Content;
+        CapturarVentana(ventana, "18-configuracion");
+        Comprobar("Configuración avisa en el menú de los socios por revisar y reúne limpieza, exportación y auditoría", menu.Text == "Configuración (2)" && Campo<ComboBox>(vista, "cmbMeses").Text == "12 meses"
+            && Campo<TextBlock>(vista, "txtPropuestos").Text.StartsWith("2 socios", StringComparison.Ordinal) && Campo<Button>(vista, "auditoriaButton").IsVisible, menu.Text + " / " + Campo<TextBlock>(vista, "txtPropuestos").Text);
+
+        LimpiezaWindow limpieza = new LimpiezaWindow { WindowStartupLocation = WindowStartupLocation.CenterScreen };
+        limpieza.Show();
+        Bombear();
+        DataGrid lista = Campo<DataGrid>(limpieza, "dgSocios");
+        object conservado = lista.Items.Cast<object>().Single(f => (string)f.GetType().GetProperty("Nombre").GetValue(f, null) == "Vencido Conservado");
+        conservado.GetType().GetProperty("Elegido").SetValue(conservado, false, null);
+        Bombear();
+        CapturarVentana(limpieza, "19-limpieza");
+        Button borrar = Campo<Button>(limpieza, "btnBorrar");
+        string boton = Convert.ToString(borrar.Content);
+        typeof(LimpiezaWindow).GetProperty("Confirmar", Todo).SetValue(limpieza, (Func<int, bool>)(n => false), null);
+        borrar.Dispatcher.Invoke(new Action(() => borrar.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent, borrar))));
+        Bombear();
+        long trasNegar = Escalar("SELECT COUNT_BIG(*) FROM dbo.Miembros WHERE nombre LIKE N'Vencid% %';");
+        typeof(LimpiezaWindow).GetProperty("Confirmar", Todo).SetValue(limpieza, (Func<int, bool>)(n => n == 1), null);
+        borrar.Dispatcher.Invoke(new Action(() => borrar.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent, borrar))));
+        Esperar(() => Campo<TextBlock>(limpieza, "txtEstado").Text.Contains("Respaldo:"));
+        string estado = Campo<TextBlock>(limpieza, "txtEstado").Text;
+        Comprobar("La limpieza no borra sin confirmar, y al confirmar borra solo a quien sigue marcado", boton == "Borrar a 1 socio" && trasNegar == 2 && estado.StartsWith("Se borró a 1 socio.", StringComparison.Ordinal)
+            && Escalar("SELECT COUNT_BIG(*) FROM dbo.Miembros WHERE nombre = N'Vencida Antigua';") == 0 && Escalar("SELECT COUNT_BIG(*) FROM dbo.Miembros WHERE nombre = N'Vencido Conservado';") == 1, boton + " / " + estado);
+        limpieza.Close();
+    }
+
     // ---------- Recorrido de vistas (diseño clásico) ----------
 
     private static void RecorrerVistas(MainWindow ventana)
@@ -307,13 +369,15 @@ public sealed class PruebaFicha : MarshalByRefObject
         Thread.Sleep(500);
         Bombear();
         CapturarVentana(ventana, "01-inicio");
-        ScrollViewer menuLateral = Ancestro<ScrollViewer>(Campo<Button>(ventana, "auditoriaButton"));
-        Button ultimoBoton = Campo<Button>(ventana, "auditoriaButton");
+        ScrollViewer menuLateral = Ancestro<ScrollViewer>(Campo<Button>(ventana, "usuariosButton"));
+        double pieUsuarios = Campo<Button>(ventana, "usuariosButton").TransformToAncestor(ventana).Transform(new Point(0, Campo<Button>(ventana, "usuariosButton").ActualHeight)).Y;
+        Button ultimoBoton = Campo<Button>(ventana, "configuracionButton");
         double margenMenu = ventana.ActualHeight - ultimoBoton.TransformToAncestor(ventana).Transform(new Point(0, ultimoBoton.ActualHeight)).Y;
         Comprobar("Inicio muestra los cinco importes, los pagos recientes y los próximos vencimientos; el menú lateral cabe entero, con margen abajo",
             new[] { "txtTotalPagado", "txtTotalPagadoDias", "txtTotalPagadoSemana", "txtTotalPagadoMes", "txtTotalEsperado" }.All(n => Campo<TextBlock>(inicio, n).Text.StartsWith("$", StringComparison.Ordinal))
-                && Campo<ItemsControl>(inicio, "icPagosRecientes").Items.Count > 0 && Campo<ItemsControl>(inicio, "icPorVencer").Items.Count > 0 && menuLateral.ScrollableHeight == 0 && Dentro(ultimoBoton, ventana) && margenMenu >= 12,
-            "recientes=" + Campo<ItemsControl>(inicio, "icPagosRecientes").Items.Count + ", por vencer=" + Campo<ItemsControl>(inicio, "icPorVencer").Items.Count + ", margen bajo «Auditoría»=" + N(margenMenu));
+                && Campo<ItemsControl>(inicio, "icPagosRecientes").Items.Count > 0 && Campo<ItemsControl>(inicio, "icPorVencer").Items.Count > 0 && menuLateral.ScrollableHeight == 0 && Dentro(ultimoBoton, ventana) && margenMenu >= 12 && margenMenu <= 40
+                && ultimoBoton.TransformToAncestor(ventana).Transform(new Point(0, 0)).Y >= pieUsuarios,
+            "recientes=" + Campo<ItemsControl>(inicio, "icPagosRecientes").Items.Count + ", por vencer=" + Campo<ItemsControl>(inicio, "icPorVencer").Items.Count + ", margen bajo «Configuración»=" + N(margenMenu));
         ProbarTecladoEInicio(ventana, contenido, inicio, menuLateral);
 
         Navegar(ventana, "miembrosButton_Click");
@@ -367,6 +431,7 @@ public sealed class PruebaFicha : MarshalByRefObject
         CapturarVentana(ventana, "08-menu-compacto");
         hamburguesa.IsChecked = true;
 
+        RecorrerConfiguracion(ventana, contenido);
         RecorrerAcceso();
         RecorrerCobro();
 
@@ -1330,7 +1395,7 @@ INSERT INTO dbo.Miembros (nombre, telefono, direccion, edad, estado, fechaRegist
 } finally {
     [System.Data.SqlClient.SqlConnection]::ClearAllPools()
     try {
-        Invoke-LotesSql $masterCs "IF DB_ID(N'$dbName') IS NOT NULL BEGIN ALTER DATABASE [$dbName] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$dbName]; END;"
+        Invoke-LotesSql $masterCs "IF DB_ID(N'$dbName') IS NOT NULL BEGIN ALTER DATABASE [$dbName] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$dbName]; END; DECLARE @b NVARCHAR(400); DECLARE c CURSOR LOCAL FOR SELECT f.physical_device_name FROM msdb.dbo.backupset b JOIN msdb.dbo.backupmediafamily f ON f.media_set_id = b.media_set_id WHERE b.database_name = N'$dbName'; OPEN c; FETCH NEXT FROM c INTO @b; WHILE @@FETCH_STATUS = 0 BEGIN EXEC master.sys.xp_delete_files @b; FETCH NEXT FROM c INTO @b; END;"
     } catch {
         Write-Host "[WARN] No se pudo eliminar la base temporal [$dbName]: $($_.Exception.Message)" -ForegroundColor Yellow
     }

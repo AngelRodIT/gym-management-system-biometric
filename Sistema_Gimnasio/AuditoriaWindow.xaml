@@ -37,6 +37,8 @@
                     <ComboBoxItem Content="COBRO"/>
                     <ComboBoxItem Content="PLAN"/>
                     <ComboBoxItem Content="ACCESO"/>
+                    <ComboBoxItem Content="SOCIO"/>
+                    <ComboBoxItem Content="CONFIGURACION"/>
                     <ComboBoxItem Content="OPERADOR"/>
                     <ComboBoxItem Content="SESION"/>
                     <ComboBoxItem Content="AUTORIZACION"/>

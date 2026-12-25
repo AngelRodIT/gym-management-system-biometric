@@ -328,6 +328,14 @@
       <SubType>Designer</SubType>
       <Generator>MSBuild:Compile</Generator>
     </Page>
+    <Page Include="ConfiguracionView.xaml">
+      <SubType>Designer</SubType>
+      <Generator>MSBuild:Compile</Generator>
+    </Page>
+    <Page Include="LimpiezaWindow.xaml">
+      <SubType>Designer</SubType>
+      <Generator>MSBuild:Compile</Generator>
+    </Page>
     <Page Include="AuditoriaWindow.xaml">
       <SubType>Designer</SubType>
       <Generator>MSBuild:Compile</Generator>
@@ -360,6 +368,12 @@
     </Compile>
     <Compile Include="UsuariosWindow.xaml.cs">
       <DependentUpon>UsuariosWindow.xaml</DependentUpon>
+    </Compile>
+    <Compile Include="ConfiguracionView.xaml.cs">
+      <DependentUpon>ConfiguracionView.xaml</DependentUpon>
+    </Compile>
+    <Compile Include="LimpiezaWindow.xaml.cs">
+      <DependentUpon>LimpiezaWindow.xaml</DependentUpon>
     </Compile>
     <Compile Include="AuditoriaWindow.xaml.cs">
       <DependentUpon>AuditoriaWindow.xaml</DependentUpon>

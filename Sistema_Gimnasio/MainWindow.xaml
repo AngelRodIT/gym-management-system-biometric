@@ -148,6 +148,16 @@
                             </Ellipse.Fill>
                         </Ellipse>
                     </Border>
+                    <!--Boton Configuracion (solo admin): fijo al pie del menu, fuera del desplazamiento-->
+                    <StackPanel DockPanel.Dock="Bottom" Margin="0,4,0,18">
+                        <Button x:Name="configuracionButton" ToolTip="Configuración" Style="{StaticResource menuButton}" Click="configuracionButton_Click">
+                            <StackPanel Orientation="Horizontal">
+                                <Icon:PackIconMaterial Kind="Cog" Style="{StaticResource menuButtonIcon}"/>
+                                <TextBlock x:Name="txtConfiguracion" Text="Configuración"
+                                           Visibility="{Binding IsChecked, ElementName=hamburguerMenu, Converter={StaticResource BoolToVis}}"/>
+                            </StackPanel>
+                        </Button>
+                    </StackPanel>
                 <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                 <DockPanel LastChildFill="False" Margin="0,0,0,8">
                     <DockPanel.Resources>
@@ -229,15 +239,6 @@
                             <StackPanel Orientation="Horizontal">
                                 <Icon:PackIconMaterial Kind="AccountMultiple" Style="{StaticResource menuButtonIcon}"/>
                                 <TextBlock Text="Usuarios"/>
-                            </StackPanel>
-                        </Button>
-                    </StackPanel>
-                    <!--Boton Auditoria (solo admin)-->
-                    <StackPanel DockPanel.Dock="Top">
-                        <Button x:Name="auditoriaButton" ToolTip="Auditoría" Style="{StaticResource menuButton}" Click="auditoriaButton_Click">
-                            <StackPanel Orientation="Horizontal">
-                                <Icon:PackIconMaterial Kind="FileDocument" Style="{StaticResource menuButtonIcon}"/>
-                                <TextBlock Text="Auditoría"/>
                             </StackPanel>
                         </Button>
                     </StackPanel>
