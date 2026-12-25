@@ -295,7 +295,7 @@ namespace Gym_System.Core
                     borrados = Borrar(conn, ids, antes, ultimoEvento, mesesConfirmados, operador, generacionSesion, resultado, excepcionesBloqueadas: false)
                         ?? Borrar(conn, ids, antes, ultimoEvento, mesesConfirmados, operador, generacionSesion, resultado, excepcionesBloqueadas: true);
                 }
-                catch (SqlException ex) when (EsInterbloqueo(ex))
+                catch (Exception ex) when (EsInterbloqueo(ex))
                 {
                     throw ErrorOtraOperacion(ex);
                 }
@@ -317,13 +317,19 @@ namespace Gym_System.Core
 
         // En una limpieza de miles de socios SQL Server puede bloquear la auditoría entera, y «Eliminar» o un cobro interbloquearse con ella.
         // Adelantar el bloqueo de excepciones lo evitaría con «Eliminar», pero detendría a recepción mientras se audita cada baja.
-        internal static bool EsInterbloqueo(SqlException ex)
+        /// <summary>También si el error de SQL Server llega envuelto en otra excepción.</summary>
+        internal static bool EsInterbloqueo(Exception ex)
         {
-            return ex.Number == 1205;
+            for (; ex != null; ex = ex.InnerException)
+            {
+                if (ex is SqlException sql && sql.Number == 1205) return true;
+            }
+
+            return false;
         }
 
         /// <summary>SQL Server canceló y revirtió la operación. No se reintenta sola: decide quien la pidió.</summary>
-        internal static InvalidOperationException ErrorOtraOperacion(SqlException ex)
+        internal static InvalidOperationException ErrorOtraOperacion(Exception ex)
         {
             return new InvalidOperationException("Hay otra operación en curso con los mismos datos. No se borró a nadie. Inténtalo de nuevo en un momento.", ex);
         }

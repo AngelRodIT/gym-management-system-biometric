@@ -339,7 +339,8 @@ public static class Prueba
             ProbarExcepcionSimultanea();
             ProbarLimpiezasSimultaneas(limpieza);
             ProbarReservaPerdida(limpieza);
-            foreach (bool enLimpieza in new[] { false, true }) ProbarInterbloqueo(enLimpieza);
+            ProbarInterbloqueo(false);
+            ProbarInterbloqueoEnvuelto(ProbarInterbloqueo(true));
 
             // Si el respaldo no puede hacerse, no se borra a nadie.
             Sql<int>("EXEC(N'ALTER PROCEDURE dbo.usp_Limpieza_Respaldar @TokenSesion VARBINARY(32), @Archivo NVARCHAR(400) = NULL OUTPUT AS THROW 50121, N''sin espacio'', 1;'); SELECT 1");
@@ -771,7 +772,7 @@ public static class Prueba
     }
 
     // Interbloqueo real: el borrado tiene al socio y espera las referencias; la otra operación las tiene y pide al socio.
-    private static void ProbarInterbloqueo(bool enLimpieza)
+    private static SqlException ProbarInterbloqueo(bool enLimpieza)
     {
         long socio = Vencido("Interbloqueo");
         using (var otro = new SqlConnection(_cs))
@@ -795,7 +796,28 @@ public static class Prueba
             Comprobar((enLimpieza ? "Limpieza" : "Eliminar") + ": si se interbloquea con otra operación, avisa sin borrar ni auditar nada, y al repetir borra", detenido && ajena == null && ex is InvalidOperationException &&
                 causa != null && causa.Number == 1205 && ex.Message.Contains("otra operación en curso") && ex.Message.Contains("Inténtalo de nuevo") && intacto && repetir == null && !Existe(socio) && Bajas(socio) == 1,
                 "detenido=" + detenido + ", intacto=" + intacto + ", " + (ex == null ? "sin error" : ex.Message));
+            return causa;
         }
+    }
+
+    // El mismo 1205 real, dentro de otras excepciones.
+    private static void ProbarInterbloqueoEnvuelto(SqlException causa)
+    {
+        Exception envuelta = new ApplicationException("exterior", new InvalidOperationException("intermedia", causa));
+        MethodInfo reconocer = typeof(LimpiezaSocios).GetMethod("EsInterbloqueo", Todo);
+        Func<Exception, bool> es = e => (bool)reconocer.Invoke(null, new object[] { e });
+        long socio = Vencido("Interbloqueo envuelto");
+        Exception ex = Error(() => Con<LimpiezaSocios>(2, () => { throw envuelta; }).Ejecutar(new[] { socio }, 3));
+        Comprobar("Un interbloqueo envuelto en otras excepciones también se reconoce, y la limpieza da el mismo aviso", causa != null && es(causa) && es(envuelta) &&
+            !es(new ApplicationException("otro", new InvalidOperationException("error"))) && ex is InvalidOperationException && ex.Message.Contains("otra operación en curso") &&
+            ex.InnerException == envuelta && Existe(socio) && Bajas(socio) == 0 && Sql<int>(Reservas) == 0, ex == null ? "sin error" : ex.Message);
+
+        // El aviso a la interfaz va después del COMMIT: si falla, no puede decir que no se borró a nadie.
+        Action previo = NotificadorCambioMiembro.OnMiembroModificado;
+        NotificadorCambioMiembro.OnMiembroModificado = () => { throw envuelta; };
+        try { ex = Error(() => new Miembro_Conexion(_cs).EliminarUsuario(socio)); }
+        finally { NotificadorCambioMiembro.OnMiembroModificado = previo; }
+        Comprobar("Eliminar: un fallo posterior al borrado no se presenta como un borrado cancelado", ex == envuelta && !Existe(socio) && Bajas(socio) == 1, ex == null ? "sin error" : ex.Message);
     }
 
     private static ExportacionTrimestral new_Exportacion() { return Con<ExportacionTrimestral>(0, null); }
@@ -1131,7 +1153,7 @@ INSERT INTO dbo.Asistencias (IdMiembro, Origen, NombreSocioHistorico) SELECT id,
         $partes = $linea -split "`t", 3
         if ($partes.Count -eq 3) { Assert-Check $partes[1] ($partes[0] -eq "PASS") $partes[2] }
     }
-    Assert-Check "Se ejecutaron todas las comprobaciones" ($passedChecks + $failedChecks -ge 89) "$($passedChecks + $failedChecks)"
+    Assert-Check "Se ejecutaron todas las comprobaciones" ($passedChecks + $failedChecks -ge 91) "$($passedChecks + $failedChecks)"
 } catch {
     Assert-Check "Prueba de configuración" $false $_.Exception.Message
 } finally {

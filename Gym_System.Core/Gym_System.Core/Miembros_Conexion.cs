@@ -2436,16 +2436,17 @@ namespace Gym_System.Core
 
                         Auditoria.RegistrarEnTransaccion(connection, transaccion, evento);
                         transaccion.Commit();
-
-                        NotificadorCambioMiembro.Notificar();
-                        return true;
                     }
                     catch (Exception ex)
                     {
                         try { transaccion.Rollback(); } catch { }
-                        if (ex is SqlException sql && LimpiezaSocios.EsInterbloqueo(sql)) throw LimpiezaSocios.ErrorOtraOperacion(sql);
+                        if (LimpiezaSocios.EsInterbloqueo(ex)) throw LimpiezaSocios.ErrorOtraOperacion(ex);
                         throw;
                     }
+
+                    // Fuera del try: el socio ya está borrado y un fallo al avisar no puede presentarse como «No se borró a nadie».
+                    NotificadorCambioMiembro.Notificar();
+                    return true;
                 }
             }
         }
