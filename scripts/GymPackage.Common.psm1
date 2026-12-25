@@ -1258,28 +1258,37 @@ function Invoke-GymLockedScript {
 
 # Tablas que no son datos del gimnasio: las rellenan los propios scripts (una fila fija cada una).
 $script:GymSeedTables = @("dbo.SecretosServidor", "dbo.VersionHuellas")
-# Además, las que cambian solo por tener la aplicación abierta. Lo que se hace en ella consta en dbo.AuditoriaOperaciones.
+# Las que cambian solo por tener la aplicación abierta. Lo que se hace en ella consta en dbo.AuditoriaOperaciones.
 $script:GymVolatileTables = @("dbo.SesionesOperador", "dbo.IntentosLoginFallidos")
 
 function Get-GymDatabaseSnapshotSql {
     <#
     .SYNOPSIS
-        T-SQL que deja en @foto el contenido de la base: «nivel=N|esquema.tabla=filas:última identidad;...» (#83).
+        T-SQL que deja en @foto el contenido de la base (#83):
+        «nivel=N;fork=G|esquema.tabla=filas:última identidad:huella;...»
     .DESCRIPTION
-        Se ejecuta dentro de la base. La última identidad delata altas aunque después se borraran. Si otra sesión tiene bloqueada
-        una tabla más de un minuto, falla: no se da por bueno lo que no se pudo leer.
+        Se ejecuta dentro de la base. La huella resume todas las columnas de todas las filas: suma de los SHA-256 de cada fila en
+        JSON, así que no depende del orden y una edición la cambia. La última identidad delata altas aunque después se borraran.
+        fork (recovery_fork_guid) cambia con cada RESTORE. Si otra sesión tiene bloqueada una tabla más de un minuto, o una tabla
+        no se puede resumir, falla: no se da por bueno lo que no se pudo leer.
     #>
     return @'
 SET NOCOUNT ON;
 SET LOCK_TIMEOUT 60000;
-DECLARE @foto NVARCHAR(MAX) = N'nivel=' + ISNULL((SELECT CAST(value AS NVARCHAR(20)) FROM sys.extended_properties WHERE class = 0 AND name = N'GymMigracionAplicada'), N'') + N'|';
+DECLARE @foto NVARCHAR(MAX) = N'nivel=' + ISNULL((SELECT CAST(value AS NVARCHAR(20)) FROM sys.extended_properties WHERE class = 0 AND name = N'GymMigracionAplicada'), N'')
+    + N';fork=' + ISNULL((SELECT CAST(recovery_fork_guid AS NVARCHAR(40)) FROM sys.database_recovery_status WHERE database_id = DB_ID()), N'') + N'|';
 DECLARE @fotoSql NVARCHAR(MAX) = N'';
-SELECT @fotoSql = @fotoSql + N'SET @f += N''' + REPLACE(s.name + N'.' + t.name, N'''', N'''''') + N'='' + CAST((SELECT COUNT_BIG(*) FROM '
-    + QUOTENAME(s.name) + N'.' + QUOTENAME(t.name) + N') AS NVARCHAR(20)) + N'':' + ISNULL(CONVERT(NVARCHAR(40), ic.last_value), N'') + N';''; '
+SELECT @fotoSql = @fotoSql + N'SELECT @f += N''' + REPLACE(s.name + N'.' + t.name, N'''', N'''''') + N'='' + CAST(COUNT_BIG(*) AS NVARCHAR(20)) + N'':'
+    + ISNULL(CONVERT(NVARCHAR(40), ic.last_value), N'') + N':'' + CONVERT(NVARCHAR(16), SUBSTRING(HASHBYTES(''SHA2_256'', CONCAT(SUM(x.a), N''|'', SUM(x.b))), 1, 8), 2) + N'';'' FROM (
+SELECT CAST(CAST(SUBSTRING(h.v, 1, 8) AS BIGINT) AS DECIMAL(38, 0)) AS a, CAST(CAST(SUBSTRING(h.v, 9, 8) AS BIGINT) AS DECIMAL(38, 0)) AS b
+FROM ' + QUOTENAME(s.name) + N'.' + QUOTENAME(t.name) + N' AS t CROSS APPLY (SELECT HASHBYTES(''SHA2_256'', (SELECT t.* FOR JSON PATH, INCLUDE_NULL_VALUES, WITHOUT_ARRAY_WRAPPER)) AS v) AS h) AS x;
+'
 FROM sys.tables AS t INNER JOIN sys.schemas AS s ON s.schema_id = t.schema_id
 LEFT JOIN sys.identity_columns AS ic ON ic.object_id = t.object_id
-WHERE t.is_ms_shipped = 0;
+WHERE t.is_ms_shipped = 0
+ORDER BY s.name, t.name;
 EXEC sys.sp_executesql @fotoSql, N'@f NVARCHAR(MAX) OUTPUT', @f = @foto OUTPUT;
+IF @foto IS NULL THROW 51022, N'No se pudo resumir el contenido de la base.', 1;
 '@
 }
 
@@ -1325,9 +1334,13 @@ function Get-GymDatabaseChanges {
     .SYNOPSIS
         Compara la base con la marca que dejó en ella una operación (#83). Devuelve los cambios encontrados; vacío si ninguno.
     .DESCRIPTION
-        Comprueba que la marca es de la operación, que el nivel de migraciones es el de la marca o el que deja la operación
-        (-Level) y que ninguna tabla que existía tiene altas o bajas. Las tablas nuevas las crean las migraciones. Con -NewDatabase
-        (base creada por la operación) no puede haber filas en ninguna tabla, salvo las que rellenan los scripts.
+        Comprueba que la marca es de la operación, que la base no se restauró después, que el nivel de migraciones es el de la marca
+        o el que deja la operación (-Level) y que ninguna tabla tiene altas, bajas ni filas modificadas. Las tablas nuevas las crean
+        las migraciones.
+          -RowsOnly     no compara el contenido de las filas: solo para una base que siguió cerrada a la aplicación mientras la propia
+                        operación la migraba (sus migraciones pueden modificar filas).
+          -NewDatabase  base creada por la operación: no puede haber filas en ninguna tabla, salvo las que rellenan los scripts.
+          -Photo        devuelve el contenido leído, para volver a compararlo más tarde.
     #>
     param(
         [Parameter(Mandatory = $true)]$Connection,
@@ -1335,7 +1348,9 @@ function Get-GymDatabaseChanges {
         [string]$Marker = "",
         [string]$Level = "",
         [ValidateSet("GymOperacionInstalador", "GymActualizacionInstalador")][string]$Property = "GymOperacionInstalador",
-        [switch]$NewDatabase
+        [switch]$NewDatabase,
+        [switch]$RowsOnly,
+        $Photo = $null # [ref]
     )
     $changes = New-Object System.Collections.Generic.List[string]
     $sql = (Get-GymDatabaseSnapshotSql) + @"
@@ -1349,7 +1364,9 @@ PRINT N'GYM_FOTO=' + @foto;
     $markLine = @($out | Where-Object { $_.StartsWith("GYM_MARCA=") }) | Select-Object -Last 1
     $photoLine = @($out | Where-Object { $_.StartsWith("GYM_FOTO=") }) | Select-Object -Last 1
     if ($null -eq $markLine -or $null -eq $photoLine) { throw "No se pudo leer el contenido de la base [$Database]." }
-    $now = ConvertFrom-GymDatabaseSnapshot $photoLine.Substring("GYM_FOTO=".Length)
+    $photoText = $photoLine.Substring("GYM_FOTO=".Length)
+    if ($null -ne $Photo) { $Photo.Value = $photoText }
+    $now = ConvertFrom-GymDatabaseSnapshot $photoText
     $markText = $markLine.Substring("GYM_MARCA=".Length)
     $before = $null
     if ([string]::IsNullOrWhiteSpace($Marker)) {
@@ -1358,6 +1375,9 @@ PRINT N'GYM_FOTO=' + @foto;
         $changes.Add("la base ya no lleva la marca de esta operación: otro puesto la actualizó o se restauró de otro respaldo")
     } else {
         $before = ConvertFrom-GymDatabaseSnapshot $markText.Substring($Marker.Length + 1)
+        # Un respaldo tomado después de marcar trae la marca de vuelta al restaurarse. La referencia de -Rollback no lo mira: las
+        # compensaciones del propio instalador también restauran, y si el contenido es el mismo no se pierde nada.
+        if ($Property -eq "GymOperacionInstalador" -and $before.Fork -and $now.Fork -and $before.Fork -ne $now.Fork) { $changes.Add("la base se restauró de un respaldo después de empezar esta operación") }
     }
     $expectedLevels = @($Level); if ($null -ne $before) { $expectedLevels += $before.Level }
     if (($null -ne $before -or $NewDatabase) -and $expectedLevels -notcontains $now.Level) {
@@ -1368,26 +1388,44 @@ PRINT N'GYM_FOTO=' + @foto;
             if ($script:GymSeedTables -notcontains $t -and $now.Tables[$t].Rows -ne "0") { $changes.Add("$t tiene $($now.Tables[$t].Rows) fila(s)") }
         }
     } elseif ($null -ne $before) {
-        foreach ($t in $before.Tables.Keys) {
-            if (($script:GymSeedTables + $script:GymVolatileTables) -contains $t) { continue }
-            $old = $before.Tables[$t]
-            if (-not $now.Tables.Contains($t)) { $changes.Add("falta la tabla $t"); continue }
-            $new = $now.Tables[$t]
-            if ($old.Rows -ne $new.Rows) { $changes.Add("$t pasó de $($old.Rows) a $($new.Rows) filas") }
-            elseif ($old.Last -ne $new.Last) { $changes.Add("$t tuvo altas que ya no están") }
-        }
+        foreach ($c in (Compare-GymDatabaseSnapshot -Before $before -Now $now -RowsOnly:$RowsOnly)) { $changes.Add($c) }
     }
     return ,$changes
 }
 
+function Compare-GymDatabaseSnapshot {
+    param([Parameter(Mandatory = $true)]$Before, [Parameter(Mandatory = $true)]$Now, [switch]$RowsOnly)
+    foreach ($t in $Before.Tables.Keys) {
+        if ($script:GymVolatileTables -contains $t) { continue }
+        $old = $Before.Tables[$t]
+        if (-not $Now.Tables.Contains($t)) { "falta la tabla $t"; continue }
+        $new = $Now.Tables[$t]
+        if ($old.Rows -ne $new.Rows) { "$t pasó de $($old.Rows) a $($new.Rows) filas" }
+        elseif ($old.Last -ne $new.Last) { "$t tuvo altas que ya no están" }
+        elseif (-not $RowsOnly -and $old.Hash -ne $new.Hash) { "$t tiene filas modificadas" }
+    }
+}
+
 function ConvertFrom-GymDatabaseSnapshot([string]$Text) {
-    $m = [regex]::Match($Text, '^nivel=([^|]*)\|(.*)$')
+    $m = [regex]::Match($Text, '^nivel=([^|;]*);fork=([^|]*)\|(.*)$')
     if (-not $m.Success) { throw "El resumen del contenido de la base no tiene el formato esperado." }
     $tables = [ordered]@{}
-    foreach ($e in [regex]::Matches($m.Groups[2].Value, '([^;]+)=(\d+):([^;]*);')) {
-        $tables[$e.Groups[1].Value] = [PSCustomObject]@{ Rows = $e.Groups[2].Value; Last = $e.Groups[3].Value }
+    foreach ($e in [regex]::Matches($m.Groups[3].Value, '([^;]+)=(\d+):([^:;]*):([0-9A-F]*);')) {
+        $tables[$e.Groups[1].Value] = [PSCustomObject]@{ Rows = $e.Groups[2].Value; Last = $e.Groups[3].Value; Hash = $e.Groups[4].Value }
     }
-    return [PSCustomObject]@{ Level = $m.Groups[1].Value; Tables = $tables }
+    return [PSCustomObject]@{ Level = $m.Groups[1].Value; Fork = $m.Groups[2].Value; Tables = $tables }
+}
+
+function Get-GymDatabaseSnapshotCode {
+    <#
+    .SYNOPSIS
+        Código corto del contenido de la base: identifica lo que se mostró al operador antes de confirmar una pérdida (#83).
+    #>
+    param([Parameter(Mandatory = $true)][string]$Photo)
+    $p = ConvertFrom-GymDatabaseSnapshot $Photo
+    $text = "nivel=" + $p.Level + "`n" + (@($p.Tables.Keys | Where-Object { $script:GymVolatileTables -notcontains $_ } | ForEach-Object { "$_=$($p.Tables[$_].Rows):$($p.Tables[$_].Last):$($p.Tables[$_].Hash)" }) -join "`n")
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { return ([BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($text))) -replace '-', '').Substring(0, 12) } finally { $sha.Dispose() }
 }
 
 function Get-GymLaterDatabaseActivity {
