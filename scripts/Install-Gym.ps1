@@ -39,9 +39,10 @@
                          -SkipRetention) antes de migrar.
     -Rollback:           exige registro de respaldo previo de la versión activa (salvo -SkipDatabase explícito) y que la cadena de
                          la app apunte a la instancia que se va a restaurar; verifica SHA-256 completo, RESTORE HEADERONLY/VERIFYONLY
-                         e identidad ANTES de actuar; toma respaldo de seguridad (-SkipRetention) y lo persiste antes de restaurar.
+                         e identidad ANTES de actuar; si la base cambió desde la actualización, se detiene y dice qué se perdería
+                         (continuar exige -ConfirmarPerdidaDatos); toma respaldo de seguridad (-SkipRetention) y lo persiste antes de restaurar.
     -RecoverOnly:        recupera una operación interrumpida. Con -SkipDatabase NO limpia una operación que afecte a SQL, salvo que
-                         una recuperación previa se detuviera porque otro puesto pudo cambiar la base: entonces la cierra sin tocarla.
+                         una recuperación previa se detuviera para no perder datos: entonces la cierra sin tocar la base.
     -DiagnoseOnly:       solo verificación inicial / diagnóstico del puesto instalado (informa ERROR si hay operación pendiente).
 
     Ganchos de prueba (solo para el ensayo automatizado test-paquete.ps1; no los defina en un puesto real):
@@ -84,6 +85,9 @@
     Ruta explícita a sqlcmd.exe.
 .PARAMETER Rollback
     Revierte la aplicación y la base a la versión previa conservada.
+.PARAMETER ConfirmarPerdidaDatos
+    Con -Rollback, acepta perder lo registrado desde la actualización (o que no se pueda comprobar). Ese estado queda solo en el
+    respaldo de seguridad que se toma antes de restaurar.
 .PARAMETER RecoverOnly
     Ejecuta únicamente la recuperación de una operación interrumpida pendiente (operacionEnCurso).
 .PARAMETER DiagnoseOnly
@@ -111,6 +115,7 @@ param(
     [switch]$SkipDatabase,
     [string]$SqlcmdPath = "",
     [switch]$Rollback,
+    [switch]$ConfirmarPerdidaDatos,
     [switch]$RecoverOnly,
     [switch]$DiagnoseOnly,
     [switch]$Force,
@@ -452,9 +457,20 @@ function Invoke-PreMigrationBackup([string]$Reason, $SqlInfo) {
     return $rec
 }
 
-function Restore-DatabaseFromBackup($Backup, [switch]$AllowNonOnlineTarget) {
+function Restore-DatabaseFromBackup($State, [string]$StatePath, $Backup, [switch]$AllowNonOnlineTarget) {
+    $op = $State.operacionEnCurso
     $sqlInfo = Get-GymSqlInstanceInfo -ServerInstance $ServerInstance -Database $script:DatabaseName
-    Assert-GymBackupMatchesTarget -Backup $Backup -SqlInfo $sqlInfo -ServerInstance $ServerInstance -DatabaseName $script:DatabaseName -AllowNonOnlineTarget:$AllowNonOnlineTarget
+    try {
+        Assert-GymBackupMatchesTarget -Backup $Backup -SqlInfo $sqlInfo -ServerInstance $ServerInstance -DatabaseName $script:DatabaseName -AllowNonOnlineTarget:$AllowNonOnlineTarget
+    } catch {
+        # Sin respaldo utilizable, la salida es conservar la base (o la que se restaure a mano).
+        if (Test-GymMigrationLock -Connection $script:MigrationLock -Database $script:DatabaseName) { $op["baseConservada"] = $true }
+        throw
+    }
+    Assert-DatabaseCanBeDiscarded -State $State -StatePath $StatePath
+    if ([string]::IsNullOrWhiteSpace([string]$op.marcaBase)) { $op["marcaBase"] = [Guid]::NewGuid().ToString("D") }
+    $op["restauracionIniciada"] = $true
+    Save-JsonFile -Path $StatePath -Object $State
     $file = [string]$Backup.archivo
     $sql = @'
 SET NOCOUNT ON;
@@ -481,7 +497,11 @@ BEGIN TRY
             ALTER DATABASE [SistemaGimnasio] SET OFFLINE WITH ROLLBACK IMMEDIATE;
         END
     END;
-    RESTORE DATABASE [SistemaGimnasio] FROM DISK = @Archivo WITH REPLACE, CHECKSUM, RECOVERY;
+    RESTORE DATABASE [SistemaGimnasio] FROM DISK = @Archivo WITH REPLACE, CHECKSUM, RECOVERY, RESTRICTED_USER;
+    -- La marca se escribe antes de abrir la base: lo que se registre después ya cuenta como cambio (#83).
+    -- (Con el nombre en una variable: literal, SQL Server intenta abrir la base al compilar y falla si estaba en RESTORING.)
+    DECLARE @enBase NVARCHAR(200) = N'[SistemaGimnasio].sys.sp_executesql';
+    EXEC @enBase N'$(MarcaSql)';
     ALTER DATABASE [SistemaGimnasio] SET MULTI_USER;
     IF CAST(DATABASEPROPERTYEX(N'SistemaGimnasio', 'Status') AS NVARCHAR(64)) <> N'ONLINE'
        OR CAST(DATABASEPROPERTYEX(N'SistemaGimnasio', 'UserAccess') AS NVARCHAR(64)) <> N'MULTI_USER'
@@ -496,7 +516,7 @@ BEGIN CATCH
     DECLARE @MultiUserErr NVARCHAR(2048) = NULL;
     IF DB_ID(N'SistemaGimnasio') IS NOT NULL
        AND CAST(DATABASEPROPERTYEX(N'SistemaGimnasio', 'Status') AS NVARCHAR(64)) = N'ONLINE'
-       AND CAST(DATABASEPROPERTYEX(N'SistemaGimnasio', 'UserAccess') AS NVARCHAR(64)) = N'SINGLE_USER'
+       AND CAST(DATABASEPROPERTYEX(N'SistemaGimnasio', 'UserAccess') AS NVARCHAR(64)) <> N'MULTI_USER'
     BEGIN
         BEGIN TRY
             ALTER DATABASE [SistemaGimnasio] SET MULTI_USER;
@@ -518,24 +538,64 @@ BEGIN CATCH
     THROW;
 END CATCH;
 '@
-    $lines = Invoke-GymLockedScript -Connection $script:MigrationLock -Query $sql -Variables @{ BackupFile = $file } -Description "Restauración de [$($script:DatabaseName)]"
+    $lines = Invoke-GymLockedScript -Connection $script:MigrationLock -Query $sql -Variables @{ BackupFile = $file; MarcaSql = (Get-GymDatabaseMarkSql -Marker $op.marcaBase).Replace("'", "''") } -Description "Restauración de [$($script:DatabaseName)]"
     if (-not ($lines | Where-Object { $_ -match '^\s*RESTORE_DONE=OK\s*$' })) { throw "La restauración no confirmó RESTORE_DONE=OK." }
+    $op["accesoRestringido"] = $false
     Write-Host "  [OK] Base [$($script:DatabaseName)] restaurada (ONLINE/MULTI_USER) desde $file" -ForegroundColor Green
 }
 
-function Assert-NoLaterDatabaseActivity($Op, [string]$FamilyGuid = "") {
-    # #83: compensar solo es seguro si nadie cambió la base después. Requiere el bloqueo de migración ya tomado.
-    $backup = $Op.respaldoRecuperacion
-    $motivo = if (-not [string]::IsNullOrWhiteSpace($FamilyGuid)) {
-        Get-GymLaterDatabaseActivity -Connection $script:MigrationLock -Database $script:DatabaseName -FamilyGuid $FamilyGuid
-    } else {
+function Get-DiscardBlocker($Op, [string]$FamilyGuid) {
+    # Motivo para no restaurar ni eliminar la base, o "" si consta que nadie la cambió desde que la operación la marcó (#83).
+    # Ante cualquier error de lectura (permisos, base no disponible) no se puede comprobar, y eso también es un motivo.
+    $isNew = [bool]$Op.baseNueva
+    try {
+        $info = Get-GymSqlInstanceInfo -ServerInstance $ServerInstance -Database $script:DatabaseName
+        if ($info.DatabaseExists -and -not ($info.DatabaseStatus -eq "RESTORING" -and [bool]$Op.restauracionIniciada)) {
+            if ($info.DatabaseStatus -ne "ONLINE") { return "no se puede comprobar si otro puesto la cambió: está en estado '$($info.DatabaseStatus)'" }
+            $changes = Get-GymDatabaseChanges -Connection $script:MigrationLock -Database $script:DatabaseName -Marker ([string]$Op.marcaBase) -Level ([string]$Op.nivelDestino) -NewDatabase:$isNew
+            if ($changes.Count -gt 0) { return ($changes -join "; ") }
+        }
+        # Al revertir, el respaldo de seguridad acaba de tomarse y la marca basta; el historial solo cuenta al compensar.
+        if ([string]$Op.tipo -eq "reversion" -and -not [bool]$Op.restauracionIniciada) { return "" }
+        if ($isNew) {
+            return (Get-GymLaterDatabaseActivity -Connection $script:MigrationLock -Database $script:DatabaseName -FamilyGuid $FamilyGuid)
+        }
         $own = @(); if ($null -ne $Op.respaldoObjetivo) { $own += [string]$Op.respaldoObjetivo.backupSetGuid }
-        Get-GymLaterDatabaseActivity -Connection $script:MigrationLock -Database $script:DatabaseName -BackupSetGuid ([string]$backup.backupSetGuid) -OwnBackupSetGuid $own
+        return (Get-GymLaterDatabaseActivity -Connection $script:MigrationLock -Database $script:DatabaseName -BackupSetGuid ([string]$Op.respaldoRecuperacion.backupSetGuid) -OwnBackupSetGuid $own)
+    } catch {
+        if (-not (Test-GymMigrationLock -Connection $script:MigrationLock -Database $script:DatabaseName)) { throw }
+        return "no se puede comprobar si otro puesto la cambió: $($_.Exception.Message)"
     }
-    if ([string]::IsNullOrWhiteSpace($motivo)) { return }
-    $Op["baseConservada"] = $true # permite cerrar la operación con -RecoverOnly -SkipDatabase
-    $volver = if ($null -ne $backup) { "restaure a mano '$($backup.archivo)'" } else { "elimine la base a mano" }
-    throw "$motivo. Otro puesto pudo actualizarla y tener cobros nuevos: la base [$($script:DatabaseName)] no se restaura ni se elimina. Compruebe qué versión usan los demás puestos. Para conservar la base como está (lo habitual), cierre esta operación con Install-Gym.ps1 -RecoverOnly -SkipDatabase y después instale en este puesto un paquete igual o más reciente que el de los demás. Solo si hay que volver atrás, cierre la aplicación en todos los puestos y $volver antes de ese cierre"
+}
+
+function Set-DatabaseAccess($State, [string]$StatePath, [ValidateSet("RESTRICTED_USER", "MULTI_USER")][string]$Access) {
+    # RESTRICTED_USER deja fuera a la aplicación (rl_GymAppRuntime) entre la comprobación y el RESTORE o DROP. El journal lo anota
+    # antes, para que un corte no deje la base cerrada sin que conste.
+    $op = $State.operacionEnCurso
+    if ($Access -eq "RESTRICTED_USER") { $op["accesoRestringido"] = $true; Save-JsonFile -Path $StatePath -Object $State }
+    $db = $script:DatabaseName
+    $sql = "IF CAST(DATABASEPROPERTYEX(N'$db', 'Status') AS NVARCHAR(64)) = N'ONLINE' AND CAST(DATABASEPROPERTYEX(N'$db', 'UserAccess') AS NVARCHAR(64)) <> N'$Access' ALTER DATABASE [$db] SET $Access WITH ROLLBACK IMMEDIATE;"
+    [void](Invoke-GymLockedScript -Connection $script:MigrationLock -Query $sql -Description "Acceso $Access a la base [$db]")
+    if ($Access -eq "MULTI_USER") { $op["accesoRestringido"] = $false; Save-JsonFile -Path $StatePath -Object $State }
+}
+
+function Assert-DatabaseCanBeDiscarded($State, [string]$StatePath, [string]$FamilyGuid = "") {
+    # #83: antes de restaurar encima o eliminar. Se comprueba dos veces: la primera sin molestar a nadie; la segunda, con la base ya
+    # cerrada a la aplicación, cubre lo registrado entretanto. Si pasa, la base queda en RESTRICTED_USER para quien la descarta.
+    $op = $State.operacionEnCurso
+    $motivo = Get-DiscardBlocker -Op $op -FamilyGuid $FamilyGuid
+    if ([string]::IsNullOrWhiteSpace($motivo)) {
+        Set-DatabaseAccess -State $State -StatePath $StatePath -Access "RESTRICTED_USER"
+        $motivo = Get-DiscardBlocker -Op $op -FamilyGuid $FamilyGuid
+        if ([string]::IsNullOrWhiteSpace($motivo)) { return }
+    }
+    if ([bool]$op.accesoRestringido -or [bool]$op.restauracionIniciada) { Set-DatabaseAccess -State $State -StatePath $StatePath -Access "MULTI_USER" }
+    if ([string]$op.tipo -eq "reversion" -and -not [bool]$op.restauracionIniciada) {
+        throw "La base [$($script:DatabaseName)] no se restaura, para no perder datos registrados después del respaldo de seguridad: $motivo. La base no se modificó. Cierre la aplicación en todos los puestos y repita la reversión"
+    }
+    $op["baseConservada"] = $true # permite cerrar la operación con -RecoverOnly -SkipDatabase
+    $volver = if ($null -ne $op.respaldoRecuperacion) { "restaure a mano '$($op.respaldoRecuperacion.archivo)'" } else { "elimine la base a mano" }
+    throw "La base [$($script:DatabaseName)] no se restaura ni se elimina, para no perder datos: $motivo. Compruebe qué versión usan los demás puestos. Para conservar la base como está (lo habitual), cierre esta operación con Install-Gym.ps1 -RecoverOnly -SkipDatabase y después instale en este puesto un paquete igual o más reciente que el de los demás. Solo si hay que volver atrás, cierre la aplicación en todos los puestos, respalde la base y $volver antes de ese cierre"
 }
 
 function Assert-AppConnectionMatchesTarget([string]$AppDir, $SqlInfo, [string]$Operation, [switch]$AllowMissingDatabase) {
@@ -660,6 +720,11 @@ function Enter-MigrationLock {
 function Exit-MigrationLock {
     if ($null -ne $script:MigrationLock) { try { $script:MigrationLock.Dispose() } catch { Write-Warning "No se pudo cerrar el bloqueo de migración: $($_.Exception.Message)" } }
     $script:MigrationLock = $null
+}
+
+function Set-OperationMark($Op) {
+    # Antes del respaldo de la operación: así cuenta como cambio cualquier cosa registrada desde ese respaldo.
+    [void](Invoke-GymLockedScript -Connection $script:MigrationLock -Database $script:DatabaseName -Query (Get-GymDatabaseMarkSql -Marker $Op.marcaBase) -Description "Marca de la operación en la base")
 }
 
 function Assert-MigrationLockHeld {
@@ -792,6 +857,8 @@ function Get-OperationSqlPhase($Op) {
 }
 
 function Test-OperationTouchedSql($Op) {
+    # Una reversión solo cambia la base con su RESTORE, que se anota justo antes de lanzarlo (journals con marca, #83).
+    if ([string]$Op.tipo -eq "reversion" -and $Op.Contains("marcaBase")) { return [bool]$Op.restauracionIniciada }
     # 'nueva' y 'preparado' se persisten ANTES de cualquier cambio en SQL (el respaldo previo es COPY de lectura):
     # si la operación no pasó de ahí, la base no se modificó y NO debe restaurarse (perdería cobros registrados después).
     if (-not [bool]$Op.afectaSql) { return $false }
@@ -825,10 +892,11 @@ FROM sys.databases d LEFT JOIN sys.database_recovery_status rs ON rs.database_id
     return [PSCustomObject]@{ Exists = $true; Marker = $parts[0]; FamilyGuid = $parts[1]; DatabaseGuid = $parts[2]; CreateDate = $parts[3] }
 }
 
-function Remove-OperationCreatedDatabase($Op) {
+function Remove-OperationCreatedDatabase($State, [string]$StatePath) {
     # Compensación de una instalación nueva con -InitializeDatabase: elimina SOLO la base creada por esta operación, que se
     # reconoce por su MARCADOR (propiedad extendida GymInstalacionOperacion = GUID del journal) y su identidad registrada.
     # Una base sin ese marcador nunca se borra.
+    $Op = $State.operacionEnCurso
     $db = $script:DatabaseName
     if (-not $Op.Contains("creacionBase")) {
         $info = Get-GymSqlInstanceInfo -ServerInstance $ServerInstance -Database $db
@@ -875,10 +943,7 @@ function Remove-OperationCreatedDatabase($Op) {
         }
     }
     # La temporal tiene un nombre único de esta operación; la definitiva pudo actualizarla y usarla otro puesto (#83).
-    if ($target -eq $db) {
-        if ([string]::IsNullOrWhiteSpace($targetProbe.FamilyGuid)) { throw "No se pudo leer la identidad (family_guid) de la base [$db]; no se elimina. Repita con -RecoverOnly." }
-        Assert-NoLaterDatabaseActivity -Op $Op -FamilyGuid $targetProbe.FamilyGuid
-    }
+    if ($target -eq $db) { Assert-DatabaseCanBeDiscarded -State $State -StatePath $StatePath -FamilyGuid $targetProbe.FamilyGuid }
     $tq = $target.Replace("]", "]]")
     $tl = $target.Replace("'", "''")
     $dropSql = @"
@@ -1091,16 +1156,16 @@ function Undo-Operation($State, [string]$StatePath, [string]$InstallRootPath, [s
         }
         if ([bool]$op.afectaSql) {
             if (-not (Test-OperationTouchedSql $op)) {
+                if ([bool]$op.accesoRestringido) { Enter-MigrationLock; Set-DatabaseAccess -State $State -StatePath $StatePath -Access "MULTI_USER" }
                 Write-Host "  La operación no pasó de la fase '$(Get-OperationSqlPhase $op)': la base [$($script:DatabaseName)] no se modificó y NO se restaura (se conservan los cambios posteriores, p. ej. cobros de otros puestos)." -ForegroundColor Yellow
             } elseif ($SkipDatabase) {
                 Write-Host "  La base [$($script:DatabaseName)] se conserva como está (-SkipDatabase): no se restaura ni se elimina." -ForegroundColor Yellow
             } elseif ($null -ne $op.respaldoRecuperacion) {
                 Enter-MigrationLock
-                Assert-NoLaterDatabaseActivity -Op $op
-                Write-Host "  Restaurando la base [$($script:DatabaseName)] desde el respaldo registrado ($($op.respaldoRecuperacion.archivo))..." -ForegroundColor Yellow
-                Restore-DatabaseFromBackup -Backup $op.respaldoRecuperacion -AllowNonOnlineTarget
+                Write-Host "  Compensando la base [$($script:DatabaseName)] con el respaldo registrado ($($op.respaldoRecuperacion.archivo))..." -ForegroundColor Yellow
+                Restore-DatabaseFromBackup -State $State -StatePath $StatePath -Backup $op.respaldoRecuperacion -AllowNonOnlineTarget
             } elseif ([bool]$op.baseNueva) {
-                Remove-OperationCreatedDatabase -Op $op
+                Remove-OperationCreatedDatabase -State $State -StatePath $StatePath
             }
         }
     } catch {
@@ -1113,7 +1178,9 @@ function Undo-Operation($State, [string]$StatePath, [string]$InstallRootPath, [s
         $failEntry["detalle"] = $detail
         $op["historialFases"] = @($op["historialFases"]) + @($failEntry)
         Save-JsonFile -Path $StatePath -Object $State
-        $next = if ([bool]$op.baseConservada) { "" } else { "; corrija la causa y ejecute Install-Gym.ps1 -RecoverOnly" }
+        $next = if ($detail -match '-RecoverOnly -SkipDatabase') { "" }
+            elseif ([bool]$op.baseConservada) { "; corrija la causa y ejecute Install-Gym.ps1 -RecoverOnly o, para conservar la base como está, -RecoverOnly -SkipDatabase" }
+            else { "; corrija la causa y ejecute Install-Gym.ps1 -RecoverOnly" }
         throw "Compensación incompleta: $detail. La operación pendiente se conserva en estado\instalacion.json (fase 'compensacion_incompleta')$next."
     }
     $State["limpiezaPendiente"] = @(@($State.limpiezaPendiente) + @($op.limpiezaTrasDeshacer) | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | ForEach-Object { [string]$_ })
@@ -1134,11 +1201,11 @@ function Invoke-PendingOperationRecovery($State, [string]$StatePath, [string]$In
         throw "La operación pendiente tiene un formato de journal no soportado ($($op.formatoOperacion)); recupérela manualmente."
     }
     # Solo se admite para cerrar una operación cuya base ya se decidió no restaurar ni eliminar (#83).
-    $keepDatabase = $RecoverOnly -and $SkipDatabase -and [bool]$op.baseConservada
-    if ([bool]$op.afectaSql -and $SkipDatabase -and -not $keepDatabase -and (Test-OperationTouchedSql $op)) {
+    $keepDatabase = $RecoverOnly -and $SkipDatabase -and [bool]$op.baseConservada -and -not [bool]$op.accesoRestringido
+    if ([bool]$op.afectaSql -and $SkipDatabase -and -not $keepDatabase -and ([bool]$op.accesoRestringido -or (Test-OperationTouchedSql $op))) {
         throw "La operación pendiente ($($op.tipo), fase '$($op.fase)') afecta a la base [$($script:DatabaseName)]; con -SkipDatabase no se puede recuperar sin desalinear aplicación y base. Se conserva en estado\instalacion.json: ejecute -RecoverOnly sin -SkipDatabase."
     }
-    if ([bool]$op.afectaSql -and -not $keepDatabase -and (Test-OperationTouchedSql $op)) {
+    if ([bool]$op.afectaSql -and -not $keepDatabase -and ([bool]$op.accesoRestringido -or (Test-OperationTouchedSql $op))) {
         # La compensación o confirmación solo es válida contra la MISMA instancia en la que se ejecutó la operación:
         # contra otra instancia, «la base no existe» o «identidad distinta» no dicen nada de la base real.
         $curInfo = Get-GymSqlInstanceInfo -ServerInstance $ServerInstance -Database $script:DatabaseName
@@ -1192,6 +1259,11 @@ function New-Operation([string]$Tipo, [string]$FromVersion, [string]$ToVersion, 
     $op["serverName"] = $(if ($null -ne $SqlInfo) { [string]$SqlInfo.ServerName } else { "" })
     $op["databaseName"] = $script:DatabaseName
     $op["respaldoRecuperacion"] = $null
+    # #83: marca que la operación deja en la base y última migración que aplica; con ellas se sabe si alguien la cambió después.
+    $op["marcaBase"] = [Guid]::NewGuid().ToString("D")
+    $op["nivelDestino"] = ""
+    $op["restauracionIniciada"] = $false
+    $op["accesoRestringido"] = $false
     $op["manifiestoOrigen"] = ""
     $op["manifiestoDestino"] = ""
     $op["pasos"] = @()
@@ -1401,6 +1473,20 @@ function Invoke-GymInstallMain {
             # Existencia, SHA-256 completo, identidad RESTORE HEADERONLY, VERIFYONLY WITH CHECKSUM ANTES del respaldo de seguridad
             Assert-GymBackupMatchesTarget -Backup $backup -SqlInfo $sqlInfo -ServerInstance $ServerInstance -DatabaseName $script:DatabaseName
             Write-Host "  [OK] Respaldo previo verificado (existencia, SHA-256 completo, RESTORE HEADERONLY/VERIFYONLY e identidad de instancia/base)." -ForegroundColor Green
+            # #83: revertir descarta todo lo posterior a la actualización; nunca sin decirlo y sin una confirmación explícita.
+            try {
+                $changes = Get-GymDatabaseChanges -Connection $script:MigrationLock -Database $script:DatabaseName -Marker ([string]$backup.marca) -Level ([string]$backup.nivelDestino) -Property "GymActualizacionInstalador"
+            } catch {
+                Assert-MigrationLockHeld
+                $changes = @("no se puede comprobar qué cambió: $($_.Exception.Message)")
+            }
+            if ($changes.Count -gt 0) {
+                $lost = $changes -join "; "
+                if (-not $ConfirmarPerdidaDatos) {
+                    throw "La base [$($script:DatabaseName)] cambió, o pudo cambiar, desde la actualización a $fromVersion, y revertir a $toVersion descartaría esos cambios: $lost. Reversión cancelada sin cambios. Para conservarlos, siga con $fromVersion o instale una versión corregida. Para revertir y perderlos, cierre la aplicación en todos los puestos y repita con -ConfirmarPerdidaDatos: solo quedarán en el respaldo de seguridad que se toma antes de restaurar."
+                }
+                Write-Warning "Se descartan cambios posteriores a la actualización (-ConfirmarPerdidaDatos): $lost. Quedan solo en el respaldo de seguridad."
+            }
         }
 
         # 2. Preparar app.restaurando con connectionStrings vigentes ANTES de tocar la base
@@ -1435,6 +1521,7 @@ function Invoke-GymInstallMain {
             $op["limpiezaTrasConfirmar"] = @($revertedDir, $previousDir, $opDir)
             $op["limpiezaTrasDeshacer"] = @($stagingRestoreDir, $opDir)
             if (-not $SkipDatabase) {
+                Set-OperationMark -Op $op
                 $safety = Invoke-PreMigrationBackup -Reason "revertir de $fromVersion a $toVersion (respaldo de seguridad del estado actual)" -SqlInfo $sqlInfo
                 $op["respaldoRecuperacion"] = $safety
                 $op["respaldoObjetivo"] = $backup
@@ -1457,7 +1544,7 @@ function Invoke-GymInstallMain {
         if (-not $SkipDatabase) {
             try {
                 Save-OperationPhase -State $state -StatePath $statePath -Phase "restaurando_base"
-                Restore-DatabaseFromBackup -Backup $backup
+                Restore-DatabaseFromBackup -State $state -StatePath $statePath -Backup $backup
                 Save-OperationPhase -State $state -StatePath $statePath -Phase "base_restaurada"
             } catch {
                 $restoreErr = $_.Exception.Message
@@ -1681,10 +1768,14 @@ function Invoke-GymInstallMain {
             $op["limpiezaTrasDeshacer"] = @($newAppDir, $opDir)
 
             if (-not $SkipDatabase) {
+                $op["nivelDestino"] = [string](Get-GymPackageMigrationNumber -MigrationsDirectory (Join-Path $packageRoot "database\migrations"))
                 if ($sqlInfo.DatabaseExists) {
+                    Set-OperationMark -Op $op
                     $preBackup = Invoke-PreMigrationBackup -Reason "migrar a $newVersion" -SqlInfo $sqlInfo
                     $preBackup["paraVersion"] = $newVersion
                     $preBackup["desdeVersion"] = $fromVersion
+                    $preBackup["marca"] = [string]$op.marcaBase
+                    $preBackup["nivelDestino"] = [string]$op.nivelDestino
                     $op["respaldoRecuperacion"] = $preBackup
                     $final["cambiarRespaldoPrevio"] = $true
                     $final["respaldoPrevioMigracion"] = $preBackup
@@ -1737,6 +1828,7 @@ function Invoke-GymInstallMain {
 SET NOCOUNT ON;
 CREATE DATABASE $createDbTarget;
 EXEC [$tmpName].sys.sp_addextendedproperty @name = N'GymInstalacionOperacion', @value = N'$markerGuid';
+EXEC [$tmpName].sys.sp_addextendedproperty @name = N'GymOperacionInstalador', @value = N'$($op.marcaBase)|nivel=|';
 DECLARE @id INT = DB_ID(N'$tmpName');
 DECLARE @fg NVARCHAR(64), @dg NVARCHAR(64), @cd DATETIME;
 SELECT @fg = LOWER(CAST(rs.family_guid AS NVARCHAR(64))), @dg = LOWER(CAST(rs.database_guid AS NVARCHAR(64))), @cd = d.create_date
@@ -1794,6 +1886,7 @@ PRINT N'GYM_RENAMED_DB=' + CONVERT(NVARCHAR(30), @cd, 126);
                     [void](Invoke-GymLockedScript -Connection $script:MigrationLock -Database $script:DatabaseName -InputFile (Join-Path $packageRoot "scripts\Configure-SqlLeastPrivilege.sql") -Variables @{ AppSqlUser = $AppSqlUser } -Description "Configure-SqlLeastPrivilege.sql")
                     Write-Host "  [OK] rl_GymAppRuntime configurado para [$AppSqlUser]" -ForegroundColor Green
                 }
+                Set-GymDatabaseUpdateMark -Connection $script:MigrationLock -Database $script:DatabaseName
                 Save-OperationPhase -State $state -StatePath $statePath -Phase "base_migrada"
             } catch {
                 $failure = $_.Exception.Message

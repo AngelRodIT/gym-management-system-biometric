@@ -1212,7 +1212,7 @@ function Invoke-GymLockedScript {
     if ([string]::IsNullOrWhiteSpace($text)) { throw "Invoke-GymLockedScript requiere -InputFile o -Query con contenido." }
     foreach ($k in $Variables.Keys) { $text = $text.Replace('$(' + $k + ')', [string]$Variables[$k]) }
     # Cada script empieza con las opciones de una sesión nueva: las que fija el anterior no deben heredarse.
-    $batches = @("SET XACT_ABORT OFF; SET NOCOUNT OFF;") + [regex]::Split($text, '(?im)^[ \t]*GO[ \t]*\r?$')
+    $batches = @("SET XACT_ABORT OFF; SET NOCOUNT OFF; SET LOCK_TIMEOUT -1;") + [regex]::Split($text, '(?im)^[ \t]*GO[ \t]*\r?$')
     $lines = New-Object System.Collections.Generic.List[string]
     $handler = [System.Data.SqlClient.SqlInfoMessageEventHandler]({
         param($EventSource, $EventData)
@@ -1256,6 +1256,140 @@ function Invoke-GymLockedScript {
     return ,$lines
 }
 
+# Tablas que no son datos del gimnasio: las rellenan los propios scripts (una fila fija cada una).
+$script:GymSeedTables = @("dbo.SecretosServidor", "dbo.VersionHuellas")
+# Además, las que cambian solo por tener la aplicación abierta. Lo que se hace en ella consta en dbo.AuditoriaOperaciones.
+$script:GymVolatileTables = @("dbo.SesionesOperador", "dbo.IntentosLoginFallidos")
+
+function Get-GymDatabaseSnapshotSql {
+    <#
+    .SYNOPSIS
+        T-SQL que deja en @foto el contenido de la base: «nivel=N|esquema.tabla=filas:última identidad;...» (#83).
+    .DESCRIPTION
+        Se ejecuta dentro de la base. La última identidad delata altas aunque después se borraran. Si otra sesión tiene bloqueada
+        una tabla más de un minuto, falla: no se da por bueno lo que no se pudo leer.
+    #>
+    return @'
+SET NOCOUNT ON;
+SET LOCK_TIMEOUT 60000;
+DECLARE @foto NVARCHAR(MAX) = N'nivel=' + ISNULL((SELECT CAST(value AS NVARCHAR(20)) FROM sys.extended_properties WHERE class = 0 AND name = N'GymMigracionAplicada'), N'') + N'|';
+DECLARE @fotoSql NVARCHAR(MAX) = N'';
+SELECT @fotoSql = @fotoSql + N'SET @f += N''' + REPLACE(s.name + N'.' + t.name, N'''', N'''''') + N'='' + CAST((SELECT COUNT_BIG(*) FROM '
+    + QUOTENAME(s.name) + N'.' + QUOTENAME(t.name) + N') AS NVARCHAR(20)) + N'':' + ISNULL(CONVERT(NVARCHAR(40), ic.last_value), N'') + N';''; '
+FROM sys.tables AS t INNER JOIN sys.schemas AS s ON s.schema_id = t.schema_id
+LEFT JOIN sys.identity_columns AS ic ON ic.object_id = t.object_id
+WHERE t.is_ms_shipped = 0;
+EXEC sys.sp_executesql @fotoSql, N'@f NVARCHAR(MAX) OUTPUT', @f = @foto OUTPUT;
+'@
+}
+
+function Get-GymDatabaseMarkSql {
+    <#
+    .SYNOPSIS
+        T-SQL que anota en la base (propiedad extendida GymOperacionInstalador) qué operación la va a cambiar y qué contenía (#83).
+    .DESCRIPTION
+        La evidencia viaja en la propia base y no depende del historial de msdb, que se puede depurar: si otro instalador la
+        actualiza, cambia la marca; si alguien la restaura de otro respaldo, desaparece; si se registra algo, cambia el contenido.
+    #>
+    param([Parameter(Mandatory = $true)][Guid]$Marker)
+    return (Get-GymDatabaseSnapshotSql) + @"
+
+DECLARE @marca NVARCHAR(MAX) = N'$($Marker.ToString("D"))|' + @foto;
+IF LEN(@marca) > 3700 THROW 51020, N'El resumen del contenido de la base no cabe en su marca; no se modifica la base.', 1;
+DECLARE @valor NVARCHAR(3700) = @marca;
+IF EXISTS (SELECT 1 FROM sys.extended_properties WHERE class = 0 AND name = N'GymOperacionInstalador')
+    EXEC sys.sp_updateextendedproperty @name = N'GymOperacionInstalador', @value = @valor;
+ELSE
+    EXEC sys.sp_addextendedproperty @name = N'GymOperacionInstalador', @value = @valor;
+"@
+}
+
+function Set-GymDatabaseUpdateMark {
+    <#
+    .SYNOPSIS
+        Conserva la marca de una actualización ya migrada como referencia para -Rollback (propiedad GymActualizacionInstalador).
+    #>
+    param([Parameter(Mandatory = $true)]$Connection, [Parameter(Mandatory = $true)][string]$Database)
+    $sql = @'
+DECLARE @valor NVARCHAR(3700) = (SELECT CAST(value AS NVARCHAR(3700)) FROM sys.extended_properties WHERE class = 0 AND name = N'GymOperacionInstalador');
+IF EXISTS (SELECT 1 FROM sys.extended_properties WHERE class = 0 AND name = N'GymActualizacionInstalador')
+    EXEC sys.sp_updateextendedproperty @name = N'GymActualizacionInstalador', @value = @valor;
+ELSE
+    EXEC sys.sp_addextendedproperty @name = N'GymActualizacionInstalador', @value = @valor;
+'@
+    [void](Invoke-GymLockedScript -Connection $Connection -Database $Database -Query $sql -Description "Registro de la actualización en la base")
+}
+
+function Get-GymDatabaseChanges {
+    <#
+    .SYNOPSIS
+        Compara la base con la marca que dejó en ella una operación (#83). Devuelve los cambios encontrados; vacío si ninguno.
+    .DESCRIPTION
+        Comprueba que la marca es de la operación, que el nivel de migraciones es el de la marca o el que deja la operación
+        (-Level) y que ninguna tabla que existía tiene altas o bajas. Las tablas nuevas las crean las migraciones. Con -NewDatabase
+        (base creada por la operación) no puede haber filas en ninguna tabla, salvo las que rellenan los scripts.
+    #>
+    param(
+        [Parameter(Mandatory = $true)]$Connection,
+        [Parameter(Mandatory = $true)][string]$Database,
+        [string]$Marker = "",
+        [string]$Level = "",
+        [ValidateSet("GymOperacionInstalador", "GymActualizacionInstalador")][string]$Property = "GymOperacionInstalador",
+        [switch]$NewDatabase
+    )
+    $changes = New-Object System.Collections.Generic.List[string]
+    $sql = (Get-GymDatabaseSnapshotSql) + @"
+
+DECLARE @marca NVARCHAR(3700) = (SELECT CAST(value AS NVARCHAR(3700)) FROM sys.extended_properties WHERE class = 0 AND name = N'$Property');
+PRINT N'GYM_MARCA=' + ISNULL(@marca, N'');
+IF LEN(@foto) > 3900 THROW 51021, N'El resumen del contenido de la base es demasiado largo para compararlo.', 1;
+PRINT N'GYM_FOTO=' + @foto;
+"@
+    $out = Invoke-GymLockedScript -Connection $Connection -Database $Database -Query $sql -Description "Comprobación del contenido de [$Database]"
+    $markLine = @($out | Where-Object { $_.StartsWith("GYM_MARCA=") }) | Select-Object -Last 1
+    $photoLine = @($out | Where-Object { $_.StartsWith("GYM_FOTO=") }) | Select-Object -Last 1
+    if ($null -eq $markLine -or $null -eq $photoLine) { throw "No se pudo leer el contenido de la base [$Database]." }
+    $now = ConvertFrom-GymDatabaseSnapshot $photoLine.Substring("GYM_FOTO=".Length)
+    $markText = $markLine.Substring("GYM_MARCA=".Length)
+    $before = $null
+    if ([string]::IsNullOrWhiteSpace($Marker)) {
+        $changes.Add("la operación la registró una versión anterior del instalador, que no anotaba en la base qué contenía")
+    } elseif (-not $markText.StartsWith($Marker + "|", [System.StringComparison]::OrdinalIgnoreCase)) {
+        $changes.Add("la base ya no lleva la marca de esta operación: otro puesto la actualizó o se restauró de otro respaldo")
+    } else {
+        $before = ConvertFrom-GymDatabaseSnapshot $markText.Substring($Marker.Length + 1)
+    }
+    $expectedLevels = @($Level); if ($null -ne $before) { $expectedLevels += $before.Level }
+    if (($null -ne $before -or $NewDatabase) -and $expectedLevels -notcontains $now.Level) {
+        $changes.Add("su última migración es '$($now.Level)' y no la que dejó esta operación ('$Level')")
+    }
+    if ($NewDatabase) {
+        foreach ($t in $now.Tables.Keys) {
+            if ($script:GymSeedTables -notcontains $t -and $now.Tables[$t].Rows -ne "0") { $changes.Add("$t tiene $($now.Tables[$t].Rows) fila(s)") }
+        }
+    } elseif ($null -ne $before) {
+        foreach ($t in $before.Tables.Keys) {
+            if (($script:GymSeedTables + $script:GymVolatileTables) -contains $t) { continue }
+            $old = $before.Tables[$t]
+            if (-not $now.Tables.Contains($t)) { $changes.Add("falta la tabla $t"); continue }
+            $new = $now.Tables[$t]
+            if ($old.Rows -ne $new.Rows) { $changes.Add("$t pasó de $($old.Rows) a $($new.Rows) filas") }
+            elseif ($old.Last -ne $new.Last) { $changes.Add("$t tuvo altas que ya no están") }
+        }
+    }
+    return ,$changes
+}
+
+function ConvertFrom-GymDatabaseSnapshot([string]$Text) {
+    $m = [regex]::Match($Text, '^nivel=([^|]*)\|(.*)$')
+    if (-not $m.Success) { throw "El resumen del contenido de la base no tiene el formato esperado." }
+    $tables = [ordered]@{}
+    foreach ($e in [regex]::Matches($m.Groups[2].Value, '([^;]+)=(\d+):([^;]*);')) {
+        $tables[$e.Groups[1].Value] = [PSCustomObject]@{ Rows = $e.Groups[2].Value; Last = $e.Groups[3].Value }
+    }
+    return [PSCustomObject]@{ Level = $m.Groups[1].Value; Tables = $tables }
+}
+
 function Get-GymLaterDatabaseActivity {
     <#
     .SYNOPSIS
@@ -1265,6 +1399,8 @@ function Get-GymLaterDatabaseActivity {
         Todos los instaladores, también los de paquetes antiguos, respaldan la base antes de migrarla o revertirla, y SQL Server
         anota cada respaldo y restauración en msdb. Un respaldo programado o de la aplicación cuenta igual: no se distingue de
         uno del instalador, y en la duda no se restaura. Se ignoran las instantáneas (VSS), que ningún instalador hace.
+        El historial se puede depurar: encontrar algo obliga a detenerse, pero NO encontrar nada no prueba nada. La prueba la da la
+        propia base (Get-GymDatabaseChanges).
           - Con -BackupSetGuid: respaldos o restauraciones posteriores a ese respaldo (se excluyen los de -OwnBackupSetGuid).
           - Con -FamilyGuid (base creada por la operación, sin respaldo propio): cualquier respaldo de esa base.
     #>
@@ -1299,8 +1435,8 @@ ELSE
         WHERE database_name = @Db AND type = 'D' AND is_snapshot = 0 AND backup_set_id > @Id AND backup_set_uuid NOT IN ($own)
         UNION ALL
         SELECT rh.restore_date, N'La base se restauró desde otro respaldo (' + CONVERT(NVARCHAR(19), rh.restore_date, 120) + N') después del respaldo de esta operación'
-        FROM msdb.dbo.restorehistory AS rh INNER JOIN msdb.dbo.backupset AS bs ON bs.backup_set_id = rh.backup_set_id
-        WHERE rh.destination_database_name = @Db AND rh.restore_date >= @Fin AND bs.backup_set_uuid NOT IN ($own)
+        FROM msdb.dbo.restorehistory AS rh LEFT JOIN msdb.dbo.backupset AS bs ON bs.backup_set_id = rh.backup_set_id
+        WHERE rh.destination_database_name = @Db AND rh.restore_date >= @Fin AND (bs.backup_set_uuid IS NULL OR bs.backup_set_uuid NOT IN ($own))
     ) AS x ORDER BY Fecha DESC;
 "@
     }
