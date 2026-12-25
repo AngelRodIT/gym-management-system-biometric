@@ -143,7 +143,7 @@ namespace Sistema_Gimnasio
                     if (txtError.Visibility == Visibility.Visible && txtError.Text == mensaje)
                     {
                         MostrarError("No se puede iniciar sesión. " + t.Result.Titulo +
-                            " El responsable del sistema debe aplicarlas en orden (carpeta database/migrations).");
+                            " El responsable del sistema " + t.Result.Solucion);
                     }
                 }));
             });

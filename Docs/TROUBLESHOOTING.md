@@ -92,15 +92,16 @@ powershell -ExecutionPolicy Bypass -File scripts/verify-reproducibility.ps1
 Al iniciar sesión la aplicación compara la base con las migraciones que necesita y, si falta alguna, muestra un aviso con sus números y lo que no funcionará sin ellas. El aviso no impide trabajar con lo demás y se puede ocultar hasta el próximo inicio de sesión. Suele aparecer al actualizar el código o la aplicación sin usar `Install-Gym.ps1`, que aplica las migraciones por sí mismo.
 
 1. Haga un respaldo de la base ([OPERATIONS.md](OPERATIONS.md)).
-2. Como DBA, aplique **en orden** los archivos indicados de `database/migrations`:
+2. Como DBA, aplique **en orden** los archivos de `database/migrations`, desde el primero que indica el aviso **hasta el último** (son idempotentes; repetir solo uno puede deshacer cambios de los posteriores). Por ejemplo, desde la 011:
 
    ```powershell
    sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i database/migrations/011_version_huellas.sql
+   # …y después la 012, la 013 y las siguientes
    ```
 
 3. Vuelva a iniciar sesión: el aviso debe desaparecer.
 
-Si el aviso dice «sin permiso», los objetos existen pero la cuenta de la aplicación no puede usarlos: vuelva a aplicar esas migraciones y `scripts/Configure-SqlLeastPrivilege.sql`. Si la comprobación no puede hacerse (por ejemplo, por un corte de red), no se muestra ningún aviso y el inicio de sesión continúa.
+Si el aviso dice «incompleta», la migración está aplicada pero el trigger `TR_Miembros_VersionHuellas` falta o está deshabilitado: aplíquelas de nuevo desde la 011 y reinicie la aplicación en todos los puestos. Si dice «sin permiso», los objetos existen pero la cuenta de la aplicación no puede usarlos: haga lo mismo desde la primera indicada y ejecute después `scripts/Configure-SqlLeastPrivilege.sql`. Si la comprobación no puede hacerse (por ejemplo, por un corte de red), no se muestra ningún aviso y el inicio de sesión continúa.
 
 ---
 

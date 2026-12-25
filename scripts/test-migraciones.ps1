@@ -34,6 +34,11 @@ $sobrantes = @($catalogo | Where-Object { $archivos -cnotcontains $_ })
 Assert-Check "Toda migración de database/migrations está en la comprobación de la aplicación" ($archivos.Count -gt 0 -and $sinIncluir.Count -eq 0) `
     $(if ($sinIncluir.Count -gt 0) { "Añade a Catalogo, en ComprobacionMigraciones.cs: " + ($sinIncluir -join ", ") } else { "$($archivos.Count) migraciones" })
 Assert-Check "La comprobación no nombra migraciones inexistentes y conserva el orden" ($sobrantes.Count -eq 0 -and ($catalogo -join "|") -ceq ($archivos -join "|")) ($sobrantes -join ", ")
+$operadores = Get-Content -LiteralPath (Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core\Seguridad\Operadores_conexion.cs") -Raw -Encoding UTF8
+$llamados = @([regex]::Matches($operadores, '"dbo\.(usp_\w+)"') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+$noVigilados = @($llamados | Where-Object { $fuente -cnotmatch ('Procedimiento\("' + $_ + '"\)') })
+Assert-Check "Se comprueban todos los procedimientos del inicio de sesión y de usuarios" ($llamados.Count -gt 0 -and $noVigilados.Count -eq 0) `
+    $(if ($noVigilados.Count -gt 0) { "Sin comprobar: " + ($noVigilados -join ", ") } else { "$($llamados.Count) procedimientos" })
 Assert-Check "El aviso se consulta en segundo plano al iniciar sesión" (
     ($principal -match 'ActualizarAvisoMigraciones\(\);') -and ($principal -match 'Task\.Run\(\(\) => new ComprobacionMigraciones\(\)\.Comprobar\(\)\)'))
 
@@ -105,12 +110,12 @@ public static class Prueba
 
     private static string Resumen(ResultadoMigraciones r)
     {
-        return "faltan=[" + string.Join(",", r.Faltan) + "] sin acceso=[" + string.Join(",", r.SinAcceso) + "] no comprobables=[" + NoComprobables(r) + "]";
+        return "faltan=[" + string.Join(",", r.Faltan) + "] sin acceso=[" + string.Join(",", r.SinAcceso) + "] incompletas=[" + string.Join(",", r.Incompletas) + "] no comprobables=[" + NoComprobables(r) + "]";
     }
 
     private static bool Exacto(ResultadoMigraciones r, IEnumerable<string> faltan)
     {
-        return r.Faltan.SequenceEqual(faltan) && r.SinAcceso.Count == 0 && NoComprobables(r) == "";
+        return r.Faltan.SequenceEqual(faltan) && r.SinAcceso.Count == 0 && r.Incompletas.Count == 0 && NoComprobables(r) == "";
     }
 
     // Migraciones que el diagnóstico del instalador da por ausentes, con su propia consulta.
@@ -127,9 +132,29 @@ public static class Prueba
                 lector.Read();
                 for (int i = 0; i < lector.FieldCount; i++)
                     if (lector.GetName(i).StartsWith("migracion", StringComparison.Ordinal)) estados[lector.GetName(i).Substring(9)] = Convert.ToInt32(lector.GetValue(i)) == 1;
+                    else if (lector.GetName(i) == "triggerHuellas") estados["triggerHuellas"] = Convert.ToInt32(lector.GetValue(i)) == 1;
             }
         }
         return estados;
+    }
+
+    // El diagnóstico solo mira el trigger de la 011 si existe su tabla.
+    private static bool MismoCriterio(Dictionary<string, bool> diagnostico, ResultadoMigraciones r, out string distintas)
+    {
+        distintas = string.Join(",", diagnostico.Where(d => d.Key == "triggerHuellas"
+            ? diagnostico["011"] && d.Value == r.Incompletas.Contains("011")
+            : d.Value == r.Faltan.Contains(d.Key)).Select(d => d.Key));
+        return diagnostico.Count >= 9 && diagnostico.ContainsKey("triggerHuellas") && distintas == "";
+    }
+
+    private static void ComprobarTrigger(string bd, string app, string caso)
+    {
+        ResultadoMigraciones admin = Resultado(bd), rol = Resultado(bd, app);
+        string distintas;
+        bool paridad = MismoCriterio(Diagnostico(bd), admin, out distintas);
+        Comprobar("Trigger de la 011 " + caso + ": se avisa de las huellas retiradas, como el diagnóstico", paridad &&
+            new[] { admin, rol }.All(r => r.Faltan.Count == 0 && r.SinAcceso.Count == 0 && string.Join(",", r.Incompletas) == "011" && r.Titulo.Contains("011") && r.Detalle.Contains("huella retirada")),
+            "administrador: " + Resumen(admin) + "; rol: " + Resumen(rol) + "; distintas=[" + distintas + "]");
     }
 
     private static string CrearBase(string nombre, string guion)
@@ -187,8 +212,9 @@ public static class Prueba
             }
 
             Dictionary<string, bool> diagnostico = Diagnostico(bd);
-            string distintas = string.Join(",", diagnostico.Where(d => d.Value == admin.Faltan.Contains(d.Key)).Select(d => d.Key));
-            Comprobar("Base " + hasta + ", mismo criterio que el diagnóstico del instalador", diagnostico.Count >= 8 && distintas == "", "comparadas=" + diagnostico.Count + ", distintas=[" + distintas + "]");
+            string distintas;
+            bool paridad = MismoCriterio(diagnostico, admin, out distintas);
+            Comprobar("Base " + hasta + ", mismo criterio que el diagnóstico del instalador", paridad, "comparadas=" + diagnostico.Count + ", distintas=[" + distintas + "]");
 
             if (n == 6)
             {
@@ -200,10 +226,41 @@ public static class Prueba
         ResultadoMigraciones completa = Resultado(bd, app);
         Comprobar("Base al día: sin aviso y en poco tiempo", !completa.HayAviso && completa.Titulo == "" && completa.Detalle == "" && reloj.ElapsedMilliseconds < 3000, reloj.ElapsedMilliseconds + " ms");
 
+        // El inicio de sesión llama a los tres; si falta cualquiera, el aviso debe nombrar la 006.
+        foreach (string proc in new[] { "usp_Operador_HayRegistrados", "usp_Operador_ObtenerParametrosClave", "usp_SesionOperador_Abrir" })
+        {
+            Lotes(bd, "EXEC sys.sp_rename N'dbo." + proc + "', N'" + proc + "_apartado';");
+            ResultadoMigraciones admin = Resultado(bd), rol = Resultado(bd, app);
+            Lotes(bd, "EXEC sys.sp_rename N'dbo." + proc + "_apartado', N'" + proc + "';");
+            Comprobar("Sin " + proc + " se avisa de la 006", Exacto(admin, new[] { "006" }) && Exacto(rol, new[] { "006" }), Resumen(rol));
+        }
+
+        Lotes(bd, "DISABLE TRIGGER dbo.TR_Miembros_VersionHuellas ON dbo.Miembros;");
+        ComprobarTrigger(bd, app, "deshabilitado");
+        Lotes(bd, "DENY VIEW DEFINITION ON dbo.Miembros TO [rl_GymAppRuntime];");
+        ResultadoMigraciones oculto = Resultado(bd, app);
+        Lotes(bd, "REVOKE VIEW DEFINITION ON dbo.Miembros FROM [rl_GymAppRuntime];");
+        Comprobar("Si el rol no puede ver el trigger, no se avisa", !oculto.HayAviso && NoComprobables(oculto) == "011", Resumen(oculto));
+        Lotes(bd, "DROP TRIGGER dbo.TR_Miembros_VersionHuellas;");
+        ComprobarTrigger(bd, app, "ausente");
+        Lotes(bd, Leer("database", "migrations", "011_version_huellas.sql"));
+        ResultadoMigraciones repuesta = Resultado(bd, app);
+        Comprobar("Volver a aplicar la 011 repone el trigger y quita el aviso", !repuesta.HayAviso, Resumen(repuesta));
+
         // Existe, pero la aplicación perdió el permiso: no se anuncia como migración que falta.
         Lotes(bd, "REVOKE EXECUTE ON dbo.usp_Limpieza_Respaldar FROM [rl_GymAppRuntime]; REVOKE SELECT ON dbo.VersionHuellas FROM [rl_GymAppRuntime];");
         ResultadoMigraciones sinPermiso = Resultado(bd, app);
         Comprobar("Un objeto sin permiso no se confunde con una migración ausente", sinPermiso.Faltan.Count == 0 && string.Join(",", sinPermiso.SinAcceso) == "011,013" && sinPermiso.Titulo.Contains("permiso"), Resumen(sinPermiso));
+
+        Lotes(bd, "EXEC sys.sp_rename N'dbo.usp_Operador_HayRegistrados', N'usp_Operador_HayRegistrados_apartado';");
+        ResultadoMigraciones mezcla = Resultado(bd, app);
+        Comprobar("Con migraciones ausentes y permisos perdidos se indican las dos soluciones", string.Join(",", mezcla.Faltan) == "006" && string.Join(",", mezcla.SinAcceso) == "011,013" &&
+            mezcla.Detalle.Contains("database/migrations") && mezcla.Detalle.Contains("Configure-SqlLeastPrivilege.sql"), mezcla.Detalle);
+        // Se sigue la instrucción del aviso tal cual: desde la primera indicada hasta la última, y los permisos.
+        foreach (string archivo in archivos.Where(a => string.CompareOrdinal(a.Substring(0, 3), "006") >= 0)) Lotes(bd, Leer("database", "migrations", archivo));
+        Lotes(bd, privilegios);
+        ResultadoMigraciones resuelta = Resultado(bd, app);
+        Comprobar("Al seguir la instrucción del aviso, desaparece", mezcla.Solucion.Contains("desde la 006 hasta la última") && !resuelta.HayAviso, Resumen(resuelta));
 
         Lotes(bd, "CREATE USER [" + suelto + "] FOR LOGIN [" + suelto + "];");
         ResultadoMigraciones nada = Resultado(bd, suelto);

@@ -18,6 +18,9 @@ namespace Gym_System.Core
         /// <summary>Lo que instala existe, pero la cuenta SQL de la aplicación no puede usarlo.</summary>
         SinAcceso,
 
+        /// <summary>Está aplicada, pero una de sus protecciones se quitó o se deshabilitó. Volver a aplicarla la repone.</summary>
+        Incompleta,
+
         /// <summary>No hay forma de saberlo con los permisos de la aplicación. No se avisa.</summary>
         NoComprobable
     }
@@ -38,9 +41,12 @@ namespace Gym_System.Core
         /// <summary>Números de las migraciones cuyos objetos existen sin permiso para la aplicación.</summary>
         public IList<string> SinAcceso { get { return Numeros(EstadoMigracion.SinAcceso); } }
 
+        /// <summary>Números de las migraciones aplicadas a las que les falta una protección.</summary>
+        public IList<string> Incompletas { get { return Numeros(EstadoMigracion.Incompleta); } }
+
         internal IList<string> NoComprobables { get { return Numeros(EstadoMigracion.NoComprobable); } }
 
-        public bool HayAviso { get { return Faltan.Count + SinAcceso.Count > 0; } }
+        public bool HayAviso { get { return Faltan.Count + SinAcceso.Count + Incompletas.Count > 0; } }
 
         public string Titulo
         {
@@ -48,6 +54,7 @@ namespace Gym_System.Core
             {
                 if (Faltan.Count == 1) return "A la base de datos le falta la migración " + Faltan[0] + ".";
                 if (Faltan.Count > 1) return "A la base de datos le faltan " + Faltan.Count + " migraciones: " + string.Join(", ", Faltan) + ".";
+                if (Incompletas.Count > 0) return "En la base de datos está incompleta la migración " + string.Join(", ", Incompletas) + ".";
                 return SinAcceso.Count > 0 ? "La aplicación no tiene permiso para usar una parte de la base de datos." : string.Empty;
             }
         }
@@ -70,19 +77,29 @@ namespace Gym_System.Core
                     {
                         texto.Append("• ").Append(par.Key.Numero).Append(" (sin permiso) · ").AppendLine(par.Key.Consecuencia);
                     }
+                    else if (par.Value == EstadoMigracion.Incompleta)
+                    {
+                        texto.Append("• ").Append(par.Key.Numero).Append(" (incompleta) · ").AppendLine(par.Key.ConsecuenciaIncompleta);
+                    }
                 }
 
-                texto.Append("Lo demás sigue funcionando. Avisa al responsable del sistema: ");
-                if (Faltan.Count > 0)
-                {
-                    texto.Append("debe aplicar, en orden, los archivos con esos números de la carpeta database/migrations.");
-                }
-                else
-                {
-                    texto.Append("debe volver a aplicar esas migraciones y scripts/Configure-SqlLeastPrivilege.sql.");
-                }
-
+                texto.Append("Lo demás sigue funcionando. Avisa al responsable del sistema: ").Append(Solucion);
                 return texto.ToString();
+            }
+        }
+
+        /// <summary>
+        /// Siempre desde la primera afectada hasta la última: varias redefinen objetos de las anteriores, y repetir una sola
+        /// (la 006 sin la 008 y la 010, por ejemplo) los haría retroceder.
+        /// </summary>
+        public string Solucion
+        {
+            get
+            {
+                if (!HayAviso) return string.Empty;
+                string primera = Faltan.Concat(SinAcceso).Concat(Incompletas).OrderBy(n => n, StringComparer.Ordinal).First();
+                return "debe aplicar, en orden, los archivos de la carpeta database/migrations desde la " + primera + " hasta la última" +
+                    (SinAcceso.Count > 0 ? " y después scripts/Configure-SqlLeastPrivilege.sql, que devuelve los permisos." : ".");
             }
         }
 
@@ -105,7 +122,7 @@ namespace Gym_System.Core
     {
         private const int TimeoutSegundos = 10;
 
-        internal enum TipoMarca { Tabla, Procedimiento, Columna, Parametro, Indice, Restriccion }
+        internal enum TipoMarca { Tabla, Procedimiento, Columna, Parametro, Indice, Restriccion, Trigger }
 
         internal sealed class Marca
         {
@@ -130,6 +147,9 @@ namespace Gym_System.Core
 
             public string Archivo { get; }
             public string Consecuencia { get; }
+
+            /// <summary>Lo que ocurre si existe todo salvo un trigger activo.</summary>
+            public string ConsecuenciaIncompleta { get; set; }
             public Marca[] Marcas { get; }
             public string Numero { get { return Archivo.Substring(0, 3); } }
         }
@@ -153,8 +173,15 @@ namespace Gym_System.Core
                 "Comprobantes: no se pueden cobrar membresías con comprobante ni anular cobros pendientes.",
                 Columna("Pagos", "MedioPago"), Columna("Pagos", "FolioComprobante"), Tabla("ReferenciasCobroAnuladas")),
             new Migracion("006_asistencia_endurecida.sql",
-                "Sesiones: no se puede iniciar sesión ni administrar usuarios.",
-                Tabla("ConfiguracionGimnasio"), Procedimiento("usp_SesionOperador_Abrir"), Columna("Pagos", "AplicaVigencia")),
+                "Sesiones: no funciona el inicio de sesión o la administración de usuarios.",
+                // Todos los que llama Operadores_conexion: el inicio de sesión empieza por HayRegistrados, no por Abrir.
+                Procedimiento("usp_Operador_HayRegistrados"), Procedimiento("usp_Operador_ObtenerParametrosClave"),
+                Procedimiento("usp_SesionOperador_Abrir"), Procedimiento("usp_SesionOperador_Renovar"),
+                Procedimiento("usp_SesionOperador_Cerrar"), Procedimiento("usp_SesionOperador_CerrarPorHash"),
+                Procedimiento("usp_Operador_ObtenerPorId"), Procedimiento("usp_Operador_CambiarClavePropia"),
+                Procedimiento("usp_Operador_Listar"), Procedimiento("usp_Operador_Crear"),
+                Procedimiento("usp_Operador_ActualizarPerfil"), Procedimiento("usp_Operador_RestablecerClave"),
+                Tabla("ConfiguracionGimnasio"), Columna("Pagos", "AplicaVigencia")),
             new Migracion("007_anulacion_titularidad.sql",
                 "Cobros: no se pueden cobrar membresías ni anular cobros pendientes.",
                 Tabla("ReferenciasCobroEmitidas")),
@@ -170,7 +197,11 @@ namespace Gym_System.Core
                 Parametro("usp_ReferenciaCobro_Emitir", "@TokenSesion"), Parametro("usp_ReferenciaCobro_Anular", "@TokenSesion")),
             new Migracion("011_version_huellas.sql",
                 "Huellas: no se pueden registrar ni reemplazar huellas.",
-                Tabla("VersionHuellas")),
+                Tabla("VersionHuellas"),
+                new Marca { Tipo = TipoMarca.Trigger, Objeto = "Miembros", Elemento = "TR_Miembros_VersionHuellas" })
+            {
+                ConsecuenciaIncompleta = "Huellas: otros puestos pueden seguir aceptando una huella retirada o reemplazada."
+            },
             new Migracion("012_importes_no_negativos.sql",
                 "Importes: todo funciona, pero la base no rechaza un importe negativo guardado por error.",
                 Restriccion("Membresias", "CK_Membresias_Precio_NoNegativo"), Restriccion("Pagos", "CK_Pagos_Monto_NoNegativo"),
@@ -226,7 +257,8 @@ namespace Gym_System.Core
                     {
                         Marca marca = marcas[lector.GetInt32(0)];
                         if (lector.GetInt32(1) == 0) noVisibles.Add(marca);
-                        else estados[marca] = lector.GetInt32(2) == 1 ? EstadoMigracion.Aplicada : EstadoMigracion.Falta;
+                        else estados[marca] = lector.GetInt32(2) == 1 ? EstadoMigracion.Aplicada
+                            : marca.Tipo == TipoMarca.Trigger ? EstadoMigracion.Incompleta : EstadoMigracion.Falta;
                     }
                 }
 
@@ -246,6 +278,7 @@ namespace Gym_System.Core
         {
             if (marcas.Contains(EstadoMigracion.Falta)) return EstadoMigracion.Falta;
             if (marcas.Contains(EstadoMigracion.SinAcceso)) return EstadoMigracion.SinAcceso;
+            if (marcas.Contains(EstadoMigracion.Incompleta)) return EstadoMigracion.Incompleta;
             return marcas.Contains(EstadoMigracion.NoComprobable) ? EstadoMigracion.NoComprobable : EstadoMigracion.Aplicada;
         }
 
@@ -260,8 +293,8 @@ namespace Gym_System.Core
                     return esElObjeto ? EstadoMigracion.Aplicada : EstadoMigracion.NoComprobable;
                 case Existencia.SinPermiso:
                     if (marca.BastaConQueExista) return EstadoMigracion.Aplicada;
-                    // Un índice o una restricción actúan sin permiso de nadie: no poder verlos no impide nada.
-                    return marca.Tipo == TipoMarca.Indice || marca.Tipo == TipoMarca.Restriccion
+                    // Un índice, una restricción o un trigger actúan sin permiso de nadie: no poder verlos no impide nada.
+                    return marca.Tipo == TipoMarca.Indice || marca.Tipo == TipoMarca.Restriccion || marca.Tipo == TipoMarca.Trigger
                         ? EstadoMigracion.NoComprobable
                         : EstadoMigracion.SinAcceso;
                 default:
@@ -318,6 +351,10 @@ namespace Gym_System.Core
                         break;
                     case TipoMarca.Restriccion:
                         presente = "EXISTS (SELECT 1 FROM sys.check_constraints WHERE parent_object_id = " + id + " AND name = N'" + m.Elemento + "')";
+                        break;
+                    case TipoMarca.Trigger:
+                        // Se ve siempre que se ve su tabla; si la tabla no se ve, no se afirma nada.
+                        presente = "EXISTS (SELECT 1 FROM sys.triggers WHERE parent_id = " + id + " AND name = N'" + m.Elemento + "' AND is_disabled = 0)";
                         break;
                     default:
                         presente = id + " IS NOT NULL";
