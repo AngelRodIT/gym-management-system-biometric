@@ -106,11 +106,14 @@
 
             <!-- Filtros con conteo -->
             <WrapPanel Grid.Row="1" Margin="0,16,0,14">
-                <RadioButton x:Name="chipTodos" Style="{StaticResource FiltroChip}" Content="Todos" IsChecked="True" Click="Filtro_Click"/>
-                <RadioButton x:Name="chipActivos" Style="{StaticResource FiltroChip}" Content="Activos" Click="Filtro_Click"/>
+                <RadioButton x:Name="chipTodos" Style="{StaticResource FiltroChip}" Content="Todos" Click="Filtro_Click"/>
+                <RadioButton x:Name="chipActivos" Style="{StaticResource FiltroChip}" Content="Activos" IsChecked="True" Click="Filtro_Click"/>
                 <RadioButton x:Name="chipVencen" Style="{StaticResource FiltroChip}" Content="Vencen pronto" Click="Filtro_Click"/>
                 <RadioButton x:Name="chipInactivos" Style="{StaticResource FiltroChip}" Content="Inactivos" Click="Filtro_Click"/>
                 <RadioButton x:Name="chipSinHuella" Style="{StaticResource FiltroChip}" Content="Sin huella" Click="Filtro_Click"/>
+                <!-- La búsqueda respeta el filtro: avisa si la persona está fuera de él, para no darla de alta otra vez -->
+                <Button x:Name="btnFueraFiltro" Style="{StaticResource GhostAction}" Foreground="{DynamicResource Brand}" Visibility="Collapsed"
+                        VerticalAlignment="Center" Click="FueraFiltro_Click"/>
                 <!-- Aviso no modal: la consulta de huellas falló; no se muestra ninguna huella como registrada ni el filtro «Sin huella» -->
                 <TextBlock x:Name="txtAvisoHuellas" Visibility="Collapsed" VerticalAlignment="Center" Margin="6,0,0,0"
                            Foreground="{DynamicResource Warn}" TextWrapping="Wrap" MaxWidth="520"

@@ -20,6 +20,7 @@ Las restricciones se aplican directamente en `Gym_System.Core` mediante `Autoriz
 | Ver catálogo completo y crear/editar/retirar planes | `VerCatalogoPlanes`, `CrearPlan`, `EditarPlan`, `RetirarPlan` | No | Sí |
 | Administrar usuarios, roles y restablecer contraseñas | `GestionarOperadores` | No | Sí |
 | Consultar auditoría y archivar trimestres | `VerAuditoria`, `ArchivarAuditoria` | No | Sí |
+| Abrir Configuración, cambiar el plazo de limpieza y exportar CSV ([CONFIGURACION.md](CONFIGURACION.md)) | `ConfigurarSistema`, `ExportarDatos` | No | Sí |
 
 ---
 

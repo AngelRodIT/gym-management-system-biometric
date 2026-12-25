@@ -37,6 +37,10 @@ namespace Gym_System.Core
         // Administración de operadores y auditoría (solo administración)
         GestionarOperadores = 50,
         VerAuditoria = 51,
-        ArchivarAuditoria = 52
+        ArchivarAuditoria = 52,
+
+        // Configuración y extracción de datos (solo administración)
+        ConfigurarSistema = 60,
+        ExportarDatos = 61
     }
 }

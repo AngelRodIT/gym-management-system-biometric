@@ -28,7 +28,8 @@ namespace Sistema_Gimnasio.Views
         private static readonly CultureInfo Mexico = CultureInfo.GetCultureInfo("es-MX");
 
         // Filtro por estado activo: todos, activos, vencen, inactivos o sinhuella
-        private string _filtroEstado = "todos";
+        // Abre siempre en Activos: los vencidos de años anteriores no estorban y quedan a un clic.
+        private string _filtroEstado = "activos";
         private long? _idSeleccionado;
 
         public MiembrosView()
@@ -100,6 +101,7 @@ namespace Sistema_Gimnasio.Views
                     bool focoEnFicha = FocoEnFicha();
                     membersDataGrid.ItemsSource = dt.DefaultView;
                     ActualizarConteos(dt, idsSinHuella == null);
+                    AvisarFueraDelFiltro();
                     RestaurarSeleccion(dt.DefaultView, idPrevio);
                     if (focoEnFicha && fichaPanel.Visibility == Visibility.Visible)
                     {
@@ -136,7 +138,11 @@ namespace Sistema_Gimnasio.Views
 
                 if (SesionOperador.EstaAutenticado)
                 {
+                    long ultimoAntes = UltimoId();
                     CargarMiembros();
+
+                    // Recién dado de alta aún no tiene membresía: no es «Activo» y quedaría oculto justo cuando se le va a cobrar.
+                    if (UltimoId() > ultimoAntes) MostrarTodos();
                 }
             }
             catch (AutorizacionException ex)
@@ -147,6 +153,43 @@ namespace Sistema_Gimnasio.Views
                     System.Windows.MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
                 }
             }
+        }
+
+        private long UltimoId()
+        {
+            DataTable tabla = (membersDataGrid.ItemsSource as DataView)?.Table;
+            return tabla == null || tabla.Rows.Count == 0 ? 0 : tabla.Rows.Cast<DataRow>().Max(f => (long)f["id"]);
+        }
+
+        private void MostrarTodos()
+        {
+            chipTodos.IsChecked = true;
+            _filtroEstado = "todos";
+            AplicarFiltros();
+        }
+
+        private void FueraFiltro_Click(object sender, RoutedEventArgs e)
+        {
+            MostrarTodos();
+            txtSearch.Focus();
+        }
+
+        // Quien busca a un socio vencido desde «Activos» debe saber que existe: si no, lo daría de alta otra vez.
+        private void AvisarFueraDelFiltro()
+        {
+            DataView vista = membersDataGrid.ItemsSource as DataView;
+            int fuera = 0;
+            if (vista != null && _filtroEstado != "todos" && !string.IsNullOrWhiteSpace(txtSearch.Text))
+            {
+                using (DataView todos = new DataView(vista.Table))
+                {
+                    FiltroTabla.Aplicar(todos, txtSearch.Text);
+                    fuera = todos.Count - vista.Count;
+                }
+            }
+
+            btnFueraFiltro.Visibility = fuera > 0 ? Visibility.Visible : Visibility.Collapsed;
+            btnFueraFiltro.Content = (fuera == 1 ? "1 coincidencia más" : fuera + " coincidencias más") + " fuera de este filtro · Ver todos";
         }
 
         private void membersDataGrid_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -492,6 +535,7 @@ namespace Sistema_Gimnasio.Views
             }
 
             FiltroTabla.Aplicar(membersDataGrid.ItemsSource as DataView, txtSearch.Text, ExpresionFiltroEstado());
+            AvisarFueraDelFiltro();
         }
 
         private string ExpresionFiltroEstado()

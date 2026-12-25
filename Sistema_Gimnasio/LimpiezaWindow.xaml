@@ -1,0 +1,51 @@
+<Window x:Class="Sistema_Gimnasio.LimpiezaWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Limpieza de socios vencidos" Height="620" Width="860" MinWidth="700" MinHeight="420"
+        WindowStartupLocation="CenterOwner" ShowInTaskbar="False" xml:lang="es-MX" FontSize="13"
+        Background="{DynamicResource DialogBg}" Foreground="{DynamicResource Ink}" Closing="Window_Closing">
+    <Grid Margin="20">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+        <StackPanel Margin="0,0,0,12">
+            <TextBlock Text="Revisa a quién se va a borrar" FontSize="19" FontWeight="SemiBold"/>
+            <TextBlock TextWrapping="Wrap" Margin="0,4,0,0" Foreground="{DynamicResource Ink2}"
+                       Text="Quita la marca a quien quieras conservar. Se borran sus datos y su huella; para volver habrá que darlo de alta otra vez. Sus pagos se conservan con su nombre."/>
+        </StackPanel>
+        <Border Grid.Row="1" Style="{StaticResource GlassCard}" Padding="3">
+            <Grid>
+                <DataGrid x:Name="dgSocios" Style="{StaticResource RecordsTable}" RowHeight="38" IsReadOnly="False">
+                    <DataGrid.Columns>
+                        <DataGridTemplateColumn Header="Borrar" Width="70">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <CheckBox IsChecked="{Binding Elegido, UpdateSourceTrigger=PropertyChanged}" IsEnabled="{Binding SePuede}"
+                                              HorizontalAlignment="Center" VerticalAlignment="Center" AutomationProperties.Name="{Binding Nombre}"/>
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
+                        <DataGridTextColumn Header="ID" Binding="{Binding Id}" Width="60" IsReadOnly="True" ElementStyle="{StaticResource TableText}"/>
+                        <DataGridTextColumn Header="Miembro" Binding="{Binding Nombre}" Width="*" IsReadOnly="True" ElementStyle="{StaticResource NameText}"/>
+                        <DataGridTextColumn Header="Plan" Binding="{Binding Plan}" Width="120" IsReadOnly="True" ElementStyle="{StaticResource TableText}"/>
+                        <DataGridTextColumn Header="Venció" Binding="{Binding VencioEl, StringFormat=dd/MM/yyyy}" Width="100" IsReadOnly="True" ElementStyle="{StaticResource TableText}"/>
+                        <DataGridTextColumn Header="Hace" Binding="{Binding Hace}" Width="90" IsReadOnly="True" ElementStyle="{StaticResource TableText}"/>
+                        <DataGridTextColumn Header="Último pago" Binding="{Binding UltimoPago}" Width="120" IsReadOnly="True" ElementStyle="{StaticResource TableText}"/>
+                    </DataGrid.Columns>
+                </DataGrid>
+                <TextBlock x:Name="txtVacio" Text="Ningún socio cumple hoy la regla." HorizontalAlignment="Center" VerticalAlignment="Center"
+                           Foreground="{DynamicResource Muted}" Visibility="Collapsed"/>
+            </Grid>
+        </Border>
+        <TextBlock x:Name="txtEstado" Grid.Row="2" Margin="0,12,0,0" TextWrapping="Wrap"/>
+        <DockPanel Grid.Row="3" Margin="0,12,0,0" LastChildFill="False">
+            <Button x:Name="btnTodos" Style="{StaticResource GhostAction}" Content="Marcar todos" Click="btnTodos_Click"/>
+            <Button x:Name="btnNinguno" Style="{StaticResource GhostAction}" Content="Quitar todos" Margin="6,0,0,0" Click="btnNinguno_Click"/>
+            <Button x:Name="btnBorrar" DockPanel.Dock="Right" Style="{StaticResource PrimaryAction}" Click="btnBorrar_Click"/>
+            <Button x:Name="btnCerrar" DockPanel.Dock="Right" Style="{StaticResource SecondaryAction}" Content="Cerrar" IsCancel="True" Margin="0,0,8,0"/>
+        </DockPanel>
+    </Grid>
+</Window>

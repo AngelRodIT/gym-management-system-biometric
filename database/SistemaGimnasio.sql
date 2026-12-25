@@ -214,6 +214,11 @@ CREATE NONCLUSTERED INDEX IX_Pagos_IdMiembro_Fecha
     ON dbo.Pagos (IdMiembro, Fecha DESC, id DESC);
 GO
 
+-- Totales por periodo de Inicio y Pagos (migración 013)
+CREATE NONCLUSTERED INDEX IX_Pagos_Fecha
+    ON dbo.Pagos (Fecha) INCLUDE (Monto);
+GO
+
 
 /*==========================================================
   TABLA: Visitas
@@ -232,6 +237,11 @@ CREATE TABLE dbo.Visitas
     CONSTRAINT CK_Visitas_Precio_NoNegativo
         CHECK (precio >= 0)
 );
+GO
+
+-- Totales por periodo de Inicio y Pagos (migración 013)
+CREATE NONCLUSTERED INDEX IX_Visitas_Fecha
+    ON dbo.Visitas (fecha) INCLUDE (precio);
 GO
 
 
@@ -2499,6 +2509,120 @@ BEGIN
             THROW 50111, N'Falta la fila de dbo.VersionHuellas: vuelve a aplicar la migración 011 antes de cambiar huellas.', 1;
         END;
     END;
+END
+GO
+
+
+/*==========================================================
+  CONFIGURACIÓN Y LIMPIEZA DE SOCIOS (migración 013)
+  - Plazo de limpieza y respaldo previo, solo con sesión de administrador.
+==========================================================*/
+
+CREATE OR ALTER PROCEDURE dbo.usp_Configuracion_FijarMesesLimpieza
+    @TokenSesion VARBINARY(32),
+    @Meses INT
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    -- Plazo, en meses con la membresía vencida, para proponer la limpieza de socios. Solo administración.
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    DECLARE @SesionId BIGINT, @OperadorId BIGINT, @Usuario NVARCHAR(50), @Rol NVARCHAR(20), @ClaveHash NVARCHAR(256);
+    DECLARE @Anterior NVARCHAR(256);
+
+    BEGIN TRY
+        BEGIN TRANSACTION;
+
+        EXEC dbo.usp_SesionOperador_ValidarEnTransaccion
+            @TokenSesion = @TokenSesion,
+            @ExigirAdmin = 1,
+            @PermitirCambioClavePendiente = 0,
+            @NumeroErrorSesion = 50097,
+            @MensajeErrorSesion = N'Solo un administrador con sesión vigente puede cambiar la configuración.',
+            @SesionId = @SesionId OUTPUT,
+            @OperadorId = @OperadorId OUTPUT,
+            @Usuario = @Usuario OUTPUT,
+            @Rol = @Rol OUTPUT,
+            @ClaveHash = @ClaveHash OUTPUT;
+
+        IF @Meses IS NULL OR @Meses NOT BETWEEN 3 AND 12
+            THROW 50120, N'El plazo de limpieza debe estar entre 3 y 12 meses.', 1;
+
+        SELECT @Anterior = Valor FROM dbo.ConfiguracionGimnasio WITH (UPDLOCK, HOLDLOCK) WHERE Clave = N'LimpiezaMesesVencido';
+
+        IF @Anterior IS NULL
+            INSERT INTO dbo.ConfiguracionGimnasio (Clave, Valor) VALUES (N'LimpiezaMesesVencido', CONVERT(NVARCHAR(10), @Meses));
+        ELSE
+            UPDATE dbo.ConfiguracionGimnasio
+            SET Valor = CONVERT(NVARCHAR(10), @Meses), ActualizadoUtc = SYSUTCDATETIME()
+            WHERE Clave = N'LimpiezaMesesVencido';
+
+        INSERT INTO dbo.AuditoriaOperaciones
+            (fechaUtc, operadorId, operadorUsuario, operadorRol, categoria, operacion, entidad, entidadId, motivo, detalle, resultado, trimestre)
+        VALUES
+            (SYSUTCDATETIME(), @OperadorId, @Usuario, @Rol, N'CONFIGURACION', N'CONFIGURACION_EDITAR', N'Configuracion', NULL, NULL,
+             N'LimpiezaMesesVencido: ' + ISNULL(@Anterior, N'12') + N' -> ' + CONVERT(NVARCHAR(10), @Meses), N'EXITOSO',
+             CONVERT(CHAR(4), YEAR(SYSUTCDATETIME())) + '-Q' + CONVERT(CHAR(1), DATEPART(QUARTER, SYSUTCDATETIME())));
+
+        COMMIT TRANSACTION;
+    END TRY
+    BEGIN CATCH
+        IF @@TRANCOUNT > 0
+            ROLLBACK TRANSACTION;
+        THROW;
+    END CATCH;
+END
+GO
+
+CREATE OR ALTER PROCEDURE dbo.usp_Limpieza_Respaldar
+    @TokenSesion VARBINARY(32),
+    @Archivo NVARCHAR(400) = NULL OUTPUT
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    -- Respaldo completo previo a una limpieza de socios, en la carpeta de respaldos de la instancia. La ruta la decide el servidor.
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    DECLARE @SesionId BIGINT, @OperadorId BIGINT, @Usuario NVARCHAR(50), @Rol NVARCHAR(20), @ClaveHash NVARCHAR(256);
+    SET @Archivo = NULL;
+
+    IF @@TRANCOUNT > 0
+        THROW 50121, N'El respaldo no puede ejecutarse dentro de una transacción.', 1;
+
+    BEGIN TRY
+        BEGIN TRANSACTION;
+        EXEC dbo.usp_SesionOperador_ValidarEnTransaccion
+            @TokenSesion = @TokenSesion,
+            @ExigirAdmin = 1,
+            @PermitirCambioClavePendiente = 0,
+            @NumeroErrorSesion = 50097,
+            @MensajeErrorSesion = N'Solo un administrador con sesión vigente puede respaldar antes de una limpieza.',
+            @SesionId = @SesionId OUTPUT,
+            @OperadorId = @OperadorId OUTPUT,
+            @Usuario = @Usuario OUTPUT,
+            @Rol = @Rol OUTPUT,
+            @ClaveHash = @ClaveHash OUTPUT;
+        COMMIT TRANSACTION;
+    END TRY
+    BEGIN CATCH
+        IF @@TRANCOUNT > 0
+            ROLLBACK TRANSACTION;
+        THROW;
+    END CATCH;
+
+    DECLARE @Carpeta NVARCHAR(260) = CONVERT(NVARCHAR(260), SERVERPROPERTY('InstanceDefaultBackupPath'));
+    IF @Carpeta IS NULL OR LEN(@Carpeta) = 0
+        THROW 50121, N'La instancia no tiene una carpeta de respaldos configurada.', 1;
+    IF RIGHT(@Carpeta, 1) NOT IN (N'\', N'/')
+        SET @Carpeta += N'\';
+
+    DECLARE @Base SYSNAME = DB_NAME();
+    DECLARE @Ruta NVARCHAR(400) = @Carpeta + @Base + N'_antes_limpieza_' + FORMAT(SYSDATETIME(), N'yyyyMMdd_HHmmss_fff') + N'.bak';
+
+    BACKUP DATABASE @Base TO DISK = @Ruta WITH COPY_ONLY, CHECKSUM, STOP_ON_ERROR, INIT;
+    SET @Archivo = @Ruta;
 END
 GO
 

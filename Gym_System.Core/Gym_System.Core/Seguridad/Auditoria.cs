@@ -17,6 +17,7 @@ namespace Gym_System.Core
         public const string Sesion = "SESION";
         public const string Socio = "SOCIO";
         public const string Autorizacion = "AUTORIZACION";
+        public const string Configuracion = "CONFIGURACION";
     }
 
     public static class OperacionAuditoria
@@ -44,6 +45,11 @@ namespace Gym_System.Core
         public const string SocioCrear = "SOCIO_CREAR";
         public const string SocioEditar = "SOCIO_EDITAR";
         public const string SocioEliminar = "SOCIO_ELIMINAR";
+        /// <summary>Resumen de una limpieza de socios vencidos; cada socio borrado tiene además su SOCIO_ELIMINAR.</summary>
+        public const string SocioLimpieza = "SOCIO_LIMPIEZA";
+        /// <summary>Lo registra dbo.usp_Configuracion_FijarMesesLimpieza (migración 013).</summary>
+        public const string ConfiguracionEditar = "CONFIGURACION_EDITAR";
+        public const string ExportarCsv = "EXPORTAR_CSV";
         /// <summary>Primera huella de un socio que ya existía (#81). El detalle nunca incluye la plantilla.</summary>
         public const string SocioRegistrarHuella = "SOCIO_REGISTRAR_HUELLA";
         public const string SocioReemplazarHuella = "SOCIO_REEMPLAZAR_HUELLA";
