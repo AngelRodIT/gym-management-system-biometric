@@ -33,6 +33,8 @@ Al borrar se comprueba todo otra vez, con los socios y el plazo bloqueados:
 
 Un cobro cuenta como **sin resolver** si se inició hace 30 días o menos y no terminó en pago ni en anulación. Se resuelve en la ventana de cobro del puesto que lo inició, con «Verificar estado del cobro» o «Anular cobro pendiente». Ese puesto solo lo recuerda mientras el programa sigue abierto, así que pasados 30 días se considera abandonado y deja de impedir la limpieza.
 
+**«Eliminar» en Miembros** aplica las dos últimas filas de la tabla a cualquier socio, vencido o no: si tiene un cobro sin resolver o registros sin nombre guardado, no lo borra y explica el motivo. Lo comprueba con el socio bloqueado, así que si hay un cobro en curso espera a que termine. No hace un respaldo previo: eso es propio de la limpieza.
+
 Las excepciones de acceso registradas solo con el ID del socio guardan ahora también su nombre.
 
 El respaldo queda en la carpeta de respaldos de la instancia SQL como `<base>_antes_limpieza_<fecha>.bak`. **Contiene los datos y las huellas borradas**: aplíquele la misma custodia y retención que a los demás ([OPERATIONS.md](OPERATIONS.md), sección 1.5). La aplicación no borra estos archivos.

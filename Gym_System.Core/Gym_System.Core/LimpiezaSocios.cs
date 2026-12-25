@@ -8,7 +8,7 @@ using System.Linq;
 
 namespace Gym_System.Core
 {
-    /// <summary>Motivo por el que un socio vencido aparece en la lista pero no se puede borrar.</summary>
+    /// <summary>Motivo por el que un socio no se puede borrar, ni en la limpieza ni con «Eliminar» en Miembros.</summary>
     public enum ImpedimentoLimpieza
     {
         Ninguno = 0,
@@ -16,6 +16,31 @@ namespace Gym_System.Core
         SinNombreGuardado = 1,
         /// <summary>Tiene un cobro reciente iniciado y sin resolver: al borrarlo ya no podría completarse.</summary>
         CobroPendiente = 2
+    }
+
+    /// <summary>«Eliminar» no borró al socio porque se perdería el rastro de un cobro o de un acceso. El mensaje explica el motivo.</summary>
+    public sealed class SocioNoEliminableException : InvalidOperationException
+    {
+        public ImpedimentoLimpieza Impedimento { get; }
+
+        public SocioNoEliminableException(ImpedimentoLimpieza impedimento)
+            : base(Explicar(impedimento))
+        {
+            Impedimento = impedimento;
+        }
+
+        private static string Explicar(ImpedimentoLimpieza impedimento)
+        {
+            if (impedimento == ImpedimentoLimpieza.CobroPendiente)
+            {
+                return "No se eliminó al socio: tiene un cobro iniciado y sin resolver, que ya no podría completarse.\n\n" +
+                    "En el puesto donde se inició, abre la ventana de cobro del socio y usa «Verificar estado del cobro» o «Anular cobro pendiente». " +
+                    "Si nadie lo resuelve, deja de impedirlo " + LimpiezaSocios.DiasCobroPendiente.ToString(CultureInfo.InvariantCulture) +
+                    " días después de iniciarse.";
+            }
+
+            return "No se eliminó al socio: tiene pagos o excepciones de acceso antiguos que no guardaron su nombre y quedarían sin titular.";
+        }
     }
 
     /// <summary>Socio con la membresía vencida desde hace más del plazo configurado.</summary>
@@ -79,6 +104,9 @@ namespace Gym_System.Core
                       AND r.FechaEmisionUtc >= DATEADD(DAY, -" + DiasCobroPendiente.ToString(CultureInfo.InvariantCulture) + @", SYSUTCDATETIME())
                       AND NOT EXISTS (SELECT 1 FROM dbo.Pagos p WHERE p.ReferenciaOperacion = r.ReferenciaOperacion)
                       AND NOT EXISTS (SELECT 1 FROM dbo.ReferenciasCobroAnuladas a WHERE a.ReferenciaOperacion = r.ReferenciaOperacion))";
+
+        // Valores de ImpedimentoLimpieza.
+        private static readonly string Impedimento = "CASE WHEN " + SinNombreGuardado + " THEN 1 WHEN " + CobroPendiente + " THEN 2 ELSE 0 END";
 
         // Elegidos como tabla. XML y no STRING_SPLIT, que exige nivel de compatibilidad 130 y una base restaurada puede tener menos.
         private const string Elegidos = @"
@@ -174,7 +202,7 @@ namespace Gym_System.Core
                 SELECT m.id, m.nombre, me.nombre AS plan_, m.fechaFin,
                        DATEDIFF(MONTH, m.fechaFin, @Hoy) - CASE WHEN DATEADD(MONTH, DATEDIFF(MONTH, m.fechaFin, @Hoy), m.fechaFin) > @Hoy THEN 1 ELSE 0 END AS meses,
                        (SELECT MAX(p.Fecha) FROM dbo.Pagos p WHERE p.IdMiembro = m.id) AS ultimoPago,
-                       CASE WHEN " + SinNombreGuardado + @" THEN 1 WHEN " + CobroPendiente + @" THEN 2 ELSE 0 END AS impedimento
+                       " + Impedimento + @" AS impedimento
                 FROM dbo.Miembros m
                 LEFT JOIN dbo.Membresias me ON me.id = m.idMembresia
                 WHERE m.fechaFin < @Corte
@@ -326,6 +354,29 @@ namespace Gym_System.Core
             }
 
             return resultado;
+        }
+
+        /// <summary>
+        /// Deja bloqueado al socio hasta el final de la transacción, con el mismo UPDLOCK que toman los cobros, y dice qué impide
+        /// borrarlo. Null si ya no existe.
+        /// </summary>
+        internal static ImpedimentoLimpieza? BloquearYObtenerImpedimento(SqlConnection conn, SqlTransaction transaccion, long idMiembro)
+        {
+            // Dos consultas: con READ_COMMITTED_SNAPSHOT, la segunda ya ve lo que confirmó quien tenía bloqueado al socio.
+            // Una base anterior a la migración 007 no registra las referencias emitidas y no puede tener cobros pendientes.
+            string query = @"
+                DECLARE @Bloqueado BIGINT;
+                SELECT @Bloqueado = m.id FROM dbo.Miembros m WITH (UPDLOCK, ROWLOCK) WHERE m.id = @Id;
+                IF OBJECT_ID(N'dbo.ReferenciasCobroEmitidas', N'U') IS NULL
+                    SELECT CASE WHEN " + SinNombreGuardado + @" THEN 1 ELSE 0 END FROM dbo.Miembros m WHERE m.id = @Bloqueado;
+                ELSE
+                    SELECT " + Impedimento + @" FROM dbo.Miembros m WHERE m.id = @Bloqueado;";
+            using (SqlCommand cmd = new SqlCommand(query, conn, transaccion))
+            {
+                cmd.Parameters.Add("@Id", SqlDbType.BigInt).Value = idMiembro;
+                object valor = cmd.ExecuteScalar();
+                return valor == null ? (ImpedimentoLimpieza?)null : (ImpedimentoLimpieza)Convert.ToInt32(valor, CultureInfo.InvariantCulture);
+            }
         }
 
         private static void ExigirPlazoConfirmado(SqlConnection conn, SqlTransaction transaccion, int mesesConfirmados)
