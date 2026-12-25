@@ -53,8 +53,18 @@ Guarda tres archivos CSV en la carpeta elegida:
 - Un socio borrado aparece sin número. En el resumen, dos socios borrados con el mismo nombre se suman en una fila; el detalle los distingue por fecha.
 - Usan UTF-8, coma como separador y punto decimal.
 - Si ya existen los archivos de ese trimestre, se reemplazan los tres o ninguno. Si uno está abierto en Excel, los tres anteriores quedan como estaban.
-- Cada exportación queda en la auditoría como `EXPORTAR_CSV`, a nombre de quien la inició. Si su sesión se cierra, cambia o se revoca antes de terminar, no se guarda ningún archivo.
+- Si falla la publicación y tampoco se puede deshacer (por ejemplo, se pierde la red), el aviso dice qué archivo quedó con datos nuevos y cómo se llama el anterior, que termina en `.anterior`.
 - Dos puestos no pueden exportar a la vez en la misma carpeta: el segundo recibe un aviso y debe esperar.
+
+Cada exportación deja dos eventos en la auditoría, a nombre de quien la inició. El detalle de ambos lleva el mismo `Exportacion=…`:
+
+| Evento | Cuándo se registra |
+| :--- | :--- |
+| `EXPORTAR_CSV_AUTORIZAR` | Antes de publicar. Si no se puede confirmar, no se guarda ningún archivo definitivo. `EXITOSO` se refiere a la autorización, no a los archivos |
+| `EXPORTAR_CSV` | Al terminar. `EXITOSO`: se publicaron los tres. `ERROR`: el detalle dice si la carpeta quedó como estaba o hay que revisarla |
+
+- **Una autorización sin resultado** significa que el programa se cerró o perdió la conexión antes de anotarlo; no indica si se publicó. Revise la carpeta: si quedó algún archivo `.anterior`, es la versión previa, y los `.tmp` se pueden borrar. Repetir la exportación genera los tres de nuevo.
+- **Si la sesión se cierra, cambia o se revoca antes de la autorización**, no se publica nada. Después ya no detiene la publicación autorizada: dura lo que tarda en renombrar los archivos, y evitarlo obligaría a bloquear la sesión en SQL Server mientras responde la carpeta.
 
 ## 3. Miembros abre en «Activos»
 
