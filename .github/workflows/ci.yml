@@ -100,6 +100,12 @@ jobs:
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-configuracion.ps1 -SqlServerInstance "(localdb)\MSSQLLocalDB" -RequireSql
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Aviso de migraciones pendientes al iniciar sesión (Issue #92, SQL LocalDB)
+        id: test_migraciones
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-migraciones.ps1 -SqlServerInstance "(localdb)\MSSQLLocalDB" -RequireSql
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Publicar capturas de la ficha de Miembros
         if: always()
         uses: actions/upload-artifact@v4
@@ -141,6 +147,7 @@ jobs:
         env:
           OUTCOME_MIEMBROS_FICHA: ${{ steps.test_miembros_ficha.outcome }}
           OUTCOME_CONFIGURACION: ${{ steps.test_configuracion.outcome }}
+          OUTCOME_MIGRACIONES: ${{ steps.test_migraciones.outcome }}
           OUTCOME_PACKAGE: ${{ steps.build_package.outcome }}
           OUTCOME_TEST_PAQUETE: ${{ steps.test_paquete.outcome }}
           PACKAGE_NAME: ${{ steps.build_package.outputs.package_name }}
@@ -154,6 +161,7 @@ jobs:
             ('| `scripts/test-paquete.ps1` (instalación, actualización y reversión sobre LocalDB) | {0} |' -f $env:OUTCOME_TEST_PAQUETE),
             ('| `scripts/test-miembros-ficha.ps1` (ficha superpuesta de Miembros y registro de huella; capturas en el artefacto `ficha-miembros-capturas`) | {0} |' -f $env:OUTCOME_MIEMBROS_FICHA),
             ('| `scripts/test-configuracion.ps1` | {0} |' -f $env:OUTCOME_CONFIGURACION),
+            ('| `scripts/test-migraciones.ps1` | {0} |' -f $env:OUTCOME_MIGRACIONES),
             '',
             '> Pendiente fuera del runner: instalación en el puesto Windows limpio real con lector físico (ver `Docs/DEPLOYMENT.md`, sección 10).'
           )

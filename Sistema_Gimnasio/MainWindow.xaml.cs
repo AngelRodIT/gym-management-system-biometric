@@ -62,6 +62,7 @@ namespace Sistema_Gimnasio
             usuariosButton.Visibility = puedeGestionarUsuarios ? Visibility.Visible : Visibility.Collapsed;
             configuracionButton.Visibility = Autorizacion.TienePermisoActual(PermisoOperacion.ConfigurarSistema) ? Visibility.Visible : Visibility.Collapsed;
             ActualizarAvisoLimpieza();
+            ActualizarAvisoMigraciones();
             accesoButton.Visibility = Autorizacion.TienePermisoActual(PermisoOperacion.OperarAcceso) ? Visibility.Visible : Visibility.Collapsed;
             bloquearAccesoButton.Visibility = Autorizacion.TienePermisoActual(PermisoOperacion.OperarAcceso) ? Visibility.Visible : Visibility.Collapsed;
         }
@@ -579,6 +580,44 @@ namespace Sistema_Gimnasio
                     configuracionButton.ToolTip = "Configuración · socios vencidos por revisar: " + total;
                 }));
             });
+        }
+
+        private int _consultaAvisoMigraciones;
+
+        // Avisa si a la base le faltan migraciones. Se consulta en segundo plano al iniciar sesión, sin retrasarla; si la
+        // comprobación falla no se muestra nada: un fallo de conexión ya lo cuentan las propias vistas.
+        private void ActualizarAvisoMigraciones()
+        {
+            int consulta = ++_consultaAvisoMigraciones;
+            avisoMigraciones.Visibility = Visibility.Collapsed;
+
+            Task.Run(() => new ComprobacionMigraciones().Comprobar()).ContinueWith(t =>
+            {
+                if (t.Exception != null)
+                {
+                    // Leer la excepción la marca como observada.
+                    System.Diagnostics.Trace.TraceWarning("No se pudieron comprobar las migraciones de la base: " + t.Exception.GetBaseException().Message);
+                    return;
+                }
+
+                if (Dispatcher.HasShutdownStarted) return;
+                Dispatcher.BeginInvoke((Action)(() =>
+                {
+                    if (consulta == _consultaAvisoMigraciones) MostrarAvisoMigraciones(t.Result);
+                }));
+            });
+        }
+
+        private void MostrarAvisoMigraciones(ResultadoMigraciones resultado)
+        {
+            txtMigracionesTitulo.Text = resultado.Titulo;
+            txtMigracionesDetalle.Text = resultado.Detalle;
+            avisoMigraciones.Visibility = resultado.HayAviso ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        private void ocultarMigracionesButton_Click(object sender, RoutedEventArgs e)
+        {
+            avisoMigraciones.Visibility = Visibility.Collapsed;
         }
 
         private void cambiarClaveButton_Click(object sender, RoutedEventArgs e)

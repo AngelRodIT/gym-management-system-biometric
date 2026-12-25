@@ -1,4 +1,5 @@
 using System;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Input;
 using Gym_System.Core;
@@ -116,6 +117,7 @@ namespace Sistema_Gimnasio
             catch (EsquemaNoMigradoException ex)
             {
                 MostrarError(ex.Message);
+                PrecisarMigracionesPendientes();
             }
             catch (Exception ex)
             {
@@ -126,6 +128,25 @@ namespace Sistema_Gimnasio
                 claveIngresada = string.Empty;
                 btnIngresar.IsEnabled = true;
             }
+        }
+
+        // Sin las migraciones de operadores no se puede entrar ni ver el aviso de la ventana principal: se dice aquí cuáles faltan.
+        private void PrecisarMigracionesPendientes()
+        {
+            string mensaje = txtError.Text;
+            Task.Run(() => new ComprobacionMigraciones().Comprobar()).ContinueWith(t =>
+            {
+                // Leer la excepción la marca como observada; el error que ya se muestra basta.
+                if (t.Exception != null || t.Result.Faltan.Count == 0 || Dispatcher.HasShutdownStarted) return;
+                Dispatcher.BeginInvoke((Action)(() =>
+                {
+                    if (txtError.Visibility == Visibility.Visible && txtError.Text == mensaje)
+                    {
+                        MostrarError("No se puede iniciar sesión. " + t.Result.Titulo +
+                            " El responsable del sistema " + t.Result.Solucion);
+                    }
+                }));
+            });
         }
 
         private void MostrarError(string mensaje)
