@@ -156,7 +156,7 @@ public static class Prueba
 
     private static string Emitir(long id, int diasAtras)
     {
-        string referencia = Guid.NewGuid().ToString("N");
+        string referencia = CobroReferencia.GenerarNueva();
         Sql<int>("INSERT INTO dbo.ReferenciasCobroEmitidas (ReferenciaOperacion, IdMiembro, OperadorId, OperadorUsuario, FechaEmisionUtc) SELECT N'" + referencia + "', " + id +
             ", id, usuario, DATEADD(DAY, -" + diasAtras + ", SYSUTCDATETIME()) FROM dbo.Operadores WHERE usuario = N'recep'; SELECT 1");
         return referencia;
@@ -186,16 +186,30 @@ public static class Prueba
     }
 
     // Proceso aparte, como otro puesto: cobra con el código real de la aplicación y la sesión de recepción.
-    private static void Cobrar(long id)
+    private static void Cobrar(long id, string referencia)
     {
         ConfigurarAuditoria();
         using (Sesion("recep", RolOperador.Recepcion))
         {
             Miembro_Conexion conexion = new Miembro_Conexion(_cs);
             ResumenCobro resumen = conexion.PrepararResumenCobro(id, Sql<long>("SELECT MIN(id) FROM dbo.Membresias"), DateTime.Now);
-            ResultadoRegistroPago r = conexion.RegistrarPagoIdempotente(SolicitudCobro.CrearConfirmada(resumen, "Efectivo", Guid.NewGuid().ToString("N")));
+            ResultadoRegistroPago r = conexion.RegistrarPagoIdempotente(SolicitudCobro.CrearConfirmada(resumen, "Efectivo", referencia));
             Console.WriteLine(r.Exitoso ? "COBRADO" : "RECHAZADO");
         }
+    }
+
+    // El primer paso del cobro real: registra la referencia. El cobro queda iniciado y sin resolver.
+    private static void IniciarCobro(long id, string referencia)
+    {
+        ConfigurarAuditoria();
+        using (Sesion("recep", RolOperador.Recepcion)) new Miembro_Conexion(_cs).RegistrarReferenciaPendiente(id, referencia);
+        Console.WriteLine("INICIADO");
+    }
+
+    private static Process OtroPuesto(string accion, long id, string referencia)
+    {
+        return Process.Start(new ProcessStartInfo(typeof(Prueba).Assembly.Location, "\"" + _cs + "\" \"" + _login + "\" " + accion + " " + id + " " + referencia)
+            { UseShellExecute = false, RedirectStandardOutput = true });
     }
 
     private static void ConfigurarAuditoria()
@@ -208,7 +222,8 @@ public static class Prueba
     {
         Console.OutputEncoding = new UTF8Encoding(false);
         _cs = args[0]; _login = args[1];
-        if (args[2] == "cobrar") { Cobrar(long.Parse(args[3])); return 0; }
+        if (args[2] == "cobrar") { Cobrar(long.Parse(args[3]), args[4]); return 0; }
+        if (args[2] == "iniciar") { IniciarCobro(long.Parse(args[3]), args[4]); return 0; }
         string carpeta = args[2];
         _respaldos = args[3];
         try { Correr(carpeta); }
@@ -301,6 +316,9 @@ public static class Prueba
             ProbarPlazo(limpieza);
             ProbarCobroEnCurso(limpieza);
             ProbarExcepcionSinTexto(limpieza);
+            ProbarEliminar();
+            ProbarEliminarConCobroSimultaneo();
+            ProbarExcepcionSimultanea();
 
             // Si el respaldo no puede hacerse, no se borra a nadie.
             Sql<int>("EXEC(N'ALTER PROCEDURE dbo.usp_Limpieza_Respaldar @TokenSesion VARBINARY(32), @Archivo NVARCHAR(400) = NULL OUTPUT AS THROW 50121, N''sin espacio'', 1;'); SELECT 1");
@@ -441,8 +459,7 @@ public static class Prueba
             // Se retiene el plan con UPDLOCK, que no estorba al resumen previo: el cobro real se detiene a la mitad, con el socio ya bloqueado.
             using (var k = new SqlCommand("SELECT COUNT(*) FROM dbo.Membresias WITH (UPDLOCK, HOLDLOCK); SELECT @@SPID", caja, tx))
             using (SqlDataReader lector = k.ExecuteReader()) { lector.NextResult(); lector.Read(); spidPlan = Convert.ToInt32(lector.GetValue(0)); }
-            var psi = new ProcessStartInfo(typeof(Prueba).Assembly.Location, "\"" + _cs + "\" \"" + _login + "\" cobrar " + socio) { UseShellExecute = false, RedirectStandardOutput = true };
-            using (Process cobro = Process.Start(psi))
+            using (Process cobro = OtroPuesto("cobrar", socio, CobroReferencia.GenerarNueva()))
             {
                 Task<string> salida = cobro.StandardOutput.ReadToEndAsync();
                 bool cobroDetenido = EsperarBloqueadoPor(spidPlan);
@@ -472,6 +489,198 @@ public static class Prueba
         ResultadoLimpieza r = limpieza.Ejecutar(new[] { socio, antiguo }, 3);
         Comprobar("Una excepción registrada solo con el ID conserva el nombre tras borrar al socio; una antigua sin nombre lo impide", r.Borrados == 1 && !Existe(socio) && Existe(antiguo) &&
             impedimento == ImpedimentoLimpieza.SinNombreGuardado && Sql<int>("SELECT COUNT(*) FROM dbo.ExcepcionesAcceso WHERE miembroId IS NULL AND socioReferencia = N'Entró con excepción'") == 1);
+    }
+
+    private static int Bajas(long id) { return Sql<int>("SELECT COUNT(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'SOCIO_ELIMINAR' AND entidadId = " + id); }
+
+    private static ImpedimentoLimpieza? Rechazo(Exception ex) { return ex is SocioNoEliminableException ? ((SocioNoEliminableException)ex).Impedimento : (ImpedimentoLimpieza?)null; }
+
+    // «Eliminar» en la ficha de Miembros (#100): los mismos impedimentos que la limpieza, también para socios vigentes.
+    private static void ProbarEliminar()
+    {
+        Miembro_Conexion miembros = new Miembro_Conexion(_cs);
+        long vigente = Vencido("Eliminar con cobro pendiente"), abandonado = Vencido("Eliminar con cobro abandonado"), anulado = Vencido("Eliminar con cobro anulado");
+        Sql<int>("UPDATE dbo.Miembros SET estado = N'Activo', fechaFin = DATEADD(MONTH, 1, GETDATE()) WHERE id = " + vigente + "; SELECT 1");
+        string referencia = Emitir(vigente, LimpiezaSocios.DiasCobroPendiente - 1), refAnulada = Emitir(anulado, 0);
+        Emitir(abandonado, LimpiezaSocios.DiasCobroPendiente + 1);
+
+        Exception ex = Error(() => miembros.EliminarUsuario(vigente));
+        Comprobar("Eliminar: con un cobro pendiente no borra ni audita la baja, y explica cómo resolverlo", Rechazo(ex) == ImpedimentoLimpieza.CobroPendiente && Existe(vigente) && Bajas(vigente) == 0 &&
+            ex.Message.Contains("sin resolver") && ex.Message.Contains("Anular cobro pendiente") && ex.Message.Contains("espera a que termine") && ex.Message.Contains("no aparecen o siguen deshabilitados") && ex.Message.Contains("30 días"), ex == null ? "sin error" : ex.Message);
+
+        miembros.AnularReferenciaPendiente(vigente, referencia, "Prueba de baja");
+        miembros.AnularReferenciaPendiente(anulado, refAnulada, "Prueba de baja");
+        Comprobar("Eliminar: anulado o abandonado hace más de 30 días, el cobro ya no lo impide", miembros.EliminarUsuario(vigente) && miembros.EliminarUsuario(anulado) && miembros.EliminarUsuario(abandonado) &&
+            !Existe(vigente) && !Existe(anulado) && !Existe(abandonado) && Bajas(vigente) == 1);
+        Comprobar("Eliminar: un socio que ya no existe devuelve false sin auditar otra baja", !miembros.EliminarUsuario(vigente) && Bajas(vigente) == 1);
+
+        long conPago = Sql<long>("SELECT id FROM dbo.Miembros WHERE nombre = N'Vencido sin nombre en pagos'"), conExcepcion = Sql<long>("SELECT id FROM dbo.Miembros WHERE nombre = N'Excepción antigua'");
+        Exception pago = Error(() => miembros.EliminarUsuario(conPago)), excepcion = Error(() => miembros.EliminarUsuario(conExcepcion));
+        Comprobar("Eliminar: pagos o excepciones sin nombre guardado conservan a su titular", Rechazo(pago) == ImpedimentoLimpieza.SinNombreGuardado && Rechazo(excepcion) == ImpedimentoLimpieza.SinNombreGuardado &&
+            Sql<int>("SELECT (SELECT COUNT(*) FROM dbo.Pagos WHERE IdMiembro = " + conPago + ") + (SELECT COUNT(*) FROM dbo.ExcepcionesAcceso WHERE miembroId = " + conExcepcion + ")") == 2, pago == null ? "sin error" : pago.Message);
+    }
+
+    private static void ProbarEliminarConCobroSimultaneo()
+    {
+        long socio = Vencido("Eliminar durante un cobro");
+        string referencia = CobroReferencia.GenerarNueva();
+        Miembro_Conexion miembros = new Miembro_Conexion(_cs);
+        using (var caja = new SqlConnection(_cs))
+        {
+            caja.Open();
+            SqlTransaction tx = caja.BeginTransaction();
+            int spidCaja;
+            // El otro puesto se detiene al iniciar el cobro: ya bloqueó al socio, pero todavía no escribió la referencia.
+            using (var k = new SqlCommand("SELECT COUNT(*) FROM dbo.ReferenciasCobroAnuladas WITH (TABLOCKX, HOLDLOCK); SELECT @@SPID", caja, tx))
+            using (SqlDataReader lector = k.ExecuteReader()) { lector.NextResult(); lector.Read(); spidCaja = Convert.ToInt32(lector.GetValue(0)); }
+            using (Process inicio = OtroPuesto("iniciar", socio, referencia))
+            {
+                Task<string> salida = inicio.StandardOutput.ReadToEndAsync();
+                bool inicioDetenido = EsperarBloqueadoPor(spidCaja);
+                int spidInicio = inicioDetenido ? Sql<int>("SELECT MIN(session_id) FROM sys.dm_exec_requests WHERE database_id = DB_ID() AND blocking_session_id = " + spidCaja) : -1;
+                Task<Exception> tarea = Task.Run(() => Error(() => miembros.EliminarUsuario(socio)));
+                bool bajaDetenida = EsperarBloqueadoPor(spidInicio);
+                tx.Rollback();
+                Exception ex = tarea.Result;
+                inicio.WaitForExit();
+                Comprobar("Eliminar: si otro puesto está iniciando un cobro, espera y conserva al socio", inicioDetenido && bajaDetenida && salida.Result.Contains("INICIADO") &&
+                    Rechazo(ex) == ImpedimentoLimpieza.CobroPendiente && Existe(socio) && Bajas(socio) == 0,
+                    "inicio detenido=" + inicioDetenido + ", baja detenida=" + bajaDetenida + ", inicio=" + salida.Result.Trim() + ", error=" + (ex == null ? "ninguno" : ex.Message));
+            }
+        }
+
+        using (Process cobro = OtroPuesto("cobrar", socio, referencia))
+        {
+            string salida = cobro.StandardOutput.ReadToEnd();
+            cobro.WaitForExit();
+            Comprobar("Eliminar: ese cobro se completa después y, ya pagado, la baja conserva el pago con el nombre", salida.Contains("COBRADO") && miembros.EliminarUsuario(socio) && !Existe(socio) &&
+                Sql<int>("SELECT COUNT(*) FROM dbo.Pagos WHERE ReferenciaOperacion = N'" + referencia + "' AND IdMiembro IS NULL AND NombreSocioHistorico = N'Eliminar durante un cobro'") == 1, salida.Trim());
+        }
+    }
+
+    // Otro puesto con una versión anterior a #97 registra una excepción solo con el ID, sin nombre, mientras se borra al socio.
+    // Con lectura normal y con lectura versionada (RCSI), desde «Eliminar» y desde la limpieza.
+    private static void ProbarExcepcionSimultanea()
+    {
+        try
+        {
+            foreach (bool versionada in new[] { false, true })
+            {
+                FijarLecturaVersionada(versionada);
+                foreach (bool enLimpieza in new[] { false, true })
+                {
+                    string caso = (enLimpieza ? "Limpieza" : "Eliminar") + (versionada ? " con RCSI" : "") + ": ";
+                    ProbarExcepcionYaEscrita(caso, enLimpieza);
+                    ProbarExcepcionTrasComprobar(caso, enLimpieza, versionada);
+                }
+            }
+        }
+        finally { FijarLecturaVersionada(false); }
+        ProbarExcepcionDuranteLaRevision();
+    }
+
+    // La limpieza se detiene mientras revisa a los elegidos, antes de borrar: recepción sigue registrando excepciones.
+    private static void ProbarExcepcionDuranteLaRevision()
+    {
+        long borrado = Vencido("Limpieza sin novedad"), conservado = Vencido("Entra durante la limpieza");
+        using (var otro = new SqlConnection(_cs))
+        {
+            otro.Open();
+            SqlTransaction tx = null;
+            int spid;
+            using (var k = new SqlCommand("SELECT @@SPID", otro)) spid = Convert.ToInt32(k.ExecuteScalar());
+            Task<ResultadoLimpieza> tarea = Task.Run(() => Con<LimpiezaSocios>(3, () =>
+            {
+                tx = otro.BeginTransaction();
+                using (var k = new SqlCommand("SELECT COUNT(*) FROM dbo.ReferenciasCobroEmitidas WITH (TABLOCKX, HOLDLOCK)", otro, tx)) k.ExecuteScalar();
+            }).Ejecutar(new[] { borrado, conservado }, 3));
+            bool detenida = EsperarBloqueadoPor(spid);
+            string insertar = "SET LOCK_TIMEOUT 500; INSERT INTO dbo.ExcepcionesAcceso (miembroId, socioReferencia, decision, motivo, operadorId, operadorUsuario) " +
+                "SELECT m.id, m.nombre, N'PERMITIDO', N'Durante la limpieza', o.id, o.usuario FROM dbo.Miembros m CROSS JOIN dbo.Operadores o WHERE o.usuario = N'recep' AND m.id = ";
+            Exception ajena = Error(() => Sql<int>(insertar + "(SELECT MIN(id) FROM dbo.Miembros WHERE nombre = N'Activo'); SELECT 1"));
+            Exception propia = Error(() => Sql<int>(insertar + conservado + "; SELECT 1"));
+            tx.Rollback();
+            ResultadoLimpieza r = tarea.Result;
+            Comprobar("Limpieza: mientras revisa no detiene a recepción, y conserva a quien recibe una excepción sin dejar auditada su baja", detenida && ajena == null && propia == null &&
+                r.Borrados == 1 && r.Cambiados == 1 && !Existe(borrado) && Existe(conservado) && Bajas(borrado) == 1 && Bajas(conservado) == 0,
+                "detenida=" + detenida + ", excepciones=" + ((ajena ?? propia) == null ? "registradas" : (ajena ?? propia).Message) + ", borrados=" + r.Borrados + ", cambiados=" + r.Cambiados);
+        }
+    }
+
+    private static void FijarLecturaVersionada(bool activa)
+    {
+        SqlConnection.ClearAllPools();
+        Sql<int>("DECLARE @s NVARCHAR(300) = N'ALTER DATABASE [' + DB_NAME() + N'] SET READ_COMMITTED_SNAPSHOT " + (activa ? "ON" : "OFF") + " WITH ROLLBACK IMMEDIATE'; EXEC(@s); SELECT 1");
+        if (Sql<bool>("SELECT is_read_committed_snapshot_on FROM sys.databases WHERE database_id = DB_ID()") != activa) throw new InvalidOperationException("No cambió READ_COMMITTED_SNAPSHOT.");
+    }
+
+    // «antes» se ejecuta justo antes de la transacción que borra; en la limpieza, después del respaldo.
+    private static Task<Exception> Borrar(long socio, bool enLimpieza, Action antes)
+    {
+        if (!enLimpieza) antes();
+        return Task.Run(() => Error(() =>
+        {
+            if (enLimpieza) Con<LimpiezaSocios>(3, antes).Ejecutar(new[] { socio }, 3);
+            else new Miembro_Conexion(_cs).EliminarUsuario(socio);
+        }));
+    }
+
+    private static string InsertarExcepcion(long socio)
+    {
+        return "INSERT INTO dbo.ExcepcionesAcceso (miembroId, decision, motivo, operadorId, operadorUsuario) SELECT " + socio + ", N'PERMITIDO', N'Puesto sin actualizar', id, usuario FROM dbo.Operadores WHERE usuario = N'recep'; ";
+    }
+
+    private const string SinTitular = "SELECT COUNT(*) FROM dbo.ExcepcionesAcceso WHERE miembroId IS NULL AND socioReferencia IS NULL";
+
+    private static void ProbarExcepcionYaEscrita(string caso, bool enLimpieza)
+    {
+        long socio = Vencido("Excepción en curso");
+        using (var otro = new SqlConnection(_cs))
+        {
+            otro.Open();
+            SqlTransaction tx = null;
+            int spid;
+            using (var k = new SqlCommand("SELECT @@SPID", otro)) spid = Convert.ToInt32(k.ExecuteScalar());
+            Task<Exception> tarea = Borrar(socio, enLimpieza, () =>
+            {
+                tx = otro.BeginTransaction();
+                using (var k = new SqlCommand(InsertarExcepcion(socio), otro, tx)) k.ExecuteNonQuery();
+            });
+            bool detenido = EsperarBloqueadoPor(spid);
+            tx.Commit();
+            Exception ex = tarea.Result;
+            Comprobar(caso + "si otro puesto está registrando una excepción sin nombre, espera y conserva al socio", detenido && Existe(socio) && Sql<int>(SinTitular) == 0 &&
+                (enLimpieza ? ex == null : Rechazo(ex) == ImpedimentoLimpieza.SinNombreGuardado), "detenido=" + detenido + ", error=" + (ex == null ? "ninguno" : ex.Message));
+        }
+    }
+
+    private static void ProbarExcepcionTrasComprobar(string caso, bool enLimpieza, bool versionada)
+    {
+        long socio = Vencido("Excepción tardía");
+        using (var otro = new SqlConnection(_cs))
+        {
+            otro.Open();
+            SqlTransaction tx = null;
+            int spid;
+            using (var k = new SqlCommand("SELECT @@SPID", otro)) spid = Convert.ToInt32(k.ExecuteScalar());
+            // «Eliminar» se detiene a media comprobación, antes de pedir el DELETE. Con RCSI esa lectura no
+            // espera a nadie, y la limpieza vuelve a comprobar en el propio DELETE: ahí un bloqueo compartido del socio detiene solo el DELETE.
+            string pausa = !enLimpieza && !versionada ? "SELECT COUNT(*) FROM dbo.ReferenciasCobroEmitidas WITH (TABLOCKX, HOLDLOCK)"
+                : "SELECT COUNT(*) FROM dbo.Miembros WITH (REPEATABLEREAD, ROWLOCK) WHERE id = " + socio;
+            Task<Exception> tarea = Borrar(socio, enLimpieza, () =>
+            {
+                tx = otro.BeginTransaction();
+                using (var k = new SqlCommand(pausa, otro, tx)) k.ExecuteScalar();
+            });
+            bool detenido = EsperarBloqueadoPor(spid);
+            SqlException espera = Error(() => Sql<int>("SET LOCK_TIMEOUT 500; " + InsertarExcepcion(socio) + "SELECT 1")) as SqlException;
+            tx.Rollback();
+            Exception ex = tarea.Result;
+            SqlException despues = Error(() => Sql<int>(InsertarExcepcion(socio) + "SELECT 1")) as SqlException;
+            Comprobar(caso + "una excepción sin nombre no se cuela entre la comprobación y el borrado", detenido && espera != null && espera.Number == 1222 && ex == null && !Existe(socio) &&
+                despues != null && despues.Number == 547 && Sql<int>(SinTitular) == 0,
+                "detenido=" + detenido + ", excepción=" + (espera == null ? "registrada" : espera.Message) + ", borrado=" + (ex == null ? "sin error" : ex.Message));
+        }
     }
 
     private static ExportacionTrimestral new_Exportacion() { return Con<ExportacionTrimestral>(0, null); }
@@ -807,7 +1016,7 @@ INSERT INTO dbo.Asistencias (IdMiembro, Origen, NombreSocioHistorico) SELECT id,
         $partes = $linea -split "`t", 3
         if ($partes.Count -eq 3) { Assert-Check $partes[1] ($partes[0] -eq "PASS") $partes[2] }
     }
-    Assert-Check "Se ejecutaron todas las comprobaciones" ($passedChecks + $failedChecks -ge 67) "$($passedChecks + $failedChecks)"
+    Assert-Check "Se ejecutaron todas las comprobaciones" ($passedChecks + $failedChecks -ge 82) "$($passedChecks + $failedChecks)"
 } catch {
     Assert-Check "Prueba de configuración" $false $_.Exception.Message
 } finally {
