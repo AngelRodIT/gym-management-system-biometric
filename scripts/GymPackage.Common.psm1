@@ -1116,12 +1116,17 @@ function Set-GymDatabaseMigrationNumber {
         [Parameter(Mandatory = $true)][string]$SqlcmdExe,
         [Parameter(Mandatory = $true)][string]$ServerInstance,
         [Parameter(Mandatory = $true)][string]$Database,
-        [Parameter(Mandatory = $true)][int]$Number
+        [Parameter(Mandatory = $true)][int]$Number,
+        [System.Data.SqlClient.SqlConnection]$LockConnection = $null
     )
     $query = "SET NOCOUNT ON; IF EXISTS (SELECT 1 FROM sys.extended_properties WHERE class = 0 AND name = N'GymMigracionAplicada') " +
         "EXEC sys.sp_updateextendedproperty @name = N'GymMigracionAplicada', @value = N'$Number'; " +
         "ELSE EXEC sys.sp_addextendedproperty @name = N'GymMigracionAplicada', @value = N'$Number';"
-    [void](Invoke-GymSqlcmd -SqlcmdExe $SqlcmdExe -ServerInstance $ServerInstance -Database $Database -Query $query -Description "Registro de la última migración aplicada")
+    if ($null -ne $LockConnection) {
+        [void](Invoke-GymLockedScript -Connection $LockConnection -Database $Database -Query $query -Description "Registro de la última migración aplicada")
+    } else {
+        [void](Invoke-GymSqlcmd -SqlcmdExe $SqlcmdExe -ServerInstance $ServerInstance -Database $Database -Query $query -Description "Registro de la última migración aplicada")
+    }
 }
 
 function Enter-GymMigrationLock {
@@ -1144,6 +1149,7 @@ function Enter-GymMigrationLock {
     $b["Integrated Security"] = $true
     $b["Pooling"] = $false
     $b["Connect Timeout"] = 15
+    $b["ConnectRetryCount"] = 0 # una reconexión automática seguiría trabajando sin el bloqueo
     $conn = New-Object System.Data.SqlClient.SqlConnection($b.ConnectionString)
     try {
         $conn.Open()
@@ -1178,6 +1184,131 @@ function Test-GymMigrationLock {
         [void]$cmd.Parameters.AddWithValue("@Recurso", (Get-GymMigrationLockName -Database $Database))
         return ([string]$cmd.ExecuteScalar() -eq "Exclusive")
     } catch { return $false }
+}
+
+function Invoke-GymLockedScript {
+    <#
+    .SYNOPSIS
+        Ejecuta un script .sql (con separadores GO) en la MISMA conexión que mantiene el bloqueo de migración (#83).
+    .DESCRIPTION
+        El bloqueo es de la sesión. Con sqlcmd los scripts iban en otras conexiones y seguían aplicándose aunque el bloqueo se
+        hubiera perdido y otro puesto ya estuviera migrando. Aquí, si la conexión cae, SQL Server suelta el bloqueo y aborta el
+        lote a la vez, y los siguientes no llegan a ejecutarse: esta función nunca abre otra conexión.
+        Se detiene en el primer lote con error (como sqlcmd -b) y devuelve los mensajes (PRINT). Admite $(Variable), pero no los
+        comandos propios de sqlcmd (:r, :setvar).
+    #>
+    param(
+        $Connection,
+        [string]$Database = "master",
+        [string]$InputFile = "",
+        [string]$Query = "",
+        [hashtable]$Variables = @{},
+        [string]$Description = "script SQL"
+    )
+    if ($null -eq $Connection -or $Connection.State -ne [System.Data.ConnectionState]::Open) {
+        throw "$Description no se ejecutó: se perdió el bloqueo de migración (conexión con SQL Server interrumpida)."
+    }
+    $text = if (-not [string]::IsNullOrWhiteSpace($InputFile)) { [System.IO.File]::ReadAllText($InputFile) } else { $Query }
+    if ([string]::IsNullOrWhiteSpace($text)) { throw "Invoke-GymLockedScript requiere -InputFile o -Query con contenido." }
+    foreach ($k in $Variables.Keys) { $text = $text.Replace('$(' + $k + ')', [string]$Variables[$k]) }
+    # Cada script empieza con las opciones de una sesión nueva: las que fija el anterior no deben heredarse.
+    $batches = @("SET XACT_ABORT OFF; SET NOCOUNT OFF;") + [regex]::Split($text, '(?im)^[ \t]*GO[ \t]*\r?$')
+    $lines = New-Object System.Collections.Generic.List[string]
+    $handler = [System.Data.SqlClient.SqlInfoMessageEventHandler]({
+        param($EventSource, $EventData)
+        foreach ($l in ($EventData.Message -split "`r?`n")) { $lines.Add($l) }
+    }.GetNewClosure())
+    $Connection.add_InfoMessage($handler)
+    try {
+        $Connection.ChangeDatabase($Database)
+        foreach ($batch in $batches) {
+            if ([string]::IsNullOrWhiteSpace($batch)) { continue }
+            $cmd = $Connection.CreateCommand()
+            $cmd.CommandTimeout = 0
+            $cmd.CommandText = $batch
+            [void]$cmd.ExecuteNonQuery()
+        }
+    } catch {
+        $sqlEx = $_.Exception
+        while ($null -ne $sqlEx -and $sqlEx -isnot [System.Data.SqlClient.SqlException]) { $sqlEx = $sqlEx.InnerException }
+        $detail = if ($null -eq $sqlEx) { $_.Exception.Message } else {
+            (@($sqlEx.Errors) | ForEach-Object { "Msg $($_.Number), Level $($_.Class), State $($_.State), Line $($_.LineNumber): $($_.Message)" }) -join [Environment]::NewLine
+        }
+        # sqlcmd cerraba su sesión al fallar; esta sigue viva y no debe conservar una transacción a medias.
+        $alive = $false
+        if ($Connection.State -eq [System.Data.ConnectionState]::Open) {
+            try {
+                $undo = $Connection.CreateCommand()
+                $undo.CommandText = "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;"
+                [void]$undo.ExecuteNonQuery()
+                $alive = $true
+            } catch { $detail += " | $($_.Exception.Message)" }
+        }
+        if (-not $alive) { $detail += " | Se perdió el bloqueo de migración (conexión con SQL Server interrumpida)." }
+        throw "$Description falló:$([Environment]::NewLine)$detail"
+    } finally {
+        $Connection.remove_InfoMessage($handler)
+        if ($Connection.State -eq [System.Data.ConnectionState]::Open) {
+            # Fuera de la base: una sesión abierta en ella estorba a SINGLE_USER, y APPLOCK_MODE se consulta desde master.
+            try { $Connection.ChangeDatabase("master") } catch { Write-Warning "No se pudo volver a master tras '$Description': $($_.Exception.Message)" }
+        }
+    }
+    return ,$lines
+}
+
+function Get-GymLaterDatabaseActivity {
+    <#
+    .SYNOPSIS
+        Busca en el historial de la instancia (msdb) señales de que otro puesto actualizó o restauró la base después de una
+        operación (#83). Devuelve el motivo para no restaurar ni eliminar la base, o "" si no hay ninguno.
+    .DESCRIPTION
+        Todos los instaladores, también los de paquetes antiguos, respaldan la base antes de migrarla o revertirla, y SQL Server
+        anota cada respaldo y restauración en msdb. Un respaldo programado o de la aplicación cuenta igual: no se distingue de
+        uno del instalador, y en la duda no se restaura. Se ignoran las instantáneas (VSS), que ningún instalador hace.
+          - Con -BackupSetGuid: respaldos o restauraciones posteriores a ese respaldo (se excluyen los de -OwnBackupSetGuid).
+          - Con -FamilyGuid (base creada por la operación, sin respaldo propio): cualquier respaldo de esa base.
+    #>
+    param(
+        [Parameter(Mandatory = $true)]$Connection,
+        [Parameter(Mandatory = $true)][string]$Database,
+        [string]$BackupSetGuid = "",
+        [string[]]$OwnBackupSetGuid = @(),
+        [string]$FamilyGuid = ""
+    )
+    $reference = if (-not [string]::IsNullOrWhiteSpace($FamilyGuid)) { $FamilyGuid } else { $BackupSetGuid }
+    $parsed = [Guid]::Empty
+    if (-not [Guid]::TryParse($reference, [ref]$parsed)) { return "La operación no registra la identidad de su respaldo o de su base, y no se puede comprobar si otro puesto la cambió" }
+    $cmd = $Connection.CreateCommand()
+    $cmd.CommandTimeout = 60
+    if (-not [string]::IsNullOrWhiteSpace($FamilyGuid)) {
+        $cmd.CommandText = @"
+SELECT TOP (1) N'La base se respaldó (' + CONVERT(NVARCHAR(19), backup_finish_date, 120) + N') después de que esta operación la creara'
+FROM msdb.dbo.backupset WHERE family_guid = @Ref AND is_snapshot = 0 ORDER BY backup_set_id DESC;
+"@
+    } else {
+        $own = @(@($OwnBackupSetGuid) + $BackupSetGuid | Where-Object { [Guid]::TryParse([string]$_, [ref]([Guid]::Empty)) } | ForEach-Object { "'" + ([Guid]$_).ToString("D") + "'" }) -join ", "
+        $cmd.CommandText = @"
+DECLARE @Id INT, @Fin DATETIME;
+SELECT TOP (1) @Id = backup_set_id, @Fin = backup_finish_date FROM msdb.dbo.backupset WHERE backup_set_uuid = @Ref ORDER BY backup_set_id;
+IF @Id IS NULL
+    SELECT N'El historial de la instancia (msdb) no contiene el respaldo de esta operación, y no se puede comprobar si otro puesto cambió la base';
+ELSE
+    SELECT TOP (1) Motivo FROM (
+        SELECT backup_finish_date AS Fecha, N'La base se volvió a respaldar (' + CONVERT(NVARCHAR(19), backup_finish_date, 120) + N') después del respaldo de esta operación' AS Motivo
+        FROM msdb.dbo.backupset
+        WHERE database_name = @Db AND type = 'D' AND is_snapshot = 0 AND backup_set_id > @Id AND backup_set_uuid NOT IN ($own)
+        UNION ALL
+        SELECT rh.restore_date, N'La base se restauró desde otro respaldo (' + CONVERT(NVARCHAR(19), rh.restore_date, 120) + N') después del respaldo de esta operación'
+        FROM msdb.dbo.restorehistory AS rh INNER JOIN msdb.dbo.backupset AS bs ON bs.backup_set_id = rh.backup_set_id
+        WHERE rh.destination_database_name = @Db AND rh.restore_date >= @Fin AND bs.backup_set_uuid NOT IN ($own)
+    ) AS x ORDER BY Fecha DESC;
+"@
+    }
+    [void]$cmd.Parameters.Add("@Ref", [System.Data.SqlDbType]::UniqueIdentifier)
+    $cmd.Parameters["@Ref"].Value = $parsed
+    [void]$cmd.Parameters.Add("@Db", [System.Data.SqlDbType]::NVarChar, 128)
+    $cmd.Parameters["@Db"].Value = $Database
+    return [string]$cmd.ExecuteScalar()
 }
 
 function Get-GymSqlInstanceInfo {

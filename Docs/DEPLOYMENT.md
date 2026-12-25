@@ -476,7 +476,8 @@ Al recuperar (`-RecoverOnly` o al iniciar cualquier operación), el instalador d
 
 - Si la base ya está en destino, todos los renombrados están hechos y `app` es la versión de destino, **completa la operación hacia delante** (no restaura la base: evitaría dejar `app` v3 con la base en v2).
 - En otro caso, deshace los renombrados en orden inverso, comprueba que `app` es la versión de origen y restaura la base desde el respaldo registrado **solo si la operación llegó a tocarla** (fase `migrando`/`restaurando_base` o posterior). Si se interrumpió en `preparado`, la base no se modificó y **no se restaura**: se limpia solo la parte de la aplicación y se conservan los cobros que otros puestos registraran entretanto. En una instalación nueva, en lugar de restaurar se elimina la base creada por la operación (10.4, paso 5).
-- Con `-SkipDatabase`, una operación pendiente que haya tocado SQL **no se limpia**: el instalador falla y la conserva.
+- Antes de restaurar o eliminar la base, toma el bloqueo de migración y comprueba en el historial de la instancia (`msdb`) que **nadie la respaldó ni la restauró después** del respaldo de la operación (o de crearla, en una instalación nueva). Todo instalador respalda antes de migrar, así que ese rastro delata a otro puesto. Si lo hay, o no se puede comprobar, **se detiene sin restaurar ni eliminar** (código `1`, `compensacion_incompleta`). Siga «Si la recuperación se detiene por otro puesto» (10.6).
+- Con `-SkipDatabase`, una operación pendiente que haya tocado SQL **no se limpia**: el instalador falla y la conserva. La única excepción es cerrar una operación que ya se detuvo por el motivo anterior.
 - Si la operación tocó SQL, la recuperación solo se ejecuta contra la **misma instancia** registrada en el journal (`@@SERVERNAME`). Con otro `-ServerInstance` falla y conserva el journal: «la base no existe» en otra instancia no prueba nada. Si el journal no registra `serverName`, tampoco se recupera comparando solo el texto de `-ServerInstance`: falla con la instrucción de completarlo.
 - Un journal de formato anterior (sin registro de creación de base) con la base presente no se da por ajeno ni se borra: queda abierto con la instrucción de comprobar la base, eliminarla a mano si procede y repetir `-RecoverOnly`.
 
@@ -498,6 +499,18 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Install-Gym.ps1 -Rol
 # Recuperar manualmente una operación interrumpida y verificar el estado del puesto:
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Install-Gym.ps1 -RecoverOnly -ServerInstance .\SQLEXPRESS01
 ```
+
+#### Si la recuperación se detiene por otro puesto
+
+El mensaje «la base no se restaura ni se elimina» significa que la base cambió, o pudo cambiar, después de empezar la operación pendiente. Un respaldo programado posterior al corte también detiene la recuperación: no se distingue del de un instalador y restaurar perdería ese trabajo.
+
+1. Compruebe qué versión usan los demás puestos (`-DiagnoseOnly` en cada uno).
+2. **Lo habitual, conservar la base:** cierre la operación sin tocarla y después instale en ese puesto un paquete igual o más reciente que el de los demás. Las migraciones son repetibles, así que esa instalación también completa una que hubiera quedado a medias.
+
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Install-Gym.ps1 -RecoverOnly -SkipDatabase
+   ```
+3. **Solo si hay que volver atrás:** cierre la aplicación en todos los puestos, respalde la base actual, restaure a mano el respaldo que indica el mensaje (o elimine la base, si la creó esa instalación) y ejecute el mismo comando para cerrar la operación.
 
 > [!WARNING]
 > Restaurar la base **descarta los cambios hechos después de la actualización**, como cobros, altas y visitas. Esos datos quedan solo en el respaldo de seguridad. Revierta cuanto antes o recupere esos movimientos a mano desde el respaldo de seguridad con un simulacro aislado ([scripts/restore-drill.sql](../scripts/restore-drill.sql), [OPERATIONS.md](OPERATIONS.md)).
@@ -532,6 +545,7 @@ Códigos de salida de `Install-Gym.ps1`: `0` correcto, `1` operación fallida o 
 - **Reversión y recuperación de interrupción:** rechaza `-Rollback` sin registro válido, con `.bak` alterado (antes de respaldar), o contra otra instancia/base (`RESTORE HEADERONLY`); conserva `.bak` con >14 días de antigüedad gracias a `-SkipRetention`; prueba fallo inyectado al renombrar en `-Rollback` con compensación y **recuperación automática (`-RecoverOnly`) tras interrupción en `SINGLE_USER` y `RESTORING`**; confirma vuelta exacta a binarios v1 y huella de base v1.
 
 - **Journal y cortes simulados:** con el gancho `GYM_INSTALL_TEST_CRASH_AT=<punto>` el instalador termina (código 99) justo después de persistir una fase o un renombrado; el ensayo corta la actualización y la reversión en `preparado`, `base_migrada`/`base_restaurada`, tras el último renombrado sin registrar y en `app_activada`, y comprueba que `-RecoverOnly` deja app y base exactas (hacia delante o hacia atrás). Con `GYM_INSTALL_TEST_FAIL_MOVE` bloquea el último renombrado y la devolución de la carpeta original para comprobar que la compensación incompleta se conserva y se recupera. Tras el corte en `preparado` se registra un cobro y se comprueba que `-RecoverOnly` lo conserva (la base no se restaura). Con `GYM_INSTALL_TEST_HOLD_AT=<punto>` el instalador se pausa en una fase y el ensayo lanza un segundo `-RecoverOnly`, una segunda instalación y un bloqueo externo de `estado\.instalador.lock`, que deben fallar sin cambios; con `paquete_verificado` intenta sustituir el `.zip` tras verificarlo y comprueba que no puede y que se instala exactamente el paquete verificado. **Estos ganchos son solo para el ensayo; no los defina en un puesto real.**
+- **Dos puestos sobre la misma base (#83):** corta la sesión que tiene el bloqueo con la actualización y la reversión pausadas y comprueba que no siguen sin él; con otro puesto que actualiza la base entretanto, que ni la compensación ni `-RecoverOnly` restauran encima; lo mismo si un instalador antiguo restauró su respaldo; que `-RecoverOnly` no elimina una base nueva que otro puesto está migrando o ya actualizó; y que `-RecoverOnly -SkipDatabase` cierra esas operaciones sin tocar la base.
 - **Instalación nueva compensada:** con `-InitializeDatabase` en la instancia secundaria, un corte en `base_migrada` seguido de `-RecoverOnly` y un fallo inyectado al activar eliminan la base creada por la operación y cierran el journal; una actualización con `-InitializeDatabase` sobre la misma instancia de la aplicación sin base se acepta (comparación vía `master`).
 - **Instancias del ensayo:** el ensayo solo crea y borra instancias con nombre aleatorio propio; un `-SqlServerInstance` explícito debe existir y se usa sin crearlo ni borrarlo nunca (al final solo se eliminan las bases y el login que el ensayo creó en ella). Los nombres aleatorios son de 96 bits y cada uno se protege con un mutex con nombre antes de comprobar si existe; como `create` devuelve 0 aunque la instancia ya exista, tras `create` solo se adopta si su carpeta se creó después del instante previo a `create` y no tiene bases de usuario ni marcador previo y el token en `master` se añade con `sp_addextendedproperty`, que falla si ya existe otro marcador. Solo se borra una instancia que conserve el token de la corrida, y si la limpieza final falla cuenta como fallo.
 
@@ -624,7 +638,19 @@ El instalador registra en la base la última migración aplicada (propiedad exte
 
 La base se protege además a sí misma, sin depender del instalador: la 010 crea el trigger `TR_GymReferenciasCobro_ExigirSesion`, que rechaza (error 50110) cualquier versión de `usp_ReferenciaCobro_Emitir` o `usp_ReferenciaCobro_Anular` que no exija la sesión. La 007 de un paquete antiguo, ejecutada por su propio instalador o a mano, falla y se revierte entera. No lo deshabilite.
 
-**Varios puestos:** el instalador toma un bloqueo exclusivo por base en la instancia SQL (`sp_getapplock`) desde antes de comprobar la versión hasta terminar, también al revertir o recuperar. Si otro puesto está migrando, espera 30 segundos y cancela sin cambios; vuelva a intentarlo cuando el otro termine. Un instalador antiguo no toma ese bloqueo: no lo ejecute mientras se actualiza otro puesto, porque al fallar restaura el respaldo que hizo al empezar.
+**Varios puestos:** actualícelos de uno en uno. El instalador toma un bloqueo exclusivo por base en la instancia SQL (`sp_getapplock`) desde antes de comprobar la versión hasta terminar, también al revertir o recuperar. Si otro puesto está migrando, espera 30 segundos y cancela sin cambios; vuelva a intentarlo cuando el otro termine. Todo lo que modifica la base (creación, migraciones, permisos, restauración y eliminación) se ejecuta en la misma conexión que tiene el bloqueo: si se corta, SQL Server suelta el bloqueo y aborta el script a la vez, y el instalador no sigue sin él. Por eso las migraciones no pueden usar comandos propios de `sqlcmd` (`:r`, `:setvar`); `GO`, solo en su propia línea y fuera de comentarios y literales.
+
+**Paquetes antiguos:** el instalador que viaja en un paquete ya distribuido no se puede corregir. Lo que protege de él y lo que no:
+
+| Situación | Protección |
+| :--- | :--- |
+| Paquete antiguo cuya 007 es anterior a la 010, sobre una base con la 010 | El trigger de la base la rechaza (50110). El instalador antiguo restaura entonces el respaldo que hizo al empezar. |
+| Paquete antiguo **con** bloqueo (desde #69) mientras otro puesto migra | Espera y cancela sin cambios. |
+| Puesto actualizado con el instalador actual que falla o se recupera después de que un instalador antiguo migrara o restaurara la base | Lo detecta en `msdb` y no restaura ni elimina. |
+| Paquete antiguo **sin** bloqueo (anterior a #69), o con él pero que perdió la conexión que lo mantenía, que respaldó antes de que otro puesto migrara y falla después | **Ninguna.** Restaura su respaldo y se pierden la migración y los cobros posteriores. SQL Server no permite impedir un `RESTORE` desde la propia base. |
+| `-RecoverOnly` o `-Rollback` lanzados con los scripts de un paquete antiguo | **Ninguna** de las comprobaciones de `msdb`. Use siempre los scripts del paquete más reciente: reconocen las operaciones pendientes de los anteriores. |
+
+Por tanto: retire los paquetes antiguos de los puestos y de las carpetas compartidas, no los ejecute sobre una base ya actualizada y no actualice dos puestos a la vez. Si un instalador antiguo falló mientras otro puesto actualizaba, no cobre: ejecute `-DiagnoseOnly` en el puesto actualizado. Si faltan migraciones, cierre la aplicación en todos los puestos y reinstale el paquete más reciente con `-Force`; los cobros perdidos solo se pueden recuperar de un respaldo posterior a ellos.
 
 ```powershell
 sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/007_anulacion_titularidad.sql"

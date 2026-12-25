@@ -28,6 +28,8 @@
                              tras el último renombrado y en app_activada, en actualización y en reversión, con recuperación hacia
                              delante o hacia atrás según la fase y la versión real de 'app'; compensación incompleta (renombrado y
                              devolución bloqueados con GYM_INSTALL_TEST_FAIL_MOVE) conservada para -RecoverOnly;
+                           - dos puestos sobre la misma base (#83): bloqueo de migración perdido a mitad, compensación tardía sobre una
+                             base que otro puesto actualizó o restauró, y -RecoverOnly de una instalación nueva cuya base usa otro puesto;
                            - reversión: falla cerrada sin registro/otra versión/bak alterado/conexión de la app en otra instancia,
                              -RecoverOnly -SkipDatabase sin limpiar una operación SQL, recuperación tras SINGLE_USER y RESTORING, y
                              reversión completa v2 -> v1.
@@ -1178,8 +1180,9 @@ SELECT FolioComprobante FROM dbo.Pagos WHERE id = SCOPE_IDENTITY();
             # registra 12; después se admite el que trae ambas y ejecuta la 011, y se rechaza el que solo llega a la 011.
             $astInstalador = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot "scripts\Install-Gym.ps1"), [ref]$null, [ref]$null)
             $funcionesHueco = @($astInstalador.FindAll({ param($n) ($n -is [System.Management.Automation.Language.FunctionDefinitionAst]) -and ($n.Name -in @("Invoke-Migrations", "Assert-PackageMigrationsNotOlder")) }, $true) | ForEach-Object { $_.Extent.Text })
-            $instaladorHueco = New-Module -ArgumentList $sqlcmdExe, $testInstance, $histDb -ScriptBlock ([scriptblock]::Create(
-                "param(`$Exe, `$Inst, `$Db)`n`$script:SqlcmdExe = `$Exe; `$script:ServerInstance = `$Inst; `$script:DatabaseName = `$Db`n" + ($funcionesHueco -join "`n")))
+            $bloqueoHueco = Enter-GymMigrationLock -ServerInstance $testInstance -Database $histDb
+            $instaladorHueco = New-Module -ArgumentList $sqlcmdExe, $testInstance, $histDb, $bloqueoHueco -ScriptBlock ([scriptblock]::Create(
+                "param(`$Exe, `$Inst, `$Db, `$Lock)`n`$script:SqlcmdExe = `$Exe; `$script:ServerInstance = `$Inst; `$script:DatabaseName = `$Db; `$script:MigrationLock = `$Lock`n" + ($funcionesHueco -join "`n")))
             $paquetesHueco = @{}
             foreach ($caso in @("sin011", "con011y012", "solo011")) {
                 $paquetesHueco[$caso] = Join-Path $workRoot "hueco-$caso"
@@ -1196,6 +1199,7 @@ SELECT FolioComprobante FROM dbo.Pagos WHERE id = SCOPE_IDENTITY();
                 [void](& $instaladorHueco $aplicarHueco $paquetesHueco["con011y012"]); $hueco2 = & $estadoHueco
             } catch { $errorHueco = $_.Exception.Message }
             try { [void](& $instaladorHueco $aplicarHueco $paquetesHueco["solo011"]) } catch { $rechazoHueco = $_.Exception.Message }
+            $bloqueoHueco.Dispose()
             Assert-Check "Instalador: la 012 se aplica sin la 011, un paquete posterior con ambas aplica la 011 y uno que solo llega a la 011 se rechaza (#78)" (
                 ($funcionesHueco.Count -eq 2) -and ($hueco1 -eq "12|0") -and ($hueco2 -eq "12|1") -and ($rechazoHueco -match 'paquete es anterior a la base')
             ) "nivel|011 aplicada: $hueco1 -> $hueco2; error=[$errorHueco]; rechazo=[$rechazoHueco]"
@@ -1574,14 +1578,22 @@ GO
             }
             Set-GymDatabaseMigrationNumber -SqlcmdExe $sqlcmdExe -ServerInstance $testInstance -Database $dbName -Number $nivelRepo
 
-            # #69: el instalador que viaja en un paquete antiguo no tiene esa comprobación ni el bloqueo. Se reproduce quitándoselos a
-            # una copia: su 007 histórica debe chocar con el trigger de la base y la operación, compensarse.
+            # #69: el instalador que viaja en un paquete antiguo no tiene esa comprobación ni el bloqueo, ni mira si otro puesto cambió la
+            # base antes de restaurar (#83). Se reproduce quitándoselos a una copia (la conexión se abre igual, sin sp_getapplock): su 007
+            # histórica debe chocar con el trigger de la base y la operación, compensarse.
             $scriptsAntiguos = Join-Path $workRoot "instalador-antiguo"
             Copy-Item -LiteralPath (Split-Path -Parent $installScript) -Destination $scriptsAntiguos -Recurse
             $instaladorAntiguo = Join-Path $scriptsAntiguos "Install-Gym.ps1"
             $textoNuevo = Get-Content -LiteralPath $instaladorAntiguo -Raw -Encoding UTF8
             $textoAntiguo = [regex]::Replace($textoNuevo, '(?m)^(\s+)(if \(\$sqlInfo\.DatabaseExists\) \{ )?Assert-PackageMigrationsNotOlder -PackageRoot \$packageRoot( \})?\s*$', '$1# (sin comprobación)')
-            $textoAntiguo = [regex]::Replace($textoAntiguo, '(?m)^(\s+)Enter-MigrationLock\b.*$', '$1# (sin bloqueo)').Replace('if (-not (Test-GymMigrationLock -Connection $script:MigrationLock -Database $script:DatabaseName)) {', 'if ($false) {')
+            $textoAntiguo = [regex]::Replace($textoAntiguo, '(?m)^(\s+)(Assert-MigrationLockHeld|Assert-NoLaterDatabaseActivity -Op \$op)\s*$', '$1# (sin bloqueo)')
+            $moduloAntiguo = Join-Path $scriptsAntiguos "GymPackage.Common.psm1"
+            $textoModulo = Get-Content -LiteralPath $moduloAntiguo -Raw -Encoding UTF8
+            $textoModuloAntiguo = [regex]::Replace($textoModulo, 'EXEC @r = sys\.sp_getapplock[^;]*;', 'SET @r = 0;')
+            Assert-Check "Preparación: la copia del instalador antiguo queda sin bloqueo ni comprobaciones" (
+                ($textoModuloAntiguo -ne $textoModulo) -and ($textoAntiguo -notmatch '(?m)^\s+(Assert-MigrationLockHeld|Assert-NoLaterDatabaseActivity -Op \$op)\s*$')
+            )
+            Write-Utf8File $moduloAntiguo $textoModuloAntiguo $true
             Write-Utf8File $instaladorAntiguo $textoAntiguo $true
             $dbAntes = Get-DbFingerprint $testInstance $dbName
             $appAntes = Get-DirFingerprint $appDir
@@ -1717,6 +1729,14 @@ GO
             $nbTamper.operacionEnCurso.baseCreadaIdentidad.createDate = $nbOrigCreate
             Write-Utf8File $nbStateFile ($nbTamper | ConvertTo-Json -Depth 16) $false
 
+            # #83 (3): mientras otro puesto migra esa misma base (tiene el bloqueo), -RecoverOnly no la elimina
+            $nbBloqueo = Enter-GymMigrationLock -ServerInstance $otherInstance -Database $dbName
+            try { $nbRecOcupada = Invoke-ChildScript $installScript ($nbBase + @("-RecoverOnly")) } finally { $nbBloqueo.Dispose() }
+            Assert-Check "-RecoverOnly no elimina la base que creó mientras otro puesto la está migrando; espera, cancela y conserva el journal (#83)" (
+                ($nbRecOcupada.ExitCode -eq 1) -and ($nbRecOcupada.Output -match 'Otro puesto est. instalando') -and (Test-OtherDbExists) -and ($null -ne (Read-NbState).operacionEnCurso)
+            ) "código $($nbRecOcupada.ExitCode); base en B=$(Test-OtherDbExists)"
+            if ($nbRecOcupada.ExitCode -ne 1) { Show-ChildOutput $nbRecOcupada "Install-Gym -RecoverOnly (otro puesto migrando)" }
+
             $nbRec = Invoke-ChildScript $installScript ($nbBase + @("-RecoverOnly"))
             $nbStRec = Read-NbState
             Assert-Check "Instalación nueva cortada en 'base_migrada': -RecoverOnly elimina SOLO la base creada por la operación y cierra el journal" (
@@ -1739,6 +1759,27 @@ GO
                 ($nbHist -contains "instalacion:FALLO")
             ) "código $($nbFail.ExitCode); base=$(Test-OtherDbExists); historial=$($nbHist -join ',')"
             if ($nbFail.ExitCode -ne 1 -or (Test-OtherDbExists)) { Show-ChildOutput $nbFail "Install-Gym (instalación nueva, activación fallida)" }
+
+            # #83 (3): otro puesto ya actualizó y usa la base que creó la operación cortada -> -RecoverOnly no la elimina, ni entonces ni después
+            $env:GYM_INSTALL_TEST_CRASH_AT = "base_migrada"
+            try { $nbCorte83 = Invoke-ChildScript $installScript $nbArgs } finally { Remove-Item Env:\GYM_INSTALL_TEST_CRASH_AT -ErrorAction SilentlyContinue }
+            $nbOtro = Invoke-ChildScript $installScript @("-InstallRoot", (Join-Path $workRoot "instalacion-otro-puesto-b"), "-ServerInstance", $otherInstance, "-SqlcmdPath", $sqlcmdExe, "-PackagePath", $zipV1, "-BackupDirectory", $backupDir, "-VendorSdkPath", $sdkDir)
+            if ($nbOtro.ExitCode -ne 0) { Show-ChildOutput $nbOtro "Install-Gym (otro puesto sobre la base de B)" }
+            Invoke-SqlNonQuery $otherInstance $dbName "INSERT INTO dbo.Membresias (nombre, duracion, precio, unidadDuracion) VALUES (N'Plan Otro Puesto', 1, 83.00, N'Meses');"
+            $nbFp83 = Get-DbFingerprint $otherInstance $dbName
+            $nbRec83 = Invoke-ChildScript $installScript ($nbBase + @("-RecoverOnly"))
+            $nbSt83 = Read-NbState
+            Assert-Check "-RecoverOnly no elimina la base que creó si otro puesto ya la actualizó; conserva el journal y dice cómo seguir (#83)" (
+                ($nbCorte83.ExitCode -eq 99) -and ($nbOtro.ExitCode -eq 0) -and ($nbRec83.ExitCode -eq 1) -and ($nbRec83.Output -match 'no se restaura ni se elimina') -and
+                ($nbRec83.Output -match '-RecoverOnly -SkipDatabase') -and (Test-OtherDbExists) -and ($null -ne $nbSt83.operacionEnCurso)
+            ) "corte=$($nbCorte83.ExitCode); otro puesto=$($nbOtro.ExitCode); recuperación=$($nbRec83.ExitCode); base en B=$(Test-OtherDbExists)"
+            if ($nbRec83.ExitCode -ne 1) { Show-ChildOutput $nbRec83 "Install-Gym -RecoverOnly (base ya actualizada por otro puesto)" }
+            $nbCierre83 = Invoke-ChildScript $installScript ($nbBase + @("-RecoverOnly", "-SkipDatabase"))
+            Assert-Check "Tras esa parada, -RecoverOnly -SkipDatabase cierra la operación y deja la base del otro puesto intacta (#83)" (
+                ($nbCierre83.ExitCode -eq 0) -and ($null -eq (Read-NbState).operacionEnCurso) -and (Test-OtherDbExists) -and ((Get-DbFingerprint $otherInstance $dbName) -eq $nbFp83)
+            ) "código $($nbCierre83.ExitCode)"
+            if ($nbCierre83.ExitCode -ne 0) { Show-ChildOutput $nbCierre83 "Install-Gym -RecoverOnly -SkipDatabase (cierre en B)" }
+            if (Test-OtherDbExists) { Invoke-SqlNonQuery $otherInstance "master" "ALTER DATABASE [$dbName] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$dbName];" }
 
             # Ronda 2 (bloqueante 2): carrera inyectada — corte tras crear la base TEMPORAL y antes del renombrado; otra sesión crea
             # [SistemaGimnasio] (sustituta, sin marcador). -RecoverOnly elimina solo la base temporal marcada y no toca la sustituta.
@@ -2076,6 +2117,87 @@ VALUES (@PlanId, '2026-02-01', 777.77, N'Efectivo', @OpId, N'ensayo_corte', N'Op
             Assert-Check "Exclusión entre procesos: al terminar se libera (otra ejecución entra) y no queda el archivo de bloqueo" (
                 ($rFree.ExitCode -eq 0) -and -not (Test-Path -LiteralPath $lockFilePath)
             ) "código $($rFree.ExitCode)"
+            # ---------- #83: dos puestos sobre la misma base (bloqueo perdido y compensación tardía) ----------
+            $refBak83 = Join-Path $dbFilesMain "ensayo83-referencia.bak"
+            Invoke-SqlNonQuery $testInstance $dbName "BACKUP DATABASE [$dbName] TO DISK = N'$refBak83' WITH COPY_ONLY, INIT, CHECKSUM;"
+            function Restore-Referencia83 {
+                Invoke-SqlNonQuery $testInstance "master" "ALTER DATABASE [$dbName] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; RESTORE DATABASE [$dbName] FROM DISK = N'$refBak83' WITH REPLACE; ALTER DATABASE [$dbName] SET MULTI_USER;"
+            }
+            function Stop-MigrationLockSession {
+                # Simula el corte de la conexión que tiene el bloqueo; devuelve si estaba tomado y quedó libre.
+                $sqlLock = "SELECT ISNULL(MAX(request_session_id), 0) FROM sys.dm_tran_locks WHERE resource_type = N'APPLICATION' AND request_status = N'GRANT';"
+                $spid83 = [int](Invoke-SqlScalar $testInstance "master" $sqlLock)
+                if ($spid83 -eq 0) { return $false }
+                Invoke-SqlNonQuery $testInstance "master" "KILL $spid83;"
+                for ($n = 0; $n -lt 50; $n++) {
+                    if ([int](Invoke-SqlScalar $testInstance "master" $sqlLock) -eq 0) { return $true }
+                    Start-Sleep -Milliseconds 200
+                }
+                return $false
+            }
+            function Complete-HeldInstall($Held) {
+                [System.IO.File]::WriteAllText($Held.Release, "ok")
+                if (-not $Held.Process.WaitForExit(600000)) { Stop-Process -Id $Held.Process.Id -Force -ErrorAction SilentlyContinue }
+                $Held.Process.WaitForExit()
+                return [PSCustomObject]@{ ExitCode = $Held.Process.ExitCode; Output = (Get-HeldInstallOutput $Held) }
+            }
+
+            # (2) El puesto pierde el bloqueo a mitad y nadie más toca la base: no aplica nada más, restaura su respaldo y queda en v1
+            $held83 = Start-HeldInstall -InstallScript $installScript -WorkDir $workRoot -Point "migrando" -Arguments $updArgs -Tag "bloqueo-perdido"
+            $cortado83 = Stop-MigrationLockSession
+            $r83 = Complete-HeldInstall $held83
+            $st83 = Read-TestState
+            Assert-Check "Bloqueo de migración perdido a mitad: no sigue migrando sin él; sin otro puesto de por medio, compensa y vuelve a v1 (#83)" (
+                $held83.Reached -and $cortado83 -and ($r83.ExitCode -eq 1) -and ($r83.Output -match 'Se perdi. el bloqueo de migraci.n') -and ($r83.Output -notmatch 'Migraciones aplicadas') -and
+                ($null -eq $st83.operacionEnCurso) -and ([string]$st83.actual.version -eq $v1Ver) -and ((Get-DirFingerprint $appDir) -eq $appFingerprintV1) -and
+                ((Get-DbFingerprint $testInstance $dbName) -eq $dbFingerprintV1) -and (Test-NoLeftoverDirs)
+            ) "pausa=$($held83.Reached); bloqueo cortado=$cortado83; código=$($r83.ExitCode)"
+            if (($r83.ExitCode -ne 1) -or ($null -ne $st83.operacionEnCurso)) { Show-ChildOutput $r83 "Install-Gym (bloqueo perdido)" }
+
+            # (1) y (2) Lo mismo, pero otro puesto toma el bloqueo libre, actualiza la base y trabaja con ella antes de que el primero siga
+            $held83 = Start-HeldInstall -InstallScript $installScript -WorkDir $workRoot -Point "migrando" -Arguments $updArgs -Tag "otro-puesto"
+            $cortado83 = Stop-MigrationLockSession
+            $otro83 = Invoke-ChildScript $installScript @("-InstallRoot", (Join-Path $workRoot "instalacion-otro-puesto"), "-ServerInstance", $testInstance, "-SqlcmdPath", $sqlcmdExe, "-PackagePath", $zipV2, "-BackupDirectory", $backupDir, "-VendorSdkPath", $sdkDir)
+            if ($otro83.ExitCode -ne 0) { Show-ChildOutput $otro83 "Install-Gym (otro puesto)" }
+            Invoke-SqlNonQuery $testInstance $dbName "INSERT INTO dbo.Membresias (nombre, duracion, precio, unidadDuracion) VALUES (N'Plan Otro Puesto', 1, 83.00, N'Meses');"
+            $fpOtro83 = Get-DbFingerprint $testInstance $dbName
+            $r83 = Complete-HeldInstall $held83
+            $st83 = Read-TestState
+            Assert-Check "Compensación tardía: si otro puesto actualizó la base, el instalador que perdió el bloqueo ni la migra ni restaura su respaldo encima (#83)" (
+                $held83.Reached -and $cortado83 -and ($otro83.ExitCode -eq 0) -and ($r83.ExitCode -eq 1) -and ($r83.Output -match 'no se restaura ni se elimina') -and
+                ($r83.Output -match '-RecoverOnly -SkipDatabase') -and ($r83.Output -notmatch 'Restaurando la base') -and
+                ((Get-DbFingerprint $testInstance $dbName) -eq $fpOtro83) -and ([string]$st83.operacionEnCurso.fase -eq "compensacion_incompleta")
+            ) "pausa=$($held83.Reached); bloqueo cortado=$cortado83; otro puesto=$($otro83.ExitCode); código=$($r83.ExitCode); fase=$($st83.operacionEnCurso.fase)"
+            if ($r83.Output -notmatch 'no se restaura ni se elimina') { Show-ChildOutput $r83 "Install-Gym (compensación tardía)" }
+            $rec83 = Invoke-ChildScript $installScript $recArgs
+            Assert-Check "-RecoverOnly posterior tampoco restaura sobre la base que actualizó otro puesto (#83)" (
+                ($rec83.ExitCode -eq 1) -and ($rec83.Output -match 'no se restaura ni se elimina') -and ((Get-DbFingerprint $testInstance $dbName) -eq $fpOtro83) -and ($null -ne (Read-TestState).operacionEnCurso)
+            ) "código $($rec83.ExitCode)"
+            $cierre83 = Invoke-ChildScript $installScript ($recArgs + @("-SkipDatabase"))
+            $st83 = Read-TestState
+            Assert-Check "-RecoverOnly -SkipDatabase cierra esa operación: aplicación en v1 y base del otro puesto intacta (#83)" (
+                ($cierre83.ExitCode -eq 0) -and ($null -eq $st83.operacionEnCurso) -and ([string]$st83.actual.version -eq $v1Ver) -and ((Get-DirFingerprint $appDir) -eq $appFingerprintV1) -and
+                ((Get-DbFingerprint $testInstance $dbName) -eq $fpOtro83) -and (Test-NoLeftoverDirs)
+            ) "código $($cierre83.ExitCode)"
+            if ($cierre83.ExitCode -ne 0) { Show-ChildOutput $cierre83 "Install-Gym -RecoverOnly -SkipDatabase" }
+            Restore-Referencia83
+
+            # (1) Un instalador antiguo, que no respeta el bloqueo, restaura su respaldo (anterior) con la operación de este puesto a medias
+            $corte83 = Invoke-InstallCrash "base_migrada" $updArgs
+            Restore-Referencia83
+            Invoke-SqlNonQuery $testInstance $dbName "INSERT INTO dbo.Membresias (nombre, duracion, precio, unidadDuracion) VALUES (N'Plan Posterior', 1, 84.00, N'Meses');"
+            $fpAntiguo83 = Get-DbFingerprint $testInstance $dbName
+            $rec83 = Invoke-ChildScript $installScript $recArgs
+            $fpTrasRec83 = Get-DbFingerprint $testInstance $dbName
+            $cierre83 = Invoke-ChildScript $installScript ($recArgs + @("-SkipDatabase"))
+            Assert-Check "Base restaurada por un instalador antiguo durante la operación: -RecoverOnly lo detecta y no restaura encima; se cierra con -SkipDatabase (#83)" (
+                ($corte83.ExitCode -eq 99) -and ($rec83.ExitCode -eq 1) -and ($rec83.Output -match 'se restaur. desde otro respaldo') -and ($fpTrasRec83 -eq $fpAntiguo83) -and
+                ($cierre83.ExitCode -eq 0) -and ((Get-DbFingerprint $testInstance $dbName) -eq $fpAntiguo83) -and ($null -eq (Read-TestState).operacionEnCurso)
+            ) "corte=$($corte83.ExitCode); recuperación=$($rec83.ExitCode); cierre=$($cierre83.ExitCode)"
+            if (($rec83.ExitCode -ne 1) -or ($cierre83.ExitCode -ne 0)) { Show-ChildOutput $rec83 "Install-Gym -RecoverOnly (restaurada por otro)"; Show-ChildOutput $cierre83 "Install-Gym -RecoverOnly -SkipDatabase" }
+            Restore-Referencia83
+            Assert-Check "Huella de la base vuelve a la v1 de referencia tras los ensayos con dos puestos (#83)" ((Get-DbFingerprint $testInstance $dbName) -eq $dbFingerprintV1)
+
             # U2: corte tras 'base_migrada' (base en v2, carpetas sin tocar) -> restaura la base y vuelve a v1
             Invoke-CrashCase "Journal: corte en actualización tras 'base_migrada' -> -RecoverOnly restaura la base y vuelve a v1" "base_migrada" $updArgs "base_migrada" $v1Ver $appFingerprintV1 $dbFingerprintV1 'volver al estado de origen'
             # U2b: corte tras el renombrado intermedio 'app_a_anterior' ('app' ausente, 'app.nueva' sin mover) -> deshace renombrados, restaura base y vuelve a v1
@@ -2118,6 +2240,16 @@ VALUES (@PlanId, '2026-02-01', 777.77, N'Efectivo', @OpId, N'ensayo_corte', N'Op
             # R1/R2: cortes en la reversión antes de activar carpetas -> se vuelve a v2 (restaura el respaldo de seguridad)
             Invoke-CrashCase "Journal: corte en reversión tras 'preparado' -> -RecoverOnly mantiene v2 (app y base exactas)" "preparado" $rbArgs "preparado" $v2FullCrash $appFpV2Crash $dbFpV2Crash 'volver al estado de origen'
             Invoke-CrashCase "Journal: corte en reversión tras 'base_restaurada' (base ya en v1) -> -RecoverOnly restaura el respaldo de seguridad y mantiene v2" "base_restaurada" $rbArgs "base_restaurada" $v2FullCrash $appFpV2Crash $dbFpV2Crash 'volver al estado de origen'
+            # #83 (2): la reversión tampoco restaura sin el bloqueo; al perderlo compensa y mantiene v2
+            $held83 = Start-HeldInstall -InstallScript $installScript -WorkDir $workRoot -Point "restaurando_base" -Arguments $rbArgs -Tag "reversion-sin-bloqueo"
+            $cortado83 = Stop-MigrationLockSession
+            $r83 = Complete-HeldInstall $held83
+            $st83 = Read-TestState
+            Assert-Check "Reversión con el bloqueo de migración perdido: no restaura la versión previa sin él y mantiene v2 (#83)" (
+                $held83.Reached -and $cortado83 -and ($r83.ExitCode -eq 1) -and ($r83.Output -match 'Se perdi. el bloqueo de migraci.n') -and ($null -eq $st83.operacionEnCurso) -and
+                ([string]$st83.actual.version -eq $v2FullCrash) -and ((Get-DirFingerprint $appDir) -eq $appFpV2Crash) -and ((Get-DbFingerprint $testInstance $dbName) -eq $dbFpV2Crash)
+            ) "pausa=$($held83.Reached); bloqueo cortado=$cortado83; código=$($r83.ExitCode); activa=$($st83.actual.version)"
+            if (($r83.ExitCode -ne 1) -or ($null -ne $st83.operacionEnCurso)) { Show-ChildOutput $r83 "Install-Gym -Rollback (bloqueo perdido)" }
             # R3: corte tras el último renombrado de la reversión -> 'app' ya es v1 y la base v1: completa hacia delante
             Invoke-CrashCase "Journal: corte en reversión tras el último renombrado (sin registrar) -> -RecoverOnly completa hacia delante en v1" "renombrado:restaurando_a_app" $rbArgs "activando_app" $v1Ver $appFingerprintV1 $dbFingerprintV1 'completar hacia delante'
             $stR3 = Read-TestState
@@ -2398,6 +2530,7 @@ GO
             $opSim1["serverName"] = [string]$safetyForRecovery.serverName
             $opSim1["databaseName"] = $dbName
             $opSim1["respaldoRecuperacion"] = $safetyForRecovery
+            $opSim1["respaldoObjetivo"] = $stateAfterLockRb.respaldoPrevioMigracion # como en una reversión real: lo restauró la propia operación
             $opSim1["manifiestoOrigen"] = ""
             $opSim1["manifiestoDestino"] = ""
             $opSim1["pasos"] = @()

@@ -2946,7 +2946,7 @@ namespace Gym_System.Tests
                             {
                                 hold.Open();
                                 EjecutarEscalarLong(hold, @"INSERT INTO dbo.SesionesOperador (OperadorId, TokenHash, ExpiraUtc, ExpiracionAbsolutaUtc)
-                                    OUTPUT INSERTED.id VALUES (@Op, HASHBYTES('SHA2_256', @T), DATEADD(SECOND, 6, SYSUTCDATETIME()), DATEADD(HOUR, 1, SYSUTCDATETIME()));",
+                                    OUTPUT INSERTED.id VALUES (@Op, HASHBYTES('SHA2_256', @T), DATEADD(HOUR, 1, SYSUTCDATETIME()), DATEADD(HOUR, 1, SYSUTCDATETIME()));",
                                     new SqlParameter("@Op", recepcionOperadorId), new SqlParameter("@T", SqlDbType.VarBinary, 32) { Value = token });
                                 long spidHold = EjecutarEscalarLong(hold, "SELECT CAST(@@SPID AS BIGINT);");
                                 Task<string> tarea;
@@ -2961,18 +2961,17 @@ namespace Gym_System.Tests
                                     int caso = i;
                                     tarea = Task.Run(() => EjecutarProcedimientoConToken(runtimeConnectionString, caso, token, idSocioCad, refCad));
                                     EsperarSpidBloqueadoPor(adminConnectionString, spidHold, tarea, nombres[i] + " esperando la fila de la sesión");
-                                    // La llamada ya espera el bloqueo y la sesión sigue vigente: lo que se prueba es la caducidad DURANTE la espera.
+                                    // La llamada empezó con la sesión vigente (una hora) y ya espera el bloqueo: solo entonces se fija la caducidad,
+                                    // posterior al inicio de la espera, y se deja pasar. No depende de lo que tarde la llamada en llegar aquí (#83).
                                     using (SqlCommand cmd = new SqlCommand(@"
-                                        DECLARE @Expira DATETIME2(3) = (SELECT ExpiraUtc FROM dbo.SesionesOperador WHERE TokenHash = HASHBYTES('SHA2_256', @T));
-                                        DECLARE @Vigente INT = CASE WHEN @Expira > SYSUTCDATETIME() THEN 1 ELSE 0 END;
-                                        WHILE SYSUTCDATETIME() <= DATEADD(MILLISECOND, 200, @Expira) WAITFOR DELAY '00:00:00.100';
-                                        SELECT @Vigente;", hold, tx))
+                                        DECLARE @Expira DATETIME2(3) = DATEADD(MILLISECOND, 200, SYSUTCDATETIME());
+                                        UPDATE dbo.SesionesOperador SET ExpiraUtc = @Expira WHERE TokenHash = HASHBYTES('SHA2_256', @T);
+                                        WHILE SYSUTCDATETIME() <= DATEADD(MILLISECOND, 200, @Expira) WAITFOR DELAY '00:00:00.100';", hold, tx))
                                     {
                                         cmd.Parameters.Add("@T", SqlDbType.VarBinary, 32).Value = token;
-                                        if (Convert.ToInt32(cmd.ExecuteScalar()) != 1)
-                                            throw new Exception(nombres[i] + ": la sesión caducó antes de que la llamada quedara en espera; la prueba no demuestra nada.");
+                                        cmd.ExecuteNonQuery();
                                     }
-                                    tx.Rollback();
+                                    tx.Commit();
                                 }
 
                                 if (!tarea.Wait(15000))
