@@ -35,7 +35,7 @@ namespace Gym_System.Core
             {
                 return "No se eliminó al socio: tiene un cobro iniciado y sin resolver, que ya no podría completarse.\n\n" +
                     "En el puesto donde se inició, abre la ventana de cobro del socio y usa «Verificar estado del cobro» o «Anular cobro pendiente». " +
-                    "Si nadie lo resuelve, deja de impedirlo " + LimpiezaSocios.DiasCobroPendiente.ToString(CultureInfo.InvariantCulture) +
+                    "Si esos botones no aparecen o están deshabilitados, ese puesto ya no recuerda el cobro y hay que esperar: deja de impedirlo " + LimpiezaSocios.DiasCobroPendiente.ToString(CultureInfo.InvariantCulture) +
                     " días después de iniciarse.";
             }
 
@@ -96,6 +96,14 @@ namespace Gym_System.Core
         private const string SinNombreGuardado = @"
             (EXISTS (SELECT 1 FROM dbo.Pagos p WHERE p.IdMiembro = m.id AND NULLIF(LTRIM(RTRIM(p.NombreSocioHistorico)), N'') IS NULL)
              OR EXISTS (SELECT 1 FROM dbo.ExcepcionesAcceso x WHERE x.miembroId = m.id AND NULLIF(LTRIM(RTRIM(x.socioReferencia)), N'') IS NULL))";
+
+        // Se ejecuta con los socios ya bloqueados y antes de comprobar SinNombreGuardado. El UPDLOCK del socio no detiene la clave foránea
+        // de una excepción nueva, y una versión anterior de la aplicación puede registrarla sin nombre entre la comprobación y el borrado.
+        // Se bloquea la tabla y no la fila del socio con XLOCK: la excepción ya insertada esperaría al socio y el borrado, que recorre la
+        // tabla para quitar el vínculo, esperaría a la excepción (interbloqueo). Así quien registra espera antes de escribir nada.
+        private const string BloquearExcepciones = @"
+                DECLARE @Excepcion BIGINT;
+                SELECT TOP (1) @Excepcion = id FROM dbo.ExcepcionesAcceso WITH (TABLOCKX, HOLDLOCK);";
 
         // Referencia emitida (migración 007) que no terminó en pago ni en anulación.
         private static readonly string CobroPendiente = @"
@@ -357,8 +365,8 @@ namespace Gym_System.Core
         }
 
         /// <summary>
-        /// Deja bloqueado al socio hasta el final de la transacción, con el mismo UPDLOCK que toman los cobros, y dice qué impide
-        /// borrarlo. Null si ya no existe.
+        /// Deja bloqueado al socio hasta el final de la transacción, con el mismo UPDLOCK que toman los cobros, y también el registro
+        /// de excepciones. Dice qué impide borrar al socio. Null si ya no existe.
         /// </summary>
         internal static ImpedimentoLimpieza? BloquearYObtenerImpedimento(SqlConnection conn, SqlTransaction transaccion, long idMiembro)
         {
@@ -366,7 +374,7 @@ namespace Gym_System.Core
             // Una base anterior a la migración 007 no registra las referencias emitidas y no puede tener cobros pendientes.
             string query = @"
                 DECLARE @Bloqueado BIGINT;
-                SELECT @Bloqueado = m.id FROM dbo.Miembros m WITH (UPDLOCK, ROWLOCK) WHERE m.id = @Id;
+                SELECT @Bloqueado = m.id FROM dbo.Miembros m WITH (UPDLOCK, ROWLOCK) WHERE m.id = @Id;" + BloquearExcepciones + @"
                 IF OBJECT_ID(N'dbo.ReferenciasCobroEmitidas', N'U') IS NULL
                     SELECT CASE WHEN " + SinNombreGuardado + @" THEN 1 ELSE 0 END FROM dbo.Miembros m WHERE m.id = @Bloqueado;
                 ELSE
@@ -399,7 +407,7 @@ namespace Gym_System.Core
         /// Versión de cada socio: resumen SHA-256 de su fila (huella incluida) y de sus pagos, entradas y excepciones, y último evento de
         /// auditoría suyo posterior a <paramref name="desdeEvento"/>. La aplicación audita cada edición y cada huella en la misma
         /// transacción: un dato que cambió y volvió a su valor original se detecta por el evento.
-        /// En una transacción los deja además bloqueados con el mismo UPDLOCK que toman los cobros.
+        /// En una transacción los deja además bloqueados con el mismo UPDLOCK que toman los cobros, junto con el registro de excepciones.
         /// </summary>
         private static Dictionary<long, string> LeerVersiones(SqlConnection conn, SqlTransaction transaccion, long[] ids, long desdeEvento)
         {
@@ -407,7 +415,7 @@ namespace Gym_System.Core
             string query = Elegidos + @"
                 SELECT m.id, HASHBYTES('SHA2_256', (SELECT m.* FOR XML RAW))
                 FROM @Elegidos e JOIN dbo.Miembros m" + (transaccion == null ? string.Empty : " WITH (UPDLOCK, ROWLOCK)") + @" ON m.id = e.id
-                ORDER BY m.id;
+                ORDER BY m.id;" + (transaccion == null ? string.Empty : BloquearExcepciones) + @"
                 SELECT e.id, CONCAT(
                     CONVERT(VARCHAR(64), HASHBYTES('SHA2_256', (SELECT p.* FROM dbo.Pagos p WHERE p.IdMiembro = e.id ORDER BY p.id FOR XML RAW)), 2), N'|',
                     CONVERT(VARCHAR(64), HASHBYTES('SHA2_256', (SELECT a.* FROM dbo.Asistencias a WHERE a.IdMiembro = e.id ORDER BY a.id FOR XML RAW)), 2), N'|',
