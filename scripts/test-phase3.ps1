@@ -2154,6 +2154,7 @@ namespace BiometricApp.Tests
                 $pArgsVerif = [object[]]::new(3)
                 $pArgsVerif[0] = $dummyFmd
                 $pArgsVerif[1] = [int]$mgrType.GetProperty('Turno').GetValue($mgrInstance)
+                $pArgsVerif[2] = [System.Diagnostics.Stopwatch]::GetTimestamp()
                 $procesarVerifMethod.Invoke($mgrInstance, $pArgsVerif)
             } catch {
                 $noUnhandledCrash = $false
@@ -2216,6 +2217,7 @@ namespace BiometricApp.Tests
             $pArgsVerif = [object[]]::new(3)
             $pArgsVerif[0] = $dummyFmd
             $pArgsVerif[1] = [int]$mgrType.GetProperty('Turno').GetValue($mgrInstance)
+            $pArgsVerif[2] = [System.Diagnostics.Stopwatch]::GetTimestamp()
             $procesarVerifMethod.Invoke($mgrInstance, $pArgsVerif)
 
             $multicastHuellaIsolated = ($script:suscriptorARan -and $script:suscriptorBRecibio)

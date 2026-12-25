@@ -533,7 +533,7 @@ try {
         ($fingerprintMgrText -match 'if\s*\(turno\s*!=\s*Turno\)\s*\{[^{}]{0,200}DescartarMuestraAnterior\(turno,\s*modoSolicitado,\s*true,\s*recibida\);\s*\}\s*else\s+if\s*\(fmd\s*==\s*null\)\s*\{[^{}]*\}\s*else\s+if\s*\(modoSolicitado\s*==\s*Modo\.Verificacion\)') -and
         ($fingerprintMgrText -match 'void\s+DescartarMuestraAnterior\([^)]*\)\s*\{\s*if\s*\(_modoActual\s*==\s*Modo\.Verificacion[^{]*\{\s*EmitirCapturaDescartada\([^;]*,\s*turno,\s*recibida\);[\s\S]{0,60}IniciarCaptura\(\);') -and
         # Respuesta tardía de una petición abandonada: avisa si pudo ser un toque y no pide otra.
-        ($fingerprintMgrText -match 'if\s*\(!pendiente\)\s*\{[^{}]*if\s*\(PuedeSerToque\(captureResult\)\)\s*\{\s*NotificarCapturaDescartada\([^;]*turno,\s*modoSolicitado\);\s*\}\s*return;') -and
+        ($fingerprintMgrText -match 'if\s*\(!pendiente\)\s*\{[^{}]*if\s*\(PuedeSerToque\(captureResult\)\)\s*\{\s*NotificarCapturaDescartada\([^;]*turno,\s*modoSolicitado,\s*recibida\);\s*\}\s*return;') -and
         ($ucVerifyText -match 'CapturaDescartada\s*\+=\s*OnCapturaDescartada') -and
         ($ucVerifyText -match 'CapturaDescartada\s*-=\s*OnCapturaDescartada') -and
         ($ucVerifyText -match 'OnCapturaDescartada[\s\S]{0,500}NotificarLecturaNoIdentificada')
@@ -4321,6 +4321,17 @@ namespace Gym_System.Tests
                     Exigir(Probar(momento, "manual", true), vigente, momento + ", con otro toque después de la entrada manual");
                     hechos.Add(momento);
                 }
+
+                // Sin nada que extraer ni identificar: el hilo del lector se detiene entre la llegada de la respuesta y el aviso. En «al volver
+                // a pedir» lo que falla es la petición siguiente a un toque que no sirvió.
+                foreach (string momento in new[] { "captura incompleta", "sin respuesta", "sin petición", "lector perdido", "al volver a pedir" })
+                {
+                    Exigir(Probar(momento, ""), "NoIdentificado", momento + ", lectura vigente");
+                    Exigir(Probar(momento, "manual"), "MANUAL", momento + ", con una entrada manual antes del aviso");
+                    // El lector perdido ya no entrega más toques.
+                    if (momento != "lector perdido") Exigir(Probar(momento, "manual", true), "NoIdentificado", momento + ", con otro toque después de la entrada manual");
+                    hechos.Add(momento);
+                }
             }
             finally
             {
@@ -4386,7 +4397,14 @@ namespace Gym_System.Tests
             lector.SeamAbrirLector = l => Constants.ResultCode.DP_SUCCESS;
             lector.SeamCerrarLector = l => { };
             lector.SeamCancelarMuestra = () => { };
-            lector.SeamPedirMuestra = l => { pendiente = l; return Constants.ResultCode.DP_SUCCESS; };
+            lector.SeamPedirMuestra = l =>
+            {
+                bool primera = pendiente == null;
+                pendiente = l;
+                if (primera || momento != "al volver a pedir") return Constants.ResultCode.DP_SUCCESS;
+                operar();
+                return Constants.ResultCode.DP_FAILURE;
+            };
             lector.SeamExtraerCaracteristicas = f =>
             {
                 if (momento.StartsWith("al extraer")) operar();
@@ -4419,14 +4437,53 @@ namespace Gym_System.Tests
                 // La persona anterior tiene su decisión en pantalla; se pone otro dedo.
                 coord.Iniciar();
                 Delegate callback = (Delegate)typeof(Reader).GetField("On_Captured", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(pendiente);
-                for (int toque = 0; toque < (otroToque ? 2 : 1); toque++)
+                bool sinImagen = momento == "captura incompleta" || momento == "lector perdido" || momento == "al volver a pedir";
+                CaptureResult respuesta = momento == "sin respuesta" ? null : new CaptureResult(
+                    momento == "lector perdido" ? Constants.ResultCode.DP_DEVICE_FAILURE : Constants.ResultCode.DP_SUCCESS,
+                    Constants.CaptureQuality.DP_QUALITY_GOOD, 0,
+                    sinImagen ? null : (Fid)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(Fid)));
+                Action entregar = () => callback.DynamicInvoke(new object[] { respuesta });
+                if (momento == "sin petición") typeof(FingerprintManager).GetField("_capturandoFlag", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(lector, 0);
+                if (momento == "captura incompleta" || momento == "sin respuesta" || momento == "sin petición" || momento == "lector perdido") EntregarEnPausa(lector, entregar, operar);
+                else entregar();
+                dispatcher.Invoke(new Action(() => { }), DispatcherPriority.Background);
+                if (otroToque)
                 {
-                    callback.DynamicInvoke(new CaptureResult(Constants.ResultCode.DP_SUCCESS, Constants.CaptureQuality.DP_QUALITY_GOOD, 0, (Fid)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(Fid))));
+                    // Lo que quede en la tarjeta tiene que haberlo publicado el segundo toque.
+                    tarjeta = "SIN PUBLICAR";
+                    entregar();
                     dispatcher.Invoke(new Action(() => { }), DispatcherPriority.Background);
                 }
             }
 
             return tarjeta;
+        }
+
+        // El callback llega en el hilo del lector y se queda esperando el candado del administrador, que toma nada más recibir la respuesta.
+        // Entretanto actúa el operador y después el callback sigue hasta avisar.
+        private static void EntregarEnPausa(FingerprintManager lector, Action entregar, Action operar)
+        {
+            object candado = typeof(FingerprintManager).GetField("_peticion", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(lector);
+            Exception error = null;
+            Thread hilo = new Thread(() => { try { entregar(); } catch (Exception ex) { error = ex; } });
+            hilo.IsBackground = true;
+            lock (candado)
+            {
+                hilo.Start();
+                System.Diagnostics.Stopwatch detenido = new System.Diagnostics.Stopwatch();
+                // Detenido un rato seguido: no es una espera pasajera anterior al candado.
+                bool enPausa = SpinWait.SpinUntil(() =>
+                {
+                    if ((hilo.ThreadState & ThreadState.WaitSleepJoin) == 0) detenido.Reset();
+                    else detenido.Start();
+                    return detenido.ElapsedMilliseconds >= 100;
+                }, 10000);
+                if (!enPausa) throw new Exception("El hilo del lector no se detuvo en el candado.");
+                operar();
+            }
+
+            if (!hilo.Join(10000)) throw new Exception("El hilo del lector no terminó.");
+            if (error != null) throw error;
         }
     }
 }
