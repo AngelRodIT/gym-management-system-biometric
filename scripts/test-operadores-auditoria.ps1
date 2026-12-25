@@ -1615,6 +1615,7 @@ namespace Gym_System.Tests
         (Join-Path $coreDir "Visitas_conexion.cs"),
         (Join-Path $coreDir "Miembros_agregar.cs"),
         (Join-Path $coreDir "Miembros_Conexion.cs"),
+        (Join-Path $coreDir "LimpiezaSocios.cs"),
         (Join-Path $coreDir "HuellaMiembro_conexion.cs"),
         (Join-Path $coreDir "Pagos_agregar.cs"),
         (Join-Path $coreDir "Pagos_conexion.cs"),

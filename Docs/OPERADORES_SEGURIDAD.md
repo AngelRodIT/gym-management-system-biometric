@@ -15,7 +15,7 @@ Las restricciones se aplican directamente en `Gym_System.Core` mediante `Autoriz
 | Cobrar visita / ver visitas | `CobrarVisita`, `VerVisitas` | Sí | Sí |
 | Consultar, dar de alta y editar socios; registrar o reemplazar la huella de un socio existente (`HuellaMiembro_conexion.Guardar`) | `VerSocios`, `AltaSocio`, `EditarSocio` | Sí | Sí |
 | Operar acceso y registrar excepciones con motivo | `OperarAcceso`, `RegistrarExcepcionAcceso` | Sí | Sí |
-| Eliminar socios (`EliminarUsuario`) | `EliminarSocio` | No | Sí |
+| Eliminar socios (`EliminarUsuario`); se rechaza si hay un cobro sin resolver o registros sin nombre guardado ([CONFIGURACION.md](CONFIGURACION.md)) | `EliminarSocio` | No | Sí |
 | Ver reportes de ingresos, tablero e historial financiero por socio (`Pagos_conexion`, `ObtenerPagosPorMiembro`) | `VerReportesIngresos` | No | Sí |
 | Ver catálogo completo y crear/editar/retirar planes | `VerCatalogoPlanes`, `CrearPlan`, `EditarPlan`, `RetirarPlan` | No | Sí |
 | Administrar usuarios, roles y restablecer contraseñas | `GestionarOperadores` | No | Sí |
