@@ -508,6 +508,7 @@ public static class Prueba
 
         string[] antes = EscribirPrevios(r.Archivos);
         ProbarFallosAlPublicar(carpeta, r.Archivos, antes);
+        ProbarRespuestasPerdidas(carpeta, r.Archivos);
         ProbarPublicacionSinTransaccion(carpeta, r.Archivos);
         antes = EscribirPrevios(r.Archivos);
         ProbarSesionDeExportacion(carpeta, r.Archivos, antes);
@@ -570,7 +571,7 @@ public static class Prueba
             File.ReadAllText(archivos[1]) == antes[1] && File.ReadAllText(archivos[2]) == antes[2] && Directory.GetFiles(carpeta).Length == 4 &&
             incompleta.Message.Contains("«" + Path.GetFileName(archivos[0]) + "» quedó con los datos nuevos y el anterior se llama «" + Path.GetFileName(apartados[0]) + "»") &&
             !incompleta.Message.Contains("«" + Path.GetFileName(archivos[1]) + "»") &&
-            Regex.IsMatch(UltimosEventos(1), "^EXPORTAR_CSV ERROR jefa .*; Estado=Incompleta, revisar la carpeta$"), texto(incompleta));
+            Regex.IsMatch(UltimosEventos(1), "^EXPORTAR_CSV ERROR jefa .*; Estado=Incompleta; Revisar=Pagos_por_miembro_2024-T1.csv y sus .anterior$"), texto(incompleta));
         foreach (string apartado in apartados) File.Delete(apartado);
         EscribirPrevios(archivos);
 
@@ -589,11 +590,73 @@ public static class Prueba
             File.Move(de, a);
         }).Exportar(carpeta, 2024, 1));
         Comprobar("CSV: si tampoco se puede anotar el fallo, el usuario lo sabe y solo consta la autorización", doble is IOException && doble.Message.Contains("sin red") &&
-            doble.Message.Contains("consta solo como autorizada") && comoAntes() && UltimosEventos(1).StartsWith("EXPORTAR_CSV_AUTORIZAR "), texto(doble));
+            doble.Message.Contains("Tampoco se pudo confirmar") && comoAntes() && UltimosEventos(1).StartsWith("EXPORTAR_CSV_AUTORIZAR "), texto(doble));
 
         ResultadoExportacion sinResultado = Con<ExportacionTrimestral>(3, () => { throw new InvalidOperationException("sin SQL"); }).Exportar(carpeta, 2024, 1);
         Comprobar("CSV: si se publica pero no se puede anotar el resultado, el usuario recibe un aviso y solo consta la autorización", sinResultado.Aviso != null &&
             sinResultado.Archivos.Count == 3 && !archivos.Select(File.ReadAllText).Intersect(antes).Any() && UltimosEventos(1).StartsWith("EXPORTAR_CSV_AUTORIZAR "), sinResultado.Aviso + " / " + UltimosEventos(1));
+
+        // El COMMIT del resultado se completa y después se pierde la conexión: el aviso no puede afirmar que no quedó registrado.
+        int aperturas = 0;
+        var perdida = (ExportacionTrimestral)Activator.CreateInstance(typeof(ExportacionTrimestral), Todo, null, new object[] { _cs + ";Pooling=False", (Action<SqlConnection>)(c =>
+        {
+            Restringir(c);
+            if (++aperturas == 3) c.StateChange += (o, e) => { if (e.CurrentState == System.Data.ConnectionState.Closed) throw new InvalidOperationException("respuesta perdida"); };
+        }) }, null);
+        ResultadoExportacion sinRespuesta = perdida.Exportar(carpeta, 2024, 1);
+        Comprobar("CSV: si se pierde la respuesta del último COMMIT, el aviso solo dice que no se pudo confirmar", sinRespuesta.Aviso != null && sinRespuesta.Aviso.Contains("no se pudo confirmar") &&
+            !sinRespuesta.Aviso.Contains("consta") && UltimosEventos(1).StartsWith("EXPORTAR_CSV EXITOSO jefa "), sinRespuesta.Aviso + " / " + UltimosEventos(1));
+    }
+
+    // La carpeta de red completa un movimiento pero se pierde la respuesta.
+    private static void ProbarRespuestasPerdidas(string carpeta, List<string> archivos)
+    {
+        Func<Exception, string> texto = e => (e == null ? "sin error" : e.GetType().Name + ": " + e.Message) + " / " + UltimosEventos(1);
+
+        // Al apartar el primero, y la red sigue cortada: nada se puede deshacer ni comprobar.
+        string[] antes = EscribirPrevios(archivos);
+        bool cortada = false;
+        ExportacionTrimestral exportacion = ConMover(new_Exportacion(), (de, a) =>
+        {
+            if (!cortada) File.Move(de, a);
+            cortada = true;
+            throw new IOException("sin red");
+        });
+        typeof(ExportacionTrimestral).GetProperty("ListarArchivos", Todo).SetValue(exportacion, (Func<string, string[]>)(c =>
+        {
+            if (cortada) throw new IOException("sin red");
+            return Directory.GetFiles(c);
+        }));
+        Exception corte = Error(() => exportacion.Exportar(carpeta, 2024, 1));
+        string[] apartados = Directory.GetFiles(carpeta, "*.anterior");
+        Comprobar("CSV: si la red se corta al apartar el primero, no se afirma que la carpeta quedó como estaba y se dice qué revisar", corte is ExportacionIncompletaException &&
+            apartados.Length == 1 && File.ReadAllText(apartados[0]) == antes[0] && corte.Message.Contains("No se pudo comprobar") && corte.Message.Contains("«" + Path.GetFileName(apartados[0]) + "»") &&
+            archivos.All(a => corte.Message.Contains("«" + Path.GetFileName(a) + "»")) &&
+            Regex.IsMatch(UltimosEventos(1), "^EXPORTAR_CSV ERROR jefa .*; Estado=Sin comprobar; Revisar=Pagos_por_miembro_2024-T1.csv, Resumen_por_miembro_2024-T1.csv, Visitas_2024-T1.csv y sus .anterior$"), texto(corte));
+        foreach (string apartado in apartados) File.Delete(apartado);
+
+        // Al apartar cada uno, y la red vuelve enseguida. Después, además, en cada movimiento de vuelta.
+        foreach (bool tambienAlVolver in new[] { false, true })
+        {
+            for (int i = 0; i < 3; i++)
+            {
+                antes = EscribirPrevios(archivos);
+                Exception breve = Error(() => ConMover(new_Exportacion(), (de, a) =>
+                {
+                    File.Move(de, a);
+                    bool vuelta = de.EndsWith(".anterior") || a.EndsWith(".tmp");
+                    if (tambienAlVolver ? vuelta || (de.EndsWith(".tmp") && a == archivos[i]) : de == archivos[i]) throw new IOException("respuesta perdida");
+                }).Exportar(carpeta, 2024, 1));
+                Comprobar("CSV: si se pierde la respuesta " + (tambienAlVolver ? "al colocar " + Path.GetFileName(archivos[i]) + " y al deshacer" : "al apartar " + Path.GetFileName(archivos[i])) +
+                    ", se comprueba que los tres anteriores están en su sitio", breve is IOException && !(breve is ExportacionIncompletaException) && breve.Message == "respuesta perdida" &&
+                    archivos.Select(File.ReadAllText).SequenceEqual(antes) && Directory.GetFiles(carpeta).Length == 3 && UltimosEventos(1).EndsWith("Estado=No publicada, la carpeta quedó como estaba"), texto(breve));
+            }
+        }
+
+        // Sin archivos previos, el nuevo que se colocó sin respuesta también se retira.
+        foreach (string archivo in archivos) File.Delete(archivo);
+        Exception primera = Error(() => ConMover(new_Exportacion(), (de, a) => { File.Move(de, a); if (a == archivos[1]) throw new IOException("respuesta perdida"); }).Exportar(carpeta, 2024, 1));
+        Comprobar("CSV: si falla la primera exportación del trimestre, no queda ningún archivo", primera is IOException && !(primera is ExportacionIncompletaException) && Directory.GetFiles(carpeta).Length == 0, texto(primera));
     }
 
     // Antes de mover el primer archivo la autorización ya se lee desde otra conexión y la sesión puede revocarse sin esperar; la publicación autorizada termina.
@@ -744,7 +807,7 @@ INSERT INTO dbo.Asistencias (IdMiembro, Origen, NombreSocioHistorico) SELECT id,
         $partes = $linea -split "`t", 3
         if ($partes.Count -eq 3) { Assert-Check $partes[1] ($partes[0] -eq "PASS") $partes[2] }
     }
-    Assert-Check "Se ejecutaron todas las comprobaciones" ($passedChecks + $failedChecks -ge 58) "$($passedChecks + $failedChecks)"
+    Assert-Check "Se ejecutaron todas las comprobaciones" ($passedChecks + $failedChecks -ge 67) "$($passedChecks + $failedChecks)"
 } catch {
     Assert-Check "Prueba de configuración" $false $_.Exception.Message
 } finally {

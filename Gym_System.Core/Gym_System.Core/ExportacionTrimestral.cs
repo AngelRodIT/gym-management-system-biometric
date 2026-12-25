@@ -20,12 +20,16 @@ namespace Gym_System.Core
     }
 
     /// <summary>
-    /// Falló la publicación y tampoco se pudo dejar la carpeta como estaba. El mensaje dice qué quedó de cada archivo.
+    /// Falló la publicación y la carpeta no quedó como estaba, o no se pudo comprobar. El mensaje dice qué archivos revisar.
     /// </summary>
     public sealed class ExportacionIncompletaException : IOException
     {
-        public ExportacionIncompletaException(string mensaje, Exception causa) : base(mensaje, causa)
+        /// <summary>Lo mismo que dice el mensaje, en el formato del detalle de auditoría.</summary>
+        internal string EstadoAuditoria { get; }
+
+        internal ExportacionIncompletaException(string mensaje, string estadoAuditoria, Exception causa) : base(mensaje, causa)
         {
+            EstadoAuditoria = estadoAuditoria;
         }
     }
 
@@ -50,6 +54,9 @@ namespace Gym_System.Core
 
         /// <summary>Seam de pruebas: mueve un archivo (origen, destino) al publicar o al devolver los anteriores.</summary>
         internal Action<string, string> MoverArchivo { get; set; } = File.Move;
+
+        /// <summary>Seam de pruebas: lista la carpeta. A diferencia de File.Exists, falla si la red está cortada en vez de decir que no hay nada.</summary>
+        internal Func<string, string[]> ListarArchivos { get; set; } = Directory.GetFiles;
 
         public ExportacionTrimestral()
         {
@@ -96,7 +103,7 @@ namespace Gym_System.Core
 
         /// <summary>
         /// Escribe los tres archivos en <paramref name="carpeta"/>, reemplazando los del mismo trimestre: o se reemplazan los tres o se
-        /// conservan los tres anteriores; si ni eso es posible, <see cref="ExportacionIncompletaException"/> dice qué quedó. Solo los autoriza,
+        /// conservan los tres anteriores; si eso no se cumple o no se puede comprobar, <see cref="ExportacionIncompletaException"/> dice qué revisar. Solo los autoriza,
         /// y se le atribuyen, la misma sesión que empezó la exportación. Dos puestos no pueden exportar a la vez en la misma carpeta.
         /// <para>
         /// Orden (#101): escribe los temporales, confirma en SQL la autorización (EXPORTAR_CSV_AUTORIZAR), publica sin ninguna transacción
@@ -238,21 +245,18 @@ namespace Gym_System.Core
                 }
                 catch (Exception ex)
                 {
-                    bool incompleta = ex is ExportacionIncompletaException;
-                    if (RegistrarResultado(operador, ResultadoAuditoria.Error, detalleAuditoria +
-                        (incompleta ? "; Estado=Incompleta, revisar la carpeta" : "; Estado=No publicada, la carpeta quedó como estaba")))
-                    {
-                        throw;
-                    }
+                    ExportacionIncompletaException incompleta = ex as ExportacionIncompletaException;
+                    string estado = incompleta != null ? incompleta.EstadoAuditoria : "No publicada, la carpeta quedó como estaba";
+                    if (RegistrarResultado(operador, ResultadoAuditoria.Error, detalleAuditoria + "; Estado=" + estado)) throw;
 
-                    string mensaje = ex.Message + " Tampoco se pudo anotar el fallo en la auditoría: allí consta solo como autorizada.";
-                    if (incompleta) throw new ExportacionIncompletaException(mensaje, ex);
+                    string mensaje = ex.Message + " Tampoco se pudo confirmar que el fallo quedara anotado en la auditoría.";
+                    if (incompleta != null) throw new ExportacionIncompletaException(mensaje, estado, ex);
                     throw new IOException(mensaje, ex);
                 }
 
                 if (!RegistrarResultado(operador, ResultadoAuditoria.Exitoso, detalleAuditoria))
                 {
-                    resultado.Aviso = "Los tres archivos se guardaron, pero no se pudo anotar el resultado en la auditoría: allí consta solo como autorizada.";
+                    resultado.Aviso = "Los tres archivos se guardaron, pero no se pudo confirmar que el resultado quedara anotado en la auditoría.";
                 }
             }
             finally
@@ -285,7 +289,7 @@ namespace Gym_System.Core
 
         /// <summary>
         /// Anota cómo terminó una exportación ya autorizada, a nombre de quien la inició aunque su sesión haya terminado. Devuelve
-        /// <c>false</c> si no pudo: los archivos ya no cambian por eso, y quien llama avisa al usuario.
+        /// <c>false</c> si no pudo confirmarlo (el COMMIT pudo completarse y perderse la respuesta): los archivos ya no cambian por eso, y quien llama avisa al usuario.
         /// </summary>
         private bool RegistrarResultado(OperadorAutenticado operador, string resultado, string detalle)
         {
@@ -334,69 +338,85 @@ namespace Gym_System.Core
 
         /// <summary>
         /// Aparta los archivos anteriores (falla aquí, sin tocar su contenido, si alguno está abierto en Excel) y da a los nuevos su nombre
-        /// definitivo. Solo cambia nombres dentro de la carpeta. Si algo falla, devuelve los anteriores a su sitio; si no puede, lanza
-        /// <see cref="ExportacionIncompletaException"/> con lo que quedó.
+        /// definitivo. Solo cambia nombres dentro de la carpeta. Si algo falla, devuelve los anteriores a su sitio y lo comprueba; si no
+        /// quedaron así o no puede comprobarlo, lanza <see cref="ExportacionIncompletaException"/>.
         /// </summary>
         private void Publicar(string[] temporales, string[] destinos, string[] anteriores)
         {
-            bool[] apartados = new bool[destinos.Length];
-            bool[] colocados = new bool[destinos.Length];
-            int colocando = -1;
+            string carpeta = Path.GetDirectoryName(destinos[0]);
+            HashSet<string> alEmpezar = NombresEn(carpeta);
+            bool[] habia = destinos.Select(d => alEmpezar.Contains(Path.GetFileName(d))).ToArray();
+            int apartando = 0, colocando = -1;
             try
             {
-                for (int i = 0; i < destinos.Length; i++)
+                for (; apartando < destinos.Length; apartando++)
                 {
-                    if (!File.Exists(destinos[i])) continue;
-                    MoverArchivo(destinos[i], anteriores[i]);
-                    apartados[i] = true;
+                    if (habia[apartando]) MoverArchivo(destinos[apartando], anteriores[apartando]);
                 }
 
                 for (colocando = 0; colocando < destinos.Length; colocando++)
                 {
                     MoverArchivo(temporales[colocando], destinos[colocando]);
-                    colocados[colocando] = true;
                 }
             }
             catch (Exception original)
             {
-                // En una carpeta de red un movimiento puede completarse y aun así devolver un error.
-                if (colocando >= 0 && !File.Exists(temporales[colocando]) && File.Exists(destinos[colocando])) colocados[colocando] = true;
-                for (int i = 0; i < destinos.Length; i++) apartados[i] = apartados[i] || File.Exists(anteriores[i]);
-
-                List<string> pendientes = Restaurar(temporales, destinos, anteriores, apartados, colocados);
-                if (pendientes.Count == 0 && !Directory.Exists(Path.GetDirectoryName(destinos[0])))
+                // En una carpeta de red un movimiento puede completarse y aun así devolver un error: se intenta deshacer también el que falló.
+                // Es seguro: File.Move nunca sobrescribe, y solo se intenta colocar un archivo nuevo cuando el anterior ya está apartado.
+                for (int i = 0; i < destinos.Length; i++)
                 {
-                    pendientes.Add("no se pudo comprobar la carpeta");
+                    if (i <= colocando) IntentarMover(destinos[i], temporales[i]);
+                    if (habia[i] && i <= apartando) IntentarMover(anteriores[i], destinos[i]);
                 }
 
-                if (pendientes.Count == 0) throw;
-                throw new ExportacionIncompletaException(
-                    original.Message + " No se pudo dejar la carpeta como estaba: " + string.Join("; ", pendientes) + ". Revísala antes de usar esos archivos.",
-                    original);
+                ExigirComoEstaba(carpeta, destinos, anteriores, habia, original);
+                throw;
             }
         }
 
-        /// <summary>Deshace lo publicado y devuelve qué quedó de cada archivo que no pudo volver a su estado anterior.</summary>
-        private List<string> Restaurar(string[] temporales, string[] destinos, string[] anteriores, bool[] apartados, bool[] colocados)
+        private void IntentarMover(string origen, string destino)
         {
-            List<string> pendientes = new List<string>();
-            for (int i = 0; i < destinos.Length; i++)
+            // El resultado no se deduce del error: ExigirComoEstaba mira cómo quedó la carpeta.
+            try { MoverArchivo(origen, destino); } catch (Exception) { }
+        }
+
+        private HashSet<string> NombresEn(string carpeta)
+        {
+            return new HashSet<string>(ListarArchivos(carpeta).Select(Path.GetFileName), StringComparer.OrdinalIgnoreCase);
+        }
+
+        /// <summary>
+        /// Vuelve sin más solo si comprueba que la carpeta quedó como estaba: cada CSV que había está en su sitio sin copia «.anterior» (el
+        /// nuevo solo pudo ocupar su nombre con el anterior apartado), y no hay ninguno que no estuviera.
+        /// </summary>
+        private void ExigirComoEstaba(string carpeta, string[] destinos, string[] anteriores, bool[] habia, Exception original)
+        {
+            string[] csv = destinos.Select(Path.GetFileName).ToArray();
+            string[] previos = anteriores.Select(Path.GetFileName).ToArray();
+            HashSet<string> ahora;
+            try
             {
-                bool quedaNuevo = colocados[i];
-                try
-                {
-                    if (quedaNuevo) MoverArchivo(destinos[i], temporales[i]);
-                    quedaNuevo = false;
-                    if (apartados[i]) MoverArchivo(anteriores[i], destinos[i]);
-                }
-                catch (Exception)
-                {
-                    pendientes.Add("«" + Path.GetFileName(destinos[i]) + "» " + (quedaNuevo ? "quedó con los datos nuevos" : "no quedó en la carpeta") +
-                        (apartados[i] ? " y el anterior se llama «" + Path.GetFileName(anteriores[i]) + "»" : string.Empty));
-                }
+                ahora = NombresEn(carpeta);
+            }
+            catch (Exception)
+            {
+                throw new ExportacionIncompletaException(
+                    original.Message + " No se pudo comprobar cómo quedó la carpeta. Cuando vuelva a estar disponible, revisa " +
+                    string.Join("; ", csv.Select((n, i) => "«" + n + "»" + (habia[i] ? " y su versión anterior, «" + previos[i] + "»" : string.Empty))) + ".",
+                    "Sin comprobar; Revisar=" + string.Join(", ", csv) + " y sus .anterior",
+                    original);
             }
 
-            return pendientes;
+            int[] cambiados = Enumerable.Range(0, csv.Length).Where(i => ahora.Contains(csv[i]) != habia[i] || ahora.Contains(previos[i])).ToArray();
+            if (cambiados.Length == 0) return;
+
+            throw new ExportacionIncompletaException(
+                original.Message + " No se pudo dejar la carpeta como estaba: " +
+                string.Join("; ", cambiados.Select(i => "«" + csv[i] + "» " + (ahora.Contains(csv[i]) ? "quedó con los datos nuevos" : "no quedó en la carpeta") +
+                    (ahora.Contains(previos[i]) ? " y el anterior se llama «" + previos[i] + "»" : string.Empty))) +
+                ". Revísala antes de usar esos archivos.",
+                "Incompleta; Revisar=" + string.Join(", ", cambiados.Select(i => csv[i])) + " y sus .anterior",
+                original);
         }
 
         private static void BorrarSiSePuede(IEnumerable<string> archivos)

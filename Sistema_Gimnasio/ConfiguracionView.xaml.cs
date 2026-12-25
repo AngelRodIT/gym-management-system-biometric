@@ -132,7 +132,7 @@ namespace Sistema_Gimnasio
             catch (ExportacionIncompletaException ex)
             {
                 txtExportacion.SetResourceReference(TextBlock.ForegroundProperty, "Bad");
-                txtExportacion.Text = "La exportación quedó incompleta: " + ex.Message;
+                txtExportacion.Text = "No se completó la exportación: " + ex.Message;
             }
             catch (Exception ex)
             {
