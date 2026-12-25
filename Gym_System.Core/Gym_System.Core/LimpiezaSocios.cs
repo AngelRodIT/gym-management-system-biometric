@@ -225,10 +225,16 @@ namespace Gym_System.Core
 
             // La versión de cada socio se toma ANTES de respaldar: si al borrar es la misma, el respaldo la contiene.
             Dictionary<long, string> antes;
+            long ultimoEvento;
             using (SqlConnection conn = Abrir())
             {
                 ExigirPlazoConfirmado(conn, null, mesesConfirmados);
-                antes = LeerVersiones(conn, null, ids);
+                using (SqlCommand cmd = new SqlCommand("SELECT ISNULL(MAX(id), 0) FROM dbo.AuditoriaOperaciones;", conn))
+                {
+                    ultimoEvento = Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+                }
+
+                antes = LeerVersiones(conn, null, ids, ultimoEvento);
             }
 
             ResultadoLimpieza resultado = new ResultadoLimpieza { ArchivoRespaldo = Respaldar(operador, permiso, generacionSesion) };
@@ -247,7 +253,7 @@ namespace Gym_System.Core
                     ExigirPlazoConfirmado(conn, transaccion, mesesConfirmados);
 
                     // Espera a cualquier cobro o edición en curso y deja bloqueados a los elegidos hasta el final.
-                    Dictionary<long, string> ahora = LeerVersiones(conn, transaccion, ids);
+                    Dictionary<long, string> ahora = LeerVersiones(conn, transaccion, ids, ultimoEvento);
                     long[] iguales = ids.Where(id => ahora.ContainsKey(id) && antes.ContainsKey(id) && ahora[id] == antes[id]).ToArray();
                     resultado.Cambiados = ahora.Count - iguales.Length;
 
@@ -339,24 +345,29 @@ namespace Gym_System.Core
         }
 
         /// <summary>
-        /// Versión de cada socio: resumen SHA-256 de toda su fila (huella incluida) y último pago, entrada y excepción vinculados.
+        /// Versión de cada socio: resumen SHA-256 de su fila (huella incluida) y de sus pagos, entradas y excepciones, y último evento de
+        /// auditoría suyo posterior a <paramref name="desdeEvento"/>. La aplicación audita cada edición y cada huella en la misma
+        /// transacción: un dato que cambió y volvió a su valor original se detecta por el evento.
         /// En una transacción los deja además bloqueados con el mismo UPDLOCK que toman los cobros.
         /// </summary>
-        private static Dictionary<long, string> LeerVersiones(SqlConnection conn, SqlTransaction transaccion, long[] ids)
+        private static Dictionary<long, string> LeerVersiones(SqlConnection conn, SqlTransaction transaccion, long[] ids, long desdeEvento)
         {
             // Dos consultas: con READ_COMMITTED_SNAPSHOT, la segunda ya ve lo que confirmó quien tenía bloqueado al socio.
             string query = Elegidos + @"
                 SELECT m.id, HASHBYTES('SHA2_256', (SELECT m.* FOR XML RAW))
                 FROM @Elegidos e JOIN dbo.Miembros m" + (transaccion == null ? string.Empty : " WITH (UPDLOCK, ROWLOCK)") + @" ON m.id = e.id
                 ORDER BY m.id;
-                SELECT e.id, CONCAT((SELECT MAX(p.id) FROM dbo.Pagos p WHERE p.IdMiembro = e.id), N'|',
-                                    (SELECT MAX(a.id) FROM dbo.Asistencias a WHERE a.IdMiembro = e.id), N'|',
-                                    (SELECT MAX(x.id) FROM dbo.ExcepcionesAcceso x WHERE x.miembroId = e.id))
+                SELECT e.id, CONCAT(
+                    CONVERT(VARCHAR(64), HASHBYTES('SHA2_256', (SELECT p.* FROM dbo.Pagos p WHERE p.IdMiembro = e.id ORDER BY p.id FOR XML RAW)), 2), N'|',
+                    CONVERT(VARCHAR(64), HASHBYTES('SHA2_256', (SELECT a.* FROM dbo.Asistencias a WHERE a.IdMiembro = e.id ORDER BY a.id FOR XML RAW)), 2), N'|',
+                    CONVERT(VARCHAR(64), HASHBYTES('SHA2_256', (SELECT x.* FROM dbo.ExcepcionesAcceso x WHERE x.miembroId = e.id ORDER BY x.id FOR XML RAW)), 2), N'|',
+                    (SELECT MAX(o.id) FROM dbo.AuditoriaOperaciones o WHERE o.id > @DesdeEvento AND o.entidad = N'Miembro' AND o.entidadId = e.id))
                 FROM @Elegidos e;";
             Dictionary<long, string> versiones = new Dictionary<long, string>();
             using (SqlCommand cmd = new SqlCommand(query, conn, transaccion))
             {
                 AgregarIds(cmd, ids);
+                cmd.Parameters.Add("@DesdeEvento", SqlDbType.BigInt).Value = desdeEvento;
                 using (SqlDataReader reader = cmd.ExecuteReader())
                 {
                     while (reader.Read())

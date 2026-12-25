@@ -333,6 +333,17 @@ public sealed class PruebaFicha : MarshalByRefObject
         Comprobar("Configuración avisa en el menú de los socios por revisar y reúne limpieza, exportación y auditoría", menu.Text == "Configuración (2)" && Campo<ComboBox>(vista, "cmbMeses").Text == "12 meses"
             && Campo<TextBlock>(vista, "txtPropuestos").Text.StartsWith("2 socios", StringComparison.Ordinal) && Campo<Button>(vista, "auditoriaButton").IsVisible, menu.Text + " / " + Campo<TextBlock>(vista, "txtPropuestos").Text);
 
+        // Como al renovar en este puesto: cambia el socio y Core lo notifica.
+        const string vence = "UPDATE dbo.Miembros SET fechaFin = {0} WHERE nombre = N'Vencido Conservado'; SELECT CAST(1 AS BIGINT);";
+        Escalar(string.Format(vence, "DATEADD(MONTH, 1, GETDATE())"));
+        NotificadorCambioMiembro.Notificar();
+        Esperar(() => menu.Text == "Configuración (1)");
+        string trasRenovar = menu.Text;
+        Escalar(string.Format(vence, "'20200301'"));
+        NotificadorCambioMiembro.Notificar();
+        Esperar(() => menu.Text == "Configuración (2)");
+        Comprobar("El aviso del menú se actualiza cuando un socio propuesto renueva en este puesto", trasRenovar == "Configuración (1)" && menu.Text == "Configuración (2)", trasRenovar + " / " + menu.Text);
+
         LimpiezaWindow limpieza = new LimpiezaWindow { WindowStartupLocation = WindowStartupLocation.CenterScreen };
         limpieza.Show();
         Bombear();

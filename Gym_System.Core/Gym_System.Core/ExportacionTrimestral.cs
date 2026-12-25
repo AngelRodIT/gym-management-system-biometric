@@ -81,7 +81,8 @@ namespace Gym_System.Core
 
         /// <summary>
         /// Escribe los tres archivos en <paramref name="carpeta"/>, reemplazando los del mismo trimestre: o se reemplazan los tres o se
-        /// conservan los tres anteriores. Solo los publica, y los atribuye, la misma sesión que empezó la exportación.
+        /// conservan los tres anteriores. Solo los publica, y los atribuye, la misma sesión que empezó la exportación. Dos puestos no pueden
+        /// exportar a la vez en la misma carpeta.
         /// </summary>
         public ResultadoExportacion Exportar(string carpeta, int anio, int trimestre)
         {
@@ -95,6 +96,30 @@ namespace Gym_System.Core
                 throw new DirectoryNotFoundException("La carpeta elegida no existe.");
             }
 
+            using (BloquearCarpeta(carpeta))
+            {
+                return ExportarEnCarpeta(carpeta, anio, trimestre, operador, generacionSesion, permiso);
+            }
+        }
+
+        private static FileStream BloquearCarpeta(string carpeta)
+        {
+            try
+            {
+                // Se borra solo al cerrarse, también si el programa termina de golpe.
+                return new FileStream(
+                    Path.Combine(carpeta, "Exportacion_en_curso.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.DeleteOnClose);
+            }
+            catch (IOException ex) when ((ex.HResult & 0xFFFF) == 32) // ERROR_SHARING_VIOLATION
+            {
+                throw new InvalidOperationException(
+                    "Otro puesto está exportando en esta misma carpeta. Espera a que termine e inténtalo de nuevo.", ex);
+            }
+        }
+
+        private ResultadoExportacion ExportarEnCarpeta(
+            string carpeta, int anio, int trimestre, OperadorAutenticado operador, long generacionSesion, PermisoOperacion permiso)
+        {
             DateTime inicio = new DateTime(anio, (trimestre - 1) * 3 + 1, 1);
             DateTime fin = inicio.AddMonths(3);
 
@@ -170,10 +195,6 @@ namespace Gym_System.Core
             string[] nombres = NombresArchivos(anio, trimestre);
             StringBuilder[] contenidos = { detalle, resumen, visitas };
 
-            // Sacar datos del sistema queda auditado antes de escribirlos.
-            Auditar(operador, generacionSesion, permiso, string.Format(
-                CultureInfo.InvariantCulture, "Trimestre={0:0000}-T{1}; Pagos={2}; Visitas={3}", anio, trimestre, resultado.Pagos, resultado.Visitas));
-
             string marca = "." + Guid.NewGuid().ToString("N");
             string[] destinos = nombres.Select(n => Path.Combine(carpeta, n)).ToArray();
             string[] temporales = destinos.Select(d => d + marca + ".tmp").ToArray();
@@ -186,9 +207,9 @@ namespace Gym_System.Core
                     File.WriteAllText(temporales[i], contenidos[i].ToString(), new UTF8Encoding(true));
                 }
 
-                // La sesión no puede cerrarse ni cambiar entre esta comprobación y el último archivo.
-                Autorizacion.ConfirmarConSesionContinuaVigente(
-                    operador, generacionSesion, permiso, () => Publicar(temporales, destinos, anteriores));
+                string detalleAuditoria = string.Format(
+                    CultureInfo.InvariantCulture, "Trimestre={0:0000}-T{1}; Pagos={2}; Visitas={3}", anio, trimestre, resultado.Pagos, resultado.Visitas);
+                AuditarYPublicar(operador, generacionSesion, permiso, detalleAuditoria, confirmar => Publicar(temporales, destinos, anteriores, confirmar));
             }
             finally
             {
@@ -200,8 +221,12 @@ namespace Gym_System.Core
             return resultado;
         }
 
-        /// <summary>Registra la exportación a nombre de quien la empezó, tras comprobar aquí y en el servidor que su sesión sigue vigente.</summary>
-        private void Auditar(OperadorAutenticado operador, long generacionSesion, PermisoOperacion permiso, string detalle)
+        /// <summary>
+        /// Comprueba aquí y en el servidor que sigue vigente la sesión de quien empezó, registra la exportación a su nombre y publica. La
+        /// transacción retiene la sesión: nadie puede cerrarla ni revocarla, tampoco desde otro puesto, hasta colocar el último archivo.
+        /// </summary>
+        private void AuditarYPublicar(
+            OperadorAutenticado operador, long generacionSesion, PermisoOperacion permiso, string detalle, Action<Action> publicar)
         {
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
@@ -222,7 +247,7 @@ namespace Gym_System.Core
                             detalle: detalle,
                             operadorExplicito: operador));
                         Autorizacion.ConfirmarConSesionContinuaVigente(
-                            operador, generacionSesion, permiso, () => transaccion.Commit(), revertirSeguro);
+                            operador, generacionSesion, permiso, () => publicar(transaccion.Commit), revertirSeguro);
                     }
                     catch
                     {
@@ -235,9 +260,10 @@ namespace Gym_System.Core
 
         /// <summary>
         /// Aparta los archivos anteriores (falla aquí, sin tocar su contenido, si alguno está abierto en Excel) y da a los nuevos su nombre
-        /// definitivo. Solo cambia nombres dentro de la carpeta. Si algo falla, devuelve los anteriores a su sitio.
+        /// definitivo. Solo cambia nombres dentro de la carpeta. Si algo falla, incluida <paramref name="confirmar"/> (el COMMIT de la
+        /// auditoría), devuelve los anteriores a su sitio.
         /// </summary>
-        private static void Publicar(string[] temporales, string[] destinos, string[] anteriores)
+        private static void Publicar(string[] temporales, string[] destinos, string[] anteriores, Action confirmar)
         {
             int publicados = 0;
             try
@@ -251,6 +277,8 @@ namespace Gym_System.Core
                 {
                     File.Move(temporales[publicados], destinos[publicados]);
                 }
+
+                confirmar();
             }
             catch (Exception original)
             {

@@ -32,6 +32,7 @@ namespace Sistema_Gimnasio
             // modo acceso, revocación en el servidor) debe acabar en el login: el monitor de inactividad no actúa sin sesión.
             _ultimoUsuarioSesion = SesionOperador.Actual != null ? SesionOperador.Actual.Usuario : null;
             SesionOperador.SesionCambiada += SesionOperador_SesionCambiada;
+            NotificadorCambioMiembro.OnMiembroModificado += MiembroModificado;
 
             AplicarContextoOperador();
             CargarVistaInicial();
@@ -277,6 +278,7 @@ namespace Sistema_Gimnasio
         {
             _cerrandoVentana = true;
             SesionOperador.SesionCambiada -= SesionOperador_SesionCambiada;
+            NotificadorCambioMiembro.OnMiembroModificado -= MiembroModificado;
             _monitorInactividad.InactividadDetectada -= MonitorInactividad_InactividadDetectada;
             _monitorInactividad.Dispose();
             CerrarVentanaAccesoSiAbierta();
@@ -544,6 +546,12 @@ namespace Sistema_Gimnasio
                 vista.LimpiezaCambiada += (s, args) => ActualizarAvisoLimpieza();
                 MostrarVista(configuracionButton, vista);
             });
+        }
+
+        // Renovar, editar o borrar a un socio en este puesto puede cambiar cuántos hay por revisar. El aviso llega desde cualquier hilo.
+        private void MiembroModificado()
+        {
+            Dispatcher.BeginInvoke((Action)ActualizarAvisoLimpieza);
         }
 
         private int _consultaAvisoLimpieza;

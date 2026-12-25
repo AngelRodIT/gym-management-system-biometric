@@ -19,7 +19,7 @@ sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/013_co
 Al borrar se comprueba todo otra vez, con los socios y el plazo bloqueados:
 
 - **Renovó en otro puesto:** se conserva. Si hay un cobro en curso, la limpieza espera a que termine.
-- **Cambiaron sus datos, su huella, sus pagos o sus entradas durante el respaldo:** se conserva, porque el respaldo podría tener solo la versión anterior.
+- **Cambiaron sus datos, su huella, sus pagos o sus entradas durante el respaldo:** se conserva, porque el respaldo podría tener otra versión. También si un dato cambió y volvió a su valor: se detecta por la auditoría de la aplicación. No se detecta si se hizo directamente en SQL Server.
 - **Tiene un cobro sin resolver:** se conserva (ver la tabla).
 - **Otro administrador cambió el plazo** después de mostrarse la lista: no se borra a nadie. Hay que abrir la lista otra vez.
 
@@ -53,7 +53,8 @@ Guarda tres archivos CSV en la carpeta elegida:
 - Un socio borrado aparece sin número. En el resumen, dos socios borrados con el mismo nombre se suman en una fila; el detalle los distingue por fecha.
 - Usan UTF-8, coma como separador y punto decimal.
 - Si ya existen los archivos de ese trimestre, se reemplazan los tres o ninguno. Si uno está abierto en Excel, los tres anteriores quedan como estaban.
-- Cada exportación queda en la auditoría como `EXPORTAR_CSV`, a nombre de quien la inició. Si su sesión se cierra o cambia antes de terminar, no se guarda ningún archivo.
+- Cada exportación queda en la auditoría como `EXPORTAR_CSV`, a nombre de quien la inició. Si su sesión se cierra, cambia o se revoca antes de terminar, no se guarda ningún archivo.
+- Dos puestos no pueden exportar a la vez en la misma carpeta: el segundo recibe un aviso y debe esperar.
 
 ## 3. Miembros abre en «Activos»
 

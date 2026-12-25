@@ -132,13 +132,15 @@ public static class Prueba
     private static LimpiezaSocios Limpieza() { return Con<LimpiezaSocios>(0, null); }
 
     // Ejecuta una acción justo al abrir la conexión número «apertura» de la operación. La limpieza abre tres: lectura previa, respaldo y borrado.
-    private static T Con<T>(int apertura, Action accion)
+    private static T Con<T>(int apertura, Action accion) { return Con<T>(n => { if (n == apertura) accion(); }); }
+
+    private static T Con<T>(Action<int> alAbrir)
     {
         int abiertas = 0;
         // Sin pool: una conexión suplantada no puede volver a él.
         return (T)Activator.CreateInstance(typeof(T), Todo, null, new object[] { _cs + ";Pooling=False", (Action<SqlConnection>)(c =>
         {
-            if (++abiertas == apertura) accion();
+            alAbrir(++abiertas);
             Restringir(c);
         }) }, null);
     }
@@ -295,6 +297,7 @@ public static class Prueba
 
             ProbarCobrosPendientes(limpieza);
             ProbarCambiosDuranteElRespaldo();
+            ProbarCambioDeIdaYVuelta();
             ProbarPlazo(limpieza);
             ProbarCobroEnCurso(limpieza);
             ProbarExcepcionSinTexto(limpieza);
@@ -369,6 +372,30 @@ public static class Prueba
         }
     }
 
+    // El respaldo solo tiene el valor intermedio B; al borrar, el dato ya volvió a ser A. Con el código real que edita y guarda huellas.
+    private static void ProbarCambioDeIdaYVuelta()
+    {
+        long huella = Vencido("Huella ida y vuelta"), telefono = Vencido("Teléfono ida y vuelta"), pago = Vencido("Pago corregido"), igual = Vencido("Sin cambios con pago");
+        Sql<int>("INSERT INTO dbo.Pagos (IdMembresia, IdMiembro, Fecha, Monto, NombreSocioHistorico, NombrePlanHistorico, MedioPago, OperadorId, OperadorUsuario) " +
+            "SELECT m.idMembresia, m.id, '20250601', 450, m.nombre, N'Mensual', N'Efectivo', o.id, o.usuario FROM dbo.Miembros m CROSS JOIN dbo.Operadores o WHERE m.id IN (" + pago + ", " + igual + ") AND o.usuario = N'jefa'; SELECT 1");
+        var huellas = (HuellaMiembro_conexion)Activator.CreateInstance(typeof(HuellaMiembro_conexion), Todo, null, new object[] { _cs, null }, null);
+        Action<string, string> cambiar = (plantilla, numero) =>
+        {
+            huellas.Guardar(huella, plantilla, huellas.ObtenerMarca(huella), Sql<long>("SELECT Version FROM dbo.VersionHuellas"));
+            new Miembro_Conexion(_cs).ActualizarMiembroCampos(new MiembroEdicionSolicitud { IdUsuario = telefono, ActualizarTelefono = true, Telefono = numero });
+        };
+        ResultadoLimpieza r = Con<LimpiezaSocios>(n =>
+        {
+            if (n == 2) cambiar("HUELLA_INTERMEDIA", "5557776666");
+            if (n != 3) return;
+            cambiar("HUELLA_ORIGINAL", "5550002222");
+            Sql<int>("UPDATE dbo.Pagos SET Monto = 400 WHERE IdMiembro = " + pago + "; SELECT 1");
+        }).Ejecutar(new[] { huella, telefono, pago, igual }, 3);
+        Comprobar("Un dato que cambió y volvió a su valor durante el respaldo, o un pago corregido, también conserva al socio",
+            Sql<int>("SELECT COUNT(*) FROM dbo.Miembros WHERE id IN (" + huella + ", " + telefono + ") AND huella = N'HUELLA_ORIGINAL' AND telefono = N'5550002222'") == 2 &&
+            r.Cambiados == 3 && r.Borrados == 1 && Existe(pago) && !Existe(igual), "borrados=" + r.Borrados + ", cambiados=" + r.Cambiados);
+    }
+
     private static void ProbarPlazo(LimpiezaSocios limpieza)
     {
         long socio = Vencido("Plazo");
@@ -411,8 +438,8 @@ public static class Prueba
             caja.Open();
             SqlTransaction tx = caja.BeginTransaction();
             int spidPlan;
-            // Se retiene el plan: el cobro real se detiene a la mitad, con el socio ya bloqueado.
-            using (var k = new SqlCommand("SELECT COUNT(*) FROM dbo.Membresias WITH (XLOCK, HOLDLOCK); SELECT @@SPID", caja, tx))
+            // Se retiene el plan con UPDLOCK, que no estorba al resumen previo: el cobro real se detiene a la mitad, con el socio ya bloqueado.
+            using (var k = new SqlCommand("SELECT COUNT(*) FROM dbo.Membresias WITH (UPDLOCK, HOLDLOCK); SELECT @@SPID", caja, tx))
             using (SqlDataReader lector = k.ExecuteReader()) { lector.NextResult(); lector.Read(); spidPlan = Convert.ToInt32(lector.GetValue(0)); }
             var psi = new ProcessStartInfo(typeof(Prueba).Assembly.Location, "\"" + _cs + "\" \"" + _login + "\" cobrar " + socio) { UseShellExecute = false, RedirectStandardOutput = true };
             using (Process cobro = Process.Start(psi))
@@ -481,11 +508,18 @@ public static class Prueba
         string[] antes = EscribirPrevios(r.Archivos);
         string[] temporales = r.Archivos.Select(a => a + ".tmp").ToArray(), anteriores = r.Archivos.Select(a => a + ".anterior").ToArray();
         File.WriteAllText(temporales[0], "nuevo"); File.WriteAllText(temporales[1], "nuevo");
-        Exception aMedias = Error(() => typeof(ExportacionTrimestral).GetMethod("Publicar", Todo).Invoke(null, new object[] { temporales, r.Archivos.ToArray(), anteriores }));
+        Exception aMedias = Error(() => typeof(ExportacionTrimestral).GetMethod("Publicar", Todo).Invoke(null, new object[] { temporales, r.Archivos.ToArray(), anteriores, (Action)(() => { }) }));
         Comprobar("CSV: si falla el último archivo, vuelven los tres anteriores", aMedias != null && r.Archivos.Select(File.ReadAllText).SequenceEqual(antes) && !anteriores.Any(File.Exists));
         foreach (string temporal in temporales) File.Delete(temporal);
 
+        // Fallo al confirmar la auditoría, con los tres ya colocados.
+        foreach (string temporal in temporales) File.WriteAllText(temporal, "nuevo");
+        Exception sinAuditoria = Error(() => typeof(ExportacionTrimestral).GetMethod("Publicar", Todo).Invoke(null, new object[] { temporales, r.Archivos.ToArray(), anteriores, (Action)(() => { throw new IOException("sin COMMIT"); }) }));
+        Comprobar("CSV: si no se confirma la auditoría, vuelven los tres anteriores", sinAuditoria != null && r.Archivos.Select(File.ReadAllText).SequenceEqual(antes) && !anteriores.Any(File.Exists));
+        foreach (string temporal in temporales) File.Delete(temporal);
+
         ProbarSesionDeExportacion(carpeta, r.Archivos, antes);
+        ProbarDosPuestosExportando(carpeta, r.Archivos, antes);
 
         exportacion.Exportar(carpeta, 2024, 1);
         Comprobar("CSV: al repetir la exportación se reemplazan los tres", File.ReadAllLines(r.Archivos[0]).SequenceEqual(pagos) && File.ReadAllLines(r.Archivos[1]).SequenceEqual(resumen) &&
@@ -516,6 +550,30 @@ public static class Prueba
             Comprobar("CSV: si la sesión " + caso.Key + " durante la lectura, no se publica nada", ex is AutorizacionException && Sql<int>(auditadas) == previas &&
                 archivos.Select(File.ReadAllText).SequenceEqual(antes) && Directory.GetFiles(carpeta).Length == 3, ex == null ? "sin error" : ex.Message);
         }
+
+        // Otro puesto la revoca con los temporales ya escritos (la segunda conexión es la que valida, audita y publica).
+        int escritos = 0;
+        Exception tarde;
+        using (Sesion("jefa3", RolOperador.Admin)) tarde = Error(() => Con<ExportacionTrimestral>(2, () =>
+        {
+            escritos = Directory.GetFiles(carpeta, "*.tmp").Length;
+            casos["se revoca desde otro puesto"]();
+        }).Exportar(carpeta, 2024, 1));
+        Comprobar("CSV: si la sesión se revoca con los temporales ya escritos, no se publica nada", escritos == 3 && tarde is AutorizacionException && Sql<int>(auditadas) == previas &&
+            archivos.Select(File.ReadAllText).SequenceEqual(antes) && Directory.GetFiles(carpeta).Length == 3, "temporales=" + escritos + ", " + (tarde == null ? "sin error" : tarde.Message));
+    }
+
+    private static void ProbarDosPuestosExportando(string carpeta, List<string> archivos, string[] antes)
+    {
+        Exception segundo = null;
+        bool intactos = false;
+        Con<ExportacionTrimestral>(1, () =>
+        {
+            segundo = Error(() => new_Exportacion().Exportar(carpeta, 2024, 1));
+            intactos = archivos.Select(File.ReadAllText).SequenceEqual(antes);
+        }).Exportar(carpeta, 2024, 1);
+        Comprobar("CSV: un segundo puesto no puede exportar a la vez en la misma carpeta, y el primero termina", segundo is InvalidOperationException && segundo.Message.Contains("Otro puesto") && intactos &&
+            !archivos.Select(File.ReadAllText).SequenceEqual(antes) && Directory.GetFiles(carpeta).Length == 3, segundo == null ? "sin error" : segundo.Message);
     }
 }
 '@
@@ -595,7 +653,7 @@ INSERT INTO dbo.Asistencias (IdMiembro, Origen, NombreSocioHistorico) SELECT id,
         $partes = $linea -split "`t", 3
         if ($partes.Count -eq 3) { Assert-Check $partes[1] ($partes[0] -eq "PASS") $partes[2] }
     }
-    Assert-Check "Se ejecutaron todas las comprobaciones" ($passedChecks + $failedChecks -ge 46) "$($passedChecks + $failedChecks)"
+    Assert-Check "Se ejecutaron todas las comprobaciones" ($passedChecks + $failedChecks -ge 52) "$($passedChecks + $failedChecks)"
 } catch {
     Assert-Check "Prueba de configuración" $false $_.Exception.Message
 } finally {
