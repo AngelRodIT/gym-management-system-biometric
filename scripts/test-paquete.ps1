@@ -958,6 +958,10 @@ try {
             Assert-Check "sqlcmd disponible para Install-Gym y Backup-Database" $false "No se encontró sqlcmd.exe."
         } else {
             Assert-Check "sqlcmd disponible para Install-Gym y Backup-Database" $true $sqlcmdExe
+            # En un runner cargado, LocalDB puede tardar más que los 8 s que sqlcmd espera de serie para iniciar sesión («Named Pipes Provider:
+            # Timeout error [258] ... Login timeout expired»). Solo se alarga esa espera, para este proceso y sus hijos: no se reintenta nada,
+            # y agotada la espera o con cualquier otro error el ensayo falla igual.
+            $env:SQLCMDLOGINTIMEOUT = "60"
             $sfx = [Guid]::NewGuid().ToString("N").Substring(0, 8)
             if ($null -eq $script:instancePlan) { $script:instancePlan = Get-EnsayoInstancePlan -RequestedInstance $SqlServerInstance -SqlLocalDbExe $sqllocaldbExe }
             $ephemeralName = $script:instancePlan.MainName
@@ -1269,6 +1273,53 @@ SELECT FolioComprobante FROM dbo.Pagos WHERE id = SCOPE_IDENTITY();
             } finally { $ev83.Dispose() }
             $fallos83 = @($casos83.Keys | Where-Object { -not $casos83[$_] })
             Assert-Check "Evidencia en la propia base: marca, nivel y contenido deciden si se puede restaurar o eliminar, sin depender de msdb (#83)" ($casos83.Count -eq 16 -and $fallos83.Count -eq 0) $(if ($fallos83.Count) { "fallan: " + ($fallos83 -join "; ") } else { "$($casos83.Count) casos" })
+
+            Assert-Check "sqlcmd usa la espera de conexión ampliada del ensayo (fallo pasajero [258] de LocalDB)" (
+                (Get-GymSqlScalar -SqlcmdExe $sqlcmdExe -ServerInstance $testInstance -Query "SELECT N'`$(SQLCMDLOGINTIMEOUT)';") -eq "60")
+
+            # #111: el acceso de una base solo cambia si la instancia y la base son las de la operación, y no se da por reabierta si no lo está
+            $fn111 = @($astInstalador.FindAll({ param($n) ($n -is [System.Management.Automation.Language.FunctionDefinitionAst]) -and
+                ($n.Name -in @("Get-OperationTargetMismatch", "Set-DatabaseAccess", "Open-DatabaseAfterStop", "Get-RollbackScope", "Get-InstallRootLockKey")) }, $true) | ForEach-Object { $_.Extent.Text })
+            $bloqueo111 = Enter-GymMigrationLock -ServerInstance $testInstance -Database $curDb
+            try {
+                $instalador111 = New-Module -ArgumentList $testInstance, $curDb, $bloqueo111 -ScriptBlock ([scriptblock]::Create(
+                    "param(`$Inst, `$Db, `$Lock)`n`$script:ServerInstance = `$Inst; `$script:DatabaseName = `$Db; `$script:MigrationLock = `$Lock`nfunction Enter-MigrationLock { }`nfunction Save-JsonFile { }`n" + ($fn111 -join "`n")))
+                $abrir111 = { param($Estado) Open-DatabaseAfterStop -State $Estado -StatePath "sin-archivo" }
+                $cerrar111 = { param($Estado) try { Set-DatabaseAccess -State $Estado -StatePath "sin-archivo" -Access "RESTRICTED_USER"; "" } catch { $_.Exception.Message } }
+                $info111 = Get-GymSqlInstanceInfo -ServerInstance $testInstance -Database $curDb
+                $estado111 = { param([string]$Servidor, [string]$Familia, [bool]$Cerrada = $true)
+                    @{ respaldoPrevioMigracion = $null; operacionEnCurso = @{ tipo = "actualizacion"; servidorSql = "original"; serverName = $Servidor; familyGuid = $Familia; respaldoRecuperacion = $null; accesoRestringido = $Cerrada; restauracionIniciada = $false } } }
+                $acceso111 = { [string](Get-GymSqlInstanceInfo -ServerInstance $testInstance -Database $curDb).UserAccess }
+                $casos111 = [ordered]@{}
+                $e = & $estado111 "OTRO\SQL" $info111.FamilyGuid $false
+                $casos111["cerrar en otra instancia: no la toca ni lo anota"] = ((& $instalador111 $cerrar111 $e) -match 'la instancia conectada es') -and ((& $acceso111) -eq "MULTI_USER") -and -not $e.operacionEnCurso.accesoRestringido
+                $e = & $estado111 $info111.ServerName $info111.FamilyGuid $false
+                $casos111["cerrar en la suya"] = ((& $instalador111 $cerrar111 $e) -eq "") -and ((& $acceso111) -eq "RESTRICTED_USER") -and $e.operacionEnCurso.accesoRestringido
+                foreach ($ajeno in @(
+                        @("otra instancia", "OTRO\SQL", $info111.FamilyGuid, 'la instancia conectada es'),
+                        @("otra base", $info111.ServerName, [Guid]::NewGuid().ToString("D"), 'es otra base'),
+                        @("identidad sin registrar", $info111.ServerName, "", 'no se puede comprobar que sea la base'))) {
+                    $e = & $estado111 $ajeno[1] $ajeno[2]
+                    $aviso = & $instalador111 $abrir111 $e
+                    $casos111["reabrir con $($ajeno[0]): no la toca, lo dice y conserva la marca"] = ($aviso -match $ajeno[3]) -and ($aviso -notmatch 'sqlcmd') -and ((& $acceso111) -eq "RESTRICTED_USER") -and $e.operacionEnCurso.accesoRestringido
+                }
+                $e = & $estado111 $info111.ServerName ""
+                $e.operacionEnCurso.respaldoRecuperacion = @{ familyGuid = $info111.FamilyGuid }
+                $casos111["operación anterior a #111: vale la identidad de su respaldo"] = ((& $instalador111 $abrir111 $e) -eq "") -and ((& $acceso111) -eq "MULTI_USER") -and -not $e.operacionEnCurso.accesoRestringido
+
+                # El código de -ConfirmarPerdidaDatos cambia con la operación, el respaldo o el puesto, y no con nada más
+                $foto111 = "nivel=12;fork=|dbo.Pagos=1:1:00AA;"
+                $codigo111 = { param([string]$Marca = "m", [string]$Set = "s", [string]$Sha = "h", [string]$Raiz = "C:\Gimnasio", [string]$Destino = "1.0")
+                    $alcance = & $instalador111 { param($d, $b, $r) Get-RollbackScope -FromVersion "2.0" -ToVersion $d -Backup $b -InstallRootPath $r } $Destino @{ marca = $Marca; backupSetGuid = $Set; sha256 = $Sha } $Raiz
+                    Get-GymDatabaseSnapshotCode -Photo $foto111 -Scope $alcance }
+                $equipo111 = $env:COMPUTERNAME
+                try { $env:COMPUTERNAME = "OTRO-PUESTO"; $codigoOtroPuesto111 = & $codigo111 } finally { $env:COMPUTERNAME = $equipo111 }
+                $codigos111 = @((& $codigo111), (& $codigo111 -Marca "m2"), (& $codigo111 -Set "s2"), (& $codigo111 -Sha "h2"), (& $codigo111 -Raiz "C:\Otra"), (& $codigo111 -Destino "1.1"), $codigoOtroPuesto111)
+                $casos111["código distinto por operación, respaldo y puesto"] = (@($codigos111 | Select-Object -Unique).Count -eq 7) -and (@($codigos111 | Where-Object { $_ -notmatch '^[0-9A-F]{12}$' }).Count -eq 0)
+                $casos111["código estable entre mostrarlo y usarlo"] = ((& $codigo111 -Raiz "c:\gimnasio\") -eq $codigos111[0])
+            } finally { $bloqueo111.Dispose() }
+            $fallos111 = @($casos111.Keys | Where-Object { -not $casos111[$_] })
+            Assert-Check "Acceso a la base y código de -ConfirmarPerdidaDatos atados a la operación (#111)" ($casos111.Count -eq 8 -and $fallos111.Count -eq 0) $(if ($fallos111.Count) { "fallan: " + ($fallos111 -join "; ") } else { "$($casos111.Count) casos" })
 
             # #83 (2): corte de la conexión DURANTE un lote de la migración: ese lote se aborta y ni el siguiente GO ni la siguiente migración corren
             $raizCorte83 = Join-Path $workRoot "corte-en-lote"
@@ -2292,6 +2343,33 @@ VALUES (@PlanId, '2026-02-01', 777.77, N'Efectivo', @OpId, N'ensayo_corte', N'Op
             $fpAntiguo83 = Get-DbFingerprint $testInstance $dbName
             $rec83 = Invoke-ChildScript $installScript $recArgs
             $fpTrasRec83 = Get-DbFingerprint $testInstance $dbName
+
+            # #111: la operación llegó a restaurar y falló después (se simula en el journal), así que cerrarla puede tener que reabrir la base.
+            # Con otra instancia no toca nada; con la base OFFLINE no la da por reabierta y muestra el comando, que se ejecuta tal cual.
+            $st111 = Read-TestState
+            $st111.operacionEnCurso.restauracionIniciada = $true
+            Write-Utf8File $stateFile ($st111 | ConvertTo-Json -Depth 16) $false
+            $raw111 = Get-Content -LiteralPath $stateFile -Raw -Encoding UTF8
+            Invoke-SqlNonQuery $otherInstance "master" "ALTER DATABASE [$dbName] SET RESTRICTED_USER WITH ROLLBACK IMMEDIATE;"
+            $rOtra111 = Invoke-ChildScript $installScript @("-InstallRoot", $installRoot, "-ServerInstance", $otherInstance, "-RecoverOnly", "-SkipDatabase")
+            $accesoOtra111 = [string](Get-GymSqlInstanceInfo -ServerInstance $otherInstance -Database $dbName).UserAccess
+            Invoke-SqlNonQuery $otherInstance "master" "ALTER DATABASE [$dbName] SET MULTI_USER;"
+            Assert-Check "-RecoverOnly -SkipDatabase con otra -ServerInstance: no cambia el acceso de esa base, conserva la operación sin cambios y lo dice (#111)" (
+                [bool]$st111.operacionEnCurso.baseConservada -and ($rOtra111.ExitCode -eq 1) -and ($rOtra111.Output -match 'No se recupera contra otra instancia') -and ($accesoOtra111 -eq "RESTRICTED_USER") -and
+                ((Get-Content -LiteralPath $stateFile -Raw -Encoding UTF8) -eq $raw111)
+            ) "código $($rOtra111.ExitCode); acceso en la otra=$accesoOtra111"
+            if ($rOtra111.ExitCode -ne 1) { Show-ChildOutput $rOtra111 "Install-Gym -RecoverOnly -SkipDatabase (otra instancia)" }
+            Invoke-SqlNonQuery $testInstance "master" "ALTER DATABASE [$dbName] SET RESTRICTED_USER WITH ROLLBACK IMMEDIATE; ALTER DATABASE [$dbName] SET OFFLINE WITH ROLLBACK IMMEDIATE;"
+            $rOff111 = Invoke-ChildScript $installScript ($recArgs + @("-SkipDatabase"))
+            $stOff111 = Read-TestState
+            $comando111 = [regex]::Match($rOff111.Output, 'sqlcmd -S "([^"]+)" -E -b -Q "([^"]+)"')
+            Assert-Check "Base OFFLINE al reabrirla: no se da por reabierta, conserva la marca y muestra el comando (#111)" (
+                ($rOff111.ExitCode -eq 1) -and ($null -ne $stOff111.operacionEnCurso) -and [bool]$stOff111.operacionEnCurso.restauracionIniciada -and
+                $comando111.Success -and ($comando111.Groups[1].Value -eq $testInstance) -and ($comando111.Groups[2].Value -match 'SET ONLINE;.*SET MULTI_USER')
+            ) "código $($rOff111.ExitCode); comando=[$($comando111.Value)]"
+            if (-not $comando111.Success) { Show-ChildOutput $rOff111 "Install-Gym -RecoverOnly -SkipDatabase (base OFFLINE)" }
+            Invoke-SqlNonQuery $testInstance "master" $(if ($comando111.Success) { $comando111.Groups[2].Value } else { "ALTER DATABASE [$dbName] SET ONLINE; ALTER DATABASE [$dbName] SET MULTI_USER;" })
+
             $cierre83 = Invoke-ChildScript $installScript ($recArgs + @("-SkipDatabase"))
             Assert-Check "Base restaurada por un instalador antiguo durante la operación, sin rastro en msdb: -RecoverOnly lo detecta y no restaura encima; se cierra con -SkipDatabase (#83)" (
                 ($corte83.ExitCode -eq 99) -and ($historial83 -eq "1|0") -and ($rec83.ExitCode -eq 1) -and ($rec83.Output -match 'ya no lleva la marca') -and ($fpTrasRec83 -eq $fpAntiguo83) -and
@@ -2757,6 +2835,21 @@ GO
             ) "código $($rRb83.ExitCode); confirmación=$codigo83"
             if ($rRb83.ExitCode -ne 1) { Show-ChildOutput $rRb83 "Install-Gym -Rollback (edición posterior)" }
 
+            # #111: el mismo estado de la base con otro respaldo por restaurar (como en otro puesto) no se autoriza con ese código
+            $raw111 = Get-Content -LiteralPath $stateFile -Raw -Encoding UTF8
+            $st111 = $raw111 | ConvertFrom-Json
+            foreach ($campo in @("archivo", "sha256", "fechaUtc", "bindingId", "familyGuid", "backupSetGuid")) { $st111.respaldoPrevioMigracion.$campo = $safetyForRecovery.$campo }
+            Write-Utf8File $stateFile ($st111 | ConvertTo-Json -Depth 16) $false
+            $rBak111 = Invoke-ChildScript $installScript ($rbArgs83 + @("-ConfirmarPerdidaDatos", $codigo83))
+            Write-Utf8File $stateFile $raw111 $false
+            $codigoBak111 = [regex]::Match($rBak111.Output, '-ConfirmarPerdidaDatos ([0-9A-F]{12})').Groups[1].Value
+            Assert-Check "El código de confirmación no autoriza restaurar otro respaldo, aunque la base no haya cambiado (#111)" (
+                ($rBak111.ExitCode -eq 1) -and ($rBak111.Output -match 'a este respaldo o a este puesto') -and $codigoBak111 -and ($codigoBak111 -ne $codigo83) -and
+                ((Get-DbFingerprint $testInstance $dbName) -eq $fpAntesRb83) -and ((Get-DirFingerprint $appDir) -eq $appFingerprintV2) -and
+                (@(Get-ChildItem -LiteralPath $backupDir -Filter "*.bak" -File).Count -eq $bakAntesRb83)
+            ) "código $($rBak111.ExitCode); $codigo83 -> $codigoBak111"
+            if ($rBak111.ExitCode -ne 1) { Show-ChildOutput $rBak111 "Install-Gym -Rollback (código de otro respaldo)" }
+
             # Un cobro entre lo que se mostró y la marca de la reversión: nadie lo autorizó, así que no se descarta
             $heldRb83 = Start-HeldInstall -InstallScript $installScript -WorkDir $workRoot -Point "reversion_comprobada" -Arguments ($rbArgs83 + @("-ConfirmarPerdidaDatos", $codigo83)) -Tag "cobro-en-ventana"
             Invoke-SqlNonQuery $testInstance $dbName "INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visita en la ventana', '2026-02-01', 50.00);"
@@ -2856,6 +2949,7 @@ GO
             Assert-Check "Limpieza final: instancia LocalDB efímera propia '$($inst.Name)' eliminada" $cleanOk $cleanMsg
         }
     }
+    Remove-Item Env:\SQLCMDLOGINTIMEOUT -ErrorAction SilentlyContinue
     foreach ($m in @($script:instanceMutexes.Values)) {
         try {
             $m.ReleaseMutex()
