@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Configuration;
 using System.Data;
 using System.Data.SqlClient;
+using System.Diagnostics;
 using System.Globalization;
 using System.Threading;
 using System.Threading.Tasks;
@@ -249,7 +250,8 @@ namespace Gym_System.Core
     /// se descarta para no pintar su decisión sobre la de la persona que está ahora en recepción.
     /// (El registro en servidor de la solicitud descartada se conserva; solo se evita mostrarlo.)
     /// Una lectura del lector solo invalida solicitudes de su mismo turno o de uno anterior: si termina de procesarse después de abrir y
-    /// cerrar un alta, no sustituye una entrada decidida desde entonces.
+    /// cerrar un alta, no sustituye una entrada decidida desde entonces. Si además no identificó a nadie, tampoco sustituye una del mismo
+    /// turno registrada en recepción (p. ej. la entrada manual) después de poner el dedo.
     /// </summary>
     public sealed class CoordinadorSolicitudesAcceso
     {
@@ -257,6 +259,7 @@ namespace Gym_System.Core
         private readonly Func<int> _turnoLector;
         private long _ultima;
         private int _turnoUltima;
+        private long _instanteRecepcion; // Stopwatch.GetTimestamp() de la última solicitud que no vino del lector
 
         /// <param name="turnoLector">Turno vigente del lector, para las solicitudes que no vienen de él (p. ej. la entrada manual).</param>
         public CoordinadorSolicitudesAcceso(Func<int> turnoLector = null)
@@ -271,6 +274,7 @@ namespace Gym_System.Core
             lock (_sync)
             {
                 _turnoUltima = Math.Max(_turnoUltima, turno);
+                _instanteRecepcion = Stopwatch.GetTimestamp();
                 return ++_ultima;
             }
         }
@@ -279,11 +283,16 @@ namespace Gym_System.Core
         /// Registra la solicitud de una lectura pedida en <paramref name="turnoLectura"/> e invalida las anteriores.
         /// Devuelve null, sin invalidar nada, si ya hay una solicitud de un turno posterior.
         /// </summary>
-        public long? Iniciar(int turnoLectura)
+        /// <param name="recibida">
+        /// Para una lectura que no identificó a nadie, el instante (Stopwatch.GetTimestamp) en que el lector entregó la muestra: también
+        /// devuelve null si desde entonces hubo una solicitud que no vino del lector. Una huella identificada no lo indica: registra su
+        /// propia entrada y se muestra siempre.
+        /// </param>
+        public long? Iniciar(int turnoLectura, long recibida = long.MaxValue)
         {
             lock (_sync)
             {
-                if (turnoLectura < _turnoUltima) return null;
+                if (turnoLectura < _turnoUltima || recibida < _instanteRecepcion) return null;
 
                 _turnoUltima = turnoLectura;
                 return ++_ultima;

@@ -1,21 +1,25 @@
 using DPUruNet;
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
 
 namespace BiometricApp
 {
-    /// <summary>Huella leída para verificar, con el turno del lector en que se pidió la muestra.</summary>
+    /// <summary>Huella leída para verificar, con el turno del lector en que se pidió la muestra y el instante en que llegó.</summary>
     public class HuellaLeidaEventArgs : EventArgs
     {
         public Fmd Huella { get; }
         public int Turno { get; }
+        /// <summary>Ver <see cref="AvisoLectorEventArgs.Recibida"/>.</summary>
+        public long Recibida { get; }
 
-        public HuellaLeidaEventArgs(Fmd huella, int turno)
+        public HuellaLeidaEventArgs(Fmd huella, int turno, long recibida)
         {
             Huella = huella;
             Turno = turno;
+            Recibida = recibida;
         }
     }
 
@@ -27,11 +31,17 @@ namespace BiometricApp
     {
         public string Mensaje { get; }
         public int Turno { get; }
+        /// <summary>
+        /// Instante (Stopwatch.GetTimestamp) en que el lector entregó la muestra o, si el aviso no viene de una, en que se le pidió o se
+        /// abandonó. Se anota antes de procesar nada: una entrada manual registrada desde entonces es posterior, aunque sea del mismo turno.
+        /// </summary>
+        public long Recibida { get; }
 
-        public AvisoLectorEventArgs(string mensaje, int turno)
+        public AvisoLectorEventArgs(string mensaje, int turno, long recibida)
         {
             Mensaje = mensaje;
             Turno = turno;
+            Recibida = recibida;
         }
     }
 
@@ -165,6 +175,7 @@ namespace BiometricApp
             public Modo Modo;
             // La recepción esperaba una muestra y el SDK no ha dicho si alguien puso el dedo.
             public bool SinRespuesta;
+            public long Instante;
         }
 
         #endregion
@@ -366,7 +377,7 @@ namespace BiometricApp
         }
 
         // El lector dejó de responder o se desconectó. No hace nada si esa apertura ya no es la vigente.
-        private void CerrarPorFalla(int apertura, int turno, Modo modoSolicitado, string mensaje)
+        private void CerrarPorFalla(int apertura, int turno, Modo modoSolicitado, string mensaje, long recibida)
         {
             lock (_peticion)
             {
@@ -379,7 +390,7 @@ namespace BiometricApp
                 lock (_enrollFmds) { _modoActual = Modo.Ninguno; }
             }
 
-            NotificarFallo(mensaje, turno, modoSolicitado, false);
+            NotificarFallo(mensaje, turno, modoSolicitado, false, recibida);
         }
 
         /// <summary>
@@ -518,7 +529,8 @@ namespace BiometricApp
                     Apertura = _apertura,
                     Turno = _turnoSolicitado,
                     Modo = _modoSolicitado,
-                    SinRespuesta = EstaCapturando && _modoSolicitado == Modo.Verificacion
+                    SinRespuesta = EstaCapturando && _modoSolicitado == Modo.Verificacion,
+                    Instante = Stopwatch.GetTimestamp()
                 };
                 _abandono = anterior;
                 _apertura++;
@@ -544,7 +556,7 @@ namespace BiometricApp
 
             // Al cerrar el lector se pierde su respuesta (Reader.Dispose quita los suscriptores): no se sabrá si alguien puso el dedo.
             // Si la muestra era de un alta ya cerrada no se avisa: la recepción puede haber decidido otra entrada (p. ej. manual) desde entonces.
-            if (avisar) EmitirCapturaDescartada("La lectura se interrumpió. Vuelva a colocar el dedo.", anterior.Turno);
+            if (avisar) EmitirCapturaDescartada("La lectura se interrumpió. Vuelva a colocar el dedo.", anterior.Turno, anterior.Instante);
 
             if (error == null)
             {
@@ -577,7 +589,7 @@ namespace BiometricApp
             }
 
             if (abierto) IniciarCaptura();
-            else NotificarFallo(error, anterior.Turno, anterior.Modo, false);
+            else NotificarFallo(error, anterior.Turno, anterior.Modo, false, anterior.Instante);
         }
 
         /// <summary>
@@ -619,6 +631,7 @@ namespace BiometricApp
         // soloTurno: el reintento programado para un intento no vale si entretanto se repitió, se detuvo o se cerró.
         private void IniciarCaptura(int? soloTurno = null)
         {
+            long pedida = Stopwatch.GetTimestamp();
             Interlocked.Increment(ref _totalIniciosCaptura);
             try
             {
@@ -674,7 +687,7 @@ namespace BiometricApp
                     reader.Capabilities.Resolutions == null ||
                     reader.Capabilities.Resolutions.Length == 0))
                 {
-                    CerrarPorFalla(apertura, turno, modo, "El lector biométrico no responde o fue desconectado.");
+                    CerrarPorFalla(apertura, turno, modo, "El lector biométrico no responde o fue desconectado.", pedida);
                     return;
                 }
 
@@ -690,7 +703,7 @@ namespace BiometricApp
             {
                 if (TerminarPeticion(apertura, numero, false) && !PedirSiCambioTurno(turno))
                 {
-                    NotificarFallo("Excepción en captura: " + ex.Message, turno, modo, false);
+                    NotificarFallo("Excepción en captura: " + ex.Message, turno, modo, false, pedida);
                 }
                 return;
             }
@@ -717,7 +730,7 @@ namespace BiometricApp
             if (result == Constants.ResultCode.DP_DEVICE_FAILURE ||
                 result == Constants.ResultCode.DP_INVALID_DEVICE)
             {
-                CerrarPorFalla(apertura, turno, modo, "El dispositivo biométrico fue desconectado.");
+                CerrarPorFalla(apertura, turno, modo, "El dispositivo biométrico fue desconectado.", pedida);
             }
             else if (PedirSiCambioTurno(turno))
             {
@@ -725,7 +738,7 @@ namespace BiometricApp
             }
             else if (result != Constants.ResultCode.DP_DEVICE_BUSY)
             {
-                NotificarFallo("Error al iniciar captura: " + result, turno, modo, false);
+                NotificarFallo("Error al iniciar captura: " + result, turno, modo, false, pedida);
             }
             else if (modo == Modo.Enrolamiento)
             {
@@ -801,9 +814,11 @@ namespace BiometricApp
         private void OnCaptured(int apertura, CaptureResult captureResult)
         {
             int turno = 0;
+            long recibida = 0;
             Modo modoSolicitado = Modo.Ninguno;
             try
             {
+                recibida = Stopwatch.GetTimestamp();
                 bool pendiente;
                 bool lectorPerdido = captureResult != null &&
                     (captureResult.ResultCode == Constants.ResultCode.DP_DEVICE_FAILURE ||
@@ -839,7 +854,7 @@ namespace BiometricApp
                 // si se ignorara, seguiría dándose por abierto. Si el lector ya se abandonó no hace nada: lo dirá la reapertura.
                 if (lectorPerdido)
                 {
-                    CerrarPorFalla(apertura, turno, modoSolicitado, "El lector biométrico fue desconectado o presentó una falla de hardware.");
+                    CerrarPorFalla(apertura, turno, modoSolicitado, "El lector biométrico fue desconectado o presentó una falla de hardware.", recibida);
                     return;
                 }
 
@@ -848,14 +863,14 @@ namespace BiometricApp
                     // El SDK contestó sin petición pendiente: no pide otra. Si pudo ser un toque, invalida la decisión.
                     if (PuedeSerToque(captureResult))
                     {
-                        NotificarCapturaDescartada("La lectura se interrumpió. Vuelva a colocar el dedo.", turno, modoSolicitado);
+                        NotificarCapturaDescartada("La lectura se interrumpió. Vuelva a colocar el dedo.", turno, modoSolicitado, recibida);
                     }
                     return;
                 }
 
                 if (turno != Turno)
                 {
-                    DescartarMuestraAnterior(turno, modoSolicitado, PuedeSerToque(captureResult));
+                    DescartarMuestraAnterior(turno, modoSolicitado, PuedeSerToque(captureResult), recibida);
                     return;
                 }
 
@@ -864,7 +879,7 @@ namespace BiometricApp
 
                 if (captureResult == null)
                 {
-                    NotificarCapturaDescartada("El lector no devolvió la captura.", turno, modoSolicitado);
+                    NotificarCapturaDescartada("El lector no devolvió la captura.", turno, modoSolicitado, recibida);
                     IniciarCaptura();
                     return;
                 }
@@ -875,7 +890,7 @@ namespace BiometricApp
                 {
                     if (captureResult.ResultCode != Constants.ResultCode.DP_DEVICE_BUSY)
                     {
-                        NotificarCapturaDescartada("Captura incompleta (" + captureResult.ResultCode + "). Vuelva a colocar el dedo.", turno, modoSolicitado);
+                        NotificarCapturaDescartada("Captura incompleta (" + captureResult.ResultCode + "). Vuelva a colocar el dedo.", turno, modoSolicitado, recibida);
                     }
                     IniciarCaptura();
                     return;
@@ -901,16 +916,16 @@ namespace BiometricApp
                 if (turno != Turno)
                 {
                     // Se repitió o cambió de modo mientras se extraían las características, se hayan podido extraer o no.
-                    DescartarMuestraAnterior(turno, modoSolicitado, true);
+                    DescartarMuestraAnterior(turno, modoSolicitado, true, recibida);
                 }
                 else if (fmd == null)
                 {
-                    NotificarCapturaDescartada("No se pudieron extraer las características de la huella. Vuelva a colocar el dedo.", turno, modoSolicitado);
+                    NotificarCapturaDescartada("No se pudieron extraer las características de la huella. Vuelva a colocar el dedo.", turno, modoSolicitado, recibida);
                     IniciarCaptura();
                 }
                 else if (modoSolicitado == Modo.Verificacion)
                 {
-                    ProcesarVerificacion(fmd, turno);
+                    ProcesarVerificacion(fmd, turno, recibida);
                 }
                 else if (modoSolicitado == Modo.Enrolamiento)
                 {
@@ -919,20 +934,21 @@ namespace BiometricApp
             }
             catch (Exception ex)
             {
-                NotificarFallo("Excepción al procesar captura biométrica: " + ex.Message, turno, modoSolicitado, true);
+                NotificarFallo("Excepción al procesar captura biométrica: " + ex.Message, turno, modoSolicitado, true, recibida);
             }
         }
 
         // Muestra pedida antes de repetir o cambiar de modo: se descarta (también si trae una huella) y se pide la vigente.
         // En la vista de acceso, como toda captura descartada, invalida la decisión pendiente. Si se pidió allí y llega con un alta abierta,
         // o se pidió en el alta y llega cuando ya se cerró, solo avisa si alguien pudo poner el dedo: abrir o cancelar un alta sin que nadie
-        // toque el lector no debe borrar la decisión de la persona anterior. Una decisión posterior no se borra nunca: lo impide el turno.
-        private void DescartarMuestraAnterior(int turno, Modo modoSolicitado, bool pudoTocar)
+        // toque el lector no debe borrar la decisión de la persona anterior. Una decisión posterior no se borra nunca: lo impiden el turno y,
+        // si es del mismo, el instante en que llegó la muestra.
+        private void DescartarMuestraAnterior(int turno, Modo modoSolicitado, bool pudoTocar, long recibida)
         {
             if (_modoActual == Modo.Verificacion && modoSolicitado == Modo.Verificacion ||
                 pudoTocar && (_modoActual == Modo.Verificacion || modoSolicitado == Modo.Verificacion))
             {
-                EmitirCapturaDescartada("La lectura se interrumpió. Vuelva a colocar el dedo.", turno);
+                EmitirCapturaDescartada("La lectura se interrumpió. Vuelva a colocar el dedo.", turno, recibida);
             }
 
             IniciarCaptura();
@@ -954,12 +970,12 @@ namespace BiometricApp
         /// Invoca defensivamente a cada suscriptor de HuellaParaVerificar de forma aislada.
         /// Si un suscriptor lanza una excepción, se notifica ErrorLector y se continúa con los demás.
         /// </summary>
-        private void NotificarHuellaParaVerificar(Fmd fmd, int turno)
+        private void NotificarHuellaParaVerificar(Fmd fmd, int turno, long recibida)
         {
             var handlers = HuellaParaVerificar;
             if (handlers == null) return;
 
-            HuellaLeidaEventArgs lectura = new HuellaLeidaEventArgs(fmd, turno);
+            HuellaLeidaEventArgs lectura = new HuellaLeidaEventArgs(fmd, turno, recibida);
             foreach (EventHandler<HuellaLeidaEventArgs> handler in handlers.GetInvocationList())
             {
                 try
@@ -968,7 +984,7 @@ namespace BiometricApp
                 }
                 catch (Exception ex)
                 {
-                    NotificarFallo("Excepción en suscriptor de verificación: " + ex.Message, turno, Modo.Verificacion, true);
+                    NotificarFallo("Excepción en suscriptor de verificación: " + ex.Message, turno, Modo.Verificacion, true, lectura.Recibida);
                 }
             }
         }
@@ -977,23 +993,23 @@ namespace BiometricApp
         /// Notifica una captura descartada a cada suscriptor de forma aislada, si se pidió para verificar o ya se está verificando.
         /// El modo actual no basta: puede haber cambiado (se abrió un alta) mientras se procesaba la huella de la vista de acceso.
         /// </summary>
-        internal void NotificarCapturaDescartada(string motivo, int turno, Modo modoSolicitado)
+        internal void NotificarCapturaDescartada(string motivo, int turno, Modo modoSolicitado, long recibida)
         {
             if (modoSolicitado != Modo.Verificacion && _modoActual != Modo.Verificacion) return;
 
-            EmitirCapturaDescartada(motivo, turno);
+            EmitirCapturaDescartada(motivo, turno, recibida);
         }
 
-        private void EmitirCapturaDescartada(string motivo, int turno)
+        private void EmitirCapturaDescartada(string motivo, int turno, long recibida)
         {
-            Emitir(CapturaDescartada, motivo, turno);
+            Emitir(CapturaDescartada, motivo, turno, recibida);
         }
 
-        private void Emitir(EventHandler<AvisoLectorEventArgs> handlers, string mensaje, int turno)
+        private void Emitir(EventHandler<AvisoLectorEventArgs> handlers, string mensaje, int turno, long recibida)
         {
             if (handlers == null) return;
 
-            AvisoLectorEventArgs aviso = new AvisoLectorEventArgs(mensaje, turno);
+            AvisoLectorEventArgs aviso = new AvisoLectorEventArgs(mensaje, turno, recibida);
             foreach (EventHandler<AvisoLectorEventArgs> handler in handlers.GetInvocationList())
             {
                 try
@@ -1009,32 +1025,32 @@ namespace BiometricApp
 
         // Todo error de una petición se publica por aquí, con el turno y el modo que la pidieron. Solo cuenta como lectura de la recepción
         // si lo pidió ella y seguía leyendo o alguien pudo poner el dedo. Si no, basta con mostrarlo a quien use ahora el lector.
-        private void NotificarFallo(string mensaje, int turno, Modo modoSolicitado, bool pudoTocar)
+        private void NotificarFallo(string mensaje, int turno, Modo modoSolicitado, bool pudoTocar, long recibida)
         {
-            if (modoSolicitado == Modo.Verificacion && (pudoTocar || turno == Turno)) NotificarErrorLector(mensaje, turno);
-            else Emitir(AvisoLector, mensaje, turno);
+            if (modoSolicitado == Modo.Verificacion && (pudoTocar || turno == Turno)) NotificarErrorLector(mensaje, turno, recibida);
+            else Emitir(AvisoLector, mensaje, turno, recibida);
         }
 
         /// <summary>
         /// Invoca defensivamente a cada suscriptor de ErrorLector de forma aislada.
         /// Si un suscriptor lanza una excepción, se aísla y se continúa con los demás.
         /// </summary>
-        public void NotificarErrorLector(string mensaje, int turno)
+        public void NotificarErrorLector(string mensaje, int turno, long recibida)
         {
-            Emitir(ErrorLector, mensaje, turno);
+            Emitir(ErrorLector, mensaje, turno, recibida);
         }
 
-        internal void ProcesarVerificacion(Fmd fmd, int turno)
+        internal void ProcesarVerificacion(Fmd fmd, int turno, long recibida)
         {
             try
             {
-                NotificarHuellaParaVerificar(fmd, turno);
+                NotificarHuellaParaVerificar(fmd, turno, recibida);
             }
             catch (Exception ex)
             {
                 try
                 {
-                    NotificarFallo("Excepción en verificación: " + ex.Message, turno, Modo.Verificacion, true);
+                    NotificarFallo("Excepción en verificación: " + ex.Message, turno, Modo.Verificacion, true, recibida);
                 }
                 catch { }
             }
@@ -1119,7 +1135,7 @@ namespace BiometricApp
             }
             else
             {
-                ProcesarVerificacion(fmd, Turno);
+                ProcesarVerificacion(fmd, Turno, Stopwatch.GetTimestamp());
             }
         }
 
@@ -1137,7 +1153,7 @@ namespace BiometricApp
 
             try
             {
-                NotificarCapturaDescartada(motivo, Turno, _modoActual);
+                NotificarCapturaDescartada(motivo, Turno, _modoActual, Stopwatch.GetTimestamp());
                 IniciarCaptura();
             }
             finally
@@ -1151,7 +1167,7 @@ namespace BiometricApp
         /// </summary>
         public void SimularErrorLector(string mensaje)
         {
-            NotificarErrorLector(mensaje, Turno);
+            NotificarErrorLector(mensaje, Turno, Stopwatch.GetTimestamp());
         }
 
         /// <summary>

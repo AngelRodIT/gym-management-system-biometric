@@ -206,7 +206,7 @@ Assert-Check "FingerprintManager handles DP_DEVICE_FAILURE & DP_INVALID_DEVICE" 
     $(if ($handlesDeviceFailure) { "FingerprintManager explicitly guards against hardware failure/disconnect codes" } else { "Missing hardware failure/disconnect handling in FingerprintManager" })
 
 # Antes del try solo se admiten declaraciones con valores constantes (no pueden lanzar); el catch debe publicar el fallo.
-$onCapturedTryCatch = $managerContent -match 'private\s+void\s+OnCaptured\s*\([^)]*\)\s*\{\s*(?:(?:int|Modo)\s+\w+\s*=\s*(?:0|Modo\.Ninguno);\s*)*try\s*\{[\s\S]*?\n            \}\s*catch\s*\(Exception\s+ex\)\s*\{\s*NotificarFallo\('
+$onCapturedTryCatch = $managerContent -match 'private\s+void\s+OnCaptured\s*\([^)]*\)\s*\{\s*(?:(?:int|long|Modo)\s+\w+\s*=\s*(?:0|Modo\.Ninguno);\s*)*try\s*\{[\s\S]*?\n            \}\s*catch\s*\(Exception\s+ex\)\s*\{\s*NotificarFallo\('
 Assert-Check "OnCaptured is protected with try-catch" $onCapturedTryCatch `
     $(if ($onCapturedTryCatch) { "OnCaptured callback is fully protected against unhandled exceptions" } else { "OnCaptured lacks enclosing try-catch block" })
 
@@ -1760,6 +1760,37 @@ namespace BiometricApp.Tests
                     HuellasPuestosTest.Exigir(Etiqueta(acceso).StartsWith("Coloque"), "al cerrar el alta mostró «" + Etiqueta(acceso) + "»");
                 }
             });
+            HuellasPuestosTest.Probar(resultados, "un descarte de antes de un alta que llega con la recepción ya leyendo se notifica, pero no tapa «Coloque su dedo» (#90)", () =>
+            {
+                foreach (bool alta in new[] { false, true })
+                foreach (bool extrae in new[] { false, true })
+                {
+                    string caso = (alta ? "con un alta en medio" : "sin alta") + (extrae ? ", al identificar: " : ", al extraer: ");
+                    HuellasPuestosTest.SdkSimulado sdk = LectorCerrado();
+                    using (UCVerifyFingerprint acceso = new UCVerifyFingerprint())
+                    {
+                        int lecturas = 0;
+                        acceso.LecturaNoIdentificada += (s, m) => lecturas++;
+                        Cargar(acceso);
+                        HuellasPuestosTest.Exigir(SpinWait.SpinUntil(() => sdk.Pendientes == 1, 10000), "preparación: la recepción no lee");
+                        AtenderInterfaz(100);
+                        Action operar = () =>
+                        {
+                            if (alta) { sdk.Lector.Reservar(sdk); sdk.Lector.Liberar(sdk); sdk.Lector.IniciarVerificacion(); }
+                        };
+                        sdk.Lector.SeamExtraerCaracteristicas = f => { if (!extrae) operar(); return extrae ? HuellasPuestosTest.Dedo(99) : null; };
+                        BiometricCache.SeamComparador = (a, b) => { operar(); return new CompareResult(Constants.ResultCode.DP_SUCCESS, 0); };
+                        sdk.Tocar();
+                        AtenderInterfaz(100);
+                        bool descartada = alta || !extrae;
+                        HuellasPuestosTest.Exigir(lecturas == (descartada ? 1 : 0), caso + "avisos " + lecturas);
+                        // Sin alta, el motivo del descarte sigue a la vista.
+                        bool aviso = !alta && descartada;
+                        HuellasPuestosTest.Exigir(Etiqueta(acceso).StartsWith(aviso ? "Error: No se pudieron extraer" : "Coloque su dedo"), caso + "mostró «" + Etiqueta(acceso) + "»");
+                        HuellasPuestosTest.Exigir((acceso.UltimoFallo != null) == aviso, caso + "último fallo «" + acceso.UltimoFallo + "»");
+                    }
+                }
+            });
             HuellasPuestosTest.Probar(resultados, "si se pierde el lector al terminar un alta cancelada, la recepción lo muestra sin sustituir una entrada manual por «no identificado» (#88)", () =>
             {
                 HuellasPuestosTest.SdkSimulado sdk = LectorCerrado();
@@ -2120,9 +2151,10 @@ namespace BiometricApp.Tests
 
             $noUnhandledCrash = $true
             try {
-                $pArgsVerif = [object[]]::new(2)
+                $pArgsVerif = [object[]]::new(3)
                 $pArgsVerif[0] = $dummyFmd
                 $pArgsVerif[1] = [int]$mgrType.GetProperty('Turno').GetValue($mgrInstance)
+                $pArgsVerif[2] = [System.Diagnostics.Stopwatch]::GetTimestamp()
                 $procesarVerifMethod.Invoke($mgrInstance, $pArgsVerif)
             } catch {
                 $noUnhandledCrash = $false
@@ -2182,9 +2214,10 @@ namespace BiometricApp.Tests
             $errorEvent.AddEventHandler($mgrInstance, $errorHandlerA)
             $errorEvent.AddEventHandler($mgrInstance, $errorHandlerB)
 
-            $pArgsVerif = [object[]]::new(2)
+            $pArgsVerif = [object[]]::new(3)
             $pArgsVerif[0] = $dummyFmd
             $pArgsVerif[1] = [int]$mgrType.GetProperty('Turno').GetValue($mgrInstance)
+            $pArgsVerif[2] = [System.Diagnostics.Stopwatch]::GetTimestamp()
             $procesarVerifMethod.Invoke($mgrInstance, $pArgsVerif)
 
             $multicastHuellaIsolated = ($script:suscriptorARan -and $script:suscriptorBRecibio)
@@ -2425,7 +2458,7 @@ namespace BiometricApp.Tests
             foreach ($r in $huellasResultados) {
                 Assert-Check "Huellas (#81): $($r.Key)" ($null -eq $r.Value) $(if ($null -eq $r.Value) { "OK" } else { $r.Value })
             }
-            Assert-Check "Huellas (#81): se ejecutaron los 50 escenarios" ($huellasResultados.Count -eq 50) "$($huellasResultados.Count) escenarios"
+            Assert-Check "Huellas (#81): se ejecutaron los 51 escenarios" ($huellasResultados.Count -eq 51) "$($huellasResultados.Count) escenarios"
 
             # Clean up cache state
             $limpiarMethod.Invoke($null, @())
