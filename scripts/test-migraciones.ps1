@@ -138,13 +138,13 @@ public static class Prueba
         return estados;
     }
 
-    // El diagnóstico solo mira el trigger de la 011 si existe su tabla.
+    // El diagnóstico solo mira el trigger de la 011 si existe su tabla, y no da por aplicada la 014 sin su restricción activa.
     private static bool MismoCriterio(Dictionary<string, bool> diagnostico, ResultadoMigraciones r, out string distintas)
     {
         distintas = string.Join(",", diagnostico.Where(d => d.Key == "triggerHuellas"
             ? diagnostico["011"] && d.Value == r.Incompletas.Contains("011")
-            : d.Value == r.Faltan.Contains(d.Key)).Select(d => d.Key));
-        return diagnostico.Count >= 9 && diagnostico.ContainsKey("triggerHuellas") && distintas == "";
+            : d.Value == (r.Faltan.Contains(d.Key) || (d.Key == "014" && r.Incompletas.Contains("014")))).Select(d => d.Key));
+        return diagnostico.Count >= 10 && diagnostico.ContainsKey("triggerHuellas") && distintas == "";
     }
 
     private static void ComprobarTrigger(string bd, string app, string caso)
@@ -154,6 +154,18 @@ public static class Prueba
         bool paridad = MismoCriterio(Diagnostico(bd), admin, out distintas);
         Comprobar("Trigger de la 011 " + caso + ": se avisa de las huellas retiradas, como el diagnóstico", paridad &&
             new[] { admin, rol }.All(r => r.Faltan.Count == 0 && r.SinAcceso.Count == 0 && string.Join(",", r.Incompletas) == "011" && r.Titulo.Contains("011") && r.Detalle.Contains("huella retirada")),
+            "administrador: " + Resumen(admin) + "; rol: " + Resumen(rol) + "; distintas=[" + distintas + "]");
+    }
+
+    private static void ComprobarRestriccionPeriodos(string bd, string app, string caso)
+    {
+        ResultadoMigraciones admin = Resultado(bd), rol = Resultado(bd, app);
+        Dictionary<string, bool> diagnostico = Diagnostico(bd);
+        string distintas;
+        bool paridad = MismoCriterio(diagnostico, admin, out distintas);
+        Comprobar("Restricción de la 014 " + caso + ": el aviso la da por incompleta y el diagnóstico no la da por aplicada", paridad && !diagnostico["014"] &&
+            new[] { admin, rol }.All(r => r.Faltan.Count == 0 && r.SinAcceso.Count == 0 && string.Join(",", r.Incompletas) == "014" && r.Titulo.Contains("014") &&
+                r.Detalle.Contains("014 (incompleta)") && r.Solucion.Contains("aplicar la migración 014 ")),
             "administrador: " + Resumen(admin) + "; rol: " + Resumen(rol) + "; distintas=[" + distintas + "]");
     }
 
@@ -317,6 +329,18 @@ INSERT INTO dbo.AuditoriaOperaciones (operadorId, operadorUsuario, operadorRol, 
         Lotes(bd, Leer("database", "migrations", "011_version_huellas.sql"));
         ResultadoMigraciones repuesta = Resultado(bd, app);
         Comprobar("Volver a aplicar la 011 repone el trigger y quita el aviso", !repuesta.HayAviso, Resumen(repuesta));
+
+        Lotes(bd, "ALTER TABLE dbo.Pagos NOCHECK CONSTRAINT CK_Pagos_Periodos_Coherente;");
+        ComprobarRestriccionPeriodos(bd, app, "deshabilitada");
+        Lotes(bd, "DENY VIEW DEFINITION ON dbo.Pagos TO [rl_GymAppRuntime];");
+        ResultadoMigraciones pagosOcultos = Resultado(bd, app);
+        Lotes(bd, "REVOKE VIEW DEFINITION ON dbo.Pagos FROM [rl_GymAppRuntime];");
+        Comprobar("Si el rol no puede ver la restricción de la 014, no se avisa", !pagosOcultos.HayAviso && NoComprobables(pagosOcultos).Contains("014"), Resumen(pagosOcultos));
+        Lotes(bd, "ALTER TABLE dbo.Pagos DROP CONSTRAINT CK_Pagos_Periodos_Coherente;");
+        ComprobarRestriccionPeriodos(bd, app, "ausente");
+        Lotes(bd, Leer("database", "migrations", "014_periodos_por_pago.sql"));
+        ResultadoMigraciones conRestriccion = Resultado(bd, app);
+        Comprobar("Volver a aplicar la 014 repone la restricción y quita el aviso", !conRestriccion.HayAviso && Diagnostico(bd)["014"], Resumen(conRestriccion));
 
         // Existe, pero la aplicación perdió el permiso: no se anuncia como migración que falta.
         Lotes(bd, "REVOKE EXECUTE ON dbo.usp_Limpieza_Respaldar FROM [rl_GymAppRuntime]; REVOKE SELECT ON dbo.VersionHuellas FROM [rl_GymAppRuntime];");
