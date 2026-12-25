@@ -193,8 +193,8 @@ public static class Prueba
         {
             Miembro_Conexion conexion = new Miembro_Conexion(_cs);
             ResumenCobro resumen = conexion.PrepararResumenCobro(id, Sql<long>("SELECT MIN(id) FROM dbo.Membresias"), DateTime.Now);
-            ResultadoRegistroPago r = conexion.RegistrarPagoIdempotente(SolicitudCobro.CrearConfirmada(resumen, "Efectivo", referencia));
-            Console.WriteLine(r.Exitoso ? "COBRADO" : "RECHAZADO");
+            bool cobrado = conexion.RegistrarPago(id, resumen.IdMembresia, resumen.FechaPago, resumen.Monto, referencia, "Efectivo", resumen.CrearInstantaneaPlan());
+            Console.WriteLine(cobrado ? "COBRADO" : "RECHAZADO");
         }
     }
 

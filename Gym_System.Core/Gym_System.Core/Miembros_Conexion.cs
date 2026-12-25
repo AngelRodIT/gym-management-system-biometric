@@ -2796,8 +2796,9 @@ namespace Gym_System.Core
         /// Ante reintento con la misma referencia de operación (o violación del índice UNIQUE SQL),
         /// devuelve el pago existente sin duplicar el cobro ni volver a extender la vigencia.
         /// Los periodos que se cobran juntos van en planMostrado; monto es el total (precio × periodos). Un solo pago cubre todos (#60).
-        /// Con cobrosReconocidos (ids de los cobros recientes que el operador ya vio), un cobro reciente que no esté entre ellos revierte y
-        /// lanza CobroPrevioSinReconocerException: cierra el hueco entre la comprobación de la ventana y el registro (#107).
+        /// Un cobro reciente del socio cuyo id no esté en cobrosReconocidos (los que el operador ya vio) revierte y lanza
+        /// CobroPrevioSinReconocerException: cierra el hueco entre la comprobación de la ventana y el registro (#107). La comprobación no
+        /// se puede desactivar: omitir el argumento equivale a no haber reconocido ninguno.
         /// </summary>
         public bool RegistrarPago(
             long idMiembro,
@@ -2831,15 +2832,16 @@ namespace Gym_System.Core
                 medioPago,
                 planMostrado);
 
-            ResultadoRegistroPago resultado = RegistrarPagoIdempotenteInterno(solicitud, operador, generacionSesion, cobrosReconocidos);
+            ResultadoRegistroPago resultado = RegistrarPagoIdempotenteInterno(solicitud, operador, generacionSesion, cobrosReconocidos ?? new long[0]);
             UltimoResultadoPago = resultado;
             return resultado.Exitoso;
         }
 
         /// <summary>
-        /// Ejecuta el cobro idempotente completo devolviendo el detalle del pago nuevo o recuperado.
+        /// Ejecuta el cobro idempotente completo devolviendo el detalle del pago nuevo o recuperado. Solo para pruebas: no comprueba los
+        /// cobros recientes del socio (#107). La aplicación cobra con <see cref="RegistrarPago"/>.
         /// </summary>
-        public ResultadoRegistroPago RegistrarPagoIdempotente(SolicitudCobro solicitud)
+        internal ResultadoRegistroPago RegistrarPagoIdempotente(SolicitudCobro solicitud)
         {
             OperadorAutenticado operador = Autorizacion.Exigir(
                 PermisoOperacion.CobrarPlan,
@@ -2855,12 +2857,12 @@ namespace Gym_System.Core
                 throw new ArgumentNullException(nameof(solicitud));
             }
 
-            ResultadoRegistroPago resultado = RegistrarPagoIdempotenteInterno(solicitud, operador, generacionSesion);
+            ResultadoRegistroPago resultado = RegistrarPagoIdempotenteInterno(solicitud, operador, generacionSesion, null);
             UltimoResultadoPago = resultado;
             return resultado;
         }
 
-        private ResultadoRegistroPago RegistrarPagoIdempotenteInterno(SolicitudCobro solicitud, OperadorAutenticado operador, long generacionSesion, ICollection<long> cobrosReconocidos = null)
+        private ResultadoRegistroPago RegistrarPagoIdempotenteInterno(SolicitudCobro solicitud, OperadorAutenticado operador, long generacionSesion, ICollection<long> cobrosReconocidos)
         {
             // Vincular la referencia al socio fuera de la transacción de pago (migración 007) para
             // que sobreviva a cualquier reversión/timeout e impida anulaciones cruzadas por otro socio.
@@ -4935,7 +4937,7 @@ namespace Gym_System.Core
         /// medio de pago y operador (cuando migración 005 está aplicada), con idempotencia por
         /// ReferenciaOperacion y auditoría atómica COBRO_PLAN.
         /// </summary>
-        public bool RegistrarPagoHistorial(
+        internal bool RegistrarPagoHistorial(
             long idMembresia,
             DateTime fechaPago,
             decimal monto,

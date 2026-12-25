@@ -1920,7 +1920,7 @@ namespace Gym_System.Tests
                         try
                         {
                             miembrosRuntime.RegistrarPago(
-                                idSocioNuevo, claveRec.IdMembresia, claveRec.FechaPago, claveRec.Monto, refRec, medioRec, planRec);
+                                idSocioNuevo, claveRec.IdMembresia, claveRec.FechaPago, claveRec.Monto, refRec, medioRec, planRec, Reconocidos(miembrosRuntime, idSocioNuevo));
                         }
                         catch (PlanModificadoDuranteCobroException ex)
                         {
@@ -2284,6 +2284,7 @@ namespace Gym_System.Tests
                             ResumenCobro resB = rcsiClient.PrepararResumenCobro(idSocioRcsi, idPlanRcsi, fechaB);
                             string refRcsiB = CobroReferencia.GenerarNueva();
                             rcsiClient.RegistrarReferenciaPendiente(idSocioRcsi, refRcsiB);
+                            long[] reconocidosB = Reconocidos(rcsiClient, idSocioRcsi);
                             Task<bool> tareaCobroB;
                             Task<PagoRegistrado> tareaVerif;
                             using (SqlConnection holdPlanConn = new SqlConnection(rcsiAdminConnectionString))
@@ -2299,7 +2300,7 @@ namespace Gym_System.Tests
                                     }
 
                                     tareaCobroB = Task.Run(() => rcsiClient.RegistrarPago(
-                                        idSocioRcsi, idPlanRcsi, fechaB, resB.PrecioPlan, refRcsiB, "Tarjeta", resB.CrearInstantaneaPlan()));
+                                        idSocioRcsi, idPlanRcsi, fechaB, resB.PrecioPlan, refRcsiB, "Tarjeta", resB.CrearInstantaneaPlan(), reconocidosB));
                                     long spidCobroB = EsperarSpidBloqueadoPor(rcsiAdminConnectionString, spidHoldPlan, tareaCobroB, "RegistrarPago pausado en Membresias (con UPDLOCK en Miembros)");
 
                                     // VerificarPagoPendiente adquiere UPDLOCK en Miembros: debe esperar directamente a spidCobroB incluso antes del INSERT en Pagos
@@ -2343,6 +2344,7 @@ namespace Gym_System.Tests
                                 DateTime fechaCamino = new DateTime(2026, 8, 10, 13, 20 + i, 0);
                                 ResumenCobro resumenCamino = rcsiClient.PrepararResumenCobro(idSocioRcsi, idPlanRcsi, fechaCamino);
                                 string refC = CobroReferencia.GenerarNueva();
+                                long[] reconocidosC = Reconocidos(rcsiClient, idSocioRcsi);
                                 rcsiClient.RegistrarReferenciaPendiente(idSocioRcsi, refC);
 
                                 Task tareaCobro;
@@ -2366,7 +2368,7 @@ namespace Gym_System.Tests
                                         {
                                             tareaCobro = Task.Run(() =>
                                             {
-                                                if (!rcsiClient.RegistrarPago(idSocioRcsi, idPlanRcsi, fechaCamino, resumenCamino.PrecioPlan, refC, "Efectivo", resumenCamino.CrearInstantaneaPlan()))
+                                                if (!rcsiClient.RegistrarPago(idSocioRcsi, idPlanRcsi, fechaCamino, resumenCamino.PrecioPlan, refC, "Efectivo", resumenCamino.CrearInstantaneaPlan(), reconocidosC))
                                                     throw new Exception("RegistrarPago devolvió false.");
                                             });
                                         }
@@ -2863,7 +2865,7 @@ namespace Gym_System.Tests
                         string refRevertidaA = CobroReferencia.GenerarNueva();
                         InstantaneaPlanMostrado snapDesactualizado = new InstantaneaPlanMostrado("Plan Quincenal Comp", 999.00m, 20, "Días");
                         AssertLanza<PlanModificadoDuranteCobroException>(() =>
-                            miembrosRuntime.RegistrarPago(idSocioNuevo, idPlanQuincenal, fechaCross.AddMinutes(5), 999.00m, refRevertidaA, "Tarjeta", snapDesactualizado));
+                            miembrosRuntime.RegistrarPago(idSocioNuevo, idPlanQuincenal, fechaCross.AddMinutes(5), 999.00m, refRevertidaA, "Tarjeta", snapDesactualizado, Reconocidos(miembrosRuntime, idSocioNuevo)));
 
                         // B intenta anular o cobrar usando refRevertidaA -> ambos rechazados por titularidad
                         AssertLanza<ConflictoReferenciaOperacionException>(() =>
@@ -3839,7 +3841,7 @@ namespace Gym_System.Tests
                         ResumenCobro r = otro.PrepararResumenCobro(socio, idPlanMes60, DateTime.Today, periodos);
                         string referencia = CobroReferencia.GenerarNueva();
                         otro.RegistrarReferenciaPendiente(socio, referencia);
-                        if (!otro.RegistrarPago(socio, idPlanMes60, r.FechaPago, r.Monto, referencia, "Efectivo", r.CrearInstantaneaPlan()))
+                        if (!otro.RegistrarPago(socio, idPlanMes60, r.FechaPago, r.Monto, referencia, "Efectivo", r.CrearInstantaneaPlan(), Reconocidos(otro, socio)))
                             throw new Exception("No se registró el cobro previo.");
                         return referencia;
                     };
@@ -3854,7 +3856,7 @@ namespace Gym_System.Tests
                     };
 
                     // Cobro real de otro puesto detenido con el socio ya bloqueado (espera el plan): «mientras» corre con él sin confirmar.
-                    Action<long, Action<long>, Action<long>> cobroEnPausa = (socio, mientras, alConfirmar) =>
+                    Action<long, long[], Action<long>, Action<long>> cobroEnPausa = (socio, reconocidos, mientras, alConfirmar) =>
                     {
                         Miembro_Conexion otro = new Miembro_Conexion(runtimeConnectionString);
                         ResumenCobro r = otro.PrepararResumenCobro(socio, idPlanMes60, DateTime.Today);
@@ -3872,7 +3874,7 @@ namespace Gym_System.Tests
                                     cmd.Parameters.AddWithValue("@P", idPlanMes60);
                                     cmd.ExecuteScalar();
                                 }
-                                cobro = Task.Run(() => otro.RegistrarPago(socio, idPlanMes60, r.FechaPago, r.Monto, referencia, "Efectivo", r.CrearInstantaneaPlan()));
+                                cobro = Task.Run(() => otro.RegistrarPago(socio, idPlanMes60, r.FechaPago, r.Monto, referencia, "Efectivo", r.CrearInstantaneaPlan(), reconocidos));
                                 mientras(EsperarSpidBloqueadoPor(adminConnectionString, spidHold, cobro, "Cobro del otro puesto"));
                                 tx.Commit();
                             }
@@ -3986,7 +3988,7 @@ namespace Gym_System.Tests
                         puestoB.RegistrarReferenciaPendiente(socioCore, refB);
                         long idA = 0;
                         Task<bool> cobroB = null;
-                        cobroEnPausa(socioCore, spidA =>
+                        cobroEnPausa(socioCore, new long[0], spidA =>
                         {
                             cobroB = Task.Run(() => puestoB.RegistrarPago(socioCore, idPlanMes60, rb.FechaPago, rb.Monto, refB, "Tarjeta", rb.CrearInstantaneaPlan(), new long[0]));
                             EsperarSpidBloqueadoPor(adminConnectionString, spidA, cobroB, "Cobro de B esperando al de A");
@@ -4006,6 +4008,28 @@ namespace Gym_System.Tests
                         if (!reintento.RegistrarPago(socioCore, idPlanMes60, rb.FechaPago, rb.Monto, refB, "Tarjeta", rb.CrearInstantaneaPlan(), new long[0]) ||
                             !reintento.UltimoResultadoPago.FueReintentoIdempotente || reintento.UltimoResultadoPago.IdPago != idB || pagosDe(socioCore) != "2|699.00")
                             throw new Exception("El reintento con la misma referencia cambió: " + estadoSocio(socioCore));
+
+                        // Sin orden fijado y sin indicar nada reconocido, como quien olvida el argumento: gane quien gane, el otro se detiene.
+                        for (int vuelta = 0; vuelta < 5; vuelta++)
+                        {
+                            long socioCarrera = crearSocio("Socio Carrera Simultanea 107");
+                            Miembro_Conexion[] puestos = { new Miembro_Conexion(runtimeConnectionString), new Miembro_Conexion(runtimeConnectionString) };
+                            ResumenCobro mostrado = puestos[0].PrepararResumenCobro(socioCarrera, idPlanMes60, DateTime.Today);
+                            string[] refs = { CobroReferencia.GenerarNueva(), CobroReferencia.GenerarNueva() };
+                            string[] finales = new string[2];
+                            using (Barrier salida = new Barrier(2))
+                            {
+                                Task.WaitAll(Enumerable.Range(0, 2).Select(i => Task.Run(() =>
+                                {
+                                    puestos[i].RegistrarReferenciaPendiente(socioCarrera, refs[i]);
+                                    salida.SignalAndWait(10000);
+                                    try { finales[i] = puestos[i].RegistrarPago(socioCarrera, idPlanMes60, mostrado.FechaPago, mostrado.Monto, refs[i], "Efectivo", mostrado.CrearInstantaneaPlan()) ? "cobrado" : "rechazado"; }
+                                    catch (CobroPrevioSinReconocerException ex) { finales[i] = ex.Aviso.Cobros.Single().ReferenciaOperacion == refs[1 - i] ? "detenido" : "otro cobro"; }
+                                })).ToArray());
+                            }
+                            if (string.Join(",", finales.OrderBy(x => x)) != "cobrado,detenido" || pagosDe(socioCarrera) != "1|349.50")
+                                throw new Exception("Vuelta " + vuelta + ": " + string.Join(",", finales) + ", " + estadoSocio(socioCarrera));
+                        }
 
                         // Ventana real: pasa su comprobación y queda detenida al emitir; entonces otra conexión registra el pago. No toca la
                         // vigencia, para que solo pueda detenerla la comprobación dentro de la transacción.
@@ -4217,7 +4241,7 @@ namespace Gym_System.Tests
                         envejecer(0, 0, 0);
                         long idEnCurso = 0;
                         Task<AvisoCobroPrevio> tarea = null;
-                        cobroEnPausa(socio, spidA =>
+                        cobroEnPausa(socio, new[] { idPago }, spidA =>
                         {
                             tarea = Task.Run(() => miembrosRuntime.ConsultarCobrosPrevios(socio));
                             EsperarSpidBloqueadoPor(adminConnectionString, spidA, tarea, "ConsultarCobrosPrevios esperando a un cobro en curso");
@@ -4306,6 +4330,12 @@ namespace Gym_System.Tests
                 Dispatcher.PushFrame(frame);
                 Thread.Sleep(15);
             }
+        }
+
+        // Los cobros recientes que ese operador ya vio y reconoció (#107).
+        private static long[] Reconocidos(Miembro_Conexion conexion, long idSocio)
+        {
+            return conexion.ConsultarCobrosPrevios(idSocio).Cobros.Select(c => c.Id).ToArray();
         }
 
         // Lo que dispara Loaded al mostrar la ventana; el arnés no la muestra.
