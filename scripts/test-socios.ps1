@@ -1107,17 +1107,28 @@ END;
                 $cmdAudit = $verifyConn.CreateCommand()
                 $cmdAudit.CommandText = @"
 SELECT CONCAT(
-    SUM(CASE WHEN operacion = N'SOCIO_CREAR' THEN 1 ELSE 0 END), N'/',
-    SUM(CASE WHEN operacion = N'SOCIO_EDITAR' THEN 1 ELSE 0 END), N'/',
+    SUM(CASE WHEN operacion = N'SOCIO_CREAR' AND esperada = 1 THEN 1 ELSE 0 END), N'/',
+    SUM(CASE WHEN operacion = N'SOCIO_EDITAR' AND esperada = 1 THEN 1 ELSE 0 END), N'/',
     COUNT(*))
-FROM dbo.AuditoriaOperaciones
-WHERE categoria = N'SOCIO' AND resultado = N'EXITOSO' AND entidadId = $idSocio AND operadorId = $($sesionSql.OperadorId);
+FROM (
+    SELECT operacion,
+        CASE WHEN categoria = N'SOCIO' AND resultado = N'EXITOSO' AND entidadId = $idSocio AND operadorId = $($sesionSql.OperadorId) THEN 1 ELSE 0 END AS esperada
+    FROM dbo.AuditoriaOperaciones
+    WHERE categoria = N'SOCIO' OR operacion LIKE N'SOCIO[_]%'
+) AS a;
 "@
                 $auditoria = [string]$cmdAudit.ExecuteScalar()
                 Assert-Check "SQL aislado - Alta y edición auditadas con el operador de la sesión" ($auditoria -eq "1/1/2") `
-                    "altas/ediciones/total = $auditoria (esperado 1/1/2)"
+                    "altas/ediciones del socio y operador esperados / total de auditorías de socios de cualquier operador = $auditoria (esperado 1/1/2)"
             } finally {
-                if ($null -ne $sesionSql) { $sesionSql.Dispose() }
+                # Con su propio catch: un fallo aquí cuenta como FAIL sin sustituir al error original de la prueba
+                if ($null -ne $sesionSql) {
+                    try {
+                        $sesionSql.Dispose()
+                    } catch {
+                        Assert-Check "SQL aislado - Cierre de la sesión de operador" $false "Error: $($_.Exception.Message)"
+                    }
+                }
                 $verifyConn.Close()
                 $verifyConn.Dispose()
             }
@@ -1138,7 +1149,7 @@ WHERE categoria = N'SOCIO' AND resultado = N'EXITOSO' AND entidadId = $idSocio A
                         $dropConn.Dispose()
                     }
                 } catch {
-                    Write-Host "[WARN] No se pudo limpiar la base temporal [$testDbName]: $($_.Exception.Message)" -ForegroundColor Yellow
+                    Assert-Check "SQL aislado - Limpieza de la base temporal" $false "No se pudo borrar [$testDbName]; bórrala a mano: $($_.Exception.Message)"
                 }
             }
         }
