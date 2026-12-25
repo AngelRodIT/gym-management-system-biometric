@@ -7,7 +7,7 @@ Este documento recoge las decisiones por defecto, el diseño de esquema, las reg
 ## 1. Decisiones por Defecto
 
 1. **Resumen previo a confirmar:**
-   - Antes de persistir el pago, `PagoButWindow` consulta al servidor (`Miembro_Conexion.PrepararResumenCobro`) y muestra **socio**, **plan** (nombre y duración), **monto**, **medio de pago**, **fecha de pago** y **nueva vigencia** calculada con la misma regla determinista del servidor ([VigenciaCalculador.cs](../Gym_System.Core/Gym_System.Core/VigenciaCalculador.cs)), indicando si conserva días restantes en renovaciones anticipadas.
+   - Antes de persistir el pago, `PagoButWindow` consulta al servidor (`Miembro_Conexion.PrepararResumenCobro`) y muestra **socio**, **plan** (nombre y duración), **periodos**, **monto**, **medio de pago**, **fecha de pago** y **nueva vigencia** calculada con la misma regla determinista del servidor ([VigenciaCalculador.cs](../Gym_System.Core/Gym_System.Core/VigenciaCalculador.cs)), indicando si conserva días restantes en renovaciones anticipadas.
    - Al confirmar, se envía al servidor la instantánea mostrada (`InstantaneaPlanMostrado`), la cual es **obligatoria** en bases con la migración 005 aplicada y también se persiste junto con la referencia pendiente en `RegistroReferenciasCobroPendientes` para sobrevivir al cierre/reapertura de la ventana tras una respuesta incierta. Dentro de la misma transacción SQL bajo bloqueo (`UPDLOCK, ROWLOCK`), el servidor compara precio, duración, unidad, nombre, estado activo y nueva vigencia resultante contra lo mostrado.
    - Si el plan o la vigencia cambiaron entre el resumen y la confirmación (incluso tras reabrir la ventana y reintentar con la misma referencia), el servidor revierte sin crear ningún pago y lanza `PlanModificadoDuranteCobroException` con el resumen actualizado (o `null` si el plan fue retirado). La interfaz informa exactamente qué cambió y exige **reconfirmar**; nunca cobra con datos distintos de los mostrados.
    - Si el pago ya se había confirmado previamente en un intento anterior con la misma `ReferenciaOperacion` (reintento idempotente tras timeout), el servidor recupera el pago ya registrado aunque el plan haya cambiado después.
@@ -31,6 +31,16 @@ Este documento recoge las decisiones por defecto, el diseño de esquema, las reg
    - **Confirmado:** muestra el comprobante interno emitido con opciones para visualizar e imprimir.
    - **Resultado incierto:** ante timeout o pérdida de conexión, **bloquea un nuevo cobro y no permite descartar la referencia pendiente para generar un GUID nuevo** (protección frente a doble cobro incluso bajo `READ_COMMITTED_SNAPSHOT`, issue #35). Ofrece **«Verificar estado del cobro»** (`VerificarPagoPendiente` con `UPDLOCK` sobre el socio y `WITH (READCOMMITTEDLOCK)` sobre `dbo.Pagos`, esperando a cualquier transacción concurrente en curso). Si el pago ya se había guardado y es demostrablemente del socio, muestra directamente su comprobante sin duplicar el cargo; si pertenece a otro socio o su auditoría es contradictoria, avisa del conflicto y no muestra ningún comprobante; si tras la lectura confirmada todavía no existe en SQL, habilita reintentar con la **misma referencia** y la **instantánea del resumen persistida**.
    - **Anular cobro pendiente:** si el intento se revirtió y el socio decide pagar con otro medio, cambiar de plan o no pagar, el botón **«Anular cobro pendiente»** cancela la referencia **de forma definitiva en el servidor** (`AnularReferenciaPendiente`). En una sola transacción toma el `UPDLOCK` del socio (igual que `RegistrarPago`), busca el pago con `UPDLOCK, HOLDLOCK` (lectura bloqueante también bajo RCSI, que espera a un cobro en curso con esa referencia e impide que se inserte después) y, solo si no existe, inserta la fila en `dbo.ReferenciasCobroAnuladas` (referencia, socio, motivo, operador y hora UTC) junto con la auditoría `COBRO_ANULAR_REFERENCIA`. Si el cobro ya existía, **no se anula** y se muestra su comprobante. Solo tras una anulación confirmada se libera la pendiente y se permite una referencia nueva; cualquier cobro posterior con la referencia anulada (`RegistrarPago`, `RegistrarPagoIdempotente`, `RegistrarPagoHistorial`) se rechaza con `ReferenciaCobroAnuladaException`, comprobado con la misma lectura bloqueante.
+
+5. **Varios periodos en una sola operación (#60):**
+   - **Selector:** `PagoButWindow` (abierta desde Inicio, Miembros y, en su vista táctil, desde el control de acceso) permite cobrar **1, 2, 3 o 6 periodos** del plan. Abre siempre con 1, que se comporta igual que antes. La lista está en `PeriodosCobro` ([VigenciaCalculador.cs](../Gym_System.Core/Gym_System.Core/VigenciaCalculador.cs)); la base admite de 1 a 12.
+   - **Importe:** precio del plan × periodos, sin descuentos. Lo calcula el resumen con el precio leído de SQL; al confirmar, la transacción comprueba que ese precio siga vigente y la base rechaza un importe que no sea exactamente precio × periodos.
+   - **Vigencia:** la misma regla de siempre (desde el fin vigente o desde la fecha de pago), aplicada una vez por periodo. Cobrar 3 periodos juntos da la misma fecha que cobrarlos de uno en uno ese día. A fin de mes el día se ajusta en cada paso y no se recupera: 31/01 + 3 meses = 28/02 → 28/03 → **28/04**. Los planes por días suman días exactos.
+   - **Todo o nada:** es un solo pago, un solo folio y un solo evento `COBRO_PLAN` (con `Periodos` y `PrecioPorPeriodo` cuando son varios), en una transacción.
+   - **Reintentos:** la referencia cubre la operación completa. Repetirla devuelve el mismo pago; repetirla con otro número de periodos lanza `ConflictoReferenciaOperacionException`, también en un plan de cortesía. Los periodos viajan en `InstantaneaPlanMostrado`, que se guarda con la referencia pendiente: al reabrir la ventana se reintenta con los mismos.
+   - **Anulación:** «Anular cobro pendiente» anula la operación completa. Un pago ya registrado sigue sin poder anularse desde la aplicación, con uno o con varios periodos.
+   - **Comprobante:** con varios periodos muestra periodos pagados, precio por periodo, total y nueva vigencia, también al reconsultar y reimprimir. Con uno no cambia.
+   - **Reportes:** el importe completo cuenta una sola vez, el día del cobro; los meses siguientes no reciben ninguna parte. El «ingreso esperado» no usa los pagos: es el precio de **un** periodo por cada socio activo, así que un socio que pagó 6 periodos sigue contando como uno mientras esté activo.
 
 ---
 
@@ -75,6 +85,14 @@ sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/010_re
 sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/012_importes_no_negativos.sql"
 ```
 
+- **Periodos por pago (migración 014, #60):** ejecutar [database/migrations/014_periodos_por_pago.sql](../database/migrations/014_periodos_por_pago.sql) tras la 013. Añade `dbo.Pagos.Periodos` (`INT NOT NULL`, valor por defecto 1), `CK_Pagos_Periodos_Rango` (de 1 a 12) y `CK_Pagos_Periodos_Coherente` (con más de un periodo, `Monto = PrecioPlanHistorico × Periodos`, referencia y vigencia completa). Los pagos existentes quedan con un periodo; no cambia importes, folios ni vigencias, ni hacen falta permisos nuevos. `DuracionPlanHistorico` sigue siendo la duración de **un** periodo.
+  - **Aplicación nueva, base sin la 014:** cobra un periodo como siempre; con varios, el resumen falla con `EsquemaIncompletoException` y no se escribe nada.
+  - **Aplicación anterior, base con la 014:** sigue cobrando un periodo, que se guarda con `Periodos = 1`. Si reimprime un pago de varios periodos, el total y la vigencia son correctos, pero el concepto muestra solo la duración del plan, sin el desglose. Actualice todos los puestos.
+
+```powershell
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/014_periodos_por_pago.sql"
+```
+
 ---
 
 ## 3. Permisos SQL y de Operadores
@@ -88,7 +106,7 @@ sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/012_im
 
 ## 4. Verificación Automatizada y Validación en Recepción
 
-Suite automatizada (estáticas, en memoria y SQL Server en vivo con migraciones 001–008, 010 y 012, y rol restringido):
+Suite automatizada (estáticas, en memoria y SQL Server en vivo con migraciones 001–008, 010, 012 y 014, y rol restringido):
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-comprobantes.ps1 -SqlServerInstance "(localdb)\MSSQLLocalDB" -RequireSql
@@ -97,4 +115,5 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-comprobante
 **Validación pendiente en el puesto de recepción:**
 - Confirmar la lista final de medios de pago (`MediosPagoPermitidos`) con recepción.
 - Probar la impresión física del `FlowDocument` mediante `PrintDialog` en la impresora del puesto de recepción.
+- Cobrar 3 periodos, imprimir el comprobante y reimprimirlo desde el historial: ambos deben mostrar periodos, precio por periodo, total y nueva vigencia.
 - Verificar en vivo el flujo completo (resumen, cambio de plan en otro puesto, resultado incierto con desconexión y reimpresión desde el historial del socio).

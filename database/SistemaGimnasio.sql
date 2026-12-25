@@ -139,6 +139,9 @@ CREATE TABLE dbo.Pagos
 
     AplicaVigencia BIT NULL,
 
+    Periodos INT NOT NULL
+        CONSTRAINT DF_Pagos_Periodos DEFAULT (1),
+
     FolioComprobante AS (
         CASE
             WHEN MedioPago IS NOT NULL AND LEN(LTRIM(RTRIM(MedioPago))) > 0
@@ -196,7 +199,25 @@ CREATE TABLE dbo.Pagos
         CHECK (Monto >= 0),
 
     CONSTRAINT CK_Pagos_PrecioPlanHistorico_NoNegativo
-        CHECK (PrecioPlanHistorico >= 0)
+        CHECK (PrecioPlanHistorico >= 0),
+
+    -- Varios periodos en un solo pago (migración 014)
+    CONSTRAINT CK_Pagos_Periodos_Rango
+        CHECK (Periodos BETWEEN 1 AND 12),
+
+    CONSTRAINT CK_Pagos_Periodos_Coherente
+        CHECK (
+            Periodos = 1
+            OR (
+                PrecioPlanHistorico IS NOT NULL
+                AND Monto = PrecioPlanHistorico * Periodos
+                AND ReferenciaOperacion IS NOT NULL
+                AND VigenciaInicioHistorico IS NOT NULL
+                AND VigenciaFinHistorico IS NOT NULL
+                AND AplicaVigencia IS NOT NULL
+                AND AplicaVigencia = 1
+            )
+        )
 );
 GO
 

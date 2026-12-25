@@ -763,11 +763,34 @@ public sealed class PruebaFicha : MarshalByRefObject
         Bombear();
         CapturarVentana(cobro, "13-cobro");
         ElegirPlanYMedio(cobro);
+        ComboBox periodos = Campo<ComboBox>(cobro, "cmbPeriodos");
+        bool porDefecto = Equals(periodos.SelectedItem, 1) && Dentro(periodos, cobro) && Dentro(Campo<Button>(cobro, "btnRevisarResumen"), cobro);
+        periodos.SelectedItem = 3;
+        Bombear();
+        CapturarVentana(cobro, "13-cobro-tres-periodos");
         Pulsar(Campo<Button>(cobro, "btnRevisarResumen"));
         Esperar(() => Campo<Border>(cobro, "panelResumen").IsVisible);
         CapturarVentana(cobro, "13-cobro-resumen");
         bool resumen = Campo<Border>(cobro, "panelResumen").IsVisible && Dentro(Campo<Button>(cobro, "btnConfirmarCobro"), cobro) && Dentro(Campo<Button>(cobro, "btnModificarResumen"), cobro);
+        string total = 1800m.ToString("C"), desglose = total + " (3 periodos × " + 600m.ToString("C") + ")";
+        bool varios = Campo<TextBox>(cobro, "txtTotal").Text == total && Campo<TextBlock>(cobro, "txtResumenMonto").Text == desglose;
+        Comprobar("El cobro clásico abre con un periodo y el resumen de tres muestra el total con su desglose (#60)", porDefecto && varios, "por defecto=" + porDefecto + ", resumen=" + Campo<TextBlock>(cobro, "txtResumenMonto").Text);
         cobro.Close();
+
+        // Documento que se ve y se imprime: con varios periodos lleva el desglose; con uno es el de siempre.
+        Func<int, string> documento = n =>
+        {
+            System.Windows.Documents.FlowDocument doc = ComprobanteDocumentoBuilder.ConstruirFlowDocument(new ComprobanteInterno
+            {
+                IdPago = 7, Folio = "COMP-000007", NombreSocio = "Prueba", Concepto = ComprobanteInterno.ConstruirConcepto("Premium", 1, "Meses", n), Fecha = new DateTime(2026, 8, 10),
+                Monto = 600m * n, Periodos = n, PrecioPorPeriodo = 600m, MedioPago = "Efectivo", VigenciaInicio = new DateTime(2026, 8, 10), VigenciaFin = new DateTime(2026, 8, 10).AddMonths(n)
+            }, true);
+            return new System.Windows.Documents.TextRange(doc.ContentStart, doc.ContentEnd).Text;
+        };
+        string tres = documento(3), uno = documento(1);
+        Comprobar("El comprobante (también reimpreso) desglosa periodos, precio por periodo, total y vigencia; con un periodo no cambia (#60)",
+            new[] { "× 3 periodos", "Periodos pagados:", "Precio por periodo:", 600m.ToString("C"), "Total:", total, "10/11/2026", "REIMPRESIÓN" }.All(tres.Contains)
+                && uno.Contains("Monto:") && !uno.Contains("eriodo"), tres.Replace("\r", "").Replace("\n", " / "));
 
         PagoButWindow tactil = new PagoButWindow(id, true) { WindowState = WindowState.Normal, WindowStartupLocation = WindowStartupLocation.Manual, Left = 0, Top = 0, Width = 1366, Height = 768 };
         tactil.Show();
@@ -778,6 +801,10 @@ public sealed class PruebaFicha : MarshalByRefObject
         CapturarVentana(tactil, "14-cobro-tactil");
         Button revisar = Campo<Button>(tactil, "btnTactilCobrar");
         bool faltaba = !revisar.IsEnabled && Campo<TextBlock>(tactil, "txtTactilDiferencia").Text == "$600";
+        PulsarVisible(Campo<ItemsControl>(tactil, "icTactilPeriodos"), tactil, b => Equals(b.Tag, "3"));
+        faltaba &= Campo<TextBlock>(tactil, "txtTactilTotal").Text == "$1,800" && Campo<TextBlock>(tactil, "txtTactilDiferencia").Text == "$1,800";
+        CapturarVentana(tactil, "14-cobro-tactil-tres-periodos");
+        PulsarVisible(Campo<ItemsControl>(tactil, "icTactilPeriodos"), tactil, b => Equals(b.Tag, "1"));
         PulsarVisible(Campo<StackPanel>(tactil, "panelEfectivo"), tactil, b => Equals(b.Tag, "E"));
         bool completo = revisar.IsEnabled && Dentro(revisar, tactil) && Campo<TextBlock>(tactil, "txtTactilRecibido").Text == "$600";
         Pulsar(revisar);

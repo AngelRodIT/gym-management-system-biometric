@@ -73,6 +73,8 @@ namespace Sistema_Gimnasio
             CargarDatosSocio();
             CargarComboMembresias();
             CargarComboMediosPago();
+            cmbPeriodos.ItemsSource = PeriodosCobro.Opciones;
+            cmbPeriodos.SelectedItem = PeriodosCobro.PorDefecto;
             datePickerPago.SelectedDate = DateTime.Today;
             RestaurarOperacionPendiente();
             if (_modoTactil)
@@ -154,15 +156,17 @@ namespace Sistema_Gimnasio
 
             InstantaneaPlanMostrado planMostradoPendiente;
             _controlReintento.TryObtenerPlanMostradoPendiente(clavePendiente, out planMostradoPendiente);
+            cmbPeriodos.SelectedItem = planMostradoPendiente != null ? planMostradoPendiente.Periodos : PeriodosCobro.PorDefecto;
 
             string descripcionPlan = planMostradoPendiente != null
                 ? string.Format(
                     CultureInfo.CurrentCulture,
-                    "{0} ({1} {2}), monto {3:C}",
+                    "{0} ({1} {2}){3}, monto {4:C}",
                     planMostradoPendiente.NombrePlan,
                     planMostradoPendiente.DuracionPlan,
                     planMostradoPendiente.UnidadDuracion,
-                    planMostradoPendiente.PrecioPlan)
+                    planMostradoPendiente.Periodos > 1 ? " × " + planMostradoPendiente.Periodos + " periodos" : string.Empty,
+                    planMostradoPendiente.Total)
                 : string.Format(
                     CultureInfo.CurrentCulture,
                     "Plan #{0}, monto {1:C}",
@@ -235,6 +239,35 @@ namespace Sistema_Gimnasio
             {
                 txtPrecio.Text = string.Empty;
             }
+
+            ActualizarTotal();
+        }
+
+        private void cmbPeriodos_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            ActualizarTotal();
+        }
+
+        private int PeriodosSeleccionados
+        {
+            get { return cmbPeriodos.SelectedItem is int periodos ? periodos : PeriodosCobro.PorDefecto; }
+        }
+
+        // Solo informativo: el importe que se cobra lo calcula el servidor en el resumen con el precio vigente del plan.
+        private void ActualizarTotal()
+        {
+            Membresias_agregar plan = cmbMembresias.SelectedItem as Membresias_agregar;
+            txtTotal.Text = plan != null
+                ? (plan.Precio * PeriodosSeleccionados).ToString("C", CultureInfo.CurrentCulture)
+                : string.Empty;
+        }
+
+        // «$500.00» con un periodo; «$1,500.00 (3 periodos × $500.00)» con varios.
+        private static string TextoImporte(decimal total, int periodos, decimal? precioPorPeriodo)
+        {
+            string desglose = PeriodosCobro.Desglose(periodos, precioPorPeriodo);
+            string importe = total.ToString("C", CultureInfo.CurrentCulture);
+            return desglose.Length > 0 ? importe + " (" + desglose + ")" : importe;
         }
 
         private static bool TienePrecioInvalido(Membresias_agregar plan)
@@ -299,7 +332,7 @@ namespace Sistema_Gimnasio
             try
             {
                 Miembro_Conexion conexion = _crearMiembroConexion();
-                ResumenCobro resumen = conexion.PrepararResumenCobro(_idMiembro, seleccionada.id, fechaPago);
+                ResumenCobro resumen = conexion.PrepararResumenCobro(_idMiembro, seleccionada.id, fechaPago, PeriodosSeleccionados);
                 _coordinador.MostrarResumen(resumen, medioSeleccionado);
                 ActualizarInterfazEstado();
             }
@@ -505,6 +538,7 @@ namespace Sistema_Gimnasio
                         resultado.ReferenciaOperacion));
                     CargarComboMembresias();
                     cmbMedioPago.SelectedIndex = -1;
+                    cmbPeriodos.SelectedItem = PeriodosCobro.PorDefecto;
                     return;
                 }
 
@@ -662,7 +696,7 @@ namespace Sistema_Gimnasio
                 ResumenCobro resumenActual = _coordinador.UltimoResumen;
                 idMembresia = resumenActual.IdMembresia;
                 fechaPago = resumenActual.FechaPago;
-                monto = resumenActual.PrecioPlan;
+                monto = resumenActual.Monto;
                 medioPago = _coordinador.MedioPagoSeleccionado;
                 planMostrado = resumenActual.CrearInstantaneaPlan();
             }
@@ -828,6 +862,7 @@ namespace Sistema_Gimnasio
                 _coordinador.RegistrarAnulacion(ex.Message);
                 CargarComboMembresias();
                 cmbMedioPago.SelectedIndex = -1;
+                cmbPeriodos.SelectedItem = PeriodosCobro.PorDefecto;
                 ActualizarInterfazEstado();
                 _mostrarMensaje(ex.Message, "Referencia anulada", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
@@ -956,6 +991,7 @@ namespace Sistema_Gimnasio
             // Controles de captura habilitados únicamente en Selección
             bool edicionHabilitada = _coordinador.ControlesEdicionHabilitados && !_cobroEnCurso;
             cmbMembresias.IsEnabled = edicionHabilitada;
+            cmbPeriodos.IsEnabled = edicionHabilitada;
             cmbMedioPago.IsEnabled = edicionHabilitada;
             datePickerPago.IsEnabled = edicionHabilitada;
             btnRevisarResumen.IsEnabled = edicionHabilitada;
@@ -1003,7 +1039,7 @@ namespace Sistema_Gimnasio
                 ResumenCobro r = _coordinador.UltimoResumen;
                 txtResumenSocio.Text = string.Format(CultureInfo.CurrentCulture, "{0} (ID #{1})", r.NombreSocio, r.IdMiembro);
                 txtResumenPlan.Text = r.Concepto;
-                txtResumenMonto.Text = r.Monto.ToString("C", CultureInfo.CurrentCulture);
+                txtResumenMonto.Text = TextoImporte(r.Monto, r.Periodos, r.PrecioPlan);
                 txtResumenMedioPago.Text = _coordinador.MedioPagoSeleccionado ?? string.Empty;
                 txtResumenFecha.Text = r.FechaPago.ToString("dd/MM/yyyy", CultureInfo.CurrentCulture);
                 txtResumenVigencia.Text = string.Format(
@@ -1034,7 +1070,7 @@ namespace Sistema_Gimnasio
                     : c.NombreSocio;
                 txtCompConcepto.Text = c.Concepto;
                 txtCompFecha.Text = c.Fecha.ToString("dd/MM/yyyy HH:mm", CultureInfo.CurrentCulture);
-                txtCompMonto.Text = c.Monto.ToString("C", CultureInfo.CurrentCulture);
+                txtCompMonto.Text = TextoImporte(c.Monto, c.Periodos, c.PrecioPorPeriodo);
                 txtCompMedioPago.Text = c.MedioPagoVisible;
                 txtCompVigencia.Text = c.VigenciaVisible;
                 txtCompOperador.Text = c.OperadorVisible;
@@ -1048,7 +1084,7 @@ namespace Sistema_Gimnasio
                     bannerEstado.SetResourceReference(Border.BorderBrushProperty, "InfoLine");
                     txtEstadoTitulo.SetResourceReference(TextBlock.ForegroundProperty, "Info");
                     txtEstadoDetalle.SetResourceReference(TextBlock.ForegroundProperty, "Info");
-                    txtEstadoTitulo.Text = "Paso 1: Selecciona plan, medio de pago y fecha";
+                    txtEstadoTitulo.Text = "Paso 1: Selecciona plan, periodos, medio de pago y fecha";
                     txtEstadoDetalle.Text = string.IsNullOrWhiteSpace(_coordinador.MensajeEstado)
                         ? "Antes de cobrar se mostrará el resumen completo con la nueva vigencia."
                         : _coordinador.MensajeEstado;

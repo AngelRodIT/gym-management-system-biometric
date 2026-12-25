@@ -168,6 +168,7 @@ try {
     $mig007HistPath = Join-Path $RepoRoot "scripts\fixtures\007_anulacion_titularidad_historica.sql"
     $mig010Path = Join-Path $RepoRoot "database\migrations\010_referencias_cobro_con_sesion.sql"
     $mig012Path = Join-Path $RepoRoot "database\migrations\012_importes_no_negativos.sql"
+    $mig014Path = Join-Path $RepoRoot "database\migrations\014_periodos_por_pago.sql"
     $leastPrivPath = Join-Path $RepoRoot "scripts\Configure-SqlLeastPrivilege.sql"
     $miembrosConnPath = Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core\Miembros_Conexion.cs"
     $pagoButXamlPath = Join-Path $RepoRoot "Sistema_Gimnasio\PagoButWindow.xaml"
@@ -191,6 +192,7 @@ try {
         @{ Label = "database/migrations/007_anulacion_titularidad.sql"; Path = $mig007Path },
         @{ Label = "database/migrations/010_referencias_cobro_con_sesion.sql"; Path = $mig010Path },
         @{ Label = "database/migrations/012_importes_no_negativos.sql"; Path = $mig012Path },
+        @{ Label = "database/migrations/014_periodos_por_pago.sql"; Path = $mig014Path },
         @{ Label = "database/SistemaGimnasio.sql"; Path = $schemaPath },
         @{ Label = "scripts/Configure-SqlLeastPrivilege.sql"; Path = $leastPrivPath },
         @{ Label = "Gym_System.Core/Miembros_Conexion.cs"; Path = $miembrosConnPath },
@@ -233,6 +235,7 @@ try {
     $mig007HistText = Get-Content -LiteralPath $mig007HistPath -Raw -Encoding UTF8
     $mig010Text = Get-Content -LiteralPath $mig010Path -Raw -Encoding UTF8
     $mig012Text = Get-Content -LiteralPath $mig012Path -Raw -Encoding UTF8
+    $mig014Text = Get-Content -LiteralPath $mig014Path -Raw -Encoding UTF8
     $leastPrivText = Get-Content -LiteralPath $leastPrivPath -Raw -Encoding UTF8
     $miembrosConnText = Get-Content -LiteralPath $miembrosConnPath -Raw -Encoding UTF8
     $autorizacionText = Get-Content -LiteralPath (Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core\Seguridad\Autorizacion.cs") -Raw -Encoding UTF8
@@ -417,6 +420,12 @@ try {
     Assert-Check "El panel táctil de PagoButWindow.xaml conecta sus botones a los manejadores que prueba el arnés (#69)" ($botonesDesalineados.Count -eq 0) `
         $(if ($botonesDesalineados.Count -eq 0) { "$($botonesTactiles.Count) botones táctiles alineados" } else { "Desalineados: $($botonesDesalineados -join ', ')" })
 
+    Assert-Check "PagoButWindow ofrece los periodos en las dos vistas y el comprobante impreso lleva el desglose (#60)" (
+        ($pagoButXamlText -match '<ComboBox\b[^>]*x:Name="cmbPeriodos"[^>]*SelectionChanged="cmbPeriodos_SelectionChanged"') -and
+        ($pagoButXamlText -match 'x:Name="icTactilPeriodos"[\s\S]{0,700}Click="TactilPeriodos_Click"') -and
+        ($docBuilderText -match '"Periodos pagados:"') -and ($docBuilderText -match '"Precio por periodo:"') -and ($docBuilderText -match '"Total:"')
+    ) "Selector conectado y campos de periodos, precio por periodo y total en el documento"
+
     Assert-Check "PagoButWindow persiste instantánea del plan al reabrir, bloquea descarte incierto y usa verificación bloqueante" (
         ($pagoButXamlText -match 'x:Name="cmbMedioPago"') -and
         ($pagoButXamlText -match 'x:Name="panelResumen"') -and
@@ -553,6 +562,8 @@ namespace Sistema_Gimnasio
         internal Border panelSeleccion;
         internal ComboBox cmbMembresias;
         internal TextBox txtPrecio;
+        internal ComboBox cmbPeriodos;
+        internal TextBox txtTotal;
         internal DatePicker datePickerPago;
         internal ComboBox cmbMedioPago;
         internal Button btnRevisarResumen;
@@ -598,6 +609,7 @@ namespace Sistema_Gimnasio
         internal TextBlock txtTactilAviso;
         internal Grid tactilSeleccion;
         internal ItemsControl icTactilPlanes;
+        internal ItemsControl icTactilPeriodos;
         internal Button btnTactilCobrar;
         internal ItemsControl icTactilMedios;
         internal TextBlock txtTactilTotal;
@@ -631,6 +643,7 @@ namespace Sistema_Gimnasio
         internal TextBlock txtTactilFolio;
 
         internal void TocarPlan(Membresias_agregar plan) { TactilPlan_Click(new Button { Tag = plan }, new RoutedEventArgs()); }
+        internal void TocarPeriodos(string periodos) { TactilPeriodos_Click(new Button { Tag = periodos }, new RoutedEventArgs()); }
         internal void TocarMedio(string medio) { TactilMedio_Click(new Button { Tag = medio }, new RoutedEventArgs()); }
         internal void TocarBillete(string valor) { TactilBillete_Click(new Button { Tag = valor }, new RoutedEventArgs()); }
 
@@ -649,6 +662,7 @@ namespace Sistema_Gimnasio
             txtTactilAviso = new TextBlock();
             tactilSeleccion = new Grid();
             icTactilPlanes = new ItemsControl();
+            icTactilPeriodos = new ItemsControl();
             btnTactilCobrar = new Button();
             btnTactilCobrar.Click += TactilCobrar_Click;
             icTactilMedios = new ItemsControl();
@@ -698,6 +712,9 @@ namespace Sistema_Gimnasio
             cmbMembresias = new ComboBox();
             cmbMembresias.SelectionChanged += cmbMembresias_SelectionChanged;
             txtPrecio = new TextBox();
+            txtTotal = new TextBox();
+            cmbPeriodos = new ComboBox();
+            cmbPeriodos.SelectionChanged += cmbPeriodos_SelectionChanged;
             datePickerPago = new DatePicker();
             datePickerPago.SelectedDateChanged += datePickerPago_SelectedDateChanged;
             cmbMedioPago = new ComboBox();
@@ -840,6 +857,73 @@ namespace Gym_System.Tests
                     SolicitudCobro sol = SolicitudCobro.CrearConfirmada(resumen, "tarjeta", CobroReferencia.GenerarNueva());
                     if (sol.MedioPago != "Tarjeta" || sol.PlanMostrado == null || sol.PlanMostrado.PrecioPlan != 500.00m || sol.PlanMostrado.DuracionPlan != 1)
                         throw new Exception("SolicitudCobro.CrearConfirmada no conservó medio normalizado o instantánea de plan.");
+                });
+
+                // 3b. Varios periodos (#60): importe = precio × periodos, la instantánea es la única fuente y un periodo no cambia nada
+                Ejecutar(resultados, "Varios periodos (#60): total, concepto y solicitud salen del resumen; solo se admiten 1, 2, 3 o 6", () =>
+                {
+                    Func<int, ResumenCobro> resumenDe = n => new ResumenCobro(
+                        10, "Socio Sintético", 2, "Mensual", 349.50m, 1, "Meses", new DateTime(2026, 8, 10), null, null,
+                        new DateTime(2026, 8, 10), new DateTime(2026, 8, 10).AddMonths(n), n);
+
+                    if (string.Join(",", PeriodosCobro.Opciones) != "1,2,3,6" || PeriodosCobro.PorDefecto != 1)
+                        throw new Exception("Opciones de periodos inesperadas.");
+
+                    ResumenCobro uno = resumenDe(1);
+                    if (uno.Monto != 349.50m || uno.Concepto != "Membresía Mensual (1 Meses)" || PeriodosCobro.Desglose(1, 349.50m).Length != 0)
+                        throw new Exception("Un solo periodo no se comporta como antes (" + uno.Monto + ", " + uno.Concepto + ").");
+
+                    ResumenCobro tres = resumenDe(3);
+                    SolicitudCobro solicitud = SolicitudCobro.CrearConfirmada(tres, "Efectivo", CobroReferencia.GenerarNueva());
+                    if (tres.Monto != 1048.50m || tres.PrecioPlan != 349.50m || tres.Concepto != "Membresía Mensual (1 Meses) × 3 periodos" ||
+                        solicitud.Monto != 1048.50m || solicitud.Periodos != 3 || solicitud.PlanMostrado.Total != 1048.50m)
+                        throw new Exception("El resumen de 3 periodos no llegó completo a la solicitud (" + solicitud.Monto + ", " + solicitud.Periodos + ").");
+
+                    // Importe de un periodo con un resumen de tres, y al revés: no se acepta.
+                    AssertLanza<ArgumentException>(() => new SolicitudCobro(10, 2, CobroReferencia.GenerarNueva(), tres.FechaPago, 349.50m, "Efectivo", tres.CrearInstantaneaPlan()));
+                    AssertLanza<ArgumentException>(() => new SolicitudCobro(10, 2, CobroReferencia.GenerarNueva(), uno.FechaPago, 1048.50m, "Efectivo", uno.CrearInstantaneaPlan()));
+                    foreach (int invalido in new[] { -1, 0, 4, 5, 7, 12 })
+                    {
+                        int n = invalido;
+                        AssertLanza<ArgumentOutOfRangeException>(() => resumenDe(n));
+                        AssertLanza<ArgumentOutOfRangeException>(() => new InstantaneaPlanMostrado("Mensual", 349.50m, 1, "Meses", null, null, n));
+                        AssertLanza<ArgumentOutOfRangeException>(() => VigenciaCalculador.CalcularVigenciaPeriodos(null, null, new DateTime(2026, 8, 10), 1, "Meses", n));
+                    }
+
+                    // El total, no solo el precio, debe caber en DECIMAL(10,2).
+                    AssertLanza<ArgumentException>(() => new ResumenCobro(10, "S", 2, "Caro", 50000000m, 1, "Meses", new DateTime(2026, 8, 10), null, null,
+                        new DateTime(2026, 8, 10), new DateTime(2026, 10, 10), 2));
+                });
+
+                Ejecutar(resultados, "Varios periodos (#60): la vigencia es la de cobrarlos de uno en uno, también a fin de mes, en bisiesto y con planes por días", () =>
+                {
+                    DateTime?[] fines = { null, new DateTime(2026, 1, 15), new DateTime(2026, 2, 28), new DateTime(2026, 12, 31, 18, 30, 0), new DateTime(2028, 1, 31) };
+                    DateTime[] fechas = { new DateTime(2026, 1, 31), new DateTime(2026, 8, 31, 10, 5, 0), new DateTime(2027, 12, 31), new DateTime(2028, 2, 29) };
+                    var planes = new[] { Tuple.Create(1, "Meses"), Tuple.Create(2, "Meses"), Tuple.Create(12, "Meses"), Tuple.Create(1, "Días"), Tuple.Create(15, "Días"), Tuple.Create(30, "Días") };
+                    foreach (DateTime? fin in fines)
+                    foreach (DateTime fecha in fechas)
+                    foreach (var plan in planes)
+                    foreach (int n in PeriodosCobro.Opciones)
+                    {
+                        DateTime? inicioUno = fin.HasValue ? (DateTime?)fin.Value.AddMonths(-1) : null;
+                        DateTime? finUno = fin;
+                        for (int i = 0; i < n; i++)
+                        {
+                            var paso = VigenciaCalculador.CalcularVigencia(inicioUno, finUno, fecha, plan.Item1, plan.Item2);
+                            inicioUno = paso.FechaInicio;
+                            finUno = paso.FechaFin;
+                        }
+
+                        var juntos = VigenciaCalculador.CalcularVigenciaPeriodos(fin.HasValue ? (DateTime?)fin.Value.AddMonths(-1) : null, fin, fecha, plan.Item1, plan.Item2, n);
+                        if (juntos.FechaInicio != inicioUno.Value || juntos.FechaFin != finUno.Value)
+                            throw new Exception(n + " periodos de " + plan.Item1 + " " + plan.Item2 + " desde " + fecha + " (fin previo " + fin + "): " + juntos.FechaFin + " en vez de " + finUno + ".");
+                    }
+
+                    var enero = VigenciaCalculador.CalcularVigenciaPeriodos(null, null, new DateTime(2026, 1, 31), 1, "Meses", 3);
+                    var dias = VigenciaCalculador.CalcularVigenciaPeriodos(new DateTime(2026, 7, 1), new DateTime(2026, 8, 20), new DateTime(2026, 8, 10), 15, "Días", 6);
+                    if (enero.FechaInicio != new DateTime(2026, 1, 31) || enero.FechaFin != new DateTime(2026, 4, 28) ||
+                        dias.FechaInicio != new DateTime(2026, 7, 1) || dias.FechaFin != new DateTime(2026, 11, 18))
+                        throw new Exception("Vigencias de referencia incorrectas: " + enero.FechaFin + ", " + dias.FechaFin + ".");
                 });
 
                 // 4. Máquina de estados de la interfaz: EnCurso, Confirmado, ResultadoIncierto (sin descarte), PlanModificado
@@ -1377,6 +1461,78 @@ namespace Gym_System.Tests
             }
             finally
             {
+                SesionOperador.RestablecerRelojPorDefecto();
+                Autorizacion.RestablecerValidadorPorDefecto();
+            }
+
+            return resultados;
+        }
+
+        /// <summary>
+        /// #60: aplicación nueva sobre una base que aún no tiene la 014. Cobra un periodo como siempre y rechaza varios con
+        /// EsquemaIncompletoException, al preparar el resumen y al registrar, sin escribir nada.
+        /// </summary>
+        public static List<ComprobanteTestResultado> EjecutarPruebasPeriodosSin014(
+            string adminConnectionString,
+            string runtimeConnectionString,
+            long operadorId,
+            byte[] token)
+        {
+            List<ComprobanteTestResultado> resultados = new List<ComprobanteTestResultado>();
+            DateTime relojUtc = new DateTime(2026, 8, 10, 16, 0, 0, DateTimeKind.Utc);
+            SesionOperador.ConfigurarRelojUtc(() => relojUtc);
+            Autorizacion.ConfigurarValidadorOperador(id =>
+                new OperadorResumen(id, "recep.sql.comp", "Recepcion SQL Comprobantes", RolOperador.Recepcion, true, false, relojUtc));
+            OperadorAutenticado op = new OperadorAutenticado(
+                operadorId, "recep.sql.comp", "Recepcion SQL Comprobantes", RolOperador.Recepcion, relojUtc, false, token);
+            try
+            {
+                using (SesionOperador.UsarContextoTemporal(op, relojUtc))
+                {
+                    Ejecutar(resultados, "SQL (#60): sin la migración 014 se cobra un periodo y se rechazan varios sin escribir nada", () =>
+                    {
+                        using (SqlConnection conn = new SqlConnection(adminConnectionString))
+                        {
+                            conn.Open();
+                            long idSocio = EjecutarEscalarLong(conn, "INSERT INTO dbo.Miembros (nombre, estado, fechaRegistro) OUTPUT INSERTED.id VALUES (N'Socio Sin 014', N'Sin Membresía', '2026-01-12');");
+                            long idPlan = EjecutarEscalarLong(conn, "SELECT id FROM dbo.Membresias WHERE nombre = N'Plan Mensual Comp';");
+                            Miembro_Conexion miembros = new Miembro_Conexion(runtimeConnectionString);
+                            DateTime fecha = new DateTime(2026, 8, 9, 9, 0, 0);
+
+                            foreach (Action varios in new Action[]
+                            {
+                                () => miembros.PrepararResumenCobro(idSocio, idPlan, fecha, 3),
+                                () => miembros.RegistrarPago(idSocio, idPlan, fecha, 1500m, CobroReferencia.GenerarNueva(), "Efectivo",
+                                    new InstantaneaPlanMostrado("Plan Mensual Comp", 500m, 1, "Meses", fecha, fecha.AddMonths(3), 3))
+                            })
+                            {
+                                EsquemaIncompletoException error = null;
+                                try { varios(); }
+                                catch (EsquemaIncompletoException ex) { error = ex; }
+                                if (error == null || error.MigracionRequerida != "014_periodos_por_pago.sql")
+                                    throw new Exception("Cobrar varios periodos no pidió la migración 014.");
+                            }
+
+                            const string estado = "SELECT COUNT_BIG(*) FROM dbo.Pagos WHERE IdMiembro = @S;";
+                            if (EjecutarEscalarLong(conn, estado, new SqlParameter("@S", idSocio)) != 0 ||
+                                EjecutarEscalarLong(conn, "SELECT COUNT_BIG(*) FROM dbo.Miembros WHERE id = @S AND fechaFin IS NOT NULL;", new SqlParameter("@S", idSocio)) != 0)
+                                throw new Exception("El rechazo dejó un pago o cambió la vigencia.");
+
+                            string referencia = CobroReferencia.GenerarNueva();
+                            ResultadoRegistroPago r = miembros.RegistrarPagoIdempotente(
+                                SolicitudCobro.CrearConfirmada(miembros.PrepararResumenCobro(idSocio, idPlan, fecha), "Efectivo", referencia));
+                            ComprobanteInterno leido = miembros.ObtenerComprobantePorReferencia(referencia);
+                            if (!r.Exitoso || r.Pago.Periodos != 1 || r.Pago.Monto != 500m || r.VigenciaFin != fecha.AddMonths(1) ||
+                                leido == null || leido.Periodos != 1 || leido.Monto != 500m ||
+                                EjecutarEscalarLong(conn, estado, new SqlParameter("@S", idSocio)) != 1)
+                                throw new Exception("Sin la 014 no se cobró un periodo como siempre.");
+                        }
+                    });
+                }
+            }
+            finally
+            {
+                SesionOperador.Cerrar();
                 SesionOperador.RestablecerRelojPorDefecto();
                 Autorizacion.RestablecerValidadorPorDefecto();
             }
@@ -3282,6 +3438,295 @@ namespace Gym_System.Tests
                         if (pagosSocio() != 1)
                             throw new Exception("Se insertó un pago negativo nuevo.");
                     });
+
+                    // ---- #60: varios periodos de un plan en una sola operación ----
+                    Func<string, int, decimal, string, long> crearPlan = (nombre, duracion, precio, unidad) =>
+                    {
+                        using (SqlConnection conn = new SqlConnection(adminConnectionString))
+                        {
+                            conn.Open();
+                            return EjecutarEscalarLong(conn, "INSERT INTO dbo.Membresias (nombre, duracion, precio, unidadDuracion) OUTPUT INSERTED.id VALUES (@N, @D, @P, @U);",
+                                new SqlParameter("@N", nombre), new SqlParameter("@D", duracion), new SqlParameter("@P", SqlDbType.Decimal) { Value = precio }, new SqlParameter("@U", unidad));
+                        }
+                    };
+                    // «pagos|importe|fin de vigencia|eventos COBRO_PLAN» del socio: una sola lectura para comprobar todo o nada.
+                    Func<long, string> estadoSocio = id =>
+                    {
+                        using (SqlConnection conn = new SqlConnection(adminConnectionString))
+                        {
+                            conn.Open();
+                            return Convert.ToString(EjecutarEscalarObj(conn, @"
+                                SELECT CONCAT((SELECT COUNT(*) FROM dbo.Pagos WHERE IdMiembro = m.id), N'|',
+                                    (SELECT ISNULL(SUM(Monto), 0) FROM dbo.Pagos WHERE IdMiembro = m.id), N'|', CONVERT(NVARCHAR(30), m.fechaFin, 126), N'|',
+                                    (SELECT COUNT(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'COBRO_PLAN' AND detalle LIKE CONCAT(N'SocioId=', m.id, N';%')))
+                                FROM dbo.Miembros m WHERE m.id = @S;", new SqlParameter("@S", id)), CultureInfo.InvariantCulture);
+                        }
+                    };
+                    long idPlanMes60 = crearPlan("Plan Mes 60", 1, 349.50m, "Meses");
+                    long idPlanDias60 = crearPlan("Plan Dias 60", 15, 200m, "Días");
+                    long idPlanCero60 = crearPlan("Plan Cortesia 60", 1, 0m, "Meses");
+
+                    Ejecutar(resultados, "SQL (#60): 3 periodos generan un pago, un folio, un evento de auditoría y un comprobante con desglose, igual al reimprimir", () =>
+                    {
+                        long socio = crearSocio("Socio Tres Periodos");
+                        DateTime fecha = new DateTime(2026, 1, 31, 10, 0, 0);
+                        string referencia = CobroReferencia.GenerarNueva();
+                        ResumenCobro resumen = miembrosRuntime.PrepararResumenCobro(socio, idPlanMes60, fecha, 3);
+                        ResultadoRegistroPago r = miembrosRuntime.RegistrarPagoIdempotente(SolicitudCobro.CrearConfirmada(resumen, "Efectivo", referencia));
+                        if (!r.Exitoso || r.FueReintentoIdempotente || estadoSocio(socio) != "1|1048.50|2026-04-28T10:00:00|1")
+                            throw new Exception("Estado tras cobrar 3 periodos: " + estadoSocio(socio));
+
+                        ComprobanteInterno[] copias =
+                        {
+                            r.Comprobante,
+                            miembrosRuntime.ObtenerComprobantePorPagoId(r.IdPago),
+                            miembrosRuntime.ObtenerComprobantePorReferencia(referencia),
+                            miembrosRuntime.ObtenerComprobantePorFolio(r.FolioComprobante),
+                            miembrosRuntime.ObtenerComprobantesPorMiembro(socio).Single(),
+                            ComprobanteInterno.DesdePagoRegistrado(miembrosRuntime.VerificarPagoPendiente(socio, referencia))
+                        };
+                        for (int i = 0; i < copias.Length; i++)
+                        {
+                            ComprobanteInterno c = copias[i];
+                            if (c == null || c.Folio != r.FolioComprobante || c.Periodos != 3 || c.PrecioPorPeriodo != 349.50m || c.Monto != 1048.50m ||
+                                c.Concepto != "Membresía Plan Mes 60 (1 Meses) × 3 periodos" || c.VigenciaInicio != fecha || c.VigenciaFin != new DateTime(2026, 4, 28, 10, 0, 0))
+                                throw new Exception("Comprobante " + i + " sin el desglose esperado.");
+                        }
+
+                        using (SqlConnection conn = new SqlConnection(adminConnectionString))
+                        {
+                            conn.Open();
+                            if (EjecutarEscalarLong(conn, "SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'COBRO_PLAN' AND entidadId = @P AND detalle LIKE N'%Monto=1048.50 MXN%Periodos=3; PrecioPorPeriodo=349.50';", new SqlParameter("@P", r.IdPago)) != 1)
+                                throw new Exception("La auditoría no recoge el desglose.");
+                        }
+                    });
+
+                    Ejecutar(resultados, "SQL (#60): cobrar N periodos juntos da la misma vigencia y el mismo importe que cobrarlos de uno en uno, por meses y por días", () =>
+                    {
+                        foreach (long plan in new[] { idPlanMes60, idPlanDias60 })
+                        foreach (int n in PeriodosCobro.Opciones)
+                        foreach (bool vigente in new[] { false, true })
+                        {
+                            long juntos = crearSocio("Juntos"), sueltos = crearSocio("Sueltos");
+                            DateTime fecha = new DateTime(2026, 8, 31, 11, 0, 0);
+                            using (SqlConnection conn = new SqlConnection(adminConnectionString))
+                            {
+                                conn.Open();
+                                EjecutarEscalarObj(conn, "UPDATE dbo.Miembros SET fechaInicio = '2026-07-30', fechaFin = @F WHERE id IN (@A, @B);",
+                                    new SqlParameter("@F", vigente ? new DateTime(2026, 9, 30) : new DateTime(2026, 8, 30)), new SqlParameter("@A", juntos), new SqlParameter("@B", sueltos));
+                            }
+
+                            miembrosRuntime.RegistrarPagoIdempotente(SolicitudCobro.CrearConfirmada(
+                                miembrosRuntime.PrepararResumenCobro(juntos, plan, fecha, n), "Tarjeta", CobroReferencia.GenerarNueva()));
+                            for (int i = 0; i < n; i++)
+                            {
+                                miembrosRuntime.RegistrarPagoIdempotente(SolicitudCobro.CrearConfirmada(
+                                    miembrosRuntime.PrepararResumenCobro(sueltos, plan, fecha), "Tarjeta", CobroReferencia.GenerarNueva()));
+                            }
+
+                            string[] a = estadoSocio(juntos).Split('|'), b = estadoSocio(sueltos).Split('|');
+                            if (a[0] != "1" || b[0] != n.ToString(CultureInfo.InvariantCulture) || a[1] != b[1] || a[2] != b[2])
+                                throw new Exception("n=" + n + ", vigente=" + vigente + ": juntos " + string.Join("|", a) + ", sueltos " + string.Join("|", b));
+                        }
+                    });
+
+                    Ejecutar(resultados, "SQL (#60): reintentar con la misma referencia devuelve el mismo pago y con otro número de periodos se rechaza, también en una cortesía", () =>
+                    {
+                        foreach (long plan in new[] { idPlanMes60, idPlanCero60 })
+                        {
+                            long socio = crearSocio("Socio Reintento 60");
+                            DateTime fecha = new DateTime(2026, 8, 10, 12, 0, 0);
+                            string referencia = CobroReferencia.GenerarNueva();
+                            ResumenCobro dos = miembrosRuntime.PrepararResumenCobro(socio, plan, fecha, 2);
+                            ResumenCobro uno = miembrosRuntime.PrepararResumenCobro(socio, plan, fecha);
+                            ResumenCobro seis = miembrosRuntime.PrepararResumenCobro(socio, plan, fecha, 6);
+                            ResultadoRegistroPago primero = miembrosRuntime.RegistrarPagoIdempotente(SolicitudCobro.CrearConfirmada(dos, "Efectivo", referencia));
+                            string estado = estadoSocio(socio);
+                            ResultadoRegistroPago segundo = new Miembro_Conexion(runtimeConnectionString).RegistrarPagoIdempotente(SolicitudCobro.CrearConfirmada(dos, "Efectivo", referencia));
+                            if (!segundo.FueReintentoIdempotente || segundo.IdPago != primero.IdPago || segundo.Comprobante.Periodos != 2)
+                                throw new Exception("El reintento no devolvió el mismo pago de 2 periodos.");
+                            AssertLanza<ConflictoReferenciaOperacionException>(() => miembrosRuntime.RegistrarPagoIdempotente(SolicitudCobro.CrearConfirmada(uno, "Efectivo", referencia)));
+                            AssertLanza<ConflictoReferenciaOperacionException>(() => miembrosRuntime.RegistrarPagoIdempotente(SolicitudCobro.CrearConfirmada(seis, "Efectivo", referencia)));
+                            if (estadoSocio(socio) != estado)
+                                throw new Exception("Los reintentos cambiaron el estado: " + estado + " -> " + estadoSocio(socio));
+                        }
+                    });
+
+                    Ejecutar(resultados, "SQL (#60): todo o nada: con el precio cambiado o un fallo al auditar no queda pago ni vigencia parcial, y la reconfirmación conserva los periodos", () =>
+                    {
+                        long socio = crearSocio("Socio Todo O Nada");
+                        long plan = crearPlan("Plan Cambia 60", 1, 100m, "Meses");
+                        DateTime fecha = new DateTime(2026, 8, 10, 12, 30, 0);
+                        ResumenCobro mostrado = miembrosRuntime.PrepararResumenCobro(socio, plan, fecha, 3);
+                        string vacio = estadoSocio(socio);
+                        using (SqlConnection conn = new SqlConnection(adminConnectionString))
+                        {
+                            conn.Open();
+                            EjecutarEscalarObj(conn, "UPDATE dbo.Membresias SET precio = 120 WHERE id = @P;", new SqlParameter("@P", plan));
+                            PlanModificadoDuranteCobroException cambio = null;
+                            try { miembrosRuntime.RegistrarPagoIdempotente(SolicitudCobro.CrearConfirmada(mostrado, "Efectivo", CobroReferencia.GenerarNueva())); }
+                            catch (PlanModificadoDuranteCobroException ex) { cambio = ex; }
+                            if (cambio == null || cambio.ResumenActualizado.Periodos != 3 || cambio.ResumenActualizado.Monto != 360m || estadoSocio(socio) != vacio)
+                                throw new Exception("El cambio de precio no devolvió un resumen de 3 periodos sin cobrar (" + estadoSocio(socio) + ").");
+
+                            string referencia = CobroReferencia.GenerarNueva();
+                            SolicitudCobro reconfirmada = SolicitudCobro.CrearConfirmada(cambio.ResumenActualizado, "Efectivo", referencia);
+                            EjecutarEscalarObj(conn, "CREATE TRIGGER dbo.TR_Falla60 ON dbo.AuditoriaOperaciones AFTER INSERT AS IF EXISTS (SELECT 1 FROM inserted WHERE operacion = N'COBRO_PLAN') THROW 50999, N'fallo simulado', 1;");
+                            try { AssertLanza<SqlException>(() => miembrosRuntime.RegistrarPagoIdempotente(reconfirmada)); }
+                            finally { EjecutarEscalarObj(conn, "DROP TRIGGER dbo.TR_Falla60;"); }
+                            if (estadoSocio(socio) != vacio)
+                                throw new Exception("Un fallo a mitad dejó cambios: " + estadoSocio(socio));
+
+                            if (!miembrosRuntime.RegistrarPagoIdempotente(reconfirmada).Exitoso || estadoSocio(socio) != "1|360.00|2026-11-10T12:30:00|1")
+                                throw new Exception("Reintentar con la misma referencia no cobró la operación completa: " + estadoSocio(socio));
+                        }
+                    });
+
+                    Ejecutar(resultados, "SQL (#60): anular cubre la operación completa y un cobro ya registrado devuelve su comprobante de varios periodos", () =>
+                    {
+                        long socio = crearSocio("Socio Anula 60");
+                        DateTime fecha = new DateTime(2026, 8, 10, 13, 0, 0);
+                        ResumenCobro resumen = miembrosRuntime.PrepararResumenCobro(socio, idPlanMes60, fecha, 6);
+                        string anulada = CobroReferencia.GenerarNueva(), pagada = CobroReferencia.GenerarNueva(), vacio = estadoSocio(socio);
+                        miembrosRuntime.RegistrarReferenciaPendiente(socio, anulada);
+                        if (miembrosRuntime.AnularReferenciaPendiente(socio, anulada, "Cancela 6 periodos").Estado != EstadoAnulacionReferencia.Anulada)
+                            throw new Exception("No se anuló la referencia.");
+                        AssertLanza<ReferenciaCobroAnuladaException>(() => miembrosRuntime.RegistrarPagoIdempotente(SolicitudCobro.CrearConfirmada(resumen, "Efectivo", anulada)));
+                        if (estadoSocio(socio) != vacio)
+                            throw new Exception("La referencia anulada dejó periodos cobrados: " + estadoSocio(socio));
+
+                        miembrosRuntime.RegistrarPagoIdempotente(SolicitudCobro.CrearConfirmada(resumen, "Efectivo", pagada));
+                        ResultadoAnulacionReferencia yaPagada = miembrosRuntime.AnularReferenciaPendiente(socio, pagada, "Ya estaba cobrada");
+                        if (yaPagada.Estado != EstadoAnulacionReferencia.YaRegistrado || yaPagada.Comprobante.Periodos != 6 || yaPagada.Comprobante.Monto != 2097m)
+                            throw new Exception("Anular un cobro registrado no devolvió su comprobante de 6 periodos.");
+                    });
+
+                    Ejecutar(resultados, "SQL (#60): los reportes suman el importe completo una vez, el día del cobro, y el ingreso esperado sigue siendo un periodo por socio activo", () =>
+                    {
+                        long socio = crearSocio("Socio Reportes 60");
+                        long plan = crearPlan("Plan Reportes 60", 1, 400m, "Meses");
+                        DateTime fecha = new DateTime(2031, 3, 5, 9, 0, 0);
+                        Pagos_conexion reportes = new Pagos_conexion(runtimeConnectionString);
+                        ResumenCobro resumen = miembrosRuntime.PrepararResumenCobro(socio, plan, fecha, 3);
+                        decimal esperadoAntes;
+                        using (SesionOperador.UsarContextoTemporal(opAdmin, relojUtc))
+                            esperadoAntes = reportes.ObtenerTotalEsperadoPagado();
+                        miembrosRuntime.RegistrarPagoIdempotente(SolicitudCobro.CrearConfirmada(resumen, "Tarjeta", CobroReferencia.GenerarNueva()));
+                        using (SesionOperador.UsarContextoTemporal(opAdmin, relojUtc))
+                        {
+                            List<PagoPeriodo> lista = reportes.ObtenerPagosDelPeriodo(fecha, fecha);
+                            if (reportes.ObtenerTotalDias(fecha) != 1200m || reportes.ObtenerTotalSemana(fecha) != 1200m || reportes.ObtenerTotalMes(fecha) != 1200m ||
+                                reportes.ObtenerTotalIngresosRango(fecha, fecha) != 1200m || reportes.ObtenerTotalIngresosRango(fecha.AddDays(1), fecha.AddMonths(4)) != 0m ||
+                                reportes.ObtenerPagosSemanaActual(fecha).Sum(d => d.Total) != 1200m || reportes.ReportePagosConNombreMembresia(fecha, fecha).Single().Monto != 1200m ||
+                                lista.Count != 1 || lista[0].Monto != 1200m)
+                                throw new Exception("Los reportes no suman 1200.00 una sola vez el día del cobro.");
+                            decimal esperado = reportes.ObtenerTotalEsperadoPagado() - esperadoAntes;
+                            Pagos_agregar fila = reportes.ObtenerReporteMembresiasActivos().Single(p => p.IdMembresia == plan);
+                            if (esperado != 400m || fila.TotalUsuarios != 1 || fila.TotalEsperado != 400m)
+                                throw new Exception("El ingreso esperado cambió en " + esperado + " (debía ser un periodo: 400.00).");
+                        }
+                    });
+
+                    Ejecutar(resultados, "SQL (#60): la base rechaza un pago de varios periodos incoherente y una aplicación anterior sigue registrando un periodo", () =>
+                    {
+                        long socio = crearSocio("Socio Restricciones 60");
+                        const string alta = @"
+                            INSERT INTO dbo.Pagos (IdMembresia, IdMiembro, Fecha, Monto, ReferenciaOperacion, NombreSocioHistorico, NombrePlanHistorico, PrecioPlanHistorico, DuracionPlanHistorico,
+                                UnidadDuracionHistorico, MedioPago, OperadorId, OperadorUsuario, VigenciaInicioHistorico, VigenciaFinHistorico, AplicaVigencia{0})
+                            OUTPUT INSERTED.id
+                            VALUES (@P, @S, '2026-08-10', @M, CONVERT(NVARCHAR(64), NEWID()), N'Socio', N'Plan Mes 60', 349.50, 1, N'Meses', N'Efectivo', @O, N'recep.sql.comp', {1}{2});";
+                        Func<decimal, string, string, string> probar = (monto, vigencia, periodos) =>
+                        {
+                            try
+                            {
+                                using (SqlConnection conn = new SqlConnection(runtimeConnectionString))
+                                {
+                                    conn.Open();
+                                    long id = EjecutarEscalarLong(conn, string.Format(CultureInfo.InvariantCulture, alta, periodos == null ? "" : ", Periodos", vigencia, periodos == null ? "" : ", " + periodos),
+                                        new SqlParameter("@P", idPlanMes60), new SqlParameter("@S", socio), new SqlParameter("@M", SqlDbType.Decimal) { Value = monto }, new SqlParameter("@O", recepcionOperadorId));
+                                    return "ok:" + EjecutarEscalarLong(conn, "SELECT Periodos FROM dbo.Pagos WHERE id = @Id;", new SqlParameter("@Id", id));
+                                }
+                            }
+                            catch (SqlException ex) when (ex.Number == 547)
+                            {
+                                return ex.Message.Contains("CK_Pagos_Periodos_Rango") ? "rango" : ex.Message.Contains("CK_Pagos_Periodos_Coherente") ? "coherente" : ex.Message;
+                            }
+                        };
+                        const string completa = "'2026-08-10', '2026-10-10', 1";
+                        string obtenido = string.Join(",", new[]
+                        {
+                            probar(349.50m, completa, null), probar(699m, completa, "2"), probar(349.50m, completa, "2"), probar(699m, "'2026-08-10', NULL, 1", "2"),
+                            probar(699m, "'2026-08-10', '2026-10-10', NULL", "2"), probar(699m, "'2026-08-10', '2026-10-10', 0", "2"), probar(0m, completa, "0"), probar(4543.50m, completa, "13")
+                        });
+                        // El 0 y el 13 incumplen el rango (el 0 también la coherencia: SQL Server informa solo de una).
+                        if (!System.Text.RegularExpressions.Regex.IsMatch(obtenido, "^ok:1,ok:2,coherente,coherente,coherente,coherente,(rango|coherente),rango$"))
+                            throw new Exception("Resultados: " + obtenido);
+                    });
+
+                    Ejecutar(resultados, "SQL (#60): PagoButWindow cobra 3 periodos en las dos vistas, abre con 1 y conserva los periodos de un cobro pendiente al reabrir", () =>
+                    {
+                        EjecutarEnStaConDispatcher((registrarErrorNoControlado) =>
+                        {
+                            foreach (bool tactil in new[] { false, true })
+                            {
+                                long socio = crearSocio("Socio Ventana 60");
+                                RegistroReferenciasCobroPendientes registro = new RegistroReferenciasCobroPendientes();
+                                Func<PagoButWindow> abrir = () => new PagoButWindow(
+                                    socio,
+                                    new ControlReintentoCobro(registro),
+                                    () => new Miembro_Conexion(runtimeConnectionString),
+                                    () => new Membresias_conexion(runtimeConnectionString),
+                                    (msg, title, btn, img) => MessageBoxResult.OK,
+                                    modoTactil: tactil);
+                                PagoButWindow win = abrir();
+                                Membresias_agregar plan = ((List<Membresias_agregar>)win.cmbMembresias.ItemsSource).Find(p => p.id == idPlanMes60);
+                                if (!Equals(win.cmbPeriodos.SelectedItem, 1))
+                                    throw new Exception("La ventana no abre con un periodo.");
+                                if (tactil)
+                                {
+                                    win.TocarPlan(plan);
+                                    win.TocarPeriodos("3");
+                                    win.TocarMedio("Efectivo");
+                                    if (win.btnTactilCobrar.IsEnabled)
+                                        throw new Exception("Permite cobrar 3 periodos sin efectivo.");
+                                    win.TocarBillete("E");
+                                    win.btnTactilCobrar.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                                }
+                                else
+                                {
+                                    win.cmbMembresias.SelectedItem = plan;
+                                    win.cmbPeriodos.SelectedItem = 3;
+                                    win.cmbMedioPago.SelectedItem = "Efectivo";
+                                    if (win.txtTotal.Text != 1048.50m.ToString("C", CultureInfo.CurrentCulture))
+                                        throw new Exception("Total mostrado: " + win.txtTotal.Text);
+                                    win.btnRevisarResumen.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                                }
+
+                                string desglose = 1048.50m.ToString("C", CultureInfo.CurrentCulture) + " (3 periodos × " + 349.50m.ToString("C", CultureInfo.CurrentCulture) + ")";
+                                if (win.Coordinador.EstadoActual != EstadoInterfazCobro.Resumen || win.cmbPeriodos.IsEnabled ||
+                                    (tactil ? win.txtTactilResMonto : win.txtResumenMonto).Text != desglose)
+                                    throw new Exception("tactil=" + tactil + ": resumen sin desglose (" + win.txtResumenMonto.Text + ").");
+
+                                // Primer intento sin respuesta: queda pendiente y se reabre la ventana.
+                                ResumenCobro r = win.Coordinador.UltimoResumen;
+                                ControlReintentoCobro previo = new ControlReintentoCobro(registro);
+                                bool eraPendiente;
+                                string referencia = previo.ObtenerOReutilizarReferenciaUnicaPorSocio(socio, r.IdMembresia, r.FechaPago, r.Monto, out eraPendiente);
+                                previo.GuardarContextoPendiente(socio, r.IdMembresia, r.FechaPago, r.Monto, "Efectivo", r.CrearInstantaneaPlan());
+                                miembrosRuntime.RegistrarReferenciaPendiente(socio, referencia);
+                                win = abrir();
+                                if (win.Coordinador.EstadoActual != EstadoInterfazCobro.ResultadoIncierto || !Equals(win.cmbPeriodos.SelectedItem, 3) || !win.Coordinador.MensajeEstado.Contains("3 periodos"))
+                                    throw new Exception("tactil=" + tactil + ": al reabrir se perdió el número de periodos (" + win.Coordinador.MensajeEstado + ").");
+                                (tactil ? win.btnTactilVerificar : win.btnVerificarCobro).RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                                EsperarFinCobroEnDispatcher(win, 15000);
+                                (tactil ? win.btnTactilReintentar : win.btnReintentarMismaRef).RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                                EsperarFinCobroEnDispatcher(win, 15000);
+                                ComprobanteInterno c = win.Coordinador.ComprobanteConfirmado;
+                                if (!win.CobroConfirmado || c.Periodos != 3 || c.ReferenciaOperacion != referencia || win.txtCompMonto.Text != desglose || !estadoSocio(socio).StartsWith("1|1048.50|", StringComparison.Ordinal))
+                                    throw new Exception("tactil=" + tactil + ": el reintento no cobró los 3 periodos una vez (" + win.Coordinador.MensajeEstado + ", " + estadoSocio(socio) + ").");
+                            }
+                        });
+                    });
                 }
                 finally
                 {
@@ -3569,7 +4014,7 @@ namespace Gym_System.Tests
         }
     }
 
-    $minMemCases = 10
+    $minMemCases = 12
     if ($null -ne $compiledAssembly) {
         $runnerType = $compiledAssembly.GetType("Gym_System.Tests.ComprobantesSuiteRunner")
         $memResults = @($runnerType.GetMethod("EjecutarPruebasEnMemoria").Invoke($null, $null))
@@ -4972,7 +5417,31 @@ DELETE FROM dbo.Pagos WHERE id IN ($idPagoHuerfanoRefMal, $idPagoHuerfanoOk) OR 
 
                 $effectiveRuntimeCs = if ($isIntegratedOnly) { $adminDbBuilder.ConnectionString } else { $runtimeDbBuilder.ConnectionString }
                 $effectiveRcsiRuntimeCs = if ($isIntegratedOnly) { $rcsiDbBuilder.ConnectionString } else { $rcsiRuntimeDbBuilder.ConnectionString }
-                $minSqlCases = 30
+                $minSqlCases = 38
+
+                # #60: la aplicación nueva sobre la base sin la 014; después se aplica dos veces y los pagos anteriores quedan con un periodo.
+                if ($null -ne $compiledAssembly) {
+                    $sin014Results = @($compiledAssembly.GetType("Gym_System.Tests.ComprobantesSuiteRunner").GetMethod("EjecutarPruebasPeriodosSin014").Invoke($null, @(
+                        $adminDbBuilder.ConnectionString,
+                        $effectiveRuntimeCs,
+                        [long]$recepOpId,
+                        [byte[]]$recepToken)))
+                    foreach ($r in $sin014Results) { Assert-Check $r.Nombre ([bool]$r.Exito) $r.Detalle }
+                    Assert-Check "SQL (#60): la prueba C# sobre la base sin la 014 se ejecutó" ($sin014Results.Count -eq 1) "Casos: $($sin014Results.Count)"
+                }
+                $conn014 = New-Object System.Data.SqlClient.SqlConnection($adminDbBuilder.ConnectionString)
+                $conn014.Open()
+                try {
+                    $resumen014 = "SELECT CONCAT(COUNT(*), N'|', SUM(Monto), N'|', CHECKSUM_AGG(CHECKSUM(id, IdMiembro, Fecha, Monto, ReferenciaOperacion, FolioComprobante, VigenciaFinHistorico))) FROM dbo.Pagos;"
+                    $antes014 = [string](Invoke-SqlScalar -Connection $conn014 -Sql $resumen014)
+                    Invoke-SqlBatches -Connection $conn014 -SqlScript $mig014Text
+                    Invoke-SqlBatches -Connection $conn014 -SqlScript $mig014Text
+                    $despues014 = [string](Invoke-SqlScalar -Connection $conn014 -Sql $resumen014)
+                    $distintos014 = [int](Invoke-SqlScalar -Connection $conn014 -Sql "SELECT COUNT(*) FROM dbo.Pagos WHERE Periodos <> 1;")
+                    Assert-Check "SQL (#60): la migración 014 (dos veces) deja los pagos existentes intactos y con un periodo" (
+                        ($antes014 -eq $despues014) -and ($distintos014 -eq 0) -and ($antes014 -notlike '0|*')
+                    ) "pagos|importe|resumen: $antes014 -> $despues014; con otro número de periodos: $distintos014"
+                } finally { $conn014.Dispose() }
                 if ($null -ne $compiledAssembly) {
                     $runnerType = $compiledAssembly.GetType("Gym_System.Tests.ComprobantesSuiteRunner")
                     $sqlResults = @($runnerType.GetMethod("EjecutarPruebasSqlEnVivo").Invoke($null, @(
