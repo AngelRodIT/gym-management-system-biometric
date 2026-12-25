@@ -157,6 +157,73 @@ public static class Prueba
             "administrador: " + Resumen(admin) + "; rol: " + Resumen(rol) + "; distintas=[" + distintas + "]");
     }
 
+    private static void SembrarDatos(string bd)
+    {
+        string emitida = Guid.NewGuid().ToString("N"), anulada = Guid.NewGuid().ToString("N");
+        Lotes(bd, @"
+INSERT INTO dbo.Operadores (usuario, nombreCompleto, rol, claveHash, claveSal, claveIteraciones, claveAlgoritmo) VALUES (N'jefa', N'Jefa de Prueba', N'admin', N'HASH', N'SAL', 600000, N'PBKDF2-SHA256');
+DECLARE @op BIGINT = SCOPE_IDENTITY();
+INSERT INTO dbo.Membresias (nombre, duracion, precio, unidadDuracion) VALUES (N'Mensual', 1, 450, N'Meses');
+DECLARE @plan BIGINT = SCOPE_IDENTITY();
+INSERT INTO dbo.Miembros (nombre, telefono, estado, fechaRegistro, fechaInicio, fechaFin, idMembresia, huella) VALUES (N'Socia de Prueba', N'5550001111', N'Activo', '20250101', '20250101', '20250201', @plan, N'HUELLA_FICTICIA');
+DECLARE @socio BIGINT = SCOPE_IDENTITY();
+INSERT INTO dbo.ReferenciasCobroEmitidas (ReferenciaOperacion, IdMiembro, OperadorId, OperadorUsuario) VALUES (N'" + emitida + @"', @socio, @op, N'jefa'), (N'" + anulada + @"', @socio, @op, N'jefa');
+INSERT INTO dbo.ReferenciasCobroAnuladas (ReferenciaOperacion, IdMiembro, Motivo, OperadorId, OperadorUsuario) VALUES (N'" + anulada + @"', @socio, N'Prueba', @op, N'jefa');
+INSERT INTO dbo.Pagos (IdMembresia, IdMiembro, Fecha, Monto, ReferenciaOperacion, NombreSocioHistorico, NombrePlanHistorico, PrecioPlanHistorico, DuracionPlanHistorico, UnidadDuracionHistorico, MedioPago, OperadorId, OperadorUsuario, VigenciaInicioHistorico, VigenciaFinHistorico, AplicaVigencia)
+ VALUES (@plan, @socio, '20250101', 450, N'" + emitida + @"', N'Socia de Prueba', N'Mensual', 450, 1, N'Meses', N'Efectivo', @op, N'jefa', '20250101', '20250201', 1);
+INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante', '20250102', 60);
+INSERT INTO dbo.Asistencias (IdMiembro, Origen, NombreSocioHistorico) VALUES (@socio, N'HUELLA', N'Socia de Prueba');
+INSERT INTO dbo.AuditoriaOperaciones (operadorId, operadorUsuario, operadorRol, categoria, operacion, resultado, trimestre) VALUES (@op, N'jefa', N'admin', N'SOCIOS', N'SOCIO_ALTA', N'EXITOSO', '2025-Q1');");
+    }
+
+    private static SortedDictionary<string, string> Pares(string bd, string sql)
+    {
+        var pares = new SortedDictionary<string, string>(StringComparer.Ordinal);
+        using (var c = new SqlConnection(Cadena(bd)))
+        {
+            c.Open();
+            using (var k = new SqlCommand(sql, c))
+            using (SqlDataReader lector = k.ExecuteReader())
+                while (lector.Read()) pares[lector.GetString(0)] = lector.GetString(1);
+        }
+        return pares;
+    }
+
+    // Incluye los triggers de base de datos, que no están en sys.objects, y si están deshabilitados.
+    private static SortedDictionary<string, string> Definiciones(string bd)
+    {
+        return Pares(bd, "SELECT CONVERT(NVARCHAR(200), COALESCE(o.name, t.name)), CONVERT(NVARCHAR(MAX), CONCAT(t.is_disabled, N'|', m.definition)) " +
+            "FROM sys.sql_modules m LEFT JOIN sys.objects o ON o.object_id = m.object_id LEFT JOIN sys.triggers t ON t.object_id = m.object_id;");
+    }
+
+    // Contenido completo de cada tabla, con las filas ordenadas.
+    private static SortedDictionary<string, string> Filas(string bd)
+    {
+        var tablas = new SortedDictionary<string, string>(StringComparer.Ordinal);
+        foreach (string tabla in Pares(bd, "SELECT CONVERT(NVARCHAR(200), name), N'' FROM sys.tables;").Keys)
+        {
+            var filas = new List<string>();
+            using (var c = new SqlConnection(Cadena(bd)))
+            {
+                c.Open();
+                using (var k = new SqlCommand("SELECT * FROM dbo.[" + tabla + "];", c))
+                using (SqlDataReader lector = k.ExecuteReader())
+                    while (lector.Read())
+                        filas.Add(string.Join("|", Enumerable.Range(0, lector.FieldCount).Select(i => lector.GetName(i) + "=" +
+                            (lector.IsDBNull(i) ? "NULL" : lector.GetValue(i) is byte[] ? BitConverter.ToString((byte[])lector.GetValue(i))
+                                : lector.GetValue(i) is DateTime ? ((DateTime)lector.GetValue(i)).Ticks.ToString() : Convert.ToString(lector.GetValue(i))))));
+            }
+            filas.Sort(StringComparer.Ordinal);
+            tablas[tabla] = string.Join("\n", filas);
+        }
+        return tablas;
+    }
+
+    private static string Diferencias(IDictionary<string, string> a, IDictionary<string, string> b)
+    {
+        return string.Join(",", a.Keys.Union(b.Keys).Where(k => !a.ContainsKey(k) || !b.ContainsKey(k) || a[k] != b[k]).OrderBy(k => k, StringComparer.Ordinal));
+    }
+
     private static string CrearBase(string nombre, string guion)
     {
         string bd = "Mig92" + nombre + _sufijo;
@@ -195,6 +262,8 @@ public static class Prueba
 
         // Una base que se va quedando en cada migración: se avisa de las posteriores, ni una más ni una menos.
         string bd = CrearBase("pasos", Leer("scripts", "fixtures", "SistemaGimnasio_v1_inicial.sql"));
+        // Un cobro anterior a todas las migraciones, sin socio ni comprobante.
+        Lotes(bd, "INSERT INTO dbo.Membresias (nombre, duracion, precio, unidadDuracion) VALUES (N'Antiguo', 1, 300, N'Meses'); INSERT INTO dbo.Pagos (IdMembresia, Fecha, Monto) VALUES (SCOPE_IDENTITY(), '20230101', 300);");
         for (int n = 0; n <= archivos.Length; n++)
         {
             string hasta = n == 0 ? "sin migraciones" : "hasta la " + numeros[n - 1];
@@ -226,6 +295,8 @@ public static class Prueba
         ResultadoMigraciones completa = Resultado(bd, app);
         Comprobar("Base al día: sin aviso y en poco tiempo", !completa.HayAviso && completa.Titulo == "" && completa.Detalle == "" && reloj.ElapsedMilliseconds < 3000, reloj.ElapsedMilliseconds + " ms");
 
+        SembrarDatos(bd);
+
         // El inicio de sesión llama a los tres; si falta cualquiera, el aviso debe nombrar la 006.
         foreach (string proc in new[] { "usp_Operador_HayRegistrados", "usp_Operador_ObtenerParametrosClave", "usp_SesionOperador_Abrir" })
         {
@@ -256,11 +327,36 @@ public static class Prueba
         ResultadoMigraciones mezcla = Resultado(bd, app);
         Comprobar("Con migraciones ausentes y permisos perdidos se indican las dos soluciones", string.Join(",", mezcla.Faltan) == "006" && string.Join(",", mezcla.SinAcceso) == "011,013" &&
             mezcla.Detalle.Contains("database/migrations") && mezcla.Detalle.Contains("Configure-SqlLeastPrivilege.sql"), mezcla.Detalle);
-        // Se sigue la instrucción del aviso tal cual: desde la primera indicada hasta la última, y los permisos.
+
+        Comprobar("La instrucción pide respaldar, no detenerse, llegar a la última migración y repetir si se interrumpe",
+            mezcla.Solucion.Contains("respaldar") && mezcla.Solucion.Contains("sin detenerse") && mezcla.Solucion.Contains("006 a " + numeros.Last()) &&
+            mezcla.Solucion.Contains("Si se interrumpe, debe repetir desde la 006"), mezcla.Solucion);
+
+        // Se sigue la instrucción sobre una base con datos y se compara con otra recién creada con la cadena completa.
+        Lotes(bd, "DROP PROCEDURE dbo.usp_Operador_HayRegistrados_apartado;");
+        string referencia = CrearBase("cadena", Leer("scripts", "fixtures", "SistemaGimnasio_v1_inicial.sql"));
+        foreach (string archivo in archivos) Lotes(referencia, Leer("database", "migrations", archivo));
+        SortedDictionary<string, string> esperadas = Definiciones(referencia);
+        SortedDictionary<string, string> filas = Filas(bd);
+
         foreach (string archivo in archivos.Where(a => string.CompareOrdinal(a.Substring(0, 3), "006") >= 0)) Lotes(bd, Leer("database", "migrations", archivo));
         Lotes(bd, privilegios);
         ResultadoMigraciones resuelta = Resultado(bd, app);
-        Comprobar("Al seguir la instrucción del aviso, desaparece", mezcla.Solucion.Contains("desde la 006 hasta la última") && !resuelta.HayAviso, Resumen(resuelta));
+        Comprobar("Al seguir la instrucción del aviso, desaparece", !resuelta.HayAviso, Resumen(resuelta));
+        string cambiadas = Diferencias(esperadas, Definiciones(bd));
+        Comprobar("Los procedimientos, funciones y triggers quedan iguales que en una base recién creada con todas las migraciones", esperadas.Count > 20 && cambiadas == "", esperadas.Count + " definiciones, distintas=[" + cambiadas + "]");
+        string tablas = Diferencias(filas, Filas(bd));
+        string[] conDatos = { "Membresias", "Miembros", "Pagos", "Visitas", "Operadores", "Asistencias", "AuditoriaOperaciones", "ReferenciasCobroEmitidas", "ReferenciasCobroAnuladas", "VersionHuellas", "SecretosServidor" };
+        Comprobar("Ninguna fila cambia al seguir la instrucción", conDatos.All(t => filas[t] != "") && tablas == "", filas.Count + " tablas, distintas=[" + tablas + "]");
+
+        // Sin la validación interna de la 008, la 006 repone versiones anteriores: detenerse ahí no debe dejar la base sin aviso.
+        Lotes(referencia, privilegios);
+        Lotes(referencia, "DROP PROCEDURE dbo.usp_SesionOperador_ValidarEnTransaccion;");
+        Lotes(referencia, Leer("database", "migrations", archivos.Single(x => x.StartsWith("006_", StringComparison.Ordinal))));
+        string anteriores = Diferencias(esperadas, Definiciones(referencia));
+        ResultadoMigraciones aMedias = Resultado(referencia), aMediasRol = Resultado(referencia, app);
+        Comprobar("Si el proceso se detiene en la 006 con versiones anteriores, se sigue avisando de la 008", anteriores.Contains("usp_Operador_ObtenerParametrosClave") &&
+            Exacto(aMedias, new[] { "008" }) && Exacto(aMediasRol, new[] { "008" }), Resumen(aMediasRol) + "; versiones anteriores=[" + anteriores + "]");
 
         Lotes(bd, "CREATE USER [" + suelto + "] FOR LOGIN [" + suelto + "];");
         ResultadoMigraciones nada = Resultado(bd, suelto);

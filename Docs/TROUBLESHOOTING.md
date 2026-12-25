@@ -91,15 +91,22 @@ powershell -ExecutionPolicy Bypass -File scripts/verify-reproducibility.ps1
 
 Al iniciar sesión la aplicación compara la base con las migraciones que necesita y, si falta alguna, muestra un aviso con sus números y lo que no funcionará sin ellas. El aviso no impide trabajar con lo demás y se puede ocultar hasta el próximo inicio de sesión. Suele aparecer al actualizar el código o la aplicación sin usar `Install-Gym.ps1`, que aplica las migraciones por sí mismo.
 
-1. Haga un respaldo de la base ([OPERATIONS.md](OPERATIONS.md)).
-2. Como DBA, aplique **en orden** los archivos de `database/migrations`, desde el primero que indica el aviso **hasta el último** (son idempotentes; repetir solo uno puede deshacer cambios de los posteriores). Por ejemplo, desde la 011:
+1. Cierre la aplicación en todos los puestos y haga un respaldo de la base ([OPERATIONS.md](OPERATIONS.md)).
+2. Como DBA, aplique **en orden y sin detenerse** los archivos de `database/migrations`, desde el primero que indica el aviso **hasta el último de la carpeta**, aunque el aviso no nombre los intermedios. Desde la raíz del repositorio o del paquete, por ejemplo a partir de la 006:
 
    ```powershell
-   sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i database/migrations/011_version_huellas.sql
-   # …y después la 012, la 013 y las siguientes
+   $desde = 6
+   foreach ($f in Get-ChildItem database\migrations\*.sql | Sort-Object Name) {
+     if ([int]$f.Name.Substring(0, 3) -lt $desde) { continue }
+     sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i $f.FullName
+     if ($LASTEXITCODE -ne 0) { Write-Error "Falló $($f.Name)"; break }
+   }
    ```
 
 3. Vuelva a iniciar sesión: el aviso debe desaparecer.
+
+> [!IMPORTANT]
+> Si el proceso se interrumpe o una migración falla, corrija la causa y **repita desde la primera indicada, aunque el aviso ya no aparezca**. En una base incompleta, la 006 instala procedimientos que la 008 y la 010 sustituyen después. La aplicación comprueba que los objetos existen, no su versión, así que puede no avisar de un proceso a medias. Las migraciones son idempotentes: puede repetirlas. Si una vuelve a fallar, no siga con las posteriores: restaure el respaldo o consulte a quien mantiene el sistema.
 
 Si el aviso dice «incompleta», la migración está aplicada pero el trigger `TR_Miembros_VersionHuellas` falta o está deshabilitado: aplíquelas de nuevo desde la 011 y reinicie la aplicación en todos los puestos. Si dice «sin permiso», los objetos existen pero la cuenta de la aplicación no puede usarlos: haga lo mismo desde la primera indicada y ejecute después `scripts/Configure-SqlLeastPrivilege.sql`. Si la comprobación no puede hacerse (por ejemplo, por un corte de red), no se muestra ningún aviso y el inicio de sesión continúa.
 

@@ -89,8 +89,9 @@ namespace Gym_System.Core
         }
 
         /// <summary>
-        /// Siempre desde la primera afectada hasta la última: varias redefinen objetos de las anteriores, y repetir una sola
-        /// (la 006 sin la 008 y la 010, por ejemplo) los haría retroceder.
+        /// Siempre desde la primera afectada hasta la última del catálogo, no solo hasta la última que falta: en una base incompleta,
+        /// la 006 instala procedimientos que la 008 y la 010 sustituyen después. Esta comprobación mira que existan, no su versión:
+        /// a la mitad del proceso podría no quedar nada que avisar, y por eso se dice qué hacer si se interrumpe.
         /// </summary>
         public string Solucion
         {
@@ -98,8 +99,12 @@ namespace Gym_System.Core
             {
                 if (!HayAviso) return string.Empty;
                 string primera = Faltan.Concat(SinAcceso).Concat(Incompletas).OrderBy(n => n, StringComparer.Ordinal).First();
-                return "debe aplicar, en orden, los archivos de la carpeta database/migrations desde la " + primera + " hasta la última" +
-                    (SinAcceso.Count > 0 ? " y después scripts/Configure-SqlLeastPrivilege.sql, que devuelve los permisos." : ".");
+                string ultima = _estados[_estados.Count - 1].Key.Numero;
+                return "debe respaldar la base y aplicar " +
+                    (primera == ultima ? "la migración " + ultima : "en orden, sin detenerse, las migraciones " + primera + " a " + ultima) +
+                    " (carpeta database/migrations)" +
+                    (SinAcceso.Count > 0 ? " y después scripts/Configure-SqlLeastPrivilege.sql, que devuelve los permisos" : string.Empty) +
+                    ". Si se interrumpe, debe repetir desde la " + primera + " aunque este aviso ya no aparezca.";
             }
         }
 
@@ -188,7 +193,9 @@ namespace Gym_System.Core
             new Migracion("008_sesiones_autorizacion_transaccional.sql",
                 "Sesiones: no se pueden guardar cobros, visitas, entradas ni huellas.",
                 Procedimiento("usp_SesionOperador_VerificarVigente"), Procedimiento("usp_SesionOperador_ConsultarVigencia"),
-                Procedimiento("usp_Pago_ObtenerNombreOperador")),
+                Procedimiento("usp_Pago_ObtenerNombreOperador"),
+                // Interno: lo llaman otros procedimientos y el rol de la aplicación tiene prohibido ejecutarlo.
+                new Marca { Tipo = TipoMarca.Procedimiento, Objeto = "usp_SesionOperador_ValidarEnTransaccion", BastaConQueExista = true }),
             new Migracion("009_auditoria_rechazo_huella.sql",
                 "Acceso: todo funciona, pero rechazar una entrada por huella puede tardar más.",
                 new Marca { Tipo = TipoMarca.Indice, Objeto = "AuditoriaOperaciones", Elemento = "IX_AuditoriaOperaciones_RechazoHuella" }),
