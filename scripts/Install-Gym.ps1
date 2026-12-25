@@ -577,6 +577,14 @@ function Get-DiscardBlocker($Op, [string]$FamilyGuid) {
     }
 }
 
+function Get-OperationFamilyGuid($State) {
+    # family_guid de la base de la operación. Las iniciadas antes de #111 no lo anotan: vale el de su respaldo, tomado de esa misma base.
+    $op = $State.operacionEnCurso
+    $known = @([string]$op.familyGuid, [string]$op.baseCreadaIdentidad.familyGuid, [string]$op.respaldoRecuperacion.familyGuid)
+    if ([string]$op.tipo -eq "reversion") { $known += [string]$State.respaldoPrevioMigracion.familyGuid }
+    return "$(@($known | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) | Select-Object -First 1)"
+}
+
 function Get-OperationTargetMismatch($State, $Info) {
     # "" si $Info (Get-GymSqlInstanceInfo) es la instancia y la base de la operación; si no, el motivo para no tocarla (#111).
     $op = $State.operacionEnCurso
@@ -585,10 +593,7 @@ function Get-OperationTargetMismatch($State, $Info) {
     }
     # Sin base, o sin estar ONLINE, no hay identidad que leer; Set-DatabaseAccess tampoco la modifica en ese caso.
     if ([string]$Info.DatabaseStatus -ne "ONLINE") { return "" }
-    # Las operaciones iniciadas antes de #111 no anotan familyGuid: vale el de su respaldo, tomado de esa misma base.
-    $known = @([string]$op.familyGuid, [string]$op.baseCreadaIdentidad.familyGuid, [string]$op.respaldoRecuperacion.familyGuid)
-    if ([string]$op.tipo -eq "reversion") { $known += [string]$State.respaldoPrevioMigracion.familyGuid }
-    $expected = [string](@($known | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) | Select-Object -First 1)
+    $expected = Get-OperationFamilyGuid -State $State
     if ([string]::IsNullOrWhiteSpace($expected) -or [string]::IsNullOrWhiteSpace([string]$Info.FamilyGuid)) {
         return "no se puede comprobar que sea la base de la operación (family_guid registrado: '$expected'; leído: '$($Info.FamilyGuid)') $($Info.IdentityError)".TrimEnd()
     }
@@ -601,20 +606,54 @@ function Get-OperationTargetMismatch($State, $Info) {
 function Set-DatabaseAccess($State, [string]$StatePath, [ValidateSet("RESTRICTED_USER", "MULTI_USER")][string]$Access) {
     # RESTRICTED_USER deja fuera a la aplicación (rl_GymAppRuntime) entre la comprobación y el RESTORE o DROP. El journal lo anota
     # antes, para que un corte no deje la base cerrada sin que conste. Es el único camino que cambia el acceso fuera del RESTORE y del
-    # DROP, y nunca lo hace sin comprobar que la instancia y la base son las de la operación (#111).
+    # DROP, y nunca lo hace sin comprobar que la instancia y la base son las de la operación (#111): el mismo lote lee la identidad y,
+    # solo si coincide, hace el ALTER. Queda la ventana de un renombrado manual entre esas dos sentencias, que se acepta.
     $op = $State.operacionEnCurso
-    $info = Get-GymSqlInstanceInfo -ServerInstance $ServerInstance -Database $script:DatabaseName
-    $mismatch = Get-OperationTargetMismatch -State $State -Info $info
-    if (-not [string]::IsNullOrWhiteSpace($mismatch)) { throw "No se cambió el acceso de la base [$($script:DatabaseName)] en '$ServerInstance': $mismatch" }
-    # Una base que no está ONLINE no se puede reabrir: la marca de acceso cerrado se conserva hasta que conste abierta.
-    if ($Access -eq "MULTI_USER" -and $info.DatabaseExists -and $info.DatabaseStatus -ne "ONLINE") { throw "la base [$($script:DatabaseName)] está en estado '$($info.DatabaseStatus)'" }
+    $wasRestricted = [bool]$op.accesoRestringido
     if ($Access -eq "RESTRICTED_USER") { $op["accesoRestringido"] = $true; Save-JsonFile -Path $StatePath -Object $State }
     $db = $script:DatabaseName
-    if ($info.DatabaseStatus -eq "ONLINE") {
-        $sql = "IF ISNULL(CAST(DATABASEPROPERTYEX(N'$db', 'UserAccess') AS NVARCHAR(64)), N'') <> N'$Access' ALTER DATABASE [$db] SET $Access WITH ROLLBACK IMMEDIATE;"
-        [void](Invoke-GymLockedScript -Connection $script:MigrationLock -Query $sql -Description "Acceso $Access a la base [$db]")
+    $expectedServer = ([string]$op.serverName).Replace("'", "''")
+    $expectedFamily = (Get-OperationFamilyGuid -State $State).Replace("'", "''")
+    $sql = @"
+SET NOCOUNT ON;
+DECLARE @estado NVARCHAR(64) = ISNULL(CAST(DATABASEPROPERTYEX(N'$db', 'Status') AS NVARCHAR(64)), N''), @familia NVARCHAR(64);
+IF @estado = N'ONLINE'
+BEGIN
+    SELECT @familia = CAST(family_guid AS NVARCHAR(64)) FROM sys.database_recovery_status WHERE database_id = DB_ID(N'$db');
+    -- Cerrada por AUTO_CLOSE da NULL desde master: se lee dentro de la base, lo que la abre.
+    DECLARE @enBase NVARCHAR(200) = N'[$db].sys.sp_executesql';
+    IF @familia IS NULL EXEC @enBase N'SELECT @f = CAST(family_guid AS NVARCHAR(64)) FROM sys.database_recovery_status WHERE database_id = DB_ID();', N'@f NVARCHAR(64) OUTPUT', @f = @familia OUTPUT;
+END;
+IF @estado = N'ONLINE' AND UPPER(ISNULL(@@SERVERNAME, N'')) = UPPER(N'$expectedServer') AND UPPER(@familia) = UPPER(N'$expectedFamily')
+BEGIN
+    IF ISNULL(CAST(DATABASEPROPERTYEX(N'$db', 'UserAccess') AS NVARCHAR(64)), N'') <> N'$Access' ALTER DATABASE [$db] SET $Access WITH ROLLBACK IMMEDIATE;
+    PRINT N'GYM_ACCESO=OK';
+END;
+PRINT N'GYM_BASE=' + ISNULL(@@SERVERNAME, N'') + N'|' + @estado + N'|' + ISNULL(@familia, N'');
+"@
+    $out = Invoke-GymLockedScript -Connection $script:MigrationLock -Query $sql -Description "Acceso $Access a la base [$db]"
+    $read = [regex]::Match([string](@($out | Where-Object { $_ -match '^GYM_BASE=' }) | Select-Object -Last 1), '^GYM_BASE=(.*)\|(\w*)\|(.*)$')
+    $status = $read.Groups[2].Value
+    if ($out -notcontains "GYM_ACCESO=OK") {
+        $mismatch = Get-OperationTargetMismatch -State $State -Info ([PSCustomObject]@{ ServerName = $read.Groups[1].Value; DatabaseStatus = $status; FamilyGuid = $read.Groups[3].Value; IdentityError = "" })
+        if ([string]::IsNullOrWhiteSpace($mismatch) -and (-not $read.Success -or $status -eq "ONLINE")) { $mismatch = "no se pudo confirmar que sea la base de la operación" }
+        if (-not [string]::IsNullOrWhiteSpace($mismatch)) {
+            if ($Access -eq "RESTRICTED_USER") { $op["accesoRestringido"] = $wasRestricted; Save-JsonFile -Path $StatePath -Object $State }
+            throw "No se cambió el acceso de la base [$db] en '$ServerInstance': $mismatch"
+        }
+        # Una base que no está ONLINE no se puede reabrir: la marca de acceso cerrado se conserva hasta que conste abierta.
+        if ($Access -eq "MULTI_USER" -and $status -ne "") { throw "la base [$db] está en estado '$status'" }
     }
     if ($Access -eq "MULTI_USER") { $op["accesoRestringido"] = $false; $op["cerradaAlMigrar"] = $false; Save-JsonFile -Path $StatePath -Object $State }
+}
+
+function Get-DatabaseStateAdvice([string]$Status) {
+    # Siguiente paso con la base sin ONLINE. Su identidad no se puede leer, así que el comando solo la pone en línea: abrirla le toca a
+    # -RecoverOnly, que antes comprueba que es la de la operación (#111).
+    $retry = if ($SkipDatabase) { "Install-Gym.ps1 -RecoverOnly -SkipDatabase" } else { "Install-Gym.ps1 -RecoverOnly" }
+    $db = $script:DatabaseName
+    if ($Status -ne "OFFLINE") { return " La base [$db] está en estado '$Status' y no se da por reabierta: cuando esté ONLINE, repita $retry." }
+    return " La base [$db] está OFFLINE y no se da por reabierta. Compruebe primero que es la base correcta: así no se puede leer su identidad. Después póngala en línea con: sqlcmd -S `"$ServerInstance`" -E -b -Q `"ALTER DATABASE [$db] SET ONLINE;`" y repita $retry, que comprueba su identidad y la reabre."
 }
 
 function Open-DatabaseAfterStop($State, [string]$StatePath) {
@@ -631,12 +670,26 @@ function Open-DatabaseAfterStop($State, [string]$StatePath) {
         if ($why -match 'Otro puesto est') { return " La base puede seguir cerrada a la aplicación hasta que termine el otro puesto; repita entonces Install-Gym.ps1 -RecoverOnly." }
         # Si no consta que sea la base de la operación, no se da ningún comando que la modifique.
         if ($why -match 'No se cambi. el acceso') { return " $why." }
-        $online = ""
-        if ($why -match "está en estado '(\w*)'") {
-            if ($Matches[1] -ne "OFFLINE") { return " La base [$($script:DatabaseName)] está en estado '$($Matches[1])' y no se da por reabierta: cuando esté ONLINE, repita Install-Gym.ps1 -RecoverOnly." }
-            $online = "ALTER DATABASE [$($script:DatabaseName)] SET ONLINE; "
-        }
-        return " ATENCIÓN: la base pudo quedar cerrada a la aplicación (RESTRICTED_USER) y no se pudo reabrir ($why). Ábrala con: sqlcmd -S `"$ServerInstance`" -E -b -Q `"${online}ALTER DATABASE [$($script:DatabaseName)] SET MULTI_USER WITH ROLLBACK IMMEDIATE;`""
+        if ($why -match "^la base \[.*\] está en estado '(\w*)'$") { return (Get-DatabaseStateAdvice -Status $Matches[1]) }
+        return " ATENCIÓN: la base pudo quedar cerrada a la aplicación (RESTRICTED_USER) y no se pudo reabrir ($why). Compruebe que es la base de esta operación y ábrala con: sqlcmd -S `"$ServerInstance`" -E -b -Q `"ALTER DATABASE [$($script:DatabaseName)] SET MULTI_USER WITH ROLLBACK IMMEDIATE;`""
+    }
+}
+
+function Assert-OperationDatabaseReady($State, [string]$StatePath) {
+    # Antes de dar por completada una operación interrumpida: su base debe estar ONLINE, abierta a la aplicación y ser la suya (#111).
+    $op = $State.operacionEnCurso
+    $db = $script:DatabaseName
+    $info = Get-GymSqlInstanceInfo -ServerInstance $ServerInstance -Database $db
+    $why = Get-OperationTargetMismatch -State $State -Info $info
+    if (-not [string]::IsNullOrWhiteSpace($why)) { $why = " En '$ServerInstance', $why. Compruebe la base y repita Install-Gym.ps1 -RecoverOnly." }
+    elseif (-not $info.DatabaseExists) { $why = " La base [$db] no existe en '$ServerInstance'. Averigüe qué pasó con ella, recupérela y repita Install-Gym.ps1 -RecoverOnly." }
+    elseif ($info.DatabaseStatus -ne "ONLINE") { $why = Get-DatabaseStateAdvice -Status $info.DatabaseStatus }
+    elseif ($info.UserAccess -ne "MULTI_USER") {
+        $why = if ([bool]$op.accesoRestringido -or [bool]$op.restauracionIniciada) { Open-DatabaseAfterStop -State $State -StatePath $StatePath }
+            else { " La base [$db] está en $($info.UserAccess) y no la cerró esta operación: puede estar usándola otro puesto o alguien en mantenimiento. Cuando termine y vuelva a MULTI_USER, repita Install-Gym.ps1 -RecoverOnly." }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($why)) {
+        throw "La operación pendiente ($($op.tipo), fase '$($op.fase)') no se da por completada y se conserva en estado\instalacion.json.$why"
     }
 }
 
@@ -1319,6 +1372,7 @@ function Invoke-PendingOperationRecovery($State, [string]$StatePath, [string]$In
     Write-Host "  Fase registrada: $phase; base en destino: $dbAtDestination; renombrados completos: $movesDone; versión real de 'app' (manifiesto): $real."
     if (-not $compensating -and $dbAtDestination -and $movesDone -and $real -eq "destino") {
         Write-Host "  Decisión: completar hacia delante (la base y 'app' ya están en $($op.versionDestino))." -ForegroundColor Yellow
+        if ([bool]$op.afectaSql) { Assert-OperationDatabaseReady -State $State -StatePath $StatePath }
         Complete-Operation -State $State -StatePath $StatePath -InstallRootPath $InstallRootPath -AppDir $AppDir -Via "recuperacion"
     } else {
         Write-Host "  Decisión: volver al estado de origen ($($op.versionOrigen))." -ForegroundColor Yellow
