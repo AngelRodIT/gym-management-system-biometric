@@ -20,6 +20,8 @@ sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/013_co
 
 La reserva es un bloqueo de aplicación de SQL Server (`sp_getapplock`) en la misma conexión que borra. No necesita migración ni permisos nuevos y se libera al terminar, también si hay un error. Si el programa se cierra o se cae la conexión, SQL Server la libera y revierte el borrado que no se haya confirmado; tras un corte de luz o de red puede tardar alrededor de un minuto en detectarlo. Si se pierde antes de borrar, esa limpieza se cancela y no borra a nadie.
 
+Si la limpieza o «Eliminar» se interbloquea con otra operación, algo posible al limpiar a miles de socios, SQL Server cancela una de las dos. Si le toca a la limpieza o a «Eliminar», se revierte completa y avisa: «Hay otra operación en curso… Inténtalo de nuevo en un momento». No se reintenta sola.
+
 Al borrar se comprueba todo otra vez, con los socios y el plazo bloqueados:
 
 - **Renovó en otro puesto:** se conserva. Si hay un cobro en curso, la limpieza espera a que termine.

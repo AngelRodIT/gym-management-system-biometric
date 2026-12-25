@@ -2440,9 +2440,10 @@ namespace Gym_System.Core
                         NotificadorCambioMiembro.Notificar();
                         return true;
                     }
-                    catch
+                    catch (Exception ex)
                     {
                         try { transaccion.Rollback(); } catch { }
+                        if (ex is SqlException sql && LimpiezaSocios.EsInterbloqueo(sql)) throw LimpiezaSocios.ErrorOtraOperacion(sql);
                         throw;
                     }
                 }

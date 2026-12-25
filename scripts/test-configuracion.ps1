@@ -212,13 +212,13 @@ public static class Prueba
         Console.WriteLine("INICIADO");
     }
 
-    // Otro puesto que reservó la limpieza y se queda en el respaldo hasta que se cierra el proceso.
+    // Otro puesto que reservó la limpieza y se queda justo antes de pedir el respaldo hasta que se cierra el proceso.
     private static void LimpiarSinTerminar(long id)
     {
         ConfigurarAuditoria();
         using (Sesion("jefa2", RolOperador.Admin))
         {
-            Exception ex = Error(() => Con<LimpiezaSocios>(2, () => { Console.WriteLine("RESPALDANDO"); Thread.Sleep(Timeout.Infinite); }).Ejecutar(new[] { id }, 3));
+            Exception ex = Error(() => Con<LimpiezaSocios>(2, () => { Console.WriteLine("RESERVADA"); Thread.Sleep(Timeout.Infinite); }).Ejecutar(new[] { id }, 3));
             Console.WriteLine(ex == null ? "TERMINADA" : ex.Message);
         }
     }
@@ -339,6 +339,7 @@ public static class Prueba
             ProbarExcepcionSimultanea();
             ProbarLimpiezasSimultaneas(limpieza);
             ProbarReservaPerdida(limpieza);
+            foreach (bool enLimpieza in new[] { false, true }) ProbarInterbloqueo(enLimpieza);
 
             // Si el respaldo no puede hacerse, no se borra a nadie.
             Sql<int>("EXEC(N'ALTER PROCEDURE dbo.usp_Limpieza_Respaldar @TokenSesion VARBINARY(32), @Archivo NVARCHAR(400) = NULL OUTPUT AS THROW 50121, N''sin espacio'', 1;'); SELECT 1");
@@ -718,7 +719,7 @@ public static class Prueba
     // Issue #109: una sola limpieza a la vez en la base, con el login restringido y desde dos procesos.
     private static void ProbarLimpiezasSimultaneas(LimpiezaSocios limpieza)
     {
-        long socio = Vencido("Dos limpiezas"), suelto = Vencido("Eliminar durante el respaldo");
+        long socio = Vencido("Dos limpiezas"), suelto = Vencido("Eliminar con la limpieza reservada");
         using (Process otro = OtroPuesto("limpiar", socio, ""))
         {
             try
@@ -728,13 +729,13 @@ public static class Prueba
                 Stopwatch reloj = Stopwatch.StartNew();
                 Exception ex = Error(() => limpieza.Ejecutar(new[] { socio }, 3));
                 reloj.Stop();
-                Comprobar("Con una limpieza en curso, el segundo puesto recibe enseguida un aviso y ni respalda ni borra", estado == "RESPALDANDO" && ex is InvalidOperationException &&
+                Comprobar("Con una limpieza en curso, el segundo puesto recibe enseguida un aviso y ni respalda ni borra", estado == "RESERVADA" && ex is InvalidOperationException &&
                     ex.Message.Contains("Otro puesto") && reloj.Elapsed.TotalSeconds < 10 && Respaldos() == respaldos && Existe(socio) && Bajas(socio) == 0,
                     "otro=" + estado + ", ms=" + reloj.ElapsedMilliseconds + ", " + (ex == null ? "sin error" : ex.Message));
 
                 reloj.Restart();
                 bool eliminado = new Miembro_Conexion(_cs).EliminarUsuario(suelto);
-                Comprobar("«Eliminar» no espera a la limpieza de otro puesto durante el respaldo", eliminado && !Existe(suelto) && reloj.Elapsed.TotalSeconds < 10 && Sql<int>(Reservas) == 1, "ms=" + reloj.ElapsedMilliseconds);
+                Comprobar("«Eliminar» no espera a la reserva de una limpieza en curso en otro puesto", eliminado && !Existe(suelto) && reloj.Elapsed.TotalSeconds < 10 && Sql<int>(Reservas) == 1, "ms=" + reloj.ElapsedMilliseconds);
             }
             finally
             {
@@ -766,6 +767,34 @@ public static class Prueba
             Comprobar("Si " + (corte ? "se corta la conexión" : "se pierde la reserva") + " tras el respaldo, esa limpieza no borra a nadie y no estorba a la siguiente",
                 (corte ? ex != null : ex is InvalidOperationException && ex.Message.Contains("No se borró a nadie")) && otra != null && otra.Borrados == 1 && Existe(socio) && Bajas(socio) == 0 &&
                 Bajas(ajeno) == 1 && EsperarSinReserva() && limpieza.Ejecutar(new[] { socio }, 3).Borrados == 1, ex == null ? "sin error" : ex.Message);
+        }
+    }
+
+    // Interbloqueo real: el borrado tiene al socio y espera las referencias; la otra operación las tiene y pide al socio.
+    private static void ProbarInterbloqueo(bool enLimpieza)
+    {
+        long socio = Vencido("Interbloqueo");
+        using (var otro = new SqlConnection(_cs))
+        {
+            otro.Open();
+            SqlTransaction tx = null;
+            int spid;
+            using (var k = new SqlCommand("SET DEADLOCK_PRIORITY HIGH; SELECT @@SPID", otro)) spid = Convert.ToInt32(k.ExecuteScalar());
+            Task<Exception> tarea = Borrar(socio, enLimpieza, () =>
+            {
+                tx = otro.BeginTransaction();
+                using (var k = new SqlCommand("SELECT COUNT(*) FROM dbo.ReferenciasCobroEmitidas WITH (TABLOCKX, HOLDLOCK)", otro, tx)) k.ExecuteScalar();
+            });
+            bool detenido = EsperarBloqueadoPor(spid);
+            Exception ajena = Error(() => { using (var k = new SqlCommand("UPDATE dbo.Miembros SET estado = estado WHERE id = " + socio, otro, tx)) k.ExecuteNonQuery(); });
+            tx.Rollback();
+            Exception ex = tarea.Result;
+            SqlException causa = ex == null ? null : ex.InnerException as SqlException;
+            bool intacto = Existe(socio) && Bajas(socio) == 0 && Sql<int>(Reservas) == 0;
+            Exception repetir = Borrar(socio, enLimpieza, () => { }).Result;
+            Comprobar((enLimpieza ? "Limpieza" : "Eliminar") + ": si se interbloquea con otra operación, avisa sin borrar ni auditar nada, y al repetir borra", detenido && ajena == null && ex is InvalidOperationException &&
+                causa != null && causa.Number == 1205 && ex.Message.Contains("otra operación en curso") && ex.Message.Contains("Inténtalo de nuevo") && intacto && repetir == null && !Existe(socio) && Bajas(socio) == 1,
+                "detenido=" + detenido + ", intacto=" + intacto + ", " + (ex == null ? "sin error" : ex.Message));
         }
     }
 
@@ -1102,7 +1131,7 @@ INSERT INTO dbo.Asistencias (IdMiembro, Origen, NombreSocioHistorico) SELECT id,
         $partes = $linea -split "`t", 3
         if ($partes.Count -eq 3) { Assert-Check $partes[1] ($partes[0] -eq "PASS") $partes[2] }
     }
-    Assert-Check "Se ejecutaron todas las comprobaciones" ($passedChecks + $failedChecks -ge 87) "$($passedChecks + $failedChecks)"
+    Assert-Check "Se ejecutaron todas las comprobaciones" ($passedChecks + $failedChecks -ge 89) "$($passedChecks + $failedChecks)"
 } catch {
     Assert-Check "Prueba de configuración" $false $_.Exception.Message
 } finally {
