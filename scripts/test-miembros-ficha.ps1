@@ -315,6 +315,32 @@ public sealed class PruebaFicha : MarshalByRefObject
         Bombear();
     }
 
+    // Con la base al día no hay aviso; si falta lo que crea la 011, la ventana principal lo dice sin impedir nada (#92).
+    private static void ProbarAvisoMigraciones(MainWindow ventana)
+    {
+        Border aviso = Campo<Border>(ventana, "avisoMigraciones");
+        bool alDia = !aviso.IsVisible && Campo<TextBlock>(ventana, "txtMigracionesDetalle").Text == string.Empty;
+        Escalar("EXEC sys.sp_rename N'dbo.VersionHuellas', N'VersionHuellasApartada'; SELECT CAST(1 AS BIGINT);");
+        try
+        {
+            typeof(MainWindow).GetMethod("ActualizarAvisoMigraciones", Todo).Invoke(ventana, null);
+            Esperar(() => aviso.IsVisible);
+        }
+        finally
+        {
+            Escalar("EXEC sys.sp_rename N'dbo.VersionHuellasApartada', N'VersionHuellas'; SELECT CAST(1 AS BIGINT);");
+        }
+
+        string titulo = Campo<TextBlock>(ventana, "txtMigracionesTitulo").Text;
+        string detalle = Campo<TextBlock>(ventana, "txtMigracionesDetalle").Text;
+        bool visible = aviso.IsVisible;
+        CapturarVentana(ventana, "20-aviso-migraciones");
+        Pulsar(Campo<Button>(ventana, "ocultarMigracionesButton"));
+        Bombear();
+        Comprobar("La ventana principal avisa de la migración que falta y de lo que deja de funcionar, y el aviso se puede ocultar",
+            alDia && visible && titulo.Contains("011") && detalle.Contains("no se pueden registrar ni reemplazar huellas") && !aviso.IsVisible, "al día sin aviso=" + alDia + " / " + titulo);
+    }
+
     private static void RecorrerConfiguracion(MainWindow ventana, ContentControl contenido)
     {
         using (SqlConnection conn = new SqlConnection(_cs))
@@ -445,6 +471,8 @@ public sealed class PruebaFicha : MarshalByRefObject
         RecorrerConfiguracion(ventana, contenido);
         RecorrerAcceso();
         RecorrerCobro();
+
+        ProbarAvisoMigraciones(ventana);
 
         Window[] otras = { new LoginWindow(), new UsuariosWindow(), new AuditoriaWindow() };
         string[] nombres = { "15-inicio-de-sesion", "16-usuarios", "17-auditoria" };

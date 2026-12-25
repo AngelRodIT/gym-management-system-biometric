@@ -11,6 +11,7 @@
 | :--- | :--- | :--- | :--- |
 | **Base de Datos** | Error 26 / 40 al iniciar la app | Servicio SQL detenido o protocolo TCP inactivo | Iniciar servicio `MSSQL$SQLEXPRESS01` y habilitar TCP/IP. |
 | **Base de Datos** | Error 18456 (*Login failed*) | Cuenta de operación sin login o sin permisos en `SistemaGimnasio` | Asignar **solo** el rol `[rl_GymAppRuntime]` con `scripts/Configure-SqlLeastPrivilege.sql` (nunca `db_datawriter`). |
+| **Base de Datos** | «A la base de datos le faltan migraciones» al iniciar sesión | Se actualizó la aplicación sin actualizar la base | Aplicar las migraciones indicadas; ver sección 1.4. |
 | **Instalación** | `Install-Gym.ps1` termina con código 1 o 2 | Paquete alterado, SDK ausente, migración fallida o diagnóstico con errores | Ver sección 6 y `estado\registro-puesto-*.json`. |
 | **Hardware** | Lector no enciende luz roja | Falta driver RTE del fabricante o cable USB suelto | Instalar DigitalPersona RTE y conectar a puerto USB directo. |
 | **Hardware** | Error `DP_DEVICE_FAILURE` | Fluctuación de voltaje USB o desconexión en caliente | Desconectar y reconectar lector; el software recupera sin reiniciar. |
@@ -85,6 +86,21 @@ Si `Sistema_Gimnasio` se conecta con éxito pero las pruebas biométricas standa
 powershell -ExecutionPolicy Bypass -File scripts/verify-reproducibility.ps1
 ```
 *El Check A del script validará de forma inmediata si ambas cadenas son idénticas caracter por caracter.*
+
+### 1.4. Aviso «A la base de datos le faltan migraciones»
+
+Al iniciar sesión la aplicación compara la base con las migraciones que necesita y, si falta alguna, muestra un aviso con sus números y lo que no funcionará sin ellas. El aviso no impide trabajar con lo demás y se puede ocultar hasta el próximo inicio de sesión. Suele aparecer al actualizar el código o la aplicación sin usar `Install-Gym.ps1`, que aplica las migraciones por sí mismo.
+
+1. Haga un respaldo de la base ([OPERATIONS.md](OPERATIONS.md)).
+2. Como DBA, aplique **en orden** los archivos indicados de `database/migrations`:
+
+   ```powershell
+   sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i database/migrations/011_version_huellas.sql
+   ```
+
+3. Vuelva a iniciar sesión: el aviso debe desaparecer.
+
+Si el aviso dice «sin permiso», los objetos existen pero la cuenta de la aplicación no puede usarlos: vuelva a aplicar esas migraciones y `scripts/Configure-SqlLeastPrivilege.sql`. Si la comprobación no puede hacerse (por ejemplo, por un corte de red), no se muestra ningún aviso y el inicio de sesión continúa.
 
 ---
 
