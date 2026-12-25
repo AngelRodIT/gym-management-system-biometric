@@ -531,20 +531,32 @@ namespace Gym_System.Core
         public DateTime? NuevaVigenciaInicio { get; }
         public DateTime? NuevaVigenciaFin { get; }
 
+        /// <summary>Periodos que se cobran juntos. Es la única fuente del número de periodos de una solicitud de cobro.</summary>
+        public int Periodos { get; }
+
+        /// <summary>Importe de la operación completa: precio × periodos.</summary>
+        public decimal Total
+        {
+            get { return PrecioPlan * Periodos; }
+        }
+
         public InstantaneaPlanMostrado(
             string nombrePlan,
             decimal precioPlan,
             int duracionPlan,
             string unidadDuracion,
             DateTime? nuevaVigenciaInicio = null,
-            DateTime? nuevaVigenciaFin = null)
+            DateTime? nuevaVigenciaFin = null,
+            int periodos = PeriodosCobro.PorDefecto)
         {
             if (string.IsNullOrWhiteSpace(nombrePlan))
             {
                 throw new ArgumentException("El nombre del plan mostrado es obligatorio.", nameof(nombrePlan));
             }
 
+            PeriodosCobro.Validar(periodos);
             CobroReferencia.ValidarFormatoMonto(precioPlan);
+            CobroReferencia.ValidarFormatoMonto(precioPlan * periodos);
 
             if (duracionPlan <= 0)
             {
@@ -562,6 +574,7 @@ namespace Gym_System.Core
             UnidadDuracion = unidadDuracion.Trim();
             NuevaVigenciaInicio = nuevaVigenciaInicio;
             NuevaVigenciaFin = nuevaVigenciaFin;
+            Periodos = periodos;
         }
     }
 
@@ -584,22 +597,19 @@ namespace Gym_System.Core
         public DateTime NuevaVigenciaInicio { get; }
         public DateTime NuevaVigenciaFin { get; }
         public bool EsRenovacionAnticipada { get; }
+        public int Periodos { get; }
 
+        /// <summary>Importe de la operación completa: precio × periodos.</summary>
         public decimal Monto
         {
-            get { return PrecioPlan; }
+            get { return PrecioPlan * Periodos; }
         }
 
         public string Concepto
         {
             get
             {
-                return string.Format(
-                    CultureInfo.InvariantCulture,
-                    "Membresía {0} ({1} {2})",
-                    NombrePlan,
-                    DuracionPlan,
-                    UnidadDuracion);
+                return ComprobanteInterno.ConstruirConcepto(NombrePlan, DuracionPlan, UnidadDuracion, Periodos);
             }
         }
 
@@ -615,7 +625,8 @@ namespace Gym_System.Core
             DateTime? vigenciaInicioActual,
             DateTime? vigenciaFinActual,
             DateTime nuevaVigenciaInicio,
-            DateTime nuevaVigenciaFin)
+            DateTime nuevaVigenciaFin,
+            int periodos = PeriodosCobro.PorDefecto)
         {
             if (idMiembro <= 0)
             {
@@ -632,7 +643,9 @@ namespace Gym_System.Core
                 throw new ArgumentOutOfRangeException(nameof(duracionPlan), "La duración del plan debe ser mayor a cero.");
             }
 
+            PeriodosCobro.Validar(periodos);
             CobroReferencia.ValidarMonto(precioPlan);
+            CobroReferencia.ValidarMonto(precioPlan * periodos);
 
             IdMiembro = idMiembro;
             NombreSocio = string.IsNullOrWhiteSpace(nombreSocio) ? "Socio #" + idMiembro : nombreSocio.Trim();
@@ -647,6 +660,7 @@ namespace Gym_System.Core
             NuevaVigenciaInicio = nuevaVigenciaInicio;
             NuevaVigenciaFin = nuevaVigenciaFin;
             EsRenovacionAnticipada = vigenciaFinActual.HasValue && vigenciaFinActual.Value > fechaPago;
+            Periodos = periodos;
         }
 
         public InstantaneaPlanMostrado CrearInstantaneaPlan()
@@ -657,7 +671,8 @@ namespace Gym_System.Core
                 DuracionPlan,
                 UnidadDuracion,
                 NuevaVigenciaInicio,
-                NuevaVigenciaFin);
+                NuevaVigenciaFin,
+                Periodos);
         }
     }
 
@@ -706,6 +721,9 @@ namespace Gym_System.Core
         public string Concepto { get; set; }
         public DateTime Fecha { get; set; }
         public decimal Monto { get; set; }
+        /// <summary>Periodos cobrados en la operación; <see cref="Monto"/> es el total de todos ellos.</summary>
+        public int Periodos { get; set; } = PeriodosCobro.PorDefecto;
+        public decimal? PrecioPorPeriodo { get; set; }
         public string MedioPago { get; set; }
         public long? OperadorId { get; set; }
         public string OperadorUsuario { get; set; }
@@ -770,8 +788,9 @@ namespace Gym_System.Core
             }
         }
 
-        public static string ConstruirConcepto(string nombrePlan, int? duracion, string unidadDuracion)
+        public static string ConstruirConcepto(string nombrePlan, int? duracion, string unidadDuracion, int periodos = PeriodosCobro.PorDefecto)
         {
+            string sufijoPeriodos = periodos > 1 ? string.Format(CultureInfo.InvariantCulture, " × {0} periodos", periodos) : string.Empty;
             string planLimpio = string.IsNullOrWhiteSpace(nombrePlan) ? "Sin Membresía" : nombrePlan.Trim();
             if (duracion.HasValue && duracion.Value > 0 && !string.IsNullOrWhiteSpace(unidadDuracion))
             {
@@ -780,10 +799,10 @@ namespace Gym_System.Core
                     "Membresía {0} ({1} {2})",
                     planLimpio,
                     duracion.Value,
-                    unidadDuracion.Trim());
+                    unidadDuracion.Trim()) + sufijoPeriodos;
             }
 
-            return "Membresía " + planLimpio;
+            return "Membresía " + planLimpio + sufijoPeriodos;
         }
 
         public static ComprobanteInterno DesdePagoRegistrado(
@@ -829,9 +848,11 @@ namespace Gym_System.Core
                 NombrePlan = nombrePlan,
                 DuracionPlan = pago.DuracionPlanHistorico,
                 UnidadDuracion = pago.UnidadDuracionHistorico,
-                Concepto = ConstruirConcepto(nombrePlan, pago.DuracionPlanHistorico, pago.UnidadDuracionHistorico),
+                Concepto = ConstruirConcepto(nombrePlan, pago.DuracionPlanHistorico, pago.UnidadDuracionHistorico, pago.Periodos),
                 Fecha = pago.Fecha,
                 Monto = pago.Monto,
+                Periodos = pago.Periodos,
+                PrecioPorPeriodo = pago.PrecioPlanHistorico,
                 MedioPago = pago.MedioPago,
                 OperadorId = pago.OperadorId,
                 OperadorUsuario = pago.OperadorUsuario,
@@ -1093,6 +1114,12 @@ namespace Gym_System.Core
         public string MedioPago { get; }
         public InstantaneaPlanMostrado PlanMostrado { get; }
 
+        /// <summary>Periodos confirmados en el resumen. Sin resumen (asientos y llamadas anteriores a #60) es un solo periodo.</summary>
+        public int Periodos
+        {
+            get { return PlanMostrado != null ? PlanMostrado.Periodos : PeriodosCobro.PorDefecto; }
+        }
+
         public SolicitudCobro(
             long idMiembro,
             long idMembresia,
@@ -1125,10 +1152,10 @@ namespace Gym_System.Core
                 medioPagoNormalizado = MedioPagoCatalogo.NormalizarYValidar(medioPago);
             }
 
-            if (planMostrado != null && monto.HasValue && monto.Value != planMostrado.PrecioPlan)
+            if (planMostrado != null && monto.HasValue && monto.Value != planMostrado.Total)
             {
                 throw new ArgumentException(
-                    "El importe de la solicitud debe coincidir con el precio del plan mostrado en el resumen.",
+                    "El importe de la solicitud debe coincidir con el total mostrado en el resumen (precio del plan × periodos).",
                     nameof(monto));
             }
 
@@ -1160,7 +1187,7 @@ namespace Gym_System.Core
                 resumen.IdMembresia,
                 referenciaOperacion,
                 resumen.FechaPago,
-                resumen.PrecioPlan,
+                resumen.Monto,
                 medioNormalizado,
                 resumen.CrearInstantaneaPlan());
         }
@@ -1190,6 +1217,8 @@ namespace Gym_System.Core
         public DateTime? VigenciaInicioHistorico { get; set; }
         public DateTime? VigenciaFinHistorico { get; set; }
         public string FolioComprobante { get; set; }
+        /// <summary>Periodos cobrados en el pago (migración 014); 1 en los pagos anteriores.</summary>
+        public int Periodos { get; set; } = PeriodosCobro.PorDefecto;
 
         public bool VinculacionDesconocida
         {
@@ -1802,6 +1831,7 @@ namespace Gym_System.Core
     public class Miembro_Conexion : IRepositorioMiembros
     {
         private const string MigracionReferenciasConSesion = "010_referencias_cobro_con_sesion.sql";
+        private const string MigracionPeriodos = "014_periodos_por_pago.sql";
 
         private readonly string connectionString;
 
@@ -2413,7 +2443,7 @@ namespace Gym_System.Core
         /// calculando la nueva vigencia con la misma lógica del servidor (VigenciaCalculador).
         /// Operación de solo lectura (no modifica tablas ni genera pagos).
         /// </summary>
-        public ResumenCobro PrepararResumenCobro(long idMiembro, long idMembresia, DateTime fechaPago)
+        public ResumenCobro PrepararResumenCobro(long idMiembro, long idMembresia, DateTime fechaPago, int periodos = PeriodosCobro.PorDefecto)
         {
             Autorizacion.Exigir(
                 PermisoOperacion.CobrarPlan,
@@ -2429,9 +2459,12 @@ namespace Gym_System.Core
                 throw new ArgumentOutOfRangeException(nameof(idMembresia), "El plan de membresía debe ser un identificador válido mayor a cero.");
             }
 
+            PeriodosCobro.Validar(periodos);
+
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
                 conn.Open();
+                ExigirEsquemaPeriodos(conn, null, periodos);
 
                 DateTime? fechaInicioActual = null;
                 DateTime? fechaFinActual = null;
@@ -2498,12 +2531,13 @@ namespace Gym_System.Core
                 }
 
                 string unidadNormalizada = string.IsNullOrWhiteSpace(unidadDuracion) ? "Meses" : unidadDuracion.Trim();
-                var (nuevaInicio, nuevaFin) = VigenciaCalculador.CalcularVigencia(
+                var (nuevaInicio, nuevaFin) = VigenciaCalculador.CalcularVigenciaPeriodos(
                     fechaInicioActual,
                     fechaFinActual,
                     fechaPago,
                     duracion,
-                    unidadNormalizada);
+                    unidadNormalizada,
+                    periodos);
 
                 return new ResumenCobro(
                     idMiembro,
@@ -2517,7 +2551,8 @@ namespace Gym_System.Core
                     fechaInicioActual,
                     fechaFinActual,
                     nuevaInicio,
-                    nuevaFin);
+                    nuevaFin,
+                    periodos);
             }
         }
 
@@ -2530,6 +2565,7 @@ namespace Gym_System.Core
         /// Si se suministra planMostrado y el plan cambió en el servidor, revierte y lanza PlanModificadoDuranteCobroException.
         /// Ante reintento con la misma referencia de operación (o violación del índice UNIQUE SQL),
         /// devuelve el pago existente sin duplicar el cobro ni volver a extender la vigencia.
+        /// Los periodos que se cobran juntos van en planMostrado; monto es el total (precio × periodos). Un solo pago cubre todos (#60).
         /// </summary>
         public bool RegistrarPago(
             long idMiembro,
@@ -2677,6 +2713,8 @@ namespace Gym_System.Core
                             return ResultadoRegistroPago.CrearRechazado("No se encontró el socio indicado.");
                         }
 
+                        ExigirEsquemaPeriodos(conn, transaccion, solicitud.Periodos);
+
                         string medioPagoFinal = null;
                         if (tieneEsquema005)
                         {
@@ -2760,18 +2798,20 @@ namespace Gym_System.Core
                         string nombreSocioHistorico = string.IsNullOrWhiteSpace(nombreSocio) ? "Socio #" + solicitud.IdMiembro : nombreSocio.Trim();
                         string nombrePlanHistorico = string.IsNullOrWhiteSpace(nombreMembresia) ? "Plan #" + solicitud.IdMembresia : nombreMembresia.Trim();
                         string unidadDuracionHistorico = string.IsNullOrWhiteSpace(unidadDuracion) ? "Meses" : unidadDuracion.Trim();
-                        decimal montoFinal = solicitud.Monto ?? precioMembresia;
+                        int periodos = solicitud.Periodos;
+                        // Con resumen, el importe de la solicitud ya es precio mostrado × periodos y 4b exige que ese precio siga vigente.
+                        decimal montoFinal = solicitud.Monto ?? precioMembresia * periodos;
                         CobroReferencia.ValidarMonto(montoFinal);
                         CobroReferencia.ValidarMonto(precioMembresia);
 
-                        // 4. Calcular vigencia atómicamente dentro de la transacción
-                        var (nuevaFechaInicio, nuevaFechaFin) = VigenciaCalculador.CalcularVigencia(
+                        // 4. Calcular vigencia atómicamente dentro de la transacción (un encadenamiento por periodo)
+                        var (nuevaFechaInicio, nuevaFechaFin) = VigenciaCalculador.CalcularVigenciaPeriodos(
                             fechaInicioActual,
                             fechaFinActual,
                             fechaOperacion,
                             duracion,
-                            unidadDuracionHistorico
-                        );
+                            unidadDuracionHistorico,
+                            periodos);
 
                         // 4b. Si se mostró un resumen previo, comprobar que el plan y la vigencia no hayan cambiado
                         //     en el servidor antes de persistir el cobro. Si cambiaron, revertir y exigir reconfirmación.
@@ -2800,7 +2840,8 @@ namespace Gym_System.Core
                                     fechaInicioActual,
                                     fechaFinActual,
                                     nuevaFechaInicio,
-                                    nuevaFechaFin);
+                                    nuevaFechaFin,
+                                    periodos);
 
                                 transaccion.Rollback();
                                 throw new PlanModificadoDuranteCobroException(
@@ -2822,6 +2863,10 @@ namespace Gym_System.Core
 
                         bool tieneAplicaVigencia = TieneColumnaAplicaVigencia(conn, transaccion);
 
+                        // Un solo periodo usa el mismo INSERT de siempre (valor por defecto 1), también en una base sin la 014.
+                        string columnaPeriodos = periodos > 1 ? ", Periodos" : string.Empty;
+                        string valorPeriodos = periodos > 1 ? ", @Periodos" : string.Empty;
+
                         if (tieneEsquema005)
                         {
                             string insertPago005 = tieneAplicaVigencia
@@ -2830,25 +2875,25 @@ namespace Gym_System.Core
                                     (IdMembresia, IdMiembro, Fecha, Monto, ReferenciaOperacion, NombreSocioHistorico,
                                      NombrePlanHistorico, PrecioPlanHistorico, DuracionPlanHistorico, UnidadDuracionHistorico,
                                      MedioPago, OperadorId, OperadorUsuario, OperadorNombreHistorico,
-                                     VigenciaInicioHistorico, VigenciaFinHistorico, AplicaVigencia)
+                                     VigenciaInicioHistorico, VigenciaFinHistorico, AplicaVigencia" + columnaPeriodos + @")
                                 OUTPUT INSERTED.id, INSERTED.FolioComprobante
                                 VALUES
                                     (@IdMembresia, @IdMiembro, @Fecha, @Monto, @ReferenciaOperacion, @NombreSocioHistorico,
                                      @NombrePlanHistorico, @PrecioPlanHistorico, @DuracionPlanHistorico, @UnidadDuracionHistorico,
                                      @MedioPago, @OperadorId, @OperadorUsuario, @OperadorNombreHistorico,
-                                     @VigenciaInicioHistorico, @VigenciaFinHistorico, 1)"
+                                     @VigenciaInicioHistorico, @VigenciaFinHistorico, 1" + valorPeriodos + ")"
                                 : @"
                                 INSERT INTO dbo.Pagos
                                     (IdMembresia, IdMiembro, Fecha, Monto, ReferenciaOperacion, NombreSocioHistorico,
                                      NombrePlanHistorico, PrecioPlanHistorico, DuracionPlanHistorico, UnidadDuracionHistorico,
                                      MedioPago, OperadorId, OperadorUsuario, OperadorNombreHistorico,
-                                     VigenciaInicioHistorico, VigenciaFinHistorico)
+                                     VigenciaInicioHistorico, VigenciaFinHistorico" + columnaPeriodos + @")
                                 OUTPUT INSERTED.id, INSERTED.FolioComprobante
                                 VALUES
                                     (@IdMembresia, @IdMiembro, @Fecha, @Monto, @ReferenciaOperacion, @NombreSocioHistorico,
                                      @NombrePlanHistorico, @PrecioPlanHistorico, @DuracionPlanHistorico, @UnidadDuracionHistorico,
                                      @MedioPago, @OperadorId, @OperadorUsuario, @OperadorNombreHistorico,
-                                     @VigenciaInicioHistorico, @VigenciaFinHistorico)";
+                                     @VigenciaInicioHistorico, @VigenciaFinHistorico" + valorPeriodos + ")";
 
                             using (SqlCommand cmdPago = new SqlCommand(insertPago005, conn, transaccion))
                             {
@@ -2878,6 +2923,10 @@ namespace Gym_System.Core
                                 cmdPago.Parameters.Add("@OperadorNombreHistorico", SqlDbType.NVarChar, 120).Value = !string.IsNullOrWhiteSpace(operadorNombreFinal) ? (object)operadorNombreFinal : DBNull.Value;
                                 cmdPago.Parameters.Add("@VigenciaInicioHistorico", SqlDbType.DateTime).Value = nuevaFechaInicio;
                                 cmdPago.Parameters.Add("@VigenciaFinHistorico", SqlDbType.DateTime).Value = nuevaFechaFin;
+                                if (periodos > 1)
+                                {
+                                    cmdPago.Parameters.Add("@Periodos", SqlDbType.Int).Value = periodos;
+                                }
 
                                 using (SqlDataReader reader = cmdPago.ExecuteReader())
                                 {
@@ -2974,6 +3023,10 @@ namespace Gym_System.Core
                         string sufijoComprobante = tieneEsquema005
                             ? string.Format(CultureInfo.InvariantCulture, "; MedioPago={0}; Folio={1}", medioPagoFinal, folioComprobante)
                             : string.Empty;
+                        if (periodos > 1)
+                        {
+                            sufijoComprobante += string.Format(CultureInfo.InvariantCulture, "; Periodos={0}; PrecioPorPeriodo={1:0.00}", periodos, precioMembresia);
+                        }
 
                         string detalleCobro = string.Format(
                             CultureInfo.InvariantCulture,
@@ -3024,7 +3077,8 @@ namespace Gym_System.Core
                             OperadorNombreHistorico = tieneEsquema005 ? operadorNombreFinal : null,
                             VigenciaInicioHistorico = tieneEsquema005 ? (DateTime?)nuevaFechaInicio : null,
                             VigenciaFinHistorico = tieneEsquema005 ? (DateTime?)nuevaFechaFin : null,
-                            FolioComprobante = folioComprobante
+                            FolioComprobante = folioComprobante,
+                            Periodos = periodos
                         };
 
                         NotificadorCambioMiembro.Notificar();
@@ -3555,6 +3609,32 @@ namespace Gym_System.Core
             }
         }
 
+        private static bool TieneColumnaPeriodos(SqlConnection conn, SqlTransaction transaccion)
+        {
+            using (SqlCommand cmd = new SqlCommand("SELECT CASE WHEN COL_LENGTH(N'dbo.Pagos', N'Periodos') IS NOT NULL THEN 1 ELSE 0 END;", conn, transaccion))
+            {
+                return Convert.ToInt32(cmd.ExecuteScalar(), CultureInfo.InvariantCulture) == 1;
+            }
+        }
+
+        /// <summary>Columna de lectura de los periodos: antes de la migración 014 todo pago es de un periodo.</summary>
+        private static string ColumnaPeriodos(SqlConnection conn, SqlTransaction transaccion)
+        {
+            return TieneColumnaPeriodos(conn, transaccion) ? "p.Periodos" : "1 AS Periodos";
+        }
+
+        /// <summary>Sin la migración 014 se sigue cobrando un periodo; varios fallan cerrados, sin escribir nada.</summary>
+        private static void ExigirEsquemaPeriodos(SqlConnection conn, SqlTransaction transaccion, int periodos)
+        {
+            if (periodos > 1 && !TieneColumnaPeriodos(conn, transaccion))
+            {
+                throw new EsquemaIncompletoException(
+                    MigracionPeriodos,
+                    "Para cobrar varios periodos juntos falta aplicar database/migrations/" + MigracionPeriodos +
+                    " en la base de datos. No se registró ningún cobro; mientras tanto puedes cobrar un solo periodo.");
+            }
+        }
+
         private static bool TieneColumnaAplicaVigencia(SqlConnection conn, SqlTransaction transaccion)
         {
             const string sql = "SELECT CASE WHEN COL_LENGTH(N'dbo.Pagos', N'AplicaVigencia') IS NOT NULL THEN 1 ELSE 0 END;";
@@ -3689,7 +3769,8 @@ namespace Gym_System.Core
                         p.OperadorNombreHistorico,
                         p.VigenciaInicioHistorico,
                         p.VigenciaFinHistorico,
-                        p.FolioComprobante
+                        p.FolioComprobante,
+                        " + ColumnaPeriodos(conn, null) + @"
                     FROM dbo.Pagos AS p
                     LEFT JOIN dbo.Membresias AS m ON p.IdMembresia = m.id
                     WHERE p.IdMiembro = @IdMiembro
@@ -3754,7 +3835,7 @@ namespace Gym_System.Core
                     return lista;
                 }
 
-                string query = ConstruirSelectComprobante(true)
+                string query = ConstruirSelectComprobante(true, ColumnaPeriodos(conn, null))
                     + " WHERE p.IdMiembro = @IdMiembro AND p.MedioPago IS NOT NULL AND p.FolioComprobante IS NOT NULL ORDER BY p.Fecha DESC, p.id DESC";
 
                 using (SqlCommand cmd = new SqlCommand(query, conn))
@@ -3802,7 +3883,7 @@ namespace Gym_System.Core
                     return null;
                 }
 
-                string query = ConstruirSelectComprobante(true)
+                string query = ConstruirSelectComprobante(true, ColumnaPeriodos(conn, null))
                     + " WHERE p.id = @IdPago AND p.MedioPago IS NOT NULL AND p.FolioComprobante IS NOT NULL";
 
                 ComprobanteInterno comprobante = null;
@@ -3844,7 +3925,7 @@ namespace Gym_System.Core
                     return null;
                 }
 
-                string query = ConstruirSelectComprobante(true)
+                string query = ConstruirSelectComprobante(true, ColumnaPeriodos(conn, null))
                     + " WHERE p.ReferenciaOperacion = @ReferenciaOperacion AND p.MedioPago IS NOT NULL AND p.FolioComprobante IS NOT NULL";
 
                 ComprobanteInterno comprobante = null;
@@ -3890,7 +3971,7 @@ namespace Gym_System.Core
                     return null;
                 }
 
-                string query = ConstruirSelectComprobante(true)
+                string query = ConstruirSelectComprobante(true, ColumnaPeriodos(conn, null))
                     + " WHERE p.FolioComprobante = @Folio AND p.MedioPago IS NOT NULL";
                 ComprobanteInterno comprobante = null;
                 using (SqlCommand cmd = new SqlCommand(query, conn))
@@ -3959,7 +4040,7 @@ namespace Gym_System.Core
             }
         }
 
-        private static string ConstruirSelectComprobante(bool tieneEsquema005)
+        private static string ConstruirSelectComprobante(bool tieneEsquema005, string columnaPeriodos)
         {
             if (tieneEsquema005)
             {
@@ -3981,7 +4062,9 @@ namespace Gym_System.Core
                         p.OperadorNombreHistorico AS OperadorNombre,
                         p.VigenciaInicioHistorico,
                         p.VigenciaFinHistorico,
-                        p.FolioComprobante
+                        p.FolioComprobante,
+                        p.PrecioPlanHistorico,
+                        " + columnaPeriodos + @"
                     FROM dbo.Pagos AS p
                     LEFT JOIN dbo.Miembros AS mi ON p.IdMiembro = mi.id
                     LEFT JOIN dbo.Membresias AS me ON p.IdMembresia = me.id";
@@ -4026,6 +4109,8 @@ namespace Gym_System.Core
             DateTime? vigInicio = null;
             DateTime? vigFin = null;
             string folio = null;
+            decimal? precioPorPeriodo = null;
+            int periodos = PeriodosCobro.PorDefecto;
 
             if (tieneEsquema005)
             {
@@ -4036,6 +4121,8 @@ namespace Gym_System.Core
                 vigInicio = reader.IsDBNull(14) ? (DateTime?)null : reader.GetDateTime(14);
                 vigFin = reader.IsDBNull(15) ? (DateTime?)null : reader.GetDateTime(15);
                 folio = reader.IsDBNull(16) ? null : reader.GetString(16);
+                precioPorPeriodo = reader.IsDBNull(17) ? (decimal?)null : reader.GetDecimal(17);
+                periodos = reader.GetInt32(18);
             }
 
             return new ComprobanteInterno
@@ -4049,9 +4136,11 @@ namespace Gym_System.Core
                 NombrePlan = nombrePlan,
                 DuracionPlan = duracion,
                 UnidadDuracion = unidad,
-                Concepto = ComprobanteInterno.ConstruirConcepto(nombrePlan, duracion, unidad),
+                Concepto = ComprobanteInterno.ConstruirConcepto(nombrePlan, duracion, unidad, periodos),
                 Fecha = fecha,
                 Monto = monto,
+                Periodos = periodos,
+                PrecioPorPeriodo = precioPorPeriodo,
                 MedioPago = medioPago,
                 OperadorId = operadorId,
                 OperadorUsuario = operadorUsuario,
@@ -4130,7 +4219,8 @@ namespace Gym_System.Core
                     p.OperadorNombreHistorico,
                     p.VigenciaInicioHistorico,
                     p.VigenciaFinHistorico,
-                    p.FolioComprobante
+                    p.FolioComprobante,
+                    " + ColumnaPeriodos(conn, transaccion) + @"
                 FROM dbo.Pagos AS p WITH (READCOMMITTEDLOCK)
                 WHERE p.ReferenciaOperacion = @ReferenciaOperacion"
                 : @"
@@ -4192,6 +4282,7 @@ namespace Gym_System.Core
                 pago.VigenciaInicioHistorico = reader.IsDBNull(15) ? (DateTime?)null : reader.GetDateTime(15);
                 pago.VigenciaFinHistorico = reader.IsDBNull(16) ? (DateTime?)null : reader.GetDateTime(16);
                 pago.FolioComprobante = reader.IsDBNull(17) ? null : reader.GetString(17);
+                pago.Periodos = reader.GetInt32(18);
             }
 
             return pago;
@@ -4232,18 +4323,22 @@ namespace Gym_System.Core
                 || string.IsNullOrWhiteSpace(pagoExistente.MedioPago)
                 || string.Equals(pagoExistente.MedioPago, solicitud.MedioPago, StringComparison.OrdinalIgnoreCase);
 
-            if (!socioCoincide || !planCoincide || !montoCoincide || !medioPagoCoincide)
+            // Con un plan de cortesía el importe no distingue el número de periodos: se compara siempre.
+            bool periodosCoinciden = pagoExistente.Periodos == solicitud.Periodos;
+
+            if (!socioCoincide || !planCoincide || !montoCoincide || !medioPagoCoincide || !periodosCoinciden)
             {
                 throw new ConflictoReferenciaOperacionException(
                     solicitud.ReferenciaOperacion,
                     string.Format(
                         CultureInfo.InvariantCulture,
-                        "La referencia de operación '{0}' ya pertenece a otro cobro registrado (PagoId={1}, SocioId={2}, PlanId={3}, Monto={4:0.00}).",
+                        "La referencia de operación '{0}' ya pertenece a otro cobro registrado (PagoId={1}, SocioId={2}, PlanId={3}, Monto={4:0.00}, Periodos={5}).",
                         solicitud.ReferenciaOperacion,
                         pagoExistente.Id,
                         pagoExistente.IdMiembro.HasValue ? pagoExistente.IdMiembro.Value.ToString(CultureInfo.InvariantCulture) : "Desconocido",
                         pagoExistente.IdMembresia,
-                        pagoExistente.Monto));
+                        pagoExistente.Monto,
+                        pagoExistente.Periodos));
             }
         }
 

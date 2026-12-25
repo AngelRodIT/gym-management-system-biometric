@@ -517,7 +517,7 @@ El resultado queda en `estado\registro-puesto-<fechaUTC>.json` con cada comproba
 - SDK DigitalPersona en `app\` (versión y hash frente al manifiesto).
 - **Lector** `USB\VID_05BA&PID_000A`: dispositivo, estado y **driver** (proveedor, versión, fecha y firma), RTE instalado y bibliotecas nativas (`dpfpdd.dll`, `dpfj.dll`) de la bitness requerida. A partir de esos datos se calcula la **compatibilidad lector/arquitectura**.
 - Cadena `GymDbConnection` con la contraseña oculta y paridad con `BiometricApp.exe.config`.
-- Conexión SQL **con la misma cadena que usa la aplicación**, tablas base, migraciones 001..005, 010, 011 y 013, presencia de `rl_GymAppRuntime` y aviso si la cuenta actual es `sysadmin`/`db_owner`.
+- Conexión SQL **con la misma cadena que usa la aplicación**, tablas base, migraciones 001..005, 010, 011, 013 y 014, presencia de `rl_GymAppRuntime` y aviso si la cuenta actual es `sysadmin`/`db_owner`.
 
 Códigos de salida de `Install-Gym.ps1`: `0` correcto, `1` operación fallida o cancelada (falla cerrada), `2` operación completada con errores de diagnóstico. Si obtiene `2`, revise [TROUBLESHOOTING.md](TROUBLESHOOTING.md) (sección 6) antes de operar.
 
@@ -638,3 +638,9 @@ sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/012_im
 ```
 
 Después aplique [database/migrations/013_configuracion_limpieza.sql](../database/migrations/013_configuracion_limpieza.sql): índices por fecha y procedimientos de la pantalla Configuración ([CONFIGURACION.md](CONFIGURACION.md)). No modifica datos.
+
+Para cobrar varios periodos de un plan en un solo pago (#60) aplique [database/migrations/014_periodos_por_pago.sql](../database/migrations/014_periodos_por_pago.sql) ([COMPROBANTES.md](COMPROBANTES.md), secciones 1 y 2). Añade `dbo.Pagos.Periodos`, con 1 en los pagos existentes, y dos restricciones; no cambia importes, folios ni vigencias. Aplíquela sin cobros en curso, porque bloquea `dbo.Pagos` mientras se ejecuta. Un puesto con la aplicación anterior sigue cobrando un periodo:
+
+```powershell
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/014_periodos_por_pago.sql"
+```

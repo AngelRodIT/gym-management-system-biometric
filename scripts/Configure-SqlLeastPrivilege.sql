@@ -23,6 +23,7 @@
    vía dbo.usp_SesionOperador_VerificarVigente y bloquean la sesión hasta el COMMIT; retirar el INSERT directo
    de rl_GymAppRuntime mediante procedimiento almacenado queda pendiente como evolución aparte).
  - dbo.Pagos (incluye medio de pago y comprobante interno de migración 005) es append-only: SELECT/INSERT y DENY UPDATE, DELETE.
+   El permiso es por tabla: cubre también la columna Periodos de la migración 014, sin permisos nuevos.
    (Deuda documentada #47: los cobros en Core revalidan la sesión en la misma transacción vía
    dbo.usp_SesionOperador_VerificarVigente y mantienen el bloqueo hasta el COMMIT; sustituir el INSERT directo
    de rl_GymAppRuntime por un procedimiento de cobro con token queda documentado como deuda aparte).

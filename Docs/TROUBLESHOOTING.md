@@ -303,7 +303,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Install-Gym.ps1 -Dia
 | `El paquete es anterior a la base` | La base ya tiene migraciones más recientes que las del paquete. Instale un paquete igual o más reciente, o use `-Rollback`. No se cambió nada. |
 | `Otro puesto está instalando, actualizando o revirtiendo la base` | Hay otra operación del instalador en curso sobre la misma base. Espere a que termine y vuelva a intentarlo. No se cambió nada. |
 | Error SQL `50110` | Un paquete o script anterior intentó reinstalar los procedimientos de cobro sin sesión y la base lo rechazó. Use un paquete igual o más reciente. |
-| `Migraciones detectadas` | La base no tiene 001..005, la 010 (sin ella no se puede cobrar ni anular) o la 011 (sin ella no se pueden registrar huellas). Reinstale con el paquete o aplique `database/migrations` en orden. |
+| `Migraciones detectadas` | La base no tiene 001..005, la 010 (sin ella no se puede cobrar ni anular), la 011 (sin ella no se pueden registrar huellas), la 013 (Configuración y limpieza) o la 014 (sin ella solo se puede cobrar un periodo por pago). Reinstale con el paquete o aplique `database/migrations` en orden. |
 | `Aviso de cambios de huella entre puestos` | El trigger `TR_Miembros_VersionHuellas` falta o está deshabilitado y otros puestos seguirían aceptando huellas retiradas. Reaplique `database/migrations/011_version_huellas.sql` y reinicie la aplicación en todos los puestos. |
 | `Privilegios de la cuenta que ejecuta el diagnóstico` en `AVISO` | Es lo esperado al instalar como DBA. La recepción **nunca** debe operar con esa cuenta. |
 

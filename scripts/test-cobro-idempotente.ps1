@@ -237,14 +237,15 @@ try {
     $tactilCsText = Get-Content -LiteralPath (Join-Path $RepoRoot "Sistema_Gimnasio\PagoButWindow.Tactil.cs") -Raw -Encoding UTF8
     $pagoButXamlText = Get-Content -LiteralPath (Join-Path $RepoRoot "Sistema_Gimnasio\PagoButWindow.xaml") -Raw -Encoding UTF8
     Assert-Check "Cobro táctil: Exacto usa el importe exacto, hay tecla de punto decimal y el efectivo se lee como decimal" (
-        ($tactilCsText -match 'GuardarRecibido\s*\(\s*plan\.Precio\s*\)') -and
+        ($tactilCsText -match 'GuardarRecibido\s*\(\s*TotalSeleccionado\s*\(\s*plan\s*\)\s*\)') -and
+        ($tactilCsText -match 'plan\.Precio\s*\*\s*PeriodosSeleccionados') -and
         (-not ($tactilCsText -match 'Math\.Ceiling')) -and
         ($tactilCsText -match 'NumberStyles\.AllowDecimalPoint') -and
         ($tactilCsText -match 'AplicarTecla') -and
         ($pagoButXamlText -match 'Tag="\."') -and
         ($tactilCsText -match 'TextoRecibidoTecleado\s*\(\s*recibido\s*\)') -and
         ($tactilCsText -match 'QuitarUltimaTecla')
-    ) "Un plan de 349.50 se cobra exacto, sin subir a 350"
+    ) "Un plan de 349.50 se cobra exacto por el número de periodos, sin subir a 350"
 
     Assert-Check "PagoButWindow reutiliza referencia pendiente de app, consulta VerificarPagoPendiente y permite descarte explícito" (
         ($pagoButText -match 'ControlReintentoCobro') -and

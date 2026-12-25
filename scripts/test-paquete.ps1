@@ -902,7 +902,7 @@ try {
             (@($b | Where-Object { $_ -gt 127 }).Count -gt 0) -and -not ($b[0] -eq 0xEF -and $b[1] -eq 0xBB -and $b[2] -eq 0xBF)
         } | ForEach-Object { $_.Name })
         Assert-Check "Los .sql de esquema, migraciones y privilegios con acentos llevan BOM UTF-8 (sqlcmd.exe los lee bien) (#69)" ($sqlSinBom.Count -eq 0) "sin BOM: [$($sqlSinBom -join ', ')]"
-        Assert-Check "Paquete incluye esquema inicial y migraciones 001..013 en orden" (
+        Assert-Check "Paquete incluye esquema inicial y migraciones 001..014 en orden" (
             (Test-Path -LiteralPath (Join-Path $extractV1 "database\SistemaGimnasio.sql")) -and
             ($repoMigrations -contains "004_asistencia.sql") -and
             ($repoMigrations -contains "005_comprobantes.sql") -and
@@ -910,6 +910,7 @@ try {
             ($repoMigrations -contains "011_version_huellas.sql") -and
             ($repoMigrations -contains "012_importes_no_negativos.sql") -and
             ($repoMigrations -contains "013_configuracion_limpieza.sql") -and
+            ($repoMigrations -contains "014_periodos_por_pago.sql") -and
             ((@($manifestV1.migraciones) -join ",") -eq ($repoMigrations -join ","))
         ) (@($manifestV1.migraciones) -join ", ")
         $forbidden = @(Get-ChildItem -LiteralPath $extractV1 -Recurse -File -Force | Where-Object { $_.Extension -in @(".pdb", ".bak", ".mdf", ".ldf", ".user") })
@@ -1169,6 +1170,9 @@ INSERT INTO dbo.Pagos (IdMembresia, IdMiembro, Fecha, Monto, MedioPago, Operador
 VALUES (1, 1, '2026-01-05', 350.00, N'Efectivo', @OpId, N'ensayo_op', N'Operador Sintético');
 SELECT FolioComprobante FROM dbo.Pagos WHERE id = SCOPE_IDENTITY();
 "@)
+            # 014: los pagos de la base inicial y el que se acaba de insertar sin la columna (como una aplicación anterior) son de un periodo.
+            $periodos014 = [string](Invoke-SqlScalar $testInstance $histDb "SELECT CONCAT(COUNT(*), N'|', MIN(Periodos), N'|', MAX(Periodos)) FROM dbo.Pagos;")
+            Assert-Check "Migración 014: los pagos anteriores y los de una aplicación que no conoce la columna quedan con un periodo (#60)" ($periodos014 -eq "3|1|1") "pagos|mín|máx = $periodos014"
             $legacyNullFolios = [int](Invoke-SqlScalar $testInstance $histDb "SELECT COUNT(*) FROM dbo.Pagos WHERE id <= 2 AND FolioComprobante IS NULL;")
             Assert-Check "Migración 005 activa: rechaza pago nuevo sin MedioPago/OperadorId y genera FolioComprobante en pago válido (legados conservados)" (
                 $pago005Rejected -and ($folio005 -match '^COMP-\d{6}$') -and ($legacyNullFolios -eq 2)
@@ -1349,6 +1353,7 @@ SELECT CASE WHEN COL_LENGTH(N'dbo.Membresias', N'activa') IS NOT NULL AND OBJECT
  AND NOT EXISTS (SELECT 1 FROM sys.parameters WHERE name = N'@OperadorId' AND object_id IN (OBJECT_ID(N'dbo.usp_ReferenciaCobro_Emitir'), OBJECT_ID(N'dbo.usp_ReferenciaCobro_Anular')))
  AND OBJECT_ID(N'dbo.VersionHuellas', N'U') IS NOT NULL AND OBJECT_ID(N'dbo.TR_Miembros_VersionHuellas', N'TR') IS NOT NULL
  AND (SELECT COUNT(*) FROM sys.check_constraints WHERE is_disabled = 0 AND name IN (N'CK_Membresias_Precio_NoNegativo', N'CK_Pagos_Monto_NoNegativo', N'CK_Pagos_PrecioPlanHistorico_NoNegativo', N'CK_Visitas_Precio_NoNegativo')) = 4
+ AND COL_LENGTH(N'dbo.Pagos', N'Periodos') IS NOT NULL AND (SELECT COUNT(*) FROM sys.check_constraints WHERE is_disabled = 0 AND is_not_trusted = 0 AND name IN (N'CK_Pagos_Periodos_Rango', N'CK_Pagos_Periodos_Coherente')) = 2
  AND DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime') IS NOT NULL AND IS_ROLEMEMBER(N'rl_GymAppRuntime', N'$runtimeLogin') = 1
  AND ISNULL(IS_ROLEMEMBER(N'db_datawriter', N'$runtimeLogin'), 0) = 0 AND ISNULL(IS_ROLEMEMBER(N'db_owner', N'$runtimeLogin'), 0) = 0 THEN 1 ELSE 0 END;
 "@)
@@ -1356,7 +1361,7 @@ SELECT CASE WHEN COL_LENGTH(N'dbo.Membresias', N'activa') IS NOT NULL AND OBJECT
             $modulosMal = Get-SqlRows $testInstance $dbName "SELECT OBJECT_NAME(object_id) FROM sys.sql_modules WHERE CHARINDEX(NCHAR(195) COLLATE Latin1_General_100_BIN2, definition) > 0 OR CHARINDEX(NCHAR(9500) COLLATE Latin1_General_100_BIN2, definition) > 0 OR CHARINDEX(NCHAR(65533) COLLATE Latin1_General_100_BIN2, definition) > 0;"
             $modulosAcento = [int](Invoke-SqlScalar $testInstance $dbName "SELECT COUNT(*) FROM sys.sql_modules WHERE CHARINDEX(N'sesi' + NCHAR(243) + N'n' COLLATE Latin1_General_100_BIN2, definition) > 0;")
             Assert-Check "Los procedimientos instalados conservan los acentos de sus mensajes (#69)" (($modulosMal.Count -eq 0) -and ($modulosAcento -ge 5)) "con texto corrupto: [$($modulosMal -join ', ')]; con 'sesión' correcto: $modulosAcento"
-            Assert-Check "Base creada, migrada (001..012, referencias de cobro con sesión, versión de huellas e importes no negativos) y con rl_GymAppRuntime para la cuenta de operación" ($dbChecks -eq 1) "Login $runtimeLogin solo en rl_GymAppRuntime"
+            Assert-Check "Base creada, migrada (001..014, referencias de cobro con sesión, versión de huellas, importes no negativos y periodos por pago) y con rl_GymAppRuntime para la cuenta de operación" ($dbChecks -eq 1) "Login $runtimeLogin solo en rl_GymAppRuntime"
 
             $r = Invoke-ChildScript $installScript ($baseArgs + @("-PackagePath", $zipV1, "-BackupDirectory", $backupDir))
             Assert-Check "Misma versión sin -Force: no hace cambios" (($r.ExitCode -eq 0) -and ($r.Output -match 'ya est. activa')) "código $($r.ExitCode)"

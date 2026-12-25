@@ -104,7 +104,16 @@ namespace Sistema_Gimnasio
             AgregarCampo(campos, "Concepto:", comprobante.Concepto);
             AgregarCampo(campos, "Vigencia:", comprobante.VigenciaVisible);
             AgregarCampo(campos, "Medio de pago:", comprobante.MedioPagoVisible, resaltarValor: true);
-            AgregarCampo(campos, "Monto:", comprobante.Monto.ToString("C", CultureInfo.CurrentCulture), resaltarValor: true);
+            if (comprobante.Periodos > 1)
+            {
+                AgregarCampo(campos, "Periodos pagados:", comprobante.Periodos.ToString(CultureInfo.CurrentCulture));
+                if (comprobante.PrecioPorPeriodo.HasValue)
+                {
+                    AgregarCampo(campos, "Precio por periodo:", comprobante.PrecioPorPeriodo.Value.ToString("C", CultureInfo.CurrentCulture));
+                }
+            }
+
+            AgregarCampo(campos, comprobante.Periodos > 1 ? "Total:" : "Monto:", comprobante.Monto.ToString("C", CultureInfo.CurrentCulture), resaltarValor: true);
             AgregarCampo(campos, "Operador:", comprobante.OperadorVisible);
             AgregarCampo(
                 campos,
