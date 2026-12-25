@@ -506,7 +506,7 @@ public static class Prueba
 
         Exception ex = Error(() => miembros.EliminarUsuario(vigente));
         Comprobar("Eliminar: con un cobro pendiente no borra ni audita la baja, y explica cómo resolverlo", Rechazo(ex) == ImpedimentoLimpieza.CobroPendiente && Existe(vigente) && Bajas(vigente) == 0 &&
-            ex.Message.Contains("sin resolver") && ex.Message.Contains("Anular cobro pendiente") && ex.Message.Contains("no aparecen o están deshabilitados") && ex.Message.Contains("30 días"), ex == null ? "sin error" : ex.Message);
+            ex.Message.Contains("sin resolver") && ex.Message.Contains("Anular cobro pendiente") && ex.Message.Contains("espera a que termine") && ex.Message.Contains("no aparecen o siguen deshabilitados") && ex.Message.Contains("30 días"), ex == null ? "sin error" : ex.Message);
 
         miembros.AnularReferenciaPendiente(vigente, referencia, "Prueba de baja");
         miembros.AnularReferenciaPendiente(anulado, refAnulada, "Prueba de baja");
@@ -576,6 +576,35 @@ public static class Prueba
             }
         }
         finally { FijarLecturaVersionada(false); }
+        ProbarExcepcionDuranteLaRevision();
+    }
+
+    // La limpieza se detiene mientras revisa a los elegidos, antes de borrar: recepción sigue registrando excepciones.
+    private static void ProbarExcepcionDuranteLaRevision()
+    {
+        long borrado = Vencido("Limpieza sin novedad"), conservado = Vencido("Entra durante la limpieza");
+        using (var otro = new SqlConnection(_cs))
+        {
+            otro.Open();
+            SqlTransaction tx = null;
+            int spid;
+            using (var k = new SqlCommand("SELECT @@SPID", otro)) spid = Convert.ToInt32(k.ExecuteScalar());
+            Task<ResultadoLimpieza> tarea = Task.Run(() => Con<LimpiezaSocios>(3, () =>
+            {
+                tx = otro.BeginTransaction();
+                using (var k = new SqlCommand("SELECT COUNT(*) FROM dbo.ReferenciasCobroEmitidas WITH (TABLOCKX, HOLDLOCK)", otro, tx)) k.ExecuteScalar();
+            }).Ejecutar(new[] { borrado, conservado }, 3));
+            bool detenida = EsperarBloqueadoPor(spid);
+            string insertar = "SET LOCK_TIMEOUT 500; INSERT INTO dbo.ExcepcionesAcceso (miembroId, socioReferencia, decision, motivo, operadorId, operadorUsuario) " +
+                "SELECT m.id, m.nombre, N'PERMITIDO', N'Durante la limpieza', o.id, o.usuario FROM dbo.Miembros m CROSS JOIN dbo.Operadores o WHERE o.usuario = N'recep' AND m.id = ";
+            Exception ajena = Error(() => Sql<int>(insertar + "(SELECT MIN(id) FROM dbo.Miembros WHERE nombre = N'Activo'); SELECT 1"));
+            Exception propia = Error(() => Sql<int>(insertar + conservado + "; SELECT 1"));
+            tx.Rollback();
+            ResultadoLimpieza r = tarea.Result;
+            Comprobar("Limpieza: mientras revisa no detiene a recepción, y conserva a quien recibe una excepción sin dejar auditada su baja", detenida && ajena == null && propia == null &&
+                r.Borrados == 1 && r.Cambiados == 1 && !Existe(borrado) && Existe(conservado) && Bajas(borrado) == 1 && Bajas(conservado) == 0,
+                "detenida=" + detenida + ", excepciones=" + ((ajena ?? propia) == null ? "registradas" : (ajena ?? propia).Message) + ", borrados=" + r.Borrados + ", cambiados=" + r.Cambiados);
+        }
     }
 
     private static void FijarLecturaVersionada(bool activa)
@@ -987,7 +1016,7 @@ INSERT INTO dbo.Asistencias (IdMiembro, Origen, NombreSocioHistorico) SELECT id,
         $partes = $linea -split "`t", 3
         if ($partes.Count -eq 3) { Assert-Check $partes[1] ($partes[0] -eq "PASS") $partes[2] }
     }
-    Assert-Check "Se ejecutaron todas las comprobaciones" ($passedChecks + $failedChecks -ge 81) "$($passedChecks + $failedChecks)"
+    Assert-Check "Se ejecutaron todas las comprobaciones" ($passedChecks + $failedChecks -ge 82) "$($passedChecks + $failedChecks)"
 } catch {
     Assert-Check "Prueba de configuración" $false $_.Exception.Message
 } finally {

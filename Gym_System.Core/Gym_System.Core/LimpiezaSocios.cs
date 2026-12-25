@@ -35,7 +35,7 @@ namespace Gym_System.Core
             {
                 return "No se eliminó al socio: tiene un cobro iniciado y sin resolver, que ya no podría completarse.\n\n" +
                     "En el puesto donde se inició, abre la ventana de cobro del socio y usa «Verificar estado del cobro» o «Anular cobro pendiente». " +
-                    "Si esos botones no aparecen o están deshabilitados, ese puesto ya no recuerda el cobro y hay que esperar: deja de impedirlo " + LimpiezaSocios.DiasCobroPendiente.ToString(CultureInfo.InvariantCulture) +
+                    "Si el puesto está verificando el cobro, espera a que termine. Si los botones no aparecen o siguen deshabilitados, ya no lo recuerda: deja de impedirlo " + LimpiezaSocios.DiasCobroPendiente.ToString(CultureInfo.InvariantCulture) +
                     " días después de iniciarse.";
             }
 
@@ -97,10 +97,11 @@ namespace Gym_System.Core
             (EXISTS (SELECT 1 FROM dbo.Pagos p WHERE p.IdMiembro = m.id AND NULLIF(LTRIM(RTRIM(p.NombreSocioHistorico)), N'') IS NULL)
              OR EXISTS (SELECT 1 FROM dbo.ExcepcionesAcceso x WHERE x.miembroId = m.id AND NULLIF(LTRIM(RTRIM(x.socioReferencia)), N'') IS NULL))";
 
-        // Se ejecuta con los socios ya bloqueados y antes de comprobar SinNombreGuardado. El UPDLOCK del socio no detiene la clave foránea
-        // de una excepción nueva, y una versión anterior de la aplicación puede registrarla sin nombre entre la comprobación y el borrado.
-        // Se bloquea la tabla y no la fila del socio con XLOCK: la excepción ya insertada esperaría al socio y el borrado, que recorre la
-        // tabla para quitar el vínculo, esperaría a la excepción (interbloqueo). Así quien registra espera antes de escribir nada.
+        // Se ejecuta con los socios ya bloqueados y lo más tarde posible: detiene a recepción hasta el COMMIT.
+        // El UPDLOCK del socio no detiene la clave foránea de una excepción nueva, y una versión anterior de la aplicación puede registrarla
+        // sin nombre entre la comprobación y el borrado. Se bloquea la tabla y no la fila del socio con XLOCK: la excepción ya insertada
+        // esperaría al socio y el borrado, que recorre la tabla para quitar el vínculo, esperaría a la excepción (interbloqueo). Así quien
+        // registra espera antes de escribir nada.
         private const string BloquearExcepciones = @"
                 DECLARE @Excepcion BIGINT;
                 SELECT TOP (1) @Excepcion = id FROM dbo.ExcepcionesAcceso WITH (TABLOCKX, HOLDLOCK);";
@@ -274,51 +275,84 @@ namespace Gym_System.Core
             }
 
             ResultadoLimpieza resultado = new ResultadoLimpieza { ArchivoRespaldo = Respaldar(operador, permiso, generacionSesion) };
-            List<long> borrados = new List<long>();
+            List<long> borrados;
 
+            // Primero sin detener a recepción. Si entretanto llega una excepción de alguno de los elegidos, se revierte y se repite una vez
+            // con el registro de excepciones bloqueado desde el principio.
             using (SqlConnection conn = Abrir())
+            {
+                borrados = Borrar(conn, ids, antes, ultimoEvento, mesesConfirmados, operador, generacionSesion, resultado, excepcionesBloqueadas: false)
+                    ?? Borrar(conn, ids, antes, ultimoEvento, mesesConfirmados, operador, generacionSesion, resultado, excepcionesBloqueadas: true);
+            }
+
+            resultado.Borrados = borrados.Count;
+            resultado.Omitidos = ids.Length - borrados.Count;
+            if (borrados.Count > 0)
+            {
+                NotificadorCambioMiembro.Notificar();
+            }
+
+            return resultado;
+        }
+
+        /// <summary>
+        /// Comprueba, audita y borra en una transacción. Lo lento (versiones y auditoría de cada socio) va antes de bloquear el registro de
+        /// excepciones, que detiene a recepción: solo quedan dentro del bloqueo el recuento final, el DELETE y el COMMIT.
+        /// </summary>
+        /// <returns>Los borrados; null, sin haber cambiado nada, si llegó una excepción de algún elegido antes de bloquear el registro.</returns>
+        private static List<long> Borrar(
+            SqlConnection conn,
+            long[] ids,
+            Dictionary<long, string> antes,
+            long ultimoEvento,
+            int mesesConfirmados,
+            OperadorAutenticado operador,
+            long generacionSesion,
+            ResultadoLimpieza resultado,
+            bool excepcionesBloqueadas)
+        {
+            const PermisoOperacion permiso = PermisoOperacion.EliminarSocio;
+            List<long> porBorrar = new List<long>();
             using (SqlTransaction transaccion = conn.BeginTransaction())
             {
                 Action revertirSeguro = () => { try { transaccion.Rollback(); } catch { } };
                 try
                 {
-                    // Orden de bloqueo: sesión -> plazo -> socios, el mismo que siguen el cambio de plazo y los cobros.
+                    // Orden de bloqueo: sesión -> plazo -> socios -> excepciones, el mismo que siguen el cambio de plazo, los cobros y «Eliminar».
                     Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, permiso, revertirSeguro);
                     Autorizacion.VerificarSesionServidorEnTransaccion(
                         conn, transaccion, operador, permiso, generacionSesion, renovarEnServidor: true, alRevertirAntesDeCerrar: revertirSeguro);
                     ExigirPlazoConfirmado(conn, transaccion, mesesConfirmados);
 
+                    // Las excepciones solo se añaden: si al final hay las mismas que antes de leer las versiones, no llegó ninguna.
+                    int excepciones = ContarExcepciones(conn, transaccion, ids, bloquear: false);
+
                     // Espera a cualquier cobro o edición en curso y deja bloqueados a los elegidos hasta el final.
-                    Dictionary<long, string> ahora = LeerVersiones(conn, transaccion, ids, ultimoEvento);
+                    Dictionary<long, string> ahora = LeerVersiones(conn, transaccion, ids, ultimoEvento, excepcionesBloqueadas);
                     long[] iguales = ids.Where(id => ahora.ContainsKey(id) && antes.ContainsKey(id) && ahora[id] == antes[id]).ToArray();
                     resultado.Cambiados = ahora.Count - iguales.Length;
 
                     // La regla se vuelve a comprobar aquí, ya con los socios bloqueados: quien haya renovado no se borra.
-                    string borrar = Corte + Elegidos + @"
-                        DECLARE @Borrados TABLE (id BIGINT NOT NULL PRIMARY KEY);
-                        SELECT COUNT(*) FROM dbo.Miembros m JOIN @Elegidos e ON e.id = m.id
-                        WHERE m.fechaFin < @Corte AND NOT " + SinNombreGuardado + " AND " + CobroPendiente + @";
-                        DELETE m
-                        OUTPUT deleted.id INTO @Borrados (id)
-                        FROM dbo.Miembros m JOIN @Elegidos e ON e.id = m.id
-                        WHERE m.fechaFin < @Corte AND NOT " + SinNombreGuardado + " AND NOT " + CobroPendiente + @";
-                        SELECT id FROM @Borrados ORDER BY id;";
-                    using (SqlCommand cmd = new SqlCommand(borrar, conn, transaccion))
+                    string elegir = Corte + Elegidos + @"
+                        SELECT m.id, " + Impedimento + @" FROM dbo.Miembros m JOIN @Elegidos e ON e.id = m.id
+                        WHERE m.fechaFin < @Corte
+                        ORDER BY m.id;";
+                    resultado.ConCobroPendiente = 0;
+                    using (SqlCommand cmd = new SqlCommand(elegir, conn, transaccion))
                     {
                         AgregarIds(cmd, iguales);
                         using (SqlDataReader reader = cmd.ExecuteReader())
                         {
-                            reader.Read();
-                            resultado.ConCobroPendiente = reader.GetInt32(0);
-                            reader.NextResult();
                             while (reader.Read())
                             {
-                                borrados.Add(reader.GetInt64(0));
+                                ImpedimentoLimpieza impedimento = (ImpedimentoLimpieza)reader.GetInt32(1);
+                                if (impedimento == ImpedimentoLimpieza.Ninguno) porBorrar.Add(reader.GetInt64(0));
+                                else if (impedimento == ImpedimentoLimpieza.CobroPendiente) resultado.ConCobroPendiente++;
                             }
                         }
                     }
 
-                    foreach (long id in borrados)
+                    foreach (long id in porBorrar)
                     {
                         Auditoria.RegistrarEnTransaccion(conn, transaccion, Auditoria.ConstruirEvento(
                             CategoriaAuditoria.Socio,
@@ -338,11 +372,30 @@ namespace Gym_System.Core
                             CultureInfo.InvariantCulture,
                             "Elegidos={0}; Borrados={1}; Cambiados={2}; CobroPendiente={3}; Respaldo={4}",
                             ids.Length,
-                            borrados.Count,
+                            porBorrar.Count,
                             resultado.Cambiados,
                             resultado.ConCobroPendiente,
                             System.IO.Path.GetFileName(resultado.ArchivoRespaldo)),
                         operadorExplicito: operador));
+
+                    if (porBorrar.Count > 0)
+                    {
+                        if (ContarExcepciones(conn, transaccion, ids, bloquear: true) != excepciones && !excepcionesBloqueadas)
+                        {
+                            transaccion.Rollback();
+                            return null;
+                        }
+
+                        using (SqlCommand cmd = new SqlCommand(
+                            Elegidos + " DELETE m FROM dbo.Miembros m JOIN @Elegidos e ON e.id = m.id; SELECT @@ROWCOUNT;", conn, transaccion))
+                        {
+                            AgregarIds(cmd, porBorrar);
+                            if (Convert.ToInt32(cmd.ExecuteScalar(), CultureInfo.InvariantCulture) != porBorrar.Count)
+                            {
+                                throw new InvalidOperationException("No se pudo borrar a todos los socios comprobados. No se borró a nadie.");
+                            }
+                        }
+                    }
 
                     Autorizacion.ConfirmarConSesionContinuaVigente(
                         operador, generacionSesion, permiso, () => transaccion.Commit(), revertirSeguro);
@@ -354,14 +407,17 @@ namespace Gym_System.Core
                 }
             }
 
-            resultado.Borrados = borrados.Count;
-            resultado.Omitidos = ids.Length - borrados.Count;
-            if (borrados.Count > 0)
-            {
-                NotificadorCambioMiembro.Notificar();
-            }
+            return porBorrar;
+        }
 
-            return resultado;
+        private static int ContarExcepciones(SqlConnection conn, SqlTransaction transaccion, long[] ids, bool bloquear)
+        {
+            using (SqlCommand cmd = new SqlCommand(
+                (bloquear ? BloquearExcepciones : string.Empty) + Elegidos + " SELECT COUNT(*) FROM dbo.ExcepcionesAcceso x JOIN @Elegidos e ON e.id = x.miembroId;", conn, transaccion))
+            {
+                AgregarIds(cmd, ids);
+                return Convert.ToInt32(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+            }
         }
 
         /// <summary>
@@ -407,15 +463,16 @@ namespace Gym_System.Core
         /// Versión de cada socio: resumen SHA-256 de su fila (huella incluida) y de sus pagos, entradas y excepciones, y último evento de
         /// auditoría suyo posterior a <paramref name="desdeEvento"/>. La aplicación audita cada edición y cada huella en la misma
         /// transacción: un dato que cambió y volvió a su valor original se detecta por el evento.
-        /// En una transacción los deja además bloqueados con el mismo UPDLOCK que toman los cobros, junto con el registro de excepciones.
+        /// En una transacción los deja además bloqueados con el mismo UPDLOCK que toman los cobros.
         /// </summary>
-        private static Dictionary<long, string> LeerVersiones(SqlConnection conn, SqlTransaction transaccion, long[] ids, long desdeEvento)
+        private static Dictionary<long, string> LeerVersiones(
+            SqlConnection conn, SqlTransaction transaccion, long[] ids, long desdeEvento, bool bloquearExcepciones = false)
         {
             // Dos consultas: con READ_COMMITTED_SNAPSHOT, la segunda ya ve lo que confirmó quien tenía bloqueado al socio.
             string query = Elegidos + @"
                 SELECT m.id, HASHBYTES('SHA2_256', (SELECT m.* FOR XML RAW))
                 FROM @Elegidos e JOIN dbo.Miembros m" + (transaccion == null ? string.Empty : " WITH (UPDLOCK, ROWLOCK)") + @" ON m.id = e.id
-                ORDER BY m.id;" + (transaccion == null ? string.Empty : BloquearExcepciones) + @"
+                ORDER BY m.id;" + (bloquearExcepciones ? BloquearExcepciones : string.Empty) + @"
                 SELECT e.id, CONCAT(
                     CONVERT(VARCHAR(64), HASHBYTES('SHA2_256', (SELECT p.* FROM dbo.Pagos p WHERE p.IdMiembro = e.id ORDER BY p.id FOR XML RAW)), 2), N'|',
                     CONVERT(VARCHAR(64), HASHBYTES('SHA2_256', (SELECT a.* FROM dbo.Asistencias a WHERE a.IdMiembro = e.id ORDER BY a.id FOR XML RAW)), 2), N'|',
@@ -446,7 +503,7 @@ namespace Gym_System.Core
             return versiones;
         }
 
-        private static void AgregarIds(SqlCommand cmd, long[] ids)
+        private static void AgregarIds(SqlCommand cmd, IEnumerable<long> ids)
         {
             cmd.Parameters.Add("@Ids", SqlDbType.Xml).Value =
                 string.Concat(ids.Select(id => "<i>" + id.ToString(CultureInfo.InvariantCulture) + "</i>"));
