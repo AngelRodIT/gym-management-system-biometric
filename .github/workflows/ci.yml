@@ -191,10 +191,20 @@ jobs:
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-phase4.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Ejecutar pruebas automatizadas de socios (Issue #4)
+      - name: Ejecutar pruebas automatizadas de socios (Issue #4 + SQL LocalDB)
         id: test_socios
         run: |
-          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-socios.ps1
+          $sqllocaldb = Get-Command sqllocaldb.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1
+          if ($null -eq $sqllocaldb) {
+            $sqllocaldb = Get-ChildItem -Path "C:\Program Files\Microsoft SQL Server\*\Tools\Binn\SqlLocalDB.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -ExpandProperty FullName -First 1
+          }
+          if ($null -eq $sqllocaldb) { Write-Error "SqlLocalDB.exe no encontrado en windows-latest; no se pudo ejecutar la fase SQL en vivo de socios."; exit 1 }
+          & $sqllocaldb start MSSQLLocalDB
+          if ($LASTEXITCODE -ne 0) {
+            & $sqllocaldb create MSSQLLocalDB -s
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-socios.ps1 -SqlServerInstance "(localdb)\MSSQLLocalDB" -RequireSql
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Ejecutar pruebas del simulador de carga inicial (Issue #18)
