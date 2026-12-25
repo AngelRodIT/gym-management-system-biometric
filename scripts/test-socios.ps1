@@ -210,6 +210,7 @@ if (-not $cscExe) {
     $harnessCode = @'
 using System;
 using System.Collections.Generic;
+using System.Data.SqlClient;
 using System.IO;
 using Gym_System.Core;
 
@@ -790,6 +791,60 @@ namespace Gym_System.Tests
             }
         }
     }
+
+    /// <summary>
+    /// Sesión de operador para la sección SQL (#93): cuenta de recepción sintética y token emitido por el servidor
+    /// (dbo.usp_SesionOperador_Abrir). Al liberarla cierra la sesión en el servidor y restaura el estado estático de Core.
+    /// </summary>
+    public sealed class SociosSesionSql : IDisposable
+    {
+        private const string Usuario = "recep.socios93";
+        private const string Nombre = "Recepcion Socios 93";
+        private const string Hash = "HASH_SOCIOS93";
+
+        private readonly Operadores_conexion _operadores;
+        private readonly byte[] _token;
+        private readonly Func<byte[], bool> _renovadorPrevio;
+        private readonly IDisposable _contexto;
+
+        public long OperadorId { get; private set; }
+
+        public SociosSesionSql(string connectionString)
+        {
+            using (SqlConnection conn = new SqlConnection(connectionString))
+            using (SqlCommand cmd = new SqlCommand(
+                "INSERT INTO dbo.Operadores (usuario, nombreCompleto, rol, claveHash, claveSal) " +
+                "VALUES (@usuario, @nombre, N'recepcion', @hash, N'SAL_SOCIOS93'); SELECT CAST(SCOPE_IDENTITY() AS BIGINT);", conn))
+            {
+                cmd.Parameters.AddWithValue("@usuario", Usuario);
+                cmd.Parameters.AddWithValue("@nombre", Nombre);
+                cmd.Parameters.AddWithValue("@hash", Hash);
+                conn.Open();
+                OperadorId = Convert.ToInt64(cmd.ExecuteScalar());
+            }
+
+            _operadores = new Operadores_conexion(connectionString);
+            _token = _operadores.AbrirSesionServidor(Usuario, Hash);
+            if (_token == null || _token.Length != 32)
+            {
+                throw new InvalidOperationException("No se abrió la sesión de operador en el servidor.");
+            }
+
+            _renovadorPrevio = SesionOperador.RenovadorSesionServidor;
+            SesionOperador.RenovadorSesionServidor = t => _operadores.RenovarSesionServidor(t);
+            Autorizacion.ConfigurarValidadorOperador(id => _operadores.ObtenerPorId(id));
+            _contexto = SesionOperador.UsarContextoTemporal(
+                new OperadorAutenticado(OperadorId, Usuario, Nombre, RolOperador.Recepcion, DateTime.UtcNow, false, (byte[])_token.Clone()));
+        }
+
+        public void Dispose()
+        {
+            _contexto.Dispose();
+            Autorizacion.RestablecerValidadorPorDefecto();
+            SesionOperador.RenovadorSesionServidor = _renovadorPrevio;
+            _operadores.CerrarSesionServidor(_token);
+        }
+    }
 }
 '@
 
@@ -881,24 +936,18 @@ if ([string]::IsNullOrWhiteSpace($SqlServerInstance)) {
             $setupConn = New-Object System.Data.SqlClient.SqlConnection($testConnBuilder.ConnectionString)
             $setupConn.Open()
             try {
-                $cmdTable = $setupConn.CreateCommand()
-                $cmdTable.CommandText = @"
-CREATE TABLE dbo.Miembros
-(
-    id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY,
-    nombre NVARCHAR(100) NOT NULL,
-    telefono NVARCHAR(20) NULL,
-    direccion NVARCHAR(200) NULL,
-    edad INT NULL,
-    estado NVARCHAR(20) NULL CONSTRAINT DF_Miembros_Estado DEFAULT('Activo'),
-    fechaRegistro DATETIME NOT NULL,
-    fechaInicio DATETIME NULL,
-    fechaFin DATETIME NULL,
-    idMembresia BIGINT NULL,
-    huella NVARCHAR(MAX) NULL
-);
-"@
-                [void]$cmdTable.ExecuteNonQuery()
+                # Esquema real del producto: el alta exige sesión de operador y audita en la misma transacción (#93).
+                $schemaText = Get-Content -LiteralPath (Join-Path $RepoRoot "database\SistemaGimnasio.sql") -Raw -Encoding UTF8
+                $schemaText = [regex]::Replace($schemaText, '(?im)^\s*USE\s+master\s*;.*$', '')
+                $schemaText = [regex]::Replace($schemaText, '(?is)IF\s+DB_ID\s*\(\s*''SistemaGimnasio''\s*\)\s*IS\s*NULL\s*BEGIN\s*CREATE\s+DATABASE\s+SistemaGimnasio;\s*END', '')
+                $schemaText = [regex]::Replace($schemaText, '(?im)^\s*USE\s+SistemaGimnasio\s*;', "USE [$testDbName];")
+                foreach ($batch in [regex]::Split($schemaText, '(?im)^\s*GO\s*$')) {
+                    if ([string]::IsNullOrWhiteSpace($batch)) { continue }
+                    $cmdSchema = $setupConn.CreateCommand()
+                    $cmdSchema.CommandTimeout = 120
+                    $cmdSchema.CommandText = $batch
+                    [void]$cmdSchema.ExecuteNonQuery()
+                }
             } finally {
                 $setupConn.Close()
                 $setupConn.Dispose()
@@ -913,9 +962,26 @@ CREATE TABLE dbo.Miembros
 
             $verifyConn = New-Object System.Data.SqlClient.SqlConnection($testConnBuilder.ConnectionString)
             $verifyConn.Open()
+            $sesionSql = $null
             try {
                 $cmdCount = $verifyConn.CreateCommand()
                 $cmdCount.CommandText = "SELECT COUNT(*) FROM dbo.Miembros;"
+
+                # SQL Test 0: Sin sesión de operador, el alta se rechaza y no escribe (la prueba no debe relajar la autorización)
+                $rechazoSinSesion = $null
+                try {
+                    [void]$servicioAltaSql.RegistrarAlta("Socio Sin Sesión", "555.010.2030", "Calle Prueba 123", "28", $null, "Sin Membresía")
+                } catch {
+                    $rechazoSinSesion = $_.Exception
+                    while ($null -ne $rechazoSinSesion.InnerException) { $rechazoSinSesion = $rechazoSinSesion.InnerException }
+                }
+                $countSinSesion = [int]$cmdCount.ExecuteScalar()
+                $okSinSesion = ($null -ne $rechazoSinSesion) -and ($rechazoSinSesion.GetType().Name -eq "AutorizacionException") -and ($countSinSesion -eq 0)
+                Assert-Check "SQL aislado - Alta sin sesión de operador rechazada" $okSinSesion `
+                    $(if ($okSinSesion) { "AutorizacionException y 0 filas insertadas" } else { "Se esperaba AutorizacionException y 0 filas (Count=$countSinSesion): $rechazoSinSesion" })
+
+                # El resto del flujo corre como recepción, con una sesión emitida por el servidor
+                $sesionSql = [Activator]::CreateInstance($compiledAssembly.GetType("Gym_System.Tests.SociosSesionSql"), @($testConnBuilder.ConnectionString))
 
                 # SQL Test A: Entradas inválidas no escriben en dbo.Miembros
                 [void]$servicioAltaSql.RegistrarAlta("Socio Inválido", "555.010.2030", "Calle Prueba 123", "abc", $null, "Sin Membresía")
@@ -1036,7 +1102,33 @@ END;
                              $resRetryEdit.Exito -and $resRetryEdit.PersistenciaEjecutada -and $editRowOk
                 Assert-Check "SQL aislado - Reversión de edad NULL tras fallo ambiguo + edición dirección conserva vigencia y huella" $okEditSql `
                     $(if ($okEditSql) { "Edad revertida explícitamente a NULL, dirección actualizada y vigencia/huella preservadas" } else { "Fallo en flujo SQL de reversión de edad NULL y edición diferencial" })
+
+                # SQL Test D: Solo el alta y la edición confirmadas quedan auditadas, a nombre del operador de la sesión
+                $cmdAudit = $verifyConn.CreateCommand()
+                $cmdAudit.CommandText = @"
+SELECT CONCAT(
+    SUM(CASE WHEN operacion = N'SOCIO_CREAR' AND esperada = 1 THEN 1 ELSE 0 END), N'/',
+    SUM(CASE WHEN operacion = N'SOCIO_EDITAR' AND esperada = 1 THEN 1 ELSE 0 END), N'/',
+    COUNT(*))
+FROM (
+    SELECT operacion,
+        CASE WHEN categoria = N'SOCIO' AND resultado = N'EXITOSO' AND entidadId = $idSocio AND operadorId = $($sesionSql.OperadorId) THEN 1 ELSE 0 END AS esperada
+    FROM dbo.AuditoriaOperaciones
+    WHERE categoria = N'SOCIO' OR operacion LIKE N'SOCIO[_]%'
+) AS a;
+"@
+                $auditoria = [string]$cmdAudit.ExecuteScalar()
+                Assert-Check "SQL aislado - Alta y edición auditadas con el operador de la sesión" ($auditoria -eq "1/1/2") `
+                    "altas/ediciones del socio y operador esperados / total de auditorías de socios de cualquier operador = $auditoria (esperado 1/1/2)"
             } finally {
+                # Con su propio catch: un fallo aquí cuenta como FAIL sin sustituir al error original de la prueba
+                if ($null -ne $sesionSql) {
+                    try {
+                        $sesionSql.Dispose()
+                    } catch {
+                        Assert-Check "SQL aislado - Cierre de la sesión de operador" $false "Error: $($_.Exception.Message)"
+                    }
+                }
                 $verifyConn.Close()
                 $verifyConn.Dispose()
             }
@@ -1057,7 +1149,7 @@ END;
                         $dropConn.Dispose()
                     }
                 } catch {
-                    Write-Host "[WARN] No se pudo limpiar la base temporal [$testDbName]: $($_.Exception.Message)" -ForegroundColor Yellow
+                    Assert-Check "SQL aislado - Limpieza de la base temporal" $false "No se pudo borrar [$testDbName]; bórrala a mano: $($_.Exception.Message)"
                 }
             }
         }
