@@ -314,6 +314,7 @@ El estado de la instalación (versión activa, versión previa, respaldo previo 
 | `cambió mientras se respaldaba` / `cambió después de comprobar qué se perdería` | Alguien trabajó en la aplicación durante la operación. Se canceló sin cambios. | Cierre la aplicación en todos los puestos y repita. |
 | `la base pudo quedar cerrada a la aplicación (RESTRICTED_USER)` | El instalador se detuvo y no pudo reabrir la base. | Compruebe que es la base de esa operación, ejecute el comando `ALTER DATABASE ... SET MULTI_USER` que muestra el mensaje y después `-RecoverOnly`. |
 | `La base ... está OFFLINE y no se da por reabierta` | Al cerrar o completar una operación pendiente, la base no estaba en línea y no se pudo comprobar su identidad. La operación se conserva. | Compruebe que es la base correcta, ejecute el comando `SET ONLINE` que muestra el mensaje y repita `-RecoverOnly`: el instalador la comprueba y la reabre. |
+| `No se encuentra la base ... y no se da por reabierta` | Alguien renombró, separó o eliminó la base con una operación pendiente. La operación se conserva. | Localice la base, devuélvale su nombre y repita `-RecoverOnly`. Solo si ya no existe, siga lo que indica el mensaje. |
 | `Se perdió el bloqueo de migración` | Se cortó la conexión con SQL Server durante la operación; el instalador no sigue migrando sin el bloqueo. | Compruebe la red y el servicio SQL. Si quedó una operación pendiente, ejecute `-RecoverOnly`; después repita la instalación. |
 
 ### 6.3. Diagnóstico del puesto (`-DiagnoseOnly`)

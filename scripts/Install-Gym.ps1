@@ -641,8 +641,9 @@ PRINT N'GYM_BASE=' + ISNULL(@@SERVERNAME, N'') + N'|' + @estado + N'|' + ISNULL(
             if ($Access -eq "RESTRICTED_USER") { $op["accesoRestringido"] = $wasRestricted; Save-JsonFile -Path $StatePath -Object $State }
             throw "No se cambió el acceso de la base [$db] en '$ServerInstance': $mismatch"
         }
-        # Una base que no está ONLINE no se puede reabrir: la marca de acceso cerrado se conserva hasta que conste abierta.
-        if ($Access -eq "MULTI_USER" -and $status -ne "") { throw "la base [$db] está en estado '$status'" }
+        # Una base que no está ONLINE, o que no se encuentra (estado vacío: renombrada, separada o eliminada), no se puede reabrir: la marca
+        # de acceso cerrado se conserva hasta que conste abierta.
+        if ($Access -eq "MULTI_USER") { throw "la base [$db] está en estado '$status'" }
     }
     if ($Access -eq "MULTI_USER") { $op["accesoRestringido"] = $false; $op["cerradaAlMigrar"] = $false; Save-JsonFile -Path $StatePath -Object $State }
 }
@@ -652,6 +653,10 @@ function Get-DatabaseStateAdvice([string]$Status) {
     # -RecoverOnly, que antes comprueba que es la de la operación (#111).
     $retry = if ($SkipDatabase) { "Install-Gym.ps1 -RecoverOnly -SkipDatabase" } else { "Install-Gym.ps1 -RecoverOnly" }
     $db = $script:DatabaseName
+    if ($Status -eq "") {
+        $gone = if ($SkipDatabase) { " Solo si de verdad ya no existe, repita Install-Gym.ps1 -RecoverOnly sin -SkipDatabase: vuelve al respaldo de la operación o, si la base la creó ella, la da por eliminada." } else { "" }
+        return " No se encuentra la base [$db] en '$ServerInstance' y no se da por reabierta: pudieron renombrarla, separarla o eliminarla. Localícela, devuélvale su nombre y repita $retry.$gone"
+    }
     if ($Status -ne "OFFLINE") { return " La base [$db] está en estado '$Status' y no se da por reabierta: cuando esté ONLINE, repita $retry." }
     return " La base [$db] está OFFLINE y no se da por reabierta. Compruebe primero que es la base correcta: así no se puede leer su identidad. Después póngala en línea con: sqlcmd -S `"$ServerInstance`" -E -b -Q `"ALTER DATABASE [$db] SET ONLINE;`" y repita $retry, que comprueba su identidad y la reabre."
 }
@@ -682,7 +687,6 @@ function Assert-OperationDatabaseReady($State, [string]$StatePath) {
     $info = Get-GymSqlInstanceInfo -ServerInstance $ServerInstance -Database $db
     $why = Get-OperationTargetMismatch -State $State -Info $info
     if (-not [string]::IsNullOrWhiteSpace($why)) { $why = " En '$ServerInstance', $why. Compruebe la base y repita Install-Gym.ps1 -RecoverOnly." }
-    elseif (-not $info.DatabaseExists) { $why = " La base [$db] no existe en '$ServerInstance'. Averigüe qué pasó con ella, recupérela y repita Install-Gym.ps1 -RecoverOnly." }
     elseif ($info.DatabaseStatus -ne "ONLINE") { $why = Get-DatabaseStateAdvice -Status $info.DatabaseStatus }
     elseif ($info.UserAccess -ne "MULTI_USER") {
         $why = if ([bool]$op.accesoRestringido -or [bool]$op.restauracionIniciada) { Open-DatabaseAfterStop -State $State -StatePath $StatePath }
@@ -1288,7 +1292,8 @@ function Undo-Operation($State, [string]$StatePath, [string]$InstallRootPath, [s
         }
         if ([bool]$op.afectaSql) {
             if (-not (Test-OperationTouchedSql $op)) {
-                if ([bool]$op.accesoRestringido) { Enter-MigrationLock; Set-DatabaseAccess -State $State -StatePath $StatePath -Access "MULTI_USER" }
+                $aviso = Open-DatabaseAfterStop -State $State -StatePath $StatePath
+                if (-not [string]::IsNullOrWhiteSpace($aviso)) { throw "La operación no se cierra mientras la base siga cerrada.$aviso" }
                 Write-Host "  La operación no pasó de la fase '$(Get-OperationSqlPhase $op)': la base [$($script:DatabaseName)] no se modificó y NO se restaura (se conservan los cambios posteriores, p. ej. cobros de otros puestos)." -ForegroundColor Yellow
             } elseif ($SkipDatabase) {
                 # Lo único que se toca es el acceso, si la propia operación lo cerró.

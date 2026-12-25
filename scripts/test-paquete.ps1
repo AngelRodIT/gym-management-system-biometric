@@ -1310,6 +1310,12 @@ SELECT FolioComprobante FROM dbo.Pagos WHERE id = SCOPE_IDENTITY();
                 $e.operacionEnCurso.respaldoRecuperacion = @{ familyGuid = $info111.FamilyGuid }
                 $casos111["operación anterior a #111: vale la identidad de su respaldo"] = ((& $instalador111 $abrir111 $e) -eq "") -and ((& $acceso111) -eq "MULTI_USER") -and -not $e.operacionEnCurso.accesoRestringido
 
+                # Sin la base (renombrada o eliminada entre medias): no cuenta como reabierta ni permite completar
+                $ausente111 = New-Module -ArgumentList $testInstance, "${curDb}_ausente", $bloqueo111 -ScriptBlock ([scriptblock]::Create($base111))
+                $e = & $estado111 $info111.ServerName $info111.FamilyGuid
+                $casos111["reabrir una base que no se encuentra: conserva la marca y dice el siguiente paso"] = ((& $ausente111 $abrir111 $e) -match 'No se encuentra la base.*no se da por reabierta.*repita Install-Gym\.ps1 -RecoverOnly') -and $e.operacionEnCurso.accesoRestringido
+                $casos111["completar con una base que no se encuentra: se conserva"] = ((& $ausente111 { param($Estado) try { Assert-OperationDatabaseReady -State $Estado -StatePath "sin-archivo"; "" } catch { $_.Exception.Message } } (& $estado111 $info111.ServerName $info111.FamilyGuid)) -match 'no se da por completada.*No se encuentra la base')
+
                 # La base se sustituye justo después de comprobarla en otra conexión (esa consulta miente): decide el lote que hace el ALTER
                 $e = & $estado111 $info111.ServerName ([Guid]::NewGuid().ToString("D")) $false
                 $sustituida111 = New-Module -ArgumentList $testInstance, $curDb, $bloqueo111 -ScriptBlock ([scriptblock]::Create($base111 +
@@ -1343,7 +1349,7 @@ SELECT FolioComprobante FROM dbo.Pagos WHERE id = SCOPE_IDENTITY();
                 $casos111["código estable entre mostrarlo y usarlo"] = ((& $codigo111 -Raiz "c:\gimnasio\") -eq $codigos111[0])
             } finally { $bloqueo111.Dispose() }
             $fallos111 = @($casos111.Keys | Where-Object { -not $casos111[$_] })
-            Assert-Check "Acceso a la base y código de -ConfirmarPerdidaDatos atados a la operación (#111)" ($casos111.Count -eq 14 -and $fallos111.Count -eq 0) $(if ($fallos111.Count) { "fallan: " + ($fallos111 -join "; ") } else { "$($casos111.Count) casos" })
+            Assert-Check "Acceso a la base y código de -ConfirmarPerdidaDatos atados a la operación (#111)" ($casos111.Count -eq 16 -and $fallos111.Count -eq 0) $(if ($fallos111.Count) { "fallan: " + ($fallos111 -join "; ") } else { "$($casos111.Count) casos" })
 
             # #83 (2): corte de la conexión DURANTE un lote de la migración: ese lote se aborta y ni el siguiente GO ni la siguiente migración corren
             $raizCorte83 = Join-Path $workRoot "corte-en-lote"
@@ -1993,8 +1999,12 @@ GO
             ) "corte=$($nbSubCrash.ExitCode); recuperación=$($nbRecSub.ExitCode); sustituta intacta=$($subFamily2Now -eq $subFamily2); fase=$($nbStRecSub.operacionEnCurso.fase)"
             if ($nbRecSub.ExitCode -ne 1) { Show-ChildOutput $nbRecSub "Install-Gym -RecoverOnly (base sustituida)" }
             Invoke-SqlNonQuery $otherInstance "master" "ALTER DATABASE [$dbName] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$dbName];"
+            # Con la marca de acceso cerrado puesta, como tras un corte justo después del DROP: la base ya no existe legítimamente y se cierra (#111)
+            $nbTrasDrop = Read-NbState
+            $nbTrasDrop.operacionEnCurso.accesoRestringido = $true
+            Write-Utf8File $nbStateFile ($nbTrasDrop | ConvertTo-Json -Depth 16) $false
             $nbRecSub2 = Invoke-ChildScript $installScript ($nbBase + @("-RecoverOnly"))
-            Assert-Check "Tras retirar la base sustituta, -RecoverOnly cierra el journal sin borrar nada más (código 0)" (
+            Assert-Check "Tras retirar la base sustituta, -RecoverOnly cierra el journal sin borrar nada más, aunque constara cerrada a la aplicación (código 0)" (
                 ($nbRecSub2.ExitCode -eq 0) -and ($null -eq (Read-NbState).operacionEnCurso) -and -not (Test-OtherDbExists)
             ) "código $($nbRecSub2.ExitCode)"
             if ($nbRecSub2.ExitCode -ne 0) { Show-ChildOutput $nbRecSub2 "Install-Gym -RecoverOnly (tras retirar sustituta)" }
