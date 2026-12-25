@@ -2175,7 +2175,7 @@ SELECT DB_NAME() AS baseDatos,
        CASE WHEN OBJECT_ID(N'dbo.VersionHuellas', N'U') IS NOT NULL THEN 1 ELSE 0 END AS migracion011,
        CASE WHEN OBJECT_ID(N'dbo.usp_Configuracion_FijarMesesLimpieza', N'P') IS NOT NULL AND OBJECT_ID(N'dbo.usp_Limpieza_Respaldar', N'P') IS NOT NULL THEN 1 ELSE 0 END AS migracion013,
        CASE WHEN COL_LENGTH(N'dbo.Pagos', N'Periodos') IS NOT NULL
-             AND EXISTS (SELECT 1 FROM sys.check_constraints WHERE parent_object_id = OBJECT_ID(N'dbo.Pagos', N'U') AND name = N'CK_Pagos_Periodos_Coherente' AND is_disabled = 0) THEN 1 ELSE 0 END AS migracion014,
+             AND (SELECT COUNT(*) FROM sys.check_constraints WHERE parent_object_id = OBJECT_ID(N'dbo.Pagos', N'U') AND name IN (N'CK_Pagos_Periodos_Rango', N'CK_Pagos_Periodos_Coherente') AND is_disabled = 0 AND is_not_trusted = 0) = 2 THEN 1 ELSE 0 END AS migracion014,
        CASE WHEN EXISTS (SELECT 1 FROM sys.triggers WHERE name = N'TR_Miembros_VersionHuellas' AND parent_id = OBJECT_ID(N'dbo.Miembros') AND is_disabled = 0) THEN 1 ELSE 0 END AS triggerHuellas,
        CASE WHEN DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime') IS NOT NULL THEN 1 ELSE 0 END AS rolRuntime,
        CAST(IS_SRVROLEMEMBER(N'sysadmin') AS INT) AS esSysadmin,

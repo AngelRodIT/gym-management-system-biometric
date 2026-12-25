@@ -139,7 +139,7 @@ namespace Gym_System.Core
             public bool BastaConQueExista;
 
             /// <summary>
-            /// Protección que actúa sola (un trigger, una restricción): debe existir y estar habilitada. Si no, la migración se
+            /// Protección que actúa sola (un trigger, una restricción): debe existir, estar habilitada y, si es una restricción, validada contra todas las filas. Si no, la migración se
             /// aplicó pero está <see cref="EstadoMigracion.Incompleta"/>.
             /// </summary>
             public bool EsProteccion;
@@ -225,9 +225,10 @@ namespace Gym_System.Core
             new Migracion("014_periodos_por_pago.sql",
                 "Cobros: solo se puede cobrar un periodo por pago; con 2, 3 o 6 el cobro se rechaza.",
                 Columna("Pagos", "Periodos"),
+                new Marca { Tipo = TipoMarca.Restriccion, Objeto = "Pagos", Elemento = "CK_Pagos_Periodos_Rango", EsProteccion = true },
                 new Marca { Tipo = TipoMarca.Restriccion, Objeto = "Pagos", Elemento = "CK_Pagos_Periodos_Coherente", EsProteccion = true })
             {
-                ConsecuenciaIncompleta = "Cobros: todo funciona, pero la base no rechaza un pago de varios periodos con un importe que no cuadra."
+                ConsecuenciaIncompleta = "Cobros: todo funciona, pero la base no garantiza que cuadren los periodos y el importe de los pagos."
             }
         };
 
@@ -371,7 +372,7 @@ namespace Gym_System.Core
                         break;
                     case TipoMarca.Restriccion:
                         presente = "EXISTS (SELECT 1 FROM sys.check_constraints WHERE parent_object_id = " + id + " AND name = N'" + m.Elemento + "'" +
-                            (m.EsProteccion ? " AND is_disabled = 0" : string.Empty) + ")";
+                            (m.EsProteccion ? " AND is_disabled = 0 AND is_not_trusted = 0" : string.Empty) + ")";
                         break;
                     case TipoMarca.Trigger:
                         // Se ve siempre que se ve su tabla; si la tabla no se ve, no se afirma nada.
