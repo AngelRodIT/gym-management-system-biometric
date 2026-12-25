@@ -49,6 +49,9 @@ namespace Gym_System.Core
         public const string SocioLimpieza = "SOCIO_LIMPIEZA";
         /// <summary>Lo registra dbo.usp_Configuracion_FijarMesesLimpieza (migración 013).</summary>
         public const string ConfiguracionEditar = "CONFIGURACION_EDITAR";
+        /// <summary>Exportación autorizada y confirmada antes de publicar los archivos; no afirma que se publicaran (#101).</summary>
+        public const string ExportarCsvAutorizar = "EXPORTAR_CSV_AUTORIZAR";
+        /// <summary>Resultado de una exportación autorizada: EXITOSO si se publicaron los tres archivos, ERROR si no.</summary>
         public const string ExportarCsv = "EXPORTAR_CSV";
         /// <summary>Primera huella de un socio que ya existía (#81). El detalle nunca incluye la plantilla.</summary>
         public const string SocioRegistrarHuella = "SOCIO_REGISTRAR_HUELLA";

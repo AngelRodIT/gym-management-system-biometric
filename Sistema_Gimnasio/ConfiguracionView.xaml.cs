@@ -123,6 +123,16 @@ namespace Sistema_Gimnasio
                 ResultadoExportacion r = await Task.Run(() => _exportacion.Exportar(carpeta, anio, trimestre));
                 txtExportacion.SetResourceReference(TextBlock.ForegroundProperty, "Ok");
                 txtExportacion.Text = string.Format(CultureInfo.CurrentCulture, "Listo: {0:N0} pagos y {1:N0} visitas en {2}", r.Pagos, r.Visitas, carpeta);
+                if (r.Aviso != null)
+                {
+                    txtExportacion.SetResourceReference(TextBlock.ForegroundProperty, "Warn");
+                    txtExportacion.Text = r.Aviso;
+                }
+            }
+            catch (ExportacionIncompletaException ex)
+            {
+                txtExportacion.SetResourceReference(TextBlock.ForegroundProperty, "Bad");
+                txtExportacion.Text = "No se completó la exportación: " + ex.Message;
             }
             catch (Exception ex)
             {
