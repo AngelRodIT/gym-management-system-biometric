@@ -76,16 +76,20 @@ $codigo = @'
 using System;
 using System.Collections.Generic;
 using System.Data.SqlClient;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
 using Gym_System.Core;
 
 public static class Prueba
 {
     private const BindingFlags Todo = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
-    private static string _cs, _login;
+    private static string _cs, _login, _respaldos;
 
     private static void Comprobar(string nombre, bool ok, string detalle = "")
     {
@@ -125,18 +129,86 @@ public static class Prueba
         return (IDisposable)usar.Invoke(null, a2);
     }
 
-    private static LimpiezaSocios Limpieza()
+    private static LimpiezaSocios Limpieza() { return Con<LimpiezaSocios>(0, null); }
+
+    // Ejecuta una acción justo al abrir la conexión número «apertura» de la operación. La limpieza abre tres: lectura previa, respaldo y borrado.
+    private static T Con<T>(int apertura, Action accion)
     {
+        int abiertas = 0;
         // Sin pool: una conexión suplantada no puede volver a él.
-        return (LimpiezaSocios)Activator.CreateInstance(typeof(LimpiezaSocios), Todo, null,
-            new object[] { _cs + ";Pooling=False", (Action<SqlConnection>)Restringir }, null);
+        return (T)Activator.CreateInstance(typeof(T), Todo, null, new object[] { _cs + ";Pooling=False", (Action<SqlConnection>)(c =>
+        {
+            if (++abiertas == apertura) accion();
+            Restringir(c);
+        }) }, null);
+    }
+
+    private static long Vencido(string nombre)
+    {
+        return Sql<long>("INSERT INTO dbo.Miembros (nombre, telefono, estado, fechaRegistro, fechaInicio, fechaFin, idMembresia, huella) " +
+            "SELECT N'" + nombre + "', N'5550002222', N'Inactivo', GETDATE(), DATEADD(MONTH, -6, CONVERT(DATE, GETDATE())), DATEADD(MONTH, -5, CONVERT(DATE, GETDATE())), MIN(id), N'HUELLA_ORIGINAL' FROM dbo.Membresias; " +
+            "SELECT CAST(SCOPE_IDENTITY() AS BIGINT);");
+    }
+
+    private static bool Existe(long id) { return Sql<int>("SELECT COUNT(*) FROM dbo.Miembros WHERE id = " + id) == 1; }
+
+    private static string Emitir(long id, int diasAtras)
+    {
+        string referencia = Guid.NewGuid().ToString("N");
+        Sql<int>("INSERT INTO dbo.ReferenciasCobroEmitidas (ReferenciaOperacion, IdMiembro, OperadorId, OperadorUsuario, FechaEmisionUtc) SELECT N'" + referencia + "', " + id +
+            ", id, usuario, DATEADD(DAY, -" + diasAtras + ", SYSUTCDATETIME()) FROM dbo.Operadores WHERE usuario = N'recep'; SELECT 1");
+        return referencia;
+    }
+
+    private static int Respaldos() { return Sql<int>("SELECT COUNT(*) FROM msdb.dbo.backupset WHERE database_name = DB_NAME()"); }
+
+    // Cambia de dónde sale la carpeta en el procedimiento real de esta base; el resto, incluido BACKUP DATABASE, se ejecuta tal cual.
+    private static void FijarCarpeta(string expresion)
+    {
+        string actual = Sql<string>("SELECT definition FROM sys.sql_modules WHERE object_id = OBJECT_ID(N'dbo.usp_Limpieza_Respaldar')");
+        string nueva = Regex.Replace(actual, @"CONVERT\(NVARCHAR\(260\), [^;]*\);", m => "CONVERT(NVARCHAR(260), " + expresion + ");");
+        nueva = new Regex(@"CREATE\s+(OR\s+ALTER\s+)?PROCEDURE").Replace(nueva, "ALTER PROCEDURE", 1);
+        if (nueva.IndexOf("CONVERT(NVARCHAR(260), " + expresion + ");", StringComparison.Ordinal) < 0) throw new InvalidOperationException("No se encontró la carpeta en usp_Limpieza_Respaldar.");
+        using (var c = new SqlConnection(_cs)) { c.Open(); using (var k = new SqlCommand(nueva, c)) k.ExecuteNonQuery(); }
+    }
+
+    // Espera a que otra sesión de esta base quede realmente detenida por un bloqueo de «quien».
+    private static bool EsperarBloqueadoPor(int quien)
+    {
+        for (int i = 0; i < 300; i++)
+        {
+            if (Sql<int>("SELECT COUNT(*) FROM sys.dm_exec_requests WHERE database_id = DB_ID() AND blocking_session_id = " + quien) > 0) return true;
+            Thread.Sleep(100);
+        }
+        return false;
+    }
+
+    // Proceso aparte, como otro puesto: cobra con el código real de la aplicación y la sesión de recepción.
+    private static void Cobrar(long id)
+    {
+        ConfigurarAuditoria();
+        using (Sesion("recep", RolOperador.Recepcion))
+        {
+            Miembro_Conexion conexion = new Miembro_Conexion(_cs);
+            ResumenCobro resumen = conexion.PrepararResumenCobro(id, Sql<long>("SELECT MIN(id) FROM dbo.Membresias"), DateTime.Now);
+            ResultadoRegistroPago r = conexion.RegistrarPagoIdempotente(SolicitudCobro.CrearConfirmada(resumen, "Efectivo", Guid.NewGuid().ToString("N")));
+            Console.WriteLine(r.Exitoso ? "COBRADO" : "RECHAZADO");
+        }
+    }
+
+    private static void ConfigurarAuditoria()
+    {
+        object auditoria = Activator.CreateInstance(typeof(Autorizacion).Assembly.GetType("Gym_System.Core.Auditoria_conexion"), Todo, null, new object[] { _cs }, null);
+        typeof(Auditoria).GetMethod("ConfigurarRepositorio", Todo).Invoke(null, new[] { auditoria });
     }
 
     public static int Main(string[] args)
     {
         Console.OutputEncoding = new UTF8Encoding(false);
         _cs = args[0]; _login = args[1];
+        if (args[2] == "cobrar") { Cobrar(long.Parse(args[3])); return 0; }
         string carpeta = args[2];
+        _respaldos = args[3];
         try { Correr(carpeta); }
         catch (Exception ex) { Comprobar("La prueba terminó", false, ex.GetBaseException().ToString()); }
         return 0;
@@ -145,14 +217,14 @@ public static class Prueba
     private static void Correr(string carpeta)
     {
         LimpiezaSocios limpieza = Limpieza();
-        object auditoria = Activator.CreateInstance(typeof(Autorizacion).Assembly.GetType("Gym_System.Core.Auditoria_conexion"), Todo, null, new object[] { _cs }, null);
-        typeof(Auditoria).GetMethod("ConfigurarRepositorio", Todo).Invoke(null, new[] { auditoria });
+        int meses;
+        ConfigurarAuditoria();
 
         using (Sesion("recep", RolOperador.Recepcion))
         {
             Comprobar("Recepción no puede configurar, limpiar ni exportar",
                 Error(() => limpieza.ObtenerMeses()) is AutorizacionException && Error(() => limpieza.FijarMeses(3)) is AutorizacionException &&
-                Error(() => limpieza.ObtenerPropuestos()) is AutorizacionException && Error(() => limpieza.Ejecutar(new long[] { 2 })) is AutorizacionException &&
+                Error(() => limpieza.ObtenerPropuestos(out meses)) is AutorizacionException && Error(() => limpieza.Ejecutar(new long[] { 2 }, 12)) is AutorizacionException &&
                 Error(() => new_Exportacion().Exportar(carpeta, 2026, 1)) is AutorizacionException);
 
             // Aunque se salte Core, el servidor comprueba el rol del token.
@@ -180,25 +252,34 @@ public static class Prueba
         using (Sesion("jefa", RolOperador.Admin))
         {
             Comprobar("El plazo inicial es de 12 meses", limpieza.ObtenerMeses() == 12);
-            List<SocioParaLimpieza> doce = limpieza.ObtenerPropuestos();
+            List<SocioParaLimpieza> doce = limpieza.ObtenerPropuestos(out meses);
             Comprobar("Con 12 meses solo entra quien venció hace más de un año", string.Join(",", doce.Select(s => s.Nombre)) == "Vencido 13 meses,Vencido sin nombre en pagos",
                 string.Join(",", doce.Select(s => s.Nombre + "=" + s.MesesVencido)));
             Comprobar("Fuera de 3 a 12 se rechaza", Error(() => limpieza.FijarMeses(2)) != null && Error(() => limpieza.FijarMeses(13)) != null && limpieza.ObtenerMeses() == 12);
 
             limpieza.FijarMeses(3);
-            List<SocioParaLimpieza> tres = limpieza.ObtenerPropuestos();
+            List<SocioParaLimpieza> tres = limpieza.ObtenerPropuestos(out meses);
             string nombres = string.Join(",", tres.Select(s => s.Nombre));
             Comprobar("Con 3 meses se añade quien venció hace 4; no entran activos, recientes, justo en el límite ni sin membresía",
-                limpieza.ObtenerMeses() == 3 && nombres == "Vencido 13 meses,Vencido sin nombre en pagos,Vencido 4 meses,Renueva a tiempo,Excluido", nombres);
+                limpieza.ObtenerMeses() == 3 && meses == 3 && nombres == "Vencido 13 meses,Vencido sin nombre en pagos,Vencido 4 meses,Renueva a tiempo,Excluido", nombres);
             Comprobar("El aviso cuenta solo a quienes se pueden borrar", limpieza.ContarPropuestos() == 4, limpieza.ContarPropuestos().ToString());
             Comprobar("El cambio de plazo queda auditado con su autor", Sql<int>("SELECT COUNT(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'CONFIGURACION_EDITAR' AND operadorUsuario = N'jefa' AND detalle LIKE N'%12 -> 3'") == 1);
+
+            // Sin carpeta de respaldos el producto se niega. LocalDB no tiene ninguna: después se le da una para hacer respaldos reales.
+            string original = Sql<int>("SELECT CASE WHEN SERVERPROPERTY('InstanceDefaultBackupPath') IS NULL THEN 1 ELSE 0 END") == 1
+                ? "N'" + _respaldos.Replace("'", "''") + "'" : "SERVERPROPERTY('InstanceDefaultBackupPath')";
+            FijarCarpeta("NULL");
+            Exception sinCarpeta = Error(() => limpieza.Ejecutar(tres.Select(s => s.Id), 3));
+            Comprobar("Sin carpeta de respaldos en la instancia no se borra a nadie", sinCarpeta is SqlException && sinCarpeta.Message.Contains("carpeta de respaldos") && tres.All(s => Existe(s.Id)),
+                sinCarpeta == null ? "sin error" : sinCarpeta.Message);
+            FijarCarpeta(original);
 
             // Entre revisar y confirmar, un socio renueva en otro puesto. El excluido no se envía.
             long[] elegidos = tres.Where(s => s.Nombre != "Excluido").Select(s => s.Id).ToArray();
             Sql<int>("UPDATE dbo.Miembros SET fechaFin = DATEADD(MONTH, 1, GETDATE()) WHERE nombre = N'Renueva a tiempo'; SELECT 1");
             int pagosAntes = Sql<int>("SELECT COUNT(*) FROM dbo.Pagos");
             decimal totalAntes = Sql<decimal>("SELECT SUM(Monto) FROM dbo.Pagos");
-            ResultadoLimpieza r = limpieza.Ejecutar(elegidos);
+            ResultadoLimpieza r = limpieza.Ejecutar(elegidos, 3);
             Comprobar("Borra solo a los elegidos que siguen vencidos", r.Borrados == 2 && r.Omitidos == 2 &&
                 Sql<int>("SELECT COUNT(*) FROM dbo.Miembros WHERE nombre IN (N'Vencido 13 meses', N'Vencido 4 meses')") == 0, "borrados=" + r.Borrados + ", omitidos=" + r.Omitidos);
             Comprobar("Se conservan el que renovó, el excluido y el que dejaría pagos sin titular",
@@ -206,26 +287,167 @@ public static class Prueba
             Comprobar("Los pagos y su total no cambian y conservan el nombre", Sql<int>("SELECT COUNT(*) FROM dbo.Pagos") == pagosAntes && Sql<decimal>("SELECT SUM(Monto) FROM dbo.Pagos") == totalAntes &&
                 Sql<int>("SELECT COUNT(*) FROM dbo.Pagos WHERE IdMiembro IS NULL AND NombreSocioHistorico = N'Vencido 13 meses'") == 2);
             Comprobar("La entrada del socio borrado se conserva sin vínculo", Sql<int>("SELECT COUNT(*) FROM dbo.Asistencias WHERE IdMiembro IS NULL AND NombreSocioHistorico = N'Vencido 13 meses'") == 1);
-            Comprobar("El respaldo previo es de esta base y contiene a los borrados", r.ArchivoRespaldo.EndsWith(".bak") &&
+            Comprobar("El respaldo previo es de esta base", r.ArchivoRespaldo.EndsWith(".bak") &&
                 Sql<int>("SELECT COUNT(*) FROM msdb.dbo.backupset b JOIN msdb.dbo.backupmediafamily f ON f.media_set_id = b.media_set_id WHERE f.physical_device_name = N'" + r.ArchivoRespaldo + "' AND b.database_name = DB_NAME() AND b.has_backup_checksums = 1") == 1, r.ArchivoRespaldo);
-            Console.WriteLine("RESPALDO\t" + r.ArchivoRespaldo);
+            ComprobarRestauracion(r.ArchivoRespaldo);
             Comprobar("Auditoría: un evento por socio y un resumen", Sql<int>("SELECT COUNT(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'SOCIO_ELIMINAR' AND motivo = N'Limpieza de socios vencidos'") == 2 &&
-                Sql<int>("SELECT COUNT(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'SOCIO_LIMPIEZA' AND detalle LIKE N'Elegidos=4; Borrados=2;%'") == 1);
+                Sql<int>("SELECT COUNT(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'SOCIO_LIMPIEZA' AND detalle LIKE N'Elegidos=4; Borrados=2; Cambiados=0; CobroPendiente=0; Respaldo=%.bak'") == 1);
+
+            ProbarCobrosPendientes(limpieza);
+            ProbarCambiosDuranteElRespaldo();
+            ProbarPlazo(limpieza);
+            ProbarCobroEnCurso(limpieza);
+            ProbarExcepcionSinTexto(limpieza);
 
             // Si el respaldo no puede hacerse, no se borra a nadie.
             Sql<int>("EXEC(N'ALTER PROCEDURE dbo.usp_Limpieza_Respaldar @TokenSesion VARBINARY(32), @Archivo NVARCHAR(400) = NULL OUTPUT AS THROW 50121, N''sin espacio'', 1;'); SELECT 1");
             long excluido = Sql<long>("SELECT id FROM dbo.Miembros WHERE nombre = N'Excluido'");
-            Exception fallo = Error(() => limpieza.Ejecutar(new[] { excluido }));
+            Exception fallo = Error(() => limpieza.Ejecutar(new[] { excluido }, 3));
             Comprobar("Sin respaldo no se borra a nadie", fallo is SqlException && Sql<int>("SELECT COUNT(*) FROM dbo.Miembros WHERE nombre = N'Excluido'") == 1, fallo == null ? "sin error" : fallo.Message);
 
             ProbarExportacion(carpeta);
         }
     }
 
-    private static ExportacionTrimestral new_Exportacion()
+    private static void ComprobarRestauracion(string archivo)
     {
-        return (ExportacionTrimestral)Activator.CreateInstance(typeof(ExportacionTrimestral), Todo, null, new object[] { _cs }, null);
+        string copia = Sql<string>("SELECT DB_NAME() + N'_restaurada'");
+        string mover = Sql<string>("DECLARE @c NCHAR(1) = NCHAR(39); SELECT STRING_AGG(CONVERT(NVARCHAR(MAX), N', MOVE ' + @c + name + @c + N' TO ' + @c + REPLACE(physical_name, DB_NAME(), DB_NAME() + N'_restaurada') + @c), N'') FROM sys.database_files");
+        try
+        {
+            Sql<int>("RESTORE DATABASE [" + copia + "] FROM DISK = N'" + archivo + "' WITH CHECKSUM" + mover + "; SELECT 1");
+            Comprobar("Al restaurar el respaldo vuelven las filas, las huellas y los vínculos borrados",
+                Sql<int>("SELECT COUNT(*) FROM [" + copia + "].dbo.Miembros WHERE (nombre = N'Vencido 13 meses' AND huella = N'HUELLA_B' AND telefono = N'5550001111') OR (nombre = N'Vencido 4 meses' AND huella = N'HUELLA_C')") == 2 &&
+                Sql<int>("SELECT COUNT(*) FROM [" + copia + "].dbo.Pagos p JOIN [" + copia + "].dbo.Miembros m ON m.id = p.IdMiembro WHERE m.nombre = N'Vencido 13 meses'") == 2);
+        }
+        finally
+        {
+            Sql<int>("IF DB_ID(N'" + copia + "') IS NOT NULL DROP DATABASE [" + copia + "]; SELECT 1");
+        }
     }
+
+    private static void ProbarCobrosPendientes(LimpiezaSocios limpieza)
+    {
+        long pendiente = Vencido("Cobro pendiente"), abandonada = Vencido("Cobro abandonado"), anulada = Vencido("Cobro anulado"), pagada = Vencido("Cobro pagado");
+        Emitir(pendiente, 0);
+        Emitir(abandonada, LimpiezaSocios.DiasCobroPendiente + 1);
+        string refAnulada = Emitir(anulada, 0), refPagada = Emitir(pagada, 0);
+        Sql<int>("INSERT INTO dbo.ReferenciasCobroAnuladas (ReferenciaOperacion, IdMiembro, Motivo, OperadorId, OperadorUsuario) SELECT N'" + refAnulada + "', " + anulada + ", N'Prueba', id, usuario FROM dbo.Operadores WHERE usuario = N'recep'; " +
+            "INSERT INTO dbo.Pagos (IdMembresia, IdMiembro, Fecha, Monto, ReferenciaOperacion, NombreSocioHistorico, NombrePlanHistorico, PrecioPlanHistorico, DuracionPlanHistorico, UnidadDuracionHistorico, MedioPago, OperadorId, OperadorUsuario) " +
+            "SELECT (SELECT MIN(id) FROM dbo.Membresias), " + pagada + ", '20250601', 450, N'" + refPagada + "', N'Cobro pagado', N'Mensual', 450, 1, N'Meses', N'Efectivo', id, usuario FROM dbo.Operadores WHERE usuario = N'recep'; SELECT 1");
+        int meses;
+        List<SocioParaLimpieza> lista = limpieza.ObtenerPropuestos(out meses);
+        Func<long, ImpedimentoLimpieza> impedimento = id => lista.Single(s => s.Id == id).Impedimento;
+        Comprobar("La lista marca el cobro pendiente y no el abandonado, el anulado ni el pagado", impedimento(pendiente) == ImpedimentoLimpieza.CobroPendiente &&
+            impedimento(abandonada) == ImpedimentoLimpieza.Ninguno && impedimento(anulada) == ImpedimentoLimpieza.Ninguno && impedimento(pagada) == ImpedimentoLimpieza.Ninguno &&
+            limpieza.ContarPropuestos() == lista.Count(s => s.Impedimento == ImpedimentoLimpieza.Ninguno), string.Join(",", lista.Select(s => s.Nombre + "=" + s.Impedimento)));
+        ResultadoLimpieza r = limpieza.Ejecutar(new[] { pendiente, abandonada, anulada, pagada }, 3);
+        Comprobar("No se borra a quien tiene un cobro pendiente, aunque se elija", r.Borrados == 3 && r.ConCobroPendiente == 1 && r.Omitidos == 1 && Existe(pendiente), "borrados=" + r.Borrados + ", pendientes=" + r.ConCobroPendiente);
+    }
+
+    private static void ProbarCambiosDuranteElRespaldo()
+    {
+        long igual = Vencido("Sin cambios"), telefono = Vencido("Cambia teléfono"), huella = Vencido("Cambia huella"), entrada = Vencido("Nueva entrada"), cobro = Vencido("Inicia un cobro");
+        // Con el nivel de compatibilidad de una base restaurada de SQL Server 2014.
+        int nivel = Sql<int>("SELECT compatibility_level FROM sys.databases WHERE database_id = DB_ID()");
+        Sql<int>("DECLARE @s NVARCHAR(200) = N'ALTER DATABASE [' + DB_NAME() + N'] SET COMPATIBILITY_LEVEL = 120'; EXEC(@s); SELECT 1");
+        try
+        {
+            ResultadoLimpieza r = Con<LimpiezaSocios>(3, () =>
+            {
+                Sql<int>("UPDATE dbo.Miembros SET telefono = N'5559998888' WHERE id = " + telefono + "; UPDATE dbo.Miembros SET huella = N'HUELLA_NUEVA' WHERE id = " + huella +
+                    "; INSERT INTO dbo.Asistencias (IdMiembro, Origen, NombreSocioHistorico) VALUES (" + entrada + ", N'HUELLA', N'Nueva entrada'); SELECT 1");
+                Emitir(cobro, 0);
+            }).Ejecutar(new[] { igual, telefono, huella, entrada, cobro }, 3);
+            Comprobar("Lo que cambió después de empezar el respaldo se conserva y se informa; lo demás se borra (compatibilidad 120)",
+                r.Borrados == 1 && r.Cambiados == 3 && r.ConCobroPendiente == 1 && r.Omitidos == 4 && !Existe(igual) && Existe(telefono) && Existe(entrada) && Existe(cobro) &&
+                Sql<string>("SELECT huella FROM dbo.Miembros WHERE id = " + huella) == "HUELLA_NUEVA", "borrados=" + r.Borrados + ", cambiados=" + r.Cambiados + ", pendientes=" + r.ConCobroPendiente);
+        }
+        finally
+        {
+            Sql<int>("DECLARE @s NVARCHAR(200) = N'ALTER DATABASE [' + DB_NAME() + N'] SET COMPATIBILITY_LEVEL = " + nivel + "'; EXEC(@s); SELECT 1");
+        }
+    }
+
+    private static void ProbarPlazo(LimpiezaSocios limpieza)
+    {
+        long socio = Vencido("Plazo");
+        int antes = Respaldos();
+        limpieza.FijarMeses(12);
+        Exception alConfirmar = Error(() => limpieza.Ejecutar(new[] { socio }, 3));
+        Comprobar("Si el plazo cambió desde que se mostró la lista, ni respalda ni borra", alConfirmar is InvalidOperationException && Existe(socio) && Respaldos() == antes, alConfirmar == null ? "sin error" : alConfirmar.Message);
+
+        limpieza.FijarMeses(3);
+        Exception alBorrar = Error(() => Con<LimpiezaSocios>(3, () => Sql<int>("UPDATE dbo.ConfiguracionGimnasio SET Valor = N'12' WHERE Clave = N'LimpiezaMesesVencido'; SELECT 1")).Ejecutar(new[] { socio }, 3));
+        Comprobar("Si el plazo cambia durante el respaldo, no se borra a nadie", alBorrar is InvalidOperationException && Existe(socio) && Respaldos() == antes + 1, alBorrar == null ? "sin error" : alBorrar.Message);
+
+        limpieza.FijarMeses(3);
+        using (var otro = new SqlConnection(_cs))
+        {
+            otro.Open();
+            SqlTransaction tx = null;
+            int spid;
+            using (var k = new SqlCommand("SELECT @@SPID", otro)) spid = Convert.ToInt32(k.ExecuteScalar());
+            // El borrado se detiene a la mitad, con el plazo ya comprobado: otra sesión bloquea al socio después del respaldo.
+            Task<ResultadoLimpieza> tarea = Task.Run(() => Con<LimpiezaSocios>(3, () =>
+            {
+                tx = otro.BeginTransaction();
+                using (var k = new SqlCommand("UPDATE dbo.Miembros SET estado = estado WHERE id = " + socio, otro, tx)) k.ExecuteNonQuery();
+            }).Ejecutar(new[] { socio }, 3));
+            bool detenida = EsperarBloqueadoPor(spid);
+            Exception cambio = Error(() => Sql<int>("SET LOCK_TIMEOUT 500; UPDATE dbo.ConfiguracionGimnasio SET Valor = N'12' WHERE Clave = N'LimpiezaMesesVencido'; SELECT 1"));
+            tx.Rollback();
+            ResultadoLimpieza r = tarea.Result;
+            Comprobar("Mientras se borra, nadie puede cambiar el plazo", detenida && cambio is SqlException && ((SqlException)cambio).Number == 1222 && r.Borrados == 1 && limpieza.ObtenerMeses() == 3,
+                "detenida=" + detenida + ", cambio=" + (cambio == null ? "aceptado" : cambio.Message));
+        }
+    }
+
+    private static void ProbarCobroEnCurso(LimpiezaSocios limpieza)
+    {
+        long socio = Vencido("Cobro en curso");
+        using (var caja = new SqlConnection(_cs))
+        {
+            caja.Open();
+            SqlTransaction tx = caja.BeginTransaction();
+            int spidPlan;
+            // Se retiene el plan: el cobro real se detiene a la mitad, con el socio ya bloqueado.
+            using (var k = new SqlCommand("SELECT COUNT(*) FROM dbo.Membresias WITH (XLOCK, HOLDLOCK); SELECT @@SPID", caja, tx))
+            using (SqlDataReader lector = k.ExecuteReader()) { lector.NextResult(); lector.Read(); spidPlan = Convert.ToInt32(lector.GetValue(0)); }
+            var psi = new ProcessStartInfo(typeof(Prueba).Assembly.Location, "\"" + _cs + "\" \"" + _login + "\" cobrar " + socio) { UseShellExecute = false, RedirectStandardOutput = true };
+            using (Process cobro = Process.Start(psi))
+            {
+                Task<string> salida = cobro.StandardOutput.ReadToEndAsync();
+                bool cobroDetenido = EsperarBloqueadoPor(spidPlan);
+                int spidCobro = cobroDetenido ? Sql<int>("SELECT MIN(session_id) FROM sys.dm_exec_requests WHERE database_id = DB_ID() AND blocking_session_id = " + spidPlan) : -1;
+                Task<ResultadoLimpieza> tarea = Task.Run(() => limpieza.Ejecutar(new[] { socio }, 3));
+                bool limpiezaDetenida = EsperarBloqueadoPor(spidCobro);
+                tx.Rollback();
+                ResultadoLimpieza r = tarea.Result;
+                cobro.WaitForExit();
+                Comprobar("Con un cobro en curso la limpieza espera, y al terminar conserva al socio que acaba de renovar", cobroDetenido && limpiezaDetenida && salida.Result.Contains("COBRADO") &&
+                    r.Borrados == 0 && r.Cambiados == 1 && Sql<int>("SELECT COUNT(*) FROM dbo.Miembros m JOIN dbo.Pagos p ON p.IdMiembro = m.id WHERE m.id = " + socio + " AND m.fechaFin > GETDATE()") == 1,
+                    "cobro detenido=" + cobroDetenido + ", limpieza detenida=" + limpiezaDetenida + ", cobro=" + salida.Result.Trim() + ", borrados=" + r.Borrados + ", cambiados=" + r.Cambiados);
+            }
+        }
+    }
+
+    private static void ProbarExcepcionSinTexto(LimpiezaSocios limpieza)
+    {
+        long socio = Vencido("Entró con excepción"), antiguo = Vencido("Excepción antigua");
+        object repositorio = Activator.CreateInstance(typeof(Autorizacion).Assembly.GetType("Gym_System.Core.ExcepcionesAcceso_conexion"), Todo, null, new object[] { _cs }, null);
+        var servicio = (ServicioExcepcionesAcceso)Activator.CreateInstance(typeof(ServicioExcepcionesAcceso), Todo, null, new[] { repositorio }, null);
+        servicio.RegistrarExcepcion(socio, "  ", DecisionAccesoExcepcion.Permitido, "Olvidó renovar");
+        // Registrada antes de esta versión, sin nombre.
+        Sql<int>("INSERT INTO dbo.ExcepcionesAcceso (miembroId, decision, motivo, operadorId, operadorUsuario) SELECT " + antiguo + ", N'PERMITIDO', N'Prueba antigua', id, usuario FROM dbo.Operadores WHERE usuario = N'jefa'; SELECT 1");
+        int meses;
+        ImpedimentoLimpieza impedimento = limpieza.ObtenerPropuestos(out meses).Single(s => s.Id == antiguo).Impedimento;
+        ResultadoLimpieza r = limpieza.Ejecutar(new[] { socio, antiguo }, 3);
+        Comprobar("Una excepción registrada solo con el ID conserva el nombre tras borrar al socio; una antigua sin nombre lo impide", r.Borrados == 1 && !Existe(socio) && Existe(antiguo) &&
+            impedimento == ImpedimentoLimpieza.SinNombreGuardado && Sql<int>("SELECT COUNT(*) FROM dbo.ExcepcionesAcceso WHERE miembroId IS NULL AND socioReferencia = N'Entró con excepción'") == 1);
+    }
+
+    private static ExportacionTrimestral new_Exportacion() { return Con<ExportacionTrimestral>(0, null); }
 
     private static void ProbarExportacion(string carpeta)
     {
@@ -245,11 +467,55 @@ public static class Prueba
         Comprobar("CSV: sin teléfono, dirección ni huella", !todo.Contains("5550001111") && !todo.Contains("Calle Privada") && !todo.Contains("HUELLA_"));
         Comprobar("CSV: la exportación queda auditada", Sql<int>("SELECT COUNT(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'EXPORTAR_CSV' AND detalle = N'Trimestre=2024-T1; Pagos=4; Visitas=1'") == 1);
 
-        using (File.Open(r.Archivos[1], FileMode.Open, FileAccess.Read, FileShare.Read))
+        // Con cualquiera de los tres abierto, los tres anteriores quedan como estaban.
+        for (int i = 0; i < 3; i++)
         {
-            Comprobar("CSV: un archivo abierto da error y no deja temporales", Error(() => exportacion.Exportar(carpeta, 2024, 1)) is IOException && Directory.GetFiles(carpeta, "*.tmp").Length == 0);
+            string[] previos = EscribirPrevios(r.Archivos);
+            Exception abierto;
+            using (File.Open(r.Archivos[i], FileMode.Open, FileAccess.Read, FileShare.Read)) abierto = Error(() => exportacion.Exportar(carpeta, 2024, 1));
+            Comprobar("CSV: con " + Path.GetFileName(r.Archivos[i]) + " abierto se conservan los tres anteriores", abierto is IOException && r.Archivos.Select(File.ReadAllText).SequenceEqual(previos) &&
+                Directory.GetFiles(carpeta).Length == 3, abierto == null ? "sin error" : abierto.Message);
         }
+
+        // Fallo al colocar el tercero, con los dos primeros ya reemplazados.
+        string[] antes = EscribirPrevios(r.Archivos);
+        string[] temporales = r.Archivos.Select(a => a + ".tmp").ToArray(), anteriores = r.Archivos.Select(a => a + ".anterior").ToArray();
+        File.WriteAllText(temporales[0], "nuevo"); File.WriteAllText(temporales[1], "nuevo");
+        Exception aMedias = Error(() => typeof(ExportacionTrimestral).GetMethod("Publicar", Todo).Invoke(null, new object[] { temporales, r.Archivos.ToArray(), anteriores }));
+        Comprobar("CSV: si falla el último archivo, vuelven los tres anteriores", aMedias != null && r.Archivos.Select(File.ReadAllText).SequenceEqual(antes) && !anteriores.Any(File.Exists));
+        foreach (string temporal in temporales) File.Delete(temporal);
+
+        ProbarSesionDeExportacion(carpeta, r.Archivos, antes);
+
+        exportacion.Exportar(carpeta, 2024, 1);
+        Comprobar("CSV: al repetir la exportación se reemplazan los tres", File.ReadAllLines(r.Archivos[0]).SequenceEqual(pagos) && File.ReadAllLines(r.Archivos[1]).SequenceEqual(resumen) &&
+            File.ReadAllLines(r.Archivos[2]).SequenceEqual(visitas) && Directory.GetFiles(carpeta).Length == 3);
         Comprobar("CSV: un trimestre vacío genera solo encabezados", exportacion.Exportar(carpeta, 2023, 2).Archivos.All(a => File.ReadAllLines(a).Length == 1));
+    }
+
+    private static string[] EscribirPrevios(IEnumerable<string> archivos)
+    {
+        return archivos.Select((a, i) => { File.WriteAllText(a, "exportación anterior " + i); return "exportación anterior " + i; }).ToArray();
+    }
+
+    // La sesión termina mientras se leen los datos (primera conexión): ni archivos nuevos ni auditoría a nombre de nadie más.
+    private static void ProbarSesionDeExportacion(string carpeta, List<string> archivos, string[] antes)
+    {
+        const string auditadas = "SELECT COUNT(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'EXPORTAR_CSV'";
+        int previas = Sql<int>(auditadas);
+        var casos = new Dictionary<string, Action>
+        {
+            { "se cierra", () => SesionOperador.Cerrar() },
+            { "cambia a otro administrador", () => Sesion("jefa2", RolOperador.Admin) },
+            { "se revoca desde otro puesto", () => Sql<int>("UPDATE s SET CerradaUtc = SYSUTCDATETIME() FROM dbo.SesionesOperador s JOIN dbo.Operadores o ON o.id = s.OperadorId WHERE o.usuario = N'jefa3'; SELECT 1") }
+        };
+        foreach (KeyValuePair<string, Action> caso in casos)
+        {
+            Exception ex;
+            using (Sesion("jefa3", RolOperador.Admin)) ex = Error(() => Con<ExportacionTrimestral>(1, caso.Value).Exportar(carpeta, 2024, 1));
+            Comprobar("CSV: si la sesión " + caso.Key + " durante la lectura, no se publica nada", ex is AutorizacionException && Sql<int>(auditadas) == previas &&
+                archivos.Select(File.ReadAllText).SequenceEqual(antes) && Directory.GetFiles(carpeta).Length == 3, ex == null ? "sin error" : ex.Message);
+        }
     }
 }
 '@
@@ -259,29 +525,26 @@ $login = "gymtest_" + $dbName.Substring($dbName.Length - 8)
 $tempDir = Join-Path ([IO.Path]::GetTempPath()) $dbName
 $masterCs = "Data Source=$SqlServerInstance;Initial Catalog=master;Integrated Security=True;Connect Timeout=30"
 $testCs = "Data Source=$SqlServerInstance;Initial Catalog=$dbName;Integrated Security=True;Connect Timeout=30"
-$respaldo = $null
+$respaldos = Join-Path $tempDir "respaldos"
 try {
-    New-Item -ItemType Directory -Path (Join-Path $tempDir "csv") -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $tempDir "csv"), $respaldos -Force | Out-Null
     Copy-Item -LiteralPath $coreDll -Destination $tempDir
     $fuente = Join-Path $tempDir "Prueba.cs"; $exe = Join-Path $tempDir "Prueba.exe"
     [IO.File]::WriteAllText($fuente, $codigo, (New-Object System.Text.UTF8Encoding($true)))
     $salida = & $cscExe /nologo /target:exe "/out:$exe" /r:System.dll /r:System.Core.dll /r:System.Data.dll "/r:$(Join-Path $tempDir 'Gym_System.Core.dll')" $fuente 2>&1
     if (-not (Test-Path -LiteralPath $exe)) { throw "No compiló la prueba: $($salida -join '; ')" }
 
+    # Base que llega hasta la 012 real: el esquema histórico v1 y las migraciones 001 a 012 en orden, con sus privilegios.
     Invoke-LotesSql $masterCs "CREATE DATABASE [$dbName];"
-    $ddl = [regex]::Replace($esquema, '(?im)^\s*USE\s+master\s*;.*$', '')
+    $ddl = Get-Content -LiteralPath (Join-Path $RepoRoot "scripts\fixtures\SistemaGimnasio_v1_inicial.sql") -Raw -Encoding UTF8
+    $ddl = [regex]::Replace($ddl, '(?im)^\s*USE\s+master\s*;.*$', '')
     $ddl = [regex]::Replace($ddl, "(?is)IF\s+DB_ID\('SistemaGimnasio'\).*?END\s*;?", '')
     $ddl = [regex]::Replace($ddl, '(?im)^\s*USE\s+\[?SistemaGimnasio\]?\s*;.*$', '')
     Invoke-LotesSql $testCs $ddl
+    $anteriores013 = @(Get-ChildItem -LiteralPath (Join-Path $RepoRoot "database\migrations") -Filter "*.sql" | Where-Object { $_.Name -lt "013" } | Sort-Object Name)
+    foreach ($archivo in $anteriores013) { Invoke-LotesSql $testCs (Get-Content -LiteralPath $archivo.FullName -Raw -Encoding UTF8) }
 
-    # Como una base anterior a la 013: se retira lo que añade y se aplica dos veces.
-    Invoke-LotesSql $testCs "DROP INDEX IX_Pagos_Fecha ON dbo.Pagos; DROP INDEX IX_Visitas_Fecha ON dbo.Visitas; DROP PROCEDURE dbo.usp_Configuracion_FijarMesesLimpieza; DROP PROCEDURE dbo.usp_Limpieza_Respaldar;"
-    Invoke-LotesSql $testCs "CREATE ROLE rl_GymAppRuntime; CREATE LOGIN [$login] WITH PASSWORD = N'$([guid]::NewGuid().ToString())aA1!', CHECK_POLICY = OFF; CREATE USER [$login] FOR LOGIN [$login]; ALTER ROLE rl_GymAppRuntime ADD MEMBER [$login];"
-    Invoke-LotesSql $testCs $mig
-    Invoke-LotesSql $testCs $mig
-    $objetos = Get-Escalar $testCs "SELECT (SELECT COUNT(*) FROM sys.indexes WHERE name IN (N'IX_Pagos_Fecha', N'IX_Visitas_Fecha')) + (SELECT COUNT(*) FROM sys.procedures WHERE name IN (N'usp_Configuracion_FijarMesesLimpieza', N'usp_Limpieza_Respaldar'));"
-    Assert-Check "La migración 013 se aplica dos veces y crea índices y procedimientos" ([int]$objetos -eq 4) "$objetos de 4"
-
+    Invoke-LotesSql $testCs "IF DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime') IS NULL CREATE ROLE rl_GymAppRuntime; CREATE LOGIN [$login] WITH PASSWORD = N'$([guid]::NewGuid().ToString())aA1!', CHECK_POLICY = OFF; CREATE USER [$login] FOR LOGIN [$login]; ALTER ROLE rl_GymAppRuntime ADD MEMBER [$login];"
     $sqlPriv = $privilegios -replace '\$\(AppSqlUser\)', $login
     $sqlPriv = [regex]::Replace($sqlPriv, '(?im)^\s*:.*$', '')
     $sqlPriv = [regex]::Replace($sqlPriv, '(?im)^\s*USE\s+\[?SistemaGimnasio\]?\s*;?\s*$', '')
@@ -290,6 +553,8 @@ try {
     Invoke-LotesSql $testCs @"
 INSERT INTO dbo.Operadores (usuario, nombreCompleto, rol, claveHash, claveSal, claveIteraciones, claveAlgoritmo, activo, requiereCambioClave) VALUES
  (N'jefa', N'Jefa de Prueba', N'admin', N'HASH_jefa', N'SAL', 600000, N'PBKDF2-SHA256', 1, 0),
+ (N'jefa2', N'Jefa Dos', N'admin', N'HASH_jefa2', N'SAL', 600000, N'PBKDF2-SHA256', 1, 0),
+ (N'jefa3', N'Jefa Tres', N'admin', N'HASH_jefa3', N'SAL', 600000, N'PBKDF2-SHA256', 1, 0),
  (N'recep', N'Recepción de Prueba', N'recepcion', N'HASH_recep', N'SAL', 600000, N'PBKDF2-SHA256', 1, 0);
 INSERT INTO dbo.Membresias (nombre, duracion, precio, unidadDuracion) VALUES (N'Mensual', 1, 450, N'Meses');
 DECLARE @h DATETIME = CONVERT(DATE, GETDATE()), @p BIGINT = SCOPE_IDENTITY(), @op BIGINT = (SELECT id FROM dbo.Operadores WHERE usuario = N'jefa');
@@ -297,7 +562,7 @@ INSERT INTO dbo.Miembros (nombre, telefono, direccion, edad, estado, fechaRegist
  (N'Activo', N'5550001111', N'Calle Privada 1', 30, N'Activo', @h, @h, DATEADD(DAY, 10, @h), @p, N'HUELLA_A'),
  (N'Vencido 13 meses', N'5550001111', N'Calle Privada 1', 30, N'Inactivo', @h, DATEADD(MONTH, -14, @h), DATEADD(MONTH, -13, @h), @p, N'HUELLA_B'),
  (N'Vencido sin nombre en pagos', NULL, NULL, NULL, N'Inactivo', @h, DATEADD(MONTH, -14, @h), DATEADD(DAY, 1, DATEADD(MONTH, -13, @h)), @p, NULL),
- (N'Vencido 4 meses', NULL, NULL, NULL, N'Inactivo', @h, DATEADD(MONTH, -5, @h), DATEADD(DAY, -2, DATEADD(MONTH, -4, @h)), @p, NULL),
+ (N'Vencido 4 meses', NULL, NULL, NULL, N'Inactivo', @h, DATEADD(MONTH, -5, @h), DATEADD(DAY, -2, DATEADD(MONTH, -4, @h)), @p, N'HUELLA_C'),
  (N'Renueva a tiempo', NULL, NULL, NULL, N'Inactivo', @h, DATEADD(MONTH, -5, @h), DATEADD(DAY, -1, DATEADD(MONTH, -4, @h)), @p, NULL),
  (N'Excluido', NULL, NULL, NULL, N'Inactivo', @h, DATEADD(MONTH, -5, @h), DATEADD(MONTH, -4, @h), @p, NULL),
  (N'Justo en el límite', NULL, NULL, NULL, N'Inactivo', @h, DATEADD(MONTH, -4, @h), DATEADD(MONTH, -3, @h), @p, NULL),
@@ -312,26 +577,35 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'=HYPERLINK("x")', '202
 INSERT INTO dbo.Asistencias (IdMiembro, Origen, NombreSocioHistorico) SELECT id, N'HUELLA', nombre FROM dbo.Miembros WHERE nombre = N'Vencido 13 meses';
 "@
 
-    $psi = New-Object System.Diagnostics.ProcessStartInfo($exe, "`"$testCs`" `"$login`" `"$(Join-Path $tempDir 'csv')`"")
+    # Actualización a la 013, dos veces: añade sus objetos y permisos sin tocar los datos.
+    $contarObjetos = "SELECT (SELECT COUNT(*) FROM sys.indexes WHERE name IN (N'IX_Pagos_Fecha', N'IX_Visitas_Fecha')) + (SELECT COUNT(*) FROM sys.procedures p WHERE p.name IN (N'usp_Configuracion_FijarMesesLimpieza', N'usp_Limpieza_Respaldar') AND EXISTS (SELECT 1 FROM sys.database_permissions d WHERE d.major_id = p.object_id AND d.permission_name = N'EXECUTE' AND d.state = 'G' AND d.grantee_principal_id = DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime')));"
+    $resumenDatos = "SELECT CONCAT((SELECT CHECKSUM_AGG(CHECKSUM(*)) FROM dbo.Miembros), '|', (SELECT CHECKSUM_AGG(CHECKSUM(*)) FROM dbo.Pagos), '|', (SELECT CHECKSUM_AGG(CHECKSUM(*)) FROM dbo.Visitas), '|', (SELECT CHECKSUM_AGG(CHECKSUM(*)) FROM dbo.Asistencias), '|', (SELECT COUNT(*) FROM dbo.Pagos));"
+    $objetosAntes = [int](Get-Escalar $testCs $contarObjetos); $datosAntes = Get-Escalar $testCs $resumenDatos
+    Invoke-LotesSql $testCs $mig
+    Invoke-LotesSql $testCs $mig
+    $objetos = [int](Get-Escalar $testCs $contarObjetos); $datosDespues = Get-Escalar $testCs $resumenDatos
+    Assert-Check "Una base en la 012 real se actualiza a la 013 (dos veces) sin cambiar datos" (($anteriores013.Count -eq 12) -and ($objetosAntes -eq 0) -and ($objetos -eq 4) -and ($datosAntes -eq $datosDespues)) "objetos: $objetosAntes -> $objetos; datos: $datosAntes -> $datosDespues"
+    Invoke-LotesSql $testCs $sqlPriv
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo($exe, "`"$testCs`" `"$login`" `"$(Join-Path $tempDir 'csv')`" `"$respaldos`"")
     $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
     $proc = [System.Diagnostics.Process]::Start($psi)
     $lineas = $proc.StandardOutput.ReadToEnd() -split "`r?`n"; $proc.WaitForExit()
     foreach ($linea in $lineas) {
         $partes = $linea -split "`t", 3
-        if ($partes[0] -eq "RESPALDO") { $respaldo = $partes[1] }
-        elseif ($partes.Count -eq 3) { Assert-Check $partes[1] ($partes[0] -eq "PASS") $partes[2] }
+        if ($partes.Count -eq 3) { Assert-Check $partes[1] ($partes[0] -eq "PASS") $partes[2] }
     }
-    Assert-Check "Se ejecutaron todas las comprobaciones" ($passedChecks + $failedChecks -ge 31) "$($passedChecks + $failedChecks)"
+    Assert-Check "Se ejecutaron todas las comprobaciones" ($passedChecks + $failedChecks -ge 46) "$($passedChecks + $failedChecks)"
 } catch {
     Assert-Check "Prueba de configuración" $false $_.Exception.Message
 } finally {
     [System.Data.SqlClient.SqlConnection]::ClearAllPools()
-    # Borra solo el respaldo de esta base de prueba (la cuenta del servicio es la dueña del archivo).
-    if ($respaldo -and ($respaldo -like "*$dbName*")) {
-        try { Invoke-LotesSql $masterCs "EXEC master.sys.xp_delete_files N'$respaldo';" } catch { Write-Host "[WARN] Respaldo de prueba sin borrar: $respaldo" -ForegroundColor Yellow }
-    }
+    # Borra solo los respaldos de esta base de prueba (la cuenta del servicio es la dueña de los archivos; en LocalDB van en la carpeta temporal).
     try {
-        Invoke-LotesSql $masterCs "IF DB_ID(N'$dbName') IS NOT NULL BEGIN ALTER DATABASE [$dbName] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$dbName]; END; IF SUSER_ID(N'$login') IS NOT NULL DROP LOGIN [$login]; EXEC msdb.dbo.sp_delete_database_backuphistory N'$dbName';"
+        Invoke-LotesSql $masterCs "DECLARE @b NVARCHAR(400); DECLARE c CURSOR LOCAL FOR SELECT f.physical_device_name FROM msdb.dbo.backupset b JOIN msdb.dbo.backupmediafamily f ON f.media_set_id = b.media_set_id WHERE b.database_name = N'$dbName'; OPEN c; FETCH NEXT FROM c INTO @b; WHILE @@FETCH_STATUS = 0 BEGIN EXEC master.sys.xp_delete_files @b; FETCH NEXT FROM c INTO @b; END;"
+    } catch { Write-Host "[WARN] Respaldos de prueba sin borrar: $($_.Exception.Message)" -ForegroundColor Yellow }
+    try {
+        Invoke-LotesSql $masterCs "IF DB_ID(N'${dbName}_restaurada') IS NOT NULL DROP DATABASE [${dbName}_restaurada]; IF DB_ID(N'$dbName') IS NOT NULL BEGIN ALTER DATABASE [$dbName] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$dbName]; END; IF SUSER_ID(N'$login') IS NOT NULL DROP LOGIN [$login]; EXEC msdb.dbo.sp_delete_database_backuphistory N'$dbName';"
     } catch { Write-Host "[WARN] Limpieza de la base temporal: $($_.Exception.Message)" -ForegroundColor Yellow }
     Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
 }

@@ -14,14 +14,26 @@ sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/013_co
 
 1. **Revisar lista** muestra a cada socio, cuándo venció y su último pago. Se quita la marca a quien se quiera conservar.
 2. Al confirmar, el sistema hace un respaldo completo. **Si el respaldo falla, no se borra a nadie.**
-3. Borra a los marcados que sigan cumpliendo la regla. Quien renovó entretanto en otro puesto se conserva.
+3. Borra a los marcados que sigan cumpliendo la regla y **no hayan cambiado desde antes del respaldo**. El resultado indica a cuántos se conservó y por qué.
+
+Al borrar se comprueba todo otra vez, con los socios y el plazo bloqueados:
+
+- **Renovó en otro puesto:** se conserva. Si hay un cobro en curso, la limpieza espera a que termine.
+- **Cambiaron sus datos, su huella, sus pagos o sus entradas durante el respaldo:** se conserva, porque el respaldo podría tener solo la versión anterior.
+- **Tiene un cobro sin resolver:** se conserva (ver la tabla).
+- **Otro administrador cambió el plazo** después de mostrarse la lista: no se borra a nadie. Hay que abrir la lista otra vez.
 
 | Qué | Resultado |
 | :--- | :--- |
 | Datos del socio y su huella | Se borran. Para volver, hay que darlo de alta otra vez |
 | Pagos y entradas | Se conservan con el nombre, sin número de miembro |
 | Socio sin membresía | No entra: nunca venció |
-| Socio con pagos antiguos sin nombre guardado | Aparece, pero no se puede marcar: sus pagos quedarían sin titular |
+| Socio con pagos o excepciones de acceso antiguos sin nombre guardado | Aparece, pero no se puede marcar: esos registros quedarían sin titular |
+| Socio con un cobro iniciado y sin resolver | Aparece como «Cobro sin resolver» y no se puede marcar: si se borrara, ese cobro ya no podría completarse |
+
+Un cobro cuenta como **sin resolver** si se inició hace 30 días o menos y no terminó en pago ni en anulación. Se resuelve en la ventana de cobro del puesto que lo inició, con «Verificar estado del cobro» o «Anular cobro pendiente». Ese puesto solo lo recuerda mientras el programa sigue abierto, así que pasados 30 días se considera abandonado y deja de impedir la limpieza.
+
+Las excepciones de acceso registradas solo con el ID del socio guardan ahora también su nombre.
 
 El respaldo queda en la carpeta de respaldos de la instancia SQL como `<base>_antes_limpieza_<fecha>.bak`. **Contiene los datos y las huellas borradas**: aplíquele la misma custodia y retención que a los demás ([OPERATIONS.md](OPERATIONS.md), sección 1.5). La aplicación no borra estos archivos.
 
@@ -40,7 +52,8 @@ Guarda tres archivos CSV en la carpeta elegida:
 - No incluyen teléfono, dirección, edad ni huella. Sí llevan nombres: guárdelos en un lugar seguro.
 - Un socio borrado aparece sin número. En el resumen, dos socios borrados con el mismo nombre se suman en una fila; el detalle los distingue por fecha.
 - Usan UTF-8, coma como separador y punto decimal.
-- Cada exportación queda en la auditoría como `EXPORTAR_CSV`.
+- Si ya existen los archivos de ese trimestre, se reemplazan los tres o ninguno. Si uno está abierto en Excel, los tres anteriores quedan como estaban.
+- Cada exportación queda en la auditoría como `EXPORTAR_CSV`, a nombre de quien la inició. Si su sesión se cierra o cambia antes de terminar, no se guarda ningún archivo.
 
 ## 3. Miembros abre en «Activos»
 
@@ -54,4 +67,4 @@ Los demás filtros siguen a un clic. Si la búsqueda coincide con alguien fuera 
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-configuracion.ps1 -SqlServerInstance "(localdb)\MSSQLLocalDB" -RequireSql
 ```
 
-Necesita la solución compilada en Release. Usa una base y un login temporales, y los elimina al terminar.
+Necesita la solución compilada en Release. Usa bases y un login temporales, y los elimina al terminar. Si la instancia no tiene carpeta de respaldos (LocalDB), usa una temporal solo en la base de prueba; el respaldo y su restauración son reales.

@@ -8,6 +8,16 @@ using System.Linq;
 
 namespace Gym_System.Core
 {
+    /// <summary>Motivo por el que un socio vencido aparece en la lista pero no se puede borrar.</summary>
+    public enum ImpedimentoLimpieza
+    {
+        Ninguno = 0,
+        /// <summary>Tiene pagos o excepciones de acceso que no guardaron su nombre: al borrarlo quedarían sin titular.</summary>
+        SinNombreGuardado = 1,
+        /// <summary>Tiene un cobro reciente iniciado y sin resolver: al borrarlo ya no podría completarse.</summary>
+        CobroPendiente = 2
+    }
+
     /// <summary>Socio con la membresía vencida desde hace más del plazo configurado.</summary>
     public sealed class SocioParaLimpieza
     {
@@ -17,15 +27,17 @@ namespace Gym_System.Core
         public DateTime VencioEl { get; set; }
         public int MesesVencido { get; set; }
         public DateTime? UltimoPago { get; set; }
-        /// <summary>Tiene pagos antiguos que no guardaron su nombre: al borrarlo quedarían sin titular.</summary>
-        public bool PagosSinNombre { get; set; }
+        public ImpedimentoLimpieza Impedimento { get; set; }
     }
 
     public sealed class ResultadoLimpieza
     {
         public int Borrados { get; set; }
-        /// <summary>Elegidos que ya no cumplían la regla al borrar (renovaron, se dieron de baja en otro puesto o cambió el plazo).</summary>
+        /// <summary>Todos los elegidos que no se borraron: los dos grupos siguientes y los que ya no cumplían la regla (p. ej. renovaron).</summary>
         public int Omitidos { get; set; }
+        /// <summary>Sus datos, su huella o su historial cambiaron después de empezar el respaldo, que podría no tener la última versión.</summary>
+        public int Cambiados { get; set; }
+        public int ConCobroPendiente { get; set; }
         public string ArchivoRespaldo { get; set; }
     }
 
@@ -39,18 +51,39 @@ namespace Gym_System.Core
         public const int MesesMaximo = 12;
         public const int MesesPorDefecto = 12;
 
+        /// <summary>
+        /// Días que un cobro iniciado y sin resolver impide borrar al socio. La referencia pendiente solo vive en la memoria del programa
+        /// que la inició: pasado este plazo se considera abandonada y deja de bloquear.
+        /// </summary>
+        public const int DiasCobroPendiente = 30;
+
         private const string Migracion = "013_configuracion_limpieza.sql";
 
         // El plazo y la fecha salen siempre del servidor: la lista mostrada y el borrado aplican la misma regla.
         // Quien nunca tuvo membresía (fechaFin NULL) no está vencido y no entra.
+        // HOLDLOCK: dentro de la transacción de borrado nadie puede cambiar el plazo hasta que termine.
         private const string Corte = @"
-            DECLARE @Meses INT = (SELECT TRY_CONVERT(INT, Valor) FROM dbo.ConfiguracionGimnasio WHERE Clave = N'LimpiezaMesesVencido');
+            DECLARE @Meses INT = (SELECT TRY_CONVERT(INT, Valor) FROM dbo.ConfiguracionGimnasio WITH (HOLDLOCK) WHERE Clave = N'LimpiezaMesesVencido');
             IF @Meses IS NULL OR @Meses NOT BETWEEN 3 AND 12 SET @Meses = 12;
             DECLARE @Hoy DATETIME = CONVERT(DATE, SYSDATETIME());
             DECLARE @Corte DATETIME = DATEADD(MONTH, -@Meses, @Hoy);";
 
-        private const string PagosSinNombre =
-            "EXISTS (SELECT 1 FROM dbo.Pagos p WHERE p.IdMiembro = m.id AND NULLIF(LTRIM(RTRIM(p.NombreSocioHistorico)), N'') IS NULL)";
+        private const string SinNombreGuardado = @"
+            (EXISTS (SELECT 1 FROM dbo.Pagos p WHERE p.IdMiembro = m.id AND NULLIF(LTRIM(RTRIM(p.NombreSocioHistorico)), N'') IS NULL)
+             OR EXISTS (SELECT 1 FROM dbo.ExcepcionesAcceso x WHERE x.miembroId = m.id AND NULLIF(LTRIM(RTRIM(x.socioReferencia)), N'') IS NULL))";
+
+        // Referencia emitida (migración 007) que no terminó en pago ni en anulación.
+        private static readonly string CobroPendiente = @"
+            EXISTS (SELECT 1 FROM dbo.ReferenciasCobroEmitidas r
+                    WHERE r.IdMiembro = m.id
+                      AND r.FechaEmisionUtc >= DATEADD(DAY, -" + DiasCobroPendiente.ToString(CultureInfo.InvariantCulture) + @", SYSUTCDATETIME())
+                      AND NOT EXISTS (SELECT 1 FROM dbo.Pagos p WHERE p.ReferenciaOperacion = r.ReferenciaOperacion)
+                      AND NOT EXISTS (SELECT 1 FROM dbo.ReferenciasCobroAnuladas a WHERE a.ReferenciaOperacion = r.ReferenciaOperacion))";
+
+        // Elegidos como tabla. XML y no STRING_SPLIT, que exige nivel de compatibilidad 130 y una base restaurada puede tener menos.
+        private const string Elegidos = @"
+            DECLARE @Elegidos TABLE (id BIGINT NOT NULL PRIMARY KEY);
+            INSERT INTO @Elegidos (id) SELECT x.n.value('.', 'BIGINT') FROM @Ids.nodes('/i') AS x(n);";
 
         private readonly string connectionString;
         private readonly Action<SqlConnection> alAbrirConexion;
@@ -115,7 +148,7 @@ namespace Gym_System.Core
             {
                 cmd.CommandType = CommandType.StoredProcedure;
                 cmd.Parameters.Add("@Meses", SqlDbType.Int).Value = meses;
-                EjecutarProcedimiento(cmd, operador, permiso);
+                EjecutarProcedimiento(cmd, operador, permiso, SesionOperador.ObtenerGeneracionSiCoincide(operador));
             }
         }
 
@@ -125,21 +158,23 @@ namespace Gym_System.Core
             Autorizacion.ValidarSinRenovar(PermisoOperacion.EliminarSocio, "Contar socios para limpieza");
             using (SqlConnection conn = Abrir())
             using (SqlCommand cmd = new SqlCommand(
-                Corte + " SELECT COUNT(*) FROM dbo.Miembros m WHERE m.fechaFin < @Corte AND NOT " + PagosSinNombre + ";", conn))
+                Corte + " SELECT COUNT(*) FROM dbo.Miembros m WHERE m.fechaFin < @Corte AND NOT " + SinNombreGuardado + " AND NOT " + CobroPendiente + ";", conn))
             {
                 return Convert.ToInt32(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
             }
         }
 
-        public List<SocioParaLimpieza> ObtenerPropuestos()
+        /// <param name="meses">Plazo con el que se hizo la lista; <see cref="Ejecutar"/> exige que siga siendo el mismo.</param>
+        public List<SocioParaLimpieza> ObtenerPropuestos(out int meses)
         {
             Autorizacion.Exigir(PermisoOperacion.EliminarSocio, "Consultar socios para limpieza");
 
-            const string query = Corte + @"
+            string query = Corte + @"
+                SELECT @Meses;
                 SELECT m.id, m.nombre, me.nombre AS plan_, m.fechaFin,
                        DATEDIFF(MONTH, m.fechaFin, @Hoy) - CASE WHEN DATEADD(MONTH, DATEDIFF(MONTH, m.fechaFin, @Hoy), m.fechaFin) > @Hoy THEN 1 ELSE 0 END AS meses,
                        (SELECT MAX(p.Fecha) FROM dbo.Pagos p WHERE p.IdMiembro = m.id) AS ultimoPago,
-                       CASE WHEN " + PagosSinNombre + @" THEN 1 ELSE 0 END AS sinNombre
+                       CASE WHEN " + SinNombreGuardado + @" THEN 1 WHEN " + CobroPendiente + @" THEN 2 ELSE 0 END AS impedimento
                 FROM dbo.Miembros m
                 LEFT JOIN dbo.Membresias me ON me.id = m.idMembresia
                 WHERE m.fechaFin < @Corte
@@ -150,6 +185,9 @@ namespace Gym_System.Core
             using (SqlCommand cmd = new SqlCommand(query, conn))
             using (SqlDataReader reader = cmd.ExecuteReader())
             {
+                reader.Read();
+                meses = reader.GetInt32(0);
+                reader.NextResult();
                 while (reader.Read())
                 {
                     lista.Add(new SocioParaLimpieza
@@ -160,7 +198,7 @@ namespace Gym_System.Core
                         VencioEl = reader.GetDateTime(3),
                         MesesVencido = reader.GetInt32(4),
                         UltimoPago = reader.IsDBNull(5) ? (DateTime?)null : reader.GetDateTime(5),
-                        PagosSinNombre = reader.GetInt32(6) == 1
+                        Impedimento = (ImpedimentoLimpieza)reader.GetInt32(6)
                     });
                 }
             }
@@ -169,10 +207,11 @@ namespace Gym_System.Core
         }
 
         /// <summary>
-        /// Respalda la base y después borra a los elegidos que sigan cumpliendo la regla. Si el respaldo falla no se borra a nadie; si
-        /// falla el borrado o su auditoría, se revierte completo.
+        /// Respalda la base y después borra a los elegidos que sigan cumpliendo la regla y no hayan cambiado desde antes del respaldo. Si
+        /// el respaldo falla o el plazo ya no es el de la lista confirmada, no se borra a nadie; si falla el borrado o su auditoría, se
+        /// revierte completo.
         /// </summary>
-        public ResultadoLimpieza Ejecutar(IEnumerable<long> elegidos)
+        public ResultadoLimpieza Ejecutar(IEnumerable<long> elegidos, int mesesConfirmados)
         {
             const PermisoOperacion permiso = PermisoOperacion.EliminarSocio;
             OperadorAutenticado operador = Autorizacion.Exigir(permiso, "Limpieza de socios vencidos");
@@ -184,7 +223,15 @@ namespace Gym_System.Core
                 throw new ArgumentException("Elige al menos un socio.", nameof(elegidos));
             }
 
-            ResultadoLimpieza resultado = new ResultadoLimpieza { ArchivoRespaldo = Respaldar(operador, permiso) };
+            // La versión de cada socio se toma ANTES de respaldar: si al borrar es la misma, el respaldo la contiene.
+            Dictionary<long, string> antes;
+            using (SqlConnection conn = Abrir())
+            {
+                ExigirPlazoConfirmado(conn, null, mesesConfirmados);
+                antes = LeerVersiones(conn, null, ids);
+            }
+
+            ResultadoLimpieza resultado = new ResultadoLimpieza { ArchivoRespaldo = Respaldar(operador, permiso, generacionSesion) };
             List<long> borrados = new List<long>();
 
             using (SqlConnection conn = Abrir())
@@ -193,26 +240,35 @@ namespace Gym_System.Core
                 Action revertirSeguro = () => { try { transaccion.Rollback(); } catch { } };
                 try
                 {
+                    // Orden de bloqueo: sesión -> plazo -> socios, el mismo que siguen el cambio de plazo y los cobros.
                     Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, permiso, revertirSeguro);
                     Autorizacion.VerificarSesionServidorEnTransaccion(
                         conn, transaccion, operador, permiso, generacionSesion, renovarEnServidor: true, alRevertirAntesDeCerrar: revertirSeguro);
+                    ExigirPlazoConfirmado(conn, transaccion, mesesConfirmados);
 
-                    // La regla se vuelve a comprobar aquí: quien haya renovado desde que se mostró la lista no se borra.
-                    const string borrar = Corte + @"
+                    // Espera a cualquier cobro o edición en curso y deja bloqueados a los elegidos hasta el final.
+                    Dictionary<long, string> ahora = LeerVersiones(conn, transaccion, ids);
+                    long[] iguales = ids.Where(id => ahora.ContainsKey(id) && antes.ContainsKey(id) && ahora[id] == antes[id]).ToArray();
+                    resultado.Cambiados = ahora.Count - iguales.Length;
+
+                    // La regla se vuelve a comprobar aquí, ya con los socios bloqueados: quien haya renovado no se borra.
+                    string borrar = Corte + Elegidos + @"
                         DECLARE @Borrados TABLE (id BIGINT NOT NULL PRIMARY KEY);
+                        SELECT COUNT(*) FROM dbo.Miembros m JOIN @Elegidos e ON e.id = m.id
+                        WHERE m.fechaFin < @Corte AND NOT " + SinNombreGuardado + " AND " + CobroPendiente + @";
                         DELETE m
                         OUTPUT deleted.id INTO @Borrados (id)
-                        FROM dbo.Miembros m
-                        WHERE m.id IN (SELECT TRY_CONVERT(BIGINT, value) FROM STRING_SPLIT(@Ids, N','))
-                          AND m.fechaFin < @Corte
-                          AND NOT " + PagosSinNombre + @";
+                        FROM dbo.Miembros m JOIN @Elegidos e ON e.id = m.id
+                        WHERE m.fechaFin < @Corte AND NOT " + SinNombreGuardado + " AND NOT " + CobroPendiente + @";
                         SELECT id FROM @Borrados ORDER BY id;";
                     using (SqlCommand cmd = new SqlCommand(borrar, conn, transaccion))
                     {
-                        cmd.Parameters.Add("@Ids", SqlDbType.NVarChar, -1).Value =
-                            string.Join(",", ids.Select(id => id.ToString(CultureInfo.InvariantCulture)));
+                        AgregarIds(cmd, iguales);
                         using (SqlDataReader reader = cmd.ExecuteReader())
                         {
+                            reader.Read();
+                            resultado.ConCobroPendiente = reader.GetInt32(0);
+                            reader.NextResult();
                             while (reader.Read())
                             {
                                 borrados.Add(reader.GetInt64(0));
@@ -238,9 +294,11 @@ namespace Gym_System.Core
                         entidad: "Miembro",
                         detalle: string.Format(
                             CultureInfo.InvariantCulture,
-                            "Elegidos={0}; Borrados={1}; Respaldo={2}",
+                            "Elegidos={0}; Borrados={1}; Cambiados={2}; CobroPendiente={3}; Respaldo={4}",
                             ids.Length,
                             borrados.Count,
+                            resultado.Cambiados,
+                            resultado.ConCobroPendiente,
                             System.IO.Path.GetFileName(resultado.ArchivoRespaldo)),
                         operadorExplicito: operador));
 
@@ -264,7 +322,67 @@ namespace Gym_System.Core
             return resultado;
         }
 
-        private string Respaldar(OperadorAutenticado operador, PermisoOperacion permiso)
+        private static void ExigirPlazoConfirmado(SqlConnection conn, SqlTransaction transaccion, int mesesConfirmados)
+        {
+            using (SqlCommand cmd = new SqlCommand(Corte + " SELECT @Meses;", conn, transaccion))
+            {
+                int actual = Convert.ToInt32(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+                if (actual != mesesConfirmados)
+                {
+                    throw new InvalidOperationException(string.Format(
+                        CultureInfo.InvariantCulture,
+                        "El plazo cambió de {0} a {1} meses después de mostrar la lista. No se borró a nadie.",
+                        mesesConfirmados,
+                        actual));
+                }
+            }
+        }
+
+        /// <summary>
+        /// Versión de cada socio: resumen SHA-256 de toda su fila (huella incluida) y último pago, entrada y excepción vinculados.
+        /// En una transacción los deja además bloqueados con el mismo UPDLOCK que toman los cobros.
+        /// </summary>
+        private static Dictionary<long, string> LeerVersiones(SqlConnection conn, SqlTransaction transaccion, long[] ids)
+        {
+            // Dos consultas: con READ_COMMITTED_SNAPSHOT, la segunda ya ve lo que confirmó quien tenía bloqueado al socio.
+            string query = Elegidos + @"
+                SELECT m.id, HASHBYTES('SHA2_256', (SELECT m.* FOR XML RAW))
+                FROM @Elegidos e JOIN dbo.Miembros m" + (transaccion == null ? string.Empty : " WITH (UPDLOCK, ROWLOCK)") + @" ON m.id = e.id
+                ORDER BY m.id;
+                SELECT e.id, CONCAT((SELECT MAX(p.id) FROM dbo.Pagos p WHERE p.IdMiembro = e.id), N'|',
+                                    (SELECT MAX(a.id) FROM dbo.Asistencias a WHERE a.IdMiembro = e.id), N'|',
+                                    (SELECT MAX(x.id) FROM dbo.ExcepcionesAcceso x WHERE x.miembroId = e.id))
+                FROM @Elegidos e;";
+            Dictionary<long, string> versiones = new Dictionary<long, string>();
+            using (SqlCommand cmd = new SqlCommand(query, conn, transaccion))
+            {
+                AgregarIds(cmd, ids);
+                using (SqlDataReader reader = cmd.ExecuteReader())
+                {
+                    while (reader.Read())
+                    {
+                        versiones[reader.GetInt64(0)] = Convert.ToBase64String((byte[])reader.GetValue(1));
+                    }
+
+                    reader.NextResult();
+                    while (reader.Read())
+                    {
+                        long id = reader.GetInt64(0);
+                        if (versiones.ContainsKey(id)) versiones[id] += "|" + reader.GetString(1);
+                    }
+                }
+            }
+
+            return versiones;
+        }
+
+        private static void AgregarIds(SqlCommand cmd, long[] ids)
+        {
+            cmd.Parameters.Add("@Ids", SqlDbType.Xml).Value =
+                string.Concat(ids.Select(id => "<i>" + id.ToString(CultureInfo.InvariantCulture) + "</i>"));
+        }
+
+        private string Respaldar(OperadorAutenticado operador, PermisoOperacion permiso, long generacionSesion)
         {
             using (SqlConnection conn = Abrir())
             using (SqlCommand cmd = new SqlCommand("dbo.usp_Limpieza_Respaldar", conn))
@@ -273,7 +391,7 @@ namespace Gym_System.Core
                 cmd.CommandTimeout = 600;
                 SqlParameter archivo = cmd.Parameters.Add("@Archivo", SqlDbType.NVarChar, 400);
                 archivo.Direction = ParameterDirection.Output;
-                EjecutarProcedimiento(cmd, operador, permiso);
+                EjecutarProcedimiento(cmd, operador, permiso, generacionSesion);
 
                 string ruta = archivo.Value as string;
                 if (string.IsNullOrWhiteSpace(ruta))
@@ -285,11 +403,11 @@ namespace Gym_System.Core
             }
         }
 
-        private static void EjecutarProcedimiento(SqlCommand cmd, OperadorAutenticado operador, PermisoOperacion permiso)
+        private static void EjecutarProcedimiento(SqlCommand cmd, OperadorAutenticado operador, PermisoOperacion permiso, long generacionSesion)
         {
             try
             {
-                Autorizacion.EjecutarConTokenSesion(cmd, operador, permiso, SesionOperador.ObtenerGeneracionSiCoincide(operador));
+                Autorizacion.EjecutarConTokenSesion(cmd, operador, permiso, generacionSesion);
             }
             catch (SqlException ex) when (ex.Number == 2812)
             {

@@ -1355,6 +1355,18 @@ try {
     $esquema = [regex]::Replace($esquema, '(?im)^\s*USE\s+master\s*;.*$', '')
     $esquema = [regex]::Replace($esquema, '(?is)IF\s+DB_ID\s*\(\s*''SistemaGimnasio''\s*\)\s*IS\s*NULL\s*BEGIN\s*CREATE\s+DATABASE\s+SistemaGimnasio;\s*END', '')
     $esquema = [regex]::Replace($esquema, '(?im)^\s*USE\s+SistemaGimnasio\s*;', "USE [$dbName];")
+    # LocalDB no define carpeta de respaldos y el producto se niega a borrar sin ella: se le da una. El respaldo sigue siendo real.
+    $sinCarpeta = New-Object System.Data.SqlClient.SqlCommand("SELECT CASE WHEN SERVERPROPERTY('InstanceDefaultBackupPath') IS NULL THEN 1 ELSE 0 END;", (New-Object System.Data.SqlClient.SqlConnection($masterCs)))
+    $sinCarpeta.Connection.Open()
+    try {
+        if ([int]$sinCarpeta.ExecuteScalar() -eq 1) {
+            $respaldos = Join-Path $tempDir "respaldos"
+            New-Item -ItemType Directory -Path $respaldos -Force | Out-Null
+            $consulta = "SERVERPROPERTY('InstanceDefaultBackupPath')"
+            if (-not $esquema.Contains($consulta)) { throw "El esquema ya no toma la carpeta de respaldos de $consulta." }
+            $esquema = $esquema.Replace($consulta, "N'" + $respaldos.Replace("'", "''") + "'")
+        }
+    } finally { $sinCarpeta.Connection.Dispose() }
     Invoke-LotesSql $testCs $esquema
     # Datos sintéticos: vence pronto con huella, activo sin huella, vencido, sin membresía y textos largos.
     Invoke-LotesSql $testCs @"

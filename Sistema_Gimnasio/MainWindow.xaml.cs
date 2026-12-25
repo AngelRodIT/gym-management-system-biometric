@@ -546,10 +546,13 @@ namespace Sistema_Gimnasio
             });
         }
 
+        private int _consultaAvisoLimpieza;
+
         // «Configuración (3)»: aviso, sin interrumpir, de que hay socios vencidos por revisar. Se consulta en segundo plano al iniciar
         // sesión; si falla, el menú queda sin número y la propia vista mostrará el error al abrirla.
         private void ActualizarAvisoLimpieza()
         {
+            int consulta = ++_consultaAvisoLimpieza;
             txtConfiguracion.Text = "Configuración";
             configuracionButton.ToolTip = "Configuración";
             if (!Autorizacion.TienePermisoActual(PermisoOperacion.ConfigurarSistema)) return;
@@ -562,7 +565,8 @@ namespace Sistema_Gimnasio
                 if (total == 0 || Dispatcher.HasShutdownStarted) return;
                 Dispatcher.BeginInvoke((Action)(() =>
                 {
-                    if (SesionOperador.Actual == null || SesionOperador.Actual.Id != operador.Id) return;
+                    // Una consulta anterior puede terminar después: solo cuenta la última pedida.
+                    if (consulta != _consultaAvisoLimpieza || SesionOperador.Actual == null || SesionOperador.Actual.Id != operador.Id) return;
                     txtConfiguracion.Text = "Configuración (" + total + ")";
                     configuracionButton.ToolTip = "Configuración · socios vencidos por revisar: " + total;
                 }));

@@ -34,6 +34,7 @@ namespace Gym_System.Core
         }
 
         private readonly string connectionString;
+        private readonly Action<SqlConnection> alAbrirConexion;
 
         public ExportacionTrimestral()
         {
@@ -47,10 +48,12 @@ namespace Gym_System.Core
             connectionString = settings.ConnectionString;
         }
 
-        internal ExportacionTrimestral(string customConnectionString)
+        /// <summary>Seam de pruebas: <paramref name="alAbrir"/> se ejecuta tras abrir cada conexión (p. ej. EXECUTE AS).</summary>
+        internal ExportacionTrimestral(string customConnectionString, Action<SqlConnection> alAbrir = null)
         {
             ValidadorConexionSql.ExigirCifradoSiEsRed(customConnectionString);
             connectionString = customConnectionString;
+            alAbrirConexion = alAbrir;
         }
 
         public static string[] NombresArchivos(int anio, int trimestre)
@@ -76,10 +79,15 @@ namespace Gym_System.Core
             }
         }
 
-        /// <summary>Escribe los tres archivos en <paramref name="carpeta"/>, reemplazando los del mismo trimestre.</summary>
+        /// <summary>
+        /// Escribe los tres archivos en <paramref name="carpeta"/>, reemplazando los del mismo trimestre: o se reemplazan los tres o se
+        /// conservan los tres anteriores. Solo los publica, y los atribuye, la misma sesión que empezó la exportación.
+        /// </summary>
         public ResultadoExportacion Exportar(string carpeta, int anio, int trimestre)
         {
-            Autorizacion.Exigir(PermisoOperacion.ExportarDatos, "Exportar datos del trimestre");
+            const PermisoOperacion permiso = PermisoOperacion.ExportarDatos;
+            OperadorAutenticado operador = Autorizacion.Exigir(permiso, "Exportar datos del trimestre");
+            long generacionSesion = SesionOperador.ObtenerGeneracionSiCoincide(operador);
             if (trimestre < 1 || trimestre > 4) throw new ArgumentOutOfRangeException(nameof(trimestre));
             if (anio < 1753 || anio > 9998) throw new ArgumentOutOfRangeException(nameof(anio));
             if (string.IsNullOrWhiteSpace(carpeta) || !Directory.Exists(carpeta))
@@ -97,6 +105,7 @@ namespace Gym_System.Core
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
                 conn.Open();
+                alAbrirConexion?.Invoke(conn);
                 using (SqlCommand cmd = new SqlCommand(@"
                     SELECT p.IdMiembro,
                            COALESCE(NULLIF(LTRIM(RTRIM(mi.nombre)), N''), NULLIF(LTRIM(RTRIM(p.NombreSocioHistorico)), N''), N'Socio desconocido'),
@@ -162,38 +171,115 @@ namespace Gym_System.Core
             StringBuilder[] contenidos = { detalle, resumen, visitas };
 
             // Sacar datos del sistema queda auditado antes de escribirlos.
-            Auditoria.Registrar(
-                CategoriaAuditoria.Configuracion,
-                OperacionAuditoria.ExportarCsv,
-                entidad: "Exportacion",
-                detalle: string.Format(CultureInfo.InvariantCulture, "Trimestre={0:0000}-T{1}; Pagos={2}; Visitas={3}", anio, trimestre, resultado.Pagos, resultado.Visitas));
+            Auditar(operador, generacionSesion, permiso, string.Format(
+                CultureInfo.InvariantCulture, "Trimestre={0:0000}-T{1}; Pagos={2}; Visitas={3}", anio, trimestre, resultado.Pagos, resultado.Visitas));
 
-            // Primero los tres temporales y después los nombres definitivos: un disco lleno no deja un archivo a medias.
-            string[] temporales = nombres.Select(n => Path.Combine(carpeta, n + "." + Guid.NewGuid().ToString("N") + ".tmp")).ToArray();
+            string marca = "." + Guid.NewGuid().ToString("N");
+            string[] destinos = nombres.Select(n => Path.Combine(carpeta, n)).ToArray();
+            string[] temporales = destinos.Select(d => d + marca + ".tmp").ToArray();
+            string[] anteriores = destinos.Select(d => d + marca + ".anterior").ToArray();
             try
             {
-                for (int i = 0; i < nombres.Length; i++)
+                // Primero los tres temporales y después los nombres definitivos: un disco lleno no deja un archivo a medias.
+                for (int i = 0; i < temporales.Length; i++)
                 {
                     File.WriteAllText(temporales[i], contenidos[i].ToString(), new UTF8Encoding(true));
                 }
 
-                for (int i = 0; i < nombres.Length; i++)
-                {
-                    string destino = Path.Combine(carpeta, nombres[i]);
-                    if (File.Exists(destino)) File.Delete(destino);
-                    File.Move(temporales[i], destino);
-                    resultado.Archivos.Add(destino);
-                }
+                // La sesión no puede cerrarse ni cambiar entre esta comprobación y el último archivo.
+                Autorizacion.ConfirmarConSesionContinuaVigente(
+                    operador, generacionSesion, permiso, () => Publicar(temporales, destinos, anteriores));
             }
             finally
             {
-                foreach (string temporal in temporales)
-                {
-                    try { File.Delete(temporal); } catch (IOException) { } catch (UnauthorizedAccessException) { }
-                }
+                BorrarSiSePuede(temporales);
             }
 
+            BorrarSiSePuede(anteriores);
+            resultado.Archivos.AddRange(destinos);
             return resultado;
+        }
+
+        /// <summary>Registra la exportación a nombre de quien la empezó, tras comprobar aquí y en el servidor que su sesión sigue vigente.</summary>
+        private void Auditar(OperadorAutenticado operador, long generacionSesion, PermisoOperacion permiso, string detalle)
+        {
+            using (SqlConnection conn = new SqlConnection(connectionString))
+            {
+                conn.Open();
+                alAbrirConexion?.Invoke(conn);
+                using (SqlTransaction transaccion = conn.BeginTransaction())
+                {
+                    Action revertirSeguro = () => { try { transaccion.Rollback(); } catch { } };
+                    try
+                    {
+                        Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, permiso, revertirSeguro);
+                        Autorizacion.VerificarSesionServidorEnTransaccion(
+                            conn, transaccion, operador, permiso, generacionSesion, renovarEnServidor: true, alRevertirAntesDeCerrar: revertirSeguro);
+                        Auditoria.RegistrarEnTransaccion(conn, transaccion, Auditoria.ConstruirEvento(
+                            CategoriaAuditoria.Configuracion,
+                            OperacionAuditoria.ExportarCsv,
+                            entidad: "Exportacion",
+                            detalle: detalle,
+                            operadorExplicito: operador));
+                        Autorizacion.ConfirmarConSesionContinuaVigente(
+                            operador, generacionSesion, permiso, () => transaccion.Commit(), revertirSeguro);
+                    }
+                    catch
+                    {
+                        revertirSeguro();
+                        throw;
+                    }
+                }
+            }
+        }
+
+        /// <summary>
+        /// Aparta los archivos anteriores (falla aquí, sin tocar su contenido, si alguno está abierto en Excel) y da a los nuevos su nombre
+        /// definitivo. Solo cambia nombres dentro de la carpeta. Si algo falla, devuelve los anteriores a su sitio.
+        /// </summary>
+        private static void Publicar(string[] temporales, string[] destinos, string[] anteriores)
+        {
+            int publicados = 0;
+            try
+            {
+                for (int i = 0; i < destinos.Length; i++)
+                {
+                    if (File.Exists(destinos[i])) File.Move(destinos[i], anteriores[i]);
+                }
+
+                for (; publicados < destinos.Length; publicados++)
+                {
+                    File.Move(temporales[publicados], destinos[publicados]);
+                }
+            }
+            catch (Exception original)
+            {
+                bool restaurados = true;
+                for (int i = 0; i < destinos.Length; i++)
+                {
+                    try
+                    {
+                        if (i < publicados) File.Move(destinos[i], temporales[i]);
+                        if (File.Exists(anteriores[i])) File.Move(anteriores[i], destinos[i]);
+                    }
+                    catch (Exception)
+                    {
+                        restaurados = false;
+                    }
+                }
+
+                if (restaurados) throw;
+                throw new IOException(
+                    original.Message + " Algún archivo anterior no pudo volver a su nombre: sigue en la carpeta con la terminación «.anterior».", original);
+            }
+        }
+
+        private static void BorrarSiSePuede(IEnumerable<string> archivos)
+        {
+            foreach (string archivo in archivos)
+            {
+                try { File.Delete(archivo); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            }
         }
 
         private static void Rango(SqlCommand cmd, DateTime inicio, DateTime fin)

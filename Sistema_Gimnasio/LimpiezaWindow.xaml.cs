@@ -23,7 +23,8 @@ namespace Sistema_Gimnasio
             public DateTime VencioEl { get; set; }
             public string Hace { get; set; }
             public string UltimoPago { get; set; }
-            public bool SePuede { get; set; }
+            public ImpedimentoLimpieza Impedimento { get; set; }
+            public bool SePuede { get { return Impedimento == ImpedimentoLimpieza.Ninguno; } }
 
             public bool Elegido
             {
@@ -39,6 +40,7 @@ namespace Sistema_Gimnasio
 
         private readonly LimpiezaSocios _limpieza = new LimpiezaSocios();
         private List<Fila> _filas = new List<Fila>();
+        private int _meses;
         private bool _borrando;
 
         /// <summary>Confirmación previa (seam de pruebas).</summary>
@@ -56,27 +58,43 @@ namespace Sistema_Gimnasio
 
         private static string Personas(int total) => total == 1 ? "1 socio" : total + " socios";
 
+        private static string Personas(int total, string siEsUno, string siSonVarios) => Personas(total) + " " + (total == 1 ? siEsUno : siSonVarios);
+
         private void Cargar()
         {
-            _filas = _limpieza.ObtenerPropuestos().Select(s => new Fila
+            _filas = _limpieza.ObtenerPropuestos(out _meses).Select(s => new Fila
             {
                 Id = s.Id,
                 Nombre = s.Nombre,
                 Plan = s.Plan,
                 VencioEl = s.VencioEl,
                 Hace = s.MesesVencido + " meses",
-                UltimoPago = s.PagosSinNombre ? "Sin nombre guardado" : s.UltimoPago.HasValue ? s.UltimoPago.Value.ToString("dd/MM/yyyy") : "Sin pagos",
-                SePuede = !s.PagosSinNombre,
-                Elegido = !s.PagosSinNombre
+                UltimoPago = s.Impedimento == ImpedimentoLimpieza.SinNombreGuardado ? "Sin nombre guardado"
+                    : s.Impedimento == ImpedimentoLimpieza.CobroPendiente ? "Cobro sin resolver"
+                    : s.UltimoPago.HasValue ? s.UltimoPago.Value.ToString("dd/MM/yyyy") : "Sin pagos",
+                Impedimento = s.Impedimento,
+                Elegido = s.Impedimento == ImpedimentoLimpieza.Ninguno
             }).ToList();
             foreach (Fila fila in _filas) fila.PropertyChanged += (s, e) => ActualizarBoton();
 
             dgSocios.ItemsSource = _filas;
             txtVacio.Visibility = _filas.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-            int bloqueados = _filas.Count(f => !f.SePuede);
-            Estado(bloqueados == 0
-                ? string.Empty
-                : Personas(bloqueados) + " no se puede borrar aquí: sus pagos antiguos no guardaron el nombre y quedarían sin titular.", "Warn");
+            int sinNombre = _filas.Count(f => f.Impedimento == ImpedimentoLimpieza.SinNombreGuardado);
+            int conCobro = _filas.Count(f => f.Impedimento == ImpedimentoLimpieza.CobroPendiente);
+            List<string> avisos = new List<string>();
+            if (sinNombre > 0)
+            {
+                avisos.Add(Personas(sinNombre, "no se puede", "no se pueden") + " borrar aquí: sus pagos o excepciones de acceso antiguos no guardaron el nombre y quedarían sin titular.");
+            }
+
+            if (conCobro > 0)
+            {
+                avisos.Add(Personas(conCobro, "tiene un cobro sin resolver y se conserva", "tienen un cobro sin resolver y se conservan") +
+                    ". Verifica o anula el cobro en su ventana; si nadie lo resuelve, deja de contar a los " +
+                    LimpiezaSocios.DiasCobroPendiente + " días.");
+            }
+
+            Estado(string.Join("\n", avisos), "Warn");
             ActualizarBoton();
         }
 
@@ -116,18 +134,17 @@ namespace Sistema_Gimnasio
             long[] ids = _filas.Where(f => f.Elegido).Select(f => f.Id).ToArray();
             if (_borrando || ids.Length == 0 || !Confirmar(ids.Length)) return;
 
+            int meses = _meses;
             _borrando = true;
             ActualizarBoton();
             Estado("Guardando el respaldo y borrando… No cierres el programa.", "Ink2");
             try
             {
-                ResultadoLimpieza r = await Task.Run(() => _limpieza.Ejecutar(ids));
+                ResultadoLimpieza r = await Task.Run(() => _limpieza.Ejecutar(ids, meses));
                 BiometricCache.Invalidar();
                 _borrando = false;
                 Cargar();
-                Estado("Se borró a " + Personas(r.Borrados) + "." +
-                    (r.Omitidos > 0 ? " " + Personas(r.Omitidos) + " ya no cumplía la regla y se conservó." : string.Empty) +
-                    "\nRespaldo: " + r.ArchivoRespaldo, "Ok");
+                Estado(Resumen(r), "Ok");
             }
             catch (Exception ex)
             {
@@ -138,6 +155,16 @@ namespace Sistema_Gimnasio
             {
                 ActualizarBoton();
             }
+        }
+
+        private static string Resumen(ResultadoLimpieza r)
+        {
+            int noCumplen = r.Omitidos - r.Cambiados - r.ConCobroPendiente;
+            return (r.Borrados == 0 ? "No se borró a nadie." : "Se borró a " + Personas(r.Borrados) + ".") +
+                (noCumplen > 0 ? " " + Personas(noCumplen, "ya no cumplía la regla y se conservó.", "ya no cumplían la regla y se conservaron.") : string.Empty) +
+                (r.Cambiados > 0 ? " " + Personas(r.Cambiados, "cambió mientras se hacía el respaldo y se conservó.", "cambiaron mientras se hacía el respaldo y se conservaron.") : string.Empty) +
+                (r.ConCobroPendiente > 0 ? " " + Personas(r.ConCobroPendiente, "tiene un cobro sin resolver y se conservó.", "tienen un cobro sin resolver y se conservaron.") : string.Empty) +
+                "\nRespaldo: " + r.ArchivoRespaldo;
         }
 
         private void Window_Closing(object sender, CancelEventArgs e)
