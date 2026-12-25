@@ -50,16 +50,16 @@ namespace BiometricApp
         /// <summary>
         /// Lectura que no identificó a nadie: huella sin coincidencia o error del lector. Toda lectura debe avisar
         /// a la vista de acceso para que invalide resultados pendientes de una persona anterior y muestre
-        /// «no identificado». El mensaje es el motivo legible y el turno, el de la lectura.
+        /// «no identificado». El mensaje es el motivo legible; el turno y el instante, los de la lectura.
         /// </summary>
         public event EventHandler<AvisoLectorEventArgs> LecturaNoIdentificada;
 
-        private void NotificarLecturaNoIdentificada(string motivo, int turno)
+        private void NotificarLecturaNoIdentificada(string motivo, int turno, long recibida)
         {
             if (IsDisposed) return;
             try
             {
-                LecturaNoIdentificada?.Invoke(this, new AvisoLectorEventArgs(motivo, turno));
+                LecturaNoIdentificada?.Invoke(this, new AvisoLectorEventArgs(motivo, turno, recibida));
             }
             catch (Exception ex)
             {
@@ -116,9 +116,13 @@ namespace BiometricApp
         /// <summary>Motivo del último fallo del lector desde que empezó a verificar, o null. Se puede leer desde cualquier hilo.</summary>
         public string UltimoFallo { get; private set; }
 
+        // Turno en que la recepción empezó a leer por última vez.
+        private volatile int _turnoIniciado;
+
         // Quita el último aviso: el lector lee. Pedir el dedo solo es cierto durante ese turno, así que se comprueba al pintarlo.
         private void OnVerificacionIniciada(object sender, int turno)
         {
+            _turnoIniciado = turno;
             UltimoFallo = null;
             ActualizarTexto("Coloque su dedo en el lector.", Color.Green, () => FingerprintManager.Instance.SigueEnRecepcion(turno));
         }
@@ -390,7 +394,7 @@ namespace BiometricApp
         private void OnHuellaParaVerificar(object sender, HuellaLeidaEventArgs e)
         {
             if (!IsHandleCreated || IsDisposed) return;
-            VerificarEnBaseDeDatos(e.Huella, e.Turno);
+            VerificarEnBaseDeDatos(e.Huella, e.Turno, e.Recibida);
         }
 
         private void OnCapturaDescartada(object sender, AvisoLectorEventArgs e)
@@ -400,9 +404,9 @@ namespace BiometricApp
             if (IsDisposed) return;
             if (IsHandleCreated)
             {
-                MostrarError(e.Mensaje);
+                MostrarDescarte(e.Mensaje, e.Turno);
             }
-            NotificarLecturaNoIdentificada(e.Mensaje ?? "Captura incompleta. Vuelva a colocar el dedo.", e.Turno);
+            NotificarLecturaNoIdentificada(e.Mensaje ?? "Captura incompleta. Vuelva a colocar el dedo.", e.Turno, e.Recibida);
         }
 
         private void OnErrorLectorDispositivo(object sender, AvisoLectorEventArgs e)
@@ -411,7 +415,7 @@ namespace BiometricApp
             MostrarError(e.Mensaje);
             if (IsHandleCreated && !IsDisposed)
             {
-                NotificarLecturaNoIdentificada("Error del lector: " + e.Mensaje, e.Turno);
+                NotificarLecturaNoIdentificada("Error del lector: " + e.Mensaje, e.Turno, e.Recibida);
             }
         }
 
@@ -420,10 +424,16 @@ namespace BiometricApp
             MostrarError(e.Mensaje);
         }
 
-        private void MostrarError(string mensaje)
+        // Si desde entonces la recepción empezó otro turno, el lector ya pide el dedo: el descarte de antes no lo tapa (#90).
+        private void MostrarDescarte(string mensaje, int turno)
+        {
+            if (turno >= _turnoIniciado) MostrarError(mensaje, () => turno >= _turnoIniciado);
+        }
+
+        private void MostrarError(string mensaje, Func<bool> vigente = null)
         {
             UltimoFallo = mensaje;
-            ActualizarTexto("Error: " + mensaje, Color.Red);
+            ActualizarTexto("Error: " + mensaje, Color.Red, vigente);
         }
 
         private void ActualizarTexto(string texto, Color color, Func<bool> vigente = null)
@@ -452,7 +462,7 @@ namespace BiometricApp
             }
         }
 
-        private void VerificarEnBaseDeDatos(Fmd fingerFmd, int turno)
+        private void VerificarEnBaseDeDatos(Fmd fingerFmd, int turno, long recibida)
         {
             if (IsDisposed || fingerFmd == null) return;
 
@@ -466,8 +476,8 @@ namespace BiometricApp
                 {
                     // Mientras se identificaba (puede esperar a SQL) empezó un alta o se detuvo la recepción: no se registra la entrada.
                     const string motivo = "La lectura se interrumpió. Vuelva a colocar el dedo.";
-                    MostrarError(motivo);
-                    NotificarLecturaNoIdentificada(motivo, turno);
+                    MostrarDescarte(motivo, turno);
+                    NotificarLecturaNoIdentificada(motivo, turno, recibida);
                 }
                 else if (match != null && match.Exitoso)
                 {
@@ -482,7 +492,7 @@ namespace BiometricApp
                     MostrarError(match.MensajeError ?? "Base de datos no disponible");
                     if (!IsDisposed)
                     {
-                        IdentificacionNoDisponible?.Invoke(this, new AvisoLectorEventArgs(match.MensajeError ?? "Base de datos no disponible", turno));
+                        IdentificacionNoDisponible?.Invoke(this, new AvisoLectorEventArgs(match.MensajeError ?? "Base de datos no disponible", turno, recibida));
                     }
                 }
                 else
@@ -495,13 +505,13 @@ namespace BiometricApp
                     {
                         MostrarError(match.MensajeError);
                     }
-                    NotificarLecturaNoIdentificada(motivo, turno);
+                    NotificarLecturaNoIdentificada(motivo, turno, recibida);
                 }
             }
             catch (Exception ex)
             {
                 System.Diagnostics.Debug.WriteLine("Error durante la verificación biométrica: " + ex.Message);
-                NotificarLecturaNoIdentificada("Error durante la identificación: " + ex.Message, turno);
+                NotificarLecturaNoIdentificada("Error durante la identificación: " + ex.Message, turno, recibida);
             }
         }
 

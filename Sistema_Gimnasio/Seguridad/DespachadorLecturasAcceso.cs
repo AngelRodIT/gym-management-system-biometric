@@ -79,8 +79,8 @@ namespace Sistema_Gimnasio.Seguridad
 
         public void Verificador_IdentificacionNoDisponible(object sender, AvisoLectorEventArgs e)
         {
-            // Antes de encolar, y descartada si llega tarde: igual que en Verificador_HuellaVerificada.
-            long? solicitud = _coordinadorSolicitudes.Iniciar(e.Turno);
+            // Antes de encolar, y descartada si llega tarde o el dedo se puso antes de una entrada manual.
+            long? solicitud = _coordinadorSolicitudes.Iniciar(e.Turno, e.Recibida);
             if (!solicitud.HasValue) return;
             Dispatcher dispatcher = _obtenerDispatcher();
             if (dispatcher == null || dispatcher.HasShutdownStarted) return;
@@ -97,8 +97,8 @@ namespace Sistema_Gimnasio.Seguridad
 
         public void Verificador_LecturaNoIdentificada(object sender, AvisoLectorEventArgs e)
         {
-            // Antes de encolar, y descartada si llega tarde: igual que en Verificador_HuellaVerificada.
-            long? solicitud = _coordinadorSolicitudes.Iniciar(e.Turno);
+            // Antes de encolar, y descartada si llega tarde o el dedo se puso antes de una entrada manual.
+            long? solicitud = _coordinadorSolicitudes.Iniciar(e.Turno, e.Recibida);
             if (!solicitud.HasValue) return;
             Dispatcher dispatcher = _obtenerDispatcher();
             if (dispatcher == null || dispatcher.HasShutdownStarted) return;
