@@ -6,12 +6,17 @@
     Backup-Database.ps1 (-RequireRestrictedAcl) rechazaría desde entonces los respaldos diarios.
 #>
 [CmdletBinding()]
-param([string]$CarpetaRespaldos = "C:\GymRespaldos", [string]$Destino = "")
+param([string]$CarpetaRespaldos = "", [string]$Destino = "")
 
 $ErrorActionPreference = "Stop"
 try {
-    $respaldo = Get-ChildItem -LiteralPath $CarpetaRespaldos -Filter "*.bak" -File | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-    if ($null -eq $respaldo) { throw "No hay ningún respaldo en $CarpetaRespaldos." }
+    if ([string]::IsNullOrWhiteSpace($CarpetaRespaldos)) { $CarpetaRespaldos = (Get-Content -LiteralPath (Join-Path $PSScriptRoot "carpeta-respaldos.txt") -Raw -Encoding UTF8).Trim() }
+    # Solo el que Backup-Database.ps1 dio por bueno: un .bak que falló RESTORE VERIFYONLY puede quedar como el más reciente.
+    $rutaEstado = Join-Path $CarpetaRespaldos "_estado\gym-backup-status.json"
+    if (-not (Test-Path -LiteralPath $rutaEstado)) { throw "Todavía no consta ningún respaldo diario en $CarpetaRespaldos. Avise a soporte." }
+    $estado = Get-Content -LiteralPath $rutaEstado -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($estado.status -ne "OK") { throw "El último respaldo diario FALLÓ ($($estado.detail)). No se copió nada. Avise a soporte hoy mismo." }
+    $respaldo = Get-Item -LiteralPath $estado.backupFile
     Write-Host "Último respaldo: $($respaldo.LastWriteTime.ToString('dd/MM/yyyy HH:mm')) ($([math]::Round($respaldo.Length / 1MB, 1)) MB)"
     if ($respaldo.LastWriteTime -lt (Get-Date).AddDays(-2)) { Write-Host "[AVISO] Tiene más de dos días: el respaldo diario puede estar fallando. Avise a soporte." -ForegroundColor Yellow }
 

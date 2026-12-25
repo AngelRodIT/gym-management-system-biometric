@@ -121,7 +121,7 @@ En **Visitas**, o con **Pase de día** en el control de acceso, escribe el nombr
 | **Lector no detectado** | Desconéctalo, conéctalo en otro puerto y espera unos segundos. Mientras, usa **Entrada manual** |
 | No reconoce un dedo | Limpia el cristal con un paño seco. Prueba con el dedo que se registró. Si sigue, reemplaza la huella |
 | **Datos no disponibles** | No dejes pasar en automático. Reinicia la PC una vez; si continúa, avisa al responsable |
-| Franja amarilla sobre migraciones | Puedes seguir trabajando, pero avisa al responsable |
+| Franja amarilla sobre migraciones | Lee qué ha dejado de funcionar. **No cobres** hasta que el responsable lo revise |
 | Un botón no aparece | Tu cuenta no tiene ese permiso |
 | La fecha está mal | Deja de cobrar y avisa: los vencimientos saldrían mal |
 

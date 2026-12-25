@@ -97,8 +97,16 @@ jobs:
           Exigir (Test-Path 'C:\Program Files\SistemaGimnasio\app\Sistema_Gimnasio.exe') 'aplicación instalada'
           Exigir (Test-Path 'C:\Users\Public\Desktop\Sistema Gimnasio.lnk') 'acceso directo para todos'
           Exigir (@(Get-ChildItem C:\GymRespaldos -Filter *.bak).Count -eq 1) 'primer respaldo hecho por la tarea programada'
-          & 'C:\Program Files\SistemaGimnasio-instalador\scripts\Copiar-Respaldo.ps1' -Destino C:\copia-usb
+          $copiar = 'C:\Program Files\SistemaGimnasio-instalador\scripts\Copiar-Respaldo.ps1'
+          & $copiar -Destino C:\copia-usb
           Exigir ($LASTEXITCODE -eq 0 -and @(Get-ChildItem C:\copia-usb -Filter *.bak).Count -eq 1) 'copia del respaldo comprobada'
+          # Un respaldo fallido no se copia, aunque su .bak sea el más reciente.
+          $rutaEstado = 'C:\GymRespaldos\_estado\gym-backup-status.json'
+          $bueno = [IO.File]::ReadAllText($rutaEstado)
+          [IO.File]::WriteAllText($rutaEstado, ($bueno -replace '"status":\s*"OK"', '"status": "FAILED"'))
+          & $copiar -Destino C:\copia-usb2
+          Exigir ($LASTEXITCODE -eq 1 -and -not (Test-Path C:\copia-usb2)) 'un respaldo fallido no se copia'
+          [IO.File]::WriteAllText($rutaEstado, $bueno)
           $sqlcmd = 'C:\Program Files\Microsoft SQL Server\Client SDK\ODBC\170\Tools\Binn\sqlcmd.exe'
           $consulta = "SET NOCOUNT ON; SELECT CONCAT(IS_SRVROLEMEMBER('sysadmin', '$env:COMPUTERNAME\Recepcion'), '|', (SELECT COUNT(*) FROM sys.database_role_members m JOIN sys.database_principals r ON r.principal_id = m.role_principal_id JOIN sys.database_principals u ON u.principal_id = m.member_principal_id WHERE u.name = '$env:COMPUTERNAME\Recepcion' AND r.name = 'rl_GymAppRuntime'), '|', (SELECT COUNT(*) FROM sys.columns WHERE object_id = OBJECT_ID('dbo.Pagos') AND name = 'Periodos'))"
           $r = (& $sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -h -1 -W -Q $consulta | Out-String).Trim()
@@ -111,12 +119,13 @@ jobs:
           $cn.Open(); $c = $cn.CreateCommand(); $c.CommandText = 'SELECT COUNT(*) FROM dbo.Miembros'; $n = $c.ExecuteScalar()
           $c.CommandText = 'SELECT COUNT(*) FROM dbo.Operadores'
           try { [void]$c.ExecuteScalar(); $lee = 'SI' } catch { $lee = 'NO' }
-          "$([Environment]::UserName)|$n|$lee" | Out-File C:\Users\Public\recepcion.txt -Encoding ascii
+          try { [IO.File]::AppendAllText('C:\kit\Preparar-PC.ps1', ' '); $kit = 'SI' } catch { $kit = 'NO' }
+          "$([Environment]::UserName)|$n|$lee|$kit" | Out-File C:\Users\Public\recepcion.txt -Encoding ascii
           '@ | Out-File C:\Users\Public\probar.ps1 -Encoding utf8
           $cred = New-Object pscredential("$env:COMPUTERNAME\Recepcion", (ConvertTo-SecureString $env:CLAVE_ENSAYO -AsPlainText -Force))
           Start-Process powershell.exe -Credential $cred -WorkingDirectory C:\Users\Public -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'C:\Users\Public\probar.ps1' -Wait
           $t = if (Test-Path C:\Users\Public\recepcion.txt) { (Get-Content C:\Users\Public\recepcion.txt).Trim() } else { 'sin resultado' }
-          Exigir ($t -eq 'Recepcion|0|NO') "recepción abre la base y no lee cuentas de operador: $t"
+          Exigir ($t -eq 'Recepcion|0|NO|NO') "recepción abre la base, no lee cuentas de operador y no puede cambiar el kit: $t"
           if ($fallos -gt 0) { exit 1 }
 
       - name: Repetir la instalación (no debe cambiar nada)
@@ -125,6 +134,33 @@ jobs:
           & "$env:KIT\Preparar-PC.ps1" -Desatendido
           if ($LASTEXITCODE -ne 2) { throw "La repetición terminó con código $LASTEXITCODE" }
           if ((Get-Item 'C:\Program Files\SistemaGimnasio\estado\instalacion.json').LastWriteTimeUtc -ne $antes) { throw 'La repetición reinstaló la aplicación' }
+          exit 0
+
+      - name: Repetir tras un corte de luz a mitad de la instalación
+        run: |
+          # Se deja la PC como si se apagara con la aplicación ya copiada y la operación sin confirmar.
+          $sqlcmd = 'C:\Program Files\Microsoft SQL Server\Client SDK\ODBC\170\Tools\Binn\sqlcmd.exe'
+          Remove-Item 'C:\Program Files\SistemaGimnasio' -Recurse -Force
+          & $sqlcmd -S .\SQLEXPRESS01 -E -b -Q "ALTER DATABASE SistemaGimnasio SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE SistemaGimnasio;"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $env:GYM_INSTALL_TEST_CRASH_AT = 'app_activada'
+          & "$env:KIT\Preparar-PC.ps1" -Desatendido
+          if ($LASTEXITCODE -ne 1) { throw "Se esperaba el corte y terminó con código $LASTEXITCODE" }
+          $env:GYM_INSTALL_TEST_CRASH_AT = $null
+          if (-not (Test-Path 'C:\Program Files\SistemaGimnasio\app\Sistema_Gimnasio.exe')) { throw 'El corte no dejó la aplicación copiada: el ensayo no prueba nada' }
+          & "$env:KIT\Preparar-PC.ps1" -Desatendido
+          if ($LASTEXITCODE -ne 2) { throw "La recuperación terminó con código $LASTEXITCODE" }
+          $estado = Get-Content 'C:\Program Files\SistemaGimnasio\estado\instalacion.json' -Raw | ConvertFrom-Json
+          if ($null -ne $estado.operacionEnCurso -or $null -eq $estado.actual) { throw 'La instalación quedó pendiente' }
+
+          # Con la aplicación conectada a otra base, el asistente se detiene.
+          $cfg = 'C:\Program Files\SistemaGimnasio\app\Sistema_Gimnasio.exe.config'
+          $original = [IO.File]::ReadAllText($cfg)
+          [IO.File]::WriteAllText($cfg, $original.Replace('.\SQLEXPRESS01', '.\OTRA'))
+          & "$env:KIT\Preparar-PC.ps1" -Desatendido
+          $codigo = $LASTEXITCODE
+          [IO.File]::WriteAllText($cfg, $original)
+          if ($codigo -ne 1) { throw "Con otra base debía detenerse y terminó con código $codigo" }
           exit 0
 
       - name: Registros si falla

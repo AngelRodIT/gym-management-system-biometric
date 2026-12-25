@@ -23,7 +23,7 @@ Para instalar Sistema Gimnasio en una PC con Windows que no tiene nada preparado
 ## 2. Copiar el kit
 
 1. Conecta la memoria USB.
-2. Copia la carpeta completa `KIT-GYM` a `C:\KIT-GYM`. No la ejecutes desde la USB: va más lento y se interrumpe si se desconecta.
+2. Copia la carpeta completa `KIT-GYM` a `C:\KIT-GYM`. Desde la USB no funciona: el instalador lo comprueba.
 3. Abre la carpeta y comprueba que contiene esto:
 
 | Carpeta o archivo | Para qué sirve |
@@ -32,7 +32,7 @@ Para instalar Sistema Gimnasio en una PC con Windows que no tiene nada preparado
 | `1-Paquete` | La aplicación |
 | `2-SQLServer` | La base de datos (SQL Server 2025 Express) |
 | `3-Herramientas` | Utilidad de Microsoft que necesita el instalador |
-| `4-Lector` | Archivos del lector de huellas |
+| `4-Lector` | Archivos del lector de huellas. **Hacen falta aunque todavía no tengas el lector** |
 | `5-Scripts` | Respaldo automático |
 
 ## 3. Instalar
@@ -71,7 +71,7 @@ La instalación deja preparado:
 
 ## 5. Instalar el lector de huellas
 
-La aplicación funciona sin este paso, pero no reconoce huellas.
+La aplicación se instala y funciona sin este paso, pero no reconoce huellas.
 
 1. **Desconecta** el lector.
 2. Ejecuta el instalador oficial de DigitalPersona **U.are.U RTE** (o el SDK, que lo incluye), versión 3.x. Elige la opción de **32 bits (x86)** aunque Windows sea de 64. Si no lo tienes, pídelo a HID Global o a quien te vendió el lector: su licencia no permite incluirlo en el kit.
@@ -113,6 +113,8 @@ El respaldo automático está en la misma PC: si se daña el disco o la roban, s
 3. Escribe la letra del disco y espera a que diga **Copiado y comprobado**.
 4. Guarda el disco en otro lugar.
 
+Si dice que el último respaldo **FALLÓ**, avisa a soporte ese mismo día: no hay copia reciente de tus datos.
+
 **No abras `C:\GymRespaldos` con el Explorador de archivos.** Si pulsas «Continuar» en el aviso de permisos, Windows cambia la protección de la carpeta y los respaldos diarios dejan de hacerse.
 
 El respaldo contiene datos personales y huellas de los socios. Guárdalo bajo llave y no lo mandes por correo ni mensajería.
@@ -124,7 +126,8 @@ El respaldo contiene datos personales y huellas de los socios. Guárdalo bajo ll
 | Falta .NET Framework 4.8 | Ejecuta Windows Update, reinicia y repite |
 | El disco declara sectores de … bytes | Contesta **S** al ajuste de Microsoft, reinicia y repite |
 | SQL Server no se instaló | Reinicia y repite. Si continúa, envía a soporte `Summary.txt`, en la ruta que indica el mensaje |
-| No tiene una firma válida / el paquete está dañado | La copia salió mal. Vuelve a copiar el kit |
+| El kit está incompleto / no tiene una firma válida / el paquete está dañado | La copia salió mal. Vuelve a copiar el kit completo |
+| La aplicación ya instalada usa otra base | Esa PC no es nueva. No sigas y pide ayuda a soporte |
 | «Recepcion» es administradora de Windows | Quítale ese permiso en Configuración > Cuentas y repite |
 | La aplicación abre, pero no conecta con la base | Reinicia la PC y espera dos minutos antes de abrirla |
 | Lector no detectado | Desconéctalo y conéctalo en otro puerto. Repite el paso 5 |

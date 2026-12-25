@@ -96,8 +96,38 @@ function Obtener-Instancia {
     return $propiedad.Value
 }
 
+function Proteger-Kit {
+    # Se ejecuta elevado y puede repetirse meses después: recepción no debe poder cambiar lo que un administrador autorizará.
+    # En C:\ las carpetas nuevas permiten escribir a cualquier usuario.
+    $raiz = [System.IO.Path]::GetPathRoot($Kit)
+    $unidad = if ($raiz -match '^[A-Za-z]:') { New-Object System.IO.DriveInfo($raiz) } else { $null }
+    if ($null -eq $unidad -or $unidad.DriveType -ne "Fixed" -or $unidad.DriveFormat -ne "NTFS" -or $Kit.TrimEnd('\') -eq $raiz.TrimEnd('\')) {
+        throw "Copie la carpeta KIT-GYM completa a C:\ y ejecútelo desde ahí, no desde una USB ni desde la red."
+    }
+    & icacls.exe $Kit /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" /Q | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "No se pudo proteger la carpeta $Kit (icacls $LASTEXITCODE)." }
+    & icacls.exe (Join-Path $Kit "*") /reset /T /Q | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "No se pudo proteger el contenido de $Kit (icacls $LASTEXITCODE)." }
+    & icacls.exe $Kit /setowner "*S-1-5-32-544" /T /Q | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "No se pudo fijar el propietario de $Kit (icacls $LASTEXITCODE)." }
+}
+
+function Comprobar-Kit {
+    $faltan = @(
+        "2-SQLServer\SETUP.EXE",
+        "4-Lector\SDK-NET\DPUruNet.dll", "4-Lector\SDK-NET\DPCtlUruNet.dll", "4-Lector\SDK-NET\DPXUru.dll", "4-Lector\SDK-NET\DPCtlXUru.dll",
+        "5-Scripts\Register-BackupTask.ps1", "5-Scripts\Set-BackupDirectoryAcl.ps1", "5-Scripts\Send-BackupAlert.ps1",
+        "5-Scripts\Copiar-Respaldo.ps1", "5-Scripts\COPIAR-RESPALDO.cmd") | Where-Object { -not (Test-Path -LiteralPath (Join-Path $Kit $_) -PathType Leaf) }
+    if (@(Buscar-EnKit "1-Paquete" "SistemaGimnasio-*.zip").Count -ne 1) { $faltan = @($faltan) + "1-Paquete\SistemaGimnasio-*.zip (debe haber uno)" }
+    if (@(Buscar-EnKit "3-Herramientas" "MsSqlCmdLnUtils*.msi").Count -ne 1) { $faltan = @($faltan) + "3-Herramientas\MsSqlCmdLnUtils.msi (debe haber uno)" }
+    if (@($faltan).Count -gt 0) { throw "El kit está incompleto. Vuelva a copiarlo. Falta: $($faltan -join '; ')" }
+    Bien "Kit completo"
+}
+
 function Comprobar-Requisitos {
     Paso "1/7 Requisitos de la PC"
+    Proteger-Kit
+    Comprobar-Kit
     if (-not [Environment]::Is64BitOperatingSystem) { throw "Windows es de 32 bits. SQL Server necesita Windows 10 u 11 de 64 bits." }
     if (-not [Environment]::Is64BitProcess) { throw "Abra la consola de PowerShell normal, no la de 32 bits (x86)." }
     $so = Get-CimInstance Win32_OperatingSystem
@@ -145,7 +175,6 @@ function Instalar-SqlServer {
     if ($null -eq (Obtener-Instancia)) {
         Comprobar-SectorDisco
         $setup = Join-Path $Kit "2-SQLServer\SETUP.EXE"
-        if (-not (Test-Path -LiteralPath $setup)) { throw "Falta '$setup'. Copie en 2-SQLServer los archivos extraídos de SQL Server Express." }
         Exigir-FirmaMicrosoft $setup
         if (-not (Confirmar "  ¿Acepta los términos de licencia de Microsoft SQL Server Express?")) { throw "Sin aceptar la licencia no se puede instalar SQL Server." }
         $yo = [Security.Principal.WindowsIdentity]::GetCurrent().Name
@@ -179,7 +208,6 @@ function Instalar-Sqlcmd {
     $exe = Join-Path $env:ProgramFiles "Microsoft SQL Server\Client SDK\ODBC\170\Tools\Binn\sqlcmd.exe"
     if (-not (Test-Path -LiteralPath $exe)) {
         $msi = @(Buscar-EnKit "3-Herramientas" "MsSqlCmdLnUtils*.msi")
-        if ($msi.Count -ne 1) { throw "Falta MsSqlCmdLnUtils.msi (versión 15) en 3-Herramientas." }
         Exigir-FirmaMicrosoft $msi[0].FullName
         $proceso = Start-Process msiexec.exe -ArgumentList @("/i", "`"$($msi[0].FullName)`"", "/qn", "/norestart", "IACCEPTMSSQLCMDLNUTILSLICENSETERMS=YES") -Wait -PassThru
         if ($proceso.ExitCode -notin @(0, 3010) -or -not (Test-Path -LiteralPath $exe)) { throw "No se instaló sqlcmd (código $($proceso.ExitCode))." }
@@ -231,10 +259,30 @@ END;
     return $login
 }
 
+function Obtener-EstadoInstalacion {
+    $ruta = Join-Path $RaizApp "estado\instalacion.json"
+    if (-not (Test-Path -LiteralPath $ruta)) { return "ninguna" }
+    $estado = Get-Content -LiteralPath $ruta -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($null -ne $estado.operacionEnCurso) { return "interrumpida" }
+    if ($null -ne $estado.actual -and (Test-Path -LiteralPath (Join-Path $RaizApp "app\Sistema_Gimnasio.exe"))) { return "completa" }
+    return "ninguna"
+}
+
+function Exigir-MismaBase {
+    # Si la aplicación ya instalada usa otra base, el respaldo que se configura después no protegería sus datos.
+    $xml = [xml](Get-Content -LiteralPath (Join-Path $RaizApp "app\Sistema_Gimnasio.exe.config") -Raw)
+    $nodo = $xml.SelectSingleNode("/configuration/connectionStrings/add[@name='GymDbConnection']")
+    if ($null -eq $nodo) { throw "No se puede leer a qué base se conecta la aplicación instalada. Pida ayuda a soporte." }
+    $actual = New-Object System.Data.SqlClient.SqlConnectionStringBuilder($nodo.GetAttribute("connectionString"))
+    $servidor = $actual["Data Source"] -replace '^(\(local\)|localhost|127\.0\.0\.1)(?=\\)', '.' -replace ('^' + [regex]::Escape($env:COMPUTERNAME) + '(?=\\)'), '.'
+    if ($servidor -ine $Instancia -or $actual["Initial Catalog"] -ine $Base) {
+        throw "La aplicación ya instalada usa otra base ($($actual['Data Source']) / $($actual['Initial Catalog'])). Este asistente es para una PC nueva: no se cambió nada más. Pida ayuda a soporte."
+    }
+}
+
 function Instalar-Aplicacion([string]$Login, [string]$Sqlcmd) {
     Paso "4/7 Aplicación y base de datos"
     $zip = @(Buscar-EnKit "1-Paquete" "SistemaGimnasio-*.zip")
-    if ($zip.Count -ne 1) { throw "Debe haber exactamente un SistemaGimnasio-*.zip en 1-Paquete (hay $($zip.Count))." }
     $esperado = ((Get-Content -LiteralPath "$($zip[0].FullName).sha256" -Raw) -split '\s+')[0]
     if ((Get-FileHash -LiteralPath $zip[0].FullName -Algorithm SHA256).Hash -ine $esperado) { throw "El paquete está dañado: su SHA-256 no coincide. Vuelva a copiar el kit." }
 
@@ -243,7 +291,15 @@ function Instalar-Aplicacion([string]$Login, [string]$Sqlcmd) {
     Expand-Archive -LiteralPath $zip[0].FullName -DestinationPath $CarpetaInstalador
     foreach ($s in (Get-ChildItem -LiteralPath (Join-Path $Kit "5-Scripts") -File)) { Copy-Item -LiteralPath $s.FullName -Destination (Join-Path $CarpetaInstalador "scripts") -Force }
 
-    if (Test-Path -LiteralPath (Join-Path $RaizApp "app\Sistema_Gimnasio.exe")) {
+    [System.IO.File]::WriteAllText((Join-Path $CarpetaInstalador "scripts\carpeta-respaldos.txt"), $CarpetaRespaldos)
+
+    if ((Obtener-EstadoInstalacion) -eq "interrumpida") {
+        Write-Host "  La instalación anterior se interrumpió. Recuperándola..."
+        $codigo = Ejecutar-Script (Join-Path $CarpetaInstalador "scripts\Install-Gym.ps1") @("-RecoverOnly", "-InstallRoot", $RaizApp, "-ServerInstance", $Instancia, "-SqlcmdPath", $Sqlcmd)
+        if ($codigo -notin 0, 2 -or (Obtener-EstadoInstalacion) -eq "interrumpida") { throw "No se pudo recuperar la instalación interrumpida (código $codigo). El motivo está arriba. Pida ayuda a soporte." }
+    }
+    if ((Obtener-EstadoInstalacion) -eq "completa") {
+        Exigir-MismaBase
         Bien "La aplicación ya está instalada; no se reinstala"
         return
     }
