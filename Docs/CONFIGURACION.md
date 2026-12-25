@@ -55,8 +55,18 @@ Guarda tres archivos CSV en la carpeta elegida:
 - Un socio borrado aparece sin número. En el resumen, dos socios borrados con el mismo nombre se suman en una fila; el detalle los distingue por fecha.
 - Usan UTF-8, coma como separador y punto decimal.
 - Si ya existen los archivos de ese trimestre, se reemplazan los tres o ninguno. Si uno está abierto en Excel, los tres anteriores quedan como estaban.
-- Cada exportación queda en la auditoría como `EXPORTAR_CSV`, a nombre de quien la inició. Si su sesión se cierra, cambia o se revoca antes de terminar, no se guarda ningún archivo.
+- Si falla la publicación, se devuelven los anteriores y se comprueba la carpeta. Si alguno no volvió, el aviso dice qué quedó y cómo se llama la versión previa, que termina en `.anterior`. Si la red está cortada y no se puede comprobar, lo dice y enumera los archivos que hay que revisar.
 - Dos puestos no pueden exportar a la vez en la misma carpeta: el segundo recibe un aviso y debe esperar.
+
+Cada exportación deja dos eventos en la auditoría, a nombre de quien la inició. El detalle de ambos lleva el mismo `Exportacion=…`:
+
+| Evento | Cuándo se registra |
+| :--- | :--- |
+| `EXPORTAR_CSV_AUTORIZAR` | Antes de publicar. Si no se puede confirmar, no se guarda ningún archivo definitivo. `EXITOSO` se refiere a la autorización, no a los archivos |
+| `EXPORTAR_CSV` | Al terminar. `EXITOSO`: se publicaron los tres. `ERROR`: el detalle dice si la carpeta quedó como estaba (solo si se comprobó) o qué archivos revisar |
+
+- **Una autorización sin resultado** significa que el programa se cerró o perdió la conexión con SQL Server antes de anotarlo; no indica si se publicó. Revise la carpeta: si quedó algún archivo `.anterior`, es la versión previa, y los `.tmp` se pueden borrar. Repetir la exportación genera los tres de nuevo. Si al terminar se pierde la conexión, el aviso solo dice que no se pudo confirmar el registro: el resultado puede constar o no.
+- **Si la sesión se cierra, cambia o se revoca antes de la autorización**, no se publica nada. Después ya no detiene la publicación autorizada: dura lo que tarda en renombrar los archivos, y evitarlo obligaría a bloquear la sesión en SQL Server mientras responde la carpeta.
 
 ## 3. Miembros abre en «Activos»
 

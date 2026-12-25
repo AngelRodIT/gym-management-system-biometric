@@ -672,7 +672,9 @@ public static class Prueba
             Sql<decimal>("SELECT SUM(Monto) FROM dbo.Pagos WHERE Fecha >= '20240101' AND Fecha < '20240401'"));
         Comprobar("CSV: neutraliza fórmulas y comillas", todo.Contains("\"'=HYPERLINK(\"\"x\"\")\""), visitas.Last());
         Comprobar("CSV: sin teléfono, dirección ni huella", !todo.Contains("5550001111") && !todo.Contains("Calle Privada") && !todo.Contains("HUELLA_"));
-        Comprobar("CSV: la exportación queda auditada", Sql<int>("SELECT COUNT(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'EXPORTAR_CSV' AND detalle = N'Trimestre=2024-T1; Pagos=4; Visitas=1'") == 1);
+        string auditada = UltimosEventos(2);
+        Comprobar("CSV: la exportación queda auditada con su autorización y su resultado, unidos por el mismo identificador", Regex.IsMatch(auditada,
+            @"^EXPORTAR_CSV_AUTORIZAR EXITOSO jefa Trimestre=2024-T1; Pagos=4; Visitas=1; Exportacion=(\w{32}); Estado=Autorizada, sin publicar todavía\|EXPORTAR_CSV EXITOSO jefa Trimestre=2024-T1; Pagos=4; Visitas=1; Exportacion=\1$") && r.Aviso == null, auditada);
 
         // Con cualquiera de los tres abierto, los tres anteriores quedan como estaban.
         for (int i = 0; i < 3; i++)
@@ -681,23 +683,14 @@ public static class Prueba
             Exception abierto;
             using (File.Open(r.Archivos[i], FileMode.Open, FileAccess.Read, FileShare.Read)) abierto = Error(() => exportacion.Exportar(carpeta, 2024, 1));
             Comprobar("CSV: con " + Path.GetFileName(r.Archivos[i]) + " abierto se conservan los tres anteriores", abierto is IOException && r.Archivos.Select(File.ReadAllText).SequenceEqual(previos) &&
-                Directory.GetFiles(carpeta).Length == 3, abierto == null ? "sin error" : abierto.Message);
+                Directory.GetFiles(carpeta).Length == 3 && UltimosEventos(1).StartsWith("EXPORTAR_CSV ERROR jefa "), (abierto == null ? "sin error" : abierto.Message) + " / " + UltimosEventos(1));
         }
 
-        // Fallo al colocar el tercero, con los dos primeros ya reemplazados.
         string[] antes = EscribirPrevios(r.Archivos);
-        string[] temporales = r.Archivos.Select(a => a + ".tmp").ToArray(), anteriores = r.Archivos.Select(a => a + ".anterior").ToArray();
-        File.WriteAllText(temporales[0], "nuevo"); File.WriteAllText(temporales[1], "nuevo");
-        Exception aMedias = Error(() => typeof(ExportacionTrimestral).GetMethod("Publicar", Todo).Invoke(null, new object[] { temporales, r.Archivos.ToArray(), anteriores, (Action)(() => { }) }));
-        Comprobar("CSV: si falla el último archivo, vuelven los tres anteriores", aMedias != null && r.Archivos.Select(File.ReadAllText).SequenceEqual(antes) && !anteriores.Any(File.Exists));
-        foreach (string temporal in temporales) File.Delete(temporal);
-
-        // Fallo al confirmar la auditoría, con los tres ya colocados.
-        foreach (string temporal in temporales) File.WriteAllText(temporal, "nuevo");
-        Exception sinAuditoria = Error(() => typeof(ExportacionTrimestral).GetMethod("Publicar", Todo).Invoke(null, new object[] { temporales, r.Archivos.ToArray(), anteriores, (Action)(() => { throw new IOException("sin COMMIT"); }) }));
-        Comprobar("CSV: si no se confirma la auditoría, vuelven los tres anteriores", sinAuditoria != null && r.Archivos.Select(File.ReadAllText).SequenceEqual(antes) && !anteriores.Any(File.Exists));
-        foreach (string temporal in temporales) File.Delete(temporal);
-
+        ProbarFallosAlPublicar(carpeta, r.Archivos, antes);
+        ProbarRespuestasPerdidas(carpeta, r.Archivos);
+        ProbarPublicacionSinTransaccion(carpeta, r.Archivos);
+        antes = EscribirPrevios(r.Archivos);
         ProbarSesionDeExportacion(carpeta, r.Archivos, antes);
         ProbarDosPuestosExportando(carpeta, r.Archivos, antes);
 
@@ -712,10 +705,171 @@ public static class Prueba
         return archivos.Select((a, i) => { File.WriteAllText(a, "exportación anterior " + i); return "exportación anterior " + i; }).ToArray();
     }
 
+    // Los últimos eventos de exportación, del más antiguo al más reciente: «operación resultado operador detalle», separados por «|».
+    private static string UltimosEventos(int cuantos)
+    {
+        return Sql<string>("SELECT ISNULL(STUFF((SELECT N'|' + operacion + N' ' + resultado + N' ' + operadorUsuario + N' ' + detalle FROM (SELECT TOP (" + cuantos +
+            ") * FROM dbo.AuditoriaOperaciones WHERE operacion LIKE N'EXPORTAR[_]CSV%' ORDER BY id DESC) t ORDER BY id FOR XML PATH(N''), TYPE).value(N'.', N'NVARCHAR(MAX)'), 1, 1, N''), N'')");
+    }
+
+    private static ExportacionTrimestral ConMover(ExportacionTrimestral exportacion, Action<string, string> mover)
+    {
+        typeof(ExportacionTrimestral).GetProperty("MoverArchivo", Todo).SetValue(exportacion, mover);
+        return exportacion;
+    }
+
+    private static void ProbarFallosAlPublicar(string carpeta, List<string> archivos, string[] antes)
+    {
+        const string cuantos = "SELECT COUNT(*) FROM dbo.AuditoriaOperaciones WHERE operacion LIKE N'EXPORTAR[_]CSV%'";
+        Func<bool> comoAntes = () => archivos.Select(File.ReadAllText).SequenceEqual(antes) && Directory.GetFiles(carpeta).Length == 3;
+        Func<Exception, string> texto = e => (e == null ? "sin error" : e.GetType().Name + ": " + e.Message) + " / " + UltimosEventos(2);
+
+        // Fallo al colocar el tercero, con los dos primeros ya reemplazados. El segundo caso es una red que completa el movimiento y aun así da error.
+        foreach (bool completado in new[] { false, true })
+        {
+            Exception aMedias = Error(() => ConMover(new_Exportacion(), (de, a) =>
+            {
+                bool tercero = de.EndsWith(".tmp") && a == archivos[2];
+                if (!tercero || completado) File.Move(de, a);
+                if (tercero) throw new IOException("sin red");
+            }).Exportar(carpeta, 2024, 1));
+            Comprobar("CSV: si falla el último archivo" + (completado ? " aunque llegara a moverse" : "") + ", vuelven los tres anteriores y la auditoría lo anota como error",
+                aMedias is IOException && !(aMedias is ExportacionIncompletaException) && comoAntes() &&
+                Regex.IsMatch(UltimosEventos(2), @"^EXPORTAR_CSV_AUTORIZAR EXITOSO jefa .*\|EXPORTAR_CSV ERROR jefa .*; Estado=No publicada, la carpeta quedó como estaba$"), texto(aMedias));
+        }
+
+        // Falla el segundo y otro programa tiene abierto el primero, ya publicado: no se puede deshacer y el usuario sabe qué quedó.
+        Exception incompleta = Error(() => ConMover(new_Exportacion(), (de, a) =>
+        {
+            if (de.EndsWith(".tmp") && a == archivos[1]) throw new IOException("sin red");
+            if (de == archivos[0] && a.EndsWith(".tmp")) throw new IOException("en uso");
+            File.Move(de, a);
+        }).Exportar(carpeta, 2024, 1));
+        string[] apartados = Directory.GetFiles(carpeta, "*.anterior");
+        Comprobar("CSV: si no se puede deshacer, el aviso dice qué archivo quedó nuevo y dónde está el anterior, y la auditoría no afirma un éxito",
+            incompleta is ExportacionIncompletaException && apartados.Length == 1 && File.ReadAllText(apartados[0]) == antes[0] && File.ReadAllText(archivos[0]) != antes[0] &&
+            File.ReadAllText(archivos[1]) == antes[1] && File.ReadAllText(archivos[2]) == antes[2] && Directory.GetFiles(carpeta).Length == 4 &&
+            incompleta.Message.Contains("«" + Path.GetFileName(archivos[0]) + "» quedó con los datos nuevos y el anterior se llama «" + Path.GetFileName(apartados[0]) + "»") &&
+            !incompleta.Message.Contains("«" + Path.GetFileName(archivos[1]) + "»") &&
+            Regex.IsMatch(UltimosEventos(1), "^EXPORTAR_CSV ERROR jefa .*; Estado=Incompleta; Revisar=Pagos_por_miembro_2024-T1.csv y sus .anterior$"), texto(incompleta));
+        foreach (string apartado in apartados) File.Delete(apartado);
+        EscribirPrevios(archivos);
+
+        // La base rechaza la autorización: no se mueve ni un archivo.
+        int previos = Sql<int>(cuantos), movidos = 0;
+        Sql<int>("ALTER TABLE dbo.AuditoriaOperaciones WITH NOCHECK ADD CONSTRAINT CK_PruebaExportacion CHECK (operacion <> N'EXPORTAR_CSV_AUTORIZAR'); SELECT 1");
+        Exception sinAuditoria;
+        try { sinAuditoria = Error(() => ConMover(new_Exportacion(), (de, a) => { movidos++; File.Move(de, a); }).Exportar(carpeta, 2024, 1)); }
+        finally { Sql<int>("ALTER TABLE dbo.AuditoriaOperaciones DROP CONSTRAINT CK_PruebaExportacion; SELECT 1"); }
+        Comprobar("CSV: si no se confirma la autorización, no se toca ningún archivo", sinAuditoria is SqlException && sinAuditoria.Message.Contains("CK_PruebaExportacion") && movidos == 0 && comoAntes() && Sql<int>(cuantos) == previos, texto(sinAuditoria));
+
+        // La tercera conexión anota el resultado. Si falla, el fallo original no se pierde y el aviso lo dice.
+        Exception doble = Error(() => ConMover(Con<ExportacionTrimestral>(3, () => { throw new InvalidOperationException("sin SQL"); }), (de, a) =>
+        {
+            if (de.EndsWith(".tmp")) throw new IOException("sin red");
+            File.Move(de, a);
+        }).Exportar(carpeta, 2024, 1));
+        Comprobar("CSV: si tampoco se puede anotar el fallo, el usuario lo sabe y solo consta la autorización", doble is IOException && doble.Message.Contains("sin red") &&
+            doble.Message.Contains("Tampoco se pudo confirmar") && comoAntes() && UltimosEventos(1).StartsWith("EXPORTAR_CSV_AUTORIZAR "), texto(doble));
+
+        ResultadoExportacion sinResultado = Con<ExportacionTrimestral>(3, () => { throw new InvalidOperationException("sin SQL"); }).Exportar(carpeta, 2024, 1);
+        Comprobar("CSV: si se publica pero no se puede anotar el resultado, el usuario recibe un aviso y solo consta la autorización", sinResultado.Aviso != null &&
+            sinResultado.Archivos.Count == 3 && !archivos.Select(File.ReadAllText).Intersect(antes).Any() && UltimosEventos(1).StartsWith("EXPORTAR_CSV_AUTORIZAR "), sinResultado.Aviso + " / " + UltimosEventos(1));
+
+        // El COMMIT del resultado se completa y después se pierde la conexión: el aviso no puede afirmar que no quedó registrado.
+        int aperturas = 0;
+        var perdida = (ExportacionTrimestral)Activator.CreateInstance(typeof(ExportacionTrimestral), Todo, null, new object[] { _cs + ";Pooling=False", (Action<SqlConnection>)(c =>
+        {
+            Restringir(c);
+            if (++aperturas == 3) c.StateChange += (o, e) => { if (e.CurrentState == System.Data.ConnectionState.Closed) throw new InvalidOperationException("respuesta perdida"); };
+        }) }, null);
+        ResultadoExportacion sinRespuesta = perdida.Exportar(carpeta, 2024, 1);
+        Comprobar("CSV: si se pierde la respuesta del último COMMIT, el aviso solo dice que no se pudo confirmar", sinRespuesta.Aviso != null && sinRespuesta.Aviso.Contains("no se pudo confirmar") &&
+            !sinRespuesta.Aviso.Contains("consta") && UltimosEventos(1).StartsWith("EXPORTAR_CSV EXITOSO jefa "), sinRespuesta.Aviso + " / " + UltimosEventos(1));
+    }
+
+    // La carpeta de red completa un movimiento pero se pierde la respuesta.
+    private static void ProbarRespuestasPerdidas(string carpeta, List<string> archivos)
+    {
+        Func<Exception, string> texto = e => (e == null ? "sin error" : e.GetType().Name + ": " + e.Message) + " / " + UltimosEventos(1);
+
+        // Al apartar el primero, y la red sigue cortada: nada se puede deshacer ni comprobar.
+        string[] antes = EscribirPrevios(archivos);
+        bool cortada = false;
+        ExportacionTrimestral exportacion = ConMover(new_Exportacion(), (de, a) =>
+        {
+            if (!cortada) File.Move(de, a);
+            cortada = true;
+            throw new IOException("sin red");
+        });
+        typeof(ExportacionTrimestral).GetProperty("ListarArchivos", Todo).SetValue(exportacion, (Func<string, string[]>)(c =>
+        {
+            if (cortada) throw new IOException("sin red");
+            return Directory.GetFiles(c);
+        }));
+        Exception corte = Error(() => exportacion.Exportar(carpeta, 2024, 1));
+        string[] apartados = Directory.GetFiles(carpeta, "*.anterior");
+        Comprobar("CSV: si la red se corta al apartar el primero, no se afirma que la carpeta quedó como estaba y se dice qué revisar", corte is ExportacionIncompletaException &&
+            apartados.Length == 1 && File.ReadAllText(apartados[0]) == antes[0] && corte.Message.Contains("No se pudo comprobar") && corte.Message.Contains("«" + Path.GetFileName(apartados[0]) + "»") &&
+            archivos.All(a => corte.Message.Contains("«" + Path.GetFileName(a) + "»")) &&
+            Regex.IsMatch(UltimosEventos(1), "^EXPORTAR_CSV ERROR jefa .*; Estado=Sin comprobar; Revisar=Pagos_por_miembro_2024-T1.csv, Resumen_por_miembro_2024-T1.csv, Visitas_2024-T1.csv y sus .anterior$"), texto(corte));
+        foreach (string apartado in apartados) File.Delete(apartado);
+
+        // Al apartar cada uno, y la red vuelve enseguida. Después, además, en cada movimiento de vuelta.
+        foreach (bool tambienAlVolver in new[] { false, true })
+        {
+            for (int i = 0; i < 3; i++)
+            {
+                antes = EscribirPrevios(archivos);
+                Exception breve = Error(() => ConMover(new_Exportacion(), (de, a) =>
+                {
+                    File.Move(de, a);
+                    bool vuelta = de.EndsWith(".anterior") || a.EndsWith(".tmp");
+                    if (tambienAlVolver ? vuelta || (de.EndsWith(".tmp") && a == archivos[i]) : de == archivos[i]) throw new IOException("respuesta perdida");
+                }).Exportar(carpeta, 2024, 1));
+                Comprobar("CSV: si se pierde la respuesta " + (tambienAlVolver ? "al colocar " + Path.GetFileName(archivos[i]) + " y al deshacer" : "al apartar " + Path.GetFileName(archivos[i])) +
+                    ", se comprueba que los tres anteriores están en su sitio", breve is IOException && !(breve is ExportacionIncompletaException) && breve.Message == "respuesta perdida" &&
+                    archivos.Select(File.ReadAllText).SequenceEqual(antes) && Directory.GetFiles(carpeta).Length == 3 && UltimosEventos(1).EndsWith("Estado=No publicada, la carpeta quedó como estaba"), texto(breve));
+            }
+        }
+
+        // Sin archivos previos, el nuevo que se colocó sin respuesta también se retira.
+        foreach (string archivo in archivos) File.Delete(archivo);
+        Exception primera = Error(() => ConMover(new_Exportacion(), (de, a) => { File.Move(de, a); if (a == archivos[1]) throw new IOException("respuesta perdida"); }).Exportar(carpeta, 2024, 1));
+        Comprobar("CSV: si falla la primera exportación del trimestre, no queda ningún archivo", primera is IOException && !(primera is ExportacionIncompletaException) && Directory.GetFiles(carpeta).Length == 0, texto(primera));
+    }
+
+    // Antes de mover el primer archivo la autorización ya se lee desde otra conexión y la sesión puede revocarse sin esperar; la publicación autorizada termina.
+    private static void ProbarPublicacionSinTransaccion(string carpeta, List<string> archivos)
+    {
+        string[] antes = EscribirPrevios(archivos);
+        string alEmpezar = null;
+        int transacciones = -1;
+        bool intactos = false;
+        Exception revocar = null;
+        ResultadoExportacion r;
+        using (Sesion("jefa3", RolOperador.Admin)) r = ConMover(new_Exportacion(), (de, a) =>
+        {
+            if (alEmpezar == null)
+            {
+                intactos = archivos.Select(File.ReadAllText).SequenceEqual(antes);
+                transacciones = Sql<int>("SELECT COUNT(*) FROM sys.dm_tran_session_transactions t JOIN sys.dm_exec_sessions s ON s.session_id = t.session_id WHERE s.database_id = DB_ID() AND s.session_id <> @@SPID");
+                revocar = Error(() => Sql<int>("SET LOCK_TIMEOUT 2000; UPDATE s SET CerradaUtc = SYSUTCDATETIME() FROM dbo.SesionesOperador s JOIN dbo.Operadores o ON o.id = s.OperadorId WHERE o.usuario = N'jefa3'; " +
+                    "UPDATE dbo.Operadores SET nombreCompleto = nombreCompleto WHERE usuario = N'jefa3'; SELECT 1"));
+                alEmpezar = Error(() => Sql<int>("SET LOCK_TIMEOUT 2000; SELECT COUNT(*) FROM dbo.AuditoriaOperaciones")) == null ? UltimosEventos(1) : "bloqueada";
+            }
+            File.Move(de, a);
+        }).Exportar(carpeta, 2024, 1);
+        Comprobar("CSV: la autorización está confirmada antes de mover el primer archivo y no queda ninguna transacción abierta", intactos && transacciones == 0 &&
+            alEmpezar != null && alEmpezar.StartsWith("EXPORTAR_CSV_AUTORIZAR EXITOSO jefa3 "), "transacciones=" + transacciones + ", " + alEmpezar);
+        Comprobar("CSV: revocar la sesión durante la publicación no espera, y la exportación ya autorizada termina a nombre de quien la inició", revocar == null && r.Aviso == null &&
+            !archivos.Select(File.ReadAllText).Intersect(antes).Any() && UltimosEventos(1).StartsWith("EXPORTAR_CSV EXITOSO jefa3 "), (revocar == null ? "" : revocar.Message + " / ") + UltimosEventos(1));
+    }
+
     // La sesión termina mientras se leen los datos (primera conexión): ni archivos nuevos ni auditoría a nombre de nadie más.
     private static void ProbarSesionDeExportacion(string carpeta, List<string> archivos, string[] antes)
     {
-        const string auditadas = "SELECT COUNT(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'EXPORTAR_CSV'";
+        const string auditadas = "SELECT COUNT(*) FROM dbo.AuditoriaOperaciones WHERE operacion LIKE N'EXPORTAR[_]CSV%'";
         int previas = Sql<int>(auditadas);
         var casos = new Dictionary<string, Action>
         {
@@ -731,7 +885,7 @@ public static class Prueba
                 archivos.Select(File.ReadAllText).SequenceEqual(antes) && Directory.GetFiles(carpeta).Length == 3, ex == null ? "sin error" : ex.Message);
         }
 
-        // Otro puesto la revoca con los temporales ya escritos (la segunda conexión es la que valida, audita y publica).
+        // Otro puesto la revoca con los temporales ya escritos (la segunda conexión es la que valida y confirma la autorización).
         int escritos = 0;
         Exception tarde;
         using (Sesion("jefa3", RolOperador.Admin)) tarde = Error(() => Con<ExportacionTrimestral>(2, () =>
@@ -833,7 +987,7 @@ INSERT INTO dbo.Asistencias (IdMiembro, Origen, NombreSocioHistorico) SELECT id,
         $partes = $linea -split "`t", 3
         if ($partes.Count -eq 3) { Assert-Check $partes[1] ($partes[0] -eq "PASS") $partes[2] }
     }
-    Assert-Check "Se ejecutaron todas las comprobaciones" ($passedChecks + $failedChecks -ge 66) "$($passedChecks + $failedChecks)"
+    Assert-Check "Se ejecutaron todas las comprobaciones" ($passedChecks + $failedChecks -ge 81) "$($passedChecks + $failedChecks)"
 } catch {
     Assert-Check "Prueba de configuración" $false $_.Exception.Message
 } finally {
