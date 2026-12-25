@@ -131,7 +131,11 @@ public static class Prueba
 
     private static LimpiezaSocios Limpieza() { return Con<LimpiezaSocios>(0, null); }
 
-    // Ejecuta una acción justo al abrir la conexión número «apertura» de la operación. La limpieza abre tres: lectura previa, respaldo y borrado.
+    // La primera conexión de la última operación: en la limpieza, la que la reserva y borra.
+    private static SqlConnection _primera;
+
+    // Ejecuta una acción justo al abrir la conexión número «apertura» de la operación. La limpieza abre dos: la que reserva, lee y borra, y
+    // la del respaldo. En ella el momento 3 es el cierre de la segunda: terminó el respaldo y todavía no empezó el borrado.
     private static T Con<T>(int apertura, Action accion) { return Con<T>(n => { if (n == apertura) accion(); }); }
 
     private static T Con<T>(Action<int> alAbrir)
@@ -141,6 +145,8 @@ public static class Prueba
         return (T)Activator.CreateInstance(typeof(T), Todo, null, new object[] { _cs + ";Pooling=False", (Action<SqlConnection>)(c =>
         {
             alAbrir(++abiertas);
+            if (abiertas == 1) _primera = c;
+            if (abiertas == 2 && typeof(T) == typeof(LimpiezaSocios)) c.StateChange += (o, e) => { if (e.CurrentState == System.Data.ConnectionState.Closed) alAbrir(3); };
             Restringir(c);
         }) }, null);
     }
@@ -206,6 +212,17 @@ public static class Prueba
         Console.WriteLine("INICIADO");
     }
 
+    // Otro puesto que reservó la limpieza y se queda en el respaldo hasta que se cierra el proceso.
+    private static void LimpiarSinTerminar(long id)
+    {
+        ConfigurarAuditoria();
+        using (Sesion("jefa2", RolOperador.Admin))
+        {
+            Exception ex = Error(() => Con<LimpiezaSocios>(2, () => { Console.WriteLine("RESPALDANDO"); Thread.Sleep(Timeout.Infinite); }).Ejecutar(new[] { id }, 3));
+            Console.WriteLine(ex == null ? "TERMINADA" : ex.Message);
+        }
+    }
+
     private static Process OtroPuesto(string accion, long id, string referencia)
     {
         return Process.Start(new ProcessStartInfo(typeof(Prueba).Assembly.Location, "\"" + _cs + "\" \"" + _login + "\" " + accion + " " + id + " " + referencia)
@@ -224,6 +241,7 @@ public static class Prueba
         _cs = args[0]; _login = args[1];
         if (args[2] == "cobrar") { Cobrar(long.Parse(args[3]), args[4]); return 0; }
         if (args[2] == "iniciar") { IniciarCobro(long.Parse(args[3]), args[4]); return 0; }
+        if (args[2] == "limpiar") { LimpiarSinTerminar(long.Parse(args[3])); return 0; }
         string carpeta = args[2];
         _respaldos = args[3];
         try { Correr(carpeta); }
@@ -319,6 +337,8 @@ public static class Prueba
             ProbarEliminar();
             ProbarEliminarConCobroSimultaneo();
             ProbarExcepcionSimultanea();
+            ProbarLimpiezasSimultaneas(limpieza);
+            ProbarReservaPerdida(limpieza);
 
             // Si el respaldo no puede hacerse, no se borra a nadie.
             Sql<int>("EXEC(N'ALTER PROCEDURE dbo.usp_Limpieza_Respaldar @TokenSesion VARBINARY(32), @Archivo NVARCHAR(400) = NULL OUTPUT AS THROW 50121, N''sin espacio'', 1;'); SELECT 1");
@@ -683,6 +703,72 @@ public static class Prueba
         }
     }
 
+    private const string Reservas = "SELECT COUNT(*) FROM sys.dm_tran_locks WHERE resource_type = N'APPLICATION' AND resource_database_id = DB_ID() AND request_status = N'GRANT'";
+
+    private static bool EsperarSinReserva()
+    {
+        for (int i = 0; i < 300; i++)
+        {
+            if (Sql<int>(Reservas) == 0) return true;
+            Thread.Sleep(100);
+        }
+        return false;
+    }
+
+    // Issue #109: una sola limpieza a la vez en la base, con el login restringido y desde dos procesos.
+    private static void ProbarLimpiezasSimultaneas(LimpiezaSocios limpieza)
+    {
+        long socio = Vencido("Dos limpiezas"), suelto = Vencido("Eliminar durante el respaldo");
+        using (Process otro = OtroPuesto("limpiar", socio, ""))
+        {
+            try
+            {
+                string estado = otro.StandardOutput.ReadLine();
+                int respaldos = Respaldos();
+                Stopwatch reloj = Stopwatch.StartNew();
+                Exception ex = Error(() => limpieza.Ejecutar(new[] { socio }, 3));
+                reloj.Stop();
+                Comprobar("Con una limpieza en curso, el segundo puesto recibe enseguida un aviso y ni respalda ni borra", estado == "RESPALDANDO" && ex is InvalidOperationException &&
+                    ex.Message.Contains("Otro puesto") && reloj.Elapsed.TotalSeconds < 10 && Respaldos() == respaldos && Existe(socio) && Bajas(socio) == 0,
+                    "otro=" + estado + ", ms=" + reloj.ElapsedMilliseconds + ", " + (ex == null ? "sin error" : ex.Message));
+
+                reloj.Restart();
+                bool eliminado = new Miembro_Conexion(_cs).EliminarUsuario(suelto);
+                Comprobar("«Eliminar» no espera a la limpieza de otro puesto durante el respaldo", eliminado && !Existe(suelto) && reloj.Elapsed.TotalSeconds < 10 && Sql<int>(Reservas) == 1, "ms=" + reloj.ElapsedMilliseconds);
+            }
+            finally
+            {
+                if (!otro.HasExited) otro.Kill();
+                otro.WaitForExit();
+            }
+        }
+
+        bool libre = EsperarSinReserva();
+        bool intacto = Existe(socio);
+        ResultadoLimpieza r = limpieza.Ejecutar(new[] { socio }, 3);
+        Comprobar("Si el programa se cierra a mitad de una limpieza, no borra a nadie y otro puesto puede hacerla", libre && intacto && r.Borrados == 1 && !Existe(socio) && EsperarSinReserva(),
+            "libre=" + libre + ", intacto=" + intacto + ", borrados=" + r.Borrados);
+    }
+
+    // La reserva se pierde entre el respaldo y el borrado, y otro puesto completa entonces su propia limpieza.
+    private static void ProbarReservaPerdida(LimpiezaSocios limpieza)
+    {
+        foreach (bool corte in new[] { true, false })
+        {
+            long socio = Vencido("Reserva perdida"), ajeno = Vencido("De la otra limpieza");
+            ResultadoLimpieza otra = null;
+            Exception ex = Error(() => Con<LimpiezaSocios>(3, () =>
+            {
+                if (corte) Sql<int>("KILL " + Sql<int>(Reservas.Replace("COUNT(*)", "MIN(request_session_id)")) + "; SELECT 1");
+                else using (var k = new SqlCommand("EXEC sys.sp_releaseapplock @Resource = N'SistemaGimnasio.LimpiezaSocios', @LockOwner = 'Session'", _primera)) k.ExecuteNonQuery();
+                if (EsperarSinReserva()) otra = limpieza.Ejecutar(new[] { ajeno }, 3);
+            }).Ejecutar(new[] { socio, ajeno }, 3));
+            Comprobar("Si " + (corte ? "se corta la conexión" : "se pierde la reserva") + " tras el respaldo, esa limpieza no borra a nadie y no estorba a la siguiente",
+                (corte ? ex != null : ex is InvalidOperationException && ex.Message.Contains("No se borró a nadie")) && otra != null && otra.Borrados == 1 && Existe(socio) && Bajas(socio) == 0 &&
+                Bajas(ajeno) == 1 && EsperarSinReserva() && limpieza.Ejecutar(new[] { socio }, 3).Borrados == 1, ex == null ? "sin error" : ex.Message);
+        }
+    }
+
     private static ExportacionTrimestral new_Exportacion() { return Con<ExportacionTrimestral>(0, null); }
 
     private static void ProbarExportacion(string carpeta)
@@ -1016,7 +1102,7 @@ INSERT INTO dbo.Asistencias (IdMiembro, Origen, NombreSocioHistorico) SELECT id,
         $partes = $linea -split "`t", 3
         if ($partes.Count -eq 3) { Assert-Check $partes[1] ($partes[0] -eq "PASS") $partes[2] }
     }
-    Assert-Check "Se ejecutaron todas las comprobaciones" ($passedChecks + $failedChecks -ge 82) "$($passedChecks + $failedChecks)"
+    Assert-Check "Se ejecutaron todas las comprobaciones" ($passedChecks + $failedChecks -ge 87) "$($passedChecks + $failedChecks)"
 } catch {
     Assert-Check "Prueba de configuración" $false $_.Exception.Message
 } finally {

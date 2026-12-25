@@ -122,6 +122,10 @@ namespace Gym_System.Core
             DECLARE @Elegidos TABLE (id BIGINT NOT NULL PRIMARY KEY);
             INSERT INTO @Elegidos (id) SELECT x.n.value('.', 'BIGINT') FROM @Ids.nodes('/i') AS x(n);";
 
+        // Bloqueo de aplicación: SQL Server lo guarda por base y basta con pertenecer a public. Es de la sesión y no de una transacción: no
+        // bloquea ninguna tabla durante el respaldo, y «Eliminar», que no lo pide, sigue disponible.
+        private const string RecursoLimpieza = "SistemaGimnasio.LimpiezaSocios";
+
         private readonly string connectionString;
         private readonly Action<SqlConnection> alAbrirConexion;
 
@@ -147,7 +151,12 @@ namespace Gym_System.Core
 
         private SqlConnection Abrir()
         {
-            SqlConnection conn = new SqlConnection(connectionString);
+            return Abrir(connectionString);
+        }
+
+        private SqlConnection Abrir(string cadena)
+        {
+            SqlConnection conn = new SqlConnection(cadena);
             try
             {
                 conn.Open();
@@ -246,7 +255,7 @@ namespace Gym_System.Core
         /// <summary>
         /// Respalda la base y después borra a los elegidos que sigan cumpliendo la regla y no hayan cambiado desde antes del respaldo. Si
         /// el respaldo falla o el plazo ya no es el de la lista confirmada, no se borra a nadie; si falla el borrado o su auditoría, se
-        /// revierte completo.
+        /// revierte completo. Solo se permite una limpieza a la vez en la base: la segunda se rechaza antes de respaldar.
         /// </summary>
         public ResultadoLimpieza Ejecutar(IEnumerable<long> elegidos, int mesesConfirmados)
         {
@@ -260,29 +269,36 @@ namespace Gym_System.Core
                 throw new ArgumentException("Elige al menos un socio.", nameof(elegidos));
             }
 
-            // La versión de cada socio se toma ANTES de respaldar: si al borrar es la misma, el respaldo la contiene.
-            Dictionary<long, string> antes;
-            long ultimoEvento;
-            using (SqlConnection conn = Abrir())
-            {
-                ExigirPlazoConfirmado(conn, null, mesesConfirmados);
-                using (SqlCommand cmd = new SqlCommand("SELECT ISNULL(MAX(id), 0) FROM dbo.AuditoriaOperaciones;", conn))
-                {
-                    ultimoEvento = Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
-                }
-
-                antes = LeerVersiones(conn, null, ids, ultimoEvento);
-            }
-
-            ResultadoLimpieza resultado = new ResultadoLimpieza { ArchivoRespaldo = Respaldar(operador, permiso, generacionSesion) };
+            ResultadoLimpieza resultado = new ResultadoLimpieza();
             List<long> borrados;
 
-            // Primero sin detener a recepción. Si entretanto llega una excepción de alguno de los elegidos, se revierte y se repite una vez
-            // con el registro de excepciones bloqueado desde el principio.
-            using (SqlConnection conn = Abrir())
+            // La conexión que reserva la limpieza es la misma que borra: si se cae, SQL Server libera la reserva y revierte el borrado.
+            // Sin pool, cerrarla termina la sesión; una conexión devuelta al pool conservaría la reserva.
+            using (SqlConnection conn = Abrir(new SqlConnectionStringBuilder(connectionString) { Pooling = false }.ConnectionString))
             {
-                borrados = Borrar(conn, ids, antes, ultimoEvento, mesesConfirmados, operador, generacionSesion, resultado, excepcionesBloqueadas: false)
-                    ?? Borrar(conn, ids, antes, ultimoEvento, mesesConfirmados, operador, generacionSesion, resultado, excepcionesBloqueadas: true);
+                Reservar(conn);
+                try
+                {
+                    ExigirPlazoConfirmado(conn, null, mesesConfirmados);
+                    long ultimoEvento;
+                    using (SqlCommand cmd = new SqlCommand("SELECT ISNULL(MAX(id), 0) FROM dbo.AuditoriaOperaciones;", conn))
+                    {
+                        ultimoEvento = Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+                    }
+
+                    // La versión de cada socio se toma ANTES de respaldar: si al borrar es la misma, el respaldo la contiene.
+                    Dictionary<long, string> antes = LeerVersiones(conn, null, ids, ultimoEvento);
+                    resultado.ArchivoRespaldo = Respaldar(operador, permiso, generacionSesion);
+
+                    // Primero sin detener a recepción. Si entretanto llega una excepción de alguno de los elegidos, se revierte y se repite
+                    // una vez con el registro de excepciones bloqueado desde el principio.
+                    borrados = Borrar(conn, ids, antes, ultimoEvento, mesesConfirmados, operador, generacionSesion, resultado, excepcionesBloqueadas: false)
+                        ?? Borrar(conn, ids, antes, ultimoEvento, mesesConfirmados, operador, generacionSesion, resultado, excepcionesBloqueadas: true);
+                }
+                finally
+                {
+                    Liberar(conn);
+                }
             }
 
             resultado.Borrados = borrados.Count;
@@ -293,6 +309,54 @@ namespace Gym_System.Core
             }
 
             return resultado;
+        }
+
+        /// <summary>Reserva la limpieza en esta base para la sesión de <paramref name="conn"/>, sin esperar si ya la tiene otra.</summary>
+        private static void Reservar(SqlConnection conn)
+        {
+            using (SqlCommand cmd = new SqlCommand(
+                "DECLARE @r INT; EXEC @r = sys.sp_getapplock @Resource = @Recurso, @LockMode = 'Exclusive', @LockOwner = 'Session', @LockTimeout = 0; SELECT @r;", conn))
+            {
+                cmd.Parameters.Add("@Recurso", SqlDbType.NVarChar, 255).Value = RecursoLimpieza;
+                if (Convert.ToInt32(cmd.ExecuteScalar(), CultureInfo.InvariantCulture) < 0)
+                {
+                    throw new InvalidOperationException(
+                        "Otro puesto está haciendo una limpieza de socios. Espera a que termine. Desde aquí no se hizo ningún respaldo ni se borró a nadie.");
+                }
+            }
+        }
+
+        /// <summary>
+        /// Dentro de la transacción de borrado: la reserva sigue siendo de esta sesión. Desde aquí solo puede perderse si se cae la
+        /// conexión, y entonces la transacción también se revierte.
+        /// </summary>
+        private static void ExigirReserva(SqlConnection conn, SqlTransaction transaccion)
+        {
+            using (SqlCommand cmd = new SqlCommand("SELECT APPLOCK_MODE(N'public', @Recurso, N'Session');", conn, transaccion))
+            {
+                cmd.Parameters.Add("@Recurso", SqlDbType.NVarChar, 255).Value = RecursoLimpieza;
+                if (!string.Equals(cmd.ExecuteScalar() as string, "Exclusive", StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException("Se interrumpió la conexión que reservaba la limpieza. No se borró a nadie.");
+                }
+            }
+        }
+
+        /// <summary>Libera sin esperar al cierre. Si falla, no oculta el resultado: al cerrar la conexión, sin pool, SQL Server la libera.</summary>
+        private static void Liberar(SqlConnection conn)
+        {
+            try
+            {
+                using (SqlCommand cmd = new SqlCommand("EXEC sys.sp_releaseapplock @Resource = @Recurso, @LockOwner = 'Session';", conn))
+                {
+                    cmd.CommandTimeout = 5;
+                    cmd.Parameters.Add("@Recurso", SqlDbType.NVarChar, 255).Value = RecursoLimpieza;
+                    cmd.ExecuteNonQuery();
+                }
+            }
+            catch
+            {
+            }
         }
 
         /// <summary>
@@ -318,6 +382,8 @@ namespace Gym_System.Core
                 Action revertirSeguro = () => { try { transaccion.Rollback(); } catch { } };
                 try
                 {
+                    ExigirReserva(conn, transaccion);
+
                     // Orden de bloqueo: sesión -> plazo -> socios -> excepciones, el mismo que siguen el cambio de plazo, los cobros y «Eliminar».
                     Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, permiso, revertirSeguro);
                     Autorizacion.VerificarSesionServidorEnTransaccion(
@@ -325,7 +391,8 @@ namespace Gym_System.Core
                     ExigirPlazoConfirmado(conn, transaccion, mesesConfirmados);
 
                     // Las excepciones solo se añaden: si al final hay las mismas que antes de leer las versiones, no llegó ninguna.
-                    int excepciones = ContarExcepciones(conn, transaccion, ids, bloquear: false);
+                    // En el reintento no hace falta contarlas: el registro queda bloqueado al leer las versiones.
+                    int excepciones = excepcionesBloqueadas ? 0 : ContarExcepciones(conn, transaccion, ids, bloquear: false);
 
                     // Espera a cualquier cobro o edición en curso y deja bloqueados a los elegidos hasta el final.
                     Dictionary<long, string> ahora = LeerVersiones(conn, transaccion, ids, ultimoEvento, excepcionesBloqueadas);
@@ -380,7 +447,7 @@ namespace Gym_System.Core
 
                     if (porBorrar.Count > 0)
                     {
-                        if (ContarExcepciones(conn, transaccion, ids, bloquear: true) != excepciones && !excepcionesBloqueadas)
+                        if (!excepcionesBloqueadas && ContarExcepciones(conn, transaccion, ids, bloquear: true) != excepciones)
                         {
                             transaccion.Rollback();
                             return null;
