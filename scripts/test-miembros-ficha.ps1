@@ -816,6 +816,42 @@ public sealed class PruebaFicha : MarshalByRefObject
         Comprobar("El cobro táctil llega al resumen pulsando sus botones (plan, Efectivo, Exacto y revisar)",
             faltaba && completo && resumenTactil && Campo<ItemsControl>(tactil, "icTactilPlanes").Items.Count == 4, "faltaba=" + faltaba + ", completo=" + completo + ", resumen=" + resumenTactil);
         tactil.Close();
+        RecorrerAvisoCobroPrevio();
+    }
+
+    // Lo que queda en la base si la aplicación se cierra tras confirmarse un cobro, más un intento sin terminar: el aviso más largo (#107).
+    private static void RecorrerAvisoCobroPrevio()
+    {
+        long id = Escalar("INSERT INTO dbo.Miembros (nombre, estado, fechaRegistro) VALUES (N'Tomás Aviso', N'Sin Membresía', GETDATE()); SELECT CAST(SCOPE_IDENTITY() AS BIGINT);");
+        long plan = Escalar("SELECT id FROM dbo.Membresias WHERE nombre = N'Premium';");
+        Miembro_Conexion otroProceso = new Miembro_Conexion();
+        ResumenCobro r = otroProceso.PrepararResumenCobro(id, plan, DateTime.Today, 3);
+        otroProceso.RegistrarPago(id, plan, r.FechaPago, r.Monto, CobroReferencia.GenerarNueva(), "Efectivo", r.CrearInstantaneaPlan());
+        otroProceso.RegistrarReferenciaPendiente(id, CobroReferencia.GenerarNueva());
+
+        PagoButWindow clasica = new PagoButWindow(id);
+        clasica.Show();
+        Esperar(() => Campo<Border>(clasica, "panelCobroPrevio").IsVisible);
+        CapturarVentana(clasica, "13-cobro-aviso-previo");
+        string texto = Campo<TextBlock>(clasica, "txtCobroPrevioDetalle").Text;
+        bool enClasica = Dentro(Campo<Button>(clasica, "btnCobroPrevioCerrar"), clasica) && Dentro(Campo<Button>(clasica, "btnCobroPrevioContinuar"), clasica)
+            && !Campo<Border>(clasica, "panelSeleccion").IsVisible && texto.Contains("COMP-") && texto.Contains("Periodos: 3") && texto.Contains(1800m.ToString("C"));
+        Pulsar(Campo<Button>(clasica, "btnCobroPrevioCerrar"));
+        Bombear();
+        enClasica &= !clasica.IsVisible;
+
+        PagoButWindow tactil = new PagoButWindow(id, true) { WindowState = WindowState.Normal, WindowStartupLocation = WindowStartupLocation.Manual, Left = 0, Top = 0, Width = 1366, Height = 768 };
+        tactil.Show();
+        Esperar(() => Campo<Border>(tactil, "tactilCobroPrevio").IsVisible);
+        CapturarVentana(tactil, "14-cobro-tactil-aviso-previo");
+        bool enTactil = Dentro(Campo<Button>(tactil, "btnTactilPrevioCerrar"), tactil) && Dentro(Campo<Button>(tactil, "btnTactilPrevioContinuar"), tactil)
+            && !Campo<Grid>(tactil, "tactilSeleccion").IsVisible;
+        Pulsar(Campo<Button>(tactil, "btnTactilPrevioContinuar"));
+        Esperar(() => Campo<Grid>(tactil, "tactilSeleccion").IsVisible);
+        enTactil &= Campo<Grid>(tactil, "tactilSeleccion").IsVisible;
+        tactil.Close();
+        Comprobar("Al abrir el cobro de un socio recién cobrado, las dos vistas avisan con las acciones a la vista; «No cobrar» cierra y continuar devuelve la captura (#107)",
+            enClasica && enTactil && Escalar("SELECT COUNT_BIG(*) FROM dbo.Pagos WHERE IdMiembro = " + id + ";") == 1, "clásica=" + enClasica + ", táctil=" + enTactil + ", texto=" + texto.Replace("\n", " / "));
     }
 
     private static void ElegirPlanYMedio(PagoButWindow cobro)

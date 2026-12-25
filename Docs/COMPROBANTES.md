@@ -42,6 +42,17 @@ Este documento recoge las decisiones por defecto, el diseño de esquema, las reg
    - **Comprobante:** con varios periodos muestra periodos pagados, precio por periodo, total y nueva vigencia, también al reconsultar y reimprimir. Con uno no cambia.
    - **Reportes:** el importe completo cuenta una sola vez, el día del cobro; los meses siguientes no reciben ninguna parte. El «ingreso esperado» no usa los pagos: es el precio de **un** periodo por cada socio activo, así que un socio que pagó 6 periodos sigue contando como uno mientras esté activo.
 
+6. **Aviso de cobro previo (#107):** la referencia de un cobro sin respuesta vive en la memoria del programa. Si SQL Server confirma el cobro y la aplicación se cierra antes de saberlo, al reabrirla no queda rastro en el puesto y se podría cobrar dos veces. Por eso `PagoButWindow` pregunta al servidor (`Miembro_Conexion.ConsultarCobrosPrevios`), en sus dos vistas y desde cualquiera de sus entradas (Inicio, Miembros y control de acceso).
+   - **Cuándo se comprueba:** al abrir la ventana y otra vez al confirmar, antes de emitir la referencia nueva. Si la consulta al confirmar falla, no se cobra. La consulta espera a cualquier cobro del socio que esté en curso.
+   - **Qué se avisa:** cada cobro reciente del socio, de cualquier plan y puesto, con fecha, hora, folio, plan, periodos, importe, medio de pago y operador; y cada referencia emitida sin pago ni anulación, con fecha, hora y operador.
+   - **Ventana de 12 horas** (`AvisoCobroPrevio.HorasVentana`): cubre el resto del turno y la noche (cierre a las 22:00, apertura a las 6:00). Queda por debajo de las 24 horas a las que se renueva un plan de un día, así que las renovaciones corrientes no muestran el aviso. Se cuenta desde que se hizo el cobro, no desde la «fecha de pago», que elige el operador y no lleva hora. Manda el reloj del servidor (la emisión de la referencia); la hora de la auditoría, que pone el puesto, solo la afina si es posible según ese reloj.
+   - **Qué puede hacer recepción:** **«No cobrar»** cierra la ventana sin tocar nada; el comprobante está en Miembros, menú «…» > **Historial y comprobantes**. **«Es otro cobro, continuar»** permite el segundo cobro legítimo. En esa ventana no se vuelve a preguntar por lo ya reconocido, solo por lo que aparezca después.
+   - **Referencia emitida sin pago (otro puesto o antes del cierre): no se puede retomar, hay que anularla.** El servidor guarda la referencia, el socio, el operador y la hora, pero no el plan, los periodos, el importe ni el medio de pago. No consta ningún cargo con ella. Al continuar se anula con el mismo procedimiento que «Anular cobro pendiente», de modo que ningún puesto puede completarla después. Si se cobró entretanto, no se anula y el aviso pasa a mostrar ese cobro. Si otro puesto está cobrando a ese socio en ese momento, conviene esperar: su cobro se rechazaría sin cargo.
+   - **Pendiente de este mismo programa:** no cambia. La ventana sigue abriendo en resultado incierto y se retoma con «Verificar» y «Reintentar». Al reintentar se avisa de lo cobrado **después** de emitirla, sin límite de horas.
+   - **Rechazos sin cargo del mismo programa** (p. ej. cambió el precio y se reconfirma): su referencia queda emitida sin pago, pero no provoca aviso en ese puesto.
+   - **Límite:** pasadas 12 horas ya no se avisa. Quien sospeche de un cobro más antiguo debe mirar la vigencia del socio y su historial.
+   - **Base de datos:** solo lectura con los permisos que ya tiene `rl_GymAppRuntime`; no necesita ninguna migración.
+
 ---
 
 ## 2. Esquema y Migración 005
@@ -116,4 +127,5 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-comprobante
 - Confirmar la lista final de medios de pago (`MediosPagoPermitidos`) con recepción.
 - Probar la impresión física del `FlowDocument` mediante `PrintDialog` en la impresora del puesto de recepción.
 - Cobrar 3 periodos, imprimir el comprobante y reimprimirlo desde el historial: ambos deben mostrar periodos, precio por periodo, total y nueva vigencia.
+- Cobrar a un socio de prueba, cerrar la aplicación desde el Administrador de tareas, reabrirla y volver a abrir su cobro: debe avisar con el folio y los datos del primero. Repetirlo desde Inicio, Miembros y el control de acceso.
 - Verificar en vivo el flujo completo (resumen, cambio de plan en otro puesto, resultado incierto con desconexión y reimpresión desde el historial del socio).

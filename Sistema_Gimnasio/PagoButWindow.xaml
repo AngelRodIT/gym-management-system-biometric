@@ -146,6 +146,33 @@
                         </StackPanel>
                     </Border>
 
+                    <!-- Aviso de cobro reciente o intento sin terminar: hay que reconocerlo antes de cobrar (#107) -->
+                    <Border x:Name="panelCobroPrevio" Background="{DynamicResource WarnBg}" BorderBrush="{DynamicResource Warn}" BorderThickness="1.5" CornerRadius="6" Padding="12" Margin="0,0,0,12" Visibility="Collapsed">
+                        <StackPanel>
+                            <TextBlock x:Name="txtCobroPrevioTitulo" FontSize="15" FontWeight="Bold" TextWrapping="Wrap" Foreground="{DynamicResource Warn}"/>
+                            <TextBlock x:Name="txtCobroPrevioDetalle" TextWrapping="Wrap" Foreground="{DynamicResource Ink}" FontSize="13" Margin="0,8,0,12"/>
+                            <WrapPanel HorizontalAlignment="Right">
+                                <Button x:Name="btnCobroPrevioContinuar"
+                                        Content="Es otro cobro, continuar"
+                                        Click="btnCobroPrevioContinuar_Click"
+                                        Padding="14,7"
+                                        Margin="0,0,8,0"
+                                        Background="{DynamicResource CardBg}"
+                                        Foreground="{DynamicResource Bad}"
+                                        BorderBrush="{DynamicResource Bad}"
+                                        BorderThickness="1"/>
+                                <Button x:Name="btnCobroPrevioCerrar"
+                                        Content="No cobrar"
+                                        Click="btnCobroPrevioCerrar_Click"
+                                        Padding="16,7"
+                                        Background="{DynamicResource Accion}"
+                                        Foreground="{DynamicResource OnBrand}"
+                                        FontWeight="Bold"
+                                        BorderThickness="0"/>
+                            </WrapPanel>
+                        </StackPanel>
+                    </Border>
+
                     <!-- Panel de resultado incierto (no permite cobrar de nuevo; ofrece verificar) -->
                     <Border x:Name="panelIncierto" Background="{DynamicResource WarnBg}" BorderBrush="{DynamicResource Warn}" BorderThickness="1.5" CornerRadius="6" Padding="12" Margin="0,0,0,12" Visibility="Collapsed">
                         <StackPanel>
@@ -574,6 +601,21 @@
                                     Content="Confirmar cobro" Click="TactilConfirmar_Click"/>
                         </Grid>
                     </StackPanel>
+                </Border>
+
+                <!-- Aviso de cobro reciente o intento sin terminar: mismas acciones que la vista clásica (#107) -->
+                <Border x:Name="tactilCobroPrevio" Grid.Row="1" Style="{StaticResource FloatPanel}" Padding="30" Width="760" HorizontalAlignment="Center"
+                        VerticalAlignment="Center" Visibility="Collapsed" Background="{DynamicResource WarnBg}">
+                    <DockPanel>
+                        <TextBlock x:Name="txtTactilCobroPrevioTitulo" DockPanel.Dock="Top" FontSize="24" FontWeight="SemiBold" Foreground="{DynamicResource Warn}" TextWrapping="Wrap"/>
+                        <StackPanel DockPanel.Dock="Bottom">
+                            <Button x:Name="btnTactilPrevioCerrar" Style="{StaticResource TactilAction}" Content="No cobrar" Click="TactilVolver_Click" Margin="0,0,0,10"/>
+                            <Button x:Name="btnTactilPrevioContinuar" Style="{StaticResource TactilSecondary}" Content="Es otro cobro, continuar" Foreground="{DynamicResource Bad}" Click="TactilPrevioContinuar_Click"/>
+                        </StackPanel>
+                        <ScrollViewer VerticalScrollBarVisibility="Auto" PanningMode="VerticalOnly" Margin="0,10,0,18">
+                            <TextBlock x:Name="txtTactilCobroPrevioDetalle" TextWrapping="Wrap" FontSize="16" Foreground="{DynamicResource Ink}"/>
+                        </ScrollViewer>
+                    </DockPanel>
                 </Border>
 
                 <!-- Resultado incierto: mismas acciones que la vista clásica -->
