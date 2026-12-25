@@ -11,6 +11,7 @@
 | :--- | :--- | :--- | :--- |
 | **Base de Datos** | Error 26 / 40 al iniciar la app | Servicio SQL detenido o protocolo TCP inactivo | Iniciar servicio `MSSQL$SQLEXPRESS01` y habilitar TCP/IP. |
 | **Base de Datos** | Error 18456 (*Login failed*) | Cuenta de operación sin login o sin permisos en `SistemaGimnasio` | Asignar **solo** el rol `[rl_GymAppRuntime]` con `scripts/Configure-SqlLeastPrivilege.sql` (nunca `db_datawriter`). |
+| **Base de Datos** | «A la base de datos le faltan migraciones» al iniciar sesión | Se actualizó la aplicación sin actualizar la base | Aplicar las migraciones indicadas; ver sección 1.4. |
 | **Instalación** | `Install-Gym.ps1` termina con código 1 o 2 | Paquete alterado, SDK ausente, migración fallida o diagnóstico con errores | Ver sección 6 y `estado\registro-puesto-*.json`. |
 | **Hardware** | Lector no enciende luz roja | Falta driver RTE del fabricante o cable USB suelto | Instalar DigitalPersona RTE y conectar a puerto USB directo. |
 | **Hardware** | Error `DP_DEVICE_FAILURE` | Fluctuación de voltaje USB o desconexión en caliente | Desconectar y reconectar lector; el software recupera sin reiniciar. |
@@ -85,6 +86,29 @@ Si `Sistema_Gimnasio` se conecta con éxito pero las pruebas biométricas standa
 powershell -ExecutionPolicy Bypass -File scripts/verify-reproducibility.ps1
 ```
 *El Check A del script validará de forma inmediata si ambas cadenas son idénticas caracter por caracter.*
+
+### 1.4. Aviso «A la base de datos le faltan migraciones»
+
+Al iniciar sesión la aplicación compara la base con las migraciones que necesita y, si falta alguna, muestra un aviso con sus números y lo que no funcionará sin ellas. El aviso no impide trabajar con lo demás y se puede ocultar hasta el próximo inicio de sesión. Suele aparecer al actualizar el código o la aplicación sin usar `Install-Gym.ps1`, que aplica las migraciones por sí mismo.
+
+1. Cierre la aplicación en todos los puestos y haga un respaldo de la base ([OPERATIONS.md](OPERATIONS.md)).
+2. Como DBA, aplique **en orden y sin detenerse** los archivos de `database/migrations`, desde el primero que indica el aviso **hasta el último de la carpeta**, aunque el aviso no nombre los intermedios. Desde la raíz del repositorio o del paquete, por ejemplo a partir de la 006:
+
+   ```powershell
+   $desde = 6
+   foreach ($f in Get-ChildItem database\migrations\*.sql | Sort-Object Name) {
+     if ([int]$f.Name.Substring(0, 3) -lt $desde) { continue }
+     sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i $f.FullName
+     if ($LASTEXITCODE -ne 0) { Write-Error "Falló $($f.Name)"; break }
+   }
+   ```
+
+3. Vuelva a iniciar sesión: el aviso debe desaparecer.
+
+> [!IMPORTANT]
+> Si el proceso se interrumpe o una migración falla, corrija la causa y **repita desde la primera indicada, aunque el aviso ya no aparezca**. En una base incompleta, la 006 instala procedimientos que la 008 y la 010 sustituyen después. La aplicación comprueba que los objetos existen, no su versión, así que puede no avisar de un proceso a medias. Las migraciones son idempotentes: puede repetirlas. Si una vuelve a fallar, no siga con las posteriores: restaure el respaldo o consulte a quien mantiene el sistema.
+
+Si el aviso dice «incompleta», la migración está aplicada pero el trigger `TR_Miembros_VersionHuellas` falta o está deshabilitado: aplíquelas de nuevo desde la 011 y reinicie la aplicación en todos los puestos. Si dice «sin permiso», los objetos existen pero la cuenta de la aplicación no puede usarlos: haga lo mismo desde la primera indicada y ejecute después `scripts/Configure-SqlLeastPrivilege.sql`. Si la comprobación no puede hacerse (por ejemplo, por un corte de red), no se muestra ningún aviso y el inicio de sesión continúa.
 
 ---
 

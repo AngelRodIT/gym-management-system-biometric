@@ -45,6 +45,7 @@ Write-Host "`n--- Sección 1: Contratos estáticos de UI y Core ---" -Foreground
 
 $miembrosAgregarPath = Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core\Miembros_agregar.cs"
 $miembrosConexionPath = Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core\Miembros_Conexion.cs"
+$limpiezaPath = Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core\LimpiezaSocios.cs"
 $vigenciaPath = Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core\VigenciaCalculador.cs"
 $notificadorPath = Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core\NotificadorCambioMiembro.cs"
 $formAgregarCsPath = Join-Path $RepoRoot "Sistema_Gimnasio\FormAgregar.cs"
@@ -855,7 +856,7 @@ namespace Gym_System.Tests
         if (Test-Path -LiteralPath $seguridadDir) {
             $segFiles = Get-ChildItem -LiteralPath $seguridadDir -Filter "*.cs" -File | ForEach-Object { $_.FullName }
         }
-        $cscArgs = @("/nologo", "/target:library", "/out:$tempDll", "/r:System.Data.dll", "/r:System.Configuration.dll", "/r:System.Xml.dll", "/r:System.Core.dll", "$miembrosAgregarPath", "$miembrosConexionPath", "$vigenciaPath", "$notificadorPath", "$harnessPath") + $segFiles
+        $cscArgs = @("/nologo", "/target:library", "/out:$tempDll", "/r:System.Data.dll", "/r:System.Configuration.dll", "/r:System.Xml.dll", "/r:System.Core.dll", "$miembrosAgregarPath", "$miembrosConexionPath", "$limpiezaPath", "$vigenciaPath", "$notificadorPath", "$harnessPath") + $segFiles
         $compileOut = & $cscExe @cscArgs 2>&1
         if (Test-Path -LiteralPath $tempDll) {
             $bytes = [System.IO.File]::ReadAllBytes($tempDll)

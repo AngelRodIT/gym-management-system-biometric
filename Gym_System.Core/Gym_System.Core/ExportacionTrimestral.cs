@@ -15,6 +15,22 @@ namespace Gym_System.Core
         public List<string> Archivos { get; } = new List<string>();
         public int Pagos { get; set; }
         public int Visitas { get; set; }
+        /// <summary>Los archivos se guardaron, pero hay algo que decirle al usuario; <c>null</c> si todo quedó completo.</summary>
+        public string Aviso { get; set; }
+    }
+
+    /// <summary>
+    /// Falló la publicación y la carpeta no quedó como estaba, o no se pudo comprobar. El mensaje dice qué archivos revisar.
+    /// </summary>
+    public sealed class ExportacionIncompletaException : IOException
+    {
+        /// <summary>Lo mismo que dice el mensaje, en el formato del detalle de auditoría.</summary>
+        internal string EstadoAuditoria { get; }
+
+        internal ExportacionIncompletaException(string mensaje, string estadoAuditoria, Exception causa) : base(mensaje, causa)
+        {
+            EstadoAuditoria = estadoAuditoria;
+        }
     }
 
     /// <summary>
@@ -35,6 +51,12 @@ namespace Gym_System.Core
 
         private readonly string connectionString;
         private readonly Action<SqlConnection> alAbrirConexion;
+
+        /// <summary>Seam de pruebas: mueve un archivo (origen, destino) al publicar o al devolver los anteriores.</summary>
+        internal Action<string, string> MoverArchivo { get; set; } = File.Move;
+
+        /// <summary>Seam de pruebas: lista la carpeta. A diferencia de File.Exists, falla si la red está cortada en vez de decir que no hay nada.</summary>
+        internal Func<string, string[]> ListarArchivos { get; set; } = Directory.GetFiles;
 
         public ExportacionTrimestral()
         {
@@ -81,8 +103,13 @@ namespace Gym_System.Core
 
         /// <summary>
         /// Escribe los tres archivos en <paramref name="carpeta"/>, reemplazando los del mismo trimestre: o se reemplazan los tres o se
-        /// conservan los tres anteriores. Solo los publica, y los atribuye, la misma sesión que empezó la exportación. Dos puestos no pueden
-        /// exportar a la vez en la misma carpeta.
+        /// conservan los tres anteriores; si eso no se cumple o no se puede comprobar, <see cref="ExportacionIncompletaException"/> dice qué revisar. Solo los autoriza,
+        /// y se le atribuyen, la misma sesión que empezó la exportación. Dos puestos no pueden exportar a la vez en la misma carpeta.
+        /// <para>
+        /// Orden (#101): escribe los temporales, confirma en SQL la autorización (EXPORTAR_CSV_AUTORIZAR), publica sin ninguna transacción
+        /// abierta y registra el resultado (EXPORTAR_CSV, EXITOSO o ERROR). Ningún archivo definitivo existe sin su autorización confirmada;
+        /// una autorización sin resultado indica que el programa terminó, o se perdió la conexión, antes de anotarlo.
+        /// </para>
         /// </summary>
         public ResultadoExportacion Exportar(string carpeta, int anio, int trimestre)
         {
@@ -195,10 +222,10 @@ namespace Gym_System.Core
             string[] nombres = NombresArchivos(anio, trimestre);
             StringBuilder[] contenidos = { detalle, resumen, visitas };
 
-            string marca = "." + Guid.NewGuid().ToString("N");
+            string marca = Guid.NewGuid().ToString("N");
             string[] destinos = nombres.Select(n => Path.Combine(carpeta, n)).ToArray();
-            string[] temporales = destinos.Select(d => d + marca + ".tmp").ToArray();
-            string[] anteriores = destinos.Select(d => d + marca + ".anterior").ToArray();
+            string[] temporales = destinos.Select(d => d + "." + marca + ".tmp").ToArray();
+            string[] anteriores = destinos.Select(d => d + "." + marca + ".anterior").ToArray();
             try
             {
                 // Primero los tres temporales y después los nombres definitivos: un disco lleno no deja un archivo a medias.
@@ -207,9 +234,30 @@ namespace Gym_System.Core
                     File.WriteAllText(temporales[i], contenidos[i].ToString(), new UTF8Encoding(true));
                 }
 
+                // El mismo identificador une los dos eventos y aparece en el nombre de los archivos «.anterior».
                 string detalleAuditoria = string.Format(
-                    CultureInfo.InvariantCulture, "Trimestre={0:0000}-T{1}; Pagos={2}; Visitas={3}", anio, trimestre, resultado.Pagos, resultado.Visitas);
-                AuditarYPublicar(operador, generacionSesion, permiso, detalleAuditoria, confirmar => Publicar(temporales, destinos, anteriores, confirmar));
+                    CultureInfo.InvariantCulture, "Trimestre={0:0000}-T{1}; Pagos={2}; Visitas={3}; Exportacion={4}",
+                    anio, trimestre, resultado.Pagos, resultado.Visitas, marca);
+                Autorizar(operador, generacionSesion, permiso, detalleAuditoria + "; Estado=Autorizada, sin publicar todavía");
+                try
+                {
+                    Publicar(temporales, destinos, anteriores);
+                }
+                catch (Exception ex)
+                {
+                    ExportacionIncompletaException incompleta = ex as ExportacionIncompletaException;
+                    string estado = incompleta != null ? incompleta.EstadoAuditoria : "No publicada, la carpeta quedó como estaba";
+                    if (RegistrarResultado(operador, ResultadoAuditoria.Error, detalleAuditoria + "; Estado=" + estado)) throw;
+
+                    string mensaje = ex.Message + " Tampoco se pudo confirmar que el fallo quedara anotado en la auditoría.";
+                    if (incompleta != null) throw new ExportacionIncompletaException(mensaje, estado, ex);
+                    throw new IOException(mensaje, ex);
+                }
+
+                if (!RegistrarResultado(operador, ResultadoAuditoria.Exitoso, detalleAuditoria))
+                {
+                    resultado.Aviso = "Los tres archivos se guardaron, pero no se pudo confirmar que el resultado quedara anotado en la auditoría.";
+                }
             }
             finally
             {
@@ -222,11 +270,51 @@ namespace Gym_System.Core
         }
 
         /// <summary>
-        /// Comprueba aquí y en el servidor que sigue vigente la sesión de quien empezó, registra la exportación a su nombre y publica. La
-        /// transacción retiene la sesión: nadie puede cerrarla ni revocarla, tampoco desde otro puesto, hasta colocar el último archivo.
+        /// Comprueba aquí y en el servidor que sigue vigente la sesión de quien empezó y confirma la autorización a su nombre. Al volver no
+        /// queda ninguna transacción abierta. Desde ese momento la publicación está autorizada: cerrar o revocar la sesión después no la
+        /// detiene (decisión de #101), porque impedirlo obligaría a retener la sesión en SQL mientras se mueven los archivos.
         /// </summary>
-        private void AuditarYPublicar(
-            OperadorAutenticado operador, long generacionSesion, PermisoOperacion permiso, string detalle, Action<Action> publicar)
+        private void Autorizar(OperadorAutenticado operador, long generacionSesion, PermisoOperacion permiso, string detalle)
+        {
+            EnTransaccion((conn, transaccion, revertirSeguro) =>
+            {
+                Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, permiso, revertirSeguro);
+                Autorizacion.VerificarSesionServidorEnTransaccion(
+                    conn, transaccion, operador, permiso, generacionSesion, renovarEnServidor: true, alRevertirAntesDeCerrar: revertirSeguro);
+                Auditoria.RegistrarEnTransaccion(
+                    conn, transaccion, Evento(OperacionAuditoria.ExportarCsvAutorizar, operador, ResultadoAuditoria.Exitoso, detalle));
+                Autorizacion.ConfirmarConSesionContinuaVigente(operador, generacionSesion, permiso, transaccion.Commit, revertirSeguro);
+            });
+        }
+
+        /// <summary>
+        /// Anota cómo terminó una exportación ya autorizada, a nombre de quien la inició aunque su sesión haya terminado. Devuelve
+        /// <c>false</c> si no pudo confirmarlo (el COMMIT pudo completarse y perderse la respuesta): los archivos ya no cambian por eso, y quien llama avisa al usuario.
+        /// </summary>
+        private bool RegistrarResultado(OperadorAutenticado operador, string resultado, string detalle)
+        {
+            try
+            {
+                EnTransaccion((conn, transaccion, revertirSeguro) =>
+                {
+                    Auditoria.RegistrarEnTransaccion(conn, transaccion, Evento(OperacionAuditoria.ExportarCsv, operador, resultado, detalle));
+                    transaccion.Commit();
+                });
+                return true;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        private static EventoAuditoria Evento(string operacion, OperadorAutenticado operador, string resultado, string detalle)
+        {
+            return Auditoria.ConstruirEvento(
+                CategoriaAuditoria.Configuracion, operacion, entidad: "Exportacion", detalle: detalle, resultado: resultado, operadorExplicito: operador);
+        }
+
+        private void EnTransaccion(Action<SqlConnection, SqlTransaction, Action> accion)
         {
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
@@ -237,17 +325,7 @@ namespace Gym_System.Core
                     Action revertirSeguro = () => { try { transaccion.Rollback(); } catch { } };
                     try
                     {
-                        Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, permiso, revertirSeguro);
-                        Autorizacion.VerificarSesionServidorEnTransaccion(
-                            conn, transaccion, operador, permiso, generacionSesion, renovarEnServidor: true, alRevertirAntesDeCerrar: revertirSeguro);
-                        Auditoria.RegistrarEnTransaccion(conn, transaccion, Auditoria.ConstruirEvento(
-                            CategoriaAuditoria.Configuracion,
-                            OperacionAuditoria.ExportarCsv,
-                            entidad: "Exportacion",
-                            detalle: detalle,
-                            operadorExplicito: operador));
-                        Autorizacion.ConfirmarConSesionContinuaVigente(
-                            operador, generacionSesion, permiso, () => publicar(transaccion.Commit), revertirSeguro);
+                        accion(conn, transaccion, revertirSeguro);
                     }
                     catch
                     {
@@ -260,46 +338,85 @@ namespace Gym_System.Core
 
         /// <summary>
         /// Aparta los archivos anteriores (falla aquí, sin tocar su contenido, si alguno está abierto en Excel) y da a los nuevos su nombre
-        /// definitivo. Solo cambia nombres dentro de la carpeta. Si algo falla, incluida <paramref name="confirmar"/> (el COMMIT de la
-        /// auditoría), devuelve los anteriores a su sitio.
+        /// definitivo. Solo cambia nombres dentro de la carpeta. Si algo falla, devuelve los anteriores a su sitio y lo comprueba; si no
+        /// quedaron así o no puede comprobarlo, lanza <see cref="ExportacionIncompletaException"/>.
         /// </summary>
-        private static void Publicar(string[] temporales, string[] destinos, string[] anteriores, Action confirmar)
+        private void Publicar(string[] temporales, string[] destinos, string[] anteriores)
         {
-            int publicados = 0;
+            string carpeta = Path.GetDirectoryName(destinos[0]);
+            HashSet<string> alEmpezar = NombresEn(carpeta);
+            bool[] habia = destinos.Select(d => alEmpezar.Contains(Path.GetFileName(d))).ToArray();
+            int apartando = 0, colocando = -1;
             try
             {
-                for (int i = 0; i < destinos.Length; i++)
+                for (; apartando < destinos.Length; apartando++)
                 {
-                    if (File.Exists(destinos[i])) File.Move(destinos[i], anteriores[i]);
+                    if (habia[apartando]) MoverArchivo(destinos[apartando], anteriores[apartando]);
                 }
 
-                for (; publicados < destinos.Length; publicados++)
+                for (colocando = 0; colocando < destinos.Length; colocando++)
                 {
-                    File.Move(temporales[publicados], destinos[publicados]);
+                    MoverArchivo(temporales[colocando], destinos[colocando]);
                 }
-
-                confirmar();
             }
             catch (Exception original)
             {
-                bool restaurados = true;
+                // En una carpeta de red un movimiento puede completarse y aun así devolver un error: se intenta deshacer también el que falló.
+                // Es seguro: File.Move nunca sobrescribe, y solo se intenta colocar un archivo nuevo cuando el anterior ya está apartado.
                 for (int i = 0; i < destinos.Length; i++)
                 {
-                    try
-                    {
-                        if (i < publicados) File.Move(destinos[i], temporales[i]);
-                        if (File.Exists(anteriores[i])) File.Move(anteriores[i], destinos[i]);
-                    }
-                    catch (Exception)
-                    {
-                        restaurados = false;
-                    }
+                    if (i <= colocando) IntentarMover(destinos[i], temporales[i]);
+                    if (habia[i] && i <= apartando) IntentarMover(anteriores[i], destinos[i]);
                 }
 
-                if (restaurados) throw;
-                throw new IOException(
-                    original.Message + " Algún archivo anterior no pudo volver a su nombre: sigue en la carpeta con la terminación «.anterior».", original);
+                ExigirComoEstaba(carpeta, destinos, anteriores, habia, original);
+                throw;
             }
+        }
+
+        private void IntentarMover(string origen, string destino)
+        {
+            // El resultado no se deduce del error: ExigirComoEstaba mira cómo quedó la carpeta.
+            try { MoverArchivo(origen, destino); } catch (Exception) { }
+        }
+
+        private HashSet<string> NombresEn(string carpeta)
+        {
+            return new HashSet<string>(ListarArchivos(carpeta).Select(Path.GetFileName), StringComparer.OrdinalIgnoreCase);
+        }
+
+        /// <summary>
+        /// Vuelve sin más solo si comprueba que la carpeta quedó como estaba: cada CSV que había está en su sitio sin copia «.anterior» (el
+        /// nuevo solo pudo ocupar su nombre con el anterior apartado), y no hay ninguno que no estuviera.
+        /// </summary>
+        private void ExigirComoEstaba(string carpeta, string[] destinos, string[] anteriores, bool[] habia, Exception original)
+        {
+            string[] csv = destinos.Select(Path.GetFileName).ToArray();
+            string[] previos = anteriores.Select(Path.GetFileName).ToArray();
+            HashSet<string> ahora;
+            try
+            {
+                ahora = NombresEn(carpeta);
+            }
+            catch (Exception)
+            {
+                throw new ExportacionIncompletaException(
+                    original.Message + " No se pudo comprobar cómo quedó la carpeta. Cuando vuelva a estar disponible, revisa " +
+                    string.Join("; ", csv.Select((n, i) => "«" + n + "»" + (habia[i] ? " y su versión anterior, «" + previos[i] + "»" : string.Empty))) + ".",
+                    "Sin comprobar; Revisar=" + string.Join(", ", csv) + " y sus .anterior",
+                    original);
+            }
+
+            int[] cambiados = Enumerable.Range(0, csv.Length).Where(i => ahora.Contains(csv[i]) != habia[i] || ahora.Contains(previos[i])).ToArray();
+            if (cambiados.Length == 0) return;
+
+            throw new ExportacionIncompletaException(
+                original.Message + " No se pudo dejar la carpeta como estaba: " +
+                string.Join("; ", cambiados.Select(i => "«" + csv[i] + "» " + (ahora.Contains(csv[i]) ? "quedó con los datos nuevos" : "no quedó en la carpeta") +
+                    (ahora.Contains(previos[i]) ? " y el anterior se llama «" + previos[i] + "»" : string.Empty))) +
+                ". Revísala antes de usar esos archivos.",
+                "Incompleta; Revisar=" + string.Join(", ", cambiados.Select(i => csv[i])) + " y sus .anterior",
+                original);
         }
 
         private static void BorrarSiSePuede(IEnumerable<string> archivos)

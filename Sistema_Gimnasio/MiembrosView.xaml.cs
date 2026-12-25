@@ -338,6 +338,10 @@ namespace Sistema_Gimnasio.Views
                             System.Windows.MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
                         }
                     }
+                    catch (SocioNoEliminableException ex)
+                    {
+                        System.Windows.MessageBox.Show(ex.Message, "No se puede eliminar", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    }
                     catch (Exception ex)
                     {
                         System.Windows.MessageBox.Show("Error al eliminar el usuario: " + ex.Message, "Error", MessageBoxButton.OK, MessageBoxImage.Error);

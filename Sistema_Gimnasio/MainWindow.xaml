@@ -248,12 +248,31 @@
                 </DockPanel>
 
             </Border>
-            <ContentControl x:Name="MainContent"
-                Grid.Column="1"
-                Grid.Row="1"
-                Margin="0,0,0,0"
-                HorizontalAlignment="Stretch"
-                VerticalAlignment="Stretch"/>
+            <DockPanel Grid.Column="1" Grid.Row="1">
+                <!--Aviso de migraciones pendientes: no bloquea nada y se puede ocultar hasta el próximo inicio de sesión-->
+                <Border x:Name="avisoMigraciones" DockPanel.Dock="Top" Visibility="Collapsed"
+                        Background="{DynamicResource WarnBg}" BorderBrush="{DynamicResource Warn}" BorderThickness="1"
+                        CornerRadius="8" Padding="14,10" Margin="20,0,20,12">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel>
+                            <TextBlock x:Name="txtMigracionesTitulo" Foreground="{DynamicResource Warn}" FontSize="14" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                            <ScrollViewer MaxHeight="150" VerticalScrollBarVisibility="Auto" Margin="0,4,0,0">
+                                <TextBlock x:Name="txtMigracionesDetalle" Foreground="{DynamicResource Ink}" FontSize="12" LineHeight="18" TextWrapping="Wrap"/>
+                            </ScrollViewer>
+                        </StackPanel>
+                        <Button x:Name="ocultarMigracionesButton" Grid.Column="1" Content="Ocultar" Width="80" Height="30" Margin="14,0,0,0"
+                                VerticalAlignment="Top" Background="{DynamicResource GrayBg}" Foreground="{DynamicResource Ink}"
+                                BorderThickness="0" Cursor="Hand" Click="ocultarMigracionesButton_Click"/>
+                    </Grid>
+                </Border>
+                <ContentControl x:Name="MainContent"
+                    HorizontalAlignment="Stretch"
+                    VerticalAlignment="Stretch"/>
+            </DockPanel>
         </Grid>
 
     </Border>

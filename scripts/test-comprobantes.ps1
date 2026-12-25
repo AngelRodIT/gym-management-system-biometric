@@ -2745,6 +2745,16 @@ namespace Gym_System.Tests
                         }
                     };
 
+                    // SQL (#100): con el login restringido de la aplicación, «Eliminar» ve el cobro iniciado por recepción
+                    Ejecutar(resultados, "SQL (#100): no se elimina a un socio con un cobro sin resolver; tras anularlo, sí", () =>
+                    {
+                        long idPendiente = crearSocio("Socio Cobro Pendiente");
+                        string refPendiente = miembrosRuntime.RegistrarReferenciaPendiente(idPendiente, CobroReferencia.GenerarNueva());
+                        AssertLanza<SocioNoEliminableException>(() => darDeBaja(idPendiente));
+                        miembrosRuntime.AnularReferenciaPendiente(idPendiente, refPendiente, "Prueba de baja");
+                        darDeBaja(idPendiente);
+                    });
+
                     // SQL 21 (#35 r1): Core y SQL comparan igual una referencia con espacios internos repetidos
                     Ejecutar(resultados, "SQL (#35): una referencia con espacios repetidos se recupera igual en Core y en los procedimientos tras la baja del socio", () =>
                     {
@@ -3517,6 +3527,7 @@ namespace Gym_System.Tests
             (Join-Path $coreDir "Visitas_conexion.cs"),
             (Join-Path $coreDir "Miembros_agregar.cs"),
             (Join-Path $coreDir "Miembros_Conexion.cs"),
+            (Join-Path $coreDir "LimpiezaSocios.cs"),
             (Join-Path $coreDir "Pagos_agregar.cs"),
             (Join-Path $coreDir "Pagos_conexion.cs"),
             (Join-Path $coreDir "VigenciaCalculador.cs"),

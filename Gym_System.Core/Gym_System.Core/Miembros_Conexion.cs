@@ -2356,6 +2356,10 @@ namespace Gym_System.Core
             }
         }
 
+        /// <summary>
+        /// Borra al socio. Devuelve false si ya no existe y lanza <see cref="SocioNoEliminableException"/>, sin borrar nada, si tiene un
+        /// cobro sin resolver o registros que quedarían sin titular: la misma regla que <see cref="LimpiezaSocios"/>.
+        /// </summary>
         public bool EliminarUsuario(long idUsuario)
         {
             OperadorAutenticado operador = Autorizacion.Exigir(
@@ -2369,6 +2373,13 @@ namespace Gym_System.Core
                 {
                     try
                     {
+                        // Espera a cualquier cobro en curso; con el socio bloqueado, ninguno puede empezar hasta terminar aquí.
+                        ImpedimentoLimpieza? impedimento = LimpiezaSocios.BloquearYObtenerImpedimento(connection, transaccion, idUsuario);
+                        if (impedimento.HasValue && impedimento.Value != ImpedimentoLimpieza.Ninguno)
+                        {
+                            throw new SocioNoEliminableException(impedimento.Value);
+                        }
+
                         string query = "DELETE FROM Miembros WHERE id = @id";
                         int rowsAffected;
                         using (SqlCommand cmd = new SqlCommand(query, connection, transaccion))

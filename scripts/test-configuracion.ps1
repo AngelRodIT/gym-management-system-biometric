@@ -156,7 +156,7 @@ public static class Prueba
 
     private static string Emitir(long id, int diasAtras)
     {
-        string referencia = Guid.NewGuid().ToString("N");
+        string referencia = CobroReferencia.GenerarNueva();
         Sql<int>("INSERT INTO dbo.ReferenciasCobroEmitidas (ReferenciaOperacion, IdMiembro, OperadorId, OperadorUsuario, FechaEmisionUtc) SELECT N'" + referencia + "', " + id +
             ", id, usuario, DATEADD(DAY, -" + diasAtras + ", SYSUTCDATETIME()) FROM dbo.Operadores WHERE usuario = N'recep'; SELECT 1");
         return referencia;
@@ -186,16 +186,30 @@ public static class Prueba
     }
 
     // Proceso aparte, como otro puesto: cobra con el código real de la aplicación y la sesión de recepción.
-    private static void Cobrar(long id)
+    private static void Cobrar(long id, string referencia)
     {
         ConfigurarAuditoria();
         using (Sesion("recep", RolOperador.Recepcion))
         {
             Miembro_Conexion conexion = new Miembro_Conexion(_cs);
             ResumenCobro resumen = conexion.PrepararResumenCobro(id, Sql<long>("SELECT MIN(id) FROM dbo.Membresias"), DateTime.Now);
-            ResultadoRegistroPago r = conexion.RegistrarPagoIdempotente(SolicitudCobro.CrearConfirmada(resumen, "Efectivo", Guid.NewGuid().ToString("N")));
+            ResultadoRegistroPago r = conexion.RegistrarPagoIdempotente(SolicitudCobro.CrearConfirmada(resumen, "Efectivo", referencia));
             Console.WriteLine(r.Exitoso ? "COBRADO" : "RECHAZADO");
         }
+    }
+
+    // El primer paso del cobro real: registra la referencia. El cobro queda iniciado y sin resolver.
+    private static void IniciarCobro(long id, string referencia)
+    {
+        ConfigurarAuditoria();
+        using (Sesion("recep", RolOperador.Recepcion)) new Miembro_Conexion(_cs).RegistrarReferenciaPendiente(id, referencia);
+        Console.WriteLine("INICIADO");
+    }
+
+    private static Process OtroPuesto(string accion, long id, string referencia)
+    {
+        return Process.Start(new ProcessStartInfo(typeof(Prueba).Assembly.Location, "\"" + _cs + "\" \"" + _login + "\" " + accion + " " + id + " " + referencia)
+            { UseShellExecute = false, RedirectStandardOutput = true });
     }
 
     private static void ConfigurarAuditoria()
@@ -208,7 +222,8 @@ public static class Prueba
     {
         Console.OutputEncoding = new UTF8Encoding(false);
         _cs = args[0]; _login = args[1];
-        if (args[2] == "cobrar") { Cobrar(long.Parse(args[3])); return 0; }
+        if (args[2] == "cobrar") { Cobrar(long.Parse(args[3]), args[4]); return 0; }
+        if (args[2] == "iniciar") { IniciarCobro(long.Parse(args[3]), args[4]); return 0; }
         string carpeta = args[2];
         _respaldos = args[3];
         try { Correr(carpeta); }
@@ -301,6 +316,9 @@ public static class Prueba
             ProbarPlazo(limpieza);
             ProbarCobroEnCurso(limpieza);
             ProbarExcepcionSinTexto(limpieza);
+            ProbarEliminar();
+            ProbarEliminarConCobroSimultaneo();
+            ProbarExcepcionSimultanea();
 
             // Si el respaldo no puede hacerse, no se borra a nadie.
             Sql<int>("EXEC(N'ALTER PROCEDURE dbo.usp_Limpieza_Respaldar @TokenSesion VARBINARY(32), @Archivo NVARCHAR(400) = NULL OUTPUT AS THROW 50121, N''sin espacio'', 1;'); SELECT 1");
@@ -441,8 +459,7 @@ public static class Prueba
             // Se retiene el plan con UPDLOCK, que no estorba al resumen previo: el cobro real se detiene a la mitad, con el socio ya bloqueado.
             using (var k = new SqlCommand("SELECT COUNT(*) FROM dbo.Membresias WITH (UPDLOCK, HOLDLOCK); SELECT @@SPID", caja, tx))
             using (SqlDataReader lector = k.ExecuteReader()) { lector.NextResult(); lector.Read(); spidPlan = Convert.ToInt32(lector.GetValue(0)); }
-            var psi = new ProcessStartInfo(typeof(Prueba).Assembly.Location, "\"" + _cs + "\" \"" + _login + "\" cobrar " + socio) { UseShellExecute = false, RedirectStandardOutput = true };
-            using (Process cobro = Process.Start(psi))
+            using (Process cobro = OtroPuesto("cobrar", socio, CobroReferencia.GenerarNueva()))
             {
                 Task<string> salida = cobro.StandardOutput.ReadToEndAsync();
                 bool cobroDetenido = EsperarBloqueadoPor(spidPlan);
@@ -474,6 +491,198 @@ public static class Prueba
             impedimento == ImpedimentoLimpieza.SinNombreGuardado && Sql<int>("SELECT COUNT(*) FROM dbo.ExcepcionesAcceso WHERE miembroId IS NULL AND socioReferencia = N'Entró con excepción'") == 1);
     }
 
+    private static int Bajas(long id) { return Sql<int>("SELECT COUNT(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'SOCIO_ELIMINAR' AND entidadId = " + id); }
+
+    private static ImpedimentoLimpieza? Rechazo(Exception ex) { return ex is SocioNoEliminableException ? ((SocioNoEliminableException)ex).Impedimento : (ImpedimentoLimpieza?)null; }
+
+    // «Eliminar» en la ficha de Miembros (#100): los mismos impedimentos que la limpieza, también para socios vigentes.
+    private static void ProbarEliminar()
+    {
+        Miembro_Conexion miembros = new Miembro_Conexion(_cs);
+        long vigente = Vencido("Eliminar con cobro pendiente"), abandonado = Vencido("Eliminar con cobro abandonado"), anulado = Vencido("Eliminar con cobro anulado");
+        Sql<int>("UPDATE dbo.Miembros SET estado = N'Activo', fechaFin = DATEADD(MONTH, 1, GETDATE()) WHERE id = " + vigente + "; SELECT 1");
+        string referencia = Emitir(vigente, LimpiezaSocios.DiasCobroPendiente - 1), refAnulada = Emitir(anulado, 0);
+        Emitir(abandonado, LimpiezaSocios.DiasCobroPendiente + 1);
+
+        Exception ex = Error(() => miembros.EliminarUsuario(vigente));
+        Comprobar("Eliminar: con un cobro pendiente no borra ni audita la baja, y explica cómo resolverlo", Rechazo(ex) == ImpedimentoLimpieza.CobroPendiente && Existe(vigente) && Bajas(vigente) == 0 &&
+            ex.Message.Contains("sin resolver") && ex.Message.Contains("Anular cobro pendiente") && ex.Message.Contains("espera a que termine") && ex.Message.Contains("no aparecen o siguen deshabilitados") && ex.Message.Contains("30 días"), ex == null ? "sin error" : ex.Message);
+
+        miembros.AnularReferenciaPendiente(vigente, referencia, "Prueba de baja");
+        miembros.AnularReferenciaPendiente(anulado, refAnulada, "Prueba de baja");
+        Comprobar("Eliminar: anulado o abandonado hace más de 30 días, el cobro ya no lo impide", miembros.EliminarUsuario(vigente) && miembros.EliminarUsuario(anulado) && miembros.EliminarUsuario(abandonado) &&
+            !Existe(vigente) && !Existe(anulado) && !Existe(abandonado) && Bajas(vigente) == 1);
+        Comprobar("Eliminar: un socio que ya no existe devuelve false sin auditar otra baja", !miembros.EliminarUsuario(vigente) && Bajas(vigente) == 1);
+
+        long conPago = Sql<long>("SELECT id FROM dbo.Miembros WHERE nombre = N'Vencido sin nombre en pagos'"), conExcepcion = Sql<long>("SELECT id FROM dbo.Miembros WHERE nombre = N'Excepción antigua'");
+        Exception pago = Error(() => miembros.EliminarUsuario(conPago)), excepcion = Error(() => miembros.EliminarUsuario(conExcepcion));
+        Comprobar("Eliminar: pagos o excepciones sin nombre guardado conservan a su titular", Rechazo(pago) == ImpedimentoLimpieza.SinNombreGuardado && Rechazo(excepcion) == ImpedimentoLimpieza.SinNombreGuardado &&
+            Sql<int>("SELECT (SELECT COUNT(*) FROM dbo.Pagos WHERE IdMiembro = " + conPago + ") + (SELECT COUNT(*) FROM dbo.ExcepcionesAcceso WHERE miembroId = " + conExcepcion + ")") == 2, pago == null ? "sin error" : pago.Message);
+    }
+
+    private static void ProbarEliminarConCobroSimultaneo()
+    {
+        long socio = Vencido("Eliminar durante un cobro");
+        string referencia = CobroReferencia.GenerarNueva();
+        Miembro_Conexion miembros = new Miembro_Conexion(_cs);
+        using (var caja = new SqlConnection(_cs))
+        {
+            caja.Open();
+            SqlTransaction tx = caja.BeginTransaction();
+            int spidCaja;
+            // El otro puesto se detiene al iniciar el cobro: ya bloqueó al socio, pero todavía no escribió la referencia.
+            using (var k = new SqlCommand("SELECT COUNT(*) FROM dbo.ReferenciasCobroAnuladas WITH (TABLOCKX, HOLDLOCK); SELECT @@SPID", caja, tx))
+            using (SqlDataReader lector = k.ExecuteReader()) { lector.NextResult(); lector.Read(); spidCaja = Convert.ToInt32(lector.GetValue(0)); }
+            using (Process inicio = OtroPuesto("iniciar", socio, referencia))
+            {
+                Task<string> salida = inicio.StandardOutput.ReadToEndAsync();
+                bool inicioDetenido = EsperarBloqueadoPor(spidCaja);
+                int spidInicio = inicioDetenido ? Sql<int>("SELECT MIN(session_id) FROM sys.dm_exec_requests WHERE database_id = DB_ID() AND blocking_session_id = " + spidCaja) : -1;
+                Task<Exception> tarea = Task.Run(() => Error(() => miembros.EliminarUsuario(socio)));
+                bool bajaDetenida = EsperarBloqueadoPor(spidInicio);
+                tx.Rollback();
+                Exception ex = tarea.Result;
+                inicio.WaitForExit();
+                Comprobar("Eliminar: si otro puesto está iniciando un cobro, espera y conserva al socio", inicioDetenido && bajaDetenida && salida.Result.Contains("INICIADO") &&
+                    Rechazo(ex) == ImpedimentoLimpieza.CobroPendiente && Existe(socio) && Bajas(socio) == 0,
+                    "inicio detenido=" + inicioDetenido + ", baja detenida=" + bajaDetenida + ", inicio=" + salida.Result.Trim() + ", error=" + (ex == null ? "ninguno" : ex.Message));
+            }
+        }
+
+        using (Process cobro = OtroPuesto("cobrar", socio, referencia))
+        {
+            string salida = cobro.StandardOutput.ReadToEnd();
+            cobro.WaitForExit();
+            Comprobar("Eliminar: ese cobro se completa después y, ya pagado, la baja conserva el pago con el nombre", salida.Contains("COBRADO") && miembros.EliminarUsuario(socio) && !Existe(socio) &&
+                Sql<int>("SELECT COUNT(*) FROM dbo.Pagos WHERE ReferenciaOperacion = N'" + referencia + "' AND IdMiembro IS NULL AND NombreSocioHistorico = N'Eliminar durante un cobro'") == 1, salida.Trim());
+        }
+    }
+
+    // Otro puesto con una versión anterior a #97 registra una excepción solo con el ID, sin nombre, mientras se borra al socio.
+    // Con lectura normal y con lectura versionada (RCSI), desde «Eliminar» y desde la limpieza.
+    private static void ProbarExcepcionSimultanea()
+    {
+        try
+        {
+            foreach (bool versionada in new[] { false, true })
+            {
+                FijarLecturaVersionada(versionada);
+                foreach (bool enLimpieza in new[] { false, true })
+                {
+                    string caso = (enLimpieza ? "Limpieza" : "Eliminar") + (versionada ? " con RCSI" : "") + ": ";
+                    ProbarExcepcionYaEscrita(caso, enLimpieza);
+                    ProbarExcepcionTrasComprobar(caso, enLimpieza, versionada);
+                }
+            }
+        }
+        finally { FijarLecturaVersionada(false); }
+        ProbarExcepcionDuranteLaRevision();
+    }
+
+    // La limpieza se detiene mientras revisa a los elegidos, antes de borrar: recepción sigue registrando excepciones.
+    private static void ProbarExcepcionDuranteLaRevision()
+    {
+        long borrado = Vencido("Limpieza sin novedad"), conservado = Vencido("Entra durante la limpieza");
+        using (var otro = new SqlConnection(_cs))
+        {
+            otro.Open();
+            SqlTransaction tx = null;
+            int spid;
+            using (var k = new SqlCommand("SELECT @@SPID", otro)) spid = Convert.ToInt32(k.ExecuteScalar());
+            Task<ResultadoLimpieza> tarea = Task.Run(() => Con<LimpiezaSocios>(3, () =>
+            {
+                tx = otro.BeginTransaction();
+                using (var k = new SqlCommand("SELECT COUNT(*) FROM dbo.ReferenciasCobroEmitidas WITH (TABLOCKX, HOLDLOCK)", otro, tx)) k.ExecuteScalar();
+            }).Ejecutar(new[] { borrado, conservado }, 3));
+            bool detenida = EsperarBloqueadoPor(spid);
+            string insertar = "SET LOCK_TIMEOUT 500; INSERT INTO dbo.ExcepcionesAcceso (miembroId, socioReferencia, decision, motivo, operadorId, operadorUsuario) " +
+                "SELECT m.id, m.nombre, N'PERMITIDO', N'Durante la limpieza', o.id, o.usuario FROM dbo.Miembros m CROSS JOIN dbo.Operadores o WHERE o.usuario = N'recep' AND m.id = ";
+            Exception ajena = Error(() => Sql<int>(insertar + "(SELECT MIN(id) FROM dbo.Miembros WHERE nombre = N'Activo'); SELECT 1"));
+            Exception propia = Error(() => Sql<int>(insertar + conservado + "; SELECT 1"));
+            tx.Rollback();
+            ResultadoLimpieza r = tarea.Result;
+            Comprobar("Limpieza: mientras revisa no detiene a recepción, y conserva a quien recibe una excepción sin dejar auditada su baja", detenida && ajena == null && propia == null &&
+                r.Borrados == 1 && r.Cambiados == 1 && !Existe(borrado) && Existe(conservado) && Bajas(borrado) == 1 && Bajas(conservado) == 0,
+                "detenida=" + detenida + ", excepciones=" + ((ajena ?? propia) == null ? "registradas" : (ajena ?? propia).Message) + ", borrados=" + r.Borrados + ", cambiados=" + r.Cambiados);
+        }
+    }
+
+    private static void FijarLecturaVersionada(bool activa)
+    {
+        SqlConnection.ClearAllPools();
+        Sql<int>("DECLARE @s NVARCHAR(300) = N'ALTER DATABASE [' + DB_NAME() + N'] SET READ_COMMITTED_SNAPSHOT " + (activa ? "ON" : "OFF") + " WITH ROLLBACK IMMEDIATE'; EXEC(@s); SELECT 1");
+        if (Sql<bool>("SELECT is_read_committed_snapshot_on FROM sys.databases WHERE database_id = DB_ID()") != activa) throw new InvalidOperationException("No cambió READ_COMMITTED_SNAPSHOT.");
+    }
+
+    // «antes» se ejecuta justo antes de la transacción que borra; en la limpieza, después del respaldo.
+    private static Task<Exception> Borrar(long socio, bool enLimpieza, Action antes)
+    {
+        if (!enLimpieza) antes();
+        return Task.Run(() => Error(() =>
+        {
+            if (enLimpieza) Con<LimpiezaSocios>(3, antes).Ejecutar(new[] { socio }, 3);
+            else new Miembro_Conexion(_cs).EliminarUsuario(socio);
+        }));
+    }
+
+    private static string InsertarExcepcion(long socio)
+    {
+        return "INSERT INTO dbo.ExcepcionesAcceso (miembroId, decision, motivo, operadorId, operadorUsuario) SELECT " + socio + ", N'PERMITIDO', N'Puesto sin actualizar', id, usuario FROM dbo.Operadores WHERE usuario = N'recep'; ";
+    }
+
+    private const string SinTitular = "SELECT COUNT(*) FROM dbo.ExcepcionesAcceso WHERE miembroId IS NULL AND socioReferencia IS NULL";
+
+    private static void ProbarExcepcionYaEscrita(string caso, bool enLimpieza)
+    {
+        long socio = Vencido("Excepción en curso");
+        using (var otro = new SqlConnection(_cs))
+        {
+            otro.Open();
+            SqlTransaction tx = null;
+            int spid;
+            using (var k = new SqlCommand("SELECT @@SPID", otro)) spid = Convert.ToInt32(k.ExecuteScalar());
+            Task<Exception> tarea = Borrar(socio, enLimpieza, () =>
+            {
+                tx = otro.BeginTransaction();
+                using (var k = new SqlCommand(InsertarExcepcion(socio), otro, tx)) k.ExecuteNonQuery();
+            });
+            bool detenido = EsperarBloqueadoPor(spid);
+            tx.Commit();
+            Exception ex = tarea.Result;
+            Comprobar(caso + "si otro puesto está registrando una excepción sin nombre, espera y conserva al socio", detenido && Existe(socio) && Sql<int>(SinTitular) == 0 &&
+                (enLimpieza ? ex == null : Rechazo(ex) == ImpedimentoLimpieza.SinNombreGuardado), "detenido=" + detenido + ", error=" + (ex == null ? "ninguno" : ex.Message));
+        }
+    }
+
+    private static void ProbarExcepcionTrasComprobar(string caso, bool enLimpieza, bool versionada)
+    {
+        long socio = Vencido("Excepción tardía");
+        using (var otro = new SqlConnection(_cs))
+        {
+            otro.Open();
+            SqlTransaction tx = null;
+            int spid;
+            using (var k = new SqlCommand("SELECT @@SPID", otro)) spid = Convert.ToInt32(k.ExecuteScalar());
+            // «Eliminar» se detiene a media comprobación, antes de pedir el DELETE. Con RCSI esa lectura no
+            // espera a nadie, y la limpieza vuelve a comprobar en el propio DELETE: ahí un bloqueo compartido del socio detiene solo el DELETE.
+            string pausa = !enLimpieza && !versionada ? "SELECT COUNT(*) FROM dbo.ReferenciasCobroEmitidas WITH (TABLOCKX, HOLDLOCK)"
+                : "SELECT COUNT(*) FROM dbo.Miembros WITH (REPEATABLEREAD, ROWLOCK) WHERE id = " + socio;
+            Task<Exception> tarea = Borrar(socio, enLimpieza, () =>
+            {
+                tx = otro.BeginTransaction();
+                using (var k = new SqlCommand(pausa, otro, tx)) k.ExecuteScalar();
+            });
+            bool detenido = EsperarBloqueadoPor(spid);
+            SqlException espera = Error(() => Sql<int>("SET LOCK_TIMEOUT 500; " + InsertarExcepcion(socio) + "SELECT 1")) as SqlException;
+            tx.Rollback();
+            Exception ex = tarea.Result;
+            SqlException despues = Error(() => Sql<int>(InsertarExcepcion(socio) + "SELECT 1")) as SqlException;
+            Comprobar(caso + "una excepción sin nombre no se cuela entre la comprobación y el borrado", detenido && espera != null && espera.Number == 1222 && ex == null && !Existe(socio) &&
+                despues != null && despues.Number == 547 && Sql<int>(SinTitular) == 0,
+                "detenido=" + detenido + ", excepción=" + (espera == null ? "registrada" : espera.Message) + ", borrado=" + (ex == null ? "sin error" : ex.Message));
+        }
+    }
+
     private static ExportacionTrimestral new_Exportacion() { return Con<ExportacionTrimestral>(0, null); }
 
     private static void ProbarExportacion(string carpeta)
@@ -492,7 +701,9 @@ public static class Prueba
             Sql<decimal>("SELECT SUM(Monto) FROM dbo.Pagos WHERE Fecha >= '20240101' AND Fecha < '20240401'"));
         Comprobar("CSV: neutraliza fórmulas y comillas", todo.Contains("\"'=HYPERLINK(\"\"x\"\")\""), visitas.Last());
         Comprobar("CSV: sin teléfono, dirección ni huella", !todo.Contains("5550001111") && !todo.Contains("Calle Privada") && !todo.Contains("HUELLA_"));
-        Comprobar("CSV: la exportación queda auditada", Sql<int>("SELECT COUNT(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'EXPORTAR_CSV' AND detalle = N'Trimestre=2024-T1; Pagos=4; Visitas=1'") == 1);
+        string auditada = UltimosEventos(2);
+        Comprobar("CSV: la exportación queda auditada con su autorización y su resultado, unidos por el mismo identificador", Regex.IsMatch(auditada,
+            @"^EXPORTAR_CSV_AUTORIZAR EXITOSO jefa Trimestre=2024-T1; Pagos=4; Visitas=1; Exportacion=(\w{32}); Estado=Autorizada, sin publicar todavía\|EXPORTAR_CSV EXITOSO jefa Trimestre=2024-T1; Pagos=4; Visitas=1; Exportacion=\1$") && r.Aviso == null, auditada);
 
         // Con cualquiera de los tres abierto, los tres anteriores quedan como estaban.
         for (int i = 0; i < 3; i++)
@@ -501,23 +712,14 @@ public static class Prueba
             Exception abierto;
             using (File.Open(r.Archivos[i], FileMode.Open, FileAccess.Read, FileShare.Read)) abierto = Error(() => exportacion.Exportar(carpeta, 2024, 1));
             Comprobar("CSV: con " + Path.GetFileName(r.Archivos[i]) + " abierto se conservan los tres anteriores", abierto is IOException && r.Archivos.Select(File.ReadAllText).SequenceEqual(previos) &&
-                Directory.GetFiles(carpeta).Length == 3, abierto == null ? "sin error" : abierto.Message);
+                Directory.GetFiles(carpeta).Length == 3 && UltimosEventos(1).StartsWith("EXPORTAR_CSV ERROR jefa "), (abierto == null ? "sin error" : abierto.Message) + " / " + UltimosEventos(1));
         }
 
-        // Fallo al colocar el tercero, con los dos primeros ya reemplazados.
         string[] antes = EscribirPrevios(r.Archivos);
-        string[] temporales = r.Archivos.Select(a => a + ".tmp").ToArray(), anteriores = r.Archivos.Select(a => a + ".anterior").ToArray();
-        File.WriteAllText(temporales[0], "nuevo"); File.WriteAllText(temporales[1], "nuevo");
-        Exception aMedias = Error(() => typeof(ExportacionTrimestral).GetMethod("Publicar", Todo).Invoke(null, new object[] { temporales, r.Archivos.ToArray(), anteriores, (Action)(() => { }) }));
-        Comprobar("CSV: si falla el último archivo, vuelven los tres anteriores", aMedias != null && r.Archivos.Select(File.ReadAllText).SequenceEqual(antes) && !anteriores.Any(File.Exists));
-        foreach (string temporal in temporales) File.Delete(temporal);
-
-        // Fallo al confirmar la auditoría, con los tres ya colocados.
-        foreach (string temporal in temporales) File.WriteAllText(temporal, "nuevo");
-        Exception sinAuditoria = Error(() => typeof(ExportacionTrimestral).GetMethod("Publicar", Todo).Invoke(null, new object[] { temporales, r.Archivos.ToArray(), anteriores, (Action)(() => { throw new IOException("sin COMMIT"); }) }));
-        Comprobar("CSV: si no se confirma la auditoría, vuelven los tres anteriores", sinAuditoria != null && r.Archivos.Select(File.ReadAllText).SequenceEqual(antes) && !anteriores.Any(File.Exists));
-        foreach (string temporal in temporales) File.Delete(temporal);
-
+        ProbarFallosAlPublicar(carpeta, r.Archivos, antes);
+        ProbarRespuestasPerdidas(carpeta, r.Archivos);
+        ProbarPublicacionSinTransaccion(carpeta, r.Archivos);
+        antes = EscribirPrevios(r.Archivos);
         ProbarSesionDeExportacion(carpeta, r.Archivos, antes);
         ProbarDosPuestosExportando(carpeta, r.Archivos, antes);
 
@@ -532,10 +734,171 @@ public static class Prueba
         return archivos.Select((a, i) => { File.WriteAllText(a, "exportación anterior " + i); return "exportación anterior " + i; }).ToArray();
     }
 
+    // Los últimos eventos de exportación, del más antiguo al más reciente: «operación resultado operador detalle», separados por «|».
+    private static string UltimosEventos(int cuantos)
+    {
+        return Sql<string>("SELECT ISNULL(STUFF((SELECT N'|' + operacion + N' ' + resultado + N' ' + operadorUsuario + N' ' + detalle FROM (SELECT TOP (" + cuantos +
+            ") * FROM dbo.AuditoriaOperaciones WHERE operacion LIKE N'EXPORTAR[_]CSV%' ORDER BY id DESC) t ORDER BY id FOR XML PATH(N''), TYPE).value(N'.', N'NVARCHAR(MAX)'), 1, 1, N''), N'')");
+    }
+
+    private static ExportacionTrimestral ConMover(ExportacionTrimestral exportacion, Action<string, string> mover)
+    {
+        typeof(ExportacionTrimestral).GetProperty("MoverArchivo", Todo).SetValue(exportacion, mover);
+        return exportacion;
+    }
+
+    private static void ProbarFallosAlPublicar(string carpeta, List<string> archivos, string[] antes)
+    {
+        const string cuantos = "SELECT COUNT(*) FROM dbo.AuditoriaOperaciones WHERE operacion LIKE N'EXPORTAR[_]CSV%'";
+        Func<bool> comoAntes = () => archivos.Select(File.ReadAllText).SequenceEqual(antes) && Directory.GetFiles(carpeta).Length == 3;
+        Func<Exception, string> texto = e => (e == null ? "sin error" : e.GetType().Name + ": " + e.Message) + " / " + UltimosEventos(2);
+
+        // Fallo al colocar el tercero, con los dos primeros ya reemplazados. El segundo caso es una red que completa el movimiento y aun así da error.
+        foreach (bool completado in new[] { false, true })
+        {
+            Exception aMedias = Error(() => ConMover(new_Exportacion(), (de, a) =>
+            {
+                bool tercero = de.EndsWith(".tmp") && a == archivos[2];
+                if (!tercero || completado) File.Move(de, a);
+                if (tercero) throw new IOException("sin red");
+            }).Exportar(carpeta, 2024, 1));
+            Comprobar("CSV: si falla el último archivo" + (completado ? " aunque llegara a moverse" : "") + ", vuelven los tres anteriores y la auditoría lo anota como error",
+                aMedias is IOException && !(aMedias is ExportacionIncompletaException) && comoAntes() &&
+                Regex.IsMatch(UltimosEventos(2), @"^EXPORTAR_CSV_AUTORIZAR EXITOSO jefa .*\|EXPORTAR_CSV ERROR jefa .*; Estado=No publicada, la carpeta quedó como estaba$"), texto(aMedias));
+        }
+
+        // Falla el segundo y otro programa tiene abierto el primero, ya publicado: no se puede deshacer y el usuario sabe qué quedó.
+        Exception incompleta = Error(() => ConMover(new_Exportacion(), (de, a) =>
+        {
+            if (de.EndsWith(".tmp") && a == archivos[1]) throw new IOException("sin red");
+            if (de == archivos[0] && a.EndsWith(".tmp")) throw new IOException("en uso");
+            File.Move(de, a);
+        }).Exportar(carpeta, 2024, 1));
+        string[] apartados = Directory.GetFiles(carpeta, "*.anterior");
+        Comprobar("CSV: si no se puede deshacer, el aviso dice qué archivo quedó nuevo y dónde está el anterior, y la auditoría no afirma un éxito",
+            incompleta is ExportacionIncompletaException && apartados.Length == 1 && File.ReadAllText(apartados[0]) == antes[0] && File.ReadAllText(archivos[0]) != antes[0] &&
+            File.ReadAllText(archivos[1]) == antes[1] && File.ReadAllText(archivos[2]) == antes[2] && Directory.GetFiles(carpeta).Length == 4 &&
+            incompleta.Message.Contains("«" + Path.GetFileName(archivos[0]) + "» quedó con los datos nuevos y el anterior se llama «" + Path.GetFileName(apartados[0]) + "»") &&
+            !incompleta.Message.Contains("«" + Path.GetFileName(archivos[1]) + "»") &&
+            Regex.IsMatch(UltimosEventos(1), "^EXPORTAR_CSV ERROR jefa .*; Estado=Incompleta; Revisar=Pagos_por_miembro_2024-T1.csv y sus .anterior$"), texto(incompleta));
+        foreach (string apartado in apartados) File.Delete(apartado);
+        EscribirPrevios(archivos);
+
+        // La base rechaza la autorización: no se mueve ni un archivo.
+        int previos = Sql<int>(cuantos), movidos = 0;
+        Sql<int>("ALTER TABLE dbo.AuditoriaOperaciones WITH NOCHECK ADD CONSTRAINT CK_PruebaExportacion CHECK (operacion <> N'EXPORTAR_CSV_AUTORIZAR'); SELECT 1");
+        Exception sinAuditoria;
+        try { sinAuditoria = Error(() => ConMover(new_Exportacion(), (de, a) => { movidos++; File.Move(de, a); }).Exportar(carpeta, 2024, 1)); }
+        finally { Sql<int>("ALTER TABLE dbo.AuditoriaOperaciones DROP CONSTRAINT CK_PruebaExportacion; SELECT 1"); }
+        Comprobar("CSV: si no se confirma la autorización, no se toca ningún archivo", sinAuditoria is SqlException && sinAuditoria.Message.Contains("CK_PruebaExportacion") && movidos == 0 && comoAntes() && Sql<int>(cuantos) == previos, texto(sinAuditoria));
+
+        // La tercera conexión anota el resultado. Si falla, el fallo original no se pierde y el aviso lo dice.
+        Exception doble = Error(() => ConMover(Con<ExportacionTrimestral>(3, () => { throw new InvalidOperationException("sin SQL"); }), (de, a) =>
+        {
+            if (de.EndsWith(".tmp")) throw new IOException("sin red");
+            File.Move(de, a);
+        }).Exportar(carpeta, 2024, 1));
+        Comprobar("CSV: si tampoco se puede anotar el fallo, el usuario lo sabe y solo consta la autorización", doble is IOException && doble.Message.Contains("sin red") &&
+            doble.Message.Contains("Tampoco se pudo confirmar") && comoAntes() && UltimosEventos(1).StartsWith("EXPORTAR_CSV_AUTORIZAR "), texto(doble));
+
+        ResultadoExportacion sinResultado = Con<ExportacionTrimestral>(3, () => { throw new InvalidOperationException("sin SQL"); }).Exportar(carpeta, 2024, 1);
+        Comprobar("CSV: si se publica pero no se puede anotar el resultado, el usuario recibe un aviso y solo consta la autorización", sinResultado.Aviso != null &&
+            sinResultado.Archivos.Count == 3 && !archivos.Select(File.ReadAllText).Intersect(antes).Any() && UltimosEventos(1).StartsWith("EXPORTAR_CSV_AUTORIZAR "), sinResultado.Aviso + " / " + UltimosEventos(1));
+
+        // El COMMIT del resultado se completa y después se pierde la conexión: el aviso no puede afirmar que no quedó registrado.
+        int aperturas = 0;
+        var perdida = (ExportacionTrimestral)Activator.CreateInstance(typeof(ExportacionTrimestral), Todo, null, new object[] { _cs + ";Pooling=False", (Action<SqlConnection>)(c =>
+        {
+            Restringir(c);
+            if (++aperturas == 3) c.StateChange += (o, e) => { if (e.CurrentState == System.Data.ConnectionState.Closed) throw new InvalidOperationException("respuesta perdida"); };
+        }) }, null);
+        ResultadoExportacion sinRespuesta = perdida.Exportar(carpeta, 2024, 1);
+        Comprobar("CSV: si se pierde la respuesta del último COMMIT, el aviso solo dice que no se pudo confirmar", sinRespuesta.Aviso != null && sinRespuesta.Aviso.Contains("no se pudo confirmar") &&
+            !sinRespuesta.Aviso.Contains("consta") && UltimosEventos(1).StartsWith("EXPORTAR_CSV EXITOSO jefa "), sinRespuesta.Aviso + " / " + UltimosEventos(1));
+    }
+
+    // La carpeta de red completa un movimiento pero se pierde la respuesta.
+    private static void ProbarRespuestasPerdidas(string carpeta, List<string> archivos)
+    {
+        Func<Exception, string> texto = e => (e == null ? "sin error" : e.GetType().Name + ": " + e.Message) + " / " + UltimosEventos(1);
+
+        // Al apartar el primero, y la red sigue cortada: nada se puede deshacer ni comprobar.
+        string[] antes = EscribirPrevios(archivos);
+        bool cortada = false;
+        ExportacionTrimestral exportacion = ConMover(new_Exportacion(), (de, a) =>
+        {
+            if (!cortada) File.Move(de, a);
+            cortada = true;
+            throw new IOException("sin red");
+        });
+        typeof(ExportacionTrimestral).GetProperty("ListarArchivos", Todo).SetValue(exportacion, (Func<string, string[]>)(c =>
+        {
+            if (cortada) throw new IOException("sin red");
+            return Directory.GetFiles(c);
+        }));
+        Exception corte = Error(() => exportacion.Exportar(carpeta, 2024, 1));
+        string[] apartados = Directory.GetFiles(carpeta, "*.anterior");
+        Comprobar("CSV: si la red se corta al apartar el primero, no se afirma que la carpeta quedó como estaba y se dice qué revisar", corte is ExportacionIncompletaException &&
+            apartados.Length == 1 && File.ReadAllText(apartados[0]) == antes[0] && corte.Message.Contains("No se pudo comprobar") && corte.Message.Contains("«" + Path.GetFileName(apartados[0]) + "»") &&
+            archivos.All(a => corte.Message.Contains("«" + Path.GetFileName(a) + "»")) &&
+            Regex.IsMatch(UltimosEventos(1), "^EXPORTAR_CSV ERROR jefa .*; Estado=Sin comprobar; Revisar=Pagos_por_miembro_2024-T1.csv, Resumen_por_miembro_2024-T1.csv, Visitas_2024-T1.csv y sus .anterior$"), texto(corte));
+        foreach (string apartado in apartados) File.Delete(apartado);
+
+        // Al apartar cada uno, y la red vuelve enseguida. Después, además, en cada movimiento de vuelta.
+        foreach (bool tambienAlVolver in new[] { false, true })
+        {
+            for (int i = 0; i < 3; i++)
+            {
+                antes = EscribirPrevios(archivos);
+                Exception breve = Error(() => ConMover(new_Exportacion(), (de, a) =>
+                {
+                    File.Move(de, a);
+                    bool vuelta = de.EndsWith(".anterior") || a.EndsWith(".tmp");
+                    if (tambienAlVolver ? vuelta || (de.EndsWith(".tmp") && a == archivos[i]) : de == archivos[i]) throw new IOException("respuesta perdida");
+                }).Exportar(carpeta, 2024, 1));
+                Comprobar("CSV: si se pierde la respuesta " + (tambienAlVolver ? "al colocar " + Path.GetFileName(archivos[i]) + " y al deshacer" : "al apartar " + Path.GetFileName(archivos[i])) +
+                    ", se comprueba que los tres anteriores están en su sitio", breve is IOException && !(breve is ExportacionIncompletaException) && breve.Message == "respuesta perdida" &&
+                    archivos.Select(File.ReadAllText).SequenceEqual(antes) && Directory.GetFiles(carpeta).Length == 3 && UltimosEventos(1).EndsWith("Estado=No publicada, la carpeta quedó como estaba"), texto(breve));
+            }
+        }
+
+        // Sin archivos previos, el nuevo que se colocó sin respuesta también se retira.
+        foreach (string archivo in archivos) File.Delete(archivo);
+        Exception primera = Error(() => ConMover(new_Exportacion(), (de, a) => { File.Move(de, a); if (a == archivos[1]) throw new IOException("respuesta perdida"); }).Exportar(carpeta, 2024, 1));
+        Comprobar("CSV: si falla la primera exportación del trimestre, no queda ningún archivo", primera is IOException && !(primera is ExportacionIncompletaException) && Directory.GetFiles(carpeta).Length == 0, texto(primera));
+    }
+
+    // Antes de mover el primer archivo la autorización ya se lee desde otra conexión y la sesión puede revocarse sin esperar; la publicación autorizada termina.
+    private static void ProbarPublicacionSinTransaccion(string carpeta, List<string> archivos)
+    {
+        string[] antes = EscribirPrevios(archivos);
+        string alEmpezar = null;
+        int transacciones = -1;
+        bool intactos = false;
+        Exception revocar = null;
+        ResultadoExportacion r;
+        using (Sesion("jefa3", RolOperador.Admin)) r = ConMover(new_Exportacion(), (de, a) =>
+        {
+            if (alEmpezar == null)
+            {
+                intactos = archivos.Select(File.ReadAllText).SequenceEqual(antes);
+                transacciones = Sql<int>("SELECT COUNT(*) FROM sys.dm_tran_session_transactions t JOIN sys.dm_exec_sessions s ON s.session_id = t.session_id WHERE s.database_id = DB_ID() AND s.session_id <> @@SPID");
+                revocar = Error(() => Sql<int>("SET LOCK_TIMEOUT 2000; UPDATE s SET CerradaUtc = SYSUTCDATETIME() FROM dbo.SesionesOperador s JOIN dbo.Operadores o ON o.id = s.OperadorId WHERE o.usuario = N'jefa3'; " +
+                    "UPDATE dbo.Operadores SET nombreCompleto = nombreCompleto WHERE usuario = N'jefa3'; SELECT 1"));
+                alEmpezar = Error(() => Sql<int>("SET LOCK_TIMEOUT 2000; SELECT COUNT(*) FROM dbo.AuditoriaOperaciones")) == null ? UltimosEventos(1) : "bloqueada";
+            }
+            File.Move(de, a);
+        }).Exportar(carpeta, 2024, 1);
+        Comprobar("CSV: la autorización está confirmada antes de mover el primer archivo y no queda ninguna transacción abierta", intactos && transacciones == 0 &&
+            alEmpezar != null && alEmpezar.StartsWith("EXPORTAR_CSV_AUTORIZAR EXITOSO jefa3 "), "transacciones=" + transacciones + ", " + alEmpezar);
+        Comprobar("CSV: revocar la sesión durante la publicación no espera, y la exportación ya autorizada termina a nombre de quien la inició", revocar == null && r.Aviso == null &&
+            !archivos.Select(File.ReadAllText).Intersect(antes).Any() && UltimosEventos(1).StartsWith("EXPORTAR_CSV EXITOSO jefa3 "), (revocar == null ? "" : revocar.Message + " / ") + UltimosEventos(1));
+    }
+
     // La sesión termina mientras se leen los datos (primera conexión): ni archivos nuevos ni auditoría a nombre de nadie más.
     private static void ProbarSesionDeExportacion(string carpeta, List<string> archivos, string[] antes)
     {
-        const string auditadas = "SELECT COUNT(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'EXPORTAR_CSV'";
+        const string auditadas = "SELECT COUNT(*) FROM dbo.AuditoriaOperaciones WHERE operacion LIKE N'EXPORTAR[_]CSV%'";
         int previas = Sql<int>(auditadas);
         var casos = new Dictionary<string, Action>
         {
@@ -551,7 +914,7 @@ public static class Prueba
                 archivos.Select(File.ReadAllText).SequenceEqual(antes) && Directory.GetFiles(carpeta).Length == 3, ex == null ? "sin error" : ex.Message);
         }
 
-        // Otro puesto la revoca con los temporales ya escritos (la segunda conexión es la que valida, audita y publica).
+        // Otro puesto la revoca con los temporales ya escritos (la segunda conexión es la que valida y confirma la autorización).
         int escritos = 0;
         Exception tarde;
         using (Sesion("jefa3", RolOperador.Admin)) tarde = Error(() => Con<ExportacionTrimestral>(2, () =>
@@ -653,7 +1016,7 @@ INSERT INTO dbo.Asistencias (IdMiembro, Origen, NombreSocioHistorico) SELECT id,
         $partes = $linea -split "`t", 3
         if ($partes.Count -eq 3) { Assert-Check $partes[1] ($partes[0] -eq "PASS") $partes[2] }
     }
-    Assert-Check "Se ejecutaron todas las comprobaciones" ($passedChecks + $failedChecks -ge 52) "$($passedChecks + $failedChecks)"
+    Assert-Check "Se ejecutaron todas las comprobaciones" ($passedChecks + $failedChecks -ge 82) "$($passedChecks + $failedChecks)"
 } catch {
     Assert-Check "Prueba de configuración" $false $_.Exception.Message
 } finally {
