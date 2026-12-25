@@ -9,7 +9,7 @@
       4. Aplicación y base de datos, con Install-Gym.ps1 del paquete.
       5. Primer administrador del sistema.
       6. Respaldo diario, con un primer respaldo de prueba.
-      7. Acceso directo y comprobación del lector de huellas.
+      7. Accesos directos y comprobación del lector de huellas.
     Contenido esperado del kit (junto a este script): 1-Paquete, 2-SQLServer, 3-Herramientas, 4-Lector, 5-Scripts.
     Códigos de salida: 0 correcto, 1 error, 2 instalado con avisos, 3010 hay que reiniciar y volver a ejecutar.
 .PARAMETER CuentaOperacion
@@ -305,14 +305,18 @@ EXEC sys.sp_executesql @sql;
 }
 
 function Finalizar-Puesto {
-    Paso "7/7 Acceso directo y lector de huellas"
-    $destino = Join-Path $RaizApp "app\Sistema_Gimnasio.exe"
+    Paso "7/7 Accesos directos y lector de huellas"
     $shell = New-Object -ComObject WScript.Shell
-    $acceso = $shell.CreateShortcut((Join-Path ([Environment]::GetFolderPath("CommonDesktopDirectory")) "Sistema Gimnasio.lnk"))
-    $acceso.TargetPath = $destino
-    $acceso.WorkingDirectory = Split-Path -Parent $destino
-    $acceso.Save()
-    Bien "Acceso directo «Sistema Gimnasio» en el escritorio de todos los usuarios"
+    $escritorio = [Environment]::GetFolderPath("CommonDesktopDirectory")
+    foreach ($par in @(
+        @("Sistema Gimnasio.lnk", (Join-Path $RaizApp "app\Sistema_Gimnasio.exe")),
+        @("Copiar respaldo a USB.lnk", (Join-Path $CarpetaInstalador "scripts\COPIAR-RESPALDO.cmd")))) {
+        $acceso = $shell.CreateShortcut((Join-Path $escritorio $par[0]))
+        $acceso.TargetPath = $par[1]
+        $acceso.WorkingDirectory = Split-Path -Parent $par[1]
+        $acceso.Save()
+    }
+    Bien "Accesos directos «Sistema Gimnasio» y «Copiar respaldo a USB» en el escritorio de todos los usuarios"
 
     # La aplicación corre en 32 bits: necesita las bibliotecas del fabricante en SysWOW64, no en System32.
     if (Test-Path -LiteralPath (Join-Path $env:SystemRoot "SysWOW64\dpfpdd.dll")) { Bien "Software del lector (32 bits) instalado" }

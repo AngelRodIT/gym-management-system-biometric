@@ -421,6 +421,8 @@ En **modo red** (instancia SQL remota), `-BackupDirectory` **debe ser una ruta U
 
 ### 10.4. Instalación nueva
 
+> **PC sin nada instalado:** `deploy/pc-nueva/INSTALAR.cmd` hace todo lo de esta sección y lo que necesita antes (SQL Server Express, `sqlcmd`, cuenta de recepción) y después (primer administrador y respaldo diario). Pasos para el usuario: [GUIA_INSTALACION.md](GUIA_INSTALACION.md). El kit se arma como en `.github/workflows/ensayo-pc-nueva.yml`, que lo ensaya en un Windows limpio.
+
 Ejecute desde una consola de administrador, con una cuenta que tenga permisos de instalación en SQL Server (sección 4.1):
 
 ```powershell
