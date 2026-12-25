@@ -71,6 +71,27 @@
                                 </StackPanel>
                             </Grid>
 
+                            <Grid Margin="0,0,0,10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="12"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+
+                                <StackPanel Grid.Column="0">
+                                    <TextBlock Text="Periodos a cobrar:" FontWeight="SemiBold" Foreground="{DynamicResource Ink}"/>
+                                    <ComboBox x:Name="cmbPeriodos" SelectionChanged="cmbPeriodos_SelectionChanged" Margin="0,4,0,0" Height="28"
+                                              ToolTip="Cobra varios periodos del plan en un solo pago y con un solo comprobante."
+                                              AutomationProperties.Name="Periodos a cobrar"/>
+                                </StackPanel>
+
+                                <StackPanel Grid.Column="2">
+                                    <TextBlock Text="Total a cobrar:" FontWeight="SemiBold" Foreground="{DynamicResource Ink}"/>
+                                    <TextBox x:Name="txtTotal" IsReadOnly="True" Background="{DynamicResource Soft}" FontWeight="Bold" Margin="0,4,0,0" Height="28" VerticalContentAlignment="Center" Padding="6,0"
+                                             AutomationProperties.Name="Total a cobrar"/>
+                                </StackPanel>
+                            </Grid>
+
                             <TextBlock Text="Medio de pago (obligatorio):" FontWeight="SemiBold" Foreground="{DynamicResource Ink}"/>
                             <ComboBox x:Name="cmbMedioPago" Margin="0,4,0,10" Height="28"/>
 
@@ -111,7 +132,7 @@
                                 <TextBlock x:Name="txtResumenPlan" Grid.Row="1" Grid.Column="1" Margin="0,3" TextWrapping="Wrap"/>
 
                                 <TextBlock Grid.Row="2" Grid.Column="0" Text="Monto:" FontWeight="SemiBold" Margin="0,3"/>
-                                <TextBlock x:Name="txtResumenMonto" Grid.Row="2" Grid.Column="1" Margin="0,3" FontWeight="Bold" FontSize="14" Foreground="{DynamicResource Ink}"/>
+                                <TextBlock x:Name="txtResumenMonto" Grid.Row="2" Grid.Column="1" Margin="0,3" FontWeight="Bold" FontSize="14" Foreground="{DynamicResource Ink}" TextWrapping="Wrap"/>
 
                                 <TextBlock Grid.Row="3" Grid.Column="0" Text="Medio de pago:" FontWeight="SemiBold" Margin="0,3"/>
                                 <TextBlock x:Name="txtResumenMedioPago" Grid.Row="3" Grid.Column="1" Margin="0,3" FontWeight="SemiBold"/>
@@ -208,7 +229,7 @@
                                 <TextBlock x:Name="txtCompFecha" Grid.Row="3" Grid.Column="1" Margin="0,2"/>
 
                                 <TextBlock Grid.Row="4" Grid.Column="0" Text="Monto:" FontWeight="SemiBold" Margin="0,2"/>
-                                <TextBlock x:Name="txtCompMonto" Grid.Row="4" Grid.Column="1" FontWeight="Bold" Margin="0,2"/>
+                                <TextBlock x:Name="txtCompMonto" Grid.Row="4" Grid.Column="1" FontWeight="Bold" Margin="0,2" TextWrapping="Wrap"/>
 
                                 <TextBlock Grid.Row="5" Grid.Column="0" Text="Medio de pago:" FontWeight="SemiBold" Margin="0,2"/>
                                 <TextBlock x:Name="txtCompMedioPago" Grid.Row="5" Grid.Column="1" FontWeight="SemiBold" Margin="0,2"/>
@@ -357,6 +378,32 @@
                     </Grid.ColumnDefinitions>
                     <DockPanel>
                         <TextBlock DockPanel.Dock="Top" Text="1   Plan" FontSize="18" FontWeight="SemiBold" Margin="0,0,0,12"/>
+                        <StackPanel DockPanel.Dock="Bottom" Margin="0,12,0,0">
+                            <TextBlock Text="Periodos a cobrar" Style="{StaticResource MutedText}" FontWeight="SemiBold" Margin="0,0,0,6"/>
+                            <ItemsControl x:Name="icTactilPeriodos">
+                                <ItemsControl.ItemsPanel>
+                                    <ItemsPanelTemplate>
+                                        <UniformGrid Rows="1"/>
+                                    </ItemsPanelTemplate>
+                                </ItemsControl.ItemsPanel>
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Button Content="{Binding Texto}" Tag="{Binding Texto}" Click="TactilPeriodos_Click" Margin="0,0,6,0" Padding="8,0" FontSize="18">
+                                            <Button.Style>
+                                                <Style TargetType="Button" BasedOn="{StaticResource TactilSecondary}">
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding Seleccionada}" Value="True">
+                                                            <Setter Property="Background" Value="{DynamicResource Brand}"/>
+                                                            <Setter Property="Foreground" Value="{DynamicResource OnBrand}"/>
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </Button.Style>
+                                        </Button>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </StackPanel>
                         <ScrollViewer VerticalScrollBarVisibility="Auto">
                             <ItemsControl x:Name="icTactilPlanes">
                                 <ItemsControl.ItemsPanel>
@@ -506,7 +553,7 @@
                             <TextBlock Text="Plan" Foreground="{DynamicResource Muted}" Margin="0,5" FontSize="16"/>
                             <TextBlock x:Name="txtTactilResPlan" Grid.Column="1" Margin="0,5" FontSize="16" TextWrapping="Wrap"/>
                             <TextBlock Grid.Row="1" Text="Monto" Foreground="{DynamicResource Muted}" Margin="0,5" FontSize="16"/>
-                            <TextBlock x:Name="txtTactilResMonto" Grid.Row="1" Grid.Column="1" Margin="0,5" FontSize="26" FontWeight="Bold"/>
+                            <TextBlock x:Name="txtTactilResMonto" Grid.Row="1" Grid.Column="1" Margin="0,5" FontSize="26" FontWeight="Bold" TextWrapping="Wrap"/>
                             <TextBlock Grid.Row="2" Text="Método de pago" Foreground="{DynamicResource Muted}" Margin="0,5" FontSize="16"/>
                             <TextBlock x:Name="txtTactilResMedio" Grid.Row="2" Grid.Column="1" Margin="0,5" FontSize="16" FontWeight="SemiBold"/>
                             <TextBlock Grid.Row="3" Text="Nueva vigencia" Foreground="{DynamicResource Muted}" Margin="0,5" FontSize="16"/>

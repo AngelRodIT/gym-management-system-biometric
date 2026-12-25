@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Globalization;
 
 namespace Gym_System.Core
 {
@@ -65,6 +67,63 @@ namespace Gym_System.Core
             }
 
             return (fechaInicio, fechaFin);
+        }
+
+        /// <summary>
+        /// Vigencia de un cobro de <paramref name="periodos"/> periodos: aplica <see cref="CalcularVigencia"/> una vez por periodo,
+        /// con el fin de cada uno como base del siguiente. El resultado es idéntico al de cobrarlos de uno en uno en la misma fecha,
+        /// también a fin de mes (31/01 + 3 meses = 28/02, 28/03, 28/04).
+        /// </summary>
+        public static (DateTime FechaInicio, DateTime FechaFin) CalcularVigenciaPeriodos(
+            DateTime? fechaInicioActual,
+            DateTime? fechaFinActual,
+            DateTime fechaPago,
+            int duracion,
+            string unidadDuracion,
+            int periodos)
+        {
+            PeriodosCobro.Validar(periodos);
+            var vigencia = CalcularVigencia(fechaInicioActual, fechaFinActual, fechaPago, duracion, unidadDuracion);
+            for (int i = 1; i < periodos; i++)
+            {
+                vigencia = CalcularVigencia(vigencia.FechaInicio, vigencia.FechaFin, fechaPago, duracion, unidadDuracion);
+            }
+
+            return vigencia;
+        }
+    }
+
+    /// <summary>
+    /// Periodos de un plan que se pueden cobrar en una sola operación (#60). El importe es precio × periodos, sin descuentos.
+    /// </summary>
+    public static class PeriodosCobro
+    {
+        public const int PorDefecto = 1;
+
+        /// <summary>Cambiar esta lista basta para ofrecer otros valores; la base admite de 1 a 12 (migración 014).</summary>
+        private static readonly int[] _opciones = { 1, 2, 3, 6 };
+
+        public static IReadOnlyList<int> Opciones
+        {
+            get { return Array.AsReadOnly(_opciones); }
+        }
+
+        public static void Validar(int periodos)
+        {
+            if (Array.IndexOf(_opciones, periodos) < 0)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(periodos),
+                    "El número de periodos debe ser uno de estos: " + string.Join(", ", _opciones) + ".");
+            }
+        }
+
+        /// <summary>Texto «3 periodos × $500.00»; vacío si es un solo periodo o no consta el precio.</summary>
+        public static string Desglose(int periodos, decimal? precioPorPeriodo)
+        {
+            return periodos > 1 && precioPorPeriodo.HasValue
+                ? string.Format(CultureInfo.CurrentCulture, "{0} periodos × {1:C}", periodos, precioPorPeriodo.Value)
+                : string.Empty;
         }
     }
 }

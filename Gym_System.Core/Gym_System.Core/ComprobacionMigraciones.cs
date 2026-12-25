@@ -138,6 +138,12 @@ namespace Gym_System.Core
             /// <summary>La aplicación no usa el objeto directamente: que exista sin permiso es lo correcto.</summary>
             public bool BastaConQueExista;
 
+            /// <summary>
+            /// Protección que actúa sola (un trigger, una restricción): debe existir, estar habilitada y, si es una restricción, validada contra todas las filas. Si no, la migración se
+            /// aplicó pero está <see cref="EstadoMigracion.Incompleta"/>.
+            /// </summary>
+            public bool EsProteccion;
+
             public bool EsProcedimiento { get { return Tipo == TipoMarca.Procedimiento || Tipo == TipoMarca.Parametro; } }
         }
 
@@ -153,7 +159,7 @@ namespace Gym_System.Core
             public string Archivo { get; }
             public string Consecuencia { get; }
 
-            /// <summary>Lo que ocurre si existe todo salvo un trigger activo.</summary>
+            /// <summary>Lo que ocurre si existe todo salvo una protección activa.</summary>
             public string ConsecuenciaIncompleta { get; set; }
             public Marca[] Marcas { get; }
             public string Numero { get { return Archivo.Substring(0, 3); } }
@@ -205,7 +211,7 @@ namespace Gym_System.Core
             new Migracion("011_version_huellas.sql",
                 "Huellas: no se pueden registrar ni reemplazar huellas.",
                 Tabla("VersionHuellas"),
-                new Marca { Tipo = TipoMarca.Trigger, Objeto = "Miembros", Elemento = "TR_Miembros_VersionHuellas" })
+                new Marca { Tipo = TipoMarca.Trigger, Objeto = "Miembros", Elemento = "TR_Miembros_VersionHuellas", EsProteccion = true })
             {
                 ConsecuenciaIncompleta = "Huellas: otros puestos pueden seguir aceptando una huella retirada o reemplazada."
             },
@@ -215,7 +221,15 @@ namespace Gym_System.Core
                 Restriccion("Pagos", "CK_Pagos_PrecioPlanHistorico_NoNegativo"), Restriccion("Visitas", "CK_Visitas_Precio_NoNegativo")),
             new Migracion("013_configuracion_limpieza.sql",
                 "Configuración: no se puede cambiar el plazo de limpieza ni borrar socios vencidos; Inicio y Pagos pueden ir más lentos.",
-                Procedimiento("usp_Configuracion_FijarMesesLimpieza"), Procedimiento("usp_Limpieza_Respaldar"))
+                Procedimiento("usp_Configuracion_FijarMesesLimpieza"), Procedimiento("usp_Limpieza_Respaldar")),
+            new Migracion("014_periodos_por_pago.sql",
+                "Cobros: solo se puede cobrar un periodo por pago; con 2, 3 o 6 el cobro se rechaza.",
+                Columna("Pagos", "Periodos"),
+                new Marca { Tipo = TipoMarca.Restriccion, Objeto = "Pagos", Elemento = "CK_Pagos_Periodos_Rango", EsProteccion = true },
+                new Marca { Tipo = TipoMarca.Restriccion, Objeto = "Pagos", Elemento = "CK_Pagos_Periodos_Coherente", EsProteccion = true })
+            {
+                ConsecuenciaIncompleta = "Cobros: todo funciona, pero la base no garantiza que cuadren los periodos y el importe de los pagos."
+            }
         };
 
         private enum Existencia { Accesible, SinPermiso, NoExiste, Desconocida }
@@ -265,7 +279,7 @@ namespace Gym_System.Core
                         Marca marca = marcas[lector.GetInt32(0)];
                         if (lector.GetInt32(1) == 0) noVisibles.Add(marca);
                         else estados[marca] = lector.GetInt32(2) == 1 ? EstadoMigracion.Aplicada
-                            : marca.Tipo == TipoMarca.Trigger ? EstadoMigracion.Incompleta : EstadoMigracion.Falta;
+                            : marca.EsProteccion ? EstadoMigracion.Incompleta : EstadoMigracion.Falta;
                     }
                 }
 
@@ -357,7 +371,8 @@ namespace Gym_System.Core
                         presente = "EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = " + id + " AND name = N'" + m.Elemento + "')";
                         break;
                     case TipoMarca.Restriccion:
-                        presente = "EXISTS (SELECT 1 FROM sys.check_constraints WHERE parent_object_id = " + id + " AND name = N'" + m.Elemento + "')";
+                        presente = "EXISTS (SELECT 1 FROM sys.check_constraints WHERE parent_object_id = " + id + " AND name = N'" + m.Elemento + "'" +
+                            (m.EsProteccion ? " AND is_disabled = 0 AND is_not_trusted = 0" : string.Empty) + ")";
                         break;
                     case TipoMarca.Trigger:
                         // Se ve siempre que se ve su tabla; si la tabla no se ve, no se afirma nada.

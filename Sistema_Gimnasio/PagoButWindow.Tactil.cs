@@ -248,7 +248,14 @@ namespace Sistema_Gimnasio
                 }).ToList();
             }
 
-            decimal total = elegido != null ? elegido.Precio : 0m;
+            int periodos = PeriodosSeleccionados;
+            icTactilPeriodos.ItemsSource = PeriodosCobro.Opciones.Select(n => new OpcionTactil
+            {
+                Texto = n.ToString(CultureInfo.InvariantCulture),
+                Seleccionada = n == periodos
+            }).ToList();
+
+            decimal total = TotalSeleccionado(elegido);
             bool efectivo = EsEfectivo(medioElegido);
             decimal recibido = LeerRecibido();
             txtTactilTotal.Text = Dinero(total);
@@ -291,12 +298,17 @@ namespace Sistema_Gimnasio
             btnTactilCobrar.IsEnabled = habilitado && _coordinador.EstadoActual == EstadoInterfazCobro.Seleccion && !_cobroEnCurso;
         }
 
+        private decimal TotalSeleccionado(Membresias_agregar plan)
+        {
+            return plan != null ? plan.Precio * PeriodosSeleccionados : 0m;
+        }
+
         private void ActualizarResumenTactil(ResumenCobro resumen, bool enCurso)
         {
             if (resumen != null)
             {
                 txtTactilResPlan.Text = resumen.Concepto;
-                txtTactilResMonto.Text = resumen.Monto.ToString("C", CultureInfo.CurrentCulture);
+                txtTactilResMonto.Text = TextoImporte(resumen.Monto, resumen.Periodos, resumen.PrecioPlan);
                 txtTactilResMedio.Text = _coordinador.MedioPagoSeleccionado ?? string.Empty;
                 txtTactilResVigencia.Text = txtResumenVigencia.Text;
 
@@ -435,6 +447,19 @@ namespace Sistema_Gimnasio
             ActualizarSeleccionTactil();
         }
 
+        private void TactilPeriodos_Click(object sender, RoutedEventArgs e)
+        {
+            int periodos;
+            if (!int.TryParse((sender as FrameworkElement)?.Tag as string, NumberStyles.None, CultureInfo.InvariantCulture, out periodos) ||
+                _cobroEnCurso || !_coordinador.ControlesEdicionHabilitados)
+            {
+                return;
+            }
+
+            cmbPeriodos.SelectedItem = periodos;
+            ActualizarSeleccionTactil();
+        }
+
         private void TactilMedio_Click(object sender, RoutedEventArgs e)
         {
             string medio = (sender as FrameworkElement)?.Tag as string;
@@ -485,7 +510,7 @@ namespace Sistema_Gimnasio
             {
                 if (plan != null)
                 {
-                    GuardarRecibido(plan.Precio);
+                    GuardarRecibido(TotalSeleccionado(plan));
                 }
             }
             else

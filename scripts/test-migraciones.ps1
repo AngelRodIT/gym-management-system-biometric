@@ -138,13 +138,13 @@ public static class Prueba
         return estados;
     }
 
-    // El diagnóstico solo mira el trigger de la 011 si existe su tabla.
+    // El diagnóstico solo mira el trigger de la 011 si existe su tabla, y no da por aplicada la 014 sin sus restricciones activas.
     private static bool MismoCriterio(Dictionary<string, bool> diagnostico, ResultadoMigraciones r, out string distintas)
     {
         distintas = string.Join(",", diagnostico.Where(d => d.Key == "triggerHuellas"
             ? diagnostico["011"] && d.Value == r.Incompletas.Contains("011")
-            : d.Value == r.Faltan.Contains(d.Key)).Select(d => d.Key));
-        return diagnostico.Count >= 9 && diagnostico.ContainsKey("triggerHuellas") && distintas == "";
+            : d.Value == (r.Faltan.Contains(d.Key) || (d.Key == "014" && r.Incompletas.Contains("014")))).Select(d => d.Key));
+        return diagnostico.Count >= 10 && diagnostico.ContainsKey("triggerHuellas") && distintas == "";
     }
 
     private static void ComprobarTrigger(string bd, string app, string caso)
@@ -154,6 +154,18 @@ public static class Prueba
         bool paridad = MismoCriterio(Diagnostico(bd), admin, out distintas);
         Comprobar("Trigger de la 011 " + caso + ": se avisa de las huellas retiradas, como el diagnóstico", paridad &&
             new[] { admin, rol }.All(r => r.Faltan.Count == 0 && r.SinAcceso.Count == 0 && string.Join(",", r.Incompletas) == "011" && r.Titulo.Contains("011") && r.Detalle.Contains("huella retirada")),
+            "administrador: " + Resumen(admin) + "; rol: " + Resumen(rol) + "; distintas=[" + distintas + "]");
+    }
+
+    private static void ComprobarRestriccionPeriodos(string bd, string app, string caso)
+    {
+        ResultadoMigraciones admin = Resultado(bd), rol = Resultado(bd, app);
+        Dictionary<string, bool> diagnostico = Diagnostico(bd);
+        string distintas;
+        bool paridad = MismoCriterio(diagnostico, admin, out distintas);
+        Comprobar(caso + ": el aviso la da por incompleta y el diagnóstico no la da por aplicada", paridad && !diagnostico["014"] &&
+            new[] { admin, rol }.All(r => r.Faltan.Count == 0 && r.SinAcceso.Count == 0 && string.Join(",", r.Incompletas) == "014" && r.Titulo.Contains("014") &&
+                r.Detalle.Contains("014 (incompleta)") && r.Solucion.Contains("aplicar la migración 014 ")),
             "administrador: " + Resumen(admin) + "; rol: " + Resumen(rol) + "; distintas=[" + distintas + "]");
     }
 
@@ -318,6 +330,49 @@ INSERT INTO dbo.AuditoriaOperaciones (operadorId, operadorUsuario, operadorRol, 
         ResultadoMigraciones repuesta = Resultado(bd, app);
         Comprobar("Volver a aplicar la 011 repone el trigger y quita el aviso", !repuesta.HayAviso, Resumen(repuesta));
 
+        string mig014 = Leer("database", "migrations", "014_periodos_por_pago.sql");
+        const string confiables = "SELECT name, CONCAT(is_disabled, is_not_trusted) FROM sys.check_constraints WHERE name IN (N'CK_Pagos_Periodos_Rango', N'CK_Pagos_Periodos_Coherente');";
+        Func<string> estado014 = () => string.Join(",", Pares(bd, confiables).Select(p => p.Key + "=" + p.Value));
+        const string sanas = "CK_Pagos_Periodos_Coherente=00,CK_Pagos_Periodos_Rango=00";
+        Comprobar("En una base normal, las dos restricciones de la 014 quedan habilitadas y confiables", estado014() == sanas, estado014());
+        foreach (string restriccion in new[] { "CK_Pagos_Periodos_Rango", "CK_Pagos_Periodos_Coherente" })
+        {
+            foreach (KeyValuePair<string, string> caso in new Dictionary<string, string>
+            {
+                { "deshabilitada", "ALTER TABLE dbo.Pagos NOCHECK CONSTRAINT " + restriccion + ";" },
+                { "reactivada sin validar", "ALTER TABLE dbo.Pagos NOCHECK CONSTRAINT " + restriccion + "; ALTER TABLE dbo.Pagos CHECK CONSTRAINT " + restriccion + ";" },
+                { "ausente", "ALTER TABLE dbo.Pagos DROP CONSTRAINT " + restriccion + ";" }
+            })
+            {
+                Lotes(bd, caso.Value);
+                ComprobarRestriccionPeriodos(bd, app, restriccion + " " + caso.Key);
+                Lotes(bd, "DENY VIEW DEFINITION ON dbo.Pagos TO [rl_GymAppRuntime];");
+                ResultadoMigraciones pagosOcultos = Resultado(bd, app);
+                Lotes(bd, "REVOKE VIEW DEFINITION ON dbo.Pagos FROM [rl_GymAppRuntime];");
+                Lotes(bd, mig014);
+                ResultadoMigraciones conRestriccion = Resultado(bd, app);
+                Comprobar("Volver a aplicar la 014 con " + restriccion + " " + caso.Key + " la deja confiable y quita el aviso; si el rol no puede verla, no se avisa",
+                    estado014() == sanas && !conRestriccion.HayAviso && Diagnostico(bd)["014"] && !pagosOcultos.HayAviso && NoComprobables(pagosOcultos).Contains("014"),
+                    estado014() + "; " + Resumen(conRestriccion) + "; oculta: " + Resumen(pagosOcultos));
+            }
+        }
+
+        // Pagos incoherentes guardados mientras una restricción estaba deshabilitada y reactivada sin validar: la 014 no puede decir OK.
+        foreach (string cambio in new[] { "Periodos = 3", "Periodos = 0" })
+        {
+            const string apagar = "ALTER TABLE dbo.Pagos NOCHECK CONSTRAINT CK_Pagos_Periodos_Rango, CK_Pagos_Periodos_Coherente;";
+            Lotes(bd, apagar + " UPDATE dbo.Pagos SET " + cambio + " WHERE id = (SELECT MAX(id) FROM dbo.Pagos); ALTER TABLE dbo.Pagos CHECK CONSTRAINT CK_Pagos_Periodos_Rango, CK_Pagos_Periodos_Coherente;");
+            string filasAntes = Filas(bd)["Pagos"], estadoAntes = estado014();
+            SqlException rechazo = null;
+            try { Lotes(bd, mig014); } catch (SqlException ex) { rechazo = ex; }
+            bool intacta = Filas(bd)["Pagos"] == filasAntes && estado014() == estadoAntes && estadoAntes.Contains("=01");
+            Lotes(bd, apagar + " UPDATE dbo.Pagos SET Periodos = 1;");
+            Lotes(bd, mig014);
+            Comprobar("Con un pago incoherente (" + cambio + ") la 014 falla con un mensaje claro sin cambiar nada, y se aplica al corregirlo",
+                rechazo != null && rechazo.Number == 50141 && rechazo.Message.Contains("no cambió nada: hay 1 pago(s)") && intacta && estado014() == sanas,
+                (rechazo == null ? "sin error" : rechazo.Number + " " + rechazo.Message) + "; intacta=" + intacta);
+        }
+
         // Existe, pero la aplicación perdió el permiso: no se anuncia como migración que falta.
         Lotes(bd, "REVOKE EXECUTE ON dbo.usp_Limpieza_Respaldar FROM [rl_GymAppRuntime]; REVOKE SELECT ON dbo.VersionHuellas FROM [rl_GymAppRuntime];");
         ResultadoMigraciones sinPermiso = Resultado(bd, app);
@@ -367,6 +422,8 @@ INSERT INTO dbo.AuditoriaOperaciones (operadorId, operadorUsuario, operadorRol, 
         Lotes(nueva, privilegios);
         Lotes("master", "ALTER DATABASE [" + nueva + "] SET READ_ONLY WITH ROLLBACK IMMEDIATE;");
         ResultadoMigraciones inicial = Resultado(nueva, app);
+        string restriccionesNuevas = string.Join(",", Pares(nueva, confiables).Select(p => p.Key + "=" + p.Value));
+        Comprobar("Instalación nueva: las restricciones de la 014 son confiables", restriccionesNuevas == sanas, restriccionesNuevas);
         Comprobar("Instalación nueva con database/SistemaGimnasio.sql, en solo lectura: sin aviso", Exacto(inicial, new string[0]), Resumen(inicial));
 
         Exception error = null;
