@@ -828,6 +828,8 @@ public sealed class PruebaFicha : MarshalByRefObject
         ResumenCobro r = otroProceso.PrepararResumenCobro(id, plan, DateTime.Today, 3);
         otroProceso.RegistrarPago(id, plan, r.FechaPago, r.Monto, CobroReferencia.GenerarNueva(), "Efectivo", r.CrearInstantaneaPlan());
         otroProceso.RegistrarReferenciaPendiente(id, CobroReferencia.GenerarNueva());
+        // Recién emitida solo deja volver a comprobar; pasado el margen se puede anular, que es lo que se recorre aquí.
+        Escalar("UPDATE dbo.ReferenciasCobroEmitidas SET FechaEmisionUtc = DATEADD(MINUTE, -10, SYSUTCDATETIME()) WHERE IdMiembro = " + id + "; SELECT CAST(1 AS BIGINT);");
 
         PagoButWindow clasica = new PagoButWindow(id);
         clasica.Show();
