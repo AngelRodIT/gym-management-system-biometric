@@ -1405,6 +1405,212 @@ namespace Gym_System.Tests
                     }
                 });
 
+                Ejecutar(resultados, "Cierre (#125): con SQL detenido, bloquear no espera; la revocación queda pendiente si no se completa y la auditoría conserva a quien cerró aunque ya haya entrado otro", () =>
+                {
+                    Action<byte[]> cerradorPrevio = SesionOperador.CerradorSesionServidor;
+                    string rutaPrevia = SesionOperador.RutaArchivoPendientesRevocacion;
+                    string ruta = Path.Combine(Path.GetTempPath(), "gym_cierre_" + Guid.NewGuid().ToString("N") + ".txt");
+                    ServicioOperadores servicio = new ServicioOperadores(new Operadores_conexion(ConnSqlCaido), new ControlIntentosLogin());
+                    Func<byte, string, OperadorAutenticado> operador = (id, usuario) =>
+                    {
+                        byte[] token = new byte[32];
+                        token[0] = id;
+                        return new OperadorAutenticado(id, usuario, "Operador Memoria", RolOperador.Recepcion, reloj, false, token);
+                    };
+                    try
+                    {
+                        SesionOperador.LimpiarSoloMemoriaPendientesParaPruebas();
+                        SesionOperador.RutaArchivoPendientesRevocacion = ruta;
+                        foreach (bool responde in new[] { true, false })
+                        {
+                            using (ManualResetEventSlim sql = new ManualResetEventSlim(false))
+                            {
+                                byte revocado = 0;
+                                List<string> auditados = new List<string>();
+                                Auditoria.ConfigurarRepositorio(new AuditoriaFalsa
+                                {
+                                    AlInsertar = e => auditados.Add(e.Operacion + "|" + e.OperadorId + "|" + e.OperadorUsuario + "|" + (e.FechaUtc == reloj) + "|abierta=" + SesionOperador.Actual.Usuario)
+                                });
+                                SesionOperador.Iniciar(operador(5, "sale.mem"), reloj);
+                                // Con límite: si el cierre esperara a SQL, la prueba falla en vez de colgarse.
+                                SesionOperador.CerradorSesionServidor = t =>
+                                {
+                                    sql.Wait(15000);
+                                    if (!responde) throw new InvalidOperationException("SQL caído");
+                                    revocado = t[0];
+                                };
+                                servicio.CerrarSesionSinEsperar(true, reloj);
+                                if (SesionOperador.EstaAutenticado || sql.IsSet || revocado != 0 || auditados.Count != 0) throw new Exception("El cierre esperó a SQL.");
+                                // Anotada en disco antes de intentarlo: si la aplicación termina ahora, el siguiente arranque la reintenta.
+                                if (!File.Exists(ruta) || SesionOperador.ContarPendientesRevocacion() != 1) throw new Exception("La revocación sin completar no quedó pendiente.");
+                                if (ServicioOperadores.EsperarCierresEnCurso(TimeSpan.FromMilliseconds(50))) throw new Exception("La salida dio por terminado un cierre en curso.");
+
+                                SesionOperador.Iniciar(operador(6, "entra.mem"), reloj);
+                                sql.Set();
+                                if (!ServicioOperadores.EsperarCierresEnCurso(TimeSpan.FromSeconds(10))) throw new Exception("El cierre no terminó al responder SQL.");
+                                string esperado = "SESION_BLOQUEO_INACTIVIDAD|5|sale.mem|True|abierta=entra.mem";
+                                if (string.Join(" / ", auditados) != esperado) throw new Exception("Se esperaba " + esperado + " y se obtuvo " + string.Join(" / ", auditados));
+                                if (SesionOperador.Actual.Usuario != "entra.mem") throw new Exception("El cierre anterior afectó a la sesión de quien entró.");
+                                if (revocado != (responde ? 5 : 0) || SesionOperador.ContarPendientesRevocacion() != (responde ? 0 : 1))
+                                    throw new Exception("responde=" + responde + ": revocado=" + revocado + ", pendientes=" + SesionOperador.ContarPendientesRevocacion());
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        SesionOperador.CerradorSesionServidor = cerradorPrevio;
+                        Auditoria.RestablecerRepositorioPorDefecto();
+                        SesionOperador.Cerrar();
+                        SesionOperador.LimpiarPendientesRevocacionEnMemoriaYDisco();
+                        SesionOperador.RutaArchivoPendientesRevocacion = rutaPrevia;
+                    }
+                });
+
+                Ejecutar(resultados, "Pendientes (#125): el archivo de revocaciones se sustituye de una vez, nunca se reescribe el que ya existe, y conserva el formato", () =>
+                {
+                    Action<byte[]> cerradorPrevio = SesionOperador.CerradorSesionServidor;
+                    string rutaPrevia = SesionOperador.RutaArchivoPendientesRevocacion;
+                    string carpeta = Path.Combine(Path.GetTempPath(), "gym_pendientes_" + Guid.NewGuid().ToString("N"));
+                    string ruta = Path.Combine(carpeta, "pendientes.txt");
+                    Action<byte> cerrarSinSql = id =>
+                    {
+                        byte[] token = new byte[32];
+                        token[0] = id;
+                        SesionOperador.Iniciar(new OperadorAutenticado(id, "op.mem", "Operador Memoria", RolOperador.Recepcion, reloj, false, token), reloj);
+                        SesionOperador.Cerrar();
+                    };
+                    try
+                    {
+                        SesionOperador.LimpiarSoloMemoriaPendientesParaPruebas();
+                        SesionOperador.RutaArchivoPendientesRevocacion = ruta;
+                        SesionOperador.CerradorSesionServidor = t => { throw new InvalidOperationException("SQL caído"); };
+                        cerrarSinSql(11);
+                        string primero = File.ReadAllText(ruta);
+                        // Quien tiene abierto el archivo anterior lo sigue viendo entero: el nuevo es otro archivo que ocupa su lugar.
+                        using (StreamReader anterior = new StreamReader(new FileStream(ruta, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)))
+                        {
+                            cerrarSinSql(12);
+                            string leido = anterior.ReadToEnd();
+                            if (leido != primero) throw new Exception("Se reescribió el archivo existente: " + leido.Length + " caracteres, antes " + primero.Length + ".");
+                        }
+
+                        string[] lineas = File.ReadAllLines(ruta);
+                        if (lineas.Length != 2 || lineas.Any(l => !System.Text.RegularExpressions.Regex.IsMatch(l, "^[0-9A-F]{64}[|][0-9T:.-]+Z$"))) throw new Exception("Formato inesperado: " + string.Join(" / ", lineas));
+                        if (Directory.GetFiles(carpeta, "*.tmp").Length != 0) throw new Exception("Quedó un archivo temporal.");
+
+                        // Un temporal a medias de un proceso que terminó no cuenta ni estorba.
+                        File.WriteAllText(ruta + ".a.tmp", "A");
+                        SesionOperador.LimpiarSoloMemoriaPendientesParaPruebas();
+                        if (SesionOperador.ContarPendientesRevocacion() != 2) throw new Exception("Un temporal a medias afectó a los pendientes.");
+                        cerrarSinSql(13);
+                        if (File.ReadAllLines(ruta).Length != 3 || Directory.GetFiles(carpeta, "*.tmp").Length != 0) throw new Exception("Un temporal a medias impidió guardar.");
+                    }
+                    finally
+                    {
+                        SesionOperador.CerradorSesionServidor = cerradorPrevio;
+                        SesionOperador.LimpiarPendientesRevocacionEnMemoriaYDisco();
+                        SesionOperador.RutaArchivoPendientesRevocacion = rutaPrevia;
+                        if (Directory.Exists(carpeta)) Directory.Delete(carpeta, true);
+                    }
+                });
+
+                Ejecutar(resultados, "Pendientes (#125): terminar antes de publicar conserva la lista, si no se puede sustituir se escribe directamente y dos instancias no se pisan", () =>
+                {
+                    string rutaPrevia = SesionOperador.RutaArchivoPendientesRevocacion;
+                    Action<string, string> publicar = SesionOperador.PublicarPendientes;
+                    TimeSpan esperaPrevia = SesionOperador.EsperaOtraInstanciaPendientes;
+                    string carpeta = Path.Combine(Path.GetTempPath(), "gym_instancias_" + Guid.NewGuid().ToString("N"));
+                    string ruta = Path.Combine(carpeta, "pendientes.txt"), interrumpida = Path.Combine(carpeta, "interrumpida");
+                    // Otra copia del ensamblado, con su propia memoria: lo mismo que otra instancia de la aplicación.
+                    Type otra = System.Reflection.Assembly.Load((byte[])AppDomain.CurrentDomain.GetData("AsistenciaTests.dll")).GetType("Gym_System.Core.SesionOperador", true);
+                    const System.Reflection.BindingFlags estatico = System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic;
+                    Func<Type, byte, string> anotar = (instancia, id) =>
+                    {
+                        byte[] token = new byte[32];
+                        token[0] = id;
+                        return (string)instancia.GetMethod("RegistrarPendienteRevocacion", estatico).Invoke(null, new object[] { token });
+                    };
+                    Type esta = typeof(SesionOperador);
+                    Func<string[]> guardados = () => File.ReadAllLines(ruta).Select(l => l.Split('|')[0]).OrderBy(h => h, StringComparer.Ordinal).ToArray();
+                    Action<string, string[]> exigir = (caso, hashes) =>
+                    {
+                        if (!guardados().SequenceEqual(hashes.OrderBy(h => h, StringComparer.Ordinal))) throw new Exception(caso + ": quedaron " + guardados().Length + " de " + hashes.Length + ".");
+                        if (Directory.GetFiles(carpeta, "*.tmp").Length != 0) throw new Exception(caso + ": quedó un archivo temporal.");
+                    };
+                    try
+                    {
+                        if (otra == esta) throw new Exception("No se cargó otra copia del ensamblado.");
+                        SesionOperador.LimpiarSoloMemoriaPendientesParaPruebas();
+                        SesionOperador.RutaArchivoPendientesRevocacion = ruta;
+                        otra.GetProperty("RutaArchivoPendientesRevocacion", estatico).SetValue(null, ruta, null);
+                        otra.GetProperty("EsperaOtraInstanciaPendientes", estatico).SetValue(null, TimeSpan.FromSeconds(20), null);
+                        otra.GetMethod("ConfigurarRelojUtc", estatico).Invoke(null, new object[] { new Func<DateTime>(() => reloj) });
+                        string a = anotar(esta, 21);
+
+                        // 1) El proceso termina con el temporal escrito y sin publicar: se guarda cómo quedó la carpeta en ese instante.
+                        string enEseInstante = null;
+                        SesionOperador.PublicarPendientes = (temporal, destino) =>
+                        {
+                            enEseInstante = File.ReadAllText(destino);
+                            Directory.CreateDirectory(interrumpida);
+                            foreach (string f in Directory.GetFiles(carpeta).Where(f => !f.EndsWith(".lock", StringComparison.Ordinal))) File.Copy(f, Path.Combine(interrumpida, Path.GetFileName(f)));
+                            publicar(temporal, destino);
+                        };
+                        string b = anotar(esta, 22);
+                        SesionOperador.PublicarPendientes = publicar;
+                        exigir("Publicado", new[] { a, b });
+                        if (enEseInstante == null || !enEseInstante.StartsWith(a, StringComparison.Ordinal) || enEseInstante.Contains(b)) throw new Exception("Antes de publicar, el archivo ya no tenía la lista anterior.");
+                        SesionOperador.RutaArchivoPendientesRevocacion = Path.Combine(interrumpida, "pendientes.txt");
+                        SesionOperador.LimpiarSoloMemoriaPendientesParaPruebas();
+                        List<byte[]> revocados = new List<byte[]>();
+                        SesionOperador.ReintentarRevocacionesPendientes(h => revocados.Add(h));
+                        if (revocados.Count != 2 || Directory.GetFiles(interrumpida).Any(f => !f.EndsWith(".lock", StringComparison.Ordinal)))
+                            throw new Exception("El arranque siguiente no recuperó lo que no se publicó: " + revocados.Count + " de 2, o dejó archivos.");
+                        SesionOperador.RutaArchivoPendientesRevocacion = ruta;
+                        SesionOperador.LimpiarSoloMemoriaPendientesParaPruebas();
+
+                        // 2) No se deja sustituir.
+                        SesionOperador.PublicarPendientes = (temporal, destino) => { throw new UnauthorizedAccessException("Sin permiso de eliminación"); };
+                        string c = anotar(esta, 23);
+                        exigir("Sin poder sustituir", new[] { a, b, c });
+
+                        // 3) La otra instancia anota uno cuando esta ya leyó la lista y todavía no la publicó.
+                        Task<string> deLaOtra = null;
+                        SesionOperador.PublicarPendientes = (temporal, destino) =>
+                        {
+                            deLaOtra = Task.Run(() => anotar(otra, 24));
+                            deLaOtra.Wait(500);
+                            publicar(temporal, destino);
+                        };
+                        string d = anotar(esta, 25);
+                        SesionOperador.PublicarPendientes = publicar;
+                        if (!deLaOtra.Wait(20000)) throw new Exception("La otra instancia no terminó de anotar.");
+                        exigir("Dos instancias", new[] { a, b, c, d, deLaOtra.Result });
+
+                        // 4) La otra instancia no suelta el archivo: no se espera más que el límite, no se escribe y el pendiente sigue en memoria.
+                        string e;
+                        using (new FileStream(ruta + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+                        {
+                            System.Diagnostics.Stopwatch espera = System.Diagnostics.Stopwatch.StartNew();
+                            e = anotar(esta, 26);
+                            if (espera.ElapsedMilliseconds >= 3000) throw new Exception("Esperó " + espera.ElapsedMilliseconds + " ms a la otra instancia.");
+                            exigir("Sin la exclusión", new[] { a, b, c, d, deLaOtra.Result });
+                            if (SesionOperador.ContarPendientesRevocacion() != 6) throw new Exception("El pendiente no quedó en memoria.");
+                        }
+
+                        string f2 = anotar(esta, 27);
+                        exigir("Al soltarla", new[] { a, b, c, d, deLaOtra.Result, e, f2 });
+                    }
+                    finally
+                    {
+                        SesionOperador.PublicarPendientes = publicar;
+                        SesionOperador.EsperaOtraInstanciaPendientes = esperaPrevia;
+                        SesionOperador.LimpiarPendientesRevocacionEnMemoriaYDisco();
+                        SesionOperador.RutaArchivoPendientesRevocacion = rutaPrevia;
+                        if (Directory.Exists(carpeta)) Directory.Delete(carpeta, true);
+                    }
+                });
+
                 // Lo que pide un operador se ejecuta en segundo plano: puede empezar cuando ya entró otro.
                 Ejecutar(resultados, "Relevo (#122): la entrada manual, la de tras un cobro y la contingencia solo las registra la sesión que las pidió; la lectura del lector sigue a nombre de la sesión abierta", () =>
                 {
@@ -2767,6 +2973,68 @@ namespace Gym_System.Tests
                         Autorizacion.ConfigurarValidadorOperador(id => id == recepcionOperadorId
                             ? new OperadorResumen(id, "recep.sql.asis", "Recepcion SQL Asistencia", RolOperador.Recepcion, true, false, relojUtc)
                             : new OperadorResumen(id, "admin.sql.asis", "Admin SQL Asistencia", RolOperador.Admin, true, false, relojUtc));
+                    }
+                });
+
+                Ejecutar(resultados, "SQL (#125): quien inicia sesión no espera por la revocación en curso de la sesión anterior ni por su reintento, y ninguna se pierde", () =>
+                {
+                    string rutaPrevia = SesionOperador.RutaArchivoPendientesRevocacion;
+                    TimeSpan timeoutPrevio = SesionOperador.TimeoutRevocacionServidor;
+                    Action<SqlConnection> impersonar = CrearImpersonacion(impersonarUsuario);
+                    int hiloPrueba = Thread.CurrentThread.ManagedThreadId;
+                    using (ManualResetEventSlim sql = new ManualResetEventSlim(true))
+                    {
+                        // Solo se detiene lo que se hace en otro hilo: la revocación en curso y su reintento.
+                        Operadores_conexion ops = new Operadores_conexion(runtimeCs, conn =>
+                        {
+                            if (Thread.CurrentThread.ManagedThreadId != hiloPrueba) sql.Wait(60000);
+                            if (impersonar != null) impersonar(conn);
+                        });
+                        ServicioOperadores servicio = new ServicioOperadores(ops, new ControlIntentosLogin());
+                        try
+                        {
+                            SesionOperador.RutaArchivoPendientesRevocacion = Path.Combine(Path.GetTempPath(), "gym_reintento_" + Guid.NewGuid().ToString("N") + ".txt");
+                            SesionOperador.LimpiarPendientesRevocacionEnMemoriaYDisco();
+                            // Muy por encima de lo que tarda en derivarse la clave.
+                            SesionOperador.TimeoutRevocacionServidor = TimeSpan.FromSeconds(30);
+                            ResultadoAutenticacion sale = servicio.Autenticar("admin.r1.real", "AdminReal#2026!", relojUtc);
+                            if (!sale.Exito) throw new Exception("No se abrió la primera sesión: " + sale.MensajeError);
+                            string hash;
+                            using (SHA256 sha = SHA256.Create()) hash = "0x" + BitConverter.ToString(sha.ComputeHash(sale.Operador.TokenSesionServidor)).Replace("-", "");
+                            ServicioOperadores.EsperarCierresEnCurso(TimeSpan.FromSeconds(10));
+
+                            sql.Reset();
+                            servicio.CerrarSesionSinEsperar(false, relojUtc);
+                            System.Diagnostics.Stopwatch espera = System.Diagnostics.Stopwatch.StartNew();
+                            ResultadoAutenticacion entra = servicio.Autenticar("admin.r1.real", "AdminReal#2026!", relojUtc);
+                            espera.Stop();
+                            if (!entra.Exito || espera.ElapsedMilliseconds >= 20000) throw new Exception("El inicio de sesión esperó a la revocación anterior: éxito=" + entra.Exito + ", ms=" + espera.ElapsedMilliseconds);
+                            if (SesionOperador.ContarPendientesRevocacion() != 1) throw new Exception("La revocación en curso dejó de estar pendiente.");
+
+                            sql.Set();
+                            if (!ServicioOperadores.EsperarCierresEnCurso(TimeSpan.FromSeconds(20))) throw new Exception("La revocación o su reintento no terminaron.");
+                            if (SesionOperador.ContarPendientesRevocacion() != 0 || Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.SesionesOperador WHERE TokenHash = " + hash + " AND CerradaUtc IS NOT NULL;") != 1)
+                                throw new Exception("La sesión anterior no quedó revocada al volver SQL.");
+
+                            // Pendiente de antes, sin ningún cierre en curso: el inicio de sesión la reintenta.
+                            SesionOperador.CerradorSesionServidor = t => { throw new IOException("Fallo de red simulado al cerrar"); };
+                            using (SHA256 sha = SHA256.Create()) hash = "0x" + BitConverter.ToString(sha.ComputeHash(entra.Operador.TokenSesionServidor)).Replace("-", "");
+                            servicio.CerrarSesion(false, relojUtc);
+                            if (SesionOperador.ContarPendientesRevocacion() != 1) throw new Exception("El cierre fallido no quedó pendiente.");
+                            servicio.Autenticar("admin.r1.real", "clave equivocada", relojUtc);
+                            if (!ServicioOperadores.EsperarCierresEnCurso(TimeSpan.FromSeconds(20)) || SesionOperador.ContarPendientesRevocacion() != 0
+                                || Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.SesionesOperador WHERE TokenHash = " + hash + " AND CerradaUtc IS NOT NULL;") != 1)
+                                throw new Exception("El inicio de sesión no reintentó la revocación pendiente.");
+                        }
+                        finally
+                        {
+                            sql.Set();
+                            ServicioOperadores.EsperarCierresEnCurso(TimeSpan.FromSeconds(20));
+                            SesionOperador.Cerrar();
+                            SesionOperador.LimpiarPendientesRevocacionEnMemoriaYDisco();
+                            SesionOperador.RutaArchivoPendientesRevocacion = rutaPrevia;
+                            SesionOperador.TimeoutRevocacionServidor = timeoutPrevio;
+                        }
                     }
                 });
 
@@ -4187,6 +4455,8 @@ namespace Gym_System.Tests
             if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $tempDll)) {
                 $asmBytes = [System.IO.File]::ReadAllBytes($tempDll)
                 $compiledAssembly = [System.Reflection.Assembly]::Load($asmBytes)
+                # La prueba de dos instancias (#125) carga otra copia.
+                [AppDomain]::CurrentDomain.SetData("AsistenciaTests.dll", $asmBytes)
                 Assert-Check "Compilación en fresco (C# 7.3) de Gym_System.Core + AsistenciaHarness" $true "Compilado con $cscExe"
             } else {
                 Assert-Check "Compilación en fresco (C# 7.3) de Gym_System.Core + AsistenciaHarness" $false "Error compilando: $($compileOut -join '; ')"

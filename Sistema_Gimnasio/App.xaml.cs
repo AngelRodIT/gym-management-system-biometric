@@ -83,13 +83,16 @@ namespace Sistema_Gimnasio
             {
                 if (SesionOperador.EstaAutenticado)
                 {
-                    new ServicioOperadores().CerrarSesion(porInactividad: false);
+                    new ServicioOperadores().CerrarSesionSinEsperar(porInactividad: false);
                 }
             }
             catch
             {
                 SesionOperador.Cerrar();
             }
+
+            // También los de un bloqueo anterior, si se sale desde el inicio de sesión. Con SQL caído no se espera más (#125).
+            ServicioOperadores.EsperarCierresEnCurso(TimeSpan.FromSeconds(5));
 
             FingerprintManager.Instance.Dispose();
             base.OnExit(e);

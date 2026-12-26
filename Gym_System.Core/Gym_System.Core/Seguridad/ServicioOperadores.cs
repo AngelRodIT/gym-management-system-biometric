@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Data.SqlClient;
 using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace Gym_System.Core
 {
@@ -267,14 +269,7 @@ namespace Gym_System.Core
             Operadores_conexion sqlRepo = _repositorio as Operadores_conexion;
             if (sqlRepo != null)
             {
-                try
-                {
-                    SesionOperador.ReintentarRevocacionesPendientes(h => sqlRepo.CerrarSesionServidorPorHash(h));
-                }
-                catch
-                {
-                    // Reintento best-effort; no interrumpe el intento de inicio de sesión actual.
-                }
+                ReintentarRevocacionesEnSegundoPlano(sqlRepo);
 
                 OperadorParametrosClave parametros;
                 if (sqlRepo.TryObtenerParametrosClave(usuarioNormalizado, out parametros))
@@ -508,7 +503,83 @@ namespace Gym_System.Core
 
             // Antes que la auditoría: si SQL tarda en responder, la sesión de este puesto ya no está abierta (#122).
             SesionOperador.Cerrar();
+            AuditarCierre(actual, porInactividad, marcaUtc);
+        }
 
+        private static readonly object _syncCierres = new object();
+        private static Task _cierresEnCurso = Task.CompletedTask;
+
+        /// <summary>
+        /// Como <see cref="CerrarSesion"/>, pero sin esperar a SQL: la sesión de este puesto queda cerrada al volver, y la revocación y la
+        /// auditoría (a nombre de quien la tenía, aunque entre otro) siguen en segundo plano. Para el hilo de la interfaz (#125).
+        /// </summary>
+        public void CerrarSesionSinEsperar(bool porInactividad = false, DateTime? ahoraUtc = null)
+        {
+            OperadorAutenticado actual = SesionOperador.Actual;
+            DateTime marcaUtc = ahoraUtc ?? SesionOperador.ObtenerAhoraUtc();
+            Action revocar = SesionOperador.CerrarSinRevocar();
+
+            // Ninguno de los dos pasos lanza: la tarea no puede fallar sin que nadie lo observe.
+            RegistrarCierreEnCurso(Task.Run(() =>
+            {
+                revocar();
+                AuditarCierre(actual, porInactividad, marcaUtc);
+            }));
+        }
+
+        private static void RegistrarCierreEnCurso(Task cierre)
+        {
+            lock (_syncCierres)
+            {
+                _cierresEnCurso = _cierresEnCurso.IsCompleted ? cierre : Task.WhenAll(_cierresEnCurso, cierre);
+            }
+        }
+
+        private static int _reintentoEnCurso;
+
+        // Quien inicia sesión no espera por la revocación de otra sesión, que puede estar todavía en curso. Uno a la vez: lo que no se
+        // consiga sigue pendiente para el siguiente inicio de sesión o arranque (#125).
+        private static void ReintentarRevocacionesEnSegundoPlano(Operadores_conexion sql)
+        {
+            if (Interlocked.Exchange(ref _reintentoEnCurso, 1) == 1)
+            {
+                return;
+            }
+
+            RegistrarCierreEnCurso(Task.Run(() =>
+            {
+                try
+                {
+                    SesionOperador.ReintentarRevocacionesPendientes(h => sql.CerrarSesionServidorPorHash(h));
+                }
+                catch
+                {
+                    // Sigue pendiente; no interrumpe el inicio de sesión.
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _reintentoEnCurso, 0);
+                }
+            }));
+        }
+
+        /// <summary>
+        /// Al salir de la aplicación: da un tiempo limitado a los cierres de <see cref="CerrarSesionSinEsperar"/> y a los reintentos. Devuelve false si alguno no
+        /// terminó; su revocación queda pendiente para el siguiente arranque.
+        /// </summary>
+        public static bool EsperarCierresEnCurso(TimeSpan limite)
+        {
+            Task cierres;
+            lock (_syncCierres)
+            {
+                cierres = _cierresEnCurso;
+            }
+
+            return cierres.Wait(limite);
+        }
+
+        private static void AuditarCierre(OperadorAutenticado actual, bool porInactividad, DateTime marcaUtc)
+        {
             if (actual != null)
             {
                 try

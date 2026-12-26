@@ -90,6 +90,9 @@ namespace Sistema_Gimnasio.Views
 
         private void CargarMiembros()
         {
+            // Tras un mensaje que cerró el bloqueo ya no hay sesión (#125).
+            if (!SesionOperador.EstaAutenticado) return;
+
             try
             {
                 Miembro_Conexion conexion = new Miembro_Conexion();
@@ -401,6 +404,8 @@ namespace Sistema_Gimnasio.Views
 
                     // Abrir la nueva ventana WPF como ventana emergente
                     PagoButWindow pagoWindow = new PagoButWindow(idUsuario);
+                    // Se bloqueó con un mensaje de la propia apertura a la vista: la ventana ya está cerrada y no se puede mostrar (#125).
+                    if (!SesionOperador.EstaAutenticado) return;
                     pagoWindow.ShowDialog();
 
                     // Actualizar los estados de los miembros tras el pago y refrescar el DataGrid
@@ -587,6 +592,7 @@ namespace Sistema_Gimnasio.Views
                         : ("Socio #" + idUsuario);
 
                     HistorialComprobantesWindow historialWindow = new HistorialComprobantesWindow(idUsuario, nombreSocio);
+                    if (!SesionOperador.EstaAutenticado) return; // El bloqueo ya la cerró (#125).
                     historialWindow.ShowDialog();
                 }
                 else

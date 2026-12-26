@@ -149,7 +149,14 @@ namespace Sistema_Gimnasio
 
         private void auditoriaButton_Click(object sender, RoutedEventArgs e)
         {
-            Ejecutar("No se pudo abrir la auditoría", () => new AuditoriaWindow { Owner = Window.GetWindow(this) }.ShowDialog());
+            Ejecutar("No se pudo abrir la auditoría", () =>
+            {
+                AuditoriaWindow ventana = new AuditoriaWindow();
+                // Se bloqueó con un mensaje de la propia apertura a la vista: la ventana ya está cerrada y no se puede mostrar (#125).
+                if (!SesionOperador.EstaAutenticado) return;
+                ventana.Owner = Window.GetWindow(this);
+                ventana.ShowDialog();
+            });
         }
 
         private static void Ejecutar(string titulo, Action accion)

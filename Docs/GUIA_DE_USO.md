@@ -45,7 +45,7 @@ Pasar el dedo dos veces seguidas no duplica la entrada.
 
 **Si el lector falla,** comprueba la identidad de la persona, abre **Entrada manual**, escribe su número de socio y el motivo, y pulsa **Verificar y registrar entrada**. Se aplican las mismas reglas que con la huella.
 
-**Si al iniciar sesión aparece «Entrada por revisar»,** la sesión anterior se cerró antes de guardar esa entrada. Sigue lo que indica el aviso; si la persona sigue ahí, registra su entrada otra vez.
+**Si al iniciar sesión aparece «Entrada por revisar»,** la sesión anterior se cerró antes de guardar esa entrada. Sigue lo que indica el aviso; si la persona sigue ahí, registra su entrada otra vez. Pulsa **Aceptar** cuando lo hayas leído; si lo cierras con la X, volverá a salir.
 
 **Excepción de acceso** sirve para dejar constancia de un caso especial, como un permiso de la dirección. Exige un motivo y queda a tu nombre. No renueva la membresía.
 
