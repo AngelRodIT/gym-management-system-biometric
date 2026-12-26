@@ -74,7 +74,7 @@ Haz clic en un socio para abrir su ficha. Desde cualquier pantalla puedes buscar
 
 - **Registrar pago:** cobrarle un plan.
 - **Editar:** corregir sus datos.
-- **Huella:** registrarla o reemplazarla.
+- **Huella:** registrarla o reemplazarla. **Quitar** la borra y conserva al socio, sus pagos y su vigencia; desde entonces entra con **Entrada manual**.
 - **…** > **Historial y comprobantes:** ver sus pagos y reimprimir.
 
 Los filtros **Vencen pronto**, **Inactivos** y **Sin huella** ayudan a dar seguimiento.
@@ -108,7 +108,14 @@ Si aparece **«Resultado incierto: no cobres de nuevo»**, el cobro quizá ya se
 3. Si no se registró, pulsa **Reintentar con la misma referencia**. No se cobra dos veces.
 4. Si el socio ya no quiere pagar o cambia de plan, pulsa **Anular cobro pendiente**.
 
-**Si el programa se cerró de golpe,** entra otra vez y mira **… > Historial y comprobantes** del socio antes de volver a cobrarle.
+### Si aparece un cobro anterior
+
+Antes de cobrar, el sistema avisa si ese socio tiene un cobro de las últimas 12 horas o un intento sin terminar. Pasa, por ejemplo, si el programa se cerró de golpe.
+
+1. Lee la hora, el plan y el importe, y pregunta al socio.
+2. Si es el mismo cobro, pulsa **No cobrar**. Su comprobante está en **… > Historial y comprobantes**.
+3. Si de verdad es otro, pulsa **Es otro cobro, continuar**. Si solo quedó un intento sin cargo, el botón dice **Anular el intento y continuar**.
+4. Si dice que otro puesto puede estar cobrando, pregunta en ese puesto o espera, y pulsa **Volver a comprobar**.
 
 ## 5. Visitas y pases de día
 
