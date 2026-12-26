@@ -9,6 +9,7 @@ param(
 # aplica las migraciones de una en una sobre bases aisladas y, tras cada una, exige que la aplicación avise exactamente de las
 # que siguen faltando, como administrador y con un login limitado a rl_GymAppRuntime. Usa Gym_System.Core.dll de Release.
 # También prueba scripts/Reparar-ProcedimientosSesion.sql y el índice de la 015 con dos revocaciones de sesiones a la vez (#108).
+# Ejecuta el bloque publicado en Docs/TROUBLESHOOTING.md, 1.4, con sqlcmd.
 
 if ([string]::IsNullOrWhiteSpace($RepoRoot)) { $RepoRoot = Split-Path -Parent $PSScriptRoot }
 $RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path
@@ -94,7 +95,7 @@ using Gym_System.Core;
 public static class Prueba
 {
     private const BindingFlags Todo = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
-    private static string _servidor, _raiz, _sufijo;
+    private static string _servidor, _raiz, _sufijo, _powershell;
 
     private static void Comprobar(string nombre, bool ok, string detalle = "")
     {
@@ -282,6 +283,42 @@ INSERT INTO dbo.AuditoriaOperaciones (operadorId, operadorUsuario, operadorRol, 
         return string.Join(" ", mensajes);
     }
 
+    // Ejecuta el bloque publicado en la guía en un PowerShell nuevo, cambiando solo los cuatro valores que edita quien lo usa.
+    // Devuelve el código y la salida sin espacios: PowerShell parte las líneas de los errores según el ancho de la consola.
+    private static KeyValuePair<int, string> Guia(string bd, int desde, int hasta, string carpeta, string path = null)
+    {
+        string[] bloques = Regex.Matches(Leer("Docs", "TROUBLESHOOTING.md").Replace("\r", ""), @"(?ms)^ *```powershell\n(.*?)^ *```").Cast<Match>().Select(m => m.Groups[1].Value).Where(b => b.Contains("$vuelta")).ToArray();
+        if (bloques.Length != 1) throw new Exception("La guía debe tener un único bloque de migraciones; hay " + bloques.Length);
+        string bloque = bloques[0];
+        foreach (KeyValuePair<string, string> valor in new Dictionary<string, string>
+        {
+            { "desde", desde.ToString() }, { "hasta", hasta.ToString() }, { "base", "'" + bd + "'" }, { "servidor", "'" + new SqlConnectionStringBuilder(_servidor).DataSource + "'" }
+        })
+        {
+            var asignacion = new Regex(@"(?m)^( *\$" + valor.Key + @" = )(\d+|'[^'\n]*')$");
+            if (asignacion.Matches(bloque).Count != 1) throw new Exception("La guía no asigna una sola vez $" + valor.Key);
+            bloque = asignacion.Replace(bloque, m => m.Groups[1].Value + valor.Value);
+        }
+
+        string archivo = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "guia.ps1");
+        File.WriteAllText(archivo, bloque, new UTF8Encoding(true));
+        var inicio = new ProcessStartInfo(_powershell, "-NoProfile -ExecutionPolicy Bypass -File \"" + archivo + "\"") { WorkingDirectory = carpeta, UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
+        inicio.EnvironmentVariables["SQLCMDLOGINTIMEOUT"] = "60";
+        if (path != null) inicio.EnvironmentVariables["PATH"] = path;
+        var salida = new StringBuilder();
+        using (var proceso = new Process { StartInfo = inicio })
+        {
+            DataReceivedEventHandler anotar = (s, e) => { lock (salida) salida.AppendLine(e.Data); };
+            proceso.OutputDataReceived += anotar;
+            proceso.ErrorDataReceived += anotar;
+            proceso.Start();
+            proceso.BeginOutputReadLine();
+            proceso.BeginErrorReadLine();
+            proceso.WaitForExit();
+            return new KeyValuePair<int, string>(proceso.ExitCode, Regex.Replace(salida.ToString(), @"\x1b\[[0-9;]*m|[\s|]+", ""));
+        }
+    }
+
     private static string Texto(SqlException ex) { return ex == null ? "sin error" : ex.Number + " " + ex.Message; }
 
     private static SortedDictionary<string, string> Permisos(string bd)
@@ -361,7 +398,7 @@ INSERT INTO dbo.AuditoriaOperaciones (operadorId, operadorUsuario, operadorRol, 
     public static int Main(string[] args)
     {
         Console.OutputEncoding = new UTF8Encoding(false);
-        _servidor = args[0]; _raiz = args[1];
+        _servidor = args[0]; _raiz = args[1]; _powershell = args[2];
         _sufijo = "_" + Guid.NewGuid().ToString("N").Substring(0, 10);
         string app = "app92" + _sufijo, suelto = "suelto92" + _sufijo;
         try
@@ -534,12 +571,15 @@ INSERT INTO dbo.AuditoriaOperaciones (operadorId, operadorUsuario, operadorRol, 
         Action<string> desde006 = b => { foreach (string archivo in archivos.Where(a => string.CompareOrdinal(a.Substring(0, 3), "006") >= 0)) Lotes(b, Leer("database", "migrations", archivo)); };
         SqlException sinReparar = Error(() => desde006(referencia));
         Comprobar("Con la 010 aplicada, repetir las migraciones no repone la validación y el aviso pide antes la reparación", sinReparar != null &&
-            new[] { Resultado(referencia), Resultado(referencia, app) }.All(r => r.Faltan.Contains("008") && r.RequiereReparacion && r.Solucion.Contains("ejecutar scripts/Reparar-ProcedimientosSesion.sql y después aplicar")),
+            new[] { Resultado(referencia), Resultado(referencia, app) }.All(r => r.Faltan.Contains("008") && r.RequiereReparacion && r.Solucion.Contains("ejecutar scripts/Reparar-ProcedimientosSesion.sql. Si con eso el aviso desaparece")),
             Texto(sinReparar) + "; " + aMediasRol.Solucion);
-        Lotes(referencia, reparar);
+        string pasoAtrasado = Mensajes(referencia, reparar);
+        bool avisoTrasReparar = Resultado(referencia, app).HayAviso;
         string trasReparar = Diferencias(esperadas, Definiciones(referencia));
         Comprobar("La reparación repone los tres procedimientos, también los que quedaron en la versión de la 006", trasReparar != "" &&
             !new[] { "usp_SesionOperador_ValidarEnTransaccion", "usp_SesionOperador_Abrir", "usp_Asistencia_RegistrarContingencia" }.Any(trasReparar.Split(',').Contains), "quedan para las migraciones=[" + trasReparar + "]");
+        Comprobar("Si un intento anterior dejó otros en la versión de la 006, la reparación pide las migraciones aunque el aviso desaparezca",
+            !avisoTrasReparar && pasoAtrasado.Contains("SIGUIENTE PASO: aplica las migraciones que indicaba el aviso, aunque deje de aparecer"), pasoAtrasado);
         desde006(referencia);
         string pendientesDef = Diferencias(esperadas, Definiciones(referencia)), pendientesFilas = Diferencias(filasReferencia, Filas(referencia)), pendientesPermisos = Diferencias(permisos, Permisos(referencia));
         ResultadoMigraciones repetida = Resultado(referencia), repetidaRol = Resultado(referencia, app);
@@ -551,11 +591,12 @@ INSERT INTO dbo.AuditoriaOperaciones (operadorId, operadorUsuario, operadorRol, 
         {
             Lotes(referencia, "DROP PROCEDURE dbo." + proc + ";");
             ResultadoMigraciones sinProc = Resultado(referencia, app);
-            Lotes(referencia, reparar);
+            string paso = Mensajes(referencia, reparar);
             Lotes(referencia, reparar);
             string distintas = Diferencias(esperadas, Definiciones(referencia)) + Diferencias(permisos, Permisos(referencia)) + Diferencias(filasReferencia, Filas(referencia));
-            Comprobar("Borrar " + proc + " pide la reparación, que (dos veces) lo repone con sus permisos y sin tocar datos",
-                sinProc.RequiereReparacion && sinProc.Detalle.Contains("Reparar-ProcedimientosSesion.sql") && distintas == "" && !Resultado(referencia, app).HayAviso, Resumen(sinProc) + "; distintas=[" + distintas + "]");
+            Comprobar("Borrar " + proc + " pide la reparación, que (dos veces) lo repone con sus permisos y sin tocar datos, y basta sin migraciones",
+                sinProc.RequiereReparacion && sinProc.Detalle.Contains("Reparar-ProcedimientosSesion.sql") && distintas == "" && !Resultado(referencia, app).HayAviso &&
+                paso.Contains("SIGUIENTE PASO: inicia sesión. Si el aviso ya no aparece, has terminado: no apliques migraciones. Si sigue, aplica las que indica."), Resumen(sinProc) + "; distintas=[" + distintas + "]");
         }
 
         // Una corrección posterior que conserva todo el texto de una versión, anterior o vigente: no se toca. La versión anterior exacta, sí.
@@ -569,7 +610,8 @@ INSERT INTO dbo.AuditoriaOperaciones (operadorId, operadorUsuario, operadorRol, 
             {
                 Lotes(referencia, corregida);
                 string antes = Definiciones(referencia)[proc], mensajes = Mensajes(referencia, reparar);
-                conservadas.Add((antes.Contains("LOCK_TIMEOUT") && Definiciones(referencia)[proc] == antes && mensajes.Contains("AVISO: dbo." + proc + " existe con una definición que este script no conoce. No se tocó.")).ToString());
+                conservadas.Add((antes.Contains("LOCK_TIMEOUT") && Definiciones(referencia)[proc] == antes && mensajes.Contains("AVISO: dbo." + proc + " existe con una definición que este script no conoce. No se tocó, pero repetir las migraciones la reemplazaría por la oficial.") &&
+                    mensajes.Contains("Si sigue, consulta a soporte antes de aplicarlas")).ToString());
             }
             Lotes(referencia, anterior);
             bool eraAnterior = Definiciones(referencia)[proc] != esperadas[proc];
@@ -579,7 +621,17 @@ INSERT INTO dbo.AuditoriaOperaciones (operadorId, operadorUsuario, operadorRol, 
                 "conservadas=[" + string.Join(",", conservadas) + "]; " + repuesto);
         }
 
-        // Secuencia de Docs/TROUBLESHOOTING.md, 1.4: hasta tres vueltas desde la primera migración del aviso, sin parar en los errores.
+        // Con una definición desconocida y otros atrasados hay que parar: la 008 sustituye siempre Abrir.
+        Lotes(referencia, Regex.Replace(esperadas["usp_SesionOperador_Abrir"].Substring(1), @"^CREATE\s+PROCEDURE", "CREATE OR ALTER PROCEDURE") + "\n-- corrección local de prueba");
+        Lotes(referencia, "DROP PROCEDURE dbo.usp_SesionOperador_ValidarEnTransaccion; EXEC(N'CREATE OR ALTER PROCEDURE dbo.usp_Operador_Crear AS RETURN;');");
+        string pasoParar = Mensajes(referencia, reparar);
+        bool conservada = Definiciones(referencia)["usp_SesionOperador_Abrir"].Contains("corrección local");
+        desde006(referencia);
+        Comprobar("Con una corrección local y procedimientos atrasados, la reparación manda parar y consultar: las migraciones la reemplazan",
+            pasoParar.Contains("SIGUIENTE PASO: para y consulta a soporte") && conservada && Diferencias(esperadas, Definiciones(referencia)) == "", pasoParar);
+
+        // El bloque publicado en Docs/TROUBLESHOOTING.md, 1.4, tal cual, con la base de la prueba.
+        int ultima = int.Parse(numeros.Last());
         foreach (string[] borrados in new[]
         {
             new[] { "usp_SesionOperador_Cerrar" },
@@ -592,14 +644,32 @@ INSERT INTO dbo.AuditoriaOperaciones (operadorId, operadorUsuario, operadorRol, 
             ResultadoMigraciones sinVarios = Resultado(referencia, app);
             if (sinVarios.RequiereReparacion) Lotes(referencia, reparar);
             string desde = sinVarios.Faltan.First();
-            var vueltas = new List<string>();
-            do vueltas.Add(string.Join(",", archivos.Where(a => string.CompareOrdinal(a.Substring(0, 3), desde) >= 0).Where(a => Error(() => Lotes(referencia, Leer("database", "migrations", a))) != null).Select(a => a.Substring(0, 3))));
-            while (vueltas.Last() != "" && vueltas.Count < 3);
+            KeyValuePair<int, string> guia = Guia(referencia, int.Parse(desde), ultima, _raiz);
             string quedan = Diferencias(esperadas, Definiciones(referencia)) + Diferencias(permisos, Permisos(referencia)) + Diferencias(filasReferencia, Filas(referencia));
-            Comprobar("Con " + (borrados.Length > 4 ? "todos los procedimientos borrados" : string.Join(" y ", borrados) + " borrado(s)") + ", la secuencia documentada los repone con sus permisos sin cambiar filas",
-                vueltas.Last() == "" && quedan == "" && !Resultado(referencia, app).HayAviso && sinVarios.RequiereReparacion == (borrados.Length == 4),
-                (sinVarios.RequiereReparacion ? "con reparación, " : "") + "desde la " + desde + ", fallos por vuelta=[" + string.Join(" | ", vueltas) + "]; distintas=[" + quedan + "]");
+            Comprobar("Con " + (borrados.Length > 4 ? "todos los procedimientos borrados" : string.Join(" y ", borrados) + " borrado(s)") + ", el bloque de la guía los repone con sus permisos sin cambiar filas",
+                guia.Key == 0 && guia.Value.Contains("Migracionescompletas:" + (ultima - int.Parse(desde) + 1) + "aplicadas.") && quedan == "" && !Resultado(referencia, app).HayAviso && sinVarios.RequiereReparacion == (borrados.Length == 4),
+                (sinVarios.RequiereReparacion ? "con reparación, " : "") + "desde la " + desde + ", vueltas con fallos=" + Regex.Matches(guia.Value, "Vuelta[123]de3").Count + ", código " + guia.Key + "; distintas=[" + quedan + "]" + (guia.Key == 0 ? "" : guia.Value));
         }
+
+        string temporal = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "paquete"), vacia = Path.Combine(temporal, "vacia"), incompleto = Path.Combine(temporal, "incompleto");
+        Directory.CreateDirectory(vacia);
+        Directory.CreateDirectory(Path.Combine(incompleto, "database", "migrations"));
+        foreach (string archivo in archivos.Where(a => !a.StartsWith("010_", StringComparison.Ordinal))) File.Copy(Path.Combine(_raiz, "database", "migrations", archivo), Path.Combine(incompleto, "database", "migrations", archivo));
+        Lotes(referencia, "DROP PROCEDURE dbo.usp_SesionOperador_Cerrar;");
+        SortedDictionary<string, string> sinCerrar = Definiciones(referencia);
+        var paradas = new Dictionary<string, KeyValuePair<KeyValuePair<int, string>, string>>
+        {
+            { "desde otra carpeta", new KeyValuePair<KeyValuePair<int, string>, string>(Guia(referencia, 6, ultima, vacia), "Nosehizonada:noexiste") },
+            { "si falta un archivo", new KeyValuePair<KeyValuePair<int, string>, string>(Guia(referencia, 6, ultima, incompleto), "Nosehizonada:faltanosobranarchivosdelasmigraciones010.") },
+            { "si falta la última", new KeyValuePair<KeyValuePair<int, string>, string>(Guia(referencia, 6, ultima + 1, _raiz), "Nosehizonada:faltanosobranarchivosdelasmigraciones" + (ultima + 1).ToString("000") + ".") },
+            { "sin sqlcmd", new KeyValuePair<KeyValuePair<int, string>, string>(Guia(referencia, 6, ultima, _raiz, vacia), "Nosehizonada:noseencuentrasqlcmd") },
+            { "si todas fallan", new KeyValuePair<KeyValuePair<int, string>, string>(Guia("NoExiste" + _sufijo, ultima, ultima, _raiz), "LasmigracionesNOsecompletaron") }
+        };
+        foreach (var parada in paradas)
+            Comprobar("El bloque de la guía, " + parada.Key + ", se detiene con un mensaje claro y no anuncia éxito",
+                parada.Value.Key.Key != 0 && parada.Value.Key.Value.Contains(parada.Value.Value) && !parada.Value.Key.Value.Contains("Migracionescompletas") && Diferencias(sinCerrar, Definiciones(referencia)) == "",
+                "código " + parada.Value.Key.Key + "; " + parada.Value.Key.Value);
+        desde006(referencia);
 
         // Un corte real durante la 008: la base aún no tiene la 010 y basta con repetir desde la 006.
         string cortada = CrearBase("cortada", Leer("scripts", "fixtures", "SistemaGimnasio_v1_inicial.sql"));
@@ -683,7 +753,7 @@ try {
     $anterior = [Console]::OutputEncoding
     try {
         [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
-        $lineas = @(& $exe "Data Source=$SqlServerInstance;Integrated Security=True;Connect Timeout=30" $RepoRoot)
+        $lineas = @(& $exe "Data Source=$SqlServerInstance;Integrated Security=True;Connect Timeout=30" $RepoRoot (Get-Process -Id $PID).Path)
         $codigoSalida = $LASTEXITCODE
     } finally { [Console]::OutputEncoding = $anterior }
 

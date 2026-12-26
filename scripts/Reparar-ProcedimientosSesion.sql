@@ -11,8 +11,8 @@
    dbo.usp_SesionOperador_ValidarEnTransaccion, dbo.usp_SesionOperador_Abrir, dbo.usp_Asistencia_RegistrarContingencia.
  Las migraciones deducen de ellos qué versión hay instalada, así que sin alguno se detienen con un error y no lo reponen.
 
- DESPUÉS: aplica en orden las migraciones que indica el aviso, hasta la última. Un intento anterior sin este script pudo
- dejar otros procedimientos en la versión de la 006, y son las migraciones quienes los reponen (Docs/TROUBLESHOOTING.md, 1.4).
+ DESPUÉS: sigue la línea SIGUIENTE PASO que muestra al final (Docs/TROUBLESHOOTING.md, 1.4). Si solo faltaba lo que repone
+ este script, no hay que aplicar migraciones: repetirlas devuelve todos los procedimientos a su definición oficial.
 
  QUÉ HACE:
  - Crea los que faltan con su definición vigente. Uno que ya existe solo lo sustituye si su texto completo es exactamente
@@ -456,7 +456,7 @@ BEGIN
     END CATCH;
 END');
 
-DECLARE @Orden INT = 1, @Nombre SYSNAME, @HuellaAnterior VARBINARY(32), @Definicion NVARCHAR(MAX), @Id INT, @Huella VARBINARY(32), @HuellaVigente VARBINARY(32);
+DECLARE @Orden INT = 1, @Nombre SYSNAME, @HuellaAnterior VARBINARY(32), @Definicion NVARCHAR(MAX), @Id INT, @Huella VARBINARY(32), @HuellaVigente VARBINARY(32), @Desconocida BIT = 0;
 
 BEGIN TRY
     BEGIN TRANSACTION;
@@ -480,7 +480,10 @@ BEGIN TRY
         ELSE IF @Huella = @HuellaVigente
             PRINT N'Sin cambios: dbo.' + @Nombre + N' ya tiene la definición vigente.';
         ELSE
-            PRINT N'AVISO: dbo.' + @Nombre + N' existe con una definición que este script no conoce. No se tocó.';
+        BEGIN
+            SET @Desconocida = 1;
+            PRINT N'AVISO: dbo.' + @Nombre + N' existe con una definición que este script no conoce. No se tocó, pero repetir las migraciones la reemplazaría por la oficial.';
+        END;
 
         SET @Orden += 1;
     END;
@@ -497,7 +500,21 @@ BEGIN TRY
 
     COMMIT TRANSACTION;
 
-    PRINT N'OK: Procedimientos de sesión y contingencia listos en [' + @DbName + N']. Ahora aplica en orden las migraciones que indicaba el aviso, hasta la última.';
+    PRINT N'OK: Procedimientos de sesión y contingencia comprobados en [' + @DbName + N'].';
+
+    -- Repetir la 006 sin la validación interna deja estos cuatro sin llamarla. La aplicación solo ve que existen: hay que decirlo aquí.
+    DECLARE @Atrasados BIT = CASE WHEN EXISTS (SELECT 1 FROM sys.sql_modules
+        WHERE object_id IN (OBJECT_ID(N'dbo.usp_Operador_Crear'), OBJECT_ID(N'dbo.usp_Operador_ActualizarPerfil'), OBJECT_ID(N'dbo.usp_Operador_RestablecerClave'), OBJECT_ID(N'dbo.usp_Operador_CambiarClavePropia'))
+          AND CHARINDEX(N'usp_SesionOperador_ValidarEnTransaccion', definition) = 0) THEN 1 ELSE 0 END;
+
+    IF @Atrasados = 1 AND @Desconocida = 1
+        PRINT N'SIGUIENTE PASO: para y consulta a soporte. Otros procedimientos están en la versión de la 006 y necesitan las migraciones, pero estas reemplazarían la definición del AVISO.';
+    ELSE IF @Atrasados = 1
+        PRINT N'SIGUIENTE PASO: aplica las migraciones que indicaba el aviso, aunque deje de aparecer. Un intento anterior dejó otros procedimientos en la versión de la 006.';
+    ELSE IF @Desconocida = 1
+        PRINT N'SIGUIENTE PASO: inicia sesión. Si el aviso ya no aparece, has terminado: no apliques migraciones. Si sigue, consulta a soporte antes de aplicarlas.';
+    ELSE
+        PRINT N'SIGUIENTE PASO: inicia sesión. Si el aviso ya no aparece, has terminado: no apliques migraciones. Si sigue, aplica las que indica.';
 END TRY
 BEGIN CATCH
     IF @@TRANCOUNT > 0

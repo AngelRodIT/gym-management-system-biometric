@@ -38,7 +38,7 @@ namespace Gym_System.Core
 
         /// <summary>
         /// Falta un procedimiento que las migraciones, con la 008 ya aplicada, no pueden reponer por sí solas (#108): antes hay que
-        /// ejecutar scripts/Reparar-ProcedimientosSesion.sql.
+        /// ejecutar scripts/Reparar-ProcedimientosSesion.sql, que puede bastar.
         /// </summary>
         public bool RequiereReparacion { get; }
 
@@ -108,7 +108,7 @@ namespace Gym_System.Core
                 string primera = Faltan.Concat(SinAcceso).Concat(Incompletas).OrderBy(n => n, StringComparer.Ordinal).First();
                 string ultima = _estados[_estados.Count - 1].Key.Numero;
                 return "debe respaldar la base" +
-                    (RequiereReparacion ? ", ejecutar scripts/Reparar-ProcedimientosSesion.sql y después aplicar " : " y aplicar ") +
+                    (RequiereReparacion ? " y ejecutar scripts/Reparar-ProcedimientosSesion.sql. Si con eso el aviso desaparece y el script no pide más, ha terminado; si no, debe aplicar " : " y aplicar ") +
                     (primera == ultima ? "la migración " + ultima : "en orden, sin detenerse, las migraciones " + primera + " a " + ultima) +
                     " (carpeta database/migrations; pasos en docs/TROUBLESHOOTING.md, 1.4)" +
                     (SinAcceso.Count > 0 ? " y después scripts/Configure-SqlLeastPrivilege.sql, que devuelve los permisos" : string.Empty) +
