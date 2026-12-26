@@ -92,24 +92,75 @@ powershell -ExecutionPolicy Bypass -File scripts/verify-reproducibility.ps1
 
 Al iniciar sesión la aplicación compara la base con las migraciones que necesita y, si falta alguna, muestra un aviso con sus números y lo que no funcionará sin ellas. El aviso no impide trabajar con lo demás y se puede ocultar hasta el próximo inicio de sesión. Suele aparecer al actualizar el código o la aplicación sin usar `Install-Gym.ps1`, que aplica las migraciones por sí mismo.
 
-1. Cierre la aplicación en todos los puestos y haga un respaldo de la base ([OPERATIONS.md](OPERATIONS.md)).
-2. Como DBA, aplique **en orden y sin detenerse** los archivos de `database/migrations`, desde el primero que indica el aviso **hasta el último de la carpeta**, aunque el aviso no nombre los intermedios. Desde la raíz del repositorio o del paquete, por ejemplo a partir de la 006:
+Todos los pasos los hace el DBA, en PowerShell y **desde la carpeta del paquete instalado** (la que contiene `database` y `scripts`).
+
+1. **Cierre la aplicación en todos los puestos y haga un respaldo comprobado.** Use la carpeta habitual de respaldos:
 
    ```powershell
-   $desde = 6
-   foreach ($f in Get-ChildItem database\migrations\*.sql | Sort-Object Name) {
-     if ([int]$f.Name.Substring(0, 3) -lt $desde) { continue }
-     sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i $f.FullName
-     if ($LASTEXITCODE -ne 0) { Write-Error "Falló $($f.Name)"; break }
+   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Backup-Database.ps1 -ServerInstance .\SQLEXPRESS01 -BackupDirectory "D:\Backups\Gym" -SkipRetention -RequireRestrictedAcl
+   ```
+
+   Siga solo si muestra `BACKUP_VERIFIED=OK` y `[VERIFICADO]`, y anote el archivo. Si falla, no toque la base ([OPERATIONS.md](OPERATIONS.md), sección 1). Si dice que la carpeta concede permisos a otros usuarios, protéjala antes: la copia contiene las huellas de los socios.
+2. **Solo si el aviso pide la reparación**, ejecútela. No toca datos y puede repetirse:
+
+   ```powershell
+   sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "scripts/Reparar-ProcedimientosSesion.sql"
+   ```
+
+   Termina con una línea `SIGUIENTE PASO`. Inicie sesión y mire si el aviso sigue:
+   - **El aviso desaparece y el script no pide migraciones:** ha terminado. No haga el paso 3.
+   - **El aviso sigue, o el script pide migraciones,** y no mostró ningún `AVISO`: haga el paso 3 con los números que indicaba el aviso.
+   - **El aviso sigue, o el script pide migraciones,** y mostró `AVISO` por una definición que no conoce: **pare y consulte a soporte.** Puede ser una corrección hecha para este gimnasio, y el paso 3 la reemplazaría.
+   - **Responde que la base no tiene las migraciones 001 a 008:** haga el paso 3.
+3. **Aplique las migraciones.** Antes, tenga en cuenta lo que cambian aunque ya estuvieran aplicadas:
+   - **Procedimientos:** vuelven a la definición oficial. Se pierde cualquier cambio hecho a mano en ellos; si este gimnasio tiene alguno, consulte antes a soporte.
+   - **Datos:** la 003 completa el nombre del socio en pagos que no lo tengan; la 006 marca qué pagos antiguos dieron vigencia (`AplicaVigencia`) y, solo si el DBA fijó su marca, corrige la fecha de registro de entradas antiguas; la 007 añade las emisiones que falten a cobros anulados y elimina las que contradicen un pago. No borran socios, pagos, visitas ni entradas. Para deshacerlo hace falta el respaldo del paso 1.
+
+   Copie el bloque entero, ponga en `$desde` y `$hasta` el primer y el último número que indica el aviso, y péguelo:
+
+   ```powershell
+   & {
+     $desde = 6
+     $hasta = 15
+     $servidor = '.\SQLEXPRESS01'
+     $base = 'SistemaGimnasio'
+     $carpeta = Join-Path (Get-Location).ProviderPath 'database\migrations'
+     if (-not (Test-Path -LiteralPath $carpeta -PathType Container)) { throw "No se hizo nada: no existe $carpeta. Entre con cd en la carpeta del paquete y repita." }
+     if ($desde -gt $hasta) { throw "No se hizo nada: revise los valores de desde y hasta." }
+     $archivos = @(Get-ChildItem -LiteralPath $carpeta -Filter *.sql -File | Where-Object { $_.Name -match '^\d{3}_' -and [int]$_.Name.Substring(0, 3) -ge $desde } | Sort-Object Name)
+     $faltan = @($desde..$hasta | ForEach-Object { '{0:000}' -f $_ } | Where-Object { $n = $_; @($archivos | Where-Object { $_.Name.StartsWith($n) }).Count -ne 1 })
+     if ($faltan.Count -gt 0) { throw "No se hizo nada: faltan o sobran archivos de las migraciones $($faltan -join ', '). Use el paquete completo." }
+     if (-not (Get-Command sqlcmd -CommandType Application -ErrorAction SilentlyContinue)) { throw "No se hizo nada: no se encuentra sqlcmd en este equipo." }
+     foreach ($vuelta in 1..3) {
+       $fallos = @()
+       foreach ($f in $archivos) {
+         $global:LASTEXITCODE = -1
+         sqlcmd -S $servidor -E -d $base -b -i $f.FullName
+         if ($LASTEXITCODE -ne 0) { $fallos += $f.Name }
+       }
+       if ($fallos.Count -eq 0) { Write-Host "Migraciones completas: $($archivos.Count) aplicadas."; return }
+       Write-Warning "Vuelta $vuelta de 3: fallaron $($fallos -join ', ')"
+     }
+     throw "Las migraciones NO se completaron. No abra la aplicación y siga la guía."
    }
    ```
 
-3. Vuelva a iniciar sesión: el aviso debe desaparecer.
+   **Es normal que las dos primeras vueltas muestren errores** (por ejemplo, `15151`): si se borró un procedimiento, una migración puede depender de otra posterior que lo repone. Cada una se aplica entera o no cambia nada. Solo cuenta el final:
+   - **«Migraciones completas»:** siga con el paso 4.
+   - **«No se hizo nada»:** corrija lo que dice el mensaje y repita.
+   - **«NO se completaron»:** no abra la aplicación. Si el error es de conexión o el `50141` (ver abajo), corrija la causa y repita este paso. Con cualquier otro, restaure el respaldo del paso 1 ([OPERATIONS.md](OPERATIONS.md), sección 2.2) o consulte a soporte.
+4. Inicie sesión: el aviso debe desaparecer.
 
 > [!IMPORTANT]
-> Si el proceso se interrumpe o una migración falla, corrija la causa y **repita desde la primera indicada, aunque el aviso ya no aparezca**. En una base incompleta, la 006 instala procedimientos que la 008 y la 010 sustituyen después. La aplicación comprueba que los objetos existen, no su versión, así que puede no avisar de un proceso a medias. Las migraciones son idempotentes: puede repetirlas. Si una vuelve a fallar, no siga con las posteriores: restaure el respaldo o consulte a quien mantiene el sistema.
+> Si el paso 3 se interrumpe, **repítalo con los mismos números hasta ver «Migraciones completas», aunque el aviso ya no aparezca**. En una base incompleta, la 006 instala procedimientos que la 008 y la 010 sustituyen después. La aplicación comprueba que los objetos existen, no su versión, así que puede no avisar de un proceso a medias.
 
 Si el aviso dice «incompleta», la migración está aplicada pero una de sus protecciones falta o no está activa: en la 011, el trigger `TR_Miembros_VersionHuellas`; en la 014, las restricciones `CK_Pagos_Periodos_Rango` y `CK_Pagos_Periodos_Coherente`, que también cuentan como inactivas si se reactivaron sin validar los pagos existentes. Aplíquelas de nuevo desde la indicada; si es la 011, reinicie además la aplicación en todos los puestos. Si la 014 falla con el error `50141`, hay pagos incoherentes guardados mientras faltaba esa protección: el mensaje dice cuántos y el id del primero, y no se cambia nada hasta que se corrijan. Si dice «sin permiso», los objetos existen pero la cuenta de la aplicación no puede usarlos: haga lo mismo desde la primera indicada y ejecute después `scripts/Configure-SqlLeastPrivilege.sql`. Si la comprobación no puede hacerse (por ejemplo, por un corte de red), no se muestra ningún aviso y el inicio de sesión continúa.
+
+**Qué hace la reparación.** Las migraciones deducen qué versión hay instalada a partir de `usp_SesionOperador_ValidarEnTransaccion`, `usp_SesionOperador_Abrir` y `usp_Asistencia_RegistrarContingencia`. Si se borra uno en una base que ya tiene la 008, fallan sin reponerlo. `scripts/Reparar-ProcedimientosSesion.sql` crea los que faltan, con sus permisos. Uno que ya existe solo lo sustituye si es exactamente la versión anterior de una migración; si no lo reconoce, muestra `AVISO` y no lo toca. Además comprueba si un intento anterior dejó otros procedimientos en la versión de la 006: el aviso no lo detecta, así que en ese caso pide hacer el paso 3 aunque el aviso desaparezca.
+
+**Lo que el aviso no detecta:**
+- La versión de un procedimiento. La cuenta de la aplicación (`rl_GymAppRuntime`) solo puede saber si existe, no si es una definición anterior. Es una limitación aceptada: por eso, si empieza a aplicar migraciones, hay que completarlas.
+- La falta de la 015, porque esa cuenta tampoco ve los índices de `dbo.SesionesOperador`. Todo funciona sin ella, pero dos cambios de contraseña, restablecimientos o bajas de cuenta a la vez pueden interbloquearse (error `1205`): uno se revierte entero y hay que repetirlo.
 
 ---
 
@@ -339,7 +390,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Install-Gym.ps1 -Dia
 | `El paquete es anterior a la base` | La base ya tiene migraciones más recientes que las del paquete. Instale un paquete igual o más reciente, o use `-Rollback`. No se cambió nada. |
 | `Otro puesto está instalando, actualizando o revirtiendo la base` | Hay otra operación del instalador en curso sobre la misma base. Espere a que termine y vuelva a intentarlo. No se cambió nada. |
 | Error SQL `50110` | Un paquete o script anterior intentó reinstalar los procedimientos de cobro sin sesión y la base lo rechazó. Use un paquete igual o más reciente. |
-| `Migraciones detectadas` | La base no tiene 001..005, la 010 (sin ella no se puede cobrar ni anular), la 011 (sin ella no se pueden registrar huellas), la 013 (Configuración y limpieza) o la 014 (sin ella solo se puede cobrar un periodo por pago). La 014 tampoco cuenta si `CK_Pagos_Periodos_Rango` o `CK_Pagos_Periodos_Coherente` falta, está deshabilitada o se reactivó sin validar. Reinstale con el paquete o aplique `database/migrations` en orden. |
+| `Migraciones detectadas` | La base no tiene 001..005, la 010 (sin ella no se puede cobrar ni anular), la 011 (sin ella no se pueden registrar huellas), la 013 (Configuración y limpieza) o la 014 (sin ella solo se puede cobrar un periodo por pago). La 014 tampoco cuenta si `CK_Pagos_Periodos_Rango` o `CK_Pagos_Periodos_Coherente` falta, está deshabilitada o se reactivó sin validar. Reinstale con el paquete o aplique `database/migrations` como indica la sección 1.4. La 015 es opcional: se muestra si está, si falta (`AVISO`) o si la cuenta no puede comprobarla, y no cambia este resultado. |
 | `Aviso de cambios de huella entre puestos` | El trigger `TR_Miembros_VersionHuellas` falta o está deshabilitado y otros puestos seguirían aceptando huellas retiradas. Reaplique `database/migrations/011_version_huellas.sql` y reinicie la aplicación en todos los puestos. |
 | `Privilegios de la cuenta que ejecuta el diagnóstico` en `AVISO` | Es lo esperado al instalar como DBA. La recepción **nunca** debe operar con esa cuenta. |
 

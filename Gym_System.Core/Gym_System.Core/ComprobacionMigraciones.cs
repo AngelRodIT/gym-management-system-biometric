@@ -30,10 +30,17 @@ namespace Gym_System.Core
     {
         private readonly List<KeyValuePair<ComprobacionMigraciones.Migracion, EstadoMigracion>> _estados;
 
-        internal ResultadoMigraciones(IEnumerable<KeyValuePair<ComprobacionMigraciones.Migracion, EstadoMigracion>> estados)
+        internal ResultadoMigraciones(IEnumerable<KeyValuePair<ComprobacionMigraciones.Migracion, EstadoMigracion>> estados, bool requiereReparacion)
         {
             _estados = estados.ToList();
+            RequiereReparacion = requiereReparacion;
         }
+
+        /// <summary>
+        /// Falta un procedimiento que las migraciones, con la 008 ya aplicada, no pueden reponer por sí solas (#108): antes hay que
+        /// ejecutar scripts/Reparar-ProcedimientosSesion.sql, que puede bastar.
+        /// </summary>
+        public bool RequiereReparacion { get; }
 
         /// <summary>Números («011») de las migraciones que faltan, en orden.</summary>
         public IList<string> Faltan { get { return Numeros(EstadoMigracion.Falta); } }
@@ -100,9 +107,10 @@ namespace Gym_System.Core
                 if (!HayAviso) return string.Empty;
                 string primera = Faltan.Concat(SinAcceso).Concat(Incompletas).OrderBy(n => n, StringComparer.Ordinal).First();
                 string ultima = _estados[_estados.Count - 1].Key.Numero;
-                return "debe respaldar la base y aplicar " +
+                return "debe respaldar la base" +
+                    (RequiereReparacion ? " y ejecutar scripts/Reparar-ProcedimientosSesion.sql. Si con eso el aviso desaparece y el script no pide más, ha terminado; si el script mostró AVISO, debe parar y consultar a soporte; en otro caso, debe aplicar " : " y aplicar ") +
                     (primera == ultima ? "la migración " + ultima : "en orden, sin detenerse, las migraciones " + primera + " a " + ultima) +
-                    " (carpeta database/migrations)" +
+                    " (carpeta database/migrations; pasos en docs/TROUBLESHOOTING.md, 1.4)" +
                     (SinAcceso.Count > 0 ? " y después scripts/Configure-SqlLeastPrivilege.sql, que devuelve los permisos" : string.Empty) +
                     ". Si se interrumpe, debe repetir desde la " + primera + " aunque este aviso ya no aparezca.";
             }
@@ -229,7 +237,20 @@ namespace Gym_System.Core
                 new Marca { Tipo = TipoMarca.Restriccion, Objeto = "Pagos", Elemento = "CK_Pagos_Periodos_Coherente", EsProteccion = true })
             {
                 ConsecuenciaIncompleta = "Cobros: todo funciona, pero la base no garantiza que cuadren los periodos y el importe de los pagos."
-            }
+            },
+            // El rol de la aplicación no ve los índices de esta tabla: con él no se avisa. Solo se detecta con una cuenta administradora.
+            new Migracion("015_indice_sesiones_operador.sql",
+                "Operadores: todo funciona, pero dos cambios de contraseña o bajas de cuenta a la vez pueden fallar y hay que repetir uno.",
+                new Marca { Tipo = TipoMarca.Indice, Objeto = "SesionesOperador", Elemento = "IX_SesionesOperador_OperadorId" })
+        };
+
+        /// <summary>
+        /// Las migraciones deducen de ellos la versión instalada: si falta uno con la 008 aplicada, fallan sin reponerlo (#108).
+        /// Son los que repone scripts/Reparar-ProcedimientosSesion.sql.
+        /// </summary>
+        private static readonly string[] ProcedimientosReparables =
+        {
+            "usp_SesionOperador_ValidarEnTransaccion", "usp_SesionOperador_Abrir", "usp_Asistencia_RegistrarContingencia"
         };
 
         private enum Existencia { Accesible, SinPermiso, NoExiste, Desconocida }
@@ -291,8 +312,11 @@ namespace Gym_System.Core
                 }
             }
 
+            // La 008 y la 010, que la exige, son atómicas: si existe algo de lo que instalan, la 008 se aplicó.
+            bool aplicada008 = Catalogo.Where(m => m.Numero == "008" || m.Numero == "010").SelectMany(m => m.Marcas).Any(x => estados[x] != EstadoMigracion.Falta);
             return new ResultadoMigraciones(Catalogo.Select(m =>
-                new KeyValuePair<Migracion, EstadoMigracion>(m, Resumir(m.Marcas.Select(x => estados[x]).ToList()))));
+                new KeyValuePair<Migracion, EstadoMigracion>(m, Resumir(m.Marcas.Select(x => estados[x]).ToList()))),
+                aplicada008 && marcas.Any(x => ProcedimientosReparables.Contains(x.Objeto) && estados[x] == EstadoMigracion.Falta));
         }
 
         private static EstadoMigracion Resumir(ICollection<EstadoMigracion> marcas)

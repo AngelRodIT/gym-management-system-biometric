@@ -899,12 +899,12 @@ try {
             (Test-Path -LiteralPath (Join-Path $extractV1 "scripts\Install-Gym.ps1")) -and (Test-Path -LiteralPath (Join-Path $extractV1 "scripts\Backup-Database.ps1"))
         )
         $repoMigrations = @(Get-ChildItem -LiteralPath (Join-Path $RepoRoot "database\migrations") -Filter "*.sql" | Sort-Object Name | ForEach-Object { $_.Name })
-        $sqlSinBom = @(@(Get-ChildItem -LiteralPath (Join-Path $extractV1 "database") -Filter "*.sql" -File -Recurse) + @(Get-Item -LiteralPath (Join-Path $extractV1 "scripts\Configure-SqlLeastPrivilege.sql")) | Where-Object {
+        $sqlSinBom = @(@(Get-ChildItem -LiteralPath (Join-Path $extractV1 "database") -Filter "*.sql" -File -Recurse) + @(Get-Item -LiteralPath (Join-Path $extractV1 "scripts\Configure-SqlLeastPrivilege.sql"), (Join-Path $extractV1 "scripts\Reparar-ProcedimientosSesion.sql")) | Where-Object {
             $b = [System.IO.File]::ReadAllBytes($_.FullName)
             (@($b | Where-Object { $_ -gt 127 }).Count -gt 0) -and -not ($b[0] -eq 0xEF -and $b[1] -eq 0xBB -and $b[2] -eq 0xBF)
         } | ForEach-Object { $_.Name })
         Assert-Check "Los .sql de esquema, migraciones y privilegios con acentos llevan BOM UTF-8 (sqlcmd.exe los lee bien) (#69)" ($sqlSinBom.Count -eq 0) "sin BOM: [$($sqlSinBom -join ', ')]"
-        Assert-Check "Paquete incluye esquema inicial y migraciones 001..014 en orden" (
+        Assert-Check "Paquete incluye esquema inicial y migraciones 001..015 en orden" (
             (Test-Path -LiteralPath (Join-Path $extractV1 "database\SistemaGimnasio.sql")) -and
             ($repoMigrations -contains "004_asistencia.sql") -and
             ($repoMigrations -contains "005_comprobantes.sql") -and
@@ -913,6 +913,7 @@ try {
             ($repoMigrations -contains "012_importes_no_negativos.sql") -and
             ($repoMigrations -contains "013_configuracion_limpieza.sql") -and
             ($repoMigrations -contains "014_periodos_por_pago.sql") -and
+            ($repoMigrations -contains "015_indice_sesiones_operador.sql") -and
             ((@($manifestV1.migraciones) -join ",") -eq ($repoMigrations -join ","))
         ) (@($manifestV1.migraciones) -join ", ")
         $forbidden = @(Get-ChildItem -LiteralPath $extractV1 -Recurse -File -Force | Where-Object { $_.Extension -in @(".pdb", ".bak", ".mdf", ".ldf", ".user") })
@@ -1549,6 +1550,15 @@ SELECT FolioComprobante FROM dbo.Pagos WHERE id = SCOPE_IDENTITY();
                 ($null -ne $record) -and ([string]$record.versionPaquete -eq [string]$manifestV1.version) -and ([string]$record.arquitecturaEnsamblado -eq $archMain) -and
                 ($record.PSObject.Properties.Name -contains "lector") -and ($record.PSObject.Properties.Name -contains "compatibilidadLector") -and ([int]$record.bitsProcesoAplicacion -in @(32, 64)) -and ([int]$record.errores -eq 0)
             ) $(if ($record) { "errores=$($record.errores) avisos=$($record.avisos) bits=$($record.bitsProcesoAplicacion)" } else { "sin registro" })
+            # La 015 se muestra sin decidir si la base se acepta: una que llega a la 014 sigue siendo válida (#108).
+            $diag015 = { $d = Invoke-GymDiagnostics -AppDirectory $appDir -Manifest $manifestV1; $m = @($d.comprobaciones | Where-Object { $_.comprobacion -eq "Migraciones detectadas" })[0]
+                "$($m.estado)|$(($m.detalle -split 'Opcional ')[-1])|errores=$($d.errores)|avisos 015=$(@($d.comprobaciones | Where-Object { $_.comprobacion -match '015' -and $_.estado -eq 'AVISO' }).Count)" }
+            $con015 = & $diag015
+            Invoke-SqlNonQuery $testInstance $dbName "DROP INDEX IX_SesionesOperador_OperadorId ON dbo.SesionesOperador;"
+            $sin015 = & $diag015
+            Invoke-SqlNonQuery $testInstance $dbName "CREATE NONCLUSTERED INDEX IX_SesionesOperador_OperadorId ON dbo.SesionesOperador (OperadorId) INCLUDE (CerradaUtc);"
+            Assert-Check "El diagnóstico muestra la 015 como opcional: su falta avisa y no rechaza la base (#108)" (
+                $con015 -eq "OK|015: presente|errores=0|avisos 015=0" -and $sin015 -eq "OK|015: falta|errores=0|avisos 015=1") "con=$con015; sin=$sin015"
             $dbChecks = [int](Invoke-SqlScalar $testInstance $dbName @"
 SELECT CASE WHEN COL_LENGTH(N'dbo.Membresias', N'activa') IS NOT NULL AND OBJECT_ID(N'dbo.Operadores') IS NOT NULL AND COL_LENGTH(N'dbo.Pagos', N'ReferenciaOperacion') IS NOT NULL
  AND OBJECT_ID(N'dbo.Asistencias', N'U') IS NOT NULL AND OBJECT_ID(N'dbo.usp_Asistencia_RegistrarContingencia', N'P') IS NOT NULL AND OBJECT_ID(N'dbo.TR_Asistencias_ContingenciaSoloPorProcedimiento', N'TR') IS NOT NULL
@@ -1560,6 +1570,7 @@ SELECT CASE WHEN COL_LENGTH(N'dbo.Membresias', N'activa') IS NOT NULL AND OBJECT
  AND OBJECT_ID(N'dbo.VersionHuellas', N'U') IS NOT NULL AND OBJECT_ID(N'dbo.TR_Miembros_VersionHuellas', N'TR') IS NOT NULL
  AND (SELECT COUNT(*) FROM sys.check_constraints WHERE is_disabled = 0 AND name IN (N'CK_Membresias_Precio_NoNegativo', N'CK_Pagos_Monto_NoNegativo', N'CK_Pagos_PrecioPlanHistorico_NoNegativo', N'CK_Visitas_Precio_NoNegativo')) = 4
  AND COL_LENGTH(N'dbo.Pagos', N'Periodos') IS NOT NULL AND (SELECT COUNT(*) FROM sys.check_constraints WHERE is_disabled = 0 AND is_not_trusted = 0 AND name IN (N'CK_Pagos_Periodos_Rango', N'CK_Pagos_Periodos_Coherente')) = 2
+ AND INDEXPROPERTY(OBJECT_ID(N'dbo.SesionesOperador'), N'IX_SesionesOperador_OperadorId', 'IndexID') IS NOT NULL
  AND DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime') IS NOT NULL AND IS_ROLEMEMBER(N'rl_GymAppRuntime', N'$runtimeLogin') = 1
  AND ISNULL(IS_ROLEMEMBER(N'db_datawriter', N'$runtimeLogin'), 0) = 0 AND ISNULL(IS_ROLEMEMBER(N'db_owner', N'$runtimeLogin'), 0) = 0 THEN 1 ELSE 0 END;
 "@)
@@ -1567,7 +1578,7 @@ SELECT CASE WHEN COL_LENGTH(N'dbo.Membresias', N'activa') IS NOT NULL AND OBJECT
             $modulosMal = Get-SqlRows $testInstance $dbName "SELECT OBJECT_NAME(object_id) FROM sys.sql_modules WHERE CHARINDEX(NCHAR(195) COLLATE Latin1_General_100_BIN2, definition) > 0 OR CHARINDEX(NCHAR(9500) COLLATE Latin1_General_100_BIN2, definition) > 0 OR CHARINDEX(NCHAR(65533) COLLATE Latin1_General_100_BIN2, definition) > 0;"
             $modulosAcento = [int](Invoke-SqlScalar $testInstance $dbName "SELECT COUNT(*) FROM sys.sql_modules WHERE CHARINDEX(N'sesi' + NCHAR(243) + N'n' COLLATE Latin1_General_100_BIN2, definition) > 0;")
             Assert-Check "Los procedimientos instalados conservan los acentos de sus mensajes (#69)" (($modulosMal.Count -eq 0) -and ($modulosAcento -ge 5)) "con texto corrupto: [$($modulosMal -join ', ')]; con 'sesión' correcto: $modulosAcento"
-            Assert-Check "Base creada, migrada (001..014, referencias de cobro con sesión, versión de huellas, importes no negativos y periodos por pago) y con rl_GymAppRuntime para la cuenta de operación" ($dbChecks -eq 1) "Login $runtimeLogin solo en rl_GymAppRuntime"
+            Assert-Check "Base creada, migrada (001..015, referencias de cobro con sesión, versión de huellas, importes no negativos, periodos por pago e índice de sesiones) y con rl_GymAppRuntime para la cuenta de operación" ($dbChecks -eq 1) "Login $runtimeLogin solo en rl_GymAppRuntime"
 
             $r = Invoke-ChildScript $installScript ($baseArgs + @("-PackagePath", $zipV1, "-BackupDirectory", $backupDir))
             Assert-Check "Misma versión sin -Force: no hace cambios" (($r.ExitCode -eq 0) -and ($r.Output -match 'ya est. activa')) "código $($r.ExitCode)"
