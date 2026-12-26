@@ -104,12 +104,15 @@ function Proteger-Kit {
     if ($null -eq $unidad -or $unidad.DriveType -ne "Fixed" -or $unidad.DriveFormat -ne "NTFS" -or $Kit.TrimEnd('\') -eq $raiz.TrimEnd('\')) {
         throw "Copie la carpeta KIT-GYM completa a C:\ y ejecútelo desde ahí, no desde una USB ni desde la red."
     }
+    & icacls.exe $Kit /setowner "*S-1-5-32-544" /T /Q | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "No se pudo fijar el propietario de $Kit (icacls $LASTEXITCODE)." }
+    # /grant:r solo sustituye los permisos de los SID indicados: antes hay que quitar los que tuviera cualquier otra cuenta.
+    & icacls.exe $Kit /reset /Q | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "No se pudieron quitar los permisos anteriores de $Kit (icacls $LASTEXITCODE)." }
     & icacls.exe $Kit /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" /Q | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "No se pudo proteger la carpeta $Kit (icacls $LASTEXITCODE)." }
     & icacls.exe (Join-Path $Kit "*") /reset /T /Q | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "No se pudo proteger el contenido de $Kit (icacls $LASTEXITCODE)." }
-    & icacls.exe $Kit /setowner "*S-1-5-32-544" /T /Q | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "No se pudo fijar el propietario de $Kit (icacls $LASTEXITCODE)." }
 }
 
 function Comprobar-Kit {
@@ -119,15 +122,21 @@ function Comprobar-Kit {
         "5-Scripts\Register-BackupTask.ps1", "5-Scripts\Set-BackupDirectoryAcl.ps1", "5-Scripts\Send-BackupAlert.ps1",
         "5-Scripts\Copiar-Respaldo.ps1", "5-Scripts\COPIAR-RESPALDO.cmd") | Where-Object { -not (Test-Path -LiteralPath (Join-Path $Kit $_) -PathType Leaf) }
     if (@(Buscar-EnKit "1-Paquete" "SistemaGimnasio-*.zip").Count -ne 1) { $faltan = @($faltan) + "1-Paquete\SistemaGimnasio-*.zip (debe haber uno)" }
+    if (@(Buscar-EnKit "1-Paquete" "SistemaGimnasio-*.zip.sha256").Count -ne 1) { $faltan = @($faltan) + "1-Paquete\SistemaGimnasio-*.zip.sha256 (debe haber uno)" }
     if (@(Buscar-EnKit "3-Herramientas" "MsSqlCmdLnUtils*.msi").Count -ne 1) { $faltan = @($faltan) + "3-Herramientas\MsSqlCmdLnUtils.msi (debe haber uno)" }
     if (@($faltan).Count -gt 0) { throw "El kit está incompleto. Vuelva a copiarlo. Falta: $($faltan -join '; ')" }
     Bien "Kit completo"
+    if (-not (Test-Path -LiteralPath (Join-Path $Kit "4-Lector\RTE\setup.exe")) -and -not (Test-Path -LiteralPath (Join-Path $env:SystemRoot "SysWOW64\dpfpdd.dll"))) {
+        Aviso "El kit no trae el instalador del lector (4-Lector\RTE\setup.exe). Puede seguir, pero no habrá huella hasta conseguirlo."
+    }
 }
 
 function Comprobar-Requisitos {
     Paso "1/7 Requisitos de la PC"
     Proteger-Kit
     Comprobar-Kit
+    # Antes de instalar nada: si esta PC ya trabaja con otra base, no se toca.
+    if ((Obtener-EstadoInstalacion) -eq "completa") { Exigir-MismaBase }
     if (-not [Environment]::Is64BitOperatingSystem) { throw "Windows es de 32 bits. SQL Server necesita Windows 10 u 11 de 64 bits." }
     if (-not [Environment]::Is64BitProcess) { throw "Abra la consola de PowerShell normal, no la de 32 bits (x86)." }
     $so = Get-CimInstance Win32_OperatingSystem
@@ -207,6 +216,14 @@ function Instalar-Sqlcmd {
     # La versión 15 (ODBC 17): desde la 18, sqlcmd exige un certificado que una instancia local recién instalada no tiene.
     $exe = Join-Path $env:ProgramFiles "Microsoft SQL Server\Client SDK\ODBC\170\Tools\Binn\sqlcmd.exe"
     if (-not (Test-Path -LiteralPath $exe)) {
+        if (-not (Test-Path "HKLM:\SOFTWARE\ODBC\ODBCINST.INI\ODBC Driver 17 for SQL Server")) {
+            $odbc = @(Get-ChildItem -LiteralPath (Join-Path $Kit "2-SQLServer") -Recurse -Filter "msodbcsql.msi" -File | Where-Object { $_.FullName -match '\\170\\x64\\' })
+            if ($odbc.Count -eq 0) { throw "El kit no trae el controlador ODBC 17 (2-SQLServer\...\odbc\170\x64\msodbcsql.msi). Vuelva a copiarlo." }
+            Exigir-FirmaMicrosoft $odbc[0].FullName
+            $proceso = Start-Process msiexec.exe -ArgumentList @("/i", "`"$($odbc[0].FullName)`"", "/qn", "/norestart", "IACCEPTMSODBCSQLLICENSETERMS=YES") -Wait -PassThru
+            if ($proceso.ExitCode -notin @(0, 3010)) { throw "No se instaló el controlador ODBC 17 (código $($proceso.ExitCode))." }
+            Bien "Controlador ODBC 17"
+        }
         $msi = @(Buscar-EnKit "3-Herramientas" "MsSqlCmdLnUtils*.msi")
         Exigir-FirmaMicrosoft $msi[0].FullName
         $proceso = Start-Process msiexec.exe -ArgumentList @("/i", "`"$($msi[0].FullName)`"", "/qn", "/norestart", "IACCEPTMSSQLCMDLNUTILSLICENSETERMS=YES") -Wait -PassThru
@@ -276,8 +293,21 @@ function Exigir-MismaBase {
     $actual = New-Object System.Data.SqlClient.SqlConnectionStringBuilder($nodo.GetAttribute("connectionString"))
     $servidor = $actual["Data Source"] -replace '^(\(local\)|localhost|127\.0\.0\.1)(?=\\)', '.' -replace ('^' + [regex]::Escape($env:COMPUTERNAME) + '(?=\\)'), '.'
     if ($servidor -ine $Instancia -or $actual["Initial Catalog"] -ine $Base) {
-        throw "La aplicación ya instalada usa otra base ($($actual['Data Source']) / $($actual['Initial Catalog'])). Este asistente es para una PC nueva: no se cambió nada más. Pida ayuda a soporte."
+        throw "La aplicación ya instalada usa otra base ($($actual['Data Source']) / $($actual['Initial Catalog'])). Este asistente es para una PC nueva y no continúa. Pida ayuda a soporte."
     }
+}
+
+function Asegurar-RolAplicacion([string]$Login, [string]$Sqlcmd) {
+    # Install-Gym.ps1 solo da el permiso a la cuenta con la que se instaló; la de ahora puede ser otra.
+    $consulta = @"
+SELECT COUNT(*) FROM sys.database_role_members m
+JOIN sys.database_principals r ON r.principal_id = m.role_principal_id AND r.name = N'rl_GymAppRuntime'
+JOIN sys.database_principals u ON u.principal_id = m.member_principal_id AND u.sid = SUSER_SID(@login)
+"@
+    if ([int](Invocar-Sql $consulta $Base @{ "@login" = $Login }) -gt 0) { return }
+    & $Sqlcmd -S $Instancia -E -d $Base -b -f 65001 -v "AppSqlUser=$Login" -i (Join-Path $CarpetaInstalador "scripts\Configure-SqlLeastPrivilege.sql") | Out-Null
+    if ($LASTEXITCODE -ne 0 -or [int](Invocar-Sql $consulta $Base @{ "@login" = $Login }) -eq 0) { throw "No se pudo dar a $Login acceso a la aplicación (código $LASTEXITCODE)." }
+    Bien "Acceso a la aplicación para $Login"
 }
 
 function Instalar-Aplicacion([string]$Login, [string]$Sqlcmd) {
@@ -301,6 +331,7 @@ function Instalar-Aplicacion([string]$Login, [string]$Sqlcmd) {
     if ((Obtener-EstadoInstalacion) -eq "completa") {
         Exigir-MismaBase
         Bien "La aplicación ya está instalada; no se reinstala"
+        Asegurar-RolAplicacion -Login $Login -Sqlcmd $Sqlcmd
         return
     }
     $codigo = Ejecutar-Script (Join-Path $CarpetaInstalador "scripts\Install-Gym.ps1") @(

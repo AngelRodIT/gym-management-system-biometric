@@ -169,6 +169,6 @@ Crea una cuenta por persona. El rol `recepcion` cobra, atiende socios y controla
 | Cuándo | Qué |
 | :--- | :--- |
 | Cada día | Comparar el efectivo de la caja con los cobros de **Pagos** |
-| Cada semana | Conectar un disco externo y abrir **Copiar respaldo a USB**, en el escritorio |
+| Cada semana | El responsable conecta un disco externo y abre **Copiar respaldo a USB**, en el escritorio. Pide la contraseña de administrador de Windows |
 | Cada mes | Revisar **Vencen pronto**, **Inactivos** y las cuentas activas |
 | Cada trimestre | Exportar los datos y revisar la limpieza de socios |

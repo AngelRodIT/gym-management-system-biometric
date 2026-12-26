@@ -11,7 +11,7 @@ Para instalar Sistema Gimnasio en una PC con Windows que no tiene nada preparado
 | PC | Windows 10 (1809 o posterior) u 11 de 64 bits, procesador Intel o AMD, 8 GB de memoria y 10 GB libres |
 | Cuenta | Un usuario de Windows que sea **administrador** |
 | Kit | La carpeta `KIT-GYM`, en una memoria USB |
-| Lector | DigitalPersona U.are.U 4500 y su instalador oficial **U.are.U RTE** 3.x (paso 5) |
+| Lector | DigitalPersona U.are.U 4500 y su instalador oficial **U.are.U RTE** 3.x. Antes de ir a la PC, comprueba que esté en el kit, en `4-Lector\RTE\setup.exe`. Si falta, consíguelo con HID Global o con quien te vendió el lector y copia ahí el contenido de su carpeta `RTE\x64` (la `x86` no se instala en Windows de 64 bits) |
 
 1. Conecta la PC a la corriente. Si es portátil, no uses solo la batería.
 2. Instala las actualizaciones pendientes de Windows y reinicia.
@@ -22,7 +22,7 @@ Para instalar Sistema Gimnasio en una PC con Windows que no tiene nada preparado
 
 ## 2. Copiar el kit
 
-1. Conecta la memoria USB.
+1. Entra en Windows con tu cuenta de administrador y conecta la memoria USB.
 2. Copia la carpeta completa `KIT-GYM` a `C:\KIT-GYM`. Desde la USB no funciona: el instalador lo comprueba.
 3. Abre la carpeta y comprueba que contiene esto:
 
@@ -75,7 +75,7 @@ La aplicación se instala y funciona sin este paso, pero no reconoce huellas.
 
 1. **Desconecta** el lector.
 2. Cierra los demás programas: al terminar, el instalador del lector reinicia la PC.
-3. Abre `4-Lector\RTE\setup.exe`, acepta el permiso de administrador y deja las opciones que vienen marcadas. Si esa carpeta no está en tu kit, consigue el **U.are.U RTE** 3.x con HID Global o con quien te vendió el lector y ejecuta `RTE\x64\setup.exe`. La versión `x86` no se instala en Windows de 64 bits; la `x64` ya trae las bibliotecas de 32 que usa la aplicación.
+3. Abre `4-Lector\RTE\setup.exe`, acepta el permiso de administrador y deja las opciones que vienen marcadas.
 4. Si la PC no se reinició sola, reiníciala.
 5. Conecta el lector directamente a la PC, sin concentrador USB, y espera un minuto a que Windows lo reconozca.
 6. Abre `INSTALAR.cmd` otra vez. En el paso 7/7 debe decir **Software del lector (32 bits) instalado** y **Lector conectado**.
@@ -107,7 +107,7 @@ El cobro de prueba **no se puede borrar** y contará en los ingresos. Usa un pla
 
 ## 8. Proteger los respaldos
 
-El respaldo automático está en la misma PC: si se daña el disco o la roban, se pierde también. **Una vez por semana:**
+El respaldo automático está en la misma PC: si se daña el disco o la roban, se pierde también. **Una vez por semana**, quien tenga la contraseña de administrador de Windows (la cuenta de recepción no puede hacerlo sola):
 
 1. Conecta un disco externo.
 2. Abre **Copiar respaldo a USB** en el escritorio y acepta el permiso de administrador.

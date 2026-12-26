@@ -64,11 +64,15 @@ jobs:
           name: sqlserver-sha256
           path: C:\medios\sqlserver.sha256
 
-      - name: Quitar el sqlcmd del runner, que una PC limpia no trae
+      - name: Quitar el sqlcmd y el ODBC 17 del runner, que una PC limpia no trae
         run: |
           Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' |
             Where-Object { $_.PSObject.Properties['DisplayName'] -and $_.DisplayName -like 'Microsoft Command Line Utilities*' } |
             ForEach-Object { Write-Host "Desinstalando $($_.DisplayName)"; Start-Process msiexec.exe -ArgumentList '/x', $_.PSChildName, '/qn' -Wait }
+          Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' |
+            Where-Object { $_.PSObject.Properties['DisplayName'] -and $_.DisplayName -like 'Microsoft ODBC Driver 17*' } |
+            ForEach-Object { Write-Host "Desinstalando $($_.DisplayName)"; Start-Process msiexec.exe -ArgumentList '/x', $_.PSChildName, '/qn' -Wait }
+          if (Test-Path 'HKLM:\SOFTWARE\ODBC\ODBCINST.INI\ODBC Driver 17 for SQL Server') { throw 'El ODBC 17 del runner sigue instalado: el ensayo no probaría una PC limpia' }
           exit 0
 
       - name: Montar el kit
@@ -81,6 +85,9 @@ jobs:
 
       - name: Instalar desde cero
         run: |
+          # Un permiso previo de otra cuenta sobre el kit no debe sobrevivir. S-1-5-11: usuarios autenticados.
+          icacls $env:KIT /grant '*S-1-5-11:(OI)(CI)F' /Q | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit 1 }
           $clave = [guid]::NewGuid().ToString() + 'aA1!'
           "::add-mask::$clave"
           "CLAVE_ENSAYO=$clave" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
@@ -134,6 +141,13 @@ jobs:
           & "$env:KIT\Preparar-PC.ps1" -Desatendido
           if ($LASTEXITCODE -ne 2) { throw "La repetición terminó con código $LASTEXITCODE" }
           if ((Get-Item 'C:\Program Files\SistemaGimnasio\estado\instalacion.json').LastWriteTimeUtc -ne $antes) { throw 'La repetición reinstaló la aplicación' }
+
+          # Con otra cuenta de recepción, la nueva también debe quedar con acceso.
+          & "$env:KIT\Preparar-PC.ps1" -Desatendido -CuentaOperacion Recepcion2 -ClaveOperacion (ConvertTo-SecureString $env:CLAVE_ENSAYO -AsPlainText -Force)
+          if ($LASTEXITCODE -ne 2) { throw "Con otra cuenta terminó con código $LASTEXITCODE" }
+          $sqlcmd = 'C:\Program Files\Microsoft SQL Server\Client SDK\ODBC\170\Tools\Binn\sqlcmd.exe'
+          $r = (& $sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -h -1 -W -Q "SET NOCOUNT ON; SELECT IS_ROLEMEMBER('rl_GymAppRuntime', '$env:COMPUTERNAME\Recepcion2')" | Out-String).Trim()
+          if ($r -ne '1') { throw "La segunda cuenta quedó sin acceso: $r" }
           exit 0
 
       - name: Repetir tras un corte de luz a mitad de la instalación
@@ -148,19 +162,31 @@ jobs:
           if ($LASTEXITCODE -ne 1) { throw "Se esperaba el corte y terminó con código $LASTEXITCODE" }
           $env:GYM_INSTALL_TEST_CRASH_AT = $null
           if (-not (Test-Path 'C:\Program Files\SistemaGimnasio\app\Sistema_Gimnasio.exe')) { throw 'El corte no dejó la aplicación copiada: el ensayo no prueba nada' }
+          $rutaJournal = 'C:\Program Files\SistemaGimnasio\estado\instalacion.json'
+          $fase = (Get-Content $rutaJournal -Raw | ConvertFrom-Json).operacionEnCurso.fase
+          if ($fase -ne 'app_activada') { throw "El corte no dejó la operación pendiente en app_activada: '$fase'" }
           & "$env:KIT\Preparar-PC.ps1" -Desatendido
           if ($LASTEXITCODE -ne 2) { throw "La recuperación terminó con código $LASTEXITCODE" }
           $estado = Get-Content 'C:\Program Files\SistemaGimnasio\estado\instalacion.json' -Raw | ConvertFrom-Json
           if ($null -ne $estado.operacionEnCurso -or $null -eq $estado.actual) { throw 'La instalación quedó pendiente' }
+          $r = (& $sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -h -1 -W -Q "SET NOCOUNT ON; SELECT CONCAT((SELECT COUNT(*) FROM dbo.Miembros), '|', IS_ROLEMEMBER('rl_GymAppRuntime', '$env:COMPUTERNAME\Recepcion'))" | Out-String).Trim()
+          if ($r -ne '0|1') { throw "La base recuperada no quedó utilizable: $r" }
 
-          # Con la aplicación conectada a otra base, el asistente se detiene.
+          # Con la aplicación conectada a otra instancia u otra base, el asistente se detiene antes de cambiar nada.
           $cfg = 'C:\Program Files\SistemaGimnasio\app\Sistema_Gimnasio.exe.config'
           $original = [IO.File]::ReadAllText($cfg)
-          [IO.File]::WriteAllText($cfg, $original.Replace('.\SQLEXPRESS01', '.\OTRA'))
-          & "$env:KIT\Preparar-PC.ps1" -Desatendido
-          $codigo = $LASTEXITCODE
-          [IO.File]::WriteAllText($cfg, $original)
-          if ($codigo -ne 1) { throw "Con otra base debía detenerse y terminó con código $codigo" }
+          foreach ($cambio in @('.\SQLEXPRESS01|.\OTRA', 'Initial Catalog=SistemaGimnasio|Initial Catalog=OtraBase')) {
+            $de, $a = $cambio.Split('|')
+            $otra = $original.Replace($de, $a)
+            if ($otra -eq $original) { throw 'La cadena de conexión no tiene el formato esperado: el ensayo no prueba nada' }
+            [IO.File]::WriteAllText($cfg, $otra)
+            & "$env:KIT\Preparar-PC.ps1" -Desatendido -CuentaOperacion NoDebeCrearse -ClaveOperacion (ConvertTo-SecureString $env:CLAVE_ENSAYO -AsPlainText -Force)
+            $codigo = $LASTEXITCODE
+            [IO.File]::WriteAllText($cfg, $original)
+            $registro = Get-ChildItem C:\ProgramData\GymInstalacion-*.log | Sort-Object LastWriteTime | Select-Object -Last 1 | Get-Content -Raw
+            if ($codigo -ne 1 -or $registro -notmatch 'usa otra base') { throw "Con otra base debía detenerse y terminó con código $codigo" }
+            if (Get-LocalUser NoDebeCrearse -ErrorAction SilentlyContinue) { throw 'Creó la cuenta antes de comprobar la base' }
+          }
           exit 0
 
       - name: Registros si falla
