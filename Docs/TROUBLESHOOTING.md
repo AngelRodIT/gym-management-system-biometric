@@ -330,7 +330,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Install-Gym.ps1 -Dia
 | `SDK fabricante ... Versión de ensamblado distinta` | Las DLL no corresponden a la versión del SDK con la que se compiló. Use las indicadas en `manifest.json`. |
 | `Lector U.are.U 4500` en `AVISO` | El lector no está conectado o no se reconoce; ver sección 2.1 (`USB\VID_05BA&PID_000A`). |
 | `RTE/driver DigitalPersona` en `AVISO` | Falta el RTE del fabricante; ver [DEPLOYMENT.md](DEPLOYMENT.md), sección 6. |
-| `Compatibilidad lector/arquitectura` en `AVISO` | No hay bibliotecas nativas (`dpfpdd.dll`, `dpfj.dll`) para los bits del proceso. `AnyCPU` en Windows x64 se ejecuta a 64 bits y necesita el RTE x64; `AnyCPU-32BitPreferred` o `x86` necesitan el RTE x86. |
+| `Compatibilidad lector/arquitectura` en `AVISO` | No hay bibliotecas nativas (`dpfpdd.dll`, `dpfj.dll`) para los bits del proceso. `AnyCPU-32BitPreferred` o `x86` usan las de 32 bits (`SysWOW64` en Windows x64). En Windows x64 instale el RTE x64, que trae las de 64 y las de 32 bits. |
 | `Conexión SQL con la cadena de la aplicación` | Ver secciones 1.1 y 1.2. La prueba usa exactamente la cadena de `Sistema_Gimnasio.exe.config`. |
 | `El paquete es anterior a la base` | La base ya tiene migraciones más recientes que las del paquete. Instale un paquete igual o más reciente, o use `-Rollback`. No se cambió nada. |
 | `Otro puesto está instalando, actualizando o revirtiendo la base` | Hay otra operación del instalador en curso sobre la misma base. Espere a que termine y vuelva a intentarlo. No se cambió nada. |

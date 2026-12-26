@@ -223,6 +223,8 @@ msbuild Sistema_Gimnasio.sln /p:Configuration=Debug
 
 Para profundizar en los procedimientos de instalación, mantenimiento continuo y soporte técnico, consulte la documentación oficial en `Docs/`:
 
+- [Guía de instalación en una PC nueva (Docs/GUIA_INSTALACION.md)](Docs/GUIA_INSTALACION.md): paso a paso, sin Internet, con el kit de `deploy/pc-nueva`.
+- [Guía de uso (Docs/GUIA_DE_USO.md)](Docs/GUIA_DE_USO.md): para recepción y administración, con capturas.
 - 📘 [Manual Integral de Despliegue e Instalación (Docs/DEPLOYMENT.md)](Docs/DEPLOYMENT.md): Topologías monopuesto y cliente-servidor en red local, puesta en marcha de SQL Server / SQL Express, ejecución de [database/SistemaGimnasio.sql](database/SistemaGimnasio.sql), política de permisos mínimos (*least-privilege* con roles `db_datareader`/`db_datawriter`), autenticación integrada de Windows y despliegue del runtime DigitalPersona.
 - 📙 [Manual de Operación, Respaldos y Mantenimiento (Docs/OPERATIONS.md)](Docs/OPERATIONS.md): Justificación y configuración del modelo de recuperación `SIMPLE`, automatización de respaldos con [scripts/Backup-Database.ps1](scripts/Backup-Database.ps1) y [scripts/backup-database.sql](scripts/backup-database.sql), simulacro seguro de restauración aislada con [scripts/restore-drill.sql](scripts/restore-drill.sql), retención rotativa y cuidados físicos del sensor óptico.
 - 📕 [Guía de Resolución de Problemas (Docs/TROUBLESHOOTING.md)](Docs/TROUBLESHOOTING.md): Árboles de diagnóstico para caídas de conexión SQL (Errores 26, 40, 18456), detección del hardware biométrico (`DP_DEVICE_FAILURE`, `DP_INVALID_DEVICE`), mitigación de factores dérmicos y prisma sucio, comportamiento del cooldown en `BiometricCache` y resolución de incidencias en compilación MSBuild.
