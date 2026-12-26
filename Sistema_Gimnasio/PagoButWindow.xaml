@@ -324,10 +324,23 @@
         <!-- Modo táctil: solo cambia la presentación. Cada botón invoca los mismos manejadores y el mismo coordinador de la vista clásica. -->
         <Grid x:Name="panelTactil" Visibility="Collapsed" Background="{DynamicResource WindowBg}">
             <Grid.Resources>
+                <!-- Foco de teclado: doble contorno por dentro, para que se vea también en la tarjeta elegida y no lo recorte la lista -->
+                <Style x:Key="FocoTarjeta">
+                    <Setter Property="Control.Template">
+                        <Setter.Value>
+                            <ControlTemplate>
+                                <Grid>
+                                    <Rectangle RadiusX="10" RadiusY="10" Stroke="{DynamicResource Ink2}" StrokeThickness="2"/>
+                                    <Rectangle Margin="2" RadiusX="8" RadiusY="8" Stroke="{DynamicResource WindowBg}" StrokeThickness="2"/>
+                                </Grid>
+                            </ControlTemplate>
+                        </Setter.Value>
+                    </Setter>
+                </Style>
                 <Style x:Key="TarjetaTactil" TargetType="Button">
                     <Setter Property="Margin" Value="0,0,14,14"/>
                     <Setter Property="Cursor" Value="Hand"/>
-                    <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+                    <Setter Property="FocusVisualStyle" Value="{StaticResource FocoTarjeta}"/>
                     <Setter Property="Template">
                         <Setter.Value>
                             <ControlTemplate TargetType="Button">
@@ -576,6 +589,7 @@
                                 <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
                             </Grid.RowDefinitions>
                             <TextBlock Text="Plan" Foreground="{DynamicResource Muted}" Margin="0,5" FontSize="16"/>
                             <TextBlock x:Name="txtTactilResPlan" Grid.Column="1" Margin="0,5" FontSize="16" TextWrapping="Wrap"/>
@@ -583,10 +597,12 @@
                             <TextBlock x:Name="txtTactilResMonto" Grid.Row="1" Grid.Column="1" Margin="0,5" FontSize="26" FontWeight="Bold" TextWrapping="Wrap"/>
                             <TextBlock Grid.Row="2" Text="Método de pago" Foreground="{DynamicResource Muted}" Margin="0,5" FontSize="16"/>
                             <TextBlock x:Name="txtTactilResMedio" Grid.Row="2" Grid.Column="1" Margin="0,5" FontSize="16" FontWeight="SemiBold"/>
-                            <TextBlock Grid.Row="3" Text="Nueva vigencia" Foreground="{DynamicResource Muted}" Margin="0,5" FontSize="16"/>
-                            <TextBlock x:Name="txtTactilResVigencia" Grid.Row="3" Grid.Column="1" Margin="0,5" FontSize="16" FontWeight="SemiBold" Foreground="{DynamicResource Ok}" TextWrapping="Wrap"/>
-                            <TextBlock x:Name="txtTactilResEfectivoEtiqueta" Grid.Row="4" Text="Efectivo" Foreground="{DynamicResource Muted}" Margin="0,5" FontSize="16"/>
-                            <TextBlock x:Name="txtTactilResEfectivo" Grid.Row="4" Grid.Column="1" Margin="0,5" FontSize="16" FontWeight="SemiBold"/>
+                            <TextBlock Grid.Row="3" Text="Fecha de pago" Foreground="{DynamicResource Muted}" Margin="0,5" FontSize="16"/>
+                            <TextBlock x:Name="txtTactilResFecha" Grid.Row="3" Grid.Column="1" Margin="0,5" FontSize="16" FontWeight="SemiBold"/>
+                            <TextBlock Grid.Row="4" Text="Nueva vigencia" Foreground="{DynamicResource Muted}" Margin="0,5" FontSize="16"/>
+                            <TextBlock x:Name="txtTactilResVigencia" Grid.Row="4" Grid.Column="1" Margin="0,5" FontSize="16" FontWeight="SemiBold" Foreground="{DynamicResource Ok}" TextWrapping="Wrap"/>
+                            <TextBlock x:Name="txtTactilResEfectivoEtiqueta" Grid.Row="5" Text="Efectivo" Foreground="{DynamicResource Muted}" Margin="0,5" FontSize="16"/>
+                            <TextBlock x:Name="txtTactilResEfectivo" Grid.Row="5" Grid.Column="1" Margin="0,5" FontSize="16" FontWeight="SemiBold"/>
                         </Grid>
                         <ProgressBar x:Name="pbTactil" IsIndeterminate="True" Height="8" Margin="0,16,0,0" Visibility="Collapsed"/>
                         <TextBlock x:Name="txtTactilResEstado" Foreground="{DynamicResource Ink2}" TextWrapping="Wrap" Margin="0,10,0,0"/>

@@ -379,9 +379,14 @@
                                     <DockPanel MinHeight="28">
                                         <Icon:PackIconMaterial Kind="Fingerprint" Width="14" Height="14" Foreground="{DynamicResource Muted}" Margin="0,0,10,0" VerticalAlignment="Center"/>
                                         <TextBlock Text="Huella" Foreground="{DynamicResource Muted}" VerticalAlignment="Center"/>
-                                        <!-- Registra o reemplaza la huella de un socio que ya existe (#81) -->
-                                        <Button x:Name="btnHuellaFicha" DockPanel.Dock="Right" Style="{StaticResource SecondaryAction}" Height="28" Padding="10,0"
-                                                Margin="10,0,0,0" FontSize="12" Click="btnHuellaFicha_Click"/>
+                                        <!-- Registra, reemplaza (#81) o quita (#11) la huella de un socio que ya existe -->
+                                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                                            <Button x:Name="btnHuellaFicha" Style="{StaticResource SecondaryAction}" Height="28" Padding="10,0"
+                                                    Margin="10,0,0,0" FontSize="12" Click="btnHuellaFicha_Click"/>
+                                            <Button x:Name="btnQuitarHuellaFicha" Style="{StaticResource GhostAction}" Height="28" Padding="8,0"
+                                                    Margin="4,0,0,0" FontSize="12" Foreground="{DynamicResource Bad}" Content="Quitar"
+                                                    AutomationProperties.Name="Quitar huella" Click="btnQuitarHuellaFicha_Click"/>
+                                        </StackPanel>
                                         <TextBlock x:Name="FichaHuella" Text="{Binding HuellaTexto}" Style="{StaticResource FichaValor}"
                                                    Foreground="{DynamicResource Ok}" FontWeight="SemiBold"/>
                                     </DockPanel>

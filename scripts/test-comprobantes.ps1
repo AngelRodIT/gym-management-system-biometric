@@ -422,6 +422,16 @@ try {
     Assert-Check "El panel táctil de PagoButWindow.xaml conecta sus botones a los manejadores que prueba el arnés (#69)" ($botonesDesalineados.Count -eq 0) `
         $(if ($botonesDesalineados.Count -eq 0) { "$($botonesTactiles.Count) botones táctiles alineados" } else { "Desalineados: $($botonesDesalineados -join ', ')" })
 
+    # Cada dato en su propia fila: dos en la misma se dibujarían una sobre otra.
+    $filasResumenTactil = @('txtTactilResPlan', 'txtTactilResMonto', 'txtTactilResMedio', 'txtTactilResFecha', 'txtTactilResVigencia', 'txtTactilResEfectivo' | ForEach-Object {
+        $datoTactil = [regex]::Match($pagoButXamlText, "<TextBlock\b[^>]*x:Name=""$_""[^>]*>").Value
+        if ($datoTactil) { [regex]::Match($datoTactil, 'Grid\.Row="(\d+)"').Groups[1].Value }
+    })
+    Assert-Check "El resumen táctil muestra la fecha de pago junto a plan, monto, medio y vigencia, cada dato en su fila (#13)" (
+        ($filasResumenTactil.Count -eq 6) -and (@($filasResumenTactil | Select-Object -Unique).Count -eq 6) -and
+        ($pagoButXamlText -match '<TextBlock\b[^>]*Text="Fecha de pago"[^>]*/>\s*<TextBlock\b[^>]*x:Name="txtTactilResFecha"')
+    ) "Filas: $($filasResumenTactil -join ', ')"
+
     Assert-Check "El aviso de cobro previo se comprueba al abrir y al confirmar, antes de emitir la referencia (#107)" (
         ($pagoButCsText -match 'Loaded\s*\+=\s*Window_Loaded') -and
         ($pagoButCsText -match 'Window_Loaded[\s\S]{0,200}ComprobarCobroPrevioAlAbrirAsync') -and
@@ -637,6 +647,7 @@ namespace Sistema_Gimnasio
         internal TextBlock txtTactilResPlan;
         internal TextBlock txtTactilResMonto;
         internal TextBlock txtTactilResMedio;
+        internal TextBlock txtTactilResFecha;
         internal TextBlock txtTactilResVigencia;
         internal TextBlock txtTactilResEfectivoEtiqueta;
         internal TextBlock txtTactilResEfectivo;
@@ -696,6 +707,7 @@ namespace Sistema_Gimnasio
             txtTactilResPlan = new TextBlock();
             txtTactilResMonto = new TextBlock();
             txtTactilResMedio = new TextBlock();
+            txtTactilResFecha = new TextBlock();
             txtTactilResVigencia = new TextBlock();
             txtTactilResEfectivoEtiqueta = new TextBlock();
             txtTactilResEfectivo = new TextBlock();
@@ -3868,6 +3880,9 @@ namespace Gym_System.Tests
                                 if (win.Coordinador.EstadoActual != EstadoInterfazCobro.Resumen || win.cmbPeriodos.IsEnabled ||
                                     (tactil ? win.txtTactilResMonto : win.txtResumenMonto).Text != desglose)
                                     throw new Exception("tactil=" + tactil + ": resumen sin desglose (" + win.txtResumenMonto.Text + ").");
+                                string fechaMostrada = (tactil ? win.txtTactilResFecha : win.txtResumenFecha).Text;
+                                if (fechaMostrada != win.Coordinador.UltimoResumen.FechaPago.ToString("dd/MM/yyyy", CultureInfo.CurrentCulture))
+                                    throw new Exception("tactil=" + tactil + ": el resumen no muestra la fecha de pago (" + fechaMostrada + ").");
 
                                 // Primer intento sin respuesta: queda pendiente y se reabre la ventana.
                                 ResumenCobro r = win.Coordinador.UltimoResumen;
@@ -4108,13 +4123,16 @@ namespace Gym_System.Tests
                             string[] finales = new string[2];
                             using (Barrier salida = new Barrier(2))
                             {
-                                Task.WaitAll(Enumerable.Range(0, 2).Select(i => Task.Run(() =>
+                                Task[] carrera = Enumerable.Range(0, 2).Select(i => Task.Run(() =>
                                 {
                                     puestos[i].RegistrarReferenciaPendiente(socioCarrera, refs[i]);
-                                    salida.SignalAndWait(10000);
+                                    if (!salida.SignalAndWait(10000))
+                                        throw new TimeoutException("los dos puestos no se sincronizaron en 10 s y la carrera no se probó");
                                     try { finales[i] = puestos[i].RegistrarPago(socioCarrera, idPlanMes60, mostrado.FechaPago, mostrado.Monto, refs[i], "Efectivo", mostrado.CrearInstantaneaPlan()) ? "cobrado" : "rechazado"; }
                                     catch (CobroPrevioSinReconocerException ex) { finales[i] = ex.Aviso.Cobros.Single().ReferenciaOperacion == refs[1 - i] ? "detenido" : "otro cobro"; }
-                                })).ToArray());
+                                })).ToArray();
+                                try { Task.WaitAll(carrera); }
+                                catch (AggregateException ex) { throw new Exception("Vuelta " + vuelta + ": " + string.Join("; ", ex.InnerExceptions.Select(x => x.Message).Distinct())); }
                             }
                             if (string.Join(",", finales.OrderBy(x => x)) != "cobrado,detenido" || pagosDe(socioCarrera) != "1|349.50")
                                 throw new Exception("Vuelta " + vuelta + ": " + string.Join(",", finales) + ", " + estadoSocio(socioCarrera));

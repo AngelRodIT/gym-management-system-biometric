@@ -6,8 +6,8 @@ using System.Data.SqlClient;
 namespace Gym_System.Core
 {
     /// <summary>
-    /// La huella del socio ya no es la que el operador confirmó reemplazar (otro puesto la registró, la reemplazó o la quitó
-    /// mientras se capturaba). No se escribe nada: la interfaz debe volver a preguntar y guardar con <see cref="MarcaActual"/>.
+    /// La huella del socio ya no es la que el operador confirmó reemplazar o quitar (otro puesto la registró, la reemplazó o la
+    /// quitó entretanto). No se escribe nada: la interfaz debe volver a preguntar y repetir con <see cref="MarcaActual"/>.
     /// </summary>
     public sealed class HuellaCambioException : InvalidOperationException
     {
@@ -15,7 +15,7 @@ namespace Gym_System.Core
         public string MarcaActual { get; }
 
         public HuellaCambioException(string marcaActual)
-            : base("La huella de este socio cambió mientras capturabas. Confirma de nuevo antes de guardar.")
+            : base("La huella de este socio cambió en otro puesto. Confirma de nuevo antes de continuar.")
         {
             MarcaActual = marcaActual;
         }
@@ -31,11 +31,13 @@ namespace Gym_System.Core
     }
 
     /// <summary>
-    /// Registra o reemplaza la huella de un socio existente (#81). La plantilla solo se escribe en dbo.Miembros.huella:
+    /// Registra, reemplaza o quita la huella de un socio existente (#81, #11). La plantilla solo se escribe en dbo.Miembros.huella:
     /// nunca se copia a la auditoría ni a los mensajes de error.
     /// </summary>
     public sealed class HuellaMiembro_conexion
     {
+        private const PermisoOperacion Permiso = PermisoOperacion.EditarSocio;
+
         private readonly string connectionString;
         private readonly Action<SqlConnection> alAbrirConexion;
 
@@ -67,16 +69,16 @@ namespace Gym_System.Core
             alAbrirConexion = alAbrir;
         }
 
-        /// <summary>Seam de pruebas: se ejecuta tras leer y bloquear la huella actual, antes de escribir la nueva.</summary>
+        /// <summary>Seam de pruebas: se ejecuta tras leer y bloquear la huella actual, antes de escribir.</summary>
         internal Action TrasLeerHuellaActual { get; set; }
 
         /// <summary>
-        /// Marca (SHA-256) de la huella que el socio tiene ahora, o null si no tiene. Identifica qué huella se confirma reemplazar
+        /// Marca (SHA-256) de la huella que el socio tiene ahora, o null si no tiene. Identifica qué huella se confirma reemplazar o quitar
         /// sin sacar la plantilla del servidor.
         /// </summary>
         public string ObtenerMarca(long idMiembro)
         {
-            Autorizacion.Exigir(PermisoOperacion.EditarSocio, "Consultar si el socio tiene huella");
+            Autorizacion.Exigir(Permiso, "Consultar si el socio tiene huella");
 
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
@@ -94,9 +96,36 @@ namespace Gym_System.Core
         /// </summary>
         public bool Guardar(long idMiembro, string plantillaXml, string marcaConfirmada, long versionComparada)
         {
-            const PermisoOperacion permiso = PermisoOperacion.EditarSocio;
+            OperadorAutenticado operador = Autorizacion.Exigir(Permiso, "Registrar huella de socio");
 
-            OperadorAutenticado operador = Autorizacion.Exigir(permiso, "Registrar huella de socio");
+            if (string.IsNullOrWhiteSpace(plantillaXml))
+            {
+                throw new ArgumentException("Falta la huella capturada.", nameof(plantillaXml));
+            }
+
+            return Escribir(operador, idMiembro, plantillaXml, marcaConfirmada, versionComparada);
+        }
+
+        /// <summary>
+        /// Quita solo la huella: el socio, sus pagos, su vigencia y sus entradas no cambian. Igual que al guardar, solo escribe si la
+        /// huella sigue siendo la de <paramref name="marcaConfirmada"/> (si no, <see cref="HuellaCambioException"/>) y la audita en la
+        /// misma transacción. Exige además que cambie dbo.VersionHuellas: es lo que hace que los demás puestos dejen de admitirla.
+        /// </summary>
+        public void Quitar(long idMiembro, string marcaConfirmada)
+        {
+            OperadorAutenticado operador = Autorizacion.Exigir(Permiso, "Quitar huella de socio");
+
+            if (string.IsNullOrWhiteSpace(marcaConfirmada))
+            {
+                throw new ArgumentException("Falta indicar qué huella se confirmó quitar.", nameof(marcaConfirmada));
+            }
+
+            Escribir(operador, idMiembro, null, marcaConfirmada, null);
+        }
+
+        // plantillaXml null = quitar. Devuelve true si el socio ya tenía huella.
+        private bool Escribir(OperadorAutenticado operador, long idMiembro, string plantillaXml, string marcaConfirmada, long? versionComparada)
+        {
             long generacionSesion = SesionOperador.ObtenerGeneracionSiCoincide(operador);
 
             if (idMiembro <= 0)
@@ -104,12 +133,7 @@ namespace Gym_System.Core
                 throw new ArgumentException("El identificador del socio no es válido.", nameof(idMiembro));
             }
 
-            if (string.IsNullOrWhiteSpace(plantillaXml))
-            {
-                throw new ArgumentException("Falta la huella capturada.", nameof(plantillaXml));
-            }
-
-            bool reemplaza;
+            bool tenia;
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
                 conn.Open();
@@ -121,12 +145,12 @@ namespace Gym_System.Core
                     try
                     {
                         // La sesión se revalida antes de bloquear dbo.Miembros (orden canónico de bloqueos).
-                        Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, permiso, revertirSeguro);
+                        Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, Permiso, revertirSeguro);
                         Autorizacion.VerificarSesionServidorEnTransaccion(
                             conn,
                             transaccion,
                             operador,
-                            permiso,
+                            Permiso,
                             generacionSesion,
                             renovarEnServidor: true,
                             alRevertirAntesDeCerrar: revertirSeguro);
@@ -137,21 +161,40 @@ namespace Gym_System.Core
                             throw new HuellaCambioException(marcaActual);
                         }
 
-                        reemplaza = marcaActual != null;
+                        tenia = marcaActual != null;
+                        // Al quitar, la versión queda reservada hasta el final: si cambia, la cambió este borrado y no otro puesto.
+                        // Mismo orden que al guardar (socio y después versión). La reserva no detiene a los lectores; el UPDATE sí, igual
+                        // que al guardar: desde que el trigger cambia la versión esperan hasta el COMMIT, así que ahí solo va la auditoría.
+                        long? versionAntes = plantillaXml == null ? LeerVersionHuellas(conn, transaccion) : null;
                         TrasLeerHuellaActual?.Invoke();
 
                         using (SqlCommand cmd = new SqlCommand("UPDATE dbo.Miembros SET huella = @huella WHERE id = @id;", conn, transaccion))
                         {
                             cmd.Parameters.Add("@id", SqlDbType.BigInt).Value = idMiembro;
-                            cmd.Parameters.Add("@huella", SqlDbType.NVarChar, -1).Value = plantillaXml;
+                            cmd.Parameters.Add("@huella", SqlDbType.NVarChar, -1).Value = (object)plantillaXml ?? DBNull.Value;
                             cmd.ExecuteNonQuery();
                         }
 
-                        Miembro_Conexion.ExigirVersionHuellas(conn, transaccion, versionComparada);
+                        if (versionComparada.HasValue)
+                        {
+                            Miembro_Conexion.ExigirVersionHuellas(conn, transaccion, versionComparada.Value);
+                        }
+                        else
+                        {
+                            long? versionDespues = LeerVersionHuellas(conn, transaccion);
+                            if (!versionDespues.HasValue || versionDespues == versionAntes)
+                            {
+                                throw new EsquemaIncompletoException(
+                                    "011_version_huellas.sql",
+                                    "No se quitó la huella: la migración 011_version_huellas.sql falta o está incompleta y los demás puestos podrían seguir admitiéndola. Vuelve a aplicarla.");
+                            }
+                        }
 
                         EventoAuditoria evento = Auditoria.ConstruirEvento(
                             CategoriaAuditoria.Socio,
-                            reemplaza ? OperacionAuditoria.SocioReemplazarHuella : OperacionAuditoria.SocioRegistrarHuella,
+                            plantillaXml == null
+                                ? OperacionAuditoria.SocioQuitarHuella
+                                : tenia ? OperacionAuditoria.SocioReemplazarHuella : OperacionAuditoria.SocioRegistrarHuella,
                             entidad: "Miembro",
                             entidadId: idMiembro,
                             motivo: null,
@@ -163,7 +206,7 @@ namespace Gym_System.Core
                         Autorizacion.ConfirmarConSesionContinuaVigente(
                             operador,
                             generacionSesion,
-                            permiso,
+                            Permiso,
                             () => transaccion.Commit(),
                             revertirSeguro);
                     }
@@ -176,10 +219,21 @@ namespace Gym_System.Core
             }
 
             NotificadorCambioMiembro.Notificar();
-            return reemplaza;
+            return tenia;
         }
 
-        // UPDLOCK al guardar: dos puestos no pueden dar por buena a la vez la misma huella anterior.
+        // null si falta la tabla o su fila.
+        private static long? LeerVersionHuellas(SqlConnection conn, SqlTransaction transaccion)
+        {
+            const string query = "IF OBJECT_ID(N'dbo.VersionHuellas', N'U') IS NOT NULL SELECT Version FROM dbo.VersionHuellas WITH (UPDLOCK, ROWLOCK) WHERE id = 1;";
+            using (SqlCommand cmd = new SqlCommand(query, conn, transaccion))
+            {
+                object valor = cmd.ExecuteScalar();
+                return valor == null || valor == DBNull.Value ? (long?)null : Convert.ToInt64(valor);
+            }
+        }
+
+        // UPDLOCK al escribir: dos puestos no pueden dar por buena a la vez la misma huella anterior.
         private static string LeerMarca(SqlConnection conn, SqlTransaction transaccion, long idMiembro)
         {
             string query = @"

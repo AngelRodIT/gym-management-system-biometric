@@ -112,6 +112,11 @@ public sealed class PruebaFicha : MarshalByRefObject
     private const BindingFlags Todo = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
     private static readonly List<string> Dialogos = new List<string>();
     private static readonly List<string> Resultados = new List<string>();
+    // El vigía responde No a toda pregunta, salvo mientras una prueba confirma a propósito.
+    private static volatile bool _responderSi;
+    // Lo que ocurre en el hilo de interfaz con la siguiente pregunta abierta, antes de responderla.
+    private static volatile Action _conPreguntaAbierta;
+    private static Dispatcher _interfaz;
     private static string _salida;
     private static string _cs;
 
@@ -137,6 +142,7 @@ public sealed class PruebaFicha : MarshalByRefObject
         _cs = cs;
         Anotar("Inicio");
         Thread interfaz = Thread.CurrentThread;
+        _interfaz = Dispatcher.CurrentDispatcher;
         new Thread(VigilarDialogos) { IsBackground = true }.Start();
         new Thread(() => ReportarBloqueo(interfaz)) { IsBackground = true }.Start();
         try
@@ -292,7 +298,134 @@ public sealed class PruebaFicha : MarshalByRefObject
                 "diálogos: " + string.Join(" / ", Dialogos));
         }
 
+        ProbarQuitarHuellaInterrumpida(vista, tabla, ficha);
+        ProbarQuitarHuella(vista, tabla, ficha, huella);
         RecorrerVistas(ventana);
+    }
+
+    // «Sí» solo vale en la ficha y la sesión en que se preguntó; un error de SQL no quita nada (#11).
+    private static void ProbarQuitarHuellaInterrumpida(MiembrosView vista, DataGrid tabla, Border ficha)
+    {
+        const string nombre = "Nicolás Martínez";
+        Button quitar = Campo<Button>(vista, "btnQuitarHuellaFicha");
+        Func<Action, string[]> pulsarSi = entretanto =>
+        {
+            tabla.SelectedItem = Fila(tabla, nombre);
+            Bombear();
+            int previos;
+            lock (Dialogos) previos = Dialogos.Count;
+            _conPreguntaAbierta = entretanto;
+            _responderSi = true;
+            try { Pulsar(quitar); }
+            finally { _responderSi = false; }
+            Bombear();
+            bool ocurrio = _conPreguntaAbierta == null;
+            _conPreguntaAbierta = null;
+            lock (Dialogos)
+            {
+                string[] nuevos = Dialogos.Skip(previos).ToArray();
+                Dialogos.RemoveRange(previos, nuevos.Length);
+                return ocurrio ? nuevos : new[] { "no apareció la pregunta" };
+            }
+        };
+        string huellas = Resto(string.Empty);
+        long auditados = Escalar("SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'SOCIO_QUITAR_HUELLA';");
+        Func<bool> intactas = () => Resto(string.Empty) == huellas && Escalar("SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'SOCIO_QUITAR_HUELLA';") == auditados;
+        Func<string[], bool> rechazo = d => d.Length == 2 && d[0].Contains("¿Quitar la huella de " + nombre) && d[1].Contains("la sesión o la ficha cambió");
+        Action cerrar = () => Pulsar(Campo<Button>(vista, "btnCerrarFicha"));
+
+        string[] avisos = pulsarSi(cerrar);
+        Comprobar("Si la ficha se cierra con la pregunta abierta, «Sí» no quita la huella", rechazo(avisos) && !ficha.IsVisible && intactas(), "diálogos: " + string.Join(" / ", avisos));
+
+        avisos = pulsarSi(() => tabla.SelectedItem = Fila(tabla, "Sofía Ramírez"));
+        Comprobar("Si la ficha cambia de socio con la pregunta abierta, «Sí» no quita la huella de ninguno",
+            rechazo(avisos) && Nombre(ficha.DataContext) == "Sofía Ramírez" && intactas(), "diálogos: " + string.Join(" / ", avisos));
+
+        avisos = pulsarSi(() => { cerrar(); tabla.SelectedItem = Fila(tabla, nombre); });
+        Comprobar("Cerrar y volver a abrir la misma ficha también exige preguntar otra vez", rechazo(avisos) && Nombre(ficha.DataContext) == nombre && intactas(), "diálogos: " + string.Join(" / ", avisos));
+
+        bool mismoOperador = false;
+        avisos = pulsarSi(() =>
+        {
+            long antes = SesionOperador.Actual.Id;
+            SesionOperador.Cerrar();
+            Entrar("admin.ficha", _claveAdmin);
+            mismoOperador = SesionOperador.Actual.Id == antes;
+        });
+        Comprobar("Si la sesión se cierra y entra el mismo operador con la pregunta abierta, «Sí» no quita la huella",
+            rechazo(avisos) && mismoOperador && intactas(), "mismo operador=" + mismoOperador + ", diálogos: " + string.Join(" / ", avisos));
+
+        Escalar("ALTER TABLE dbo.AuditoriaOperaciones WITH NOCHECK ADD CONSTRAINT CK_PruebaQuitar CHECK (operacion <> N'SOCIO_QUITAR_HUELLA'); SELECT CAST(1 AS BIGINT);");
+        try
+        {
+            // Segunda pulsación con la pregunta abierta: no abre otra. Después, SQL rechaza el retiro.
+            avisos = pulsarSi(() => Pulsar(quitar));
+        }
+        finally
+        {
+            Escalar("ALTER TABLE dbo.AuditoriaOperaciones DROP CONSTRAINT CK_PruebaQuitar; SELECT CAST(1 AS BIGINT);");
+        }
+        Comprobar("Pulsar dos veces pregunta una sola vez, y un error de SQL se avisa, conserva la huella y deja repetir",
+            avisos.Length == 2 && avisos[0].Contains("¿Quitar la huella de") && avisos[1].Contains("No se pudo confirmar si la huella se quitó") && intactas() && quitar.IsVisible && quitar.IsEnabled,
+            "diálogos: " + string.Join(" / ", avisos));
+    }
+
+    // Quitar solo la huella (#11): desde la ficha, y desde otro puesto con la caché de este ya cargada.
+    private static void ProbarQuitarHuella(MiembrosView vista, DataGrid tabla, Border ficha, Button huella)
+    {
+        const string nombre = "Nicolás Martínez";
+        long id = Escalar("SELECT id FROM dbo.Miembros WHERE nombre = N'" + nombre + "';");
+        Button quitar = Campo<Button>(vista, "btnQuitarHuellaFicha");
+        TextBlock estado = Campo<TextBlock>(vista, "FichaHuella");
+        int previos;
+        lock (Dialogos) previos = Dialogos.Count;
+
+        tabla.SelectedItem = Fila(tabla, "Irene Valdés");
+        Bombear();
+        tabla.SelectedItem = Fila(tabla, nombre);
+        Bombear();
+        TextBlock entero = new TextBlock { Text = estado.Text, FontSize = estado.FontSize, FontFamily = estado.FontFamily, FontWeight = estado.FontWeight };
+        entero.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+        Comprobar("Con huella, la ficha ofrece «Quitar» con nombre accesible, sin recortar el estado ni el botón «Reemplazar»",
+            quitar.IsVisible && System.Windows.Automation.AutomationProperties.GetName(quitar) == "Quitar huella" && huella.IsVisible && estado.Text == "Registrada" && estado.ActualWidth >= entero.DesiredSize.Width - 1,
+            "estado " + N(estado.ActualWidth) + " de " + N(entero.DesiredSize.Width));
+
+        Pulsar(quitar);
+        Bombear();
+        bool conservada = HuellaDe(nombre) == "HUELLA_NICOLAS";
+        _responderSi = true;
+        try { Pulsar(quitar); }
+        finally { _responderSi = false; }
+        Bombear();
+        string[] avisos;
+        lock (Dialogos) avisos = Dialogos.Skip(previos).ToArray();
+        Comprobar("Quitar la huella pide confirmación (No la conserva) y deja al socio con su ficha abierta y sin huella",
+            conservada && HuellaDe(nombre) == null && Escalar("SELECT COUNT_BIG(*) FROM dbo.Miembros WHERE id = " + id + ";") == 1
+                && avisos.Length == 3 && avisos[0].Contains("¿Quitar la huella de " + nombre) && avisos[0].Contains("Se conservan el socio, sus pagos") && avisos[2].Contains("Se quitó la huella")
+                && ficha.IsVisible && Nombre(ficha.DataContext) == nombre && !quitar.IsVisible && Equals(huella.Content, "Registrar") && Lectura("HUELLA_NICOLAS") == null
+                && Escalar("SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'SOCIO_QUITAR_HUELLA' AND entidadId = " + id + ";") == 1,
+            "conservada con No=" + conservada + ", huella=" + HuellaDe(nombre) + ", diálogos: " + string.Join(" / ", avisos));
+        CapturarElemento(ficha, "ficha-huella-quitada");
+
+        // Se registra otra y la quita «otro puesto»: sin el aviso local, aquí solo dbo.VersionHuellas puede descartar la copia en memoria.
+        HuellaMiembro_conexion huellas = new HuellaMiembro_conexion();
+        huellas.Guardar(id, "HUELLA_NICOLAS_2", null, Escalar("SELECT Version FROM dbo.VersionHuellas;"));
+        bool antes = Lectura("HUELLA_NICOLAS_2") == id;
+        long version = BiometricCache.Version;
+        Action aviso = NotificadorCambioMiembro.OnMiembroModificado;
+        NotificadorCambioMiembro.OnMiembroModificado = null;
+        try { huellas.Quitar(id, huellas.ObtenerMarca(id)); }
+        finally { NotificadorCambioMiembro.OnMiembroModificado = aviso; }
+        bool cargada = BiometricCache.EstaCargada && BiometricCache.Version == version;
+        long? retirada = Lectura("HUELLA_NICOLAS_2");
+        Comprobar("Una huella quitada en otro puesto deja de admitirse en la siguiente lectura, aunque este la tuviera en memoria",
+            antes && cargada && retirada == null, "antes=" + antes + ", caché cargada=" + cargada + ", retirada=" + retirada);
+
+        // Las vistas que siguen esperan los datos y los diálogos de antes.
+        huellas.Guardar(id, "HUELLA_NICOLAS", null, Escalar("SELECT Version FROM dbo.VersionHuellas;"));
+        typeof(MiembrosView).GetMethod("CargarMiembros", Todo).Invoke(vista, null);
+        Bombear();
+        lock (Dialogos) Dialogos.RemoveRange(previos, Dialogos.Count - previos);
     }
 
     // Miembros abre en «Activos»; quien busca a un vencido debe enterarse de que existe.
@@ -1719,7 +1852,7 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Uno', DATEAD
         }
     }
 
-    // Un MessageBox bloquearía la prueba para siempre: se anota su texto y se responde No (o Aceptar si no hay No).
+    // Un MessageBox bloquearía la prueba para siempre: se anota su texto y se responde No (Sí con _responderSi; Aceptar si no hay No).
     private static void VigilarDialogos()
     {
         while (true)
@@ -1743,7 +1876,19 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Uno', DATEAD
                 }
                 lock (Dialogos) Dialogos.Add(titulo + ": " + texto);
                 Anotar("Diálogo: " + titulo + ": " + texto);
-                PostMessage(h, 0x0111, GetDlgItem(h, 7) != IntPtr.Zero ? (IntPtr)7 : (GetDlgItem(h, 1) != IntPtr.Zero ? (IntPtr)1 : (IntPtr)2), IntPtr.Zero);
+                Action entretanto = _conPreguntaAbierta;
+                if (entretanto != null && GetDlgItem(h, 7) != IntPtr.Zero)
+                {
+                    _conPreguntaAbierta = null;
+                    // Con límite: si la acción abre otro diálogo, no termina hasta que este hilo lo responda.
+                    DispatcherOperation accion = _interfaz.BeginInvoke(new Action(() =>
+                    {
+                        try { entretanto(); }
+                        catch (Exception ex) { Anotar("Falló la acción con la pregunta abierta: " + ex.GetBaseException().Message); }
+                    }));
+                    if (accion.Wait(TimeSpan.FromSeconds(10)) != DispatcherOperationStatus.Completed) Anotar("La acción con la pregunta abierta sigue en curso a los 10 s");
+                }
+                PostMessage(h, 0x0111, GetDlgItem(h, 7) != IntPtr.Zero ? (IntPtr)(_responderSi ? 6 : 7) : (GetDlgItem(h, 1) != IntPtr.Zero ? (IntPtr)1 : (IntPtr)2), IntPtr.Zero);
                 Thread.Sleep(300);
                 return true;
             }, IntPtr.Zero);
