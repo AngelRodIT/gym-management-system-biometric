@@ -648,13 +648,15 @@ PRINT N'GYM_BASE=' + ISNULL(@@SERVERNAME, N'') + N'|' + @estado + N'|' + ISNULL(
     if ($Access -eq "MULTI_USER") { $op["accesoRestringido"] = $false; $op["cerradaAlMigrar"] = $false; Save-JsonFile -Path $StatePath -Object $State }
 }
 
-function Get-DatabaseStateAdvice([string]$Status) {
+function Get-DatabaseStateAdvice($Op, [string]$Status) {
     # Siguiente paso con la base sin ONLINE. Su identidad no se puede leer, así que el comando solo la pone en línea: abrirla le toca a
     # -RecoverOnly, que antes comprueba que es la de la operación (#111).
     $retry = if ($SkipDatabase) { "Install-Gym.ps1 -RecoverOnly -SkipDatabase" } else { "Install-Gym.ps1 -RecoverOnly" }
     $db = $script:DatabaseName
     if ($Status -eq "") {
-        $gone = if ($SkipDatabase) { " Solo si de verdad ya no existe, repita Install-Gym.ps1 -RecoverOnly sin -SkipDatabase: vuelve al respaldo de la operación o, si la base la creó ella, la da por eliminada." } else { "" }
+        # Una reversión que no llegó a su RESTORE no restaura nada al recuperarse: solo se cierra al reabrir la base registrada.
+        $gone = if ($SkipDatabase -and -not (Test-OperationTouchedSql $Op)) { " Solo si de verdad ya no existe, restaure a mano con ese nombre '$($Op.respaldoRecuperacion.archivo)' y repita después ese comando: esta operación no llegó a restaurar la base, y -RecoverOnly sin -SkipDatabase tampoco la recupera." }
+            elseif ($SkipDatabase) { " Solo si de verdad ya no existe, repita Install-Gym.ps1 -RecoverOnly sin -SkipDatabase: vuelve al respaldo de la operación o, si la base la creó ella, la da por eliminada." } else { "" }
         return " No se encuentra la base [$db] en '$ServerInstance' y no se da por reabierta: pudieron renombrarla, separarla o eliminarla. Localícela, devuélvale su nombre y repita $retry.$gone"
     }
     if ($Status -ne "OFFLINE") { return " La base [$db] está en estado '$Status' y no se da por reabierta: cuando esté ONLINE, repita $retry." }
@@ -675,7 +677,7 @@ function Open-DatabaseAfterStop($State, [string]$StatePath) {
         if ($why -match 'Otro puesto est') { return " La base puede seguir cerrada a la aplicación hasta que termine el otro puesto; repita entonces Install-Gym.ps1 -RecoverOnly." }
         # Si no consta que sea la base de la operación, no se da ningún comando que la modifique.
         if ($why -match 'No se cambi. el acceso') { return " $why." }
-        if ($why -match "^la base \[.*\] está en estado '(\w*)'$") { return (Get-DatabaseStateAdvice -Status $Matches[1]) }
+        if ($why -match "^la base \[.*\] está en estado '(\w*)'$") { return (Get-DatabaseStateAdvice -Op $op -Status $Matches[1]) }
         return " ATENCIÓN: la base pudo quedar cerrada a la aplicación (RESTRICTED_USER) y no se pudo reabrir ($why). Compruebe que es la base de esta operación y ábrala con: sqlcmd -S `"$ServerInstance`" -E -b -Q `"ALTER DATABASE [$($script:DatabaseName)] SET MULTI_USER WITH ROLLBACK IMMEDIATE;`""
     }
 }
@@ -687,7 +689,7 @@ function Assert-OperationDatabaseReady($State, [string]$StatePath) {
     $info = Get-GymSqlInstanceInfo -ServerInstance $ServerInstance -Database $db
     $why = Get-OperationTargetMismatch -State $State -Info $info
     if (-not [string]::IsNullOrWhiteSpace($why)) { $why = " En '$ServerInstance', $why. Compruebe la base y repita Install-Gym.ps1 -RecoverOnly." }
-    elseif ($info.DatabaseStatus -ne "ONLINE") { $why = Get-DatabaseStateAdvice -Status $info.DatabaseStatus }
+    elseif ($info.DatabaseStatus -ne "ONLINE") { $why = Get-DatabaseStateAdvice -Op $op -Status $info.DatabaseStatus }
     elseif ($info.UserAccess -ne "MULTI_USER") {
         $why = if ([bool]$op.accesoRestringido -or [bool]$op.restauracionIniciada) { Open-DatabaseAfterStop -State $State -StatePath $StatePath }
             else { " La base [$db] está en $($info.UserAccess) y no la cerró esta operación: puede estar usándola otro puesto o alguien en mantenimiento. Cuando termine y vuelva a MULTI_USER, repita Install-Gym.ps1 -RecoverOnly." }

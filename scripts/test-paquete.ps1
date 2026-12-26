@@ -1281,7 +1281,7 @@ SELECT FolioComprobante FROM dbo.Pagos WHERE id = SCOPE_IDENTITY();
 
             # #111: el acceso de una base solo cambia si la instancia y la base son las de la operación, y no se da por reabierta si no lo está
             $fn111 = @($astInstalador.FindAll({ param($n) ($n -is [System.Management.Automation.Language.FunctionDefinitionAst]) -and
-                ($n.Name -in @("Get-OperationTargetMismatch", "Get-OperationFamilyGuid", "Set-DatabaseAccess", "Get-DatabaseStateAdvice", "Open-DatabaseAfterStop", "Assert-OperationDatabaseReady", "Get-RollbackScope", "Get-InstallRootLockKey")) }, $true) | ForEach-Object { $_.Extent.Text })
+                ($n.Name -in @("Get-OperationTargetMismatch", "Get-OperationFamilyGuid", "Set-DatabaseAccess", "Get-DatabaseStateAdvice", "Open-DatabaseAfterStop", "Assert-OperationDatabaseReady", "Get-RollbackScope", "Get-InstallRootLockKey", "Test-OperationTouchedSql", "Get-OperationSqlPhase")) }, $true) | ForEach-Object { $_.Extent.Text })
             $bloqueo111 = Enter-GymMigrationLock -ServerInstance $testInstance -Database $curDb
             try {
                 $base111 = "param(`$Inst, `$Db, `$Lock)`n`$script:ServerInstance = `$Inst; `$script:DatabaseName = `$Db; `$script:MigrationLock = `$Lock`nfunction Enter-MigrationLock { }`nfunction Save-JsonFile { }`n" + ($fn111 -join "`n") +
@@ -1315,6 +1315,16 @@ SELECT FolioComprobante FROM dbo.Pagos WHERE id = SCOPE_IDENTITY();
                 $e = & $estado111 $info111.ServerName $info111.FamilyGuid
                 $casos111["reabrir una base que no se encuentra: conserva la marca y dice el siguiente paso"] = ((& $ausente111 $abrir111 $e) -match 'No se encuentra la base.*no se da por reabierta.*repita Install-Gym\.ps1 -RecoverOnly') -and $e.operacionEnCurso.accesoRestringido
                 $casos111["completar con una base que no se encuentra: se conserva"] = ((& $ausente111 { param($Estado) try { Assert-OperationDatabaseReady -State $Estado -StatePath "sin-archivo"; "" } catch { $_.Exception.Message } } (& $estado111 $info111.ServerName $info111.FamilyGuid)) -match 'no se da por completada.*No se encuentra la base')
+                # Qué hacer si de verdad ya no existe: solo una operación que llegó a tocar la base vuelve a su respaldo con -RecoverOnly
+                $conservada111 = New-Module -ArgumentList $testInstance, "${curDb}_ausente", $bloqueo111 -ScriptBlock ([scriptblock]::Create($base111 + "`n`$script:SkipDatabase = `$true"))
+                $e = & $estado111 $info111.ServerName $info111.FamilyGuid
+                $e.operacionEnCurso += @{ marcaBase = "m"; fase = "compensacion_incompleta" }
+                $e.operacionEnCurso.tipo = "reversion"
+                $e.operacionEnCurso.respaldoRecuperacion = @{ archivo = "C:\Respaldos\seguridad.bak"; familyGuid = $info111.FamilyGuid }
+                $aviso = & $conservada111 $abrir111 $e
+                $casos111["reversión sin RESTORE y base inexistente: pide restaurarla a mano y no promete volver al respaldo"] = ($aviso -match "restaure a mano con ese nombre 'C:\\Respaldos\\seguridad\.bak'") -and ($aviso -notmatch 'vuelve al respaldo')
+                $e.operacionEnCurso.restauracionIniciada = $true
+                $casos111["reversión con el RESTORE iniciado y base inexistente: remite a -RecoverOnly"] = ((& $conservada111 $abrir111 $e) -match 'sin -SkipDatabase: vuelve al respaldo')
 
                 # La base se sustituye justo después de comprobarla en otra conexión (esa consulta miente): decide el lote que hace el ALTER
                 $e = & $estado111 $info111.ServerName ([Guid]::NewGuid().ToString("D")) $false
