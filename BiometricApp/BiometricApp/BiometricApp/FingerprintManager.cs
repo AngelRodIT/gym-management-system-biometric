@@ -136,6 +136,11 @@ namespace BiometricApp
         private const int EsperaReintentoMs = 1000;
         private const int EsperaSdkMs = 5000; // Para cerrar y para abrir el lector
         private const int MargenCierreMs = 150;
+        // Los reintentos de la recepción se espacian hasta 30 s: un minuto basta para saber si reconectar lo resolvió. Una llamada que nunca
+        // vuelve del SDK no se puede cancelar, y abrir otra vez con ella dentro no es seguro: solo queda reiniciar.
+        private const string QueHacer = " Si no responde, desconéctelo y vuelva a conectarlo; si en un minuto sigue igual, cierre la aplicación y vuelva a abrirla.";
+        /// <summary>El alta sigue pendiente de una apertura que superó el plazo (ver <see cref="EsperarApertura"/>).</summary>
+        internal const string AperturaLenta = "El lector está tardando en abrirse; la captura empezará sola cuando responda." + QueHacer;
         public const int CAPTURAS_REQUERIDAS = 4;
 
         public bool IsOpen => _isOpen;
@@ -182,7 +187,7 @@ namespace BiometricApp
 
         #region EVENTOS
 
-        /// <summary>Progreso de enrolamiento: cuántas capturas van (1–4).</summary>
+        /// <summary>Progreso de enrolamiento: cuántas capturas van (1–4), o 0 si el lector tardó en abrirse y ya se puede poner el dedo.</summary>
         public event EventHandler<int> EnrolamientoProgreso;
 
         /// <summary>Enrolamiento completado con éxito. Contiene la plantilla FMD final.</summary>
@@ -269,7 +274,7 @@ namespace BiometricApp
                 apertura = _aperturaNativa;
             }
 
-            return apertura.Wait(EsperaSdkMs) ? apertura.Result : "El lector no terminó de abrirse. Desconéctelo y vuelva a conectarlo.";
+            return apertura.Wait(EsperaSdkMs) ? apertura.Result : "El lector no terminó de abrirse." + QueHacer;
         }
 
         private bool Abriendo
@@ -277,7 +282,62 @@ namespace BiometricApp
             get { lock (_peticion) { return _aperturaNativa != null && !_aperturaNativa.IsCompleted; } }
         }
 
-        // Si termina cuando ya nadie espera, el lector queda abierto y detenido: la recepción lo retoma (VigilanteLector) y el alta, al repetir.
+        /// <summary>
+        /// La apertura que pidió un alta superó el plazo. Si sigue dentro del SDK (o acaba de terminar bien), el alta queda pendiente y empieza
+        /// a capturar sola al abrirse el lector, siempre que ese turno siga siendo el vigente. Devuelve false si no hay nada que esperar.
+        /// </summary>
+        internal bool EsperarApertura(int turno)
+        {
+            Task<string> apertura;
+            lock (_peticion)
+            {
+                apertura = _aperturaNativa;
+                if (_cerrado || apertura == null || (apertura.IsCompleted && !_isOpen)) return false;
+                lock (_enrollFmds)
+                {
+                    if (turno != _turno) return false;
+                    _modoActual = Modo.Enrolamiento;
+                }
+            }
+
+            ContinuarAlAbrir(apertura, turno);
+            return true;
+        }
+
+        private void ContinuarAlAbrir(Task<string> apertura, int turno)
+        {
+            apertura.ContinueWith(a =>
+            {
+                lock (_enrollFmds)
+                {
+                    // Se canceló, se repitió o el lector pasó a otra ventana o a la recepción.
+                    if (turno != _turno || _modoActual != Modo.Enrolamiento) return;
+
+                    if (a.Result == null) EnrolamientoProgreso?.Invoke(this, 0);
+                    else
+                    {
+                        _modoActual = Modo.Ninguno;
+                        Emitir(AvisoLector, a.Result, turno, Stopwatch.GetTimestamp());
+                    }
+                }
+
+                if (a.Result == null) IniciarCaptura(turno);
+            });
+        }
+
+        /// <summary>
+        /// La recepción no pudo reabrir el lector. Si es porque el SDK sigue sin responder, muestra qué hacer; no invalida ninguna decisión,
+        /// porque nadie ha tocado el lector.
+        /// </summary>
+        internal void AvisarSiAtascado(string motivo, int turno)
+        {
+            bool atascado;
+            lock (_peticion) { atascado = !_cerrado && !_isOpen && (Abriendo || (_cierre != null && !_cierre.IsCompleted)); }
+            if (atascado && SigueEnRecepcion(turno)) Emitir(AvisoLector, motivo, turno, Stopwatch.GetTimestamp());
+        }
+
+        // Si termina cuando ya nadie espera, el lector queda abierto y detenido: la recepción lo retoma (VigilanteLector) y el alta que siga
+        // pendiente empieza a capturar (ContinuarAlAbrir).
         private string AbrirDispositivo()
         {
             Reader reader = null;
@@ -373,7 +433,7 @@ namespace BiometricApp
         {
             Task cierre;
             lock (_peticion) { cierre = _cierre; }
-            return cierre == null || cierre.Wait(EsperaSdkMs) ? null : "El lector no terminó de cerrarse. Desconéctelo y vuelva a conectarlo.";
+            return cierre == null || cierre.Wait(EsperaSdkMs) ? null : "El lector no terminó de cerrarse." + QueHacer;
         }
 
         // El lector dejó de responder o se desconectó. No hace nada si esa apertura ya no es la vigente.
@@ -574,8 +634,11 @@ namespace BiometricApp
                 return;
             }
 
-            // Deja de darse por abierto: la recepción lo reintenta (VigilanteLector) y el alta, al repetir la captura.
+            // Deja de darse por abierto: la recepción lo reintenta (VigilanteLector) y el alta, al repetir la captura. Si el SDK aún lo está
+            // abriendo, el alta sigue pendiente y continúa sola.
             bool abierto;
+            int turno = 0;
+            Task<string> pendiente = null;
             lock (_peticion)
             {
                 if (_cerrado) return;
@@ -584,12 +647,24 @@ namespace BiometricApp
                 if (!abierto)
                 {
                     _isOpen = false;
-                    lock (_enrollFmds) { _modoActual = Modo.Ninguno; }
+                    lock (_enrollFmds)
+                    {
+                        turno = _turno;
+                        if (_modoActual == Modo.Enrolamiento && Abriendo) pendiente = _aperturaNativa;
+                        else _modoActual = Modo.Ninguno;
+                    }
                 }
             }
 
-            if (abierto) IniciarCaptura();
-            else NotificarFallo(error, anterior.Turno, anterior.Modo, false, anterior.Instante);
+            if (abierto)
+            {
+                IniciarCaptura();
+                return;
+            }
+
+            NotificarFallo(pendiente != null ? AperturaLenta : error, anterior.Turno, anterior.Modo, false, anterior.Instante);
+            // Después del aviso, para que no tape el de que ya se puede poner el dedo.
+            if (pendiente != null) ContinuarAlAbrir(pendiente, turno);
         }
 
         /// <summary>

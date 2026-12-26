@@ -54,8 +54,9 @@ namespace BiometricApp
                     {
                         if (IsDisposed || turno != lector.Turno) return;
 
-                        // El motivo solo se muestra en esta ventana: la recepción no ha leído nada.
-                        if (apertura.Result != null) MostrarErrorLector(apertura.Result);
+                        // El motivo solo se muestra en esta ventana: la recepción no ha leído nada. Si aún se está abriendo, el alta sigue
+                        // pendiente y empieza sola (OnProgreso con 0).
+                        if (apertura.Result != null) MostrarErrorLector(lector.EsperarApertura(turno) ? FingerprintManager.AperturaLenta : apertura.Result);
                         else PedirPrimeraLectura(lector, turno);
                     }));
                 }
@@ -72,6 +73,11 @@ namespace BiometricApp
             // aquí; si aún se está procesando, el lector la descarta por ser de otro turno.
             if (!lector.IniciarEnrolamiento(turno)) return;
             TemplateHuellaFinal = null;
+            PedirDedo();
+        }
+
+        private void PedirDedo()
+        {
             ActualizarLabel($"Coloque su dedo (1/{FingerprintManager.CAPTURAS_REQUERIDAS})...", Color.FromArgb(70, 92, 46));
         }
 
@@ -124,6 +130,12 @@ namespace BiometricApp
 
         private void OnProgreso(object sender, int count)
         {
+            if (count == 0)
+            {
+                PedirDedo();
+                return;
+            }
+
             ActualizarLabel(
                 $"Huella {count}/{FingerprintManager.CAPTURAS_REQUERIDAS} capturada. " +
                 (count < FingerprintManager.CAPTURAS_REQUERIDAS ? "Continúe..." : "Procesando..."),
