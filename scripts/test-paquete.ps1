@@ -1376,7 +1376,7 @@ SELECT FolioComprobante FROM dbo.Pagos WHERE id = SCOPE_IDENTITY();
                 $casos111["código estable entre mostrarlo y usarlo"] = ((& $codigo111 -Raiz "c:\gimnasio\") -eq $codigos111[0])
             } finally { $bloqueo111.Dispose() }
             $fallos111 = @($casos111.Keys | Where-Object { -not $casos111[$_] })
-            Assert-Check "Acceso a la base y código de -ConfirmarPerdidaDatos atados a la operación (#111)" ($casos111.Count -eq 16 -and $fallos111.Count -eq 0) $(if ($fallos111.Count) { "fallan: " + ($fallos111 -join "; ") } else { "$($casos111.Count) casos" })
+            Assert-Check "Acceso a la base y código de -ConfirmarPerdidaDatos atados a la operación (#111)" ($casos111.Count -eq 23 -and $fallos111.Count -eq 0) $(if ($fallos111.Count) { "fallan: " + ($fallos111 -join "; ") } else { "$($casos111.Count) casos" })
 
             # #83 (2): corte de la conexión DURANTE un lote de la migración: ese lote se aborta y ni el siguiente GO ni la siguiente migración corren
             $raizCorte83 = Join-Path $workRoot "corte-en-lote"
