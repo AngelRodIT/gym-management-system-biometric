@@ -654,9 +654,15 @@ function Get-DatabaseStateAdvice($Op, [string]$Status) {
     $retry = if ($SkipDatabase) { "Install-Gym.ps1 -RecoverOnly -SkipDatabase" } else { "Install-Gym.ps1 -RecoverOnly" }
     $db = $script:DatabaseName
     if ($Status -eq "") {
-        # Una reversión que no llegó a su RESTORE no restaura nada al recuperarse: solo se cierra al reabrir la base registrada.
-        $gone = if ($SkipDatabase -and -not (Test-OperationTouchedSql $Op)) { " Solo si de verdad ya no existe, restaure a mano con ese nombre '$($Op.respaldoRecuperacion.archivo)' y repita después ese comando: esta operación no llegó a restaurar la base, y -RecoverOnly sin -SkipDatabase tampoco la recupera." }
-            elseif ($SkipDatabase) { " Solo si de verdad ya no existe, repita Install-Gym.ps1 -RecoverOnly sin -SkipDatabase: vuelve al respaldo de la operación o, si la base la creó ella, la da por eliminada." } else { "" }
+        # Ni -RecoverOnly restaura siempre el respaldo (puede completar hacia delante, o no haber llegado a tocar la base), ni ese respaldo
+        # vale para las dos versiones. Solo es seguro que cierra al deshacer una base creada por la operación: no hay nada que restaurar.
+        $gone = ""
+        if ($SkipDatabase -and ([string]$Op.fase -in @("compensando", "compensacion_incompleta")) -and (Test-OperationTouchedSql $Op) -and $null -eq $Op.respaldoRecuperacion -and [bool]$Op.baseNueva) {
+            $gone = " Solo si de verdad ya no existe, repita Install-Gym.ps1 -RecoverOnly sin -SkipDatabase: la creó esta operación y la da por eliminada."
+        } elseif ($SkipDatabase) {
+            $own = if ($null -ne $Op.respaldoRecuperacion) { " ('$($Op.respaldoRecuperacion.archivo)' guarda su estado anterior a esta operación)" } else { "" }
+            $gone = " Solo si de verdad ya no existe, restaure a mano, con ese nombre, un respaldo suyo que corresponda a la versión que haya ahora en 'app'$own y repita ese mismo comando."
+        }
         return " No se encuentra la base [$db] en '$ServerInstance' y no se da por reabierta: pudieron renombrarla, separarla o eliminarla. Localícela, devuélvale su nombre y repita $retry.$gone"
     }
     if ($Status -ne "OFFLINE") { return " La base [$db] está en estado '$Status' y no se da por reabierta: cuando esté ONLINE, repita $retry." }
