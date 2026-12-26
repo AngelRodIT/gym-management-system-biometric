@@ -1339,7 +1339,7 @@ SELECT FolioComprobante FROM dbo.Pagos WHERE id = SCOPE_IDENTITY();
                     $casos111["base inexistente $($caso[0]): solo promete lo que -RecoverOnly hace"] = ($aviso -match 'No se encuentra la base') -and
                         (($aviso -match 'no se da por completada') -eq $haciaDelante) -and ($aviso -notmatch 'vuelve al respaldo') -and
                         (($aviso -match 'sin -SkipDatabase: la creó esta operación y la da por eliminada') -eq $daPorEliminada) -and
-                        (($aviso -match 'restaure a mano, con ese nombre, un respaldo suyo.*y repita ese mismo comando') -ne $daPorEliminada) -and
+                        (($aviso -match 'restaure a mano, con ese nombre, un respaldo de esta misma base .*se rechaza.*y repita ese mismo comando') -ne $daPorEliminada) -and
                         (($aviso -match "'C:\\Respaldos\\operacion\.bak' guarda su estado anterior") -ne $caso[3])
                 }
 

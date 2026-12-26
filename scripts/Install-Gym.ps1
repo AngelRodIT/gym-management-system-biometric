@@ -661,7 +661,7 @@ function Get-DatabaseStateAdvice($Op, [string]$Status) {
             $gone = " Solo si de verdad ya no existe, repita Install-Gym.ps1 -RecoverOnly sin -SkipDatabase: la creó esta operación y la da por eliminada."
         } elseif ($SkipDatabase) {
             $own = if ($null -ne $Op.respaldoRecuperacion) { " ('$($Op.respaldoRecuperacion.archivo)' guarda su estado anterior a esta operación)" } else { "" }
-            $gone = " Solo si de verdad ya no existe, restaure a mano, con ese nombre, un respaldo suyo que corresponda a la versión que haya ahora en 'app'$own y repita ese mismo comando."
+            $gone = " Solo si de verdad ya no existe, restaure a mano, con ese nombre, un respaldo de esta misma base (no de una creada de nuevo, aunque se llame igual: se rechaza) que corresponda a la versión que haya ahora en 'app'$own y repita ese mismo comando."
         }
         return " No se encuentra la base [$db] en '$ServerInstance' y no se da por reabierta: pudieron renombrarla, separarla o eliminarla. Localícela, devuélvale su nombre y repita $retry.$gone"
     }
