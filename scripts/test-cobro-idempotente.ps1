@@ -978,10 +978,18 @@ namespace Gym_System.Tests
                         if (!pagoArchivo.Exitoso || !miembrosRuntime.EliminarUsuario(idSocioArchivo))
                             throw new Exception("No se pudo preparar el pago huérfano de la prueba de archivo.");
 
+                        // La auditoría del cobro lleva la hora del servidor, no el reloj fijo de esta prueba.
+                        string trimestrePago;
+                        using (SqlConnection conn = new SqlConnection(adminConnectionString))
+                        {
+                            conn.Open();
+                            trimestrePago = Convert.ToString(EjecutarEscalarObj(conn, "SELECT trimestre FROM dbo.AuditoriaOperaciones WHERE operacion = N'COBRO_PLAN' AND entidadId = @Id;", new SqlParameter("@Id", pagoArchivo.IdPago)), CultureInfo.InvariantCulture);
+                        }
+
                         Auditoria.ConfigurarRepositorio(new Auditoria_conexion(runtimeConnectionString));
                         try
                         {
-                            if (Auditoria.ArchivarTrimestre("2026-Q3", relojUtc) <= 0)
+                            if (Auditoria.ArchivarTrimestre(trimestrePago, relojUtc) <= 0)
                                 throw new Exception("ArchivarTrimestre no archivó eventos.");
                         }
                         finally
@@ -1391,7 +1399,8 @@ namespace Gym_System.Tests
                             throw new Exception("No se pudo retirar Plan Mensual Base.");
 
                         // Cobro NUEVO sobre plan retirado debe rechazarse (false)
-                        bool cobroNuevoRetirado = miembrosRuntime.RegistrarPago(idSocioAnticipado, idPlanMensual, new DateTime(2026, 7, 6), 799.00m, CobroReferencia.GenerarNueva());
+                        bool cobroNuevoRetirado = miembrosRuntime.RegistrarPago(idSocioAnticipado, idPlanMensual, new DateTime(2026, 7, 6), 799.00m, CobroReferencia.GenerarNueva(),
+                            cobrosReconocidos: miembrosRuntime.ConsultarCobrosPrevios(idSocioAnticipado).Cobros.Select(c => c.Id).ToList());
                         if (cobroNuevoRetirado)
                             throw new Exception("Se permitió un cobro nuevo sobre un plan retirado.");
 

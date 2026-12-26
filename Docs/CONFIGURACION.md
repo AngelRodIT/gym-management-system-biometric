@@ -16,6 +16,12 @@ sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/013_co
 2. Al confirmar, el sistema hace un respaldo completo. **Si el respaldo falla, no se borra a nadie.**
 3. Borra a los marcados que sigan cumpliendo la regla y **no hayan cambiado desde antes del respaldo**. El resultado indica a cuántos se conservó y por qué.
 
+**Solo se hace una limpieza a la vez en la base.** Se reserva antes del respaldo: si otro puesto ya tiene una en curso, el segundo recibe enseguida el aviso «Otro puesto está haciendo una limpieza de socios», sin respaldar ni borrar. «Eliminar» en Miembros no espera a esa reserva y sigue disponible durante el respaldo.
+
+La reserva es un bloqueo de aplicación de SQL Server (`sp_getapplock`) en la misma conexión que borra. No necesita migración ni permisos nuevos y se libera al terminar, también si hay un error. Si el programa se cierra o se cae la conexión, SQL Server la libera y revierte el borrado que no se haya confirmado; tras un corte de luz o de red puede tardar alrededor de un minuto en detectarlo. Si se pierde antes de borrar, esa limpieza se cancela y no borra a nadie.
+
+Si la limpieza o «Eliminar» se interbloquea con otra operación, algo posible al limpiar a miles de socios, SQL Server cancela una de las dos. Si le toca a la limpieza o a «Eliminar», se revierte completa y avisa: «Hay otra operación en curso… Inténtalo de nuevo en un momento». No se reintenta sola.
+
 Al borrar se comprueba todo otra vez, con los socios y el plazo bloqueados:
 
 - **Renovó en otro puesto:** se conserva. Si hay un cobro en curso, la limpieza espera a que termine.
@@ -31,7 +37,7 @@ Al borrar se comprueba todo otra vez, con los socios y el plazo bloqueados:
 | Socio con pagos o excepciones de acceso antiguos sin nombre guardado | Aparece, pero no se puede marcar: esos registros quedarían sin titular |
 | Socio con un cobro iniciado y sin resolver | Aparece como «Cobro sin resolver» y no se puede marcar: si se borrara, ese cobro ya no podría completarse |
 
-Un cobro cuenta como **sin resolver** si se inició hace 30 días o menos y no terminó en pago ni en anulación. Se resuelve en la ventana de cobro del puesto que lo inició, con «Verificar estado del cobro» o «Anular cobro pendiente». Ese puesto solo lo recuerda mientras el programa sigue abierto, así que esos botones pueden no aparecer o estar deshabilitados; entonces hay que esperar. (Mientras se verifica un cobro también se deshabilitan: basta con que termine.) Pasados 30 días se considera abandonado y deja de impedir el borrado.
+Un cobro cuenta como **sin resolver** si se inició hace 30 días o menos y no terminó en pago ni en anulación. Se resuelve en la ventana de cobro del puesto que lo inició, con «Verificar estado del cobro» o «Anular cobro pendiente». Ese puesto solo lo recuerda mientras el programa sigue abierto, así que esos botones pueden no aparecer o estar deshabilitados; en ese caso, entre los 5 minutos y las 12 horas se puede anular desde cualquier puesto, porque al abrir el cobro del socio sale un aviso con el intento; después hay que esperar. (Mientras se verifica un cobro también se deshabilitan: basta con que termine.) Pasados 30 días se considera abandonado y deja de impedir el borrado.
 
 **«Eliminar» en Miembros** aplica las dos últimas filas de la tabla a cualquier socio, vencido o no: si tiene un cobro sin resolver o registros sin nombre guardado, no lo borra y explica el motivo. Lo comprueba con el socio bloqueado, así que si hay un cobro en curso espera a que termine. En el último paso del borrado, aquí o en la limpieza, las excepciones de acceso nuevas de cualquier socio esperan un momento. No hace un respaldo previo: eso es propio de la limpieza.
 
