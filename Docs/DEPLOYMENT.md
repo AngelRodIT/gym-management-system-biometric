@@ -257,10 +257,9 @@ El lector **DigitalPersona U.are.U 4500** es un sensor óptico USB de alta preci
 ### 6.2. Instalación de Drivers en el Sistema Operativo
 1. Desconecte el lector USB del equipo antes de iniciar la instalación de los controladores.
 2. Ejecute el instalador oficial del fabricante (`Setup.exe` provisto por HID Global).
-3. Instale el paquete **RTE x86** (32 bits), tanto en Windows de 64 bits (x64) como en Windows de 32 bits (x86):
+3. Instale el paquete que corresponda a **Windows**: `RTE\x64` en Windows de 64 bits, `RTE\x86` en Windows de 32 bits. El `x86` de la versión 3.2.0 rechaza instalarse en Windows de 64 bits, y el `x64` incluye las bibliotecas nativas de 64 y de 32 bits:
    - Aunque el proyecto compila en plataforma `AnyCPU`, MSBuild genera `Sistema_Gimnasio.exe` como **`AnyCPU-32BitPreferred`**, por lo que la aplicación siempre se ejecuta como proceso de **32 bits** (incluso en Windows x64) y carga las bibliotecas nativas de 32 bits (`SysWOW64` en Windows x64; `System32` en Windows x86). Consulte la sección 10.1 y la salida de `Install-Gym.ps1 -DiagnoseOnly` (`bitsProcesoAplicacion`).
-   - Solo sería necesario el RTE x64 si en el futuro se recompilara explícitamente el ejecutable como proceso de 64 bits (`x64` o `AnyCPU` con `Prefer32Bit=false`).
-4. Complete el asistente de instalación y reinicie el equipo si el instalador lo solicita.
+4. Complete el asistente de instalación y reinicie el equipo. El instalador puede reiniciarlo por su cuenta: cierre antes los demás programas.
 5. Conecte el lector DigitalPersona U.are.U 4500 en un puerto USB directo del equipo (evite concentradores o *hubs* USB pasivos sin alimentación).
 
 ### 6.3. Verificación en el Administrador de Dispositivos
@@ -282,7 +281,7 @@ El repositorio incluye en la carpeta `libs/` los ensamblados administrados de in
 Las DLLs de `libs/` son wrappers administrados en C#/.NET. Estas librerías delegan la interacción física y el procesamiento matemático a los módulos nativos C++ instalados en el sistema por el RTE oficial (`dpfpapi.dll`, `dpfpenrl.dll`, `dpfpver.dll` en `%WINDIR%\System32` o `%WINDIR%\SysWOW64`).
 
 > [!NOTE]
-> Los proyectos del repositorio compilan en plataforma **AnyCPU** con preferencia de 32 bits (**`AnyCPU-32BitPreferred`**), por lo que en Windows x64 el proceso se ejecuta a **32 bits** y los wrappers de `libs/` cargan las bibliotecas nativas x86 del **RTE DigitalPersona x86** (ubicadas en `%WINDIR%\SysWOW64` en Windows x64 o `%WINDIR%\System32` en Windows x86). Ver sección 10.1.
+> Los proyectos del repositorio compilan en plataforma **AnyCPU** con preferencia de 32 bits (**`AnyCPU-32BitPreferred`**), por lo que en Windows x64 el proceso se ejecuta a **32 bits** y los wrappers de `libs/` cargan las bibliotecas nativas x86 del **RTE DigitalPersona** (ubicadas en `%WINDIR%\SysWOW64` en Windows x64 o `%WINDIR%\System32` en Windows x86). Ver sección 10.1.
 
 ### 6.5. Validación del Lector desde la Aplicación
 1. **Detección Automática:** Al abrir la ventana de control de acceso ([SistemaAcceso.xaml.cs](../Sistema_Gimnasio/SistemaAcceso.xaml.cs)), el componente `FingerprintManager` inicializa la colección de lectores mediante `ReaderCollection.GetReaders()`.
@@ -380,7 +379,7 @@ El script deja en `artifacts/` estos dos archivos (la carpeta está en `.gitigno
 - `SistemaGimnasio-<...>.zip.sha256`, con el hash del paquete para comprobarlo al copiarlo al puesto.
 
 > [!IMPORTANT]
-> **Arquitectura real del build:** la cabecera PE del `Sistema_Gimnasio.exe` compilado en CI es **`AnyCPU-32BitPreferred`**: MSBuild compila con `/platform:anycpu32bitpreferred` porque el proyecto no fija `Prefer32Bit=false`. Por eso la aplicación se ejecuta como **proceso de 32 bits también en Windows x64** y necesita el **RTE DigitalPersona x86**, con las bibliotecas nativas en `SysWOW64` (ver secciones 6.2 y 6.4). El nombre del paquete y el diagnóstico (`bitsProcesoAplicacion`) lo confirman.
+> **Arquitectura real del build:** la cabecera PE del `Sistema_Gimnasio.exe` compilado en CI es **`AnyCPU-32BitPreferred`**: MSBuild compila con `/platform:anycpu32bitpreferred` porque el proyecto no fija `Prefer32Bit=false`. Por eso la aplicación se ejecuta como **proceso de 32 bits también en Windows x64** y necesita las bibliotecas nativas x86 en `SysWOW64`, que en Windows de 64 bits instala el **RTE DigitalPersona x64** (ver secciones 6.2 y 6.4). El nombre del paquete y el diagnóstico (`bitsProcesoAplicacion`) lo confirman.
 
 `Build-Package.ps1` rechaza cualquier `.exe.config` o plantilla `.psd1` que contenga credenciales (`Password`, `Pwd`, `User ID`, `Uid`) o secciones cifradas, de modo que el paquete nunca incluye secretos. Las cadenas se leen con el analizador XML (atributos con comillas simples o dobles y entidades) y se analizan con `DbConnectionStringBuilder`, el mismo analizador de SqlClient (valores entrecomillados con `;` dentro); un `.config` que no sea XML válido o una cadena no analizable se rechazan. El diagnóstico enmascara la contraseña con el mismo analizador, nunca con expresiones regulares.
 
@@ -420,6 +419,8 @@ Las plantillas **no admiten secretos**: el instalador y `Build-Package.ps1` rech
 En **modo red** (instancia SQL remota), `-BackupDirectory` **debe ser una ruta UNC compartida** (`\\servidor\recurso\...`) accesible en lectura y escritura tanto por la cuenta del servicio SQL Server como por el administrador que ejecuta `Install-Gym.ps1` en el puesto, con ACL NTFS y permisos de recurso compartido restringidos (indique `-BackupAllowedPrincipals` / `BackupAllowedPrincipals` con la cuenta autorizada del servicio SQL). El instalador rechaza rutas locales (p. ej. `D:\...`) en modo red y comprueba el directorio con una **sonda escrita por el propio servicio SQL Server**: `BACKUP DATABASE [model] TO DISK = '<directorio>\gym-shared-probe-<guid>.bak' WITH COPY_ONLY, CHECKSUM` (COPY_ONLY no altera la cadena de respaldos). El puesto debe ver ese archivo de nombre aleatorio; después lo borra y SQL Server deja de verlo. `BACKUP` y `RESTORE` acceden al disco con la **cuenta del servicio**, no con el login que conecta, por lo que la comprobación no depende de delegación Kerberos (no se usa `OPENROWSET(BULK)`, que lee con la identidad del login). Cada `.bak` se compara con el **SHA-256 completo** calculado por el puesto (frente al registrado) y SQL Server verifica su copia completa con `RESTORE VERIFYONLY ... WITH CHECKSUM` y `RESTORE HEADERONLY` (`BackupSetGUID` registrado).
 
 ### 10.4. Instalación nueva
+
+> **PC sin nada instalado:** `deploy/pc-nueva/INSTALAR.cmd` hace todo lo de esta sección y lo que necesita antes (SQL Server Express, `sqlcmd`, cuenta de recepción) y después (primer administrador y respaldo diario). Pasos para el usuario: [GUIA_INSTALACION.md](GUIA_INSTALACION.md). El kit se arma como en `.github/workflows/ensayo-pc-nueva.yml`, que lo ensaya en un Windows limpio.
 
 Ejecute desde una consola de administrador, con una cuenta que tenga permisos de instalación en SQL Server (sección 4.1):
 
@@ -581,7 +582,7 @@ Cualquier excepción no controlada cuenta como fallo. El resumen final informa d
 El runner de CI no sustituye al puesto del gimnasio. Para cerrar el criterio 1 del Issue #14 falta ensayar en el puesto real:
 
 - [ ] Instalar el paquete publicado por la CI en un **puesto Windows limpio** (sin Visual Studio ni SDK de desarrollo), con .NET Framework 4.8 y SQL Server Express.
-- [ ] Instalar el RTE DigitalPersona oficial de la bitness indicada por el diagnóstico y conectar el lector U.are.U 4500.
+- [ ] Instalar el RTE DigitalPersona oficial que corresponde a Windows (sección 6.2) y conectar el lector U.are.U 4500.
 - [ ] Ejecutar `Install-Gym.ps1` con `-VendorSdkPath` y `-AppSqlUser`, y archivar `estado\registro-puesto-*.json`.
 - [ ] Arrancar la aplicación con la **cuenta de operación** (sin privilegios de administrador) e iniciar sesión.
 - [ ] Enrolar una huella sintética de prueba y verificar el acceso (sección 8).

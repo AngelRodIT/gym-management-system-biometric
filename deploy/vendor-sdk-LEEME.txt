@@ -30,9 +30,9 @@ Como obtenerlos
 1. Descargue el U.are.U SDK / RTE para Windows desde el portal de HID Global
    o use el medio de instalacion entregado con el lector. Use solo canales
    autorizados, nunca copias de terceros.
-2. Instale el RTE de la arquitectura del proceso de la aplicacion (vea
-   manifest.json -> arquitectura): AnyCPU en Windows x64 = RTE x64;
-   x86 o AnyCPU-32BitPreferred = RTE x86.
+2. Instale el RTE de la arquitectura de Windows: RTE x64 en Windows de 64
+   bits (trae tambien las bibliotecas de 32 bits que usa la aplicacion);
+   RTE x86 solo en Windows de 32 bits.
 3. Localice la carpeta del SDK que contiene DPUruNet.dll (por ejemplo, la
    subcarpeta .NET de la instalacion del SDK) y ejecute la instalacion con:
      scripts\Install-Gym.ps1 ... -VendorSdkPath "<carpeta del SDK>"
