@@ -135,11 +135,20 @@ jobs:
           Exigir ($t -eq 'Recepcion|0|NO|NO') "recepción abre la base, no lee cuentas de operador y no puede cambiar el kit: $t"
           if ($fallos -gt 0) { exit 1 }
 
-      - name: Repetir la instalación (no debe cambiar nada)
+      - name: Repetir la instalación sin ODBC 17 (lo repone y no reinstala la aplicación)
         run: |
+          # El motor instala por su cuenta ODBC 17: se quita con sqlcmd para probar que el asistente lo pone desde el kit.
+          foreach ($programa in 'Microsoft Command Line Utilities*', 'Microsoft ODBC Driver 17*') {
+            Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' |
+              Where-Object { $_.PSObject.Properties['DisplayName'] -and $_.DisplayName -like $programa } |
+              ForEach-Object { Start-Process msiexec.exe -ArgumentList '/x', $_.PSChildName, '/qn', '/norestart' -Wait }
+          }
+          if (Test-Path 'HKLM:\SOFTWARE\ODBC\ODBCINST.INI\ODBC Driver 17 for SQL Server') { throw 'No se pudo quitar ODBC 17: el ensayo no prueba nada' }
           $antes = (Get-Item 'C:\Program Files\SistemaGimnasio\estado\instalacion.json').LastWriteTimeUtc
           & "$env:KIT\Preparar-PC.ps1" -Desatendido
           if ($LASTEXITCODE -ne 2) { throw "La repetición terminó con código $LASTEXITCODE" }
+          $registro = Get-ChildItem C:\ProgramData\GymInstalacion-*.log | Sort-Object LastWriteTime | Select-Object -Last 1 | Get-Content -Raw
+          if ($registro -notmatch '\[OK\] Controlador ODBC 17') { throw 'El asistente no instaló ODBC 17 desde el kit' }
           if ((Get-Item 'C:\Program Files\SistemaGimnasio\estado\instalacion.json').LastWriteTimeUtc -ne $antes) { throw 'La repetición reinstaló la aplicación' }
 
           # Con otra cuenta de recepción, la nueva también debe quedar con acceso.

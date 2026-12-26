@@ -104,15 +104,20 @@ function Proteger-Kit {
     if ($null -eq $unidad -or $unidad.DriveType -ne "Fixed" -or $unidad.DriveFormat -ne "NTFS" -or $Kit.TrimEnd('\') -eq $raiz.TrimEnd('\')) {
         throw "Copie la carpeta KIT-GYM completa a C:\ y ejecútelo desde ahí, no desde una USB ni desde la red."
     }
-    & icacls.exe $Kit /setowner "*S-1-5-32-544" /T /Q | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "No se pudo fijar el propietario de $Kit (icacls $LASTEXITCODE)." }
-    # /grant:r solo sustituye los permisos de los SID indicados: antes hay que quitar los que tuviera cualquier otra cuenta.
-    & icacls.exe $Kit /reset /Q | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "No se pudieron quitar los permisos anteriores de $Kit (icacls $LASTEXITCODE)." }
-    & icacls.exe $Kit /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" /Q | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "No se pudo proteger la carpeta $Kit (icacls $LASTEXITCODE)." }
+    # La raíz recibe de una sola vez propietario y permisos completos: en ningún momento vuelve a heredar los de C:\.
+    # Control total para SYSTEM y administradores; los usuarios solo leen y ejecutan.
+    $permisos = New-Object System.Security.AccessControl.DirectorySecurity
+    $permisos.SetSecurityDescriptorSddlForm("O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)")
+    [System.IO.Directory]::SetAccessControl($Kit, $permisos)
+    & icacls.exe (Join-Path $Kit "*") /setowner "*S-1-5-32-544" /T /Q | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "No se pudo fijar el propietario del contenido de $Kit (icacls $LASTEXITCODE)." }
     & icacls.exe (Join-Path $Kit "*") /reset /T /Q | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "No se pudo proteger el contenido de $Kit (icacls $LASTEXITCODE)." }
+}
+
+function Exigir-PaqueteIntegro([string]$Zip) {
+    $esperado = ((Get-Content -LiteralPath "$Zip.sha256" -Raw) -split '\s+')[0]
+    if ((Get-FileHash -LiteralPath $Zip -Algorithm SHA256).Hash -ine $esperado) { throw "El paquete está dañado: su SHA-256 no coincide. Vuelva a copiar el kit." }
 }
 
 function Comprobar-Kit {
@@ -121,10 +126,12 @@ function Comprobar-Kit {
         "4-Lector\SDK-NET\DPUruNet.dll", "4-Lector\SDK-NET\DPCtlUruNet.dll", "4-Lector\SDK-NET\DPXUru.dll", "4-Lector\SDK-NET\DPCtlXUru.dll",
         "5-Scripts\Register-BackupTask.ps1", "5-Scripts\Set-BackupDirectoryAcl.ps1", "5-Scripts\Send-BackupAlert.ps1",
         "5-Scripts\Copiar-Respaldo.ps1", "5-Scripts\COPIAR-RESPALDO.cmd") | Where-Object { -not (Test-Path -LiteralPath (Join-Path $Kit $_) -PathType Leaf) }
-    if (@(Buscar-EnKit "1-Paquete" "SistemaGimnasio-*.zip").Count -ne 1) { $faltan = @($faltan) + "1-Paquete\SistemaGimnasio-*.zip (debe haber uno)" }
-    if (@(Buscar-EnKit "1-Paquete" "SistemaGimnasio-*.zip.sha256").Count -ne 1) { $faltan = @($faltan) + "1-Paquete\SistemaGimnasio-*.zip.sha256 (debe haber uno)" }
+    $zip = @(Buscar-EnKit "1-Paquete" "SistemaGimnasio-*.zip")
+    if ($zip.Count -ne 1) { $faltan = @($faltan) + "1-Paquete\SistemaGimnasio-*.zip (debe haber uno)" }
+    elseif (-not (Test-Path -LiteralPath "$($zip[0].FullName).sha256" -PathType Leaf)) { $faltan = @($faltan) + "1-Paquete\$($zip[0].Name).sha256" }
     if (@(Buscar-EnKit "3-Herramientas" "MsSqlCmdLnUtils*.msi").Count -ne 1) { $faltan = @($faltan) + "3-Herramientas\MsSqlCmdLnUtils.msi (debe haber uno)" }
     if (@($faltan).Count -gt 0) { throw "El kit está incompleto. Vuelva a copiarlo. Falta: $($faltan -join '; ')" }
+    Exigir-PaqueteIntegro $zip[0].FullName
     Bien "Kit completo"
     if (-not (Test-Path -LiteralPath (Join-Path $Kit "4-Lector\RTE\setup.exe")) -and -not (Test-Path -LiteralPath (Join-Path $env:SystemRoot "SysWOW64\dpfpdd.dll"))) {
         Aviso "El kit no trae el instalador del lector (4-Lector\RTE\setup.exe). Puede seguir, pero no habrá huella hasta conseguirlo."
@@ -313,8 +320,7 @@ JOIN sys.database_principals u ON u.principal_id = m.member_principal_id AND u.s
 function Instalar-Aplicacion([string]$Login, [string]$Sqlcmd) {
     Paso "4/7 Aplicación y base de datos"
     $zip = @(Buscar-EnKit "1-Paquete" "SistemaGimnasio-*.zip")
-    $esperado = ((Get-Content -LiteralPath "$($zip[0].FullName).sha256" -Raw) -split '\s+')[0]
-    if ((Get-FileHash -LiteralPath $zip[0].FullName -Algorithm SHA256).Hash -ine $esperado) { throw "El paquete está dañado: su SHA-256 no coincide. Vuelva a copiar el kit." }
+    Exigir-PaqueteIntegro $zip[0].FullName
 
     # En Archivos de programa solo escriben los administradores: nadie más puede cambiar lo que se ejecuta elevado.
     if (Test-Path -LiteralPath $CarpetaInstalador) { Remove-Item -LiteralPath $CarpetaInstalador -Recurse -Force }
