@@ -911,8 +911,15 @@ namespace Gym_System.Core
         public IReadOnlyList<PagoRegistrado> Cobros { get; }
         public IReadOnlyList<ReferenciaSinResolver> Referencias { get; }
 
-        public AvisoCobroPrevio(IEnumerable<PagoRegistrado> cobros, IEnumerable<ReferenciaSinResolver> referencias)
+        /// <summary>
+        /// Qué quedó anulado y qué no cuando la revisión se cortó a medias; null si el aviso es el que devolvió el servidor. Mientras no
+        /// sea null los datos pueden no estar al día: solo se puede volver a comprobar (#120).
+        /// </summary>
+        public string RevisionIncompleta { get; }
+
+        public AvisoCobroPrevio(IEnumerable<PagoRegistrado> cobros, IEnumerable<ReferenciaSinResolver> referencias, string revisionIncompleta = null)
         {
+            RevisionIncompleta = revisionIncompleta;
             Cobros = new List<PagoRegistrado>(cobros ?? new PagoRegistrado[0]);
             Referencias = new List<ReferenciaSinResolver>(referencias ?? new ReferenciaSinResolver[0]);
         }
@@ -931,6 +938,12 @@ namespace Gym_System.Core
 
                 return false;
             }
+        }
+
+        /// <summary>Continuar no anula ni reconoce nada: solo vuelve a preguntar al servidor.</summary>
+        public bool SoloComprobar
+        {
+            get { return HayCobroEnCurso || RevisionIncompleta != null; }
         }
 
         /// <summary>
