@@ -31,6 +31,9 @@ namespace Sistema_Gimnasio.Views
         // Abre siempre en Activos: los vencidos de años anteriores no estorban y quedan a un clic.
         private string _filtroEstado = "activos";
         private long? _idSeleccionado;
+        // Cambia cada vez que la ficha se abre, se cierra o pasa a otro socio, aunque después vuelva al mismo.
+        private int _aperturaFicha;
+        private bool _quitandoHuella;
 
         public MiembrosView()
         {
@@ -467,9 +470,17 @@ namespace Sistema_Gimnasio.Views
         // Quita solo la huella (#11); para borrar al socio está «Eliminar miembro».
         private void btnQuitarHuellaFicha_Click(object sender, RoutedEventArgs e)
         {
+            if (_quitandoHuella)
+            {
+                return;
+            }
+
+            _quitandoHuella = true;
             try
             {
-                long idOperador = Autorizacion.Exigir(PermisoOperacion.EditarSocio, "Quitar huella de socio").Id;
+                Autorizacion.Exigir(PermisoOperacion.EditarSocio, "Quitar huella de socio");
+                long sesion = SesionOperador.Generacion;
+                int apertura = _aperturaFicha;
 
                 if (!(fichaPanel.DataContext is DataRowView fila))
                 {
@@ -498,11 +509,16 @@ namespace Sistema_Gimnasio.Views
                     return;
                 }
 
-                // La pregunta sigue abierta aunque la sesión se bloquee: quien entra después no confirma por quien preguntó.
-                OperadorAutenticado actual = SesionOperador.Actual;
-                if (actual != null && actual.Id != idOperador)
+                // La pregunta puede seguir abierta tras un bloqueo o un cambio de ficha: solo vale en la sesión y en la
+                // ficha en que se hizo, aunque después vuelva a entrar la misma persona o se abra el mismo socio.
+                if (!SesionOperador.EstaAutenticado || SesionOperador.Generacion != sesion || apertura != _aperturaFicha || !fichaPanel.IsVisible)
                 {
-                    AvisarHuellaYRecargar("No se quitó la huella: cambió el operador. Vuelve a intentarlo.");
+                    if (SesionOperador.EstaAutenticado)
+                    {
+                        System.Windows.MessageBox.Show("No se quitó la huella: la sesión o la ficha cambió antes de confirmar. Vuelve a intentarlo desde la ficha del socio.",
+                            "Huella", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    }
+
                     return;
                 }
 
@@ -531,6 +547,10 @@ namespace Sistema_Gimnasio.Views
             catch (Exception ex)
             {
                 System.Windows.MessageBox.Show("No se pudo confirmar si la huella se quitó. Vuelve a intentarlo. Detalle: " + ex.Message, "Error", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+            finally
+            {
+                _quitandoHuella = false;
             }
         }
 
@@ -922,6 +942,7 @@ namespace Sistema_Gimnasio.Views
 
         private void MostrarFicha(DataRowView fila)
         {
+            _aperturaFicha++;
             if (fila == null)
             {
                 _idSeleccionado = null;

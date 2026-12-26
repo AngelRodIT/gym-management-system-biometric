@@ -162,8 +162,10 @@ namespace Gym_System.Core
                         }
 
                         tenia = marcaActual != null;
-                        TrasLeerHuellaActual?.Invoke();
+                        // Al quitar, la versión queda reservada hasta el final: si cambia, la cambió este borrado y no otro puesto.
+                        // Mismo orden que al guardar (socio y después versión); los lectores pueden seguir consultándola.
                         long? versionAntes = plantillaXml == null ? LeerVersionHuellas(conn, transaccion) : null;
+                        TrasLeerHuellaActual?.Invoke();
 
                         using (SqlCommand cmd = new SqlCommand("UPDATE dbo.Miembros SET huella = @huella WHERE id = @id;", conn, transaccion))
                         {
@@ -219,9 +221,10 @@ namespace Gym_System.Core
             return tenia;
         }
 
+        // null si falta la tabla o su fila.
         private static long? LeerVersionHuellas(SqlConnection conn, SqlTransaction transaccion)
         {
-            const string query = "IF OBJECT_ID(N'dbo.VersionHuellas', N'U') IS NOT NULL SELECT Version FROM dbo.VersionHuellas WHERE id = 1;";
+            const string query = "IF OBJECT_ID(N'dbo.VersionHuellas', N'U') IS NOT NULL SELECT Version FROM dbo.VersionHuellas WITH (UPDLOCK, ROWLOCK) WHERE id = 1;";
             using (SqlCommand cmd = new SqlCommand(query, conn, transaccion))
             {
                 object valor = cmd.ExecuteScalar();
