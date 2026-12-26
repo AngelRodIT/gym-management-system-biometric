@@ -13,8 +13,10 @@ Qué muestra hoy la aplicación, qué falta decidir con el gimnasio y qué debe 
 - El intervalo va de hoy al día N, ambos incluidos. Un socio que vence hoy aparece como «Vence hoy»; uno que venció ayer ya no aparece.
 - No aparecen los socios sin plan ni los que tienen un plan que aún no inicia.
 - Al renovar, el socio sale de la lista si su nueva fecha queda fuera del intervalo. Con un plan muy corto puede seguir en ella, con la fecha nueva.
-- El refresco automático de Inicio no cuenta como actividad del operador: no evita el bloqueo por inactividad.
-- Si la consulta falla, Inicio muestra «No se pudo consultar los vencimientos» y «Reintentar». No afirma que nadie vence.
+- Inicio consulta en segundo plano: mientras carga dice «Cargando…» y se puede cambiar de vista.
+- Ni las cargas ni el refresco automático de Inicio cuentan como actividad del operador: no evitan el bloqueo por inactividad.
+- Si la consulta falla, Inicio ofrece «Reintentar» y lo intenta de nuevo en cada refresco. Si ya había una lista, la conserva e indica de cuándo es; si no, muestra «No se pudo consultar los vencimientos». No afirma que nadie vence.
+- Los importes, los gráficos y los pagos recientes siguen la misma regla. Con Inicio abierto a medianoche, el refresco pasa a la vez al día nuevo la cabecera y los importes.
 
 ### Cambiar el intervalo
 
@@ -58,7 +60,7 @@ Si se aprueba, las pruebas deben cubrir dos procesos simultáneos, respuesta per
 
 ## 4. Verificación
 
-Automática, en CI: [scripts/test-vencimientos.ps1](../scripts/test-vencimientos.ps1) comprueba el intervalo, sus límites y la salida de la lista tras un cobro real desde otra conexión, sobre LocalDB.
+Automática, en CI: [scripts/test-vencimientos.ps1](../scripts/test-vencimientos.ps1) comprueba el intervalo, sus límites, la salida de la lista tras un cobro real desde otra conexión, sobre LocalDB, y que las consultas automáticas no retrasan el bloqueo por inactividad. [scripts/test-miembros-ficha.ps1](../scripts/test-miembros-ficha.ps1) comprueba sobre la aplicación compilada la carga lenta, la lista vacía, el cambio de día, los fallos con y sin datos previos y «Reintentar».
 
 Manual, en Windows y con datos sintéticos (pendiente):
 
@@ -66,6 +68,6 @@ Manual, en Windows y con datos sintéticos (pendiente):
 2. Cobrar a uno desde Inicio con un plan mensual. Desaparece al cerrar el cobro.
 3. Dejar Inicio abierto en el puesto A y cobrar a otro en el puesto B. Desaparece de A en unos 60 s sin tocar nada.
 4. Enfocar con el teclado un botón «Cobrar» y esperar más de un minuto sin cambios en los datos. El foco sigue en su sitio.
-5. Con Inicio abierto, detener SQL Server. La ventana sigue respondiendo y aparece «Reintentar». Al volver SQL, la lista se recupera.
+5. Con Inicio abierto, detener SQL Server. La ventana sigue respondiendo, la lista se conserva y aparece «Reintentar». Al volver SQL, la lista se recupera.
 6. Dejar Inicio abierto sin tocar el equipo. El bloqueo llega a los 10 minutos.
 7. Poner `DiasVencePronto` en 10 y reiniciar la aplicación. Cambian el título de Inicio, su lista y el filtro de Miembros.

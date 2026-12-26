@@ -89,25 +89,16 @@ try {
     Write-Host "=================================================================" -ForegroundColor Cyan
 
     # ---------------------------------------------------------
-    # Sección 1: cableado de la interfaz que no se puede ejecutar sin escritorio
+    # Sección 1: configuración entregada
     # ---------------------------------------------------------
-    Write-Host "`n--- Sección 1: Cableado de Inicio y configuración ---" -ForegroundColor Yellow
+    Write-Host "`n--- Sección 1: Configuración ---" -ForegroundColor Yellow
 
-    $inicioText = Get-Content -LiteralPath (Join-Path $RepoRoot "Sistema_Gimnasio\InicioView.xaml.cs") -Raw -Encoding UTF8
     [xml]$appConfig = Get-Content -LiteralPath (Join-Path $RepoRoot "Sistema_Gimnasio\App.config") -Raw -Encoding UTF8
     $claveDias = $appConfig.configuration.appSettings.add | Where-Object { $_.key -eq "DiasVencePronto" }
 
     Assert-Check "App.config define DiasVencePronto con el valor por defecto" ($null -ne $claveDias -and $claveDias.value -eq "5") "Un solo valor para Inicio y Miembros"
-    Assert-Check "Inicio refresca la lista sin renovar la sesión y se detiene al salir de la vista" (
-        ($inicioText -match 'ObtenerSociosPorVencer\(hoy,\s*0,\s*VigenciaVista\.DiasVencePronto,\s*false\)') -and
-        ($inicioText -match 'Loaded\s*\+=[^;]*_refrescoPorVencer\.Start\(\)') -and
-        ($inicioText -match 'Unloaded\s*\+=[^;]*_refrescoPorVencer\.Stop\(\)')
-    ) "El refresco automático no cuenta como actividad del operador"
-    Assert-Check "Inicio descarta el refresco iniciado antes de mostrar una lista más reciente" (
-        ($inicioText -match 'int\s+version\s*=\s*_versionPorVencer\s*;') -and
-        ($inicioText -match 'version\s*==\s*_versionPorVencer') -and
-        ($inicioText -match '_versionPorVencer\+\+')
-    ) "Una consulta anterior al cobro no devuelve a la lista al socio que acaba de renovar"
+    # El refresco de Inicio (sin renovar la sesión, sin pisar una lista más reciente y sin borrar datos ante un fallo) se
+    # prueba sobre la aplicación compilada en test-miembros-ficha.ps1; aquí, la garantía de Core en la que se apoya.
 
     # ---------------------------------------------------------
     # Sección 2: Core y presentación compilados en fresco
@@ -186,6 +177,54 @@ namespace Gym_System.Tests
                     try { conexion.ObtenerSociosPorVencer(hoy, 0, 5, renovar); }
                     catch (AutorizacionException) { continue; }
                     throw new Exception("Se permitió la consulta sin sesión (renovarSesion=" + renovar + ").");
+                }
+            });
+
+            Ejecutar(resultados, "Sesión: las consultas automáticas de Inicio no retrasan el bloqueo por inactividad; las del operador, sí", () =>
+            {
+                const string sinServidor = "Server=127.0.0.1,1;Database=NoDebeAbrirSql;Integrated Security=True;Connection Timeout=1;";
+                Miembro_Conexion socios = new Miembro_Conexion(sinServidor);
+                foreach (bool renovar in new[] { false, true })
+                {
+                    Pagos_conexion ingresos = new Pagos_conexion(sinServidor) { RenovarSesion = renovar };
+                    Dictionary<string, Action> consultas = new Dictionary<string, Action>
+                    {
+                        { "socios por vencer", () => socios.ObtenerSociosPorVencer(hoy, 0, 5, renovar) },
+                        { "total", () => ingresos.ObtenerTotal() },
+                        { "día", () => ingresos.ObtenerTotalDias(hoy) },
+                        { "semana", () => ingresos.ObtenerTotalSemana(hoy) },
+                        { "mes", () => ingresos.ObtenerTotalMes(hoy) },
+                        { "rango", () => ingresos.ObtenerTotalIngresosRango(hoy, hoy) },
+                        { "días de la semana", () => ingresos.ObtenerPagosSemanaActual(hoy) },
+                        { "semanas del mes", () => ingresos.ObtenerPagosPorSemanaDelMesActual(hoy) },
+                        { "esperado", () => ingresos.ObtenerTotalEsperadoPagado() },
+                        { "socios activos", () => ingresos.ObtenerReporteMembresiasActivos() },
+                        { "recientes", () => ingresos.ObtenerActividadReciente(8) }
+                    };
+                    foreach (KeyValuePair<string, Action> consulta in consultas)
+                    {
+                        DateTime inicio = new DateTime(2026, 7, 5, 12, 0, 0, DateTimeKind.Utc), ahora = inicio;
+                        OperadorAutenticado admin = new OperadorAutenticado(1, "admin.venc", "Admin Vencimientos", RolOperador.Admin, inicio, false, null);
+                        Autorizacion.ConfigurarValidadorOperador(id => new OperadorResumen(id, "admin.venc", "Admin Vencimientos", RolOperador.Admin, true, false, inicio));
+                        SesionOperador.ConfigurarRelojUtc(() => ahora);
+                        try
+                        {
+                            using (SesionOperador.UsarContextoTemporal(admin, inicio))
+                            {
+                                // Pasa la autorización (que es donde se renueva) y falla al conectar: no hay servidor.
+                                ahora = inicio.AddMinutes(6);
+                                try { consulta.Value(); throw new Exception("la consulta '" + consulta.Key + "' no llegó a SQL."); }
+                                catch (SqlException) { }
+                                ahora = inicio.AddMinutes(11);
+                                Igual(!renovar, SesionOperador.EstaInactiva(), "sesión vencida a los 11 min tras '" + consulta.Key + "' en el 6 (renovar=" + renovar + ")");
+                            }
+                        }
+                        finally
+                        {
+                            SesionOperador.RestablecerRelojPorDefecto();
+                            Autorizacion.RestablecerValidadorPorDefecto();
+                        }
+                    }
                 }
             });
 

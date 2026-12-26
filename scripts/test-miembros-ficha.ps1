@@ -403,6 +403,7 @@ public sealed class PruebaFicha : MarshalByRefObject
 
         Navegar(ventana, "InicioButton_Click");
         InicioView inicio = (InicioView)contenido.Content;
+        Esperar(() => InicioCargado(inicio));
         Thread.Sleep(500);
         Bombear();
         CapturarVentana(ventana, "01-inicio");
@@ -416,6 +417,10 @@ public sealed class PruebaFicha : MarshalByRefObject
                 && ultimoBoton.TransformToAncestor(ventana).Transform(new Point(0, 0)).Y >= pieUsuarios,
             "recientes=" + Campo<ItemsControl>(inicio, "icPagosRecientes").Items.Count + ", por vencer=" + Campo<ItemsControl>(inicio, "icPorVencer").Items.Count + ", margen bajo «Configuración»=" + N(margenMenu));
         ProbarTecladoEInicio(ventana, contenido, inicio, menuLateral);
+        ProbarCargaDeInicio(ventana, contenido);
+        ProbarFallosDeInicio(ventana, contenido);
+        ProbarRecorridoConTeclado(ventana, contenido);
+        ProbarLegibilidad(ventana, contenido);
 
         Navegar(ventana, "miembrosButton_Click");
         DataGrid miembros = Campo<DataGrid>(contenido.Content, "membersDataGrid");
@@ -545,6 +550,230 @@ public sealed class PruebaFicha : MarshalByRefObject
         Comprobar("Preparar el cobro no quita el foco al recargar la vista ni si ya se cambió a otra, y vuelve a enfocar en la siguiente visita",
             respeta && sinRobo && menuNoMueve && segunda,
             "al recargar=" + respeta + ", tras cambiar de vista=" + sinRobo + ", por el menú=" + menuNoMueve + ", segundo cobro=" + segunda);
+    }
+
+    // ---------- Inicio: carga lenta, lista vacía, cambio de día y fallos (#12, #17) ----------
+
+    private static bool Visible(InicioView inicio, string nombre) { return Campo<FrameworkElement>(inicio, nombre).IsVisible; }
+
+    private static bool InicioCargado(InicioView inicio)
+    {
+        return Campo<TextBlock>(inicio, "txtTotalEsperado").Text.StartsWith("$", StringComparison.Ordinal) && Campo<ItemsControl>(inicio, "icPorVencer").Items.Count > 0
+            && !Visible(inicio, "txtCargandoIngresos") && !Visible(inicio, "avisoIngresos") && !Visible(inicio, "panelErrorPorVencer");
+    }
+
+    private static List<string> PorVencer(InicioView inicio)
+    {
+        return Campo<ItemsControl>(inicio, "icPorVencer").Items.Cast<object>().Select(s => (string)s.GetType().GetProperty("Nombre").GetValue(s, null)).ToList();
+    }
+
+    private static void ProbarCargaDeInicio(MainWindow ventana, ContentControl contenido)
+    {
+        // Otro puesto retiene una tabla que leen los importes y los vencimientos: las consultas de Inicio no terminan hasta soltarla.
+        InicioView inicio;
+        bool cargando, navega;
+        using (SqlConnection otro = new SqlConnection(_cs))
+        {
+            otro.Open();
+            using (SqlTransaction bloqueo = otro.BeginTransaction())
+            {
+                using (SqlCommand cmd = new SqlCommand("SELECT COUNT(*) FROM dbo.Membresias WITH (TABLOCKX, HOLDLOCK);", otro, bloqueo)) cmd.ExecuteScalar();
+                System.Diagnostics.Stopwatch reloj = System.Diagnostics.Stopwatch.StartNew();
+                Navegar(ventana, "InicioButton_Click");
+                inicio = (InicioView)contenido.Content;
+                cargando = Visible(inicio, "txtCargandoIngresos") && new[] { "txtSinRecientes", "txtSinPorVencer" }.All(n => Visible(inicio, n) && Campo<TextBlock>(inicio, n).Text == "Cargando…")
+                    && !Visible(inicio, "avisoIngresos") && !Visible(inicio, "panelErrorPorVencer");
+                CapturarVentana(ventana, "21-inicio-cargando");
+                Navegar(ventana, "visitasButton_Click");
+                navega = contenido.Content is VisitasView && reloj.ElapsedMilliseconds < 15000;
+                Navegar(ventana, "InicioButton_Click");
+                inicio = (InicioView)contenido.Content;
+                bloqueo.Rollback();
+            }
+        }
+        Esperar(() => InicioCargado(inicio));
+        Comprobar("Con la base lenta, Inicio dice «Cargando…», deja cambiar de vista y se completa al responder", cargando && navega && InicioCargado(inicio),
+            "cargando=" + cargando + ", navega=" + navega + ", completo=" + InicioCargado(inicio));
+
+        // El refresco se pide a mano. El monitor se detiene para que el ratón del equipo no cuente como actividad del operador.
+        Campo<DispatcherTimer>(inicio, "_refresco").Stop();
+        MethodInfo refrescar = typeof(InicioView).GetMethod("RefrescarTablero", Todo);
+        Sistema_Gimnasio.Seguridad.MonitorInactividad monitor = Campo<Sistema_Gimnasio.Seguridad.MonitorInactividad>(ventana, "_monitorInactividad");
+        monitor.Detener();
+        DateTime actividad = SesionOperador.UltimaActividadUtc;
+        const string mover = "UPDATE dbo.Miembros SET fechaFin = DATEADD(DAY, {0}, fechaFin) WHERE {1}; SELECT CAST(1 AS BIGINT);";
+        const string todos = "fechaFin IS NOT NULL", bruno = "nombre = N'Bruno Salgado'";
+
+        Escalar(string.Format(mover, 5000, todos));
+        refrescar.Invoke(inicio, null);
+        Esperar(() => PorVencer(inicio).Count == 0);
+        bool vacia = PorVencer(inicio).Count == 0 && Visible(inicio, "txtSinPorVencer") && Campo<TextBlock>(inicio, "txtSinPorVencer").Text.StartsWith("Nadie vence", StringComparison.Ordinal) && !Visible(inicio, "panelErrorPorVencer");
+        Escalar(string.Format(mover, -5000, todos));
+
+        // El refresco lee a Bruno por vencer; antes de que la interfaz atienda ese resultado, renueva y se recarga el tablero.
+        refrescar.Invoke(inicio, null);
+        Thread.Sleep(2000);
+        Escalar(string.Format(mover, 5000, bruno));
+        bool reaparece = false;
+        ItemsControl lista = Campo<ItemsControl>(inicio, "icPorVencer");
+        EventHandler vigilar = (s, e) => reaparece |= PorVencer(inicio).Contains("Bruno Salgado");
+        System.ComponentModel.DependencyPropertyDescriptor origen = System.ComponentModel.DependencyPropertyDescriptor.FromProperty(ItemsControl.ItemsSourceProperty, typeof(ItemsControl));
+        origen.AddValueChanged(lista, vigilar);
+        inicio.CargarTablero(DateTime.Today);
+        Esperar(() => InicioCargado(inicio));
+        origen.RemoveValueChanged(lista, vigilar);
+        bool descarta = !reaparece && InicioCargado(inicio);
+        Escalar(string.Format(mover, -5000, bruno));
+        refrescar.Invoke(inicio, null);
+        Esperar(() => PorVencer(inicio).Contains("Bruno Salgado"));
+        Comprobar("El refresco automático sigue a la base: distingue la lista vacía y no devuelve a quien acaba de renovar",
+            vacia && descarta && PorVencer(inicio).Contains("Bruno Salgado"), "vacía=" + vacia + ", descarta la lectura anterior=" + descarta + ", al final: " + string.Join(", ", PorVencer(inicio)));
+
+        // Inicio abierto desde ayer: el refresco pasa a hoy la cabecera y los importes a la vez.
+        CultureInfo mexico = CultureInfo.GetCultureInfo("es-MX");
+        TextBlock fecha = Campo<TextBlock>(inicio, "FechaTablero"), importe = Campo<TextBlock>(inicio, "txtTotalPagadoDias");
+        string importeHoy = importe.Text, hoy = DateTime.Today.ToString("D", mexico), ayer = DateTime.Today.AddDays(-1).ToString("D", mexico);
+        inicio.CargarTablero(DateTime.Today.AddDays(-1));
+        Esperar(() => fecha.Text == ayer && InicioCargado(inicio));
+        bool enAyer = fecha.Text == ayer;
+        string importeAyer = importe.Text;
+        refrescar.Invoke(inicio, null);
+        Esperar(() => fecha.Text == hoy);
+        Comprobar("Al cambiar el día con Inicio abierto, la cabecera y el importe de hoy se actualizan juntos", enAyer && fecha.Text == hoy && importe.Text == importeHoy,
+            ayer + " (" + importeAyer + ") -> " + fecha.Text + " (" + importe.Text + ")");
+        Comprobar("Ninguna carga ni refresco de Inicio renueva la sesión del operador", SesionOperador.EstaAutenticado && SesionOperador.UltimaActividadUtc == actividad,
+            actividad.ToString("HH:mm:ss.fff") + " -> " + SesionOperador.UltimaActividadUtc.ToString("HH:mm:ss.fff"));
+        monitor.Iniciar();
+    }
+
+    private static void ProbarFallosDeInicio(MainWindow ventana, ContentControl contenido)
+    {
+        InicioView inicio = (InicioView)contenido.Content, nueva;
+        Func<InicioView, bool> avisa = v => Visible(v, "avisoIngresos") && Visible(v, "panelErrorPorVencer");
+        string total = Campo<TextBlock>(inicio, "txtTotalPagado").Text;
+        List<string> vencen = PorVencer(inicio);
+        bool conserva, sinDatos;
+        Escalar("EXEC sys.sp_rename N'dbo.Membresias', N'MembresiasApartada'; SELECT CAST(1 AS BIGINT);");
+        try
+        {
+            inicio.CargarTablero(DateTime.Today);
+            Esperar(() => avisa(inicio));
+            conserva = avisa(inicio) && Campo<TextBlock>(inicio, "txtTotalPagado").Text == total && vencen.Count > 0 && PorVencer(inicio).SequenceEqual(vencen) && Campo<ItemsControl>(inicio, "icPagosRecientes").Items.Count > 0
+                && Campo<TextBlock>(inicio, "txtAvisoIngresos").Text.Contains("Se muestran los del") && Campo<TextBlock>(inicio, "txtErrorPorVencer").Text.Contains("Lista del");
+            CapturarVentana(ventana, "22-inicio-fallo-con-datos");
+
+            Navegar(ventana, "InicioButton_Click");
+            nueva = (InicioView)contenido.Content;
+            Esperar(() => avisa(nueva));
+            sinDatos = avisa(nueva) && Campo<TextBlock>(nueva, "txtTotalPagado").Text == "—" && Campo<TextBlock>(nueva, "txtSinRecientes").Text == "Sin datos." && !Visible(nueva, "txtSinPorVencer");
+            CapturarVentana(ventana, "23-inicio-fallo-sin-datos");
+        }
+        finally
+        {
+            Escalar("EXEC sys.sp_rename N'dbo.MembresiasApartada', N'Membresias'; SELECT CAST(1 AS BIGINT);");
+        }
+
+        foreach (Button reintentar in Descendientes<Button>(nueva).Where(b => b.IsVisible && Equals(b.Content, "Reintentar")).ToList()) Pulsar(reintentar);
+        Esperar(() => InicioCargado(nueva));
+        Comprobar("Si falla la consulta, Inicio conserva lo que ya mostraba, no afirma que esté vacío y «Reintentar» lo recupera", conserva && sinDatos && InicioCargado(nueva),
+            "conserva=" + conserva + ", sin datos previos=" + sinDatos + ", recupera=" + InicioCargado(nueva));
+    }
+
+    // De la búsqueda global a la acción del socio sin ratón; de paso, nombre accesible y foco visible en los botones a la vista (#12).
+    private static void ProbarRecorridoConTeclado(MainWindow ventana, ContentControl contenido)
+    {
+        List<string> faltan = new List<string>();
+        Action revisar = () => faltan.AddRange(Descendientes<ButtonBase>(ventana).Where(b => b.IsVisible && b.Focusable && (b is Button || b is ToggleButton))
+            .Where(b => b.FocusVisualStyle == null || (System.Windows.Automation.AutomationProperties.GetName(b) + (b.Content as string)).Length == 0)
+            .Select(b => (b.Name.Length > 0 ? b.Name : Convert.ToString(b.Content)) + (b.FocusVisualStyle == null ? " (foco)" : " (nombre)")));
+        revisar();
+
+        TextBox busqueda = Campo<TextBox>(ventana, "txtBusquedaGlobal");
+        busqueda.Focus();
+        busqueda.Text = "Sofía";
+        Teclear(Key.Enter);
+        MiembrosView vista = contenido.Content as MiembrosView;
+        if (vista == null) throw new Exception("La búsqueda global no abrió Miembros.");
+        bool enBusqueda = Campo<TextBox>(vista, "txtSearch").IsKeyboardFocused;
+        Teclear(Key.Down);
+        DataGridRow fila = Ancestro<DataGridRow>(Keyboard.FocusedElement as DependencyObject);
+        string estado = Campo<TextBlock>(vista, "FichaStatus").Text;
+        bool enFila = fila != null && Nombre(fila.Item) == "Sofía Ramírez" && Campo<Border>(vista, "fichaPanel").IsVisible && estado == "Vence pronto";
+        Teclear(Key.Enter);
+        Button pago = Campo<Button>(vista, "btnPagoFicha");
+        bool enAccion = pago.IsKeyboardFocused;
+        revisar();
+        CapturarVentana(ventana, "24-teclado-accion-enfocada");
+        System.Windows.Documents.AdornerLayer capa = System.Windows.Documents.AdornerLayer.GetAdornerLayer(pago);
+        Comprobar("Con el teclado se busca a un socio, se ve su estado y se llega a «Registrar pago»", enBusqueda && enFila && enAccion,
+            "búsqueda=" + enBusqueda + ", fila=" + enFila + " (" + estado + "), acción=" + enAccion + ", contorno dibujado=" + (capa != null && capa.GetAdorners(pago) != null));
+        Comprobar("Los botones de Inicio, Miembros, la ficha y la barra tienen nombre accesible y foco visible", faltan.Count == 0, "faltan: " + string.Join(", ", faltan.Distinct()));
+        busqueda.Clear();
+    }
+
+    // Un puesto de 1366×768 deja libres, sin la barra de tareas, 1366×720 a escala 100 % y 1093×566 a 125 %, donde la ventana conserva
+    // sus 1080 de ancho. La pantalla del runner es menor: la transformación da al contenido ese espacio exacto dentro de una ventana que cabe.
+    private static void ProbarLegibilidad(MainWindow ventana, ContentControl contenido)
+    {
+        FrameworkElement raiz = (FrameworkElement)ventana.Content;
+        double ancho = ventana.Width, alto = ventana.Height;
+        try
+        {
+            foreach (KeyValuePair<string, Size> puesto in new Dictionary<string, Size> { { "100", new Size(1366, 720) }, { "125", new Size(1080, 566) } })
+            {
+                double factor = 1000 / puesto.Value.Width;
+                raiz.LayoutTransform = new ScaleTransform(factor, factor);
+                ventana.Width = 1000;
+                ventana.Height = puesto.Value.Height * factor;
+                List<string> fuera = new List<string>();
+                Action<string, FrameworkElement> cabe = (n, x) => { if (!Dentro(x, ventana) || (x is TextBlock && Recortado((TextBlock)x))) fuera.Add(n); };
+
+                Navegar(ventana, "InicioButton_Click");
+                InicioView inicio = (InicioView)contenido.Content;
+                Esperar(() => InicioCargado(inicio));
+                Thread.Sleep(500);
+                Bombear();
+                foreach (string n in new[] { "txtTotalPagado", "txtTotalPagadoDias", "txtTotalPagadoSemana", "txtTotalPagadoMes", "txtTotalEsperado" }) cabe(n, Contenedor<Border>(Campo<TextBlock>(inicio, n)));
+                foreach (string n in new[] { "Registrar pago", "Ver pagos →", "Ver todos →" }) cabe(n, Descendientes<Button>(inicio).First(b => Equals(b.Content, n)));
+                DependencyObject primero = Campo<ItemsControl>(inicio, "icPorVencer").ItemContainerGenerator.ContainerFromIndex(0);
+                cabe("Cobrar", Descendientes<Button>(primero).First());
+                object porVencer = Campo<ItemsControl>(inicio, "icPorVencer").Items[0];
+                cabe("estado por vencer", Descendientes<TextBlock>(primero).First(x => x.Text == (string)porVencer.GetType().GetProperty("EstadoTexto").GetValue(porVencer, null)));
+                foreach (string n in new[] { "InicioButton", "configuracionButton", "closeButton" }) cabe(n, Campo<Button>(ventana, n));
+                CapturarVentana(ventana, "25-inicio-1366x768-escala-" + puesto.Key);
+
+                Navegar(ventana, "miembrosButton_Click");
+                MiembrosView vista = (MiembrosView)contenido.Content;
+                DataGrid tabla = Campo<DataGrid>(vista, "membersDataGrid");
+                foreach (string n in new[] { "txtSearch", "chipTodos", "chipActivos", "chipVencen", "chipInactivos", "chipSinHuella" }) cabe(n, Campo<FrameworkElement>(vista, n));
+                foreach (string n in new[] { "Actualizar estados", "Agregar miembro" }) cabe(n, Descendientes<Button>(vista).First(b => System.Windows.Automation.AutomationProperties.GetName(b) == n));
+                DataRowView datos = (DataRowView)tabla.Items[0];
+                List<TextBlock> textos = Descendientes<TextBlock>(tabla.ItemContainerGenerator.ContainerFromIndex(0)).ToList();
+                foreach (string columna in new[] { "id", "EstadoEtiqueta", "VigenciaTexto", "VigenciaRango" }) cabe(columna, textos.First(x => x.Text == Convert.ToString(datos[columna])));
+                CapturarVentana(ventana, "26-miembros-1366x768-escala-" + puesto.Key);
+
+                tabla.SelectedItem = Fila(tabla, "Sofía Ramírez");
+                Bombear();
+                foreach (string n in new[] { "FichaStatus", "btnPagoFicha", "btnEditarFicha", "btnMasFicha", "btnCerrarFicha" }) cabe(n, Campo<FrameworkElement>(vista, n));
+                CapturarVentana(ventana, "27-ficha-1366x768-escala-" + puesto.Key);
+                Comprobar("A 1366×768 con escala " + puesto.Key + " %, los estados y las acciones de Inicio, Miembros y la ficha se ven enteros", fuera.Count == 0, "recortados o fuera: " + string.Join(", ", fuera));
+            }
+        }
+        finally
+        {
+            raiz.LayoutTransform = Transform.Identity;
+            ventana.Width = ancho;
+            ventana.Height = alto;
+            Bombear();
+        }
+    }
+
+    // Texto con puntos suspensivos: ocupa menos de lo que mide sin límite.
+    private static bool Recortado(TextBlock texto)
+    {
+        TextBlock libre = new TextBlock { Text = texto.Text, FontFamily = texto.FontFamily, FontSize = texto.FontSize, FontWeight = texto.FontWeight, FontStyle = texto.FontStyle, FontStretch = texto.FontStretch };
+        libre.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+        return libre.DesiredSize.Width > texto.ActualWidth + 1.5;
     }
 
     private static void RecorrerAcceso()

@@ -163,13 +163,31 @@ namespace Gym_System.Core
             connectionString = customConnectionString;
         }
 
+        /// <summary>
+        /// En false, las consultas validan sesión y permiso sin contar como actividad del operador: para cargas en segundo
+        /// plano y refrescos automáticos, que no deben alargar la sesión.
+        /// </summary>
+        public bool RenovarSesion { get; set; } = true;
+
+        private void ExigirReportes(string contexto)
+        {
+            if (RenovarSesion)
+            {
+                Autorizacion.Exigir(PermisoOperacion.VerReportesIngresos, contexto);
+            }
+            else
+            {
+                Autorizacion.ValidarSinRenovar(PermisoOperacion.VerReportesIngresos, contexto);
+            }
+        }
+
         // 1. Reporte de membresías con socios activos.
         // Criterio contable: los planes activos siempre aparecen (incluso con 0 usuarios);
         // los planes retirados (activa = 0) solo aparecen si aún conservan socios activos
         // para no perder ingreso esperado vigente ni ensuciar el reporte con filas 0 / 0.00.
         public ObservableCollection<Pagos_agregar> ObtenerReporteMembresiasActivos()
         {
-            Autorizacion.Exigir(PermisoOperacion.VerReportesIngresos, "Consultar reporte de membresías activas");
+            ExigirReportes("Consultar reporte de membresías activas");
 
             var lista = new ObservableCollection<Pagos_agregar>();
 
@@ -211,7 +229,7 @@ namespace Gym_System.Core
         // 2. Total esperado de membresías activas (cuadra exactamente con ObtenerReporteMembresiasActivos)
         public decimal ObtenerTotalEsperadoPagado()
         {
-            Autorizacion.Exigir(PermisoOperacion.VerReportesIngresos, "Consultar total esperado de membresías");
+            ExigirReportes("Consultar total esperado de membresías");
 
             decimal total = 0m;
 
@@ -244,7 +262,7 @@ namespace Gym_System.Core
         // 3. Reporte histórico de pagos por membresía en rango de fechas inclusivo (incluye planes retirados)
         public ObservableCollection<Pagos_agregar> ReportePagosConNombreMembresia(DateTime fechaInicio, DateTime fechaFin)
         {
-            Autorizacion.Exigir(PermisoOperacion.VerReportesIngresos, "Consultar reporte histórico de pagos");
+            ExigirReportes("Consultar reporte histórico de pagos");
 
             var lista = new ObservableCollection<Pagos_agregar>();
             var rango = ReportesPeriodoCalculador.CalcularRangoFechaInclusivo(fechaInicio, fechaFin);
@@ -304,7 +322,7 @@ namespace Gym_System.Core
         // 4. Reporte de visitas en rango de fechas inclusivo
         public (decimal TotalVisitas, int TotalIds) ObtenerTotalesVisitasPorFecha(DateTime fechaInicio, DateTime fechaFin)
         {
-            Autorizacion.Exigir(PermisoOperacion.VerReportesIngresos, "Consultar totales de visitas por fecha");
+            ExigirReportes("Consultar totales de visitas por fecha");
 
             decimal totalVisitas = 0m;
             int totalIds = 0;
@@ -346,7 +364,7 @@ namespace Gym_System.Core
 
         public ObservableCollection<(string Semana, decimal Total)> ObtenerPagosPorSemanaDelMesActual(DateTime fechaReferencia)
         {
-            Autorizacion.Exigir(PermisoOperacion.VerReportesIngresos, "Consultar ingresos semanales del mes");
+            ExigirReportes("Consultar ingresos semanales del mes");
 
             var lista = new ObservableCollection<(string, decimal)>();
             var rangoMes = ReportesPeriodoCalculador.CalcularRangoMes(fechaReferencia);
@@ -412,7 +430,7 @@ namespace Gym_System.Core
 
         public ObservableCollection<(string Dia, decimal Total)> ObtenerPagosSemanaActual(DateTime fechaReferencia)
         {
-            Autorizacion.Exigir(PermisoOperacion.VerReportesIngresos, "Consultar ingresos diarios de la semana");
+            ExigirReportes("Consultar ingresos diarios de la semana");
 
             var lista = new ObservableCollection<(string, decimal)>();
             var rangoSemana = ReportesPeriodoCalculador.CalcularSemanaLunesADomingo(fechaReferencia);
@@ -474,7 +492,7 @@ namespace Gym_System.Core
         // 7. Obtener ingresos mensuales acumulados por año (Pagos + Visitas, cuadra con ObtenerTotal)
         public ObservableCollection<(int Anio, int Mes, decimal Total)> ObtenerPagosPorMesDeCadaAnio()
         {
-            Autorizacion.Exigir(PermisoOperacion.VerReportesIngresos, "Consultar ingresos mensuales por año");
+            ExigirReportes("Consultar ingresos mensuales por año");
 
             var lista = new ObservableCollection<(int, int, decimal)>();
 
@@ -523,7 +541,7 @@ namespace Gym_System.Core
         // 8. Total histórico acumulado (Pagos + Visitas, seguro ante tablas vacías y preserva escala DECIMAL(18, 2))
         public decimal ObtenerTotal()
         {
-            Autorizacion.Exigir(PermisoOperacion.VerReportesIngresos, "Consultar total histórico de ingresos");
+            ExigirReportes("Consultar total histórico de ingresos");
 
             decimal total = 0m;
 
@@ -557,7 +575,7 @@ namespace Gym_System.Core
 
         public decimal ObtenerTotalDias(DateTime fechaReferencia)
         {
-            Autorizacion.Exigir(PermisoOperacion.VerReportesIngresos, "Consultar ingresos del día");
+            ExigirReportes("Consultar ingresos del día");
 
             decimal total = 0m;
             var rangoDia = ReportesPeriodoCalculador.CalcularRangoDia(fechaReferencia);
@@ -595,7 +613,7 @@ namespace Gym_System.Core
 
         public decimal ObtenerTotalSemana(DateTime fechaReferencia)
         {
-            Autorizacion.Exigir(PermisoOperacion.VerReportesIngresos, "Consultar ingresos de la semana");
+            ExigirReportes("Consultar ingresos de la semana");
 
             decimal total = 0m;
             var rangoSemana = ReportesPeriodoCalculador.CalcularSemanaLunesADomingo(fechaReferencia);
@@ -633,7 +651,7 @@ namespace Gym_System.Core
 
         public decimal ObtenerTotalMes(DateTime fechaReferencia)
         {
-            Autorizacion.Exigir(PermisoOperacion.VerReportesIngresos, "Consultar ingresos del mes");
+            ExigirReportes("Consultar ingresos del mes");
 
             decimal total = 0m;
             var rangoMes = ReportesPeriodoCalculador.CalcularRangoMes(fechaReferencia);
@@ -666,7 +684,7 @@ namespace Gym_System.Core
         // 12. Pagos Recientes (Top 10, conserva pagos de planes retirados e identifica vinculación conocida o desconocida)
         public List<PagoReciente> ObtenerPagosRecientes()
         {
-            Autorizacion.Exigir(PermisoOperacion.VerReportesIngresos, "Consultar pagos recientes");
+            ExigirReportes("Consultar pagos recientes");
 
             List<PagoReciente> lista = new List<PagoReciente>();
 
@@ -719,7 +737,7 @@ namespace Gym_System.Core
         // 13. Total de ingresos (pagos + visitas) en el rango de fechas inclusivo; sirve para comparar periodos.
         public decimal ObtenerTotalIngresosRango(DateTime fechaInicio, DateTime fechaFin)
         {
-            Autorizacion.Exigir(PermisoOperacion.VerReportesIngresos, "Consultar ingresos de un rango de fechas");
+            ExigirReportes("Consultar ingresos de un rango de fechas");
 
             decimal total = 0m;
             var rango = ReportesPeriodoCalculador.CalcularRangoFechaInclusivo(fechaInicio, fechaFin);
@@ -752,7 +770,7 @@ namespace Gym_System.Core
         // 14. Pagos de membresía del periodo con el nombre del socio (conserva planes retirados y socios eliminados)
         public List<PagoPeriodo> ObtenerPagosDelPeriodo(DateTime fechaInicio, DateTime fechaFin)
         {
-            Autorizacion.Exigir(PermisoOperacion.VerReportesIngresos, "Consultar pagos del periodo");
+            ExigirReportes("Consultar pagos del periodo");
 
             List<PagoPeriodo> lista = new List<PagoPeriodo>();
             var rango = ReportesPeriodoCalculador.CalcularRangoFechaInclusivo(fechaInicio, fechaFin);
@@ -802,7 +820,7 @@ namespace Gym_System.Core
         // 15. Movimientos recientes: pagos de membresía y visitas mezclados, del más reciente al más antiguo
         public List<ActividadReciente> ObtenerActividadReciente(int maximo)
         {
-            Autorizacion.Exigir(PermisoOperacion.VerReportesIngresos, "Consultar movimientos recientes");
+            ExigirReportes("Consultar movimientos recientes");
 
             List<ActividadReciente> lista = new List<ActividadReciente>();
 
