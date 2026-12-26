@@ -4024,13 +4024,16 @@ namespace Gym_System.Tests
                             string[] finales = new string[2];
                             using (Barrier salida = new Barrier(2))
                             {
-                                Task.WaitAll(Enumerable.Range(0, 2).Select(i => Task.Run(() =>
+                                Task[] carrera = Enumerable.Range(0, 2).Select(i => Task.Run(() =>
                                 {
                                     puestos[i].RegistrarReferenciaPendiente(socioCarrera, refs[i]);
-                                    salida.SignalAndWait(10000);
+                                    if (!salida.SignalAndWait(10000))
+                                        throw new TimeoutException("los dos puestos no se sincronizaron en 10 s y la carrera no se probó");
                                     try { finales[i] = puestos[i].RegistrarPago(socioCarrera, idPlanMes60, mostrado.FechaPago, mostrado.Monto, refs[i], "Efectivo", mostrado.CrearInstantaneaPlan()) ? "cobrado" : "rechazado"; }
                                     catch (CobroPrevioSinReconocerException ex) { finales[i] = ex.Aviso.Cobros.Single().ReferenciaOperacion == refs[1 - i] ? "detenido" : "otro cobro"; }
-                                })).ToArray());
+                                })).ToArray();
+                                try { Task.WaitAll(carrera); }
+                                catch (AggregateException ex) { throw new Exception("Vuelta " + vuelta + ": " + string.Join("; ", ex.InnerExceptions.Select(x => x.Message).Distinct())); }
                             }
                             if (string.Join(",", finales.OrderBy(x => x)) != "cobrado,detenido" || pagosDe(socioCarrera) != "1|349.50")
                                 throw new Exception("Vuelta " + vuelta + ": " + string.Join(",", finales) + ", " + estadoSocio(socioCarrera));
