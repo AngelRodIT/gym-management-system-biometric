@@ -12,6 +12,9 @@ namespace BiometricApp
         // La plantilla final, leída por FormAgregar después del enrolamiento
         public Fmd TemplateHuellaFinal { get; private set; }
 
+        // Último turno del lector que empezó esta ventana.
+        private int? _turno;
+
         public frmDBEnrollment()
         {
             InitializeComponent();
@@ -44,6 +47,7 @@ namespace BiometricApp
 
             // «Repetir captura», «Regresar» y cerrar la ventana empiezan otro turno: lo que termine de abrirse para este ya no hace nada.
             int turno = lector.Detener();
+            _turno = turno;
             TemplateHuellaFinal = null;
             ActualizarLabel("Conectando con el lector…", Color.FromArgb(70, 92, 46));
             lector.AbrirAsync().ContinueWith(apertura =>
@@ -71,7 +75,9 @@ namespace BiometricApp
         {
             // Primero el turno nuevo y después la plantilla: si la cuarta lectura del anterior se publica justo ahora, se borra
             // aquí; si aún se está procesando, el lector la descarta por ser de otro turno.
-            if (!lector.IniciarEnrolamiento(turno)) return;
+            int? nuevo = lector.EmpezarEnrolamiento(turno);
+            if (!nuevo.HasValue) return;
+            _turno = nuevo;
             TemplateHuellaFinal = null;
             PedirDedo();
         }
@@ -106,6 +112,9 @@ namespace BiometricApp
             if (disposing)
             {
                 DesuscribirEventos();
+                // Desechar la ventana sin cerrarla no pasa por FormClosing: sin esto, el lector seguiría capturando (o empezaría a hacerlo al
+                // terminar de abrirse) para nadie. Si el turno ya es de otro, no se toca.
+                if (TemplateHuellaFinal == null && _turno.HasValue) FingerprintManager.Instance.DetenerTurno(_turno.Value);
                 lock (_bitmapsPendientesLock)
                 {
                     DrenarBitmapsPendientes();

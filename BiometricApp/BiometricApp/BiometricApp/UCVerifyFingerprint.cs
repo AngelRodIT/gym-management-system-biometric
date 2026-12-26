@@ -118,12 +118,17 @@ namespace BiometricApp
 
         // Turno en que la recepción empezó a leer por última vez.
         private volatile int _turnoIniciado;
+        // Un aviso y el principio de una lectura llegan por hilos distintos: el motivo no debe guardarse después de haberse quitado.
+        private readonly object _falloLock = new object();
 
         // Quita el último aviso: el lector lee. Pedir el dedo solo es cierto durante ese turno, así que se comprueba al pintarlo.
         private void OnVerificacionIniciada(object sender, int turno)
         {
-            _turnoIniciado = turno;
-            UltimoFallo = null;
+            lock (_falloLock)
+            {
+                _turnoIniciado = turno;
+                UltimoFallo = null;
+            }
             ActualizarTexto("Coloque su dedo en el lector.", Color.Green, () => FingerprintManager.Instance.SigueEnRecepcion(turno));
         }
 
@@ -419,9 +424,18 @@ namespace BiometricApp
             }
         }
 
+        // Puede llegar, o pintarse, cuando la recepción ya volvió a leer: entonces el lector pide el dedo y el aviso no vale. No basta el
+        // turno del aviso: el fallo de un alta anterior sí se muestra si dejó a la recepción sin lector (#88).
         private void OnAvisoLector(object sender, AvisoLectorEventArgs e)
         {
-            MostrarError(e.Mensaje);
+            FingerprintManager lector = FingerprintManager.Instance;
+            Func<bool> vigente = () => !lector.IsOpen || lector.ModoActual != FingerprintManager.Modo.Verificacion;
+            lock (_falloLock)
+            {
+                if (!vigente()) return;
+                UltimoFallo = e.Mensaje;
+            }
+            ActualizarTexto("Error: " + e.Mensaje, Color.Red, vigente);
         }
 
         // Si desde entonces la recepción empezó otro turno, el lector ya pide el dedo: el descarte de antes no lo tapa (#90).

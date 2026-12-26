@@ -333,7 +333,13 @@ namespace BiometricApp
         {
             bool atascado;
             lock (_peticion) { atascado = !_cerrado && !_isOpen && (Abriendo || (_cierre != null && !_cierre.IsCompleted)); }
-            if (atascado && SigueEnRecepcion(turno)) Emitir(AvisoLector, motivo, turno, Stopwatch.GetTimestamp());
+            if (!atascado) return;
+
+            // Con el candado del turno: nadie puede empezar un alta ni volver a leer entre la comprobación y el aviso.
+            lock (_enrollFmds)
+            {
+                if (SigueEnRecepcion(turno)) Emitir(AvisoLector, motivo, turno, Stopwatch.GetTimestamp());
+            }
         }
 
         // Si termina cuando ya nadie espera, el lector queda abierto y detenido: la recepción lo retoma (VigilanteLector) y el alta que siga
@@ -662,9 +668,20 @@ namespace BiometricApp
                 return;
             }
 
-            NotificarFallo(pendiente != null ? AperturaLenta : error, anterior.Turno, anterior.Modo, false, anterior.Instante);
+            if (pendiente == null)
+            {
+                NotificarFallo(error, anterior.Turno, anterior.Modo, false, anterior.Instante);
+                return;
+            }
+
+            lock (_enrollFmds)
+            {
+                if (turno != _turno) return;
+                Emitir(AvisoLector, AperturaLenta, turno, Stopwatch.GetTimestamp());
+            }
+
             // Después del aviso, para que no tape el de que ya se puede poner el dedo.
-            if (pendiente != null) ContinuarAlAbrir(pendiente, turno);
+            ContinuarAlAbrir(pendiente, turno);
         }
 
         /// <summary>
@@ -674,10 +691,15 @@ namespace BiometricApp
         /// </summary>
         public bool IniciarEnrolamiento(int? soloTurno = null)
         {
-            if (!_isOpen || !CambiarModo(Modo.Enrolamiento, () => EsVigente(soloTurno)).HasValue) return false;
+            return EmpezarEnrolamiento(soloTurno).HasValue;
+        }
 
-            IniciarCaptura();
-            return true;
+        // Como IniciarEnrolamiento, pero devuelve el turno nuevo, o null si no empezó.
+        internal int? EmpezarEnrolamiento(int? soloTurno)
+        {
+            int? turno = _isOpen ? CambiarModo(Modo.Enrolamiento, () => EsVigente(soloTurno)) : null;
+            if (turno.HasValue) IniciarCaptura();
+            return turno;
         }
 
         /// <summary>
@@ -687,6 +709,12 @@ namespace BiometricApp
         public int Detener()
         {
             return CambiarModo(Modo.Ninguno).Value;
+        }
+
+        /// <summary>Como Detener, pero no hace nada si ese turno ya no es el vigente: el lector lo usa otro.</summary>
+        internal void DetenerTurno(int turno)
+        {
+            CambiarModo(Modo.Ninguno, () => EsVigente(turno));
         }
 
         /// <summary>La recepción se cierra: deja de verificar, salvo que el lector lo tenga una ventana de alta o de huella.</summary>
