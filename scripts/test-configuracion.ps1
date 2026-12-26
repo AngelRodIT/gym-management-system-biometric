@@ -284,6 +284,24 @@ public static class Prueba
             }
         }
 
+        // Se pidieron en una sesión y se ejecutan cuando ya entró otra administradora: no se hacen a su nombre (#120).
+        using (Sesion("jefa2", RolOperador.Admin))
+        {
+            long deJefa2 = SesionOperador.Generacion;
+            using (Sesion("jefa", RolOperador.Admin))
+            {
+                const string estado = "SELECT CONCAT((SELECT COUNT(*) FROM dbo.Miembros), '|', (SELECT COUNT(*) FROM dbo.AuditoriaOperaciones))";
+                string antes = Sql<string>(estado);
+                int respaldos = Respaldos(), archivos = Directory.GetFiles(carpeta).Length;
+                long vencido = Sql<long>("SELECT id FROM dbo.Miembros WHERE nombre = N'Vencido 13 meses'");
+                Comprobar("La limpieza, la exportación y el aviso pedidos en otra sesión no se ejecutan en la actual",
+                    Error(() => limpieza.Ejecutar(new[] { vencido }, 12, deJefa2)) is AutorizacionException &&
+                    Error(() => new_Exportacion().Exportar(carpeta, 2024, 1, deJefa2)) is AutorizacionException &&
+                    Error(() => limpieza.ContarPropuestos(deJefa2)) is AutorizacionException && SesionOperador.EstaAutenticado &&
+                    Sql<string>(estado) == antes && Respaldos() == respaldos && Directory.GetFiles(carpeta).Length == archivos, antes + " -> " + Sql<string>(estado));
+            }
+        }
+
         using (Sesion("jefa", RolOperador.Admin))
         {
             Comprobar("El plazo inicial es de 12 meses", limpieza.ObtenerMeses() == 12);
@@ -1153,7 +1171,7 @@ INSERT INTO dbo.Asistencias (IdMiembro, Origen, NombreSocioHistorico) SELECT id,
         $partes = $linea -split "`t", 3
         if ($partes.Count -eq 3) { Assert-Check $partes[1] ($partes[0] -eq "PASS") $partes[2] }
     }
-    Assert-Check "Se ejecutaron todas las comprobaciones" ($passedChecks + $failedChecks -ge 91) "$($passedChecks + $failedChecks)"
+    Assert-Check "Se ejecutaron todas las comprobaciones" ($passedChecks + $failedChecks -ge 92) "$($passedChecks + $failedChecks)"
 } catch {
     Assert-Check "Prueba de configuración" $false $_.Exception.Message
 } finally {

@@ -1299,6 +1299,47 @@ namespace Gym_System.Tests
                         }
                     }
                 });
+
+                // Cada paso del cobro en segundo plano se ejecuta cuando ya entró otro operador (#120).
+                Ejecutar(resultados, "Cobro (#120): con la sesión de quien confirmó, ningún paso se ejecuta en la sesión de otro operador", () =>
+                {
+                    Autorizacion.ConfigurarValidadorOperador(id => new OperadorResumen(id, "recep.ui", "Recepcion UI", RolOperador.Recepcion, true, false, reloj));
+                    using (SesionOperador.UsarContextoTemporal(new OperadorAutenticado(3L, "recep.ui", "Recepcion UI", RolOperador.Recepcion, reloj), reloj))
+                    {
+                        Miembro_Conexion conexion = new Miembro_Conexion(connNoSql) { SesionEsperada = SesionOperador.Generacion };
+                        ControlReintentoCobro ctrl = new ControlReintentoCobro(new RegistroReferenciasCobroPendientes());
+                        bool ep;
+                        string referencia = ctrl.ObtenerOReutilizarReferenciaUnicaPorSocio(77, 1, reloj, 500m, out ep);
+                        InstantaneaPlanMostrado plan = new InstantaneaPlanMostrado("Plan Mensual", 500m, 1, "Meses", reloj, reloj.AddMonths(1));
+                        Action[] pasos =
+                        {
+                            () => conexion.VerificarPagoPendiente(77, referencia),
+                            () => conexion.ConsultarCobrosPrevios(77, referencia),
+                            () => conexion.RegistrarReferenciaPendiente(77, referencia),
+                            () => conexion.RegistrarPago(77, 1, reloj, 500m, referencia, "Efectivo", plan),
+                            () => conexion.AnularReferenciaPendiente(77, referencia, "Prueba 120"),
+                            () => ctrl.AnularPendienteEnServidor(conexion, 77, "Prueba 120")
+                        };
+
+                        foreach (Action paso in pasos)
+                            AssertLanza<SqlException>(paso);   // en su propia sesión se autorizan y llegan a SQL, que aquí no responde
+
+                        // Otro operador, y también el mismo que vuelve a entrar: es otra sesión.
+                        foreach (long entra in new[] { 4L, 3L })
+                        {
+                            SesionOperador.Iniciar(new OperadorAutenticado(entra, "recep.ui", "Recepcion UI", RolOperador.Recepcion, reloj), reloj);
+                            foreach (Action paso in pasos)
+                                AssertLanza<AutorizacionException>(paso);
+                            if (SesionOperador.Actual == null || SesionOperador.Actual.Id != entra)
+                                throw new Exception("El rechazo cerró la sesión del operador que entró.");
+                        }
+
+                        ClaveOperacionCobro clave;
+                        string pendiente;
+                        if (!ctrl.TryObtenerPendientePorSocio(77, out clave, out pendiente) || pendiente != referencia)
+                            throw new Exception("El rechazo perdió la referencia pendiente.");
+                    }
+                });
             }
             finally
             {
@@ -4297,6 +4338,128 @@ namespace Gym_System.Tests
                         if (!tarea.Result.Cobros.Any(c => c.Id == idEnCurso))
                             throw new Exception("La consulta no vio el cobro por el que esperó.");
                     });
+
+                    // ---- #120: la sesión cambia entre dos pasos del cobro ----
+                    // El relevo ocurre cuando ya se autorizaron «tras» operaciones: al reanudar la ventana después de la última o, si aún
+                    // no hubo ninguna en segundo plano, al crear la conexión. Sin esperas: siempre en el mismo punto.
+                    Action<string, int, EstadoInterfazCobro, int, int> probarRelevo = (accion, tras, estado, pagos, anuladas) =>
+                    {
+                        Func<long, OperadorResumen> validador = id => id == recepcionOperadorId
+                            ? new OperadorResumen(id, "recep.sql.comp", "Recepcion SQL Comprobantes", RolOperador.Recepcion, true, false, relojUtc)
+                            : new OperadorResumen(id, "admin.sql.comp", "Admin SQL Comprobantes", RolOperador.Admin, true, false, relojUtc);
+                        int autorizadas = 0;
+                        bool vigilar = false, relevado = false;
+                        Action relevarSiToca = () =>
+                        {
+                            if (!vigilar || relevado || Volatile.Read(ref autorizadas) != tras) return;
+                            relevado = true;
+                            SesionOperador.Iniciar(opAdmin, relojUtc);
+                        };
+                        Autorizacion.ConfigurarValidadorOperador(id => { if (vigilar) Interlocked.Increment(ref autorizadas); return validador(id); });
+                        try
+                        {
+                            using (SesionOperador.UsarContextoTemporal(opRecep, relojUtc))
+                            EjecutarEnStaConDispatcher((registrarErrorNoControlado) =>
+                            {
+                                SynchronizationContext.SetSynchronizationContext(new ContextoConRelevo(Dispatcher.CurrentDispatcher, relevarSiToca));
+                                long socio = crearSocio("Socio Relevo 120");
+                                ControlReintentoCobro ctrl = new ControlReintentoCobro(new RegistroReferenciasCobroPendientes());
+                                string referencia = null;
+                                if (accion == "continuar")
+                                {
+                                    miembrosRuntime.RegistrarReferenciaPendiente(socio, CobroReferencia.GenerarNueva());
+                                    envejecerIntentos(socio);
+                                }
+                                else if (accion != "cobrar" && accion != "abrir")
+                                {
+                                    // Un intento anterior del mismo operador que quedó sin respuesta, cobrado o no.
+                                    ResumenCobro r = miembrosRuntime.PrepararResumenCobro(socio, idPlanMes60, DateTime.Today);
+                                    bool eraPendiente;
+                                    referencia = ctrl.ObtenerOReutilizarReferenciaUnicaPorSocio(socio, r.IdMembresia, r.FechaPago, r.Monto, out eraPendiente);
+                                    ctrl.GuardarContextoPendiente(socio, r.IdMembresia, r.FechaPago, r.Monto, "Tarjeta", r.CrearInstantaneaPlan());
+                                    miembrosRuntime.RegistrarReferenciaPendiente(socio, referencia);
+                                    if (pagos == 1)
+                                        miembrosRuntime.RegistrarPago(socio, r.IdMembresia, r.FechaPago, r.Monto, referencia, "Tarjeta", r.CrearInstantaneaPlan());
+                                }
+
+                                Func<PagoButWindow> abrir = () => new PagoButWindow(
+                                    socio,
+                                    ctrl,
+                                    () => { relevarSiToca(); return new Miembro_Conexion(runtimeConnectionString); },
+                                    () => new Membresias_conexion(runtimeConnectionString),
+                                    (msg, title, btn, img) => MessageBoxResult.Yes);
+                                PagoButWindow win = abrir();
+                                Action<bool, string> exigir = (correcto, detalle) =>
+                                {
+                                    if (!correcto)
+                                        throw new Exception(accion + ", relevo tras " + tras + ": " + detalle + " (Estado=" + win.Coordinador.EstadoActual + ", " + win.Coordinador.MensajeEstado + ", " + estadoSocio(socio) + ").");
+                                };
+                                if (accion == "cobrar") llegarAlResumen(win);
+                                if (accion == "reintentar") win.Coordinador.RegistrarVerificacionNoEncontrado();
+                                if (accion == "continuar") AbrirConComprobacion(win);
+
+                                vigilar = true;
+                                if (accion == "abrir")
+                                {
+                                    AssertLanza<AutorizacionException>(() => AbrirConComprobacion(win));
+                                }
+                                else
+                                {
+                                    pulsar(accion == "cobrar" ? win.btnConfirmarCobro : accion == "reintentar" ? win.btnReintentarMismaRef : accion == "verificar" ? win.btnVerificarCobro :
+                                        accion == "anular" ? win.btnAnularPendiente : win.btnCobroPrevioContinuar);
+                                    EsperarFinCobroEnDispatcher(win, 15000);
+                                }
+                                vigilar = false;
+
+                                exigir(relevado && !win.CobroEnCurso && SesionOperador.Actual != null && SesionOperador.Actual.Id == adminOperadorId, "no hubo relevo o afectó a quien entró");
+                                exigir(win.Coordinador.EstadoActual == estado && pagosDe(socio).StartsWith(pagos + "|", StringComparison.Ordinal) &&
+                                    contar("ReferenciasCobroAnuladas", "IdMiembro = " + socio) == anuladas, "estado inesperado");
+                                string deQuienEntro = "IdMiembro = " + socio + " AND OperadorId = " + adminOperadorId;
+                                exigir(contar("Pagos", deQuienEntro) + contar("ReferenciasCobroEmitidas", deQuienEntro) + contar("ReferenciasCobroAnuladas", deQuienEntro) == 0, "quedó algo a nombre de quien entró");
+                                exigir(accion != "continuar" || win.Coordinador.AvisoCobroPrevio != null, "se dio por revisado el intento anterior");
+
+                                ClaveOperacionCobro clave;
+                                string pendiente;
+                                bool hayPendiente = ctrl.TryObtenerPendientePorSocio(socio, out clave, out pendiente);
+                                exigir(hayPendiente == (estado == EstadoInterfazCobro.ResultadoIncierto), "pendiente=" + hayPendiente);
+                                if (!hayPendiente) return;
+                                exigir(win.Coordinador.ReferenciaIncierta == pendiente && (referencia == null || pendiente == referencia) &&
+                                    !win.Coordinador.PuedeReintentarMismaReferencia && win.Coordinador.PuedeVerificarPendiente && win.Coordinador.PuedeAnularPendiente, "no quedó por verificar");
+
+                                // Quien entró abre el cobro, lo verifica y, solo si no existe, lo confirma en su sesión: un único cargo.
+                                win = abrir();
+                                pulsar(win.btnVerificarCobro);
+                                EsperarFinCobroEnDispatcher(win, 15000);
+                                if (pagos == 0)
+                                {
+                                    exigir(win.Coordinador.PuedeReintentarMismaReferencia, "no se pudo verificar");
+                                    pulsar(win.btnReintentarMismaRef);
+                                    EsperarFinCobroEnDispatcher(win, 15000);
+                                }
+                                exigir(win.CobroConfirmado && pagosDe(socio) == "1|349.50" && contar("Pagos", "ReferenciaOperacion = N'" + pendiente + "' AND OperadorId = " +
+                                    (pagos == 0 ? adminOperadorId : recepcionOperadorId)) == 1, "no se resolvió con un solo cargo");
+                            });
+                        }
+                        finally
+                        {
+                            Autorizacion.ConfigurarValidadorOperador(validador);
+                        }
+                    };
+
+                    EstadoInterfazCobro porVerificar = EstadoInterfazCobro.ResultadoIncierto;
+                    Ejecutar(resultados, "SQL (#120): relevo antes de comprobar cobros previos: no se emite ni se cobra nada", () => probarRelevo("cobrar", 1, EstadoInterfazCobro.Seleccion, 0, 0));
+                    Ejecutar(resultados, "SQL (#120): relevo antes de emitir la referencia: sin cargo y pendiente de verificar", () => probarRelevo("cobrar", 2, porVerificar, 0, 0));
+                    Ejecutar(resultados, "SQL (#120): relevo entre la emisión y RegistrarPago: el cobro no queda a nombre de quien entró, sino pendiente de verificar", () => probarRelevo("cobrar", 3, porVerificar, 0, 0));
+                    Ejecutar(resultados, "SQL (#120): relevo con el cobro ya confirmado en SQL: se muestra confirmado, a nombre de quien cobró", () => probarRelevo("cobrar", 4, EstadoInterfazCobro.Confirmado, 1, 0));
+                    foreach (int tras in new[] { 1, 2, 3, 4 })
+                        Ejecutar(resultados, "SQL (#120): relevo en el reintento de una pendiente, tras " + tras + " de sus 5 autorizaciones: sin cargo y sigue pendiente", () => probarRelevo("reintentar", tras, porVerificar, 0, 0));
+                    Ejecutar(resultados, "SQL (#120): relevo al reintentar una pendiente que ya se cobró: no se da por no cobrada ni se cobra otra vez", () => probarRelevo("reintentar", 1, porVerificar, 1, 0));
+                    Ejecutar(resultados, "SQL (#120): relevo al verificar una pendiente sin cobrar: no se ofrece reintentarla sin verificar", () => probarRelevo("verificar", 1, porVerificar, 0, 0));
+                    Ejecutar(resultados, "SQL (#120): relevo al verificar una pendiente ya cobrada: sigue por verificar y no se cobra otra vez", () => probarRelevo("verificar", 1, porVerificar, 1, 0));
+                    Ejecutar(resultados, "SQL (#120): relevo antes de anular la pendiente: no se anula", () => probarRelevo("anular", 1, porVerificar, 0, 0));
+                    Ejecutar(resultados, "SQL (#120): relevo antes de anular el intento de otro puesto: no se anula y el aviso sigue", () => probarRelevo("continuar", 0, EstadoInterfazCobro.Seleccion, 0, 0));
+                    Ejecutar(resultados, "SQL (#120): relevo tras anular el intento de otro puesto: consta quien lo anuló y el aviso sigue", () => probarRelevo("continuar", 1, EstadoInterfazCobro.Seleccion, 0, 1));
+                    Ejecutar(resultados, "SQL (#120): relevo al abrir el cobro: la comprobación no se hace en la sesión de quien entró", () => probarRelevo("abrir", 0, EstadoInterfazCobro.Seleccion, 0, 0));
                 }
                 finally
                 {
@@ -4362,6 +4525,37 @@ namespace Gym_System.Tests
                 throw new Exception("Excepción no controlada escapada de manejador async void en PagoButWindow: " + errorNoControlado.GetType().Name + ": " + errorNoControlado.Message);
             if (errorPrincipal != null)
                 throw errorPrincipal;
+        }
+
+        // Reanuda en el Dispatcher lo que sigue a cada await y ejecuta antes «alReanudar»: el punto exacto entre dos pasos en segundo plano (#120).
+        private sealed class ContextoConRelevo : SynchronizationContext
+        {
+            private readonly Dispatcher _dispatcher;
+            private readonly Action _alReanudar;
+
+            internal ContextoConRelevo(Dispatcher dispatcher, Action alReanudar)
+            {
+                _dispatcher = dispatcher;
+                _alReanudar = alReanudar;
+            }
+
+            public override void Post(SendOrPostCallback d, object state)
+            {
+                _dispatcher.BeginInvoke(DispatcherPriority.Normal, (Action)(() =>
+                {
+                    SynchronizationContext previo = Current;
+                    SetSynchronizationContext(this);
+                    try
+                    {
+                        _alReanudar();
+                        d(state);
+                    }
+                    finally
+                    {
+                        SetSynchronizationContext(previo);
+                    }
+                }));
+            }
         }
 
         private static void DrenarDispatcher(Dispatcher dispatcher, int maxMs)

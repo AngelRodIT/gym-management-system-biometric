@@ -102,6 +102,17 @@ namespace Sistema_Gimnasio
         }
 
         /// <summary>
+        /// Conexión ligada a la sesión de quien inició la acción. Entre un paso en segundo plano y el siguiente puede cerrarse esa sesión
+        /// y entrar otro operador: los pasos que falten se rechazan en vez de hacerse a su nombre (#120).
+        /// </summary>
+        private Miembro_Conexion CrearConexion(long sesion)
+        {
+            Miembro_Conexion conexion = _crearMiembroConexion();
+            conexion.SesionEsperada = sesion;
+            return conexion;
+        }
+
+        /// <summary>
         /// Al abrir el cobro, por cualquier vía, avisa si el socio ya tiene un cobro recién registrado o un intento sin terminar
         /// (p. ej. SQL confirmó el cobro y la aplicación se cerró antes de saberlo, #107). Con una pendiente de este mismo programa
         /// no hace falta: la ventana ya obliga a resolverla.
@@ -113,7 +124,7 @@ namespace Sistema_Gimnasio
                 return;
             }
 
-            AvisoCobroPrevio aviso = await ConsultarCobroPrevioAsync(_crearMiembroConexion(), null);
+            AvisoCobroPrevio aviso = await ConsultarCobroPrevioAsync(CrearConexion(SesionOperador.Generacion), null);
 
             // Si mientras tanto el operador ya está confirmando, esa confirmación hace su propia comprobación.
             if (aviso == null || _cobroEnCurso || _coordinador.AvisoCobroPrevio != null || !_coordinador.PuedeIniciarNuevoCobro)
@@ -161,6 +172,7 @@ namespace Sistema_Gimnasio
                 return;
             }
 
+            long sesion = SesionOperador.Generacion;
             _cobroEnCurso = true;
             ActualizarInterfazEstado();
             try
@@ -186,7 +198,7 @@ namespace Sistema_Gimnasio
                 AvisoCobroPrevio restante = null;
                 if (aviso.Referencias.Count > 0)
                 {
-                    Miembro_Conexion conexion = _crearMiembroConexion();
+                    Miembro_Conexion conexion = CrearConexion(sesion);
                     foreach (ReferenciaSinResolver intento in aviso.Referencias)
                     {
                         if (soloComprobar)
@@ -607,6 +619,8 @@ namespace Sistema_Gimnasio
                 return;
             }
 
+            long sesion = SesionOperador.Generacion;
+
             ClaveOperacionCobro clavePendiente;
             string referenciaPendiente;
             if (!_controlReintento.TryObtenerPendientePorSocio(_idMiembro, out clavePendiente, out referenciaPendiente))
@@ -622,8 +636,8 @@ namespace Sistema_Gimnasio
 
             try
             {
-                Autorizacion.Exigir(PermisoOperacion.CobrarPlan, "Verificar estado de cobro pendiente");
-                Miembro_Conexion conexion = _crearMiembroConexion();
+                Autorizacion.Exigir(PermisoOperacion.CobrarPlan, "Verificar estado de cobro pendiente", sesion);
+                Miembro_Conexion conexion = CrearConexion(sesion);
 
                 // Verificación bloqueante (UPDLOCK en Miembros + READCOMMITTEDLOCK en Pagos) para
                 // esperar a cualquier transacción de cobro en curso incluso bajo READ_COMMITTED_SNAPSHOT.
@@ -722,6 +736,8 @@ namespace Sistema_Gimnasio
                 return;
             }
 
+            long sesion = SesionOperador.Generacion;
+
             ClaveOperacionCobro clavePendiente;
             string referenciaPendiente;
             if (!_controlReintento.TryObtenerPendientePorSocio(_idMiembro, out clavePendiente, out referenciaPendiente))
@@ -752,8 +768,8 @@ namespace Sistema_Gimnasio
 
             try
             {
-                Autorizacion.Exigir(PermisoOperacion.CobrarPlan, "Anular cobro pendiente");
-                Miembro_Conexion conexion = _crearMiembroConexion();
+                Autorizacion.Exigir(PermisoOperacion.CobrarPlan, "Anular cobro pendiente", sesion);
+                Miembro_Conexion conexion = CrearConexion(sesion);
                 ResultadoAnulacionReferencia resultado = await Task.Run(() =>
                     _controlReintento.AnularPendienteEnServidor(
                         conexion,
@@ -848,6 +864,9 @@ namespace Sistema_Gimnasio
             {
                 return;
             }
+
+            // La sesión de quien confirma el cobro: la exigen todos los pasos siguientes (#120).
+            long sesion = SesionOperador.Generacion;
 
             bool esReintentoDesdeIncierto = _coordinador.EstadoActual == EstadoInterfazCobro.ResultadoIncierto;
             if (esReintentoDesdeIncierto && !_coordinador.PuedeReintentarMismaReferencia)
@@ -968,9 +987,10 @@ namespace Sistema_Gimnasio
             {
                 Autorizacion.Exigir(
                     PermisoOperacion.CobrarPlan,
-                    "Cobrar plan de membresía");
+                    "Cobrar plan de membresía",
+                    sesion);
 
-                Miembro_Conexion conexion = _crearMiembroConexion();
+                Miembro_Conexion conexion = CrearConexion(sesion);
 
                 // Antes de generar un GUID nuevo, buscar cualquier referencia pendiente del socio
                 // y consultar siempre en SQL con lectura confirmada bloqueante si ya se confirmó.
@@ -1127,11 +1147,12 @@ namespace Sistema_Gimnasio
             }
             catch (AutorizacionException ex)
             {
-                // Un cobro nuevo se rechaza siempre antes de confirmarse en el servidor. En un reintento, el intento anterior pudo
-                // quedar cobrado: sigue sin resolver hasta verificarlo.
-                if (tienePendienteSocio)
+                // Este intento se rechazó antes de confirmarse, pero su referencia pudo quedar emitida, y en un reintento el intento
+                // anterior pudo quedar cobrado: la referencia sigue pendiente hasta verificarla.
+                string refPendiente = tienePendienteSocio ? referenciaPendiente : referenciaOperacion;
+                if (refPendiente != null)
                 {
-                    _coordinador.RegistrarResultadoIncierto(referenciaPendiente, ex.Message, verificadoNoExiste: false);
+                    _coordinador.RegistrarResultadoIncierto(refPendiente, ex.Message, verificadoNoExiste: false, planMostrado: planMostrado, medioPago: medioPago);
                 }
                 else
                 {

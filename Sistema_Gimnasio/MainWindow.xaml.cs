@@ -569,7 +569,8 @@ namespace Sistema_Gimnasio
             if (!Autorizacion.TienePermisoActual(PermisoOperacion.ConfigurarSistema)) return;
 
             OperadorAutenticado operador = SesionOperador.Actual;
-            Task.Run(() => new LimpiezaSocios().ContarPropuestos()).ContinueWith(t =>
+            long sesion = SesionOperador.Generacion;
+            Task.Run(() => new LimpiezaSocios().ContarPropuestos(sesion)).ContinueWith(t =>
             {
                 // Leer la excepción la marca como observada.
                 int total = t.Exception == null ? t.Result : 0;

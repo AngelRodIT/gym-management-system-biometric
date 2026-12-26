@@ -2060,6 +2060,12 @@ namespace Gym_System.Core
 
         public ResultadoRegistroPago UltimoResultadoPago { get; private set; }
 
+        /// <summary>
+        /// <see cref="SesionOperador.Generacion"/> de quien confirmó el cobro. Todas las operaciones de cobro de esta instancia la
+        /// exigen: si al ejecutarse ya hay otra sesión o ninguna, se rechazan sin escribir nada (#120). Con null usan la actual.
+        /// </summary>
+        public long? SesionEsperada { get; set; }
+
         public Miembro_Conexion()
         {
             ConnectionStringSettings settings = ConfigurationManager.ConnectionStrings["GymDbConnection"];
@@ -2679,7 +2685,8 @@ namespace Gym_System.Core
         {
             Autorizacion.Exigir(
                 PermisoOperacion.CobrarPlan,
-                "Preparar resumen de cobro");
+                "Preparar resumen de cobro",
+                SesionEsperada);
 
             if (idMiembro <= 0)
             {
@@ -2814,8 +2821,9 @@ namespace Gym_System.Core
         {
             OperadorAutenticado operador = Autorizacion.Exigir(
                 PermisoOperacion.CobrarPlan,
-                "Cobrar plan de membresía");
-            long generacionSesion = SesionOperador.ObtenerGeneracionSiCoincide(operador);
+                "Cobrar plan de membresía",
+                SesionEsperada);
+            long generacionSesion = SesionEsperada ?? SesionOperador.ObtenerGeneracionSiCoincide(operador);
             if (generacionSesion <= 0)
             {
                 Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, PermisoOperacion.CobrarPlan);
@@ -2847,8 +2855,9 @@ namespace Gym_System.Core
         {
             OperadorAutenticado operador = Autorizacion.Exigir(
                 PermisoOperacion.CobrarPlan,
-                "Cobrar plan de membresía");
-            long generacionSesion = SesionOperador.ObtenerGeneracionSiCoincide(operador);
+                "Cobrar plan de membresía",
+                SesionEsperada);
+            long generacionSesion = SesionEsperada ?? SesionOperador.ObtenerGeneracionSiCoincide(operador);
             if (generacionSesion <= 0)
             {
                 Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, PermisoOperacion.CobrarPlan);
@@ -3437,8 +3446,9 @@ namespace Gym_System.Core
         {
             OperadorAutenticado operador = Autorizacion.Exigir(
                 PermisoOperacion.CobrarPlan,
-                "Registrar referencia pendiente de cobro");
-            long generacionSesion = SesionOperador.ObtenerGeneracionSiCoincide(operador);
+                "Registrar referencia pendiente de cobro",
+                SesionEsperada);
+            long generacionSesion = SesionEsperada ?? SesionOperador.ObtenerGeneracionSiCoincide(operador);
             if (generacionSesion <= 0)
             {
                 Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, PermisoOperacion.CobrarPlan);
@@ -3639,8 +3649,9 @@ namespace Gym_System.Core
         {
             OperadorAutenticado operador = Autorizacion.Exigir(
                 PermisoOperacion.CobrarPlan,
-                "Anular cobro pendiente");
-            long generacionSesion = SesionOperador.ObtenerGeneracionSiCoincide(operador);
+                "Anular cobro pendiente",
+                SesionEsperada);
+            long generacionSesion = SesionEsperada ?? SesionOperador.ObtenerGeneracionSiCoincide(operador);
             if (generacionSesion <= 0)
             {
                 Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, PermisoOperacion.CobrarPlan);
@@ -3925,7 +3936,8 @@ namespace Gym_System.Core
         {
             Autorizacion.Exigir(
                 PermisoOperacion.CobrarPlan,
-                "Consultar cobro por referencia de operación");
+                "Consultar cobro por referencia de operación",
+                SesionEsperada);
 
             string referenciaNormalizada = CobroReferencia.Normalizar(referenciaOperacion);
 
@@ -3950,7 +3962,8 @@ namespace Gym_System.Core
         {
             Autorizacion.Exigir(
                 PermisoOperacion.CobrarPlan,
-                "Verificar cobro pendiente con lectura confirmada");
+                "Verificar cobro pendiente con lectura confirmada",
+                SesionEsperada);
 
             if (idMiembro <= 0)
             {
@@ -4008,7 +4021,8 @@ namespace Gym_System.Core
         {
             Autorizacion.Exigir(
                 PermisoOperacion.CobrarPlan,
-                "Comprobar cobros recientes del socio");
+                "Comprobar cobros recientes del socio",
+                SesionEsperada);
 
             if (idMiembro <= 0)
             {
@@ -4245,7 +4259,8 @@ namespace Gym_System.Core
         {
             Autorizacion.Exigir(
                 PermisoOperacion.CobrarPlan,
-                "Consultar comprobantes internos del socio");
+                "Consultar comprobantes internos del socio",
+                SesionEsperada);
 
             if (idMiembro <= 0)
             {
@@ -4294,7 +4309,8 @@ namespace Gym_System.Core
         {
             Autorizacion.Exigir(
                 PermisoOperacion.CobrarPlan,
-                "Consultar comprobante interno por identificador de pago");
+                "Consultar comprobante interno por identificador de pago",
+                SesionEsperada);
 
             if (idPago <= 0)
             {
@@ -4339,7 +4355,8 @@ namespace Gym_System.Core
         {
             Autorizacion.Exigir(
                 PermisoOperacion.CobrarPlan,
-                "Consultar comprobante interno por referencia de operación");
+                "Consultar comprobante interno por referencia de operación",
+                SesionEsperada);
 
             string referenciaNormalizada = CobroReferencia.Normalizar(referenciaOperacion);
 
@@ -4380,7 +4397,8 @@ namespace Gym_System.Core
         {
             Autorizacion.Exigir(
                 PermisoOperacion.CobrarPlan,
-                "Consultar comprobante interno por folio");
+                "Consultar comprobante interno por folio",
+                SesionEsperada);
 
             if (string.IsNullOrWhiteSpace(folio))
             {
@@ -4949,8 +4967,9 @@ namespace Gym_System.Core
         {
             OperadorAutenticado operador = Autorizacion.Exigir(
                 PermisoOperacion.CobrarPlan,
-                "Registrar historial de cobro de plan");
-            long generacionSesion = SesionOperador.ObtenerGeneracionSiCoincide(operador);
+                "Registrar historial de cobro de plan",
+                SesionEsperada);
+            long generacionSesion = SesionEsperada ?? SesionOperador.ObtenerGeneracionSiCoincide(operador);
             if (generacionSesion <= 0)
             {
                 Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, PermisoOperacion.CobrarPlan);
