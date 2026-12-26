@@ -155,27 +155,62 @@ namespace Sistema_Gimnasio
             MainWindow principal = Application.Current != null ? Application.Current.MainWindow as MainWindow : null;
             if (principal != null && !principal._bloqueoEnCurso && SesionOperador.EstaAutenticado)
             {
-                MostrarAvisosPendientes();
+                principal.MostrarAvisosPendientes();
             }
         }
 
-        private static void MostrarAvisosPendientes()
+        // Sesión que tiene un aviso abierto: lo que llegue entretanto lo muestra ese mismo bucle.
+        private static long? _sesionConAviso;
+
+        private void MostrarAvisosPendientes()
         {
-            // Se repite porque mientras uno está abierto puede llegar otro.
             int reservados = 0;
-            while (SesionOperador.EstaAutenticado)
+            long sesion = SesionOperador.Generacion;
+            if (_sesionConAviso == sesion) return;
+
+            _sesionConAviso = sesion;
+            while (SesionOperador.EstaAutenticado && SesionOperador.Generacion == sesion)
             {
-                List<string> textos = _avisosPendientes.Where(a => Autorizacion.TienePermisoActual(a.Key)).Select(a => a.Value).ToList();
-                _avisosPendientes.RemoveAll(a => Autorizacion.TienePermisoActual(a.Key));
-                if (_avisosPendientes.Count > reservados)
+                List<KeyValuePair<PermisoOperacion, string>> visibles = _avisosPendientes.Where(a => Autorizacion.TienePermisoActual(a.Key)).ToList();
+                List<string> textos = visibles.Select(a => a.Value).ToList();
+                if (_avisosPendientes.Count - visibles.Count > reservados)
                 {
                     textos.Add("Una entrada pedida en una sesión anterior quedó por revisar. Tu cuenta no puede ver el detalle: avisa a quien la pidió o a un administrador.");
                 }
 
-                reservados = _avisosPendientes.Count;
-                if (textos.Count == 0) return;
-                MessageBox.Show(string.Join("\n\n", textos), "Entrada por revisar", MessageBoxButton.OK, MessageBoxImage.Warning);
+                reservados = _avisosPendientes.Count - visibles.Count;
+                if (textos.Count == 0) break;
+                AbrirAviso(string.Join("\n\n", textos));
+
+                // Si lo cerró un bloqueo, nadie lo aceptó: se conserva para el siguiente inicio de sesión.
+                if (SesionOperador.EstaAutenticado && SesionOperador.Generacion == sesion) visibles.ForEach(a => _avisosPendientes.Remove(a));
             }
+
+            if (_sesionConAviso == sesion) _sesionConAviso = null;
+        }
+
+        // Una ventana y no un MessageBox: el bloqueo la oculta y la cierra como a las demás, y no deja los datos a la vista (#122).
+        private void AbrirAviso(string texto)
+        {
+            Button aceptar = new Button { Content = "Aceptar", IsDefault = true, IsCancel = true, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 16, 0, 0) };
+            aceptar.SetResourceReference(StyleProperty, "PrimaryAction");
+            StackPanel contenido = new StackPanel { Margin = new Thickness(20) };
+            contenido.Children.Add(new TextBlock { Text = texto, TextWrapping = TextWrapping.Wrap, FontSize = 14 });
+            contenido.Children.Add(aceptar);
+            Window aviso = new Window
+            {
+                Title = "Entrada por revisar",
+                Owner = IsVisible ? (Window)this : _ventanaAcceso,
+                Width = 480,
+                SizeToContent = SizeToContent.Height,
+                ResizeMode = ResizeMode.NoResize,
+                WindowStartupLocation = WindowStartupLocation.CenterScreen,
+                Content = contenido
+            };
+            aviso.SetResourceReference(BackgroundProperty, "DialogBg");
+            aviso.SetResourceReference(ForegroundProperty, "Ink");
+            aceptar.Click += (s, e) => aviso.Close();
+            aviso.ShowDialog();
         }
 
         private void BloquearPorInactividadOCambio(bool porInactividad, string mensajeBloqueo)

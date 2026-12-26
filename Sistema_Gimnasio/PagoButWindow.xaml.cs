@@ -67,7 +67,14 @@ namespace Sistema_Gimnasio
             _controlReintento = controlReintento ?? throw new ArgumentNullException(nameof(controlReintento));
             _crearMiembroConexion = crearMiembroConexion ?? throw new ArgumentNullException(nameof(crearMiembroConexion));
             _crearMembresiasConexion = crearMembresiasConexion ?? throw new ArgumentNullException(nameof(crearMembresiasConexion));
-            _mostrarMensaje = mostrarMensaje ?? throw new ArgumentNullException(nameof(mostrarMensaje));
+            if (mostrarMensaje == null) throw new ArgumentNullException(nameof(mostrarMensaje));
+            // Un cobro puede terminar después del bloqueo: con la ventana cerrada o sin sesión no se muestra nada a quien esté delante. Lo que
+            // no se sepa sigue pendiente y aparece al volver a abrir el cobro del socio (#122).
+            bool cerrada = false;
+            Closed += (s, e) => cerrada = true;
+            _mostrarMensaje = (mensaje, titulo, botones, icono) => cerrada || !SesionOperador.EstaAutenticado
+                ? MessageBoxResult.None
+                : mostrarMensaje(mensaje, titulo, botones, icono);
 
             InitializeComponent();
             _idMiembro = idMiembro;

@@ -611,6 +611,15 @@ namespace Gym_System.Tests
         }
     }
 
+    internal sealed class AuditoriaFalsa : IRepositorioAuditoria
+    {
+        public Action<EventoAuditoria> AlInsertar;
+        public long Insertar(EventoAuditoria evento) { AlInsertar(evento); return 1L; }
+        public List<EventoAuditoria> Consultar(DateTime? desdeUtc, DateTime? hastaUtc, string categoria, string trimestre, bool incluirArchivados, int limite) { return new List<EventoAuditoria>(); }
+        public List<ResumenTrimestreAuditoria> ObtenerResumenTrimestral() { return new List<ResumenTrimestreAuditoria>(); }
+        public int MarcarTrimestreArchivado(string trimestre, long adminOperadorId, DateTime archivadoUtc, EventoAuditoria eventoArchivo) { return 0; }
+    }
+
     public static class AsistenciaSuiteRunner
     {
         private const string ConnSqlCaido = "Server=127.0.0.1,1;Database=NoDebeAbrirSql;Integrated Security=True;Connect Timeout=1;Pooling=False;";
@@ -1363,6 +1372,36 @@ namespace Gym_System.Tests
                         svc.RegistrarManual(11, "  Lector\tsin   respuesta  ");
                         if (repo.Ultima.Origen != OrigenAsistencia.Manual || repo.Ultima.Motivo != "Lector sin respuesta" || repo.Ultima.Operador.Usuario != "recep.mem")
                             throw new Exception("Solicitud manual incorrecta: " + repo.Ultima.Motivo);
+                    }
+                });
+
+                Ejecutar(resultados, "Cierre (#122): al bloquear o salir, la sesión local ya está cerrada y el token revocado cuando se escribe la auditoría, que conserva operador, operación y hora", () =>
+                {
+                    Action<byte[]> cerradorPrevio = SesionOperador.CerradorSesionServidor;
+                    try
+                    {
+                        foreach (bool porInactividad in new[] { false, true })
+                        {
+                            byte revocado = 0;
+                            List<string> auditados = new List<string>();
+                            Auditoria.ConfigurarRepositorio(new AuditoriaFalsa
+                            {
+                                AlInsertar = e => auditados.Add(e.Operacion + "|" + e.OperadorId + "|" + e.OperadorUsuario + "|" + (e.FechaUtc == reloj) + "|sesión=" + SesionOperador.EstaAutenticado + "|revocado=" + revocado)
+                            });
+                            byte[] token = new byte[32];
+                            token[0] = 9;
+                            SesionOperador.Iniciar(new OperadorAutenticado(2L, "recep.mem", "Recepcion Memoria", RolOperador.Recepcion, reloj, false, token), reloj);
+                            SesionOperador.CerradorSesionServidor = t => revocado = t[0];
+                            new ServicioOperadores(new Operadores_conexion(ConnSqlCaido), new ControlIntentosLogin()).CerrarSesion(porInactividad, reloj);
+                            string esperado = (porInactividad ? "SESION_BLOQUEO_INACTIVIDAD" : "SESION_LOGOUT") + "|2|recep.mem|True|sesión=False|revocado=9";
+                            if (string.Join(" / ", auditados) != esperado) throw new Exception("Se esperaba " + esperado + " y se obtuvo " + string.Join(" / ", auditados));
+                        }
+                    }
+                    finally
+                    {
+                        SesionOperador.CerradorSesionServidor = cerradorPrevio;
+                        Auditoria.RestablecerRepositorioPorDefecto();
+                        SesionOperador.Cerrar();
                     }
                 });
 
