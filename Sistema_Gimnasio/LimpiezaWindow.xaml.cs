@@ -131,6 +131,8 @@ namespace Sistema_Gimnasio
 
         private async Task BorrarAsync()
         {
+            // La de quien confirma: si entra otro operador antes de que empiece el borrado, no se hace a su nombre (#120).
+            long sesion = SesionOperador.Generacion;
             long[] ids = _filas.Where(f => f.Elegido).Select(f => f.Id).ToArray();
             if (_borrando || ids.Length == 0 || !Confirmar(ids.Length)) return;
 
@@ -140,7 +142,7 @@ namespace Sistema_Gimnasio
             Estado("Guardando el respaldo y borrando… No cierres el programa.", "Ink2");
             try
             {
-                ResultadoLimpieza r = await Task.Run(() => _limpieza.Ejecutar(ids, meses));
+                ResultadoLimpieza r = await Task.Run(() => _limpieza.Ejecutar(ids, meses, sesion));
                 BiometricCache.Invalidar();
                 _borrando = false;
                 Cargar();

@@ -110,12 +110,13 @@ namespace Gym_System.Core
         /// abierta y registra el resultado (EXPORTAR_CSV, EXITOSO o ERROR). Ningún archivo definitivo existe sin su autorización confirmada;
         /// una autorización sin resultado indica que el programa terminó, o se perdió la conexión, antes de anotarlo.
         /// </para>
+        /// Con <paramref name="sesionEsperada"/> solo la empieza la sesión que la pidió (#120).
         /// </summary>
-        public ResultadoExportacion Exportar(string carpeta, int anio, int trimestre)
+        public ResultadoExportacion Exportar(string carpeta, int anio, int trimestre, long? sesionEsperada = null)
         {
             const PermisoOperacion permiso = PermisoOperacion.ExportarDatos;
-            OperadorAutenticado operador = Autorizacion.Exigir(permiso, "Exportar datos del trimestre");
-            long generacionSesion = SesionOperador.ObtenerGeneracionSiCoincide(operador);
+            OperadorAutenticado operador = Autorizacion.Exigir(permiso, "Exportar datos del trimestre", sesionEsperada);
+            long generacionSesion = sesionEsperada ?? SesionOperador.ObtenerGeneracionSiCoincide(operador);
             if (trimestre < 1 || trimestre > 4) throw new ArgumentOutOfRangeException(nameof(trimestre));
             if (anio < 1753 || anio > 9998) throw new ArgumentOutOfRangeException(nameof(anio));
             if (string.IsNullOrWhiteSpace(carpeta) || !Directory.Exists(carpeta))

@@ -199,9 +199,9 @@ namespace Gym_System.Core
         }
 
         /// <summary>Cuántos socios cumplen la regla. No cuenta como actividad del operador: alimenta el aviso del menú.</summary>
-        public int ContarPropuestos()
+        public int ContarPropuestos(long? sesionEsperada = null)
         {
-            Autorizacion.ValidarSinRenovar(PermisoOperacion.EliminarSocio, "Contar socios para limpieza");
+            Autorizacion.ValidarSinRenovar(PermisoOperacion.EliminarSocio, "Contar socios para limpieza", sesionEsperada);
             using (SqlConnection conn = Abrir())
             using (SqlCommand cmd = new SqlCommand(
                 Corte + " SELECT COUNT(*) FROM dbo.Miembros m WHERE m.fechaFin < @Corte AND NOT " + SinNombreGuardado + " AND NOT " + CobroPendiente + ";", conn))
@@ -256,12 +256,13 @@ namespace Gym_System.Core
         /// Respalda la base y después borra a los elegidos que sigan cumpliendo la regla y no hayan cambiado desde antes del respaldo. Si
         /// el respaldo falla o el plazo ya no es el de la lista confirmada, no se borra a nadie; si falla el borrado o su auditoría, se
         /// revierte completo. Solo se permite una limpieza a la vez en la base: la segunda se rechaza antes de respaldar.
+        /// Con <paramref name="sesionEsperada"/> solo la ejecuta la sesión que la confirmó (#120).
         /// </summary>
-        public ResultadoLimpieza Ejecutar(IEnumerable<long> elegidos, int mesesConfirmados)
+        public ResultadoLimpieza Ejecutar(IEnumerable<long> elegidos, int mesesConfirmados, long? sesionEsperada = null)
         {
             const PermisoOperacion permiso = PermisoOperacion.EliminarSocio;
-            OperadorAutenticado operador = Autorizacion.Exigir(permiso, "Limpieza de socios vencidos");
-            long generacionSesion = SesionOperador.ObtenerGeneracionSiCoincide(operador);
+            OperadorAutenticado operador = Autorizacion.Exigir(permiso, "Limpieza de socios vencidos", sesionEsperada);
+            long generacionSesion = sesionEsperada ?? SesionOperador.ObtenerGeneracionSiCoincide(operador);
 
             long[] ids = (elegidos ?? Enumerable.Empty<long>()).Where(id => id > 0).Distinct().ToArray();
             if (ids.Length == 0)

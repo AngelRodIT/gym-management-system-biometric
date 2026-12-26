@@ -124,6 +124,7 @@ Dado que el sistema opera como aplicación de escritorio WPF (.NET Framework 4.8
   - `MonitorInactividad` supervisa actividad de teclado y ratón; si la sesión ya venció antes del siguiente tick, **no** renueva el reloj y dispara el bloqueo inmediato.
   - Al bloquear, `MainWindow` cierra **todas** las ventanas auxiliares abiertas (`SistemaAcceso`, `AuditoriaWindow`, `UsuariosWindow`, `CambiarClaveWindow`, `PagoButWindow`), cierra la sesión, audita `SESION_BLOQUEO_INACTIVIDAD` y exige reautenticación.
   - Además, `Autorizacion.Exigir` verifica la caducidad de 10 minutos directamente en Core: una sesión vencida nunca puede ejecutar operaciones aunque un evento de UI falle.
+  - **Operaciones en segundo plano (#120):** el cobro, la limpieza de socios y la exportación indican en qué sesión se confirmaron (`sesionEsperada`). Si al ejecutarse ya entró otro operador, o el mismo de nuevo, se rechazan: no se hacen en la sesión del momento.
 - **Revocación inmediata de rol o cuenta:** `Autorizacion.Exigir` consulta el estado/rol vigente del operador en `dbo.Operadores`; una cuenta desactivada o degradada de `admin` a `recepcion` pierde privilegios en la operación inmediata siguiente sin esperar cierre de sesión.
 - **Protección concurrente del último administrador:** `Operadores_conexion.ActualizarPerfilConProteccionUltimoAdmin` bloquea las filas de administradores activos dentro de una transacción (`UPDLOCK, HOLDLOCK`) para impedir que dos administradores se degraden o desactiven simultáneamente dejando la base sin `admin`.
 

@@ -93,6 +93,8 @@ namespace Sistema_Gimnasio
 
         private async void btnExportar_Click(object sender, RoutedEventArgs e)
         {
+            // La de quien pide la exportación: si entra otro operador mientras se elige la carpeta o antes de empezar, no se exporta (#120).
+            long sesion = SesionOperador.Generacion;
             int anio = (int)cmbAnio.SelectedItem;
             int trimestre = cmbTrimestre.SelectedIndex + 1;
             string carpeta;
@@ -109,10 +111,10 @@ namespace Sistema_Gimnasio
                 return;
             }
 
-            await ExportarAsync(carpeta, anio, trimestre);
+            await ExportarAsync(carpeta, anio, trimestre, sesion);
         }
 
-        private async Task ExportarAsync(string carpeta, int anio, int trimestre)
+        private async Task ExportarAsync(string carpeta, int anio, int trimestre, long sesion)
         {
             btnExportar.IsEnabled = false;
             txtExportacion.Visibility = Visibility.Visible;
@@ -120,7 +122,7 @@ namespace Sistema_Gimnasio
             txtExportacion.Text = "Exportando…";
             try
             {
-                ResultadoExportacion r = await Task.Run(() => _exportacion.Exportar(carpeta, anio, trimestre));
+                ResultadoExportacion r = await Task.Run(() => _exportacion.Exportar(carpeta, anio, trimestre, sesion));
                 txtExportacion.SetResourceReference(TextBlock.ForegroundProperty, "Ok");
                 txtExportacion.Text = string.Format(CultureInfo.CurrentCulture, "Listo: {0:N0} pagos y {1:N0} visitas en {2}", r.Pagos, r.Visitas, carpeta);
                 if (r.Aviso != null)

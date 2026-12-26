@@ -211,10 +211,14 @@ namespace Gym_System.Core
                 actual.Usuario);
         }
 
-        public static OperadorAutenticado Exigir(PermisoOperacion permiso, string contextoOperacion = null)
+        /// <param name="sesionEsperada">
+        /// <see cref="SesionOperador.Generacion"/> cuando el operador confirmó la operación, si se ejecuta en segundo plano: con otra
+        /// sesión o ninguna se rechaza, igual que en <see cref="ValidarSinRenovar"/> (#120).
+        /// </param>
+        public static OperadorAutenticado Exigir(PermisoOperacion permiso, string contextoOperacion = null, long? sesionEsperada = null)
         {
             long generacion;
-            OperadorAutenticado actual = ValidarSesionVigenteYActiva(permiso, contextoOperacion, out generacion);
+            OperadorAutenticado actual = ValidarSesionVigenteYActiva(permiso, contextoOperacion, out generacion, sesionEsperada);
 
             if (!TienePermiso(actual.Rol, permiso))
             {

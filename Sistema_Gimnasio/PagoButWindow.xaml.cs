@@ -102,6 +102,17 @@ namespace Sistema_Gimnasio
         }
 
         /// <summary>
+        /// Conexión ligada a la sesión de quien inició la acción. Entre un paso en segundo plano y el siguiente puede cerrarse esa sesión
+        /// y entrar otro operador: los pasos que falten se rechazan en vez de hacerse a su nombre (#120).
+        /// </summary>
+        private Miembro_Conexion CrearConexion(long sesion)
+        {
+            Miembro_Conexion conexion = _crearMiembroConexion();
+            conexion.SesionEsperada = sesion;
+            return conexion;
+        }
+
+        /// <summary>
         /// Al abrir el cobro, por cualquier vía, avisa si el socio ya tiene un cobro recién registrado o un intento sin terminar
         /// (p. ej. SQL confirmó el cobro y la aplicación se cerró antes de saberlo, #107). Con una pendiente de este mismo programa
         /// no hace falta: la ventana ya obliga a resolverla.
@@ -113,7 +124,7 @@ namespace Sistema_Gimnasio
                 return;
             }
 
-            AvisoCobroPrevio aviso = await ConsultarCobroPrevioAsync(_crearMiembroConexion(), null);
+            AvisoCobroPrevio aviso = await ConsultarCobroPrevioAsync(CrearConexion(SesionOperador.Generacion), null);
 
             // Si mientras tanto el operador ya está confirmando, esa confirmación hace su propia comprobación.
             if (aviso == null || _cobroEnCurso || _coordinador.AvisoCobroPrevio != null || !_coordinador.PuedeIniciarNuevoCobro)
@@ -161,6 +172,10 @@ namespace Sistema_Gimnasio
                 return;
             }
 
+            long sesion = SesionOperador.Generacion;
+            bool soloComprobar = aviso.SoloComprobar;
+            List<string> anulados = new List<string>();
+            List<string> yaCobrados = new List<string>();
             _cobroEnCurso = true;
             ActualizarInterfazEstado();
             try
@@ -169,7 +184,6 @@ namespace Sistema_Gimnasio
                 string referenciaPendiente;
                 bool tienePendiente = _controlReintento.TryObtenerPendientePorSocio(_idMiembro, out clavePendiente, out referenciaPendiente);
 
-                bool soloComprobar = aviso.HayCobroEnCurso;
                 if (!soloComprobar)
                 {
                     foreach (PagoRegistrado cobro in aviso.Cobros)
@@ -184,9 +198,9 @@ namespace Sistema_Gimnasio
                 }
 
                 AvisoCobroPrevio restante = null;
-                if (aviso.Referencias.Count > 0)
+                if (soloComprobar || aviso.Referencias.Count > 0)
                 {
-                    Miembro_Conexion conexion = _crearMiembroConexion();
+                    Miembro_Conexion conexion = CrearConexion(sesion);
                     foreach (ReferenciaSinResolver intento in aviso.Referencias)
                     {
                         if (soloComprobar)
@@ -196,11 +210,12 @@ namespace Sistema_Gimnasio
 
                         try
                         {
-                            await Task.Run(() => conexion.AnularReferenciaPendiente(
+                            ResultadoAnulacionReferencia resultado = await Task.Run(() => conexion.AnularReferenciaPendiente(
                                 _idMiembro,
                                 intento.ReferenciaOperacion,
                                 "Intento de cobro sin terminar anulado en recepción antes de un cobro nuevo",
                                 true));
+                            (resultado.LiberaReferencia ? anulados : yaCobrados).Add(intento.ReferenciaOperacion);
                         }
                         catch (ConflictoReferenciaOperacionException)
                         {
@@ -220,17 +235,34 @@ namespace Sistema_Gimnasio
                     _coordinador.AceptarCobroPrevio();
                 }
             }
-            catch (AutorizacionException ex)
-            {
-                _mostrarMensaje(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
-            }
             catch (Exception ex)
             {
+                // Lo ya anulado en el servidor no puede seguir en el aviso como pendiente (#120).
+                bool porSesion = ex is AutorizacionException;
+                string detalle = "No se terminó de revisar el cobro anterior: " + (porSesion ? MotivoRechazoSesion(ex, sesion) : ex.Message);
+                if (!soloComprobar)
+                {
+                    List<ReferenciaSinResolver> restantes = new List<ReferenciaSinResolver>();
+                    foreach (ReferenciaSinResolver intento in aviso.Referencias)
+                    {
+                        if (!anulados.Contains(intento.ReferenciaOperacion) && !yaCobrados.Contains(intento.ReferenciaOperacion))
+                        {
+                            restantes.Add(intento);
+                        }
+                    }
+
+                    // Un rechazo por sesión se produce siempre antes de confirmar la anulación; con otro error (p. ej. la red) no se sabe.
+                    detalle += ListaReferencias("Anulado, sin ningún cargo:", anulados)
+                        + ListaReferencias("Ya se había cobrado, no se anuló:", yaCobrados)
+                        + ListaReferencias(porSesion ? "Sin anular:" : "Sin confirmar si se anuló:", restantes.ConvertAll(r => r.ReferenciaOperacion));
+                    _coordinador.MostrarCobroPrevio(new AvisoCobroPrevio(aviso.Cobros, restantes, detalle));
+                }
+
                 _mostrarMensaje(
-                    "No se pudo revisar el cobro anterior: " + ex.Message + " No se hizo ningún cargo; vuelve a intentarlo.",
-                    "Error",
+                    detalle + "\n\nNo se hizo ningún cargo nuevo. Pulsa «Volver a comprobar» antes de cobrar.",
+                    "Revisión sin terminar",
                     MessageBoxButton.OK,
-                    MessageBoxImage.Error);
+                    porSesion ? MessageBoxImage.Warning : MessageBoxImage.Error);
             }
             finally
             {
@@ -239,10 +271,47 @@ namespace Sistema_Gimnasio
             }
         }
 
+        private static string ListaReferencias(string titulo, List<string> referencias)
+        {
+            return referencias.Count == 0 ? string.Empty : "\n" + titulo + " " + string.Join(", ", referencias);
+        }
+
+        // «Inicia sesión nuevamente» no ayuda a quien ya volvió a entrar.
+        private static string MotivoRechazoSesion(Exception ex, long sesion)
+        {
+            return SesionOperador.EstaAutenticado && SesionOperador.Generacion != sesion
+                ? "la sesión cambió antes de terminar."
+                : ex.Message;
+        }
+
+        /// <summary>
+        /// Un paso se rechazó por la sesión: la referencia sigue pendiente y se resuelve desde esta misma ventana, también si quien
+        /// volvió a entrar es el mismo operador. Una sesión nueva siempre exige volver a confirmar (#120).
+        /// </summary>
+        private void MostrarPendientePorSesion(
+            string queNoSeHizo,
+            string referencia,
+            AutorizacionException ex,
+            long sesion,
+            InstantaneaPlanMostrado planMostrado = null,
+            string medioPago = null)
+        {
+            string detalle = queNoSeHizo + " Motivo: " + MotivoRechazoSesion(ex, sesion)
+                + "\n\nNo vuelvas a cobrar todavía. Pulsa «Verificar estado del cobro»: si ya estaba registrado verás su comprobante; si no, podrás reintentarlo con la misma referencia o anularlo.";
+            _coordinador.RegistrarResultadoIncierto(referencia, detalle, verificadoNoExiste: false, planMostrado: planMostrado, medioPago: medioPago);
+            ActualizarInterfazEstado();
+            _mostrarMensaje(detalle, "Cobro pendiente de verificar", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+
         // Mismo texto en la vista clásica y en la táctil.
         private static string TextoCobroPrevio(AvisoCobroPrevio aviso)
         {
             List<string> partes = new List<string>();
+            if (aviso.RevisionIncompleta != null)
+            {
+                partes.Add(aviso.RevisionIncompleta);
+            }
+
             foreach (PagoRegistrado cobro in aviso.Cobros)
             {
                 partes.Add(string.Format(
@@ -261,10 +330,12 @@ namespace Sistema_Gimnasio
             {
                 partes.Add(string.Format(
                     CultureInfo.CurrentCulture,
-                    "Intento sin terminar del {0}, sin ningún cargo registrado\nOperador: {1}\nReferencia: {2}",
+                    "Intento sin terminar del {0}, {3}\nOperador: {1}\nReferencia: {2}",
                     TextoMomento(intento.EmitidaUtc),
                     intento.OperadorUsuario,
-                    intento.ReferenciaOperacion));
+                    intento.ReferenciaOperacion,
+                    // Con la revisión a medias el dato es de antes: otro puesto pudo cobrarlo entretanto.
+                    aviso.RevisionIncompleta != null ? "sin comprobar si ya se cobró" : "sin ningún cargo registrado"));
             }
 
             if (aviso.Cobros.Count > 0)
@@ -272,7 +343,11 @@ namespace Sistema_Gimnasio
                 partes.Add("Si es el mismo cobro, no cobres de nuevo: su comprobante está en Miembros, menú «…» > Historial y comprobantes.");
             }
 
-            if (aviso.HayCobroEnCurso)
+            if (aviso.RevisionIncompleta != null)
+            {
+                partes.Add("Pulsa «Volver a comprobar» para ver cómo está ahora antes de cobrar.");
+            }
+            else if (aviso.HayCobroEnCurso)
             {
                 DateTime ultima = DateTime.MinValue;
                 foreach (ReferenciaSinResolver intento in aviso.Referencias)
@@ -298,7 +373,9 @@ namespace Sistema_Gimnasio
 
         private static string TituloCobroPrevio(AvisoCobroPrevio aviso)
         {
-            return aviso.HayCobroEnCurso
+            return aviso.RevisionIncompleta != null
+                ? "No se terminó de revisar el cobro anterior"
+                : aviso.HayCobroEnCurso
                 ? "Otro puesto puede estar cobrando a este socio"
                 : aviso.Cobros.Count > 0
                 ? "Este socio ya tiene un cobro reciente"
@@ -307,7 +384,7 @@ namespace Sistema_Gimnasio
 
         private static string TextoContinuarCobroPrevio(AvisoCobroPrevio aviso)
         {
-            return aviso.HayCobroEnCurso
+            return aviso.SoloComprobar
                 ? "Volver a comprobar"
                 : aviso.Cobros.Count == 0
                 ? "Anular el intento y continuar"
@@ -607,6 +684,8 @@ namespace Sistema_Gimnasio
                 return;
             }
 
+            long sesion = SesionOperador.Generacion;
+
             ClaveOperacionCobro clavePendiente;
             string referenciaPendiente;
             if (!_controlReintento.TryObtenerPendientePorSocio(_idMiembro, out clavePendiente, out referenciaPendiente))
@@ -622,8 +701,8 @@ namespace Sistema_Gimnasio
 
             try
             {
-                Autorizacion.Exigir(PermisoOperacion.CobrarPlan, "Verificar estado de cobro pendiente");
-                Miembro_Conexion conexion = _crearMiembroConexion();
+                Autorizacion.Exigir(PermisoOperacion.CobrarPlan, "Verificar estado de cobro pendiente", sesion);
+                Miembro_Conexion conexion = CrearConexion(sesion);
 
                 // Verificación bloqueante (UPDLOCK en Miembros + READCOMMITTEDLOCK en Pagos) para
                 // esperar a cualquier transacción de cobro en curso incluso bajo READ_COMMITTED_SNAPSHOT.
@@ -678,9 +757,7 @@ namespace Sistema_Gimnasio
             }
             catch (AutorizacionException ex)
             {
-                _coordinador.RegistrarResultadoIncierto(referenciaPendiente, ex.Message, verificadoNoExiste: false);
-                ActualizarInterfazEstado();
-                _mostrarMensaje(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+                MostrarPendientePorSesion("No se pudo verificar el cobro pendiente.", referenciaPendiente, ex, sesion);
             }
             catch (Exception ex)
             {
@@ -722,6 +799,8 @@ namespace Sistema_Gimnasio
                 return;
             }
 
+            long sesion = SesionOperador.Generacion;
+
             ClaveOperacionCobro clavePendiente;
             string referenciaPendiente;
             if (!_controlReintento.TryObtenerPendientePorSocio(_idMiembro, out clavePendiente, out referenciaPendiente))
@@ -752,8 +831,8 @@ namespace Sistema_Gimnasio
 
             try
             {
-                Autorizacion.Exigir(PermisoOperacion.CobrarPlan, "Anular cobro pendiente");
-                Miembro_Conexion conexion = _crearMiembroConexion();
+                Autorizacion.Exigir(PermisoOperacion.CobrarPlan, "Anular cobro pendiente", sesion);
+                Miembro_Conexion conexion = CrearConexion(sesion);
                 ResultadoAnulacionReferencia resultado = await Task.Run(() =>
                     _controlReintento.AnularPendienteEnServidor(
                         conexion,
@@ -799,8 +878,7 @@ namespace Sistema_Gimnasio
             }
             catch (AutorizacionException ex)
             {
-                _coordinador.RegistrarResultadoIncierto(referenciaPendiente, ex.Message, verificadoNoExiste: false);
-                _mostrarMensaje(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+                MostrarPendientePorSesion("No se anuló el cobro pendiente.", referenciaPendiente, ex, sesion);
             }
             catch (ConflictoReferenciaOperacionException ex)
             {
@@ -848,6 +926,9 @@ namespace Sistema_Gimnasio
             {
                 return;
             }
+
+            // La sesión de quien confirma el cobro: la exigen todos los pasos siguientes (#120).
+            long sesion = SesionOperador.Generacion;
 
             bool esReintentoDesdeIncierto = _coordinador.EstadoActual == EstadoInterfazCobro.ResultadoIncierto;
             if (esReintentoDesdeIncierto && !_coordinador.PuedeReintentarMismaReferencia)
@@ -968,9 +1049,10 @@ namespace Sistema_Gimnasio
             {
                 Autorizacion.Exigir(
                     PermisoOperacion.CobrarPlan,
-                    "Cobrar plan de membresía");
+                    "Cobrar plan de membresía",
+                    sesion);
 
-                Miembro_Conexion conexion = _crearMiembroConexion();
+                Miembro_Conexion conexion = CrearConexion(sesion);
 
                 // Antes de generar un GUID nuevo, buscar cualquier referencia pendiente del socio
                 // y consultar siempre en SQL con lectura confirmada bloqueante si ya se confirmó.
@@ -1127,19 +1209,19 @@ namespace Sistema_Gimnasio
             }
             catch (AutorizacionException ex)
             {
-                // Un cobro nuevo se rechaza siempre antes de confirmarse en el servidor. En un reintento, el intento anterior pudo
-                // quedar cobrado: sigue sin resolver hasta verificarlo.
-                if (tienePendienteSocio)
+                // Este intento se rechazó antes de confirmarse, pero su referencia pudo quedar emitida, y en un reintento el intento
+                // anterior pudo quedar cobrado: la referencia sigue pendiente hasta verificarla.
+                string refPendiente = tienePendienteSocio ? referenciaPendiente : referenciaOperacion;
+                if (refPendiente != null)
                 {
-                    _coordinador.RegistrarResultadoIncierto(referenciaPendiente, ex.Message, verificadoNoExiste: false);
-                }
-                else
-                {
-                    _coordinador.RegistrarRechazoLimpio(ex.Message);
+                    MostrarPendientePorSesion("Este intento no confirmó el cobro.", refPendiente, ex, sesion, planMostrado, medioPago);
+                    return;
                 }
 
+                string detalle = "El cobro no se confirmó y no hay ningún cargo. Motivo: " + MotivoRechazoSesion(ex, sesion) + " Para cobrar, revisa otra vez el resumen y confírmalo.";
+                _coordinador.RegistrarRechazoLimpio(detalle);
                 ActualizarInterfazEstado();
-                _mostrarMensaje(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+                _mostrarMensaje(detalle, "Cobro sin confirmar", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
             catch (ArgumentException ex)
             {

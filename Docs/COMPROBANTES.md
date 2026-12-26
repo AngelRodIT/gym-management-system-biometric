@@ -55,6 +55,10 @@ Este documento recoge las decisiones por defecto, el diseño de esquema, las reg
    - **Límite:** pasadas 12 horas ya no se avisa. Quien sospeche de un cobro más antiguo debe mirar la vigencia del socio y su historial.
    - **Base de datos:** solo lectura con los permisos que ya tiene `rl_GymAppRuntime`; no necesita ninguna migración.
 
+7. **Cambio de operador durante un cobro (#120):** el cobro son varios pasos en segundo plano (comprobar, emitir la referencia, registrar). Todos exigen la sesión de quien lo confirmó (`Miembro_Conexion.SesionEsperada`), igual que verificar y anular. Si esa sesión se cierra y entra otro operador, los pasos que falten se rechazan: no hay cargo nuevo ni nada queda a nombre de quien entró. Si la referencia ya se había generado, el cobro queda en **resultado incierto** y quien entró lo resuelve con «Verificar» y, si no existe, «Reintentar» (a su nombre) o «Anular». Un cobro que SQL ya confirmó se muestra confirmado o, si no se pudo comprobar, por verificar; nunca como no cobrado.
+   - **El mismo operador que vuelve a entrar** también tiene que verificar y volver a confirmar: es una sesión nueva. La ventana dice que ese intento no confirmó el cobro y qué hacer.
+   - **Aviso de cobro previo a medias:** si la sesión cambia o se corta la conexión mientras se anulan intentos anteriores, el aviso dice cuáles quedaron anulados y cuáles no, y solo ofrece «Volver a comprobar».
+
 ---
 
 ## 2. Esquema y Migración 005
