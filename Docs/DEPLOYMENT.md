@@ -257,10 +257,9 @@ El lector **DigitalPersona U.are.U 4500** es un sensor óptico USB de alta preci
 ### 6.2. Instalación de Drivers en el Sistema Operativo
 1. Desconecte el lector USB del equipo antes de iniciar la instalación de los controladores.
 2. Ejecute el instalador oficial del fabricante (`Setup.exe` provisto por HID Global).
-3. Instale el paquete **RTE x86** (32 bits), tanto en Windows de 64 bits (x64) como en Windows de 32 bits (x86):
+3. Instale el paquete que corresponda a **Windows**: `RTE\x64` en Windows de 64 bits, `RTE\x86` en Windows de 32 bits. El `x86` de la versión 3.2.0 rechaza instalarse en Windows de 64 bits, y el `x64` incluye las bibliotecas nativas de 64 y de 32 bits:
    - Aunque el proyecto compila en plataforma `AnyCPU`, MSBuild genera `Sistema_Gimnasio.exe` como **`AnyCPU-32BitPreferred`**, por lo que la aplicación siempre se ejecuta como proceso de **32 bits** (incluso en Windows x64) y carga las bibliotecas nativas de 32 bits (`SysWOW64` en Windows x64; `System32` en Windows x86). Consulte la sección 10.1 y la salida de `Install-Gym.ps1 -DiagnoseOnly` (`bitsProcesoAplicacion`).
-   - Solo sería necesario el RTE x64 si en el futuro se recompilara explícitamente el ejecutable como proceso de 64 bits (`x64` o `AnyCPU` con `Prefer32Bit=false`).
-4. Complete el asistente de instalación y reinicie el equipo si el instalador lo solicita.
+4. Complete el asistente de instalación y reinicie el equipo. El instalador puede reiniciarlo por su cuenta: cierre antes los demás programas.
 5. Conecte el lector DigitalPersona U.are.U 4500 en un puerto USB directo del equipo (evite concentradores o *hubs* USB pasivos sin alimentación).
 
 ### 6.3. Verificación en el Administrador de Dispositivos
@@ -282,7 +281,7 @@ El repositorio incluye en la carpeta `libs/` los ensamblados administrados de in
 Las DLLs de `libs/` son wrappers administrados en C#/.NET. Estas librerías delegan la interacción física y el procesamiento matemático a los módulos nativos C++ instalados en el sistema por el RTE oficial (`dpfpapi.dll`, `dpfpenrl.dll`, `dpfpver.dll` en `%WINDIR%\System32` o `%WINDIR%\SysWOW64`).
 
 > [!NOTE]
-> Los proyectos del repositorio compilan en plataforma **AnyCPU** con preferencia de 32 bits (**`AnyCPU-32BitPreferred`**), por lo que en Windows x64 el proceso se ejecuta a **32 bits** y los wrappers de `libs/` cargan las bibliotecas nativas x86 del **RTE DigitalPersona x86** (ubicadas en `%WINDIR%\SysWOW64` en Windows x64 o `%WINDIR%\System32` en Windows x86). Ver sección 10.1.
+> Los proyectos del repositorio compilan en plataforma **AnyCPU** con preferencia de 32 bits (**`AnyCPU-32BitPreferred`**), por lo que en Windows x64 el proceso se ejecuta a **32 bits** y los wrappers de `libs/` cargan las bibliotecas nativas x86 del **RTE DigitalPersona** (ubicadas en `%WINDIR%\SysWOW64` en Windows x64 o `%WINDIR%\System32` en Windows x86). Ver sección 10.1.
 
 ### 6.5. Validación del Lector desde la Aplicación
 1. **Detección Automática:** Al abrir la ventana de control de acceso ([SistemaAcceso.xaml.cs](../Sistema_Gimnasio/SistemaAcceso.xaml.cs)), el componente `FingerprintManager` inicializa la colección de lectores mediante `ReaderCollection.GetReaders()`.

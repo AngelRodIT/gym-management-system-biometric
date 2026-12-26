@@ -376,7 +376,7 @@ function Finalizar-Puesto {
 
     # La aplicación corre en 32 bits: necesita las bibliotecas del fabricante en SysWOW64, no en System32.
     if (Test-Path -LiteralPath (Join-Path $env:SystemRoot "SysWOW64\dpfpdd.dll")) { Bien "Software del lector (32 bits) instalado" }
-    else { Aviso "Falta el software del lector (DigitalPersona U.are.U RTE, 32 bits). La aplicación funciona, pero sin huella. Vea el paso 5 de la guía de instalación." }
+    else { Aviso "Falta el software del lector (DigitalPersona U.are.U RTE). La aplicación funciona, pero sin huella. Vea el paso 5 de la guía de instalación." }
     $lector = @(Get-CimInstance Win32_PnPEntity | Where-Object { $_.PNPDeviceID -like "USB\VID_05BA&PID_000A*" })
     if ($lector.Count -gt 0) { Bien "Lector conectado: $($lector[0].Name)" } else { Aviso "No se detecta el lector de huellas conectado." }
 }

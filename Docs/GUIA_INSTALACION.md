@@ -11,7 +11,7 @@ Para instalar Sistema Gimnasio en una PC con Windows que no tiene nada preparado
 | PC | Windows 10 (1809 o posterior) u 11 de 64 bits, procesador Intel o AMD, 8 GB de memoria y 10 GB libres |
 | Cuenta | Un usuario de Windows que sea **administrador** |
 | Kit | La carpeta `KIT-GYM`, en una memoria USB |
-| Lector | DigitalPersona U.are.U 4500 y su instalador oficial de **32 bits** (paso 5) |
+| Lector | DigitalPersona U.are.U 4500 y su instalador oficial **U.are.U RTE** 3.x (paso 5) |
 
 1. Conecta la PC a la corriente. Si es portátil, no uses solo la batería.
 2. Instala las actualizaciones pendientes de Windows y reinicia.
@@ -74,10 +74,11 @@ La instalación deja preparado:
 La aplicación se instala y funciona sin este paso, pero no reconoce huellas.
 
 1. **Desconecta** el lector.
-2. Ejecuta el instalador oficial de DigitalPersona **U.are.U RTE** (o el SDK, que lo incluye), versión 3.x. Elige la opción de **32 bits (x86)** aunque Windows sea de 64. Si no lo tienes, pídelo a HID Global o a quien te vendió el lector: su licencia no permite incluirlo en el kit.
-3. Reinicia la PC.
-4. Conecta el lector directamente a la PC, sin concentrador USB, y espera un minuto a que Windows lo reconozca.
-5. Abre `INSTALAR.cmd` otra vez. En el paso 7/7 debe decir **Software del lector (32 bits) instalado** y **Lector conectado**.
+2. Cierra los demás programas: al terminar, el instalador del lector reinicia la PC.
+3. Abre `4-Lector\RTE\setup.exe`, acepta el permiso de administrador y deja las opciones que vienen marcadas. Si esa carpeta no está en tu kit, consigue el **U.are.U RTE** 3.x con HID Global o con quien te vendió el lector y ejecuta `RTE\x64\setup.exe`. La versión `x86` no se instala en Windows de 64 bits; la `x64` ya trae las bibliotecas de 32 que usa la aplicación.
+4. Si la PC no se reinició sola, reiníciala.
+5. Conecta el lector directamente a la PC, sin concentrador USB, y espera un minuto a que Windows lo reconozca.
+6. Abre `INSTALAR.cmd` otra vez. En el paso 7/7 debe decir **Software del lector (32 bits) instalado** y **Lector conectado**.
 
 Si Windows no reconoce el lector, abre el Administrador de dispositivos. Con un signo de advertencia, instala el controlador que está en `4-Lector\Controlador`: clic derecho en el dispositivo, **Actualizar controlador** y **Buscar en mi equipo**.
 
