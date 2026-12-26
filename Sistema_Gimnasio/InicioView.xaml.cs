@@ -57,7 +57,7 @@ namespace Sistema_Gimnasio
                 // Si la sesión se cerró durante el cobro, el bloqueo ya llevó al login: no se recarga sin sesión.
                 if (SesionOperador.EstaAutenticado)
                 {
-                    CargarTablero(DateTime.Today);
+                    CargarTablero(Hoy);
                 }
             }
             catch (AutorizacionException ex)
@@ -90,11 +90,12 @@ namespace Sistema_Gimnasio
             Autorizacion.Exigir(PermisoOperacion.VerReportesIngresos, "Abrir tablero de ingresos");
             InitializeComponent();
             DataContext = this;
-            CargarTablero(DateTime.Today);
+            _entregar = accion => Dispatcher.BeginInvoke(accion);
+            CargarTablero(Hoy);
 
             _refresco.Tick += (s, e) => RefrescarTablero();
-            Loaded += (s, e) => _refresco.Start();
-            Unloaded += (s, e) => _refresco.Stop();
+            Loaded += InicioView_Loaded;
+            Unloaded += InicioView_Unloaded;
         }
 
         public SeriesCollection SeriesCollection
@@ -145,16 +146,28 @@ namespace Sistema_Gimnasio
         // Refresco automático: recoge renovaciones cobradas en otro puesto con Inicio abierto y el cambio de día.
         private readonly DispatcherTimer _refresco = new DispatcherTimer { Interval = TimeSpan.FromSeconds(60) };
 
+        // Reloj del puesto y entrega de resultados en el hilo de la interfaz: campos para que las pruebas controlen el día y el orden.
+        private Func<DateTime> _ahora = () => DateTime.Now;
+        private Action<Action> _entregar;
+
+        private DateTime Hoy
+        {
+            get { return _ahora().Date; }
+        }
+
         // Cada carga pedida invalida las anteriores: una consulta iniciada antes de un cobro no pisa lo que se muestre después.
         private volatile int _versionIngresos;
-        private int _versionPorVencer;
-        private bool _cargandoIngresos;
-        private bool _cargandoPorVencer;
+        private volatile int _versionPorVencer;
 
-        // Fecha de referencia de los importes a la vista, y momento de la última consulta correcta (null = todavía ninguna).
+        // Día de la carga en curso; null = ninguna.
+        private DateTime? _ingresosPedidos;
+        private DateTime? _porVencerPedidos;
+
+        // Fecha de referencia de los importes mostrados y momento en que se pidieron los datos mostrados (null = todavía ninguno).
         private DateTime _referenciaIngresos;
         private DateTime? _ingresosConsultados;
         private DateTime? _porVencerConsultado;
+        private bool _cargaInterrumpida;
 
         /// <summary>
         /// Carga en segundo plano todas las tarjetas y gráficos del tablero tomando una única fecha de referencia local
@@ -166,6 +179,29 @@ namespace Sistema_Gimnasio
             CargarPorVencer(fechaReferencia.Date, false);
         }
 
+        private void InicioView_Loaded(object sender, RoutedEventArgs e)
+        {
+            _refresco.Start();
+
+            // Solo si la vista se retiró con una carga a medias y se vuelve a mostrar.
+            if (_cargaInterrumpida)
+            {
+                _cargaInterrumpida = false;
+                CargarTablero(Hoy);
+            }
+        }
+
+        // Fuera de la ventana, lo que quede pendiente ya no se entrega.
+        private void InicioView_Unloaded(object sender, RoutedEventArgs e)
+        {
+            _refresco.Stop();
+            _cargaInterrumpida = _ingresosPedidos.HasValue || _porVencerPedidos.HasValue;
+            _versionIngresos++;
+            _versionPorVencer++;
+            _ingresosPedidos = null;
+            _porVencerPedidos = null;
+        }
+
         private void RefrescarTablero()
         {
             if (!IsLoaded)
@@ -173,25 +209,29 @@ namespace Sistema_Gimnasio
                 return;
             }
 
+            // Una carga pendiente de otro día no impide pedir el nuevo.
             // Sin permiso no se consulta: cada intento denegado quedaría auditado.
-            DateTime hoy = DateTime.Today;
-            if (!_cargandoPorVencer && Autorizacion.TienePermisoActual(PermisoOperacion.VerSocios))
+            DateTime hoy = Hoy;
+            if (_porVencerPedidos != hoy && Autorizacion.TienePermisoActual(PermisoOperacion.VerSocios))
             {
                 CargarPorVencer(hoy, true);
             }
 
             // Al cambiar el día, la cabecera y los importes pasan juntos a la fecha nueva. Tras un fallo se vuelve a intentar.
-            if (!_cargandoIngresos && (hoy != _referenciaIngresos || avisoIngresos.Visibility == Visibility.Visible)
+            if (_ingresosPedidos != hoy && (hoy != _referenciaIngresos || avisoIngresos.Visibility == Visibility.Visible)
                 && Autorizacion.TienePermisoActual(PermisoOperacion.VerReportesIngresos))
             {
                 CargarIngresos(hoy, true);
             }
         }
 
-        // Consulta fuera del hilo de la interfaz y entrega el resultado en él; null = la consulta falló.
-        private void ConsultarEnSegundoPlano<T>(Func<T> consulta, Action<T> mostrar) where T : class
+        // Consulta fuera del hilo de la interfaz y entrega el resultado en él (null = la consulta falló) solo si sigue siendo la
+        // última carga pedida, de esta vista, y la sesión es la misma que la pidió.
+        private void ConsultarEnSegundoPlano<T>(Func<Func<bool>, T> consulta, Func<bool> esLaUltima, Action<T> mostrar) where T : class
         {
-            Task.Run(consulta).ContinueWith(t =>
+            long sesion = SesionOperador.Generacion;
+            Func<bool> vigente = () => esLaUltima() && SesionOperador.EstaAutenticado && SesionOperador.Generacion == sesion;
+            Task.Run(() => consulta(vigente)).ContinueWith(t =>
             {
                 // Leer la excepción la marca como observada; el fallo se muestra con «Reintentar».
                 T resultado = t.Exception == null ? t.Result : null;
@@ -200,13 +240,13 @@ namespace Sistema_Gimnasio
                     return;
                 }
 
-                Dispatcher.BeginInvoke((Action)(() =>
+                _entregar(() =>
                 {
-                    if (SesionOperador.EstaAutenticado)
+                    if (vigente())
                     {
                         mostrar(resultado);
                     }
-                }));
+                });
             });
         }
 
@@ -247,9 +287,9 @@ namespace Sistema_Gimnasio
 
         private void ReintentarIngresos_Click(object sender, RoutedEventArgs e)
         {
-            if (!_cargandoIngresos)
+            if (_ingresosPedidos != Hoy)
             {
-                CargarIngresos(DateTime.Today, false);
+                CargarIngresos(Hoy, false);
             }
         }
 
@@ -257,8 +297,8 @@ namespace Sistema_Gimnasio
         private void CargarIngresos(DateTime referencia, bool automatica)
         {
             int version = ++_versionIngresos;
-            long? operador = SesionOperador.Actual?.Id;
-            _cargandoIngresos = true;
+            DateTime pedido = _ahora();
+            _ingresosPedidos = referencia;
             if (!_ingresosConsultados.HasValue)
             {
                 MostrarFechas(referencia);
@@ -271,14 +311,19 @@ namespace Sistema_Gimnasio
             }
 
             ConsultarEnSegundoPlano(
-                () => LeerIngresos(referencia, () => version == _versionIngresos && SesionOperador.Actual?.Id == operador),
+                vigente => LeerIngresos(referencia, vigente),
+                () => version == _versionIngresos,
                 datos =>
                 {
-                    if (version == _versionIngresos)
+                    // La respuesta cruzó la medianoche: «hoy» ya es otro día, así que se descarta y se pide el nuevo.
+                    if (referencia != Hoy)
                     {
-                        _cargandoIngresos = false;
-                        MostrarIngresos(datos);
+                        CargarIngresos(Hoy, true);
+                        return;
                     }
+
+                    _ingresosPedidos = null;
+                    MostrarIngresos(datos, pedido);
                 });
         }
 
@@ -355,7 +400,7 @@ namespace Sistema_Gimnasio
         }
 
         // datos = null: la consulta falló. Lo que ya estaba a la vista se conserva, con su fecha.
-        private void MostrarIngresos(Ingresos datos)
+        private void MostrarIngresos(Ingresos datos, DateTime pedido)
         {
             txtCargandoIngresos.Visibility = Visibility.Collapsed;
             avisoIngresos.Visibility = datos == null ? Visibility.Visible : Visibility.Collapsed;
@@ -368,7 +413,7 @@ namespace Sistema_Gimnasio
                 return;
             }
 
-            _ingresosConsultados = DateTime.Now;
+            _ingresosConsultados = pedido;
             _referenciaIngresos = datos.Referencia;
             MostrarFechas(datos.Referencia);
 
@@ -440,9 +485,9 @@ namespace Sistema_Gimnasio
 
         private void ReintentarPorVencer_Click(object sender, RoutedEventArgs e)
         {
-            if (!_cargandoPorVencer)
+            if (_porVencerPedidos != Hoy)
             {
-                CargarPorVencer(DateTime.Today, false);
+                CargarPorVencer(Hoy, false);
             }
         }
 
@@ -451,7 +496,8 @@ namespace Sistema_Gimnasio
         private void CargarPorVencer(DateTime referencia, bool automatica)
         {
             int version = ++_versionPorVencer;
-            _cargandoPorVencer = true;
+            DateTime pedido = _ahora();
+            _porVencerPedidos = referencia;
             if (!automatica && !icPorVencer.HasItems)
             {
                 txtSinPorVencer.Text = "Cargando…";
@@ -459,21 +505,25 @@ namespace Sistema_Gimnasio
             }
 
             ConsultarEnSegundoPlano(
-                () => ListaPorVencer.Construir(
+                vigente => !vigente() ? null : ListaPorVencer.Construir(
                     new Miembro_Conexion().ObtenerSociosPorVencer(referencia, 0, renovarSesion: false, diasFuturos: VigenciaVista.DiasVencePronto),
                     referencia),
+                () => version == _versionPorVencer,
                 lista =>
                 {
-                    if (version == _versionPorVencer)
+                    if (referencia != Hoy)
                     {
-                        _cargandoPorVencer = false;
-                        MostrarPorVencer(lista);
+                        CargarPorVencer(Hoy, true);
+                        return;
                     }
+
+                    _porVencerPedidos = null;
+                    MostrarPorVencer(lista, pedido);
                 });
         }
 
         // lista = null: la consulta falló. No se afirma que nadie vence y la última lista se conserva, con su fecha.
-        private void MostrarPorVencer(List<SocioPorVencer> lista)
+        private void MostrarPorVencer(List<SocioPorVencer> lista, DateTime pedido)
         {
             panelErrorPorVencer.Visibility = lista == null ? Visibility.Visible : Visibility.Collapsed;
             txtSinPorVencer.Visibility = lista != null && lista.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -485,7 +535,7 @@ namespace Sistema_Gimnasio
                 return;
             }
 
-            _porVencerConsultado = DateTime.Now;
+            _porVencerConsultado = pedido;
             txtSinPorVencer.Text = "Nadie vence en este periodo.";
             txtTituloPorVencer.Text = VigenciaVista.DiasVencePronto == 1
                 ? "Vencen hoy o mañana"
