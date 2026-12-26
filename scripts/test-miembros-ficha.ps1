@@ -479,6 +479,7 @@ public sealed class PruebaFicha : MarshalByRefObject
             "recientes=" + Campo<ItemsControl>(inicio, "icPagosRecientes").Items.Count + ", por vencer=" + Campo<ItemsControl>(inicio, "icPorVencer").Items.Count + ", margen bajo «Configuración»=" + N(margenMenu));
         ProbarTecladoEInicio(ventana, contenido, inicio, menuLateral);
         ProbarCargaDeInicio(ventana, contenido);
+        ProbarRespuestasTardias(ventana, contenido);
         ProbarFallosDeInicio(ventana, contenido);
         ProbarRecorridoConTeclado(ventana, contenido);
         ProbarLegibilidad(ventana, contenido);
@@ -662,49 +663,158 @@ public sealed class PruebaFicha : MarshalByRefObject
         Sistema_Gimnasio.Seguridad.MonitorInactividad monitor = Campo<Sistema_Gimnasio.Seguridad.MonitorInactividad>(ventana, "_monitorInactividad");
         monitor.Detener();
         DateTime actividad = SesionOperador.UltimaActividadUtc;
-        const string mover = "UPDATE dbo.Miembros SET fechaFin = DATEADD(DAY, {0}, fechaFin) WHERE {1}; SELECT CAST(1 AS BIGINT);";
-        const string todos = "fechaFin IS NOT NULL", bruno = "nombre = N'Bruno Salgado'";
-
-        Escalar(string.Format(mover, 5000, todos));
+        const string mover = "UPDATE dbo.Miembros SET fechaFin = DATEADD(DAY, {0}, fechaFin) WHERE fechaFin IS NOT NULL; SELECT CAST(1 AS BIGINT);";
+        Escalar(string.Format(mover, 5000));
         refrescar.Invoke(inicio, null);
         Esperar(() => PorVencer(inicio).Count == 0);
         bool vacia = PorVencer(inicio).Count == 0 && Visible(inicio, "txtSinPorVencer") && Campo<TextBlock>(inicio, "txtSinPorVencer").Text.StartsWith("Nadie vence", StringComparison.Ordinal) && !Visible(inicio, "panelErrorPorVencer");
-        Escalar(string.Format(mover, -5000, todos));
-
-        // El refresco lee a Bruno por vencer; antes de que la interfaz atienda ese resultado, renueva y se recarga el tablero.
-        refrescar.Invoke(inicio, null);
-        Thread.Sleep(2000);
-        Escalar(string.Format(mover, 5000, bruno));
-        bool reaparece = false;
-        ItemsControl lista = Campo<ItemsControl>(inicio, "icPorVencer");
-        EventHandler vigilar = (s, e) => reaparece |= PorVencer(inicio).Contains("Bruno Salgado");
-        System.ComponentModel.DependencyPropertyDescriptor origen = System.ComponentModel.DependencyPropertyDescriptor.FromProperty(ItemsControl.ItemsSourceProperty, typeof(ItemsControl));
-        origen.AddValueChanged(lista, vigilar);
-        inicio.CargarTablero(DateTime.Today);
-        Esperar(() => InicioCargado(inicio));
-        origen.RemoveValueChanged(lista, vigilar);
-        bool descarta = !reaparece && InicioCargado(inicio);
-        Escalar(string.Format(mover, -5000, bruno));
+        Escalar(string.Format(mover, -5000));
         refrescar.Invoke(inicio, null);
         Esperar(() => PorVencer(inicio).Contains("Bruno Salgado"));
-        Comprobar("El refresco automático sigue a la base: distingue la lista vacía y no devuelve a quien acaba de renovar",
-            vacia && descarta && PorVencer(inicio).Contains("Bruno Salgado"), "vacía=" + vacia + ", descarta la lectura anterior=" + descarta + ", al final: " + string.Join(", ", PorVencer(inicio)));
-
-        // Inicio abierto desde ayer: el refresco pasa a hoy la cabecera y los importes a la vez.
-        CultureInfo mexico = CultureInfo.GetCultureInfo("es-MX");
-        TextBlock fecha = Campo<TextBlock>(inicio, "FechaTablero"), importe = Campo<TextBlock>(inicio, "txtTotalPagadoDias");
-        string importeHoy = importe.Text, hoy = DateTime.Today.ToString("D", mexico), ayer = DateTime.Today.AddDays(-1).ToString("D", mexico);
-        inicio.CargarTablero(DateTime.Today.AddDays(-1));
-        Esperar(() => fecha.Text == ayer && InicioCargado(inicio));
-        bool enAyer = fecha.Text == ayer;
-        string importeAyer = importe.Text;
-        refrescar.Invoke(inicio, null);
-        Esperar(() => fecha.Text == hoy);
-        Comprobar("Al cambiar el día con Inicio abierto, la cabecera y el importe de hoy se actualizan juntos", enAyer && fecha.Text == hoy && importe.Text == importeHoy,
-            ayer + " (" + importeAyer + ") -> " + fecha.Text + " (" + importe.Text + ")");
+        Comprobar("El refresco automático sigue a la base y distingue la lista vacía", vacia && PorVencer(inicio).Contains("Bruno Salgado"), "vacía=" + vacia + ", al final: " + string.Join(", ", PorVencer(inicio)));
         Comprobar("Ninguna carga ni refresco de Inicio renueva la sesión del operador", SesionOperador.EstaAutenticado && SesionOperador.UltimaActividadUtc == actividad,
             actividad.ToString("HH:mm:ss.fff") + " -> " + SesionOperador.UltimaActividadUtc.ToString("HH:mm:ss.fff"));
         monitor.Iniciar();
+    }
+
+    // Retiene las respuestas de Inicio, ya leídas de la base, para entregarlas cuando y en el orden que decida cada caso.
+    private sealed class Respuestas
+    {
+        private readonly Queue<Action> _cola = new Queue<Action>();
+
+        public Respuestas(InicioView inicio)
+        {
+            Action<Action> retener = entrega => { lock (_cola) _cola.Enqueue(entrega); };
+            typeof(InicioView).GetField("_entregar", Todo).SetValue(inicio, retener);
+        }
+
+        // Espera a que la consulta termine sin atender la cola de la interfaz; null si nadie había pedido nada.
+        public Action Tomar()
+        {
+            System.Diagnostics.Stopwatch reloj = System.Diagnostics.Stopwatch.StartNew();
+            while (reloj.ElapsedMilliseconds < 15000)
+            {
+                lock (_cola) if (_cola.Count > 0) return _cola.Dequeue();
+                Thread.Sleep(10);
+            }
+            return null;
+        }
+    }
+
+    // Respuestas que llegan cuando ya no corresponden: a otra más reciente, a otra sesión, a otro día o a una vista retirada (#12, #17).
+    private static void ProbarRespuestasTardias(MainWindow ventana, ContentControl contenido)
+    {
+        Navegar(ventana, "InicioButton_Click");
+        InicioView inicio = (InicioView)contenido.Content;
+        Esperar(() => InicioCargado(inicio));
+        Campo<DispatcherTimer>(inicio, "_refresco").Stop();
+
+        DateTime dia = DateTime.Today, reloj = dia.AddHours(10);
+        Func<DateTime> ahora = () => reloj;
+        typeof(InicioView).GetField("_ahora", Todo).SetValue(inicio, ahora);
+        Respuestas respuestas = new Respuestas(inicio);
+        Func<string, Action> pedir = metodo =>
+        {
+            typeof(InicioView).GetMethod(metodo, Todo).Invoke(inicio, new object[] { reloj.Date, true });
+            return respuestas.Tomar();
+        };
+        const string lista = "CargarPorVencer", importes = "CargarIngresos";
+        Func<bool> conBruno = () => PorVencer(inicio).Contains("Bruno Salgado");
+        Func<string> total = () => Campo<TextBlock>(inicio, "txtTotalPagado").Text;
+        Action<int> moverBruno = dias => Escalar("UPDATE dbo.Miembros SET fechaFin = DATEADD(DAY, " + dias + ", fechaFin) WHERE nombre = N'Bruno Salgado'; SELECT CAST(1 AS BIGINT);");
+        Action cobrar = () => Escalar("INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visita tardía', GETDATE(), 1000); SELECT CAST(1 AS BIGINT);");
+        Action descobrar = () => Escalar("DELETE FROM dbo.Visitas WHERE nombre = N'Visita tardía'; SELECT CAST(1 AS BIGINT);");
+
+        // Orden invertido: la primera lectura ve a Bruno por vencer y sin su cobro; se entrega después de la segunda.
+        string antes = total();
+        Action listaVieja = pedir(lista), importesViejos = pedir(importes);
+        moverBruno(5000);
+        cobrar();
+        Action listaNueva = pedir(lista), importesNuevos = pedir(importes);
+        listaNueva();
+        importesNuevos();
+        string cobrado = total();
+        bool nuevas = !conBruno() && cobrado != antes;
+        listaVieja();
+        importesViejos();
+        Comprobar("Una respuesta anterior entregada la última no pisa la lista ni los importes más recientes", nuevas && !conBruno() && total() == cobrado,
+            "nuevas=" + nuevas + ", Bruno reaparece=" + conBruno() + ", total " + antes + " -> " + cobrado + " -> " + total());
+
+        // Cambio de sesión con las lecturas pendientes: una se entrega ya con otro operador; la otra, tras volver a entrar el mismo.
+        moverBruno(-5000);
+        descobrar();
+        Action listaDeA = pedir(lista), importesDeA = pedir(importes);
+        string claveB = CrearOperador("relevo.ficha", "Relevo Ficha");
+        Entrar("relevo.ficha", claveB);
+        listaDeA();
+        bool listaAjena = conBruno();
+        Entrar("admin.ficha", _claveAdmin);
+        importesDeA();
+        bool importesAjenos = total() != cobrado;
+        Comprobar("Lo que pidió una sesión no se entrega en otra, ni con otro operador ni al volver a entrar el mismo", !listaAjena && !importesAjenos,
+            "con otro operador=" + listaAjena + ", al volver=" + importesAjenos);
+        pedir(lista)();
+        pedir(importes)();
+        bool alDia = conBruno() && total() == antes;
+
+        // Medianoche. En ambos casos Inicio muestra los datos de ayer, de las 23:59, con otra carga pendiente.
+        CultureInfo mexico = CultureInfo.GetCultureInfo("es-MX");
+        TextBlock fecha = Campo<TextBlock>(inicio, "FechaTablero"), importe = Campo<TextBlock>(inicio, "txtTotalPagadoDias");
+        string importeHoy = importe.Text, hoy = dia.ToString("D", mexico), ayer = dia.AddDays(-1).ToString("D", mexico);
+        foreach (bool conRefresco in new[] { true, false })
+        {
+            reloj = dia.AddMinutes(-1);
+            pedir(lista)();
+            pedir(importes)();
+            bool enAyer = fecha.Text == ayer;
+            Action listaDeAyer = pedir(lista), importesDeAyer = pedir(importes);
+            reloj = dia;
+            // Con refresco, el día nuevo se pide aunque la carga de ayer siga pendiente; sin él, al llegar la respuesta de ayer.
+            if (conRefresco) typeof(InicioView).GetMethod("RefrescarTablero", Todo).Invoke(inicio, null);
+            else { listaDeAyer(); importesDeAyer(); }
+            Action primera = respuestas.Tomar(), segunda = primera == null ? null : respuestas.Tomar();
+            bool pedido = primera != null && segunda != null;
+            if (pedido) { primera(); segunda(); }
+            if (conRefresco) { listaDeAyer(); importesDeAyer(); }
+            Comprobar("Una carga de las 23:59 pendiente a medianoche no se publica y se pide el día nuevo " + (conRefresco ? "(refresco)" : "(al responder)"),
+                alDia && enAyer && pedido && fecha.Text == hoy && importe.Text == importeHoy && conBruno(), "ayer=" + enAyer + ", pide hoy=" + pedido + ", cabecera=" + fecha.Text + ", importe=" + importe.Text);
+        }
+
+        // La respuesta tarda siete minutos: el aviso de un fallo posterior lleva la hora de los datos, no la de su llegada.
+        reloj = dia.AddHours(10);
+        Action listaLenta = pedir(lista), importesLentos = pedir(importes);
+        reloj = reloj.AddMinutes(7);
+        listaLenta();
+        importesLentos();
+        Escalar("EXEC sys.sp_rename N'dbo.Membresias', N'MembresiasApartada'; SELECT CAST(1 AS BIGINT);");
+        try
+        {
+            pedir(lista)();
+            pedir(importes)();
+        }
+        finally
+        {
+            Escalar("EXEC sys.sp_rename N'dbo.MembresiasApartada', N'Membresias'; SELECT CAST(1 AS BIGINT);");
+        }
+        string avisoLista = Campo<TextBlock>(inicio, "txtErrorPorVencer").Text, avisoImportes = Campo<TextBlock>(inicio, "txtAvisoIngresos").Text;
+        Comprobar("El aviso de un fallo indica la hora de los datos que siguen a la vista", avisoLista.Contains("10:00") && avisoImportes.Contains("10:00"), avisoLista + " / " + avisoImportes);
+
+        // Vista retirada con lecturas pendientes: no se le entrega nada y, si vuelve a mostrarse, las pide de nuevo.
+        moverBruno(5000);
+        Action listaRetirada = pedir(lista);
+        Navegar(ventana, "visitasButton_Click");
+        listaRetirada();
+        bool intacta = conBruno();
+        contenido.Content = inicio;
+        Bombear();
+        Action unaVez = respuestas.Tomar(), otraVez = unaVez == null ? null : respuestas.Tomar();
+        if (otraVez != null) { unaVez(); otraVez(); }
+        Comprobar("Una vista retirada no recibe lo que quedó pendiente y lo vuelve a pedir si se muestra otra vez", intacta && otraVez != null && !conBruno(),
+            "intacta=" + intacta + ", vuelve a pedir=" + (otraVez != null) + ", al día=" + !conBruno());
+        moverBruno(-5000);
+
+        Navegar(ventana, "InicioButton_Click");
+        Esperar(() => InicioCargado((InicioView)contenido.Content));
     }
 
     private static void ProbarFallosDeInicio(MainWindow ventana, ContentControl contenido)
@@ -1106,6 +1216,44 @@ public sealed class PruebaFicha : MarshalByRefObject
         Comprobar("El cobro táctil llega al resumen pulsando sus botones (plan, Efectivo, Exacto y revisar)",
             faltaba && completo && resumenTactil && Campo<ItemsControl>(tactil, "icTactilPlanes").Items.Count == 4, "faltaba=" + faltaba + ", completo=" + completo + ", resumen=" + resumenTactil);
         tactil.Close();
+        RecorrerAvisoCobroPrevio();
+    }
+
+    // Lo que queda en la base si la aplicación se cierra tras confirmarse un cobro, más un intento sin terminar: el aviso más largo (#107).
+    private static void RecorrerAvisoCobroPrevio()
+    {
+        long id = Escalar("INSERT INTO dbo.Miembros (nombre, estado, fechaRegistro) VALUES (N'Tomás Aviso', N'Sin Membresía', GETDATE()); SELECT CAST(SCOPE_IDENTITY() AS BIGINT);");
+        long plan = Escalar("SELECT id FROM dbo.Membresias WHERE nombre = N'Premium';");
+        Miembro_Conexion otroProceso = new Miembro_Conexion();
+        ResumenCobro r = otroProceso.PrepararResumenCobro(id, plan, DateTime.Today, 3);
+        otroProceso.RegistrarPago(id, plan, r.FechaPago, r.Monto, CobroReferencia.GenerarNueva(), "Efectivo", r.CrearInstantaneaPlan());
+        otroProceso.RegistrarReferenciaPendiente(id, CobroReferencia.GenerarNueva());
+        // Recién emitida solo deja volver a comprobar; pasado el margen se puede anular, que es lo que se recorre aquí.
+        Escalar("UPDATE dbo.ReferenciasCobroEmitidas SET FechaEmisionUtc = DATEADD(MINUTE, -10, SYSUTCDATETIME()) WHERE IdMiembro = " + id + "; SELECT CAST(1 AS BIGINT);");
+
+        PagoButWindow clasica = new PagoButWindow(id);
+        clasica.Show();
+        Esperar(() => Campo<Border>(clasica, "panelCobroPrevio").IsVisible);
+        CapturarVentana(clasica, "13-cobro-aviso-previo");
+        string texto = Campo<TextBlock>(clasica, "txtCobroPrevioDetalle").Text;
+        bool enClasica = Dentro(Campo<Button>(clasica, "btnCobroPrevioCerrar"), clasica) && Dentro(Campo<Button>(clasica, "btnCobroPrevioContinuar"), clasica)
+            && !Campo<Border>(clasica, "panelSeleccion").IsVisible && texto.Contains("COMP-") && texto.Contains("Periodos: 3") && texto.Contains(1800m.ToString("C"));
+        Pulsar(Campo<Button>(clasica, "btnCobroPrevioCerrar"));
+        Bombear();
+        enClasica &= !clasica.IsVisible;
+
+        PagoButWindow tactil = new PagoButWindow(id, true) { WindowState = WindowState.Normal, WindowStartupLocation = WindowStartupLocation.Manual, Left = 0, Top = 0, Width = 1366, Height = 768 };
+        tactil.Show();
+        Esperar(() => Campo<Border>(tactil, "tactilCobroPrevio").IsVisible);
+        CapturarVentana(tactil, "14-cobro-tactil-aviso-previo");
+        bool enTactil = Dentro(Campo<Button>(tactil, "btnTactilPrevioCerrar"), tactil) && Dentro(Campo<Button>(tactil, "btnTactilPrevioContinuar"), tactil)
+            && !Campo<Grid>(tactil, "tactilSeleccion").IsVisible;
+        Pulsar(Campo<Button>(tactil, "btnTactilPrevioContinuar"));
+        Esperar(() => Campo<Grid>(tactil, "tactilSeleccion").IsVisible);
+        enTactil &= Campo<Grid>(tactil, "tactilSeleccion").IsVisible;
+        tactil.Close();
+        Comprobar("Al abrir el cobro de un socio recién cobrado, las dos vistas avisan con las acciones a la vista; «No cobrar» cierra y continuar devuelve la captura (#107)",
+            enClasica && enTactil && Escalar("SELECT COUNT_BIG(*) FROM dbo.Pagos WHERE IdMiembro = " + id + ";") == 1, "clásica=" + enClasica + ", táctil=" + enTactil + ", texto=" + texto.Replace("\n", " / "));
     }
 
     private static void ElegirPlanYMedio(PagoButWindow cobro)
@@ -1250,11 +1398,21 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Uno', DATEAD
     // cierra la sesión).
     private static void IniciarSesion()
     {
+        _claveAdmin = CrearOperador("admin.ficha", "Admin Ficha");
+        Entrar("admin.ficha", _claveAdmin);
+    }
+
+    private static string _claveAdmin;
+
+    private static string CrearOperador(string usuario, string nombre)
+    {
         string clave = "Ficha#" + Guid.NewGuid().ToString("N");
         ClaveHashResultado hash = ClaveHasher.GenerarHash(clave);
         using (SqlConnection conn = new SqlConnection(_cs))
-        using (SqlCommand cmd = new SqlCommand("INSERT INTO dbo.Operadores (usuario, nombreCompleto, rol, claveHash, claveSal, claveIteraciones, claveAlgoritmo) VALUES (N'admin.ficha', N'Admin Ficha', N'admin', @h, @s, @i, @a);", conn))
+        using (SqlCommand cmd = new SqlCommand("INSERT INTO dbo.Operadores (usuario, nombreCompleto, rol, claveHash, claveSal, claveIteraciones, claveAlgoritmo) VALUES (@u, @n, N'admin', @h, @s, @i, @a);", conn))
         {
+            cmd.Parameters.AddWithValue("@u", usuario);
+            cmd.Parameters.AddWithValue("@n", nombre);
             cmd.Parameters.AddWithValue("@h", hash.HashBase64);
             cmd.Parameters.AddWithValue("@s", hash.SalBase64);
             cmd.Parameters.AddWithValue("@i", hash.Iteraciones);
@@ -1262,8 +1420,12 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Uno', DATEAD
             conn.Open();
             cmd.ExecuteNonQuery();
         }
+        return clave;
+    }
 
-        ResultadoAutenticacion sesion = new ServicioOperadores().Autenticar("admin.ficha", clave);
+    private static void Entrar(string usuario, string clave)
+    {
+        ResultadoAutenticacion sesion = new ServicioOperadores().Autenticar(usuario, clave);
         if (!sesion.Exito || !SesionOperador.EstaAutenticado || !(bool)typeof(OperadorAutenticado).GetProperty("TieneSesionServidor", Todo).GetValue(SesionOperador.Actual, null))
         {
             throw new Exception("No se pudo iniciar sesión: " + sesion.MensajeError);

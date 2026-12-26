@@ -228,7 +228,95 @@ namespace Gym_System.Tests
                 }
             });
 
+            Ejecutar(resultados, "Sesión: lo que responda la revalidación pedida por A no cierra, degrada ni alarga la sesión que B abrió mientras tanto", () =>
+            {
+                DateTime inicio = new DateTime(2026, 7, 5, 12, 0, 0, DateTimeKind.Utc), ahora = inicio;
+                Func<bool, bool> relevarA = respuesta => { SesionOperador.Cerrar(); SesionOperador.Iniciar(Admin(2, inicio, 2), ahora); return respuesta; };
+                // El relevo ocurre dentro de la consulta: en la del operador o en la del token de la sesión.
+                Dictionary<string, Action> relevos = new Dictionary<string, Action>
+                {
+                    { "A desactivado", () => Autorizacion.ConfigurarValidadorOperador(id => { if (id == 1) relevarA(true); return Cuenta(id, RolOperador.Admin, id != 1, inicio); }) },
+                    { "A con otro rol", () => Autorizacion.ConfigurarValidadorOperador(id => { if (id == 1) relevarA(true); return Cuenta(id, id == 1 ? RolOperador.Recepcion : RolOperador.Admin, true, inicio); }) },
+                    { "A sin cambios", () => Autorizacion.ConfigurarValidadorOperador(id => { if (id == 1) relevarA(true); return Cuenta(id, RolOperador.Admin, true, inicio); }) },
+                    { "token de A rechazado", () => SesionOperador.VerificadorVigenciaSesionServidor = SesionOperador.RenovadorSesionServidor = t => relevarA(false) }
+                };
+                foreach (KeyValuePair<string, Action> relevo in relevos)
+                foreach (bool renovar in new[] { false, true })
+                {
+                    string caso = relevo.Key + " (renovar=" + renovar + ")";
+                    ahora = inicio;
+                    Autorizacion.ConfigurarValidadorOperador(id => Cuenta(id, RolOperador.Admin, true, inicio));
+                    SesionOperador.ConfigurarRelojUtc(() => ahora);
+                    try
+                    {
+                        SesionOperador.Iniciar(Admin(1, inicio, 1), inicio);
+                        ahora = inicio.AddMinutes(5);
+                        relevo.Value();
+                        string mensaje = null;
+                        try
+                        {
+                            if (renovar) Autorizacion.Exigir(PermisoOperacion.VerReportesIngresos, "Prueba");
+                            else Autorizacion.ValidarSinRenovar(PermisoOperacion.VerReportesIngresos, "Prueba");
+                        }
+                        catch (AutorizacionException ex) { mensaje = ex.UsuarioActual; }
+                        Igual("operador1", mensaje, caso + ": la operación de A se rechaza");
+                        Igual(2L, SesionOperador.Actual == null ? 0L : SesionOperador.Actual.Id, caso + ": sigue la sesión de B");
+                        Igual(RolOperador.Admin, SesionOperador.Actual.Rol, caso + ": rol de B");
+                        Igual(null, SesionOperador.MotivoFinSesion, caso + ": B sin motivo de fin");
+                        Igual(ahora, SesionOperador.UltimaActividadUtc, caso + ": actividad de B");
+                    }
+                    finally
+                    {
+                        SesionOperador.VerificadorVigenciaSesionServidor = null;
+                        SesionOperador.RenovadorSesionServidor = null;
+                        SesionOperador.Cerrar();
+                        SesionOperador.RestablecerRelojPorDefecto();
+                        Autorizacion.RestablecerValidadorPorDefecto();
+                    }
+                }
+            });
+
+            Ejecutar(resultados, "Sesión: sin relevo, la revalidación sigue cerrando a A si está desactivado o su token no vale, y le aplica el rol nuevo", () =>
+            {
+                DateTime inicio = new DateTime(2026, 7, 5, 12, 0, 0, DateTimeKind.Utc), ahora = inicio;
+                SesionOperador.ConfigurarRelojUtc(() => ahora);
+                try
+                {
+                    foreach (string caso in new[] { "desactivado", "token", "rol" })
+                    {
+                        ahora = inicio;
+                        SesionOperador.Iniciar(Admin(1, inicio, 1), inicio);
+                        Autorizacion.ConfigurarValidadorOperador(id => Cuenta(id, caso == "rol" ? RolOperador.Recepcion : RolOperador.Admin, caso != "desactivado", inicio));
+                        SesionOperador.VerificadorVigenciaSesionServidor = t => caso != "token";
+                        ahora = inicio.AddMinutes(5);
+                        bool rechazada = false;
+                        try { Autorizacion.ValidarSinRenovar(PermisoOperacion.VerReportesIngresos, "Prueba"); }
+                        catch (AutorizacionException) { rechazada = true; }
+                        Igual(true, rechazada, caso + ": rechazada");
+                        Igual(caso == "rol" ? RolOperador.Recepcion : null, SesionOperador.Actual == null ? null : SesionOperador.Actual.Rol, caso + ": sesión");
+                        Igual(caso == "desactivado" ? SesionOperador.MotivoFinCuentaDesactivada : caso == "token" ? SesionOperador.MotivoFinServidor : null, SesionOperador.UltimoMotivoCierre, caso + ": motivo");
+                    }
+                }
+                finally
+                {
+                    SesionOperador.VerificadorVigenciaSesionServidor = null;
+                    SesionOperador.Cerrar();
+                    SesionOperador.RestablecerRelojPorDefecto();
+                    Autorizacion.RestablecerValidadorPorDefecto();
+                }
+            });
+
             return resultados;
+        }
+
+        private static OperadorAutenticado Admin(long id, DateTime inicio, byte token)
+        {
+            return new OperadorAutenticado(id, "operador" + id, "Operador " + id, RolOperador.Admin, inicio, false, Enumerable.Repeat(token, 32).ToArray());
+        }
+
+        private static OperadorResumen Cuenta(long id, string rol, bool activo, DateTime inicio)
+        {
+            return new OperadorResumen(id, "operador" + id, "Operador " + id, rol, activo, false, inicio);
         }
 
         public static List<VencimientosResultado> EjecutarPruebasSqlEnVivo(string cs)
