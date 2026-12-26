@@ -4439,6 +4439,7 @@ namespace Gym_System.Tests
                                         (faltan.Length == 0 || texto.Contains((entra != null ? "Sin anular: " : "Sin confirmar si se anuló: ") + string.Join(", ", faltan)));
                                     exigir(previas.Length == intentos && aMedias.Referencias.Select(x => x.ReferenciaOperacion).SequenceEqual(faltan) &&
                                         loCuenta(win.txtCobroPrevioDetalle.Text) && loCuenta(ultimoMensaje), "el aviso no dice qué quedó anulado: " + win.txtCobroPrevioDetalle.Text + " / " + ultimoMensaje);
+                                    exigir(!win.txtCobroPrevioDetalle.Text.Contains("sin ningún cargo registrado") && (faltan.Length == 0 || win.txtCobroPrevioDetalle.Text.Contains("sin comprobar si ya se cobró")), "se afirmó que no hay cargo sin haberlo comprobado");
                                     exigir(Equals(win.btnCobroPrevioContinuar.Content, "Volver a comprobar"), "se ofreció continuar con datos sin comprobar");
 
                                     // Volver a comprobar no anula nada: pregunta al servidor y solo muestra lo que de verdad falta.

@@ -330,10 +330,12 @@ namespace Sistema_Gimnasio
             {
                 partes.Add(string.Format(
                     CultureInfo.CurrentCulture,
-                    "Intento sin terminar del {0}, sin ningún cargo registrado\nOperador: {1}\nReferencia: {2}",
+                    "Intento sin terminar del {0}, {3}\nOperador: {1}\nReferencia: {2}",
                     TextoMomento(intento.EmitidaUtc),
                     intento.OperadorUsuario,
-                    intento.ReferenciaOperacion));
+                    intento.ReferenciaOperacion,
+                    // Con la revisión a medias el dato es de antes: otro puesto pudo cobrarlo entretanto.
+                    aviso.RevisionIncompleta != null ? "sin comprobar si ya se cobró" : "sin ningún cargo registrado"));
             }
 
             if (aviso.Cobros.Count > 0)
