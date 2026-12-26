@@ -393,7 +393,7 @@ Contenido del paquete:
 | `manifest.json` | Versión, commit, origen de la versión, arquitectura de cada ensamblado (leída de la cabecera PE: `AnyCPU`, `AnyCPU-32BitPreferred`, `x86` o `x64`), dependencias (.NET Framework 4.8, SQL Server, paquetes NuGet, RTE del fabricante), SDK requerido y **SHA-256 y tamaño de cada archivo**. |
 | `app/` | Binarios Release sin `.pdb` ni documentación XML y **sin las DLL DigitalPersona**. |
 | `database/` | `SistemaGimnasio.sql` y `migrations/NNN_*.sql`, que se aplican en orden. |
-| `scripts/` | `Install-Gym.ps1`, módulo común, `Backup-Database.ps1`, `backup-database.sql`, `restore-drill.sql`, `Configure-SqlLeastPrivilege.sql` e `Initialize-FirstAdmin.ps1`. |
+| `scripts/` | `Install-Gym.ps1`, módulo común, `Backup-Database.ps1`, `backup-database.sql`, `restore-drill.sql`, `Configure-SqlLeastPrivilege.sql`, `Reparar-ProcedimientosSesion.sql` (solo si lo pide el aviso de migraciones; [TROUBLESHOOTING.md](TROUBLESHOOTING.md), sección 1.4) e `Initialize-FirstAdmin.ps1`. |
 | `config/` | Plantillas de entorno sin secretos (ver 10.3). |
 | `docs/` | Este manual, [TROUBLESHOOTING.md](TROUBLESHOOTING.md), [OPERATIONS.md](OPERATIONS.md) y [OPERADORES_SEGURIDAD.md](OPERADORES_SEGURIDAD.md). |
 | `vendor-sdk/LEEME.txt` | Procedencia, derechos y cómo obtener el SDK del fabricante ([deploy/vendor-sdk-LEEME.txt](../deploy/vendor-sdk-LEEME.txt)). |
@@ -648,7 +648,7 @@ sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/011_ve
 
 Actualice la aplicación de todos los puestos: una versión anterior no consulta `dbo.VersionHuellas` y seguiría aceptando una huella retirada hasta reiniciarse. La 011 añade un trigger a `dbo.Miembros`; un script propio que use `OUTPUT INSERTED...` sobre esa tabla debe usar `OUTPUT ... INTO` o `SCOPE_IDENTITY()`.
 
-Los `.sql` de `database/` y `Configure-SqlLeastPrivilege.sql` están en UTF-8 **con BOM**; consérvelo al editarlos. Sin él, `sqlcmd.exe` los lee con la página de códigos de Windows e instala los mensajes con los acentos corruptos (`sesiÃ³n`). Una base que ya los tenga así se corrige al reaplicar las migraciones; los textos de auditoría ya escritos no se modifican.
+Los `.sql` de `database/`, `Configure-SqlLeastPrivilege.sql` y `Reparar-ProcedimientosSesion.sql` están en UTF-8 **con BOM**; consérvelo al editarlos. Sin él, `sqlcmd.exe` los lee con la página de códigos de Windows e instala los mensajes con los acentos corruptos (`sesiÃ³n`). Una base que ya los tenga así se corrige al reaplicar las migraciones; los textos de auditoría ya escritos no se modifican.
 
 El instalador registra en la base la última migración aplicada (propiedad extendida `GymMigracionAplicada`) y **rechaza, antes de respaldar o migrar, un paquete cuyas migraciones sean anteriores**: reejecutarlas devolvería procedimientos antiguos, como los de referencias de cobro sin sesión. Una base migrada a mano no tiene ese registro, pero la 010 se reconoce por sus procedimientos. Para volver a una versión previa use `-Rollback`. La comparación usa solo el número más alto, sin exigir que sean consecutivos, y cada instalación reejecuta todas las migraciones del paquete. Por eso una base que recibió la 012 sin la 011 acepta después un paquete con ambas y aplica la 011; uno que llegue solo hasta la 011 se rechaza.
 
@@ -685,4 +685,10 @@ Para cobrar varios periodos de un plan en un solo pago (#60) aplique [database/m
 
 ```powershell
 sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/014_periodos_por_pago.sql"
+```
+
+Para que dos cambios de contraseña, restablecimientos o bajas de cuenta simultáneos no se interbloqueen (error `1205`, #108) aplique [database/migrations/015_indice_sesiones_operador.sql](../database/migrations/015_indice_sesiones_operador.sql). Solo añade un índice a `dbo.SesionesOperador`; la aplicación funciona igual sin él:
+
+```powershell
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/015_indice_sesiones_operador.sql"
 ```

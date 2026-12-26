@@ -192,7 +192,7 @@ try {
     # --- scripts\ ---
     $scriptsDir = Join-Path $staging "scripts"
     New-Item -ItemType Directory -Path $scriptsDir -Force | Out-Null
-    foreach ($s in @("Install-Gym.ps1", "GymPackage.Common.psm1", "Backup-Database.ps1", "backup-database.sql", "restore-drill.sql", "Configure-SqlLeastPrivilege.sql", "Initialize-FirstAdmin.ps1")) {
+    foreach ($s in @("Install-Gym.ps1", "GymPackage.Common.psm1", "Backup-Database.ps1", "backup-database.sql", "restore-drill.sql", "Configure-SqlLeastPrivilege.sql", "Reparar-ProcedimientosSesion.sql", "Initialize-FirstAdmin.ps1")) {
         $src = Join-Path $RepoRoot ("scripts\" + $s)
         if (-not (Test-Path -LiteralPath $src)) { throw "Falta el script requerido para el paquete: scripts\$s" }
         Copy-Item -LiteralPath $src -Destination $scriptsDir

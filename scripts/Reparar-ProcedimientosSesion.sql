@@ -1,0 +1,496 @@
+﻿/*
+================================================================================
+ Gym System - Reparación de los procedimientos de sesión y contingencia (#108)
+ Archivo: scripts/Reparar-ProcedimientosSesion.sql
+ Motor: Microsoft SQL Server 2019+ / 2022 / SQL Server Express
+
+ USO VÍA SQLCMD (como DBA, con la aplicación cerrada y tras respaldar la base):
+   sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i scripts/Reparar-ProcedimientosSesion.sql
+
+ CUÁNDO: el aviso de la aplicación lo pide porque falta alguno de estos procedimientos en una base que ya tiene la 008:
+   dbo.usp_SesionOperador_ValidarEnTransaccion, dbo.usp_SesionOperador_Abrir, dbo.usp_Asistencia_RegistrarContingencia.
+ Las migraciones deducen de ellos qué versión hay instalada, así que sin alguno se detienen con un error y no lo reponen.
+
+ DESPUÉS: aplica en orden las migraciones que indica el aviso, hasta la última. Un intento anterior sin este script pudo
+ dejar otros procedimientos en la versión de la 006, y son las migraciones quienes los reponen (Docs/TROUBLESHOOTING.md, 1.4).
+
+ QUÉ HACE:
+ - Crea los que faltan con su definición vigente y repone los que reconoce como versiones anteriores. Cualquier otra
+   definición se conserva: no degrada una más nueva. Usa el script del mismo paquete que la aplicación instalada.
+ - Vuelve a aplicar sus permisos si existe el rol rl_GymAppRuntime.
+ - No lee ni modifica filas. Es idempotente y atómico.
+
+ MANTENIMIENTO: las definiciones son copia literal de la última migración que crea cada procedimiento.
+ scripts/test-migraciones.ps1 falla si se separan.
+================================================================================
+*/
+
+SET ANSI_NULLS ON;
+SET QUOTED_IDENTIFIER ON;
+GO
+
+SET NOCOUNT ON;
+SET XACT_ABORT ON;
+
+DECLARE @DbName SYSNAME = DB_NAME();
+
+-- dbo.AuditoriaLoginRechazado solo la crea la 008; lo demás son los objetos que usan los tres procedimientos.
+IF OBJECT_ID(N'dbo.AuditoriaLoginRechazado', N'U') IS NULL
+    OR OBJECT_ID(N'dbo.SesionesOperador', N'U') IS NULL
+    OR OBJECT_ID(N'dbo.Operadores', N'U') IS NULL
+    OR OBJECT_ID(N'dbo.AuditoriaOperaciones', N'U') IS NULL
+    OR OBJECT_ID(N'dbo.IntentosLoginFallidos', N'U') IS NULL
+    OR OBJECT_ID(N'dbo.ConfiguracionGimnasio', N'U') IS NULL
+    OR OBJECT_ID(N'dbo.Asistencias', N'U') IS NULL
+    OR OBJECT_ID(N'dbo.Miembros', N'U') IS NULL
+    OR OBJECT_ID(N'dbo.fn_Operador_HmacUsuario', N'FN') IS NULL
+BEGIN
+    RAISERROR(N'ERROR: La base de datos [%s] no tiene las migraciones 001 a 008 completas y este script no las sustituye. No se cambió nada. Aplica en orden los archivos de database/migrations.', 16, 1, @DbName);
+    RETURN;
+END;
+
+BEGIN TRY
+    BEGIN TRANSACTION;
+
+    -- 1. Definición vigente: migración 010. La de la 008 lee la hora antes de los bloqueos.
+    IF OBJECT_ID(N'dbo.usp_SesionOperador_ValidarEnTransaccion', N'P') IS NULL
+        OR CHARINDEX(N'DECLARE @Ahora DATETIME2(3) = SYSUTCDATETIME();', OBJECT_DEFINITION(OBJECT_ID(N'dbo.usp_SesionOperador_ValidarEnTransaccion', N'P'))) > 0
+    BEGIN
+        EXEC sp_executesql N'CREATE OR ALTER PROCEDURE dbo.usp_SesionOperador_ValidarEnTransaccion
+    @TokenSesion VARBINARY(32),
+    @ExigirAdmin BIT,
+    @PermitirCambioClavePendiente BIT,
+    @NumeroErrorSesion INT,
+    @MensajeErrorSesion NVARCHAR(400),
+    @SesionId BIGINT OUTPUT,
+    @OperadorId BIGINT OUTPUT,
+    @Usuario NVARCHAR(50) OUTPUT,
+    @Rol NVARCHAR(20) OUTPUT,
+    @ClaveHash NVARCHAR(256) OUTPUT
+AS
+BEGIN
+    -- Solo la invocan procedimientos WITH EXECUTE AS OWNER dentro de SU transacción (rl_GymAppRuntime: DENY EXECUTE).
+    -- Orden de bloqueo: fila del operador y después fila de la sesión (UPDLOCK, HOLDLOCK), el mismo que siguen
+    -- restablecer clave, editar perfil y cambiar la clave propia (operador -> sesiones). Así, un restablecimiento,
+    -- una desactivación o un cierre confirmados antes ya se ven aquí, y los posteriores esperan al COMMIT de la operación.
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    SET @SesionId = NULL;
+    SET @OperadorId = NULL;
+    SET @Usuario = NULL;
+    SET @Rol = NULL;
+    SET @ClaveHash = NULL;
+
+    IF @@TRANCOUNT = 0
+    BEGIN
+        THROW 50077, N''La validación de la sesión de operador debe ejecutarse dentro de la transacción de la operación.'', 1;
+    END;
+
+    DECLARE @Ahora DATETIME2(3), @Expira DATETIME2(3), @Cerrada DATETIME2(3);
+    DECLARE @TokenHash VARBINARY(32), @Candidato BIGINT, @Activo BIT, @ReqCambio BIT, @Absoluta DATETIME2(3);
+    DECLARE @OpId BIGINT, @OpUsuario NVARCHAR(50), @OpRol NVARCHAR(20), @OpHash NVARCHAR(256), @Sid BIGINT;
+
+    IF @TokenSesion IS NOT NULL AND DATALENGTH(@TokenSesion) = 32
+    BEGIN
+        SET @TokenHash = HASHBYTES(''SHA2_256'', @TokenSesion);
+        SELECT @Candidato = OperadorId FROM dbo.SesionesOperador WHERE TokenHash = @TokenHash;
+    END;
+
+    IF @Candidato IS NOT NULL
+    BEGIN
+        SELECT
+            @OpId = id,
+            @OpUsuario = usuario,
+            @OpRol = rol,
+            @OpHash = claveHash,
+            @Activo = activo,
+            @ReqCambio = requiereCambioClave
+        FROM dbo.Operadores WITH (UPDLOCK, HOLDLOCK)
+        WHERE id = @Candidato;
+
+        SELECT @Sid = id, @Absoluta = ExpiracionAbsolutaUtc, @Expira = ExpiraUtc, @Cerrada = CerradaUtc
+        FROM dbo.SesionesOperador WITH (UPDLOCK, HOLDLOCK)
+        WHERE TokenHash = @TokenHash
+          AND OperadorId = @Candidato;
+    END;
+
+    -- La hora se toma DESPUÉS de obtener los bloqueos (#69): una sesión que caduca mientras se espera ya no autoriza.
+    SET @Ahora = SYSUTCDATETIME();
+
+    IF @Sid IS NULL OR @Cerrada IS NOT NULL OR @Expira <= @Ahora OR @Absoluta <= @Ahora
+        OR @OpId IS NULL OR ISNULL(@Activo, 0) = 0 OR (@ExigirAdmin = 1 AND ISNULL(@OpRol, N'''') <> N''admin'')
+    BEGIN
+        THROW @NumeroErrorSesion, @MensajeErrorSesion, 1;
+    END;
+
+    IF ISNULL(@PermitirCambioClavePendiente, 0) = 0 AND @ReqCambio = 1
+    BEGIN
+        THROW 50078, N''Debes cambiar tu contraseña antes de ejecutar operaciones en el servidor.'', 1;
+    END;
+
+    UPDATE dbo.SesionesOperador
+    SET UltimaActividadUtc = @Ahora,
+        ExpiraUtc = CASE WHEN DATEADD(MINUTE, 12, @Ahora) < @Absoluta THEN DATEADD(MINUTE, 12, @Ahora) ELSE @Absoluta END
+    WHERE id = @Sid;
+
+    SET @SesionId = @Sid;
+    SET @OperadorId = @OpId;
+    SET @Usuario = @OpUsuario;
+    SET @Rol = @OpRol;
+    SET @ClaveHash = @OpHash;
+END';
+        PRINT N'Repuesto: dbo.usp_SesionOperador_ValidarEnTransaccion.';
+    END
+    ELSE
+        PRINT N'Sin cambios: dbo.usp_SesionOperador_ValidarEnTransaccion ya existe.';
+
+    -- 2. Definición vigente: migración 008. La de la 006 revela en la auditoría si la cuenta existe.
+    IF OBJECT_ID(N'dbo.usp_SesionOperador_Abrir', N'P') IS NULL
+        OR CHARINDEX(N'(cuenta inexistente o inactiva)', OBJECT_DEFINITION(OBJECT_ID(N'dbo.usp_SesionOperador_Abrir', N'P'))) > 0
+    BEGIN
+        EXEC sp_executesql N'CREATE OR ALTER PROCEDURE dbo.usp_SesionOperador_Abrir
+    @Usuario NVARCHAR(50),
+    @ClaveHash NVARCHAR(256),
+    @TokenSesion VARBINARY(32) OUTPUT,
+    @OperadorId BIGINT OUTPUT,
+    @Rol NVARCHAR(20) OUTPUT,
+    @NombreCompleto NVARCHAR(120) = NULL OUTPUT,
+    @RequiereCambioClave BIT = NULL OUTPUT
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    -- Compara el derivado PBKDF2 enviado por la app con claveHash sin exponer el valor almacenado.
+    -- La comparación y el INSERT del token ocurren en la MISMA transacción con la fila del operador bloqueada
+    -- (UPDLOCK, HOLDLOCK): un restablecimiento o cambio de clave confirmado en medio no deja una sesión válida
+    -- con la credencial anterior. Emite token de 32 bytes (solo se guarda su SHA-256) con expiración deslizante
+    -- de 12 min (bloqueo local de 10 min + intervalo de renovación de 2 min) y tope absoluto de 12 h.
+    -- Limitación de intentos por usuario (HMAC con secreto del servidor; no revela si la cuenta existe):
+    -- 10 fallos en 15 minutos pausan nuevos intentos (50079).
+    -- Un rechazo se audita SIEMPRE igual en dbo.AuditoriaOperaciones (legible por el rol de la app), exista o no la
+    -- cuenta; la cuenta real y el motivo quedan en dbo.AuditoriaLoginRechazado (sin acceso para el rol de la app).
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    SET @TokenSesion = NULL;
+    SET @OperadorId = NULL;
+    SET @Rol = NULL;
+    SET @NombreCompleto = NULL;
+    SET @RequiereCambioClave = NULL;
+
+    DECLARE @UsuarioLimpio NVARCHAR(50) = LOWER(LTRIM(RTRIM(@Usuario)));
+    IF @UsuarioLimpio IS NULL OR LEN(@UsuarioLimpio) = 0
+    BEGIN
+        THROW 50080, N''Credenciales no válidas para abrir la sesión de operador en el servidor.'', 1;
+    END;
+
+    DECLARE @Ahora DATETIME2(3) = SYSUTCDATETIME();
+    DECLARE @Mac VARBINARY(32) = dbo.fn_Operador_HmacUsuario(N''intentos'', @UsuarioLimpio);
+
+    IF (SELECT COUNT(*) FROM dbo.IntentosLoginFallidos
+        WHERE UsuarioMac = @Mac AND FechaUtc > DATEADD(MINUTE, -15, @Ahora)) >= 10
+    BEGIN
+        THROW 50079, N''Demasiados intentos fallidos para este usuario. Espera unos minutos antes de volver a intentar.'', 1;
+    END;
+
+    DECLARE @Id BIGINT, @UsuarioReal NVARCHAR(50), @RolActual NVARCHAR(20), @Hash NVARCHAR(256),
+            @Nombre NVARCHAR(120), @ReqCambio BIT, @Activo BIT, @Valida BIT = 0;
+    DECLARE @Token VARBINARY(32) = CRYPT_GEN_RANDOM(32);
+    DECLARE @ExpiraDeslizante DATETIME2(3) = DATEADD(MINUTE, 12, @Ahora);
+    DECLARE @ExpiraAbsoluta DATETIME2(3) = DATEADD(HOUR, 12, @Ahora);
+
+    DECLARE @TranPropia BIT = CASE WHEN @@TRANCOUNT = 0 THEN 1 ELSE 0 END;
+    IF @TranPropia = 1
+        BEGIN TRANSACTION;
+    ELSE
+        SAVE TRANSACTION sp_SesionOperadorAbrir;
+
+    BEGIN TRY
+        SELECT
+            @Id = id,
+            @UsuarioReal = usuario,
+            @RolActual = rol,
+            @Hash = claveHash,
+            @Nombre = nombreCompleto,
+            @ReqCambio = requiereCambioClave,
+            @Activo = activo
+        FROM dbo.Operadores WITH (UPDLOCK, HOLDLOCK)
+        WHERE usuario = @UsuarioLimpio;
+
+        IF @Id IS NOT NULL AND @Activo = 1 AND @ClaveHash IS NOT NULL AND LEN(@ClaveHash) > 0
+            AND CONVERT(VARBINARY(512), @Hash) = CONVERT(VARBINARY(512), @ClaveHash)
+            SET @Valida = 1;
+
+        IF @Valida = 0
+        BEGIN
+            -- Fallo: se registra el intento (por HMAC, nunca el texto tecleado). La fila de auditoría es idéntica
+            -- exista o no la cuenta; el detalle forense va a una tabla que el rol de la app no puede leer.
+            INSERT INTO dbo.IntentosLoginFallidos (UsuarioMac, FechaUtc) VALUES (@Mac, @Ahora);
+            DELETE FROM dbo.IntentosLoginFallidos WHERE UsuarioMac = @Mac AND FechaUtc < DATEADD(DAY, -1, @Ahora);
+
+            INSERT INTO dbo.AuditoriaOperaciones
+                (fechaUtc, operadorId, operadorUsuario, operadorRol, categoria, operacion, entidad, entidadId, motivo, detalle, resultado, trimestre)
+            VALUES
+                (CAST(@Ahora AS DATETIME2(0)), NULL, N''desconocido'', N''sistema'',
+                 N''SESION'', N''SESION_LOGIN'', N''Operador'', NULL, NULL,
+                 N''Intento de inicio de sesión rechazado.'',
+                 N''DENEGADO'',
+                 CAST(YEAR(@Ahora) AS NCHAR(4)) + N''-Q'' + CAST(DATEPART(QUARTER, @Ahora) AS NCHAR(1)));
+
+            INSERT INTO dbo.AuditoriaLoginRechazado (AuditoriaId, OperadorId, Motivo, FechaUtc)
+            VALUES
+                (CAST(SCOPE_IDENTITY() AS BIGINT), @Id,
+                 CASE WHEN @Id IS NULL THEN N''CUENTA_INEXISTENTE''
+                      WHEN @Activo = 0 THEN N''CUENTA_INACTIVA''
+                      ELSE N''CLAVE_INCORRECTA'' END,
+                 CAST(@Ahora AS DATETIME2(0)));
+
+            IF @TranPropia = 1
+                COMMIT TRANSACTION;
+        END
+        ELSE
+        BEGIN
+            INSERT INTO dbo.SesionesOperador
+                (OperadorId, TokenHash, EmitidaUtc, UltimaActividadUtc, ExpiraUtc, ExpiracionAbsolutaUtc)
+            VALUES
+                (@Id, HASHBYTES(''SHA2_256'', @Token), @Ahora, @Ahora, @ExpiraDeslizante, @ExpiraAbsoluta);
+
+            UPDATE dbo.Operadores
+            SET ultimoAccesoUtc = CAST(@Ahora AS DATETIME2(0))
+            WHERE id = @Id;
+
+            DELETE FROM dbo.IntentosLoginFallidos WHERE UsuarioMac = @Mac;
+
+            INSERT INTO dbo.AuditoriaOperaciones
+                (fechaUtc, operadorId, operadorUsuario, operadorRol, categoria, operacion, entidad, entidadId, motivo, detalle, resultado, trimestre)
+            VALUES
+                (CAST(@Ahora AS DATETIME2(0)), @Id, @UsuarioReal, @RolActual, N''SESION'', N''SESION_LOGIN'', N''Operador'', @Id, NULL,
+                 N''Inicio de sesión correcto.'', N''EXITOSO'',
+                 CAST(YEAR(@Ahora) AS NCHAR(4)) + N''-Q'' + CAST(DATEPART(QUARTER, @Ahora) AS NCHAR(1)));
+
+            IF @TranPropia = 1
+                COMMIT TRANSACTION;
+        END;
+    END TRY
+    BEGIN CATCH
+        IF @TranPropia = 1
+        BEGIN
+            IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
+        END
+        ELSE IF XACT_STATE() = 1
+        BEGIN
+            ROLLBACK TRANSACTION sp_SesionOperadorAbrir;
+        END;
+        THROW;
+    END CATCH;
+
+    IF @Valida = 0
+    BEGIN
+        THROW 50080, N''Credenciales no válidas para abrir la sesión de operador en el servidor.'', 1;
+    END;
+
+    SET @TokenSesion = @Token;
+    SET @OperadorId = @Id;
+    SET @Rol = @RolActual;
+    SET @NombreCompleto = @Nombre;
+    SET @RequiereCambioClave = @ReqCambio;
+END';
+        PRINT N'Repuesto: dbo.usp_SesionOperador_Abrir.';
+    END
+    ELSE
+        PRINT N'Sin cambios: dbo.usp_SesionOperador_Abrir ya existe.';
+
+    -- 3. Definición vigente: migración 008. La de la 006 valida la sesión fuera de la transacción.
+    IF OBJECT_ID(N'dbo.usp_Asistencia_RegistrarContingencia', N'P') IS NULL
+        OR CHARINDEX(N'INNER JOIN dbo.Operadores AS o ON o.id = s.OperadorId', OBJECT_DEFINITION(OBJECT_ID(N'dbo.usp_Asistencia_RegistrarContingencia', N'P'))) > 0
+    BEGIN
+        EXEC sp_executesql N'CREATE OR ALTER PROCEDURE dbo.usp_Asistencia_RegistrarContingencia
+    @TokenSesion VARBINARY(32),
+    @IdMiembro BIGINT,
+    @FechaUtc DATETIME2(3),
+    @InicioUtc DATETIME2(3),
+    @FinUtc DATETIME2(3),
+    @ZonaHorariaPuesto NVARCHAR(128),
+    @VentanaSegundos INT,
+    @Motivo NVARCHAR(300),
+    @NombreSocio NVARCHAR(100),
+    @Decision NVARCHAR(30),
+    @RequiereRevision BIT,
+    @AsistenciaId BIGINT OUTPUT,
+    @YaRegistrada BIT OUTPUT,
+    @FechaHoraExistente DATETIME2(3) OUTPUT,
+    @FechaHoraRegistrada DATETIME2(3) OUTPUT
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    -- Única vía para registrar entradas CONTINGENCIA (el trigger TR_Asistencias_ContingenciaSoloPorProcedimiento
+    -- rechaza el INSERT directo). La entrada y su auditoría se confirman juntas o no se confirma ninguna, y la sesión
+    -- del administrador se valida con su fila bloqueada en esa misma transacción: un restablecimiento hecho en otro
+    -- puesto antes del COMMIT impide la carga.
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    DECLARE @Ahora DATETIME2(3) = SYSUTCDATETIME();
+    DECLARE @MotivoLimpio NVARCHAR(300) = LTRIM(RTRIM(@Motivo));
+    DECLARE @SesionId BIGINT, @OperadorId BIGINT, @Usuario NVARCHAR(50), @Rol NVARCHAR(20), @HashOperador NVARCHAR(256);
+    DECLARE @Zona NVARCHAR(128);
+    DECLARE @FechaHora DATETIME2(3), @InicioLocal DATETIME2(3), @FinLocal DATETIME2(3);
+
+    SET @AsistenciaId = NULL;
+    SET @YaRegistrada = 0;
+    SET @FechaHoraExistente = NULL;
+    SET @FechaHoraRegistrada = NULL;
+
+    IF @MotivoLimpio IS NULL OR LEN(@MotivoLimpio) < 5
+    BEGIN
+        THROW 50090, N''La carga de contingencia exige un motivo de al menos 5 caracteres.'', 1;
+    END;
+    IF @FechaUtc IS NULL OR @InicioUtc IS NULL OR @FinUtc IS NULL
+    BEGIN
+        THROW 50091, N''Faltan la hora declarada o el periodo de caída.'', 1;
+    END;
+    IF @FinUtc <= @InicioUtc OR DATEDIFF(MINUTE, @InicioUtc, @FinUtc) > 7 * 24 * 60
+    BEGIN
+        THROW 50092, N''El periodo de caída no es válido (fin posterior al inicio, máximo 7 días).'', 1;
+    END;
+    IF @FechaUtc < @InicioUtc OR @FechaUtc > @FinUtc
+    BEGIN
+        THROW 50093, N''La hora declarada está fuera del periodo de caída.'', 1;
+    END;
+    IF @FechaUtc > @Ahora OR @FinUtc > @Ahora
+    BEGIN
+        THROW 50094, N''La hora declarada y el fin de la caída no pueden ser futuros.'', 1;
+    END;
+    IF @InicioUtc < DATEADD(DAY, -30, @Ahora)
+    BEGIN
+        THROW 50095, N''La caída es anterior al límite de carga posterior (30 días).'', 1;
+    END;
+    IF @VentanaSegundos IS NULL OR @VentanaSegundos < 60 OR @VentanaSegundos > 7200
+    BEGIN
+        THROW 50096, N''Ventana anti-duplicado fuera de rango (1 a 120 minutos).'', 1;
+    END;
+
+    -- Transacción propia (autocommit) o punto de guardado (transacción del llamador).
+    DECLARE @TranPropia BIT = CASE WHEN @@TRANCOUNT = 0 THEN 1 ELSE 0 END;
+    IF @TranPropia = 1
+        BEGIN TRANSACTION;
+    ELSE
+        SAVE TRANSACTION sp_AsistenciaContingencia;
+
+    BEGIN TRY
+        -- Identidad: la de la sesión emitida por el servidor, validada con la fila del operador y la de la sesión
+        -- bloqueadas hasta el COMMIT (expiración deslizante de 12 min y tope de 12 h).
+        EXEC dbo.usp_SesionOperador_ValidarEnTransaccion
+            @TokenSesion = @TokenSesion,
+            @ExigirAdmin = 1,
+            @PermitirCambioClavePendiente = 0,
+            @NumeroErrorSesion = 50097,
+            @MensajeErrorSesion = N''Solo un administrador activo con una sesión abierta en el servidor puede cargar la hoja de contingencia.'',
+            @SesionId = @SesionId OUTPUT,
+            @OperadorId = @OperadorId OUTPUT,
+            @Usuario = @Usuario OUTPUT,
+            @Rol = @Rol OUTPUT,
+            @ClaveHash = @HashOperador OUTPUT;
+
+        -- Hora local derivada de la UTC con la zona que fijó el DBA (no se acepta una hora local del llamador).
+        SELECT @Zona = Valor FROM dbo.ConfiguracionGimnasio WHERE Clave = N''ZonaHorariaGimnasio'';
+        IF @Zona IS NULL
+        BEGIN
+            THROW 50089, N''Falta la zona horaria del gimnasio en el servidor: el DBA debe ejecutar dbo.usp_Configuracion_FijarZonaHoraria (Docs/OPERATIONS.md §6.6).'', 1;
+        END;
+        IF @ZonaHorariaPuesto IS NULL OR @ZonaHorariaPuesto <> @Zona
+        BEGIN
+            THROW 50089, N''La zona horaria del puesto (ZonaHorariaGimnasio) no coincide con la del servidor; corrige App.config o la configuración del servidor.'', 1;
+        END;
+        SET @FechaHora = CONVERT(DATETIME2(3), (CAST(@FechaUtc AS DATETIMEOFFSET(3)) AT TIME ZONE @Zona));
+        SET @InicioLocal = CONVERT(DATETIME2(3), (CAST(@InicioUtc AS DATETIMEOFFSET(3)) AT TIME ZONE @Zona));
+        SET @FinLocal = CONVERT(DATETIME2(3), (CAST(@FinUtc AS DATETIMEOFFSET(3)) AT TIME ZONE @Zona));
+
+        IF NOT EXISTS (SELECT 1 FROM dbo.Miembros WITH (UPDLOCK, HOLDLOCK) WHERE id = @IdMiembro)
+        BEGIN
+            THROW 50098, N''El socio indicado no existe.'', 1;
+        END;
+
+        -- Ventana anti-duplicado alrededor de la hora declarada (antes y después).
+        SELECT TOP (1) @AsistenciaId = id, @FechaHoraExistente = FechaHora
+        FROM dbo.Asistencias WITH (UPDLOCK, HOLDLOCK)
+        WHERE IdMiembro = @IdMiembro
+          AND FechaUtc > DATEADD(SECOND, -@VentanaSegundos, @FechaUtc)
+          AND FechaUtc < DATEADD(SECOND, @VentanaSegundos, @FechaUtc)
+        ORDER BY FechaUtc DESC, id DESC;
+
+        DECLARE @AhoraRegistro DATETIME2(3) = SYSUTCDATETIME();
+
+        IF @AsistenciaId IS NOT NULL
+        BEGIN
+            SET @YaRegistrada = 1;
+            SET @FechaHoraRegistrada = @FechaHoraExistente;
+        END
+        ELSE
+        BEGIN
+            INSERT INTO dbo.Asistencias
+                (IdMiembro, FechaHora, FechaUtc, Origen, OperadorId, OperadorUsuario, Motivo, NombreSocioHistorico, FechaRegistroUtc, RequiereRevision)
+            VALUES
+                (@IdMiembro, @FechaHora, @FechaUtc, N''CONTINGENCIA'', @OperadorId, @Usuario, @MotivoLimpio, @NombreSocio, @AhoraRegistro, ISNULL(@RequiereRevision, 0));
+            SET @AsistenciaId = CAST(SCOPE_IDENTITY() AS BIGINT);
+            SET @FechaHoraRegistrada = @FechaHora;
+        END;
+
+        INSERT INTO dbo.AuditoriaOperaciones
+            (fechaUtc, operadorId, operadorUsuario, operadorRol, categoria, operacion, entidad, entidadId, motivo, detalle, resultado, trimestre)
+        VALUES
+            (CAST(@AhoraRegistro AS DATETIME2(0)), @OperadorId, @Usuario, @Rol, N''ACCESO'', N''ASISTENCIA_CONTINGENCIA'', N''Asistencia'', @AsistenciaId, @MotivoLimpio,
+             LEFT(N''SocioId='' + CAST(@IdMiembro AS NVARCHAR(20))
+                  + N''; Decision='' + ISNULL(@Decision, N''?'')
+                  + N''; Resultado='' + CASE WHEN @YaRegistrada = 1 THEN N''DUPLICADA_EN_VENTANA'' ELSE N''REGISTRADA'' END
+                  + N''; Revision='' + CASE WHEN @YaRegistrada = 0 AND @RequiereRevision = 1 THEN N''A_REVISAR'' ELSE N''NO'' END
+                  + N''; HoraDeclarada='' + CONVERT(NVARCHAR(16), @FechaHora, 120)
+                  + N''; Caida='' + CONVERT(NVARCHAR(16), @InicioLocal, 120) + N''..'' + CONVERT(NVARCHAR(16), @FinLocal, 120)
+                  + N''; Zona='' + @Zona, 500),
+             N''EXITOSO'',
+             CAST(YEAR(@AhoraRegistro) AS NCHAR(4)) + N''-Q'' + CAST(DATEPART(QUARTER, @AhoraRegistro) AS NCHAR(1)));
+
+        IF @TranPropia = 1
+            COMMIT TRANSACTION;
+    END TRY
+    BEGIN CATCH
+        IF @TranPropia = 1
+        BEGIN
+            IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
+        END
+        ELSE IF XACT_STATE() = 1
+        BEGIN
+            ROLLBACK TRANSACTION sp_AsistenciaContingencia;
+        END;
+        SET @AsistenciaId = NULL;
+        SET @YaRegistrada = 0;
+        SET @FechaHoraRegistrada = NULL;
+        THROW;
+    END CATCH;
+END';
+        PRINT N'Repuesto: dbo.usp_Asistencia_RegistrarContingencia.';
+    END
+    ELSE
+        PRINT N'Sin cambios: dbo.usp_Asistencia_RegistrarContingencia ya existe.';
+
+    -- 4. Permisos del rol de mínimos privilegios, si ya fue configurado (los mismos que conceden la 008 y la 010)
+    IF DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime') IS NOT NULL
+    BEGIN
+        EXEC sp_executesql N'
+            DENY EXECUTE ON dbo.usp_SesionOperador_ValidarEnTransaccion TO [rl_GymAppRuntime];
+            GRANT EXECUTE ON dbo.usp_SesionOperador_Abrir TO [rl_GymAppRuntime];
+            GRANT EXECUTE ON dbo.usp_Asistencia_RegistrarContingencia TO [rl_GymAppRuntime];
+        ';
+    END;
+
+    COMMIT TRANSACTION;
+
+    PRINT N'OK: Procedimientos de sesión y contingencia listos en [' + @DbName + N']. Ahora aplica en orden las migraciones que indicaba el aviso, hasta la última.';
+END TRY
+BEGIN CATCH
+    IF @@TRANCOUNT > 0
+        ROLLBACK TRANSACTION;
+
+    THROW;
+END CATCH;
+GO

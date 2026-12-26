@@ -103,12 +103,28 @@ Al iniciar sesión la aplicación compara la base con las migraciones que necesi
    }
    ```
 
+   Si el aviso pide además `scripts/Reparar-ProcedimientosSesion.sql`, ejecútelo **antes** de este paso (ver abajo).
+
 3. Vuelva a iniciar sesión: el aviso debe desaparecer.
 
 > [!IMPORTANT]
 > Si el proceso se interrumpe o una migración falla, corrija la causa y **repita desde la primera indicada, aunque el aviso ya no aparezca**. En una base incompleta, la 006 instala procedimientos que la 008 y la 010 sustituyen después. La aplicación comprueba que los objetos existen, no su versión, así que puede no avisar de un proceso a medias. Las migraciones son idempotentes: puede repetirlas. Si una vuelve a fallar, no siga con las posteriores: restaure el respaldo o consulte a quien mantiene el sistema.
 
 Si el aviso dice «incompleta», la migración está aplicada pero una de sus protecciones falta o no está activa: en la 011, el trigger `TR_Miembros_VersionHuellas`; en la 014, las restricciones `CK_Pagos_Periodos_Rango` y `CK_Pagos_Periodos_Coherente`, que también cuentan como inactivas si se reactivaron sin validar los pagos existentes. Aplíquelas de nuevo desde la indicada; si es la 011, reinicie además la aplicación en todos los puestos. Si la 014 falla con el error `50141`, hay pagos incoherentes guardados mientras faltaba esa protección: el mensaje dice cuántos y el id del primero, y no se cambia nada hasta que se corrijan. Si dice «sin permiso», los objetos existen pero la cuenta de la aplicación no puede usarlos: haga lo mismo desde la primera indicada y ejecute después `scripts/Configure-SqlLeastPrivilege.sql`. Si la comprobación no puede hacerse (por ejemplo, por un corte de red), no se muestra ningún aviso y el inicio de sesión continúa.
+
+**Reparación de los procedimientos de sesión.** Las migraciones deducen qué versión hay instalada a partir de `usp_SesionOperador_ValidarEnTransaccion`, `usp_SesionOperador_Abrir` y `usp_Asistencia_RegistrarContingencia`. Si se borra uno en una base que ya tiene la 008, repetirlas falla (`15151`, `no tiene los objetos de la migración 006`) y no lo repone. En ese caso el aviso pide ejecutar primero, como DBA y con el respaldo hecho, el script del mismo paquete que la aplicación instalada:
+
+```powershell
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "scripts/Reparar-ProcedimientosSesion.sql"
+```
+
+Repone los que faltan, y los que hayan quedado en una versión anterior, con su definición vigente y sus permisos. No toca datos ni cambia una definición más nueva, y puede repetirse. **Aplique después las migraciones que indica el aviso, hasta la última:** un intento anterior pudo devolver otros procedimientos a la versión de la 006, y son ellas quienes los corrigen. Si el script responde que la base no tiene las migraciones 001 a 008, no hace falta: aplíquelas en orden.
+
+Si en una base completa se borra otro procedimiento de sesiones o de usuarios, la 006 o la 008 pueden detenerse con el error `15151` sin cambiar nada. Continúe con la 008 y las siguientes; si es la 008 la que se detiene, con la 010 y las siguientes.
+
+**Lo que el aviso no detecta:**
+- La versión de un procedimiento. La cuenta de la aplicación (`rl_GymAppRuntime`) solo puede saber si existe, no si es una definición anterior. Es una limitación aceptada: por eso hay que completar siempre la secuencia de migraciones.
+- La falta de la 015, porque esa cuenta tampoco ve los índices de `dbo.SesionesOperador`. Todo funciona sin ella, pero dos cambios de contraseña, restablecimientos o bajas de cuenta a la vez pueden interbloquearse (error `1205`): uno se revierte entero y hay que repetirlo.
 
 ---
 

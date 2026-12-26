@@ -8,6 +8,7 @@ param(
 # Aviso de migraciones pendientes al iniciar sesión (#92). La parte estática no necesita compilar ni SQL Server. La parte SQL
 # aplica las migraciones de una en una sobre bases aisladas y, tras cada una, exige que la aplicación avise exactamente de las
 # que siguen faltando, como administrador y con un login limitado a rl_GymAppRuntime. Usa Gym_System.Core.dll de Release.
+# También prueba scripts/Reparar-ProcedimientosSesion.sql y el índice de la 015 con dos revocaciones de sesiones a la vez (#108).
 
 if ([string]::IsNullOrWhiteSpace($RepoRoot)) { $RepoRoot = Split-Path -Parent $PSScriptRoot }
 $RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path
@@ -42,6 +43,20 @@ Assert-Check "Se comprueban todos los procedimientos del inicio de sesión y de 
 Assert-Check "El aviso se consulta en segundo plano al iniciar sesión" (
     ($principal -match 'ActualizarAvisoMigraciones\(\);') -and ($principal -match 'Task\.Run\(\(\) => new ComprobacionMigraciones\(\)\.Comprobar\(\)\)'))
 
+# El guion de reparación lleva una copia de estos procedimientos: debe ser la de la última migración que los crea (#108).
+$reparacion = Get-Content -LiteralPath (Join-Path $RepoRoot "scripts\Reparar-ProcedimientosSesion.sql") -Raw -Encoding UTF8
+foreach ($proc in @("usp_SesionOperador_ValidarEnTransaccion", "usp_SesionOperador_Abrir", "usp_Asistencia_RegistrarContingencia")) {
+    $patron = "(?s)CREATE OR ALTER PROCEDURE dbo\.$proc\b.*?\nEND';"
+    $origen = ""; $vigente = ""
+    foreach ($archivo in $archivos) {
+        $creadas = [regex]::Matches((Get-Content -LiteralPath (Join-Path $carpetaMigraciones $archivo) -Raw -Encoding UTF8).Replace("`r", ""), $patron)
+        if ($creadas.Count -gt 0) { $origen = $archivo; $vigente = $creadas[$creadas.Count - 1].Value }
+    }
+    $copias = [regex]::Matches($reparacion.Replace("`r", ""), $patron)
+    Assert-Check "La reparación instala la definición vigente de $proc" ($vigente -ne "" -and $copias.Count -eq 1 -and $copias[0].Value -ceq $vigente) `
+        "Debe ser copia literal de la que crea $origen"
+}
+
 if ([string]::IsNullOrWhiteSpace($SqlServerInstance)) {
     if ($RequireSql) { Assert-Check "SQL Server" $false "Falta -SqlServerInstance" }
     else { Write-Host "[SKIP] Indica -SqlServerInstance para la fase SQL." -ForegroundColor DarkYellow }
@@ -68,6 +83,8 @@ using System.Linq;
 using System.Reflection;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
 using Gym_System.Core;
 
 public static class Prueba
@@ -118,6 +135,12 @@ public static class Prueba
         return r.Faltan.SequenceEqual(faltan) && r.SinAcceso.Count == 0 && r.Incompletas.Count == 0 && NoComprobables(r) == "";
     }
 
+    // Con el rol, la 015 no se puede comprobar: tiene denegada dbo.SesionesOperador (desde la 006) y no ve sus índices. No se avisa.
+    private static bool ExactoRol(ResultadoMigraciones r, params string[] faltan)
+    {
+        return r.Faltan.SequenceEqual(faltan.Where(f => f != "015")) && r.SinAcceso.Count == 0 && r.Incompletas.Count == 0 && NoComprobables(r) == "015";
+    }
+
     // Migraciones que el diagnóstico del instalador da por ausentes, con su propia consulta.
     private static Dictionary<string, bool> Diagnostico(string bd)
     {
@@ -165,7 +188,7 @@ public static class Prueba
         bool paridad = MismoCriterio(diagnostico, admin, out distintas);
         Comprobar(caso + ": el aviso la da por incompleta y el diagnóstico no la da por aplicada", paridad && !diagnostico["014"] &&
             new[] { admin, rol }.All(r => r.Faltan.Count == 0 && r.SinAcceso.Count == 0 && string.Join(",", r.Incompletas) == "014" && r.Titulo.Contains("014") &&
-                r.Detalle.Contains("014 (incompleta)") && r.Solucion.Contains("aplicar la migración 014 ")),
+                r.Detalle.Contains("014 (incompleta)") && r.Solucion.Contains("las migraciones 014 a ") && !r.RequiereReparacion),
             "administrador: " + Resumen(admin) + "; rol: " + Resumen(rol) + "; distintas=[" + distintas + "]");
     }
 
@@ -236,6 +259,79 @@ INSERT INTO dbo.AuditoriaOperaciones (operadorId, operadorUsuario, operadorRol, 
         return string.Join(",", a.Keys.Union(b.Keys).Where(k => !a.ContainsKey(k) || !b.ContainsKey(k) || a[k] != b[k]).OrderBy(k => k, StringComparer.Ordinal));
     }
 
+    private static SqlException Error(Action accion)
+    {
+        try { accion(); return null; } catch (SqlException ex) { return ex; }
+    }
+
+    private static string Texto(SqlException ex) { return ex == null ? "sin error" : ex.Number + " " + ex.Message; }
+
+    private static SortedDictionary<string, string> Permisos(string bd)
+    {
+        return Pares(bd, "SELECT CONVERT(NVARCHAR(400), CONCAT(USER_NAME(p.grantee_principal_id), N'|', o.name, N'|', p.permission_name COLLATE DATABASE_DEFAULT, N'|', p.minor_id)), CONVERT(NVARCHAR(60), p.state_desc) " +
+            "FROM sys.database_permissions p JOIN sys.objects o ON o.object_id = p.major_id WHERE p.class = 1;");
+    }
+
+    // La migración 008 falla antes de confirmar, como si se cortara: todo lo suyo se revierte.
+    private static SqlException Interrumpir008(string bd, string mig008)
+    {
+        const string confirmar = "    COMMIT TRANSACTION;\n\n    PRINT N'OK";
+        string cortada = mig008.Replace("\r", "").Replace(confirmar, "    THROW 59999, N'Interrupción de prueba', 1;\n" + confirmar);
+        return Error(() => Lotes(bd, cortada));
+    }
+
+    // Token de prueba de cada operador; solo su SHA-256 está en la base.
+    private static string Token(int operador) { return "0x" + operador.ToString("X2") + new string('0', 62); }
+
+    private static string Revocacion(string tipo, int sesion, int cuenta)
+    {
+        const string clave = "N'HASH', N'SAL', 600000, N'PBKDF2-SHA256', ";
+        switch (tipo)
+        {
+            case "cambiar la clave propia": return "EXEC dbo.usp_Operador_CambiarClavePropia " + Token(sesion) + ", N'HASH', " + clave + "@ok OUTPUT;";
+            case "restablecer claves": return "EXEC dbo.usp_Operador_RestablecerClave " + Token(sesion) + ", " + cuenta + ", " + clave + "1, @ok OUTPUT;";
+            default: return "EXEC dbo.usp_Operador_ActualizarPerfil " + Token(sesion) + ", " + cuenta + ", N'Recepción', N'recepcion', 0, @ok OUTPUT;";
+        }
+    }
+
+    // Dos administradores revocan sesiones de cuentas distintas a la vez. Los dos validan antes la suya, como hace cada
+    // procedimiento, y las conservan bloqueadas: el resultado no depende del azar. Devuelve los errores y si la primera esperó.
+    private static string RevocarALaVez(string bd, string tipo)
+    {
+        const string validar = "DECLARE @s BIGINT, @o BIGINT, @u NVARCHAR(50), @r NVARCHAR(20), @h NVARCHAR(256); EXEC dbo.usp_SesionOperador_ValidarEnTransaccion {0}, 1, 0, 50097, N'sin sesión', @s OUTPUT, @o OUTPUT, @u OUTPUT, @r OUTPUT, @h OUTPUT;";
+        using (var a = new SqlConnection(Cadena(bd)))
+        using (var b = new SqlConnection(Cadena(bd)))
+        {
+            Action<SqlConnection, string> ejecutar = (c, sql) => { using (var k = new SqlCommand(sql, c) { CommandTimeout = 60 }) k.ExecuteNonQuery(); };
+            a.Open(); b.Open();
+            foreach (KeyValuePair<SqlConnection, int> c in new Dictionary<SqlConnection, int> { { a, 1 }, { b, 2 } })
+                ejecutar(c.Key, "BEGIN TRANSACTION; " + string.Format(validar, Token(c.Value)));
+
+            Task<SqlException> primera = Task.Run(() => Error(() => ejecutar(a, "DECLARE @ok BIT; " + Revocacion(tipo, 1, 3))));
+            bool espera = false;
+            using (var vigia = new SqlConnection(Cadena(bd)))
+            {
+                vigia.Open();
+                Stopwatch reloj = Stopwatch.StartNew();
+                while (!espera && !primera.IsCompleted && reloj.ElapsedMilliseconds < 60000)
+                {
+                    using (var k = new SqlCommand("SELECT COUNT(*) FROM sys.dm_exec_requests WHERE database_id = DB_ID() AND blocking_session_id <> 0;", vigia)) espera = (int)k.ExecuteScalar() > 0;
+                    if (!espera) Thread.Sleep(20);
+                }
+            }
+
+            SqlException segunda = Error(() => ejecutar(b, "DECLARE @ok BIT; " + Revocacion(tipo, 2, 4)));
+            int[] errores = new[] { primera.Result, segunda }.Where(e => e != null).Select(e => e.Number).ToArray();
+            foreach (SqlConnection c in new[] { a, b }) ejecutar(c, "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;");
+            return (espera ? "espera" : "sin espera") + ", errores=[" + string.Join(",", errores) + "]";
+        }
+    }
+
+    private static string RevocarTodas(string bd)
+    {
+        return string.Join("; ", new[] { "cambiar la clave propia", "restablecer claves", "desactivar cuentas" }.Select(t => RevocarALaVez(bd, t)));
+    }
+
     private static string CrearBase(string nombre, string guion)
     {
         string bd = "Mig92" + nombre + _sufijo;
@@ -289,7 +385,7 @@ INSERT INTO dbo.AuditoriaOperaciones (operadorId, operadorUsuario, operadorRol, 
             if (n >= 2)
             {
                 ResultadoMigraciones rol = Resultado(bd, app);
-                Comprobar("Base " + hasta + ", rl_GymAppRuntime", Exacto(rol, pendientes), Resumen(rol));
+                Comprobar("Base " + hasta + ", rl_GymAppRuntime", n < 6 ? Exacto(rol, pendientes) : ExactoRol(rol, pendientes), Resumen(rol));
             }
 
             Dictionary<string, bool> diagnostico = Diagnostico(bd);
@@ -315,7 +411,7 @@ INSERT INTO dbo.AuditoriaOperaciones (operadorId, operadorUsuario, operadorRol, 
             Lotes(bd, "EXEC sys.sp_rename N'dbo." + proc + "', N'" + proc + "_apartado';");
             ResultadoMigraciones admin = Resultado(bd), rol = Resultado(bd, app);
             Lotes(bd, "EXEC sys.sp_rename N'dbo." + proc + "_apartado', N'" + proc + "';");
-            Comprobar("Sin " + proc + " se avisa de la 006", Exacto(admin, new[] { "006" }) && Exacto(rol, new[] { "006" }), Resumen(rol));
+            Comprobar("Sin " + proc + " se avisa de la 006", Exacto(admin, new[] { "006" }) && ExactoRol(rol, "006"), Resumen(rol));
         }
 
         Lotes(bd, "DISABLE TRIGGER dbo.TR_Miembros_VersionHuellas ON dbo.Miembros;");
@@ -323,7 +419,7 @@ INSERT INTO dbo.AuditoriaOperaciones (operadorId, operadorUsuario, operadorRol, 
         Lotes(bd, "DENY VIEW DEFINITION ON dbo.Miembros TO [rl_GymAppRuntime];");
         ResultadoMigraciones oculto = Resultado(bd, app);
         Lotes(bd, "REVOKE VIEW DEFINITION ON dbo.Miembros FROM [rl_GymAppRuntime];");
-        Comprobar("Si el rol no puede ver el trigger, no se avisa", !oculto.HayAviso && NoComprobables(oculto) == "011", Resumen(oculto));
+        Comprobar("Si el rol no puede ver el trigger, no se avisa", !oculto.HayAviso && NoComprobables(oculto) == "011,015", Resumen(oculto));
         Lotes(bd, "DROP TRIGGER dbo.TR_Miembros_VersionHuellas;");
         ComprobarTrigger(bd, app, "ausente");
         Lotes(bd, Leer("database", "migrations", "011_version_huellas.sql"));
@@ -406,16 +502,96 @@ INSERT INTO dbo.AuditoriaOperaciones (operadorId, operadorUsuario, operadorRol, 
 
         // Sin la validación interna de la 008, la 006 repone versiones anteriores: detenerse ahí no debe dejar la base sin aviso.
         Lotes(referencia, privilegios);
+        SembrarDatos(referencia);
+        SortedDictionary<string, string> filasReferencia = Filas(referencia), permisos = Permisos(referencia);
         Lotes(referencia, "DROP PROCEDURE dbo.usp_SesionOperador_ValidarEnTransaccion;");
         Lotes(referencia, Leer("database", "migrations", archivos.Single(x => x.StartsWith("006_", StringComparison.Ordinal))));
         string anteriores = Diferencias(esperadas, Definiciones(referencia));
         ResultadoMigraciones aMedias = Resultado(referencia), aMediasRol = Resultado(referencia, app);
         Comprobar("Si el proceso se detiene en la 006 con versiones anteriores, se sigue avisando de la 008", anteriores.Contains("usp_Operador_ObtenerParametrosClave") &&
-            Exacto(aMedias, new[] { "008" }) && Exacto(aMediasRol, new[] { "008" }), Resumen(aMediasRol) + "; versiones anteriores=[" + anteriores + "]");
+            Exacto(aMedias, new[] { "008" }) && ExactoRol(aMediasRol, "008"), Resumen(aMediasRol) + "; versiones anteriores=[" + anteriores + "]");
+
+        // En ese mismo estado la base conserva la 010: la 008 ya no repone la validación y falla. Con la reparación, repetir desde la 006 lo completa.
+        string reparar = Leer("scripts", "Reparar-ProcedimientosSesion.sql");
+        Action<string> desde006 = b => { foreach (string archivo in archivos.Where(a => string.CompareOrdinal(a.Substring(0, 3), "006") >= 0)) Lotes(b, Leer("database", "migrations", archivo)); };
+        SqlException sinReparar = Error(() => desde006(referencia));
+        Comprobar("Con la 010 aplicada, repetir las migraciones no repone la validación y el aviso pide antes la reparación", sinReparar != null &&
+            new[] { Resultado(referencia), Resultado(referencia, app) }.All(r => r.Faltan.Contains("008") && r.RequiereReparacion && r.Solucion.Contains("ejecutar scripts/Reparar-ProcedimientosSesion.sql y después aplicar")),
+            Texto(sinReparar) + "; " + aMediasRol.Solucion);
+        Lotes(referencia, reparar);
+        string trasReparar = Diferencias(esperadas, Definiciones(referencia));
+        Comprobar("La reparación repone los tres procedimientos, también los que quedaron en la versión de la 006", trasReparar != "" &&
+            !new[] { "usp_SesionOperador_ValidarEnTransaccion", "usp_SesionOperador_Abrir", "usp_Asistencia_RegistrarContingencia" }.Any(trasReparar.Split(',').Contains), "quedan para las migraciones=[" + trasReparar + "]");
+        desde006(referencia);
+        string pendientesDef = Diferencias(esperadas, Definiciones(referencia)), pendientesFilas = Diferencias(filasReferencia, Filas(referencia)), pendientesPermisos = Diferencias(permisos, Permisos(referencia));
+        ResultadoMigraciones repetida = Resultado(referencia), repetidaRol = Resultado(referencia, app);
+        Comprobar("Tras la reparación, repetir desde la 006 repone todas las definiciones y permisos, no cambia filas y quita el aviso",
+            pendientesDef + pendientesFilas + pendientesPermisos == "" && Exacto(repetida, new string[0]) && ExactoRol(repetidaRol),
+            Resumen(repetidaRol) + "; definiciones=[" + pendientesDef + "], filas=[" + pendientesFilas + "], permisos=[" + pendientesPermisos + "]");
+
+        foreach (string proc in new[] { "usp_SesionOperador_ValidarEnTransaccion", "usp_SesionOperador_Abrir", "usp_Asistencia_RegistrarContingencia" })
+        {
+            Lotes(referencia, "DROP PROCEDURE dbo." + proc + ";");
+            ResultadoMigraciones sinProc = Resultado(referencia, app);
+            Lotes(referencia, reparar);
+            Lotes(referencia, reparar);
+            string distintas = Diferencias(esperadas, Definiciones(referencia)) + Diferencias(permisos, Permisos(referencia)) + Diferencias(filasReferencia, Filas(referencia));
+            Comprobar("Borrar " + proc + " pide la reparación, que (dos veces) lo repone con sus permisos y sin tocar datos",
+                sinProc.RequiereReparacion && sinProc.Detalle.Contains("Reparar-ProcedimientosSesion.sql") && distintas == "" && !Resultado(referencia, app).HayAviso, Resumen(sinProc) + "; distintas=[" + distintas + "]");
+        }
+
+        string masNueva = Regex.Replace(esperadas["usp_SesionOperador_Abrir"].Substring(1), @"^\s*CREATE\s+(OR\s+ALTER\s+)?PROCEDURE", "CREATE OR ALTER PROCEDURE") + "\n-- versión posterior de prueba";
+        Lotes(referencia, masNueva);
+        string antesDeReparar = Definiciones(referencia)["usp_SesionOperador_Abrir"];
+        Lotes(referencia, reparar);
+        Comprobar("La reparación conserva una definición más nueva", antesDeReparar.Contains("versión posterior") && Definiciones(referencia)["usp_SesionOperador_Abrir"] == antesDeReparar);
+
+        // Un corte real durante la 008: la base aún no tiene la 010 y basta con repetir desde la 006.
+        string cortada = CrearBase("cortada", Leer("scripts", "fixtures", "SistemaGimnasio_v1_inicial.sql"));
+        foreach (string archivo in archivos.Where(a => string.CompareOrdinal(a.Substring(0, 3), "008") < 0))
+        {
+            Lotes(cortada, Leer("database", "migrations", archivo));
+            if (archivo.StartsWith("002_", StringComparison.Ordinal)) Lotes(cortada, privilegios);
+        }
+        SortedDictionary<string, string> hasta007 = Definiciones(cortada);
+        SqlException corte = Interrumpir008(cortada, Leer("database", "migrations", archivos.Single(x => x.StartsWith("008_", StringComparison.Ordinal))));
+        ResultadoMigraciones trasCorte = Resultado(cortada, app);
+        SqlException rechazoReparar = Error(() => Lotes(cortada, reparar));
+        Comprobar("Sin la 008, la reparación se niega con un mensaje claro y no cambia nada", rechazoReparar != null && rechazoReparar.Message.Contains("no tiene las migraciones 001 a 008") &&
+            rechazoReparar.Message.Contains("No se cambió nada") && Diferencias(hasta007, Definiciones(cortada)) == "", Texto(rechazoReparar));
+        desde006(cortada);
+        string trasRepetir = Diferencias(esperadas, Definiciones(cortada));
+        ResultadoMigraciones completada = Resultado(cortada), completadaRol = Resultado(cortada, app);
+        Comprobar("Si la 008 se interrumpe, se avisa desde ella sin pedir la reparación, y repetir desde la 006 repone las definiciones y quita el aviso",
+            corte != null && corte.Number == 59999 && ExactoRol(trasCorte, numeros.Where(n => string.CompareOrdinal(n, "008") >= 0).ToArray()) && !trasCorte.RequiereReparacion &&
+            trasRepetir == "" && Exacto(completada, new string[0]) && ExactoRol(completadaRol), Texto(corte) + "; " + Resumen(trasCorte) + " -> " + Resumen(completadaRol) + "; distintas=[" + trasRepetir + "]");
+
+        // Índice de la 015: sin él, dos revocaciones simultáneas de cuentas distintas acaban siempre en 1205.
+        string sesiones = CrearBase("sesiones", Leer("database", "SistemaGimnasio.sql"));
+        Lotes(sesiones, @"
+SET IDENTITY_INSERT dbo.Operadores ON;
+INSERT INTO dbo.Operadores (id, usuario, nombreCompleto, rol, claveHash, claveSal, claveIteraciones, claveAlgoritmo, requiereCambioClave)
+ SELECT v.id, CONCAT(N'cuenta', v.id), CONCAT(N'Cuenta de Prueba ', v.id), v.rol, N'HASH', N'SAL', 600000, N'PBKDF2-SHA256', 0 FROM (VALUES (1, N'admin'), (2, N'admin'), (3, N'recepcion'), (4, N'recepcion')) AS v(id, rol);
+SET IDENTITY_INSERT dbo.Operadores OFF;" + string.Concat(Enumerable.Range(1, 4).Select(o => @"
+INSERT INTO dbo.SesionesOperador (OperadorId, TokenHash, ExpiraUtc, ExpiracionAbsolutaUtc) VALUES (" + o + ", HASHBYTES('SHA2_256', CONVERT(VARBINARY(32), " + Token(o) + ")), DATEADD(HOUR, 1, SYSUTCDATETIME()), DATEADD(HOUR, 12, SYSUTCDATETIME()));")));
+        const string fluida = "sin espera, errores=[]; sin espera, errores=[]; sin espera, errores=[]", bloqueada = "espera, errores=[1205]; espera, errores=[1205]; espera, errores=[1205]";
+        string nuevaBase = RevocarTodas(sesiones);
+        Lotes(sesiones, "DROP INDEX IX_SesionesOperador_OperadorId ON dbo.SesionesOperador;");
+        ResultadoMigraciones sinIndice = Resultado(sesiones);
+        string sinElIndice = RevocarTodas(sesiones);
+        string mig015 = Leer("database", "migrations", archivos.Single(x => x.StartsWith("015_", StringComparison.Ordinal)));
+        SortedDictionary<string, string> filasSesiones = Filas(sesiones);
+        Lotes(sesiones, mig015);
+        Lotes(sesiones, mig015);
+        string conElIndice = RevocarTodas(sesiones);
+        Comprobar("Sin el índice de la 015, dos cambios de clave, restablecimientos o bajas a la vez se interbloquean (1205); solo se avisa de que todo funciona",
+            sinElIndice == bloqueada && Exacto(sinIndice, new[] { "015" }) && sinIndice.Detalle.Contains("015 · Operadores: todo funciona"), sinElIndice + "; " + Resumen(sinIndice));
+        Comprobar("Con el índice (esquema inicial o migración 015, dos veces) no se esperan ni fallan, y no cambian filas",
+            nuevaBase == fluida && conElIndice == fluida && Diferencias(filasSesiones, Filas(sesiones)) == "" && Exacto(Resultado(sesiones), new string[0]), "esquema inicial: " + nuevaBase + "; migración: " + conElIndice);
 
         Lotes(bd, "CREATE USER [" + suelto + "] FOR LOGIN [" + suelto + "];");
         ResultadoMigraciones nada = Resultado(bd, suelto);
-        Comprobar("Una cuenta sin ningún permiso no anuncia migraciones ausentes", nada.Faltan.Count == 0 && nada.SinAcceso.Count > 0 && NoComprobables(nada) == "009,012", Resumen(nada));
+        Comprobar("Una cuenta sin ningún permiso no anuncia migraciones ausentes", nada.Faltan.Count == 0 && nada.SinAcceso.Count > 0 && NoComprobables(nada) == "009,012,015", Resumen(nada));
 
         // La instalación nueva no pasa por las migraciones. En solo lectura, cualquier escritura fallaría.
         string nueva = CrearBase("nueva", Leer("database", "SistemaGimnasio.sql"));
@@ -424,7 +600,7 @@ INSERT INTO dbo.AuditoriaOperaciones (operadorId, operadorUsuario, operadorRol, 
         ResultadoMigraciones inicial = Resultado(nueva, app);
         string restriccionesNuevas = string.Join(",", Pares(nueva, confiables).Select(p => p.Key + "=" + p.Value));
         Comprobar("Instalación nueva: las restricciones de la 014 son confiables", restriccionesNuevas == sanas, restriccionesNuevas);
-        Comprobar("Instalación nueva con database/SistemaGimnasio.sql, en solo lectura: sin aviso", Exacto(inicial, new string[0]), Resumen(inicial));
+        Comprobar("Instalación nueva con database/SistemaGimnasio.sql, en solo lectura: sin aviso", ExactoRol(inicial), Resumen(inicial));
 
         Exception error = null;
         try { Resultado("NoExiste" + _sufijo); } catch (Exception ex) { error = ex.GetBaseException(); }
