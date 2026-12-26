@@ -165,10 +165,20 @@ namespace Sistema_Gimnasio
 
             // Verificar, reintentar o anular desde ResultadoIncierto: sigue el panel de incierto con su progreso, aunque el
             // coordinador conserve el último resumen (si no, la pantalla saltaría al resumen mientras se verifica).
-            bool mostrarIncierto = estado == EstadoInterfazCobro.ResultadoIncierto || (enCurso && _vieneDeIncierto);
-            bool mostrarResumen = estado == EstadoInterfazCobro.Resumen
-                || (enCurso && !mostrarIncierto && _coordinador.UltimoResumen != null && !_coordinador.VerificadoNoExisteEnServidor);
-            tactilSeleccion.Visibility = (estado == EstadoInterfazCobro.Seleccion || (enCurso && !mostrarResumen && !mostrarIncierto)) ? Visibility.Visible : Visibility.Collapsed;
+            AvisoCobroPrevio cobroPrevio = _coordinador.AvisoCobroPrevio;
+            bool mostrarIncierto = cobroPrevio == null && (estado == EstadoInterfazCobro.ResultadoIncierto || (enCurso && _vieneDeIncierto));
+            bool mostrarResumen = cobroPrevio == null && (estado == EstadoInterfazCobro.Resumen
+                || (enCurso && !mostrarIncierto && _coordinador.UltimoResumen != null && !_coordinador.VerificadoNoExisteEnServidor));
+            tactilCobroPrevio.Visibility = cobroPrevio != null ? Visibility.Visible : Visibility.Collapsed;
+            if (cobroPrevio != null)
+            {
+                txtTactilCobroPrevioTitulo.Text = TituloCobroPrevio(cobroPrevio);
+                txtTactilCobroPrevioDetalle.Text = TextoCobroPrevio(cobroPrevio);
+                btnTactilPrevioContinuar.Content = TextoContinuarCobroPrevio(cobroPrevio);
+                btnTactilPrevioCerrar.IsEnabled = btnTactilPrevioContinuar.IsEnabled = !_cobroEnCurso;
+            }
+
+            tactilSeleccion.Visibility = cobroPrevio == null && (estado == EstadoInterfazCobro.Seleccion || (enCurso && !mostrarResumen && !mostrarIncierto)) ? Visibility.Visible : Visibility.Collapsed;
             tactilResumen.Visibility = mostrarResumen ? Visibility.Visible : Visibility.Collapsed;
             tactilIncierto.Visibility = mostrarIncierto ? Visibility.Visible : Visibility.Collapsed;
             pbTactilIncierto.Visibility = mostrarIncierto && enCurso ? Visibility.Visible : Visibility.Collapsed;
@@ -561,6 +571,11 @@ namespace Sistema_Gimnasio
         private void TactilAnular_Click(object sender, RoutedEventArgs e)
         {
             btnAnularPendiente_Click(sender, e);
+        }
+
+        private void TactilPrevioContinuar_Click(object sender, RoutedEventArgs e)
+        {
+            btnCobroPrevioContinuar_Click(sender, e);
         }
     }
 }
