@@ -325,6 +325,7 @@ namespace Sistema_Gimnasio.Views
             if ((sender as Button)?.DataContext is DataRowView selectedRow)
             {
                 long idUsuario = (long)selectedRow.Row["id"];
+                long sesion = SesionOperador.Generacion;
 
                 // Mostrar confirmación
                 MessageBoxResult result = System.Windows.MessageBox.Show(
@@ -336,6 +337,18 @@ namespace Sistema_Gimnasio.Views
 
                 if (result == MessageBoxResult.Yes)
                 {
+                    // La pregunta puede seguir abierta tras un relevo: solo vale en la sesión en que se hizo (#122).
+                    if (!SesionOperador.EstaAutenticado || SesionOperador.Generacion != sesion)
+                    {
+                        if (SesionOperador.EstaAutenticado)
+                        {
+                            System.Windows.MessageBox.Show("No se eliminó al socio: la sesión cambió antes de confirmar. Vuelve a intentarlo desde Miembros.",
+                                "Eliminar miembro", MessageBoxButton.OK, MessageBoxImage.Warning);
+                        }
+
+                        return;
+                    }
+
                     try
                     {
                         Miembro_Conexion conexion = new Miembro_Conexion();

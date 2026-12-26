@@ -431,7 +431,7 @@ try {
     Assert-Check "UI: SistemaAcceso usa ServicioAsistencia y muestra decisión, motivo y siguiente paso" (
         ($accesoCsText -match 'new\s+ServicioAsistencia\s*\(') -and
         ($accesoCsText -match '\.RegistrarPorHuella\s*\(\s*idMiembro\s*,\s*\(\)\s*=>\s*FingerprintManager\.Instance\.SigueEnRecepcion\(turno\)\s*\)') -and
-        ($accesoCsText -match '\.RegistrarManual\s*\(\s*idMiembro\s*,\s*motivo\s*\)') -and
+        ($accesoCsText -match '\.RegistrarManual\s*\(\s*idMiembro\s*,\s*motivo\s*,\s*sesion\s*\)') -and
         ($accesoCsText -match 'decision\.Motivo') -and
         ($accesoCsText -match 'decision\.AccionSugerida') -and
         ($accesoCsText -match 'Task\.Run') -and
@@ -609,6 +609,15 @@ namespace Gym_System.Tests
             Ultima = solicitud;
             return Comportamiento(solicitud);
         }
+    }
+
+    internal sealed class AuditoriaFalsa : IRepositorioAuditoria
+    {
+        public Action<EventoAuditoria> AlInsertar;
+        public long Insertar(EventoAuditoria evento) { AlInsertar(evento); return 1L; }
+        public List<EventoAuditoria> Consultar(DateTime? desdeUtc, DateTime? hastaUtc, string categoria, string trimestre, bool incluirArchivados, int limite) { return new List<EventoAuditoria>(); }
+        public List<ResumenTrimestreAuditoria> ObtenerResumenTrimestral() { return new List<ResumenTrimestreAuditoria>(); }
+        public int MarcarTrimestreArchivado(string trimestre, long adminOperadorId, DateTime archivadoUtc, EventoAuditoria eventoArchivo) { return 0; }
     }
 
     public static class AsistenciaSuiteRunner
@@ -1366,6 +1375,94 @@ namespace Gym_System.Tests
                     }
                 });
 
+                Ejecutar(resultados, "Cierre (#122): al bloquear o salir, la sesión local ya está cerrada y el token revocado cuando se escribe la auditoría, que conserva operador, operación y hora", () =>
+                {
+                    Action<byte[]> cerradorPrevio = SesionOperador.CerradorSesionServidor;
+                    try
+                    {
+                        foreach (bool porInactividad in new[] { false, true })
+                        {
+                            byte revocado = 0;
+                            List<string> auditados = new List<string>();
+                            Auditoria.ConfigurarRepositorio(new AuditoriaFalsa
+                            {
+                                AlInsertar = e => auditados.Add(e.Operacion + "|" + e.OperadorId + "|" + e.OperadorUsuario + "|" + (e.FechaUtc == reloj) + "|sesión=" + SesionOperador.EstaAutenticado + "|revocado=" + revocado)
+                            });
+                            byte[] token = new byte[32];
+                            token[0] = 9;
+                            SesionOperador.Iniciar(new OperadorAutenticado(2L, "recep.mem", "Recepcion Memoria", RolOperador.Recepcion, reloj, false, token), reloj);
+                            SesionOperador.CerradorSesionServidor = t => revocado = t[0];
+                            new ServicioOperadores(new Operadores_conexion(ConnSqlCaido), new ControlIntentosLogin()).CerrarSesion(porInactividad, reloj);
+                            string esperado = (porInactividad ? "SESION_BLOQUEO_INACTIVIDAD" : "SESION_LOGOUT") + "|2|recep.mem|True|sesión=False|revocado=9";
+                            if (string.Join(" / ", auditados) != esperado) throw new Exception("Se esperaba " + esperado + " y se obtuvo " + string.Join(" / ", auditados));
+                        }
+                    }
+                    finally
+                    {
+                        SesionOperador.CerradorSesionServidor = cerradorPrevio;
+                        Auditoria.RestablecerRepositorioPorDefecto();
+                        SesionOperador.Cerrar();
+                    }
+                });
+
+                // Lo que pide un operador se ejecuta en segundo plano: puede empezar cuando ya entró otro.
+                Ejecutar(resultados, "Relevo (#122): la entrada manual, la de tras un cobro y la contingencia solo las registra la sesión que las pidió; la lectura del lector sigue a nombre de la sesión abierta", () =>
+                {
+                    RepositorioFalso repo = new RepositorioFalso
+                    {
+                        Comportamiento = s => new ResultadoAcceso { Decision = DecisionAcceso.Evaluar(Socio(null, new DateTime(2026, 8, 1)), new DateTime(2026, 7, 5)), Origen = s.Origen, AsistenciaRegistrada = true }
+                    };
+                    ServicioAsistencia svc = new ServicioAsistencia(repo, TimeSpan.FromMinutes(5), TimeZoneInfo.Utc);
+                    DateTime hora = new DateTime(2026, 7, 4, 9, 0, 0);
+                    Dictionary<string, Func<long, ResultadoAcceso>> pedidas = new Dictionary<string, Func<long, ResultadoAcceso>>
+                    {
+                        { "manual", sesion => svc.RegistrarManual(10, "Lector sin respuesta", sesion) },
+                        { "tras cobro con huella", sesion => svc.RegistrarPorHuella(10, null, sesion) },
+                        { "contingencia", sesion => svc.RegistrarCargaContingencia(10, hora, hora.AddHours(-1), hora.AddHours(1), "Hoja de contingencia 1", sesionEsperada: sesion) }
+                    };
+                    OperadorAutenticado opA = new OperadorAutenticado(2L, "a.mem", "Operador A", RolOperador.Admin, reloj);
+                    OperadorAutenticado opB = new OperadorAutenticado(3L, "b.mem", "Operador B", RolOperador.Admin, reloj);
+                    int validados = 0;
+                    Autorizacion.ConfigurarValidadorOperador(id => { validados++; return new OperadorResumen(id, "x.mem", "Operador", RolOperador.Admin, true, false, reloj); });
+                    try
+                    {
+                        using (SesionOperador.UsarContextoTemporal(opA, reloj))
+                        {
+                            long sesionA = SesionOperador.Generacion;
+                            foreach (KeyValuePair<string, Func<long, ResultadoAcceso>> pedida in pedidas)
+                            {
+                                int previas = repo.Llamadas;
+                                pedida.Value(sesionA);
+                                if (repo.Llamadas != previas + 1 || repo.Ultima.Operador.Id != 2L || repo.Ultima.GeneracionSesion != sesionA)
+                                    throw new Exception(pedida.Key + ": sin relevo no se registró a nombre de quien la pidió.");
+
+                                // Otro operador, el mismo que vuelve a entrar y nadie.
+                                foreach (OperadorAutenticado entra in new[] { opB, opA, null })
+                                {
+                                    using (SesionOperador.UsarContextoTemporal(entra, reloj))
+                                    {
+                                        validados = 0;
+                                        AssertLanza<AutorizacionException>(() => pedida.Value(sesionA));
+                                        if (repo.Llamadas != previas + 1 || validados != 0)
+                                            throw new Exception(pedida.Key + ": tras el relevo llegó al repositorio o validó a quien entró (" + (entra == null ? "nadie" : entra.Usuario) + ").");
+                                    }
+                                }
+                            }
+
+                            using (SesionOperador.UsarContextoTemporal(opB, reloj))
+                            {
+                                svc.RegistrarPorHuella(10, () => true);
+                                if (repo.Ultima.Operador.Id != 3L || repo.Ultima.GeneracionSesion != SesionOperador.Generacion)
+                                    throw new Exception("La lectura del lector dejó de registrarse a nombre de la sesión abierta.");
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        Autorizacion.ConfigurarValidadorOperador(id => new OperadorResumen(id, "recep.mem", "Recepcion Memoria", RolOperador.Recepcion, true, false, reloj));
+                    }
+                });
+
                 Ejecutar(resultados, "Inactividad: lecturas sucesivas por huella no alargan los 10 minutos de sesión; una entrada manual sí (#68)", () =>
                 {
                     DateTime inicio = reloj;
@@ -1756,6 +1853,33 @@ namespace Gym_System.Tests
                             throw new Exception("Manual de vencido: " + r.Decision.Estado + ", registrada=" + r.AsistenciaRegistrada);
                         long audit = Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'ASISTENCIA_MANUAL' AND resultado = N'DENEGADO' AND entidadId IS NULL AND detalle LIKE N'%SocioId=" + id + ";%Decision=Vencido%NO_ADMITIDO%';");
                         if (audit != 1) throw new Exception("No se auditó el intento manual denegado.");
+                    });
+
+                    Ejecutar(resultados, "SQL (#122): una entrada pedida por otra sesión no deja entrada ni auditoría; al repetirla queda una sola, a nombre de quien la repite", () =>
+                    {
+                        Ejecutar(adminCs, @"
+                            DECLARE @Hoy DATE = CAST(SYSDATETIME() AS DATE);
+                            DECLARE @Plan BIGINT = (SELECT TOP 1 id FROM dbo.Membresias WHERE nombre = N'Plan Mensual Base');
+                            INSERT INTO dbo.Miembros (nombre, estado, fechaRegistro, fechaInicio, fechaFin, idMembresia) VALUES
+                                (N'Socio Relevo Acceso', N'Activo', '2026-01-01', DATEADD(DAY, -10, @Hoy), DATEADD(DAY, 20, @Hoy), @Plan);");
+                        long id = IdSocio(adminCs, "Socio Relevo Acceso");
+                        string auditados = "SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE operacion IN (N'ASISTENCIA_MANUAL', N'ASISTENCIA_CONTINGENCIA') AND detalle LIKE N'%SocioId=" + id + ";%';";
+                        DateTime hora = DateTime.Now.AddHours(-3);
+                        long sesion = SesionOperador.Generacion;
+                        using (SesionOperador.UsarContextoTemporal(opAdmin, relojUtc))
+                        {
+                            AssertLanza<AutorizacionException>(() => puestoA.RegistrarManual(id, "Lector sin respuesta en recepción", sesion));
+                            AssertLanza<AutorizacionException>(() => puestoA.RegistrarPorHuella(id, null, sesion));
+                            AssertLanza<AutorizacionException>(() => puestoCont.RegistrarCargaContingencia(id, hora, hora.AddHours(-1), hora.AddHours(1), "Hoja de contingencia 122", sesionEsperada: sesion));
+                            if (ContarAsistencias(adminCs, id) != 0 || Escalar(adminCs, auditados) != 0)
+                                throw new Exception("La entrada de la sesión anterior dejó " + ContarAsistencias(adminCs, id) + " filas y " + Escalar(adminCs, auditados) + " auditorías.");
+
+                            ResultadoAcceso propia = puestoA.RegistrarManual(id, "Lector sin respuesta en recepción", SesionOperador.Generacion);
+                            ResultadoAcceso repetida = puestoA.RegistrarManual(id, "Lector sin respuesta en recepción", SesionOperador.Generacion);
+                            if (!propia.AsistenciaRegistrada || !repetida.YaRegistradaEnVentana || ContarAsistencias(adminCs, id) != 1 ||
+                                Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.Asistencias WHERE IdMiembro = " + id + " AND OperadorId = " + adminOperadorId + ";") != 1)
+                                throw new Exception("La entrada repetida por quien entró no quedó una sola vez a su nombre.");
+                        }
                     });
 
                     Ejecutar(resultados, "SQL: si se abre un alta entre el INSERT y el COMMIT, la huella no registra la entrada ni el rechazo; si no se abre, sí (#88)", () =>
@@ -5712,7 +5836,7 @@ THEN 1 ELSE 0 END;
     $cuerpoCatalogo = [regex]::Match($panelAccesoText, 'private\s+void\s+CargarCatalogoSocios\s*\(\s*\)[\s\S]*?\n        \}\r?\n').Value
     Assert-Check "Panel: un fallo de la carga del catálogo se avisa en la búsqueda y no invalida ninguna lectura de acceso" (($cuerpoCatalogo.Length -gt 0) -and ($cuerpoCatalogo -match 'MostrarErrorBusqueda\s*\(') -and (-not ($cuerpoCatalogo -match 'MostrarErrorEntrada')) -and (-not ($cuerpoCatalogo -match '_coordinadorSolicitudes\.Iniciar'))) "El error vive en el popup de búsqueda; la tarjeta de última lectura y el token de solicitud no se tocan"
     Assert-Check "Panel: el indicador exige captura activa (EstaCapturando) y el reloj reintenta IniciarVerificacion con retroceso" ($panelAccesoText -match 'FingerprintManager\.Instance\.EstaCapturando' -and $panelAccesoText -match 'VigilarLector\s*\(\s*\)' -and $vigilanteLectorText -match '_espera\s*=\s*Math\.Min\(_espera\s*\*\s*2,\s*EsperaMaxima\)' -and $vigilanteLectorText -match 'lector\.IniciarVerificacion\(\)' -and $panelAccesoText -match '_vigilante\.Tic\(verificador\s*!=\s*null\)' -and $vigilanteLectorText -match '!lector\.Reservado' -and $panelAccesoText -match '_vigilante\.Detener\(\)') "Un CaptureAsync fallido tras cancelar el alta deja «Lector en pausa» y se recupera solo"
-    Assert-Check "Política: RegistrarPorHuella valida sin renovar la actividad del operador (TryExigir con renovarSesion = false)" ($asistenciaText -match 'TryExigir\s*\([^;]*OrigenAsistencia\.Huella[^;]*,\s*false\s*\)' -and $asistenciaText -match 'Autorizacion\.ValidarSinRenovar\s*\(\s*permiso\s*,\s*contexto\s*\)') "La lectura automática no reinicia los 10 minutos de inactividad"
+    Assert-Check "Política: RegistrarPorHuella valida sin renovar la actividad del operador (TryExigir con renovarSesion = false)" ($asistenciaText -match 'TryExigir\s*\([^;]*OrigenAsistencia\.Huella[^;]*,\s*false\s*\)' -and $asistenciaText -match 'Autorizacion\.ValidarSinRenovar\s*\(\s*permiso\s*,\s*contexto\s*,\s*sesionEsperada\s*\)') "La lectura automática no reinicia los 10 minutos de inactividad"
     Assert-Check "Panel: sin consulta sin sesión y sin pérdida de refrescos" ($panelAccesoText -match '!SesionOperador\.EstaAutenticado' -and $panelAccesoText -match '_refrescoPendiente') "RefrescarActividad exige sesión y repite el refresco pendiente"
     Assert-Check "Panel: rechazos de sesión solo de socios identificados" ($panelAccesoText -match 'decision\.IdMiembro\.HasValue && resultado\.Origen == OrigenAsistencia\.Huella') "No se registran lecturas «No identificado» como entradas del día"
 } catch {

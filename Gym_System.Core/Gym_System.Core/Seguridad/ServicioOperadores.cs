@@ -506,6 +506,9 @@ namespace Gym_System.Core
             OperadorAutenticado actual = SesionOperador.Actual;
             DateTime marcaUtc = ahoraUtc ?? SesionOperador.ObtenerAhoraUtc();
 
+            // Antes que la auditoría: si SQL tarda en responder, la sesión de este puesto ya no está abierta (#122).
+            SesionOperador.Cerrar();
+
             if (actual != null)
             {
                 try
@@ -526,8 +529,6 @@ namespace Gym_System.Core
                     // El cierre o bloqueo de sesión siempre debe completarse aun si falla el registro secundario.
                 }
             }
-
-            SesionOperador.Cerrar();
         }
 
         public List<OperadorResumen> ListarOperadores()

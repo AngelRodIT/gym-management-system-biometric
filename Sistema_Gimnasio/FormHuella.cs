@@ -111,6 +111,7 @@ namespace Sistema_Gimnasio
                 return;
             }
 
+            long sesion = SesionOperador.Generacion;
             _guardandoEnCurso = true;
             GuardarBut.Enabled = RecapturarBut.Enabled = ReintentarBut.Enabled = false;
             try
@@ -131,6 +132,19 @@ namespace Sistema_Gimnasio
                             MostrarEstado(ex.MarcaActual == null
                                 ? "No se guardó: la huella se quitó en otro puesto y el socio queda sin huella."
                                 : "No se guardó: el socio queda con la huella que se registró en el otro puesto.", false);
+                            return;
+                        }
+
+                        // La pregunta puede seguir abierta tras un relevo, con este formulario ya oculto: solo vale en la sesión en que se hizo (#122).
+                        if (!SesionOperador.EstaAutenticado || SesionOperador.Generacion != sesion)
+                        {
+                            const string aviso = "No se guardó la huella: la sesión cambió antes de confirmar. Vuelve a intentarlo desde la ficha del socio.";
+                            MostrarEstado(aviso, false);
+                            if (SesionOperador.EstaAutenticado)
+                            {
+                                MessageBox.Show(aviso, "Huella", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                            }
+
                             return;
                         }
 

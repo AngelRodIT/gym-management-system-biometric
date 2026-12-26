@@ -240,6 +240,8 @@ namespace Sistema_Gimnasio
 
         private void btnRegistrarManual_Click(object sender, RoutedEventArgs e)
         {
+            // La de quien pulsa: si entra otro operador antes de que se registre, no queda a su nombre (#122).
+            long sesion = SesionOperador.Generacion;
             string textoId = (txtManualSocioId.Text ?? string.Empty).Trim();
             if (!long.TryParse(textoId, out long idMiembro) || idMiembro <= 0)
             {
@@ -250,14 +252,15 @@ namespace Sistema_Gimnasio
             string motivo = txtManualMotivo.Text;
             btnRegistrarManual.IsEnabled = false;
             MostrarConsultando("Verificando vigencia del socio " + idMiembro + "…");
-            EjecutarAcceso(() => ObtenerServicioAsistencia().RegistrarManual(idMiembro, motivo), idMiembro, OrigenAsistencia.Manual, () =>
+            EjecutarAcceso(() => ObtenerServicioAsistencia().RegistrarManual(idMiembro, motivo, sesion), idMiembro, OrigenAsistencia.Manual, () =>
             {
                 btnRegistrarManual.IsEnabled = true;
-            });
+            }, sesion, "La entrada manual del socio " + idMiembro);
         }
 
         private void btnCargarContingencia_Click(object sender, RoutedEventArgs e)
         {
+            long sesion = SesionOperador.Generacion;
             string textoId = (txtContSocioId.Text ?? string.Empty).Trim();
             if (!long.TryParse(textoId, out long idMiembro) || idMiembro <= 0)
             {
@@ -290,7 +293,8 @@ namespace Sistema_Gimnasio
                     motivo,
                     desambiguacion,
                     DesambiguacionHora.PrimeraOcurrencia,
-                    desambiguacionFin))
+                    desambiguacionFin,
+                    sesion))
                 .ContinueWith(t =>
                 {
                     if (Dispatcher == null || Dispatcher.HasShutdownStarted) return;
@@ -298,6 +302,17 @@ namespace Sistema_Gimnasio
                     {
                         try
                         {
+                            string aviso = EsSesionActual(sesion) ? null : AvisoTrasRelevo(
+                                "La entrada de contingencia del socio " + idMiembro + " (" + fechaHoraReal.ToString(FormatoFechaHora, CultureInfo.InvariantCulture) + ")",
+                                t,
+                                "Conserva la hoja y vuelve a cargar esa línea con una cuenta de administración.");
+                            if (aviso != null)
+                            {
+                                MostrarResultadoHistorico("Entrada histórica por revisar", "La sesión terminó antes de saber si se cargó.", requiereAccion: true);
+                                MainWindow.RegistrarAvisoTrasLogin(PermisoOperacion.CargarAsistenciaContingencia, aviso);
+                                return;
+                            }
+
                             if (!this.IsLoaded) return;
                             if (t.IsFaulted)
                             {
@@ -351,15 +366,42 @@ namespace Sistema_Gimnasio
             return servicio;
         }
 
-        private void EjecutarAcceso(Func<ResultadoAcceso> accion, long idMiembro, string origen, Action alTerminar)
+        private static bool EsSesionActual(long sesion)
+        {
+            return SesionOperador.EstaAutenticado && SesionOperador.Generacion == sesion;
+        }
+
+        /// <summary>
+        /// Texto para quien inicia sesión después, si terminó la sesión que pidió la entrada: el relevo cierra esta ventana y sin él nadie
+        /// sabría que no quedó. Null si sí quedó registrada. Un fallo de conexión no permite afirmar ni lo uno ni lo otro (#122).
+        /// </summary>
+        private static string AvisoTrasRelevo(string entrada, Task<ResultadoAcceso> t, string queHacer)
+        {
+            if (t.IsFaulted)
+            {
+                Exception error = t.Exception.GetBaseException();
+                return entrada + " NO quedó registrada: "
+                    + (error is AutorizacionException ? "la sesión de quien la pidió terminó antes de guardarla." : error.Message)
+                    + " " + queHacer;
+            }
+
+            ResultadoAcceso resultado = t.Result;
+            if (resultado.AsistenciaRegistrada || resultado.YaRegistradaEnVentana) return null;
+            return resultado.Decision.Estado == EstadoDecisionAcceso.DatosNoDisponibles
+                ? entrada + " quedó sin confirmar: falló la conexión y puede estar registrada o no. Compruébalo antes de repetirla. " + queHacer
+                : entrada + " NO quedó registrada: " + resultado.Decision.Motivo;
+        }
+
+        private void EjecutarAcceso(Func<ResultadoAcceso> accion, long idMiembro, string origen, Action alTerminar, long sesion, string entrada)
         {
             // Número de esta solicitud: si mientras tanto llega otra lectura (otra persona), este resultado
             // queda obsoleto y no se pinta sobre el de la persona actual.
             long solicitud = _coordinadorSolicitudes.Iniciar();
-            EjecutarAccesoConSolicitud(solicitud, accion, idMiembro, origen, alTerminar);
+            EjecutarAccesoConSolicitud(solicitud, accion, idMiembro, origen, alTerminar, sesion, entrada);
         }
 
-        private void EjecutarAccesoConSolicitud(long solicitud, Func<ResultadoAcceso> accion, long idMiembro, string origen, Action alTerminar)
+        // Con «sesion», la entrada la pidió un operador («entrada» dice cuál, para el aviso). Sin ella, la leyó el lector.
+        private void EjecutarAccesoConSolicitud(long solicitud, Func<ResultadoAcceso> accion, long idMiembro, string origen, Action alTerminar, long? sesion = null, string entrada = null, PermisoOperacion permiso = PermisoOperacion.RegistrarAsistenciaManual)
         {
             Task.Run(accion).ContinueWith(t =>
             {
@@ -369,9 +411,14 @@ namespace Sistema_Gimnasio
                 {
                     try
                     {
-                        if (!this.IsLoaded) return;
+                        string aviso = !sesion.HasValue || EsSesionActual(sesion.Value) ? null : AvisoTrasRelevo(entrada, t,
+                            "Si la persona sigue en recepción, registra su entrada con la huella o con la entrada manual.");
+                        if (this.IsLoaded)
+                        {
+                            _coordinadorSolicitudes.PublicarSiVigente(solicitud, () => PublicarResultado(t, idMiembro, origen, solicitud));
+                        }
 
-                        _coordinadorSolicitudes.PublicarSiVigente(solicitud, () => PublicarResultado(t, idMiembro, origen, solicitud));
+                        if (aviso != null) MainWindow.RegistrarAvisoTrasLogin(permiso, aviso);
                     }
                     finally
                     {
