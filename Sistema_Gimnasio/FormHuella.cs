@@ -128,7 +128,9 @@ namespace Sistema_Gimnasio
                         // Lo confirmado ya no es lo que hay: se pregunta otra vez, y de nuevo si vuelve a cambiar.
                         if (!PreguntarReemplazo())
                         {
-                            MostrarEstado("No se guardó: el socio queda con la huella que se registró en el otro puesto.", false);
+                            MostrarEstado(ex.MarcaActual == null
+                                ? "No se guardó: la huella se quitó en otro puesto y el socio queda sin huella."
+                                : "No se guardó: el socio queda con la huella que se registró en el otro puesto.", false);
                             return;
                         }
 
