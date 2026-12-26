@@ -595,7 +595,7 @@ INSERT INTO dbo.AuditoriaOperaciones (operadorId, operadorUsuario, operadorRol, 
             Lotes(referencia, reparar);
             string distintas = Diferencias(esperadas, Definiciones(referencia)) + Diferencias(permisos, Permisos(referencia)) + Diferencias(filasReferencia, Filas(referencia));
             Comprobar("Borrar " + proc + " pide la reparación, que (dos veces) lo repone con sus permisos y sin tocar datos, y basta sin migraciones",
-                sinProc.RequiereReparacion && sinProc.Detalle.Contains("Reparar-ProcedimientosSesion.sql") && distintas == "" && !Resultado(referencia, app).HayAviso &&
+                sinProc.RequiereReparacion && sinProc.Detalle.Contains("Reparar-ProcedimientosSesion.sql") && sinProc.Detalle.Contains("si el script mostró AVISO, debe parar y consultar a soporte") && distintas == "" && !Resultado(referencia, app).HayAviso &&
                 paso.Contains("SIGUIENTE PASO: inicia sesión. Si el aviso ya no aparece, has terminado: no apliques migraciones. Si sigue, aplica las que indica."), Resumen(sinProc) + "; distintas=[" + distintas + "]");
         }
 
@@ -655,6 +655,8 @@ INSERT INTO dbo.AuditoriaOperaciones (operadorId, operadorUsuario, operadorRol, 
         Directory.CreateDirectory(vacia);
         Directory.CreateDirectory(Path.Combine(incompleto, "database", "migrations"));
         foreach (string archivo in archivos.Where(a => !a.StartsWith("010_", StringComparison.Ordinal))) File.Copy(Path.Combine(_raiz, "database", "migrations", archivo), Path.Combine(incompleto, "database", "migrations", archivo));
+        // Una carpeta con el nombre de la que falta no cuenta como archivo.
+        Directory.CreateDirectory(Path.Combine(incompleto, "database", "migrations", archivos.First(a => a.StartsWith("010_", StringComparison.Ordinal))));
         Lotes(referencia, "DROP PROCEDURE dbo.usp_SesionOperador_Cerrar;");
         SortedDictionary<string, string> sinCerrar = Definiciones(referencia);
         var paradas = new Dictionary<string, KeyValuePair<KeyValuePair<int, string>, string>>

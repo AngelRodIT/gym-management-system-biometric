@@ -97,10 +97,10 @@ Todos los pasos los hace el DBA, en PowerShell y **desde la carpeta del paquete 
 1. **Cierre la aplicación en todos los puestos y haga un respaldo comprobado.** Use la carpeta habitual de respaldos:
 
    ```powershell
-   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Backup-Database.ps1 -ServerInstance .\SQLEXPRESS01 -BackupDirectory "D:\Backups\Gym" -SkipRetention
+   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Backup-Database.ps1 -ServerInstance .\SQLEXPRESS01 -BackupDirectory "D:\Backups\Gym" -SkipRetention -RequireRestrictedAcl
    ```
 
-   Siga solo si muestra `BACKUP_VERIFIED=OK` y `[VERIFICADO]`, y anote el archivo. Si falla, no toque la base ([OPERATIONS.md](OPERATIONS.md), sección 1).
+   Siga solo si muestra `BACKUP_VERIFIED=OK` y `[VERIFICADO]`, y anote el archivo. Si falla, no toque la base ([OPERATIONS.md](OPERATIONS.md), sección 1). Si dice que la carpeta concede permisos a otros usuarios, protéjala antes: la copia contiene las huellas de los socios.
 2. **Solo si el aviso pide la reparación**, ejecútela. No toca datos y puede repetirse:
 
    ```powershell
@@ -127,7 +127,7 @@ Todos los pasos los hace el DBA, en PowerShell y **desde la carpeta del paquete 
      $carpeta = Join-Path (Get-Location).ProviderPath 'database\migrations'
      if (-not (Test-Path -LiteralPath $carpeta -PathType Container)) { throw "No se hizo nada: no existe $carpeta. Entre con cd en la carpeta del paquete y repita." }
      if ($desde -gt $hasta) { throw "No se hizo nada: revise los valores de desde y hasta." }
-     $archivos = @(Get-ChildItem -LiteralPath $carpeta -Filter *.sql | Where-Object { $_.Name -match '^\d{3}_' -and [int]$_.Name.Substring(0, 3) -ge $desde } | Sort-Object Name)
+     $archivos = @(Get-ChildItem -LiteralPath $carpeta -Filter *.sql -File | Where-Object { $_.Name -match '^\d{3}_' -and [int]$_.Name.Substring(0, 3) -ge $desde } | Sort-Object Name)
      $faltan = @($desde..$hasta | ForEach-Object { '{0:000}' -f $_ } | Where-Object { $n = $_; @($archivos | Where-Object { $_.Name.StartsWith($n) }).Count -ne 1 })
      if ($faltan.Count -gt 0) { throw "No se hizo nada: faltan o sobran archivos de las migraciones $($faltan -join ', '). Use el paquete completo." }
      if (-not (Get-Command sqlcmd -CommandType Application -ErrorAction SilentlyContinue)) { throw "No se hizo nada: no se encuentra sqlcmd en este equipo." }
