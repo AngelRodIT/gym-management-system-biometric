@@ -3,7 +3,7 @@
     Suite de pruebas del paquete versionado, instalación, actualización y reversión (Issue #14).
 .DESCRIPTION
     Sección 1 (estática): sintaxis y codificación de los scripts, plantillas de entorno sin secretos (incluida ruta UNC
-                         en entorno-red.psd1), documentación unificada (RTE x86 para AnyCPU-32BitPreferred), CI y
+                         en entorno-red.psd1), documentación unificada (RTE según Windows, bibliotecas de 32 bits), CI y
                          funciones del módulo común (arquitectura PE, fusión y preservación cifrada de configuración,
                          integridad con -Force sobre archivos ocultos, SDK exacto, ACL restringida).
     Sección 2 (paquete):  construye (o recibe) el .zip con scripts/Build-Package.ps1 y valida nombre versionado,
@@ -603,9 +603,9 @@ try {
     Assert-Check "DEPLOYMENT.md documenta configuración por entorno, UNC en red, permisos SQL y verificación inicial" (
         ($deployText -match 'entorno-monopuesto\.psd1') -and ($deployText -match 'UNC') -and ($deployText -match 'rl_GymAppRuntime') -and ($deployText -match '(?i)verificaci[oó]n inicial') -and ($deployText -match '-DiagnoseOnly')
     )
-    Assert-Check "DEPLOYMENT.md unifica §6.2 y §10.1 en RTE x86 para AnyCPU-32BitPreferred" (
-        ($deployText -match 'RTE x86') -and ($deployText -match 'AnyCPU-32BitPreferred') -and
-        -not ($deployText -match 'Para Windows de 64 bits \(x64\), instale el paquete RTE x64')
+    Assert-Check "DEPLOYMENT.md indica en §6.2 y §10.1 el RTE de Windows, con bibliotecas de 32 bits para la aplicación" (
+        ($deployText -match 'rechaza instalarse en Windows de 64 bits') -and ($deployText -match 'AnyCPU-32BitPreferred') -and
+        ($deployText -match 'bibliotecas nativas x86 en `SysWOW64`') -and -not ($deployText -match 'necesita el \*\*RTE DigitalPersona x86')
     ) "Sin contradicción entre §6.2 y §10.1"
     Assert-Check "DEPLOYMENT.md documenta procedencia y derechos de redistribución del SDK" (
         ($deployText -match '(?i)derechos de redistribuci[oó]n') -and ($deployText -match 'vendor-sdk')
