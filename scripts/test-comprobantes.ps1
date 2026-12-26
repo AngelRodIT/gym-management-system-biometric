@@ -3111,17 +3111,22 @@ namespace Gym_System.Tests
                             using (SqlConnection hold = new SqlConnection(adminConnectionString))
                             {
                                 hold.Open();
-                                EjecutarEscalarLong(hold, @"INSERT INTO dbo.SesionesOperador (OperadorId, TokenHash, ExpiraUtc, ExpiracionAbsolutaUtc)
+                                long idSesion = EjecutarEscalarLong(hold, @"INSERT INTO dbo.SesionesOperador (OperadorId, TokenHash, ExpiraUtc, ExpiracionAbsolutaUtc)
                                     OUTPUT INSERTED.id VALUES (@Op, HASHBYTES('SHA2_256', @T), DATEADD(HOUR, 1, SYSUTCDATETIME()), DATEADD(HOUR, 1, SYSUTCDATETIME()));",
                                     new SqlParameter("@Op", recepcionOperadorId), new SqlParameter("@T", SqlDbType.VarBinary, 32) { Value = token });
                                 long spidHold = EjecutarEscalarLong(hold, "SELECT CAST(@@SPID AS BIGINT);");
                                 Task<string> tarea;
                                 using (SqlTransaction tx = hold.BeginTransaction())
                                 {
-                                    using (SqlCommand cmd = new SqlCommand("UPDATE dbo.SesionesOperador SET EmitidaUtc = EmitidaUtc WHERE TokenHash = HASHBYTES('SHA2_256', @T);", hold, tx))
+                                    // Único bloqueo que usa esta transacción, tomado antes de lanzar la llamada: la fila, siempre por su clave primaria.
+                                    // Buscarla por TokenHash pediría además la clave de ese índice, que la llamada ya retiene mientras espera la fila:
+                                    // interbloqueo (1205). Y con UPDLOCK, no X, la llamada pasa siempre su primera lectura (la del candidato) y espera
+                                    // donde interesa: al bloquear la sesión, con el operador ya bloqueado.
+                                    using (SqlCommand cmd = new SqlCommand("SELECT id FROM dbo.SesionesOperador WITH (UPDLOCK, ROWLOCK, HOLDLOCK) WHERE id = @Id;", hold, tx))
                                     {
-                                        cmd.Parameters.Add("@T", SqlDbType.VarBinary, 32).Value = token;
-                                        cmd.ExecuteNonQuery();
+                                        cmd.Parameters.AddWithValue("@Id", idSesion);
+                                        if (cmd.ExecuteScalar() == null)
+                                            throw new Exception(nombres[i] + ": no se encontró la sesión que había que retener.");
                                     }
 
                                     int caso = i;
@@ -3131,10 +3136,10 @@ namespace Gym_System.Tests
                                     // posterior al inicio de la espera, y se deja pasar. No depende de lo que tarde la llamada en llegar aquí (#83).
                                     using (SqlCommand cmd = new SqlCommand(@"
                                         DECLARE @Expira DATETIME2(3) = DATEADD(MILLISECOND, 200, SYSUTCDATETIME());
-                                        UPDATE dbo.SesionesOperador SET ExpiraUtc = @Expira WHERE TokenHash = HASHBYTES('SHA2_256', @T);
+                                        UPDATE dbo.SesionesOperador SET ExpiraUtc = @Expira WHERE id = @Id;
                                         WHILE SYSUTCDATETIME() <= DATEADD(MILLISECOND, 200, @Expira) WAITFOR DELAY '00:00:00.100';", hold, tx))
                                     {
-                                        cmd.Parameters.Add("@T", SqlDbType.VarBinary, 32).Value = token;
+                                        cmd.Parameters.AddWithValue("@Id", idSesion);
                                         cmd.ExecuteNonQuery();
                                     }
                                     tx.Commit();

@@ -1420,10 +1420,12 @@ function Get-GymDatabaseSnapshotCode {
     <#
     .SYNOPSIS
         Código corto del contenido de la base: identifica lo que se mostró al operador antes de confirmar una pérdida (#83).
+        -Scope lo ata además a la operación, el respaldo y el puesto: sin eso, el obtenido en un puesto autorizaría en otro la
+        restauración de un respaldo distinto (#111).
     #>
-    param([Parameter(Mandatory = $true)][string]$Photo)
+    param([Parameter(Mandatory = $true)][string]$Photo, [Parameter(Mandatory = $true)][AllowEmptyString()][string[]]$Scope)
     $p = ConvertFrom-GymDatabaseSnapshot $Photo
-    $text = "nivel=" + $p.Level + "`n" + (@($p.Tables.Keys | Where-Object { $script:GymVolatileTables -notcontains $_ } | ForEach-Object { "$_=$($p.Tables[$_].Rows):$($p.Tables[$_].Last):$($p.Tables[$_].Hash)" }) -join "`n")
+    $text = (@($Scope | ForEach-Object { $_.Trim().ToLowerInvariant() }) -join "`n") + "`nnivel=" + $p.Level + "`n" + (@($p.Tables.Keys | Where-Object { $script:GymVolatileTables -notcontains $_ } | ForEach-Object { "$_=$($p.Tables[$_].Rows):$($p.Tables[$_].Last):$($p.Tables[$_].Hash)" }) -join "`n")
     $sha = [System.Security.Cryptography.SHA256]::Create()
     try { return ([BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($text))) -replace '-', '').Substring(0, 12) } finally { $sha.Dispose() }
 }
