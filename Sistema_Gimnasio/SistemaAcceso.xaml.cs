@@ -308,8 +308,8 @@ namespace Sistema_Gimnasio
                                 "Conserva la hoja y vuelve a cargar esa línea con una cuenta de administración.");
                             if (aviso != null)
                             {
-                                MostrarResultadoHistorico(aviso, string.Empty, requiereAccion: true);
-                                MainWindow.RegistrarAvisoTrasLogin(aviso);
+                                MostrarResultadoHistorico("Entrada histórica por revisar", "La sesión terminó antes de saber si se cargó.", requiereAccion: true);
+                                MainWindow.RegistrarAvisoTrasLogin(PermisoOperacion.CargarAsistenciaContingencia, aviso);
                                 return;
                             }
 
@@ -401,7 +401,7 @@ namespace Sistema_Gimnasio
         }
 
         // Con «sesion», la entrada la pidió un operador («entrada» dice cuál, para el aviso). Sin ella, la leyó el lector.
-        private void EjecutarAccesoConSolicitud(long solicitud, Func<ResultadoAcceso> accion, long idMiembro, string origen, Action alTerminar, long? sesion = null, string entrada = null)
+        private void EjecutarAccesoConSolicitud(long solicitud, Func<ResultadoAcceso> accion, long idMiembro, string origen, Action alTerminar, long? sesion = null, string entrada = null, PermisoOperacion permiso = PermisoOperacion.RegistrarAsistenciaManual)
         {
             Task.Run(accion).ContinueWith(t =>
             {
@@ -415,10 +415,10 @@ namespace Sistema_Gimnasio
                             "Si la persona sigue en recepción, registra su entrada con la huella o con la entrada manual.");
                         if (this.IsLoaded)
                         {
-                            _coordinadorSolicitudes.PublicarSiVigente(solicitud, () => PublicarResultado(t, idMiembro, origen, solicitud, aviso));
+                            _coordinadorSolicitudes.PublicarSiVigente(solicitud, () => PublicarResultado(t, idMiembro, origen, solicitud));
                         }
 
-                        if (aviso != null) MainWindow.RegistrarAvisoTrasLogin(aviso);
+                        if (aviso != null) MainWindow.RegistrarAvisoTrasLogin(permiso, aviso);
                     }
                     finally
                     {
@@ -428,14 +428,8 @@ namespace Sistema_Gimnasio
             });
         }
 
-        private void PublicarResultado(Task<ResultadoAcceso> t, long idMiembro, string origen, long solicitud, string aviso)
+        private void PublicarResultado(Task<ResultadoAcceso> t, long idMiembro, string origen, long solicitud)
         {
-            if (aviso != null)
-            {
-                MostrarErrorEntrada(aviso);
-                return;
-            }
-
             if (t.IsFaulted)
             {
                 Exception error = t.Exception != null ? t.Exception.GetBaseException() : null;

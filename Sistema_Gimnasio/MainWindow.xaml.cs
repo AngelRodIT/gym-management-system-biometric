@@ -1,4 +1,6 @@
 ﻿using System;
+using System.Collections.Generic;
+using System.Linq;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Input;
@@ -142,12 +144,12 @@ namespace Sistema_Gimnasio
 
         // Aviso que debe verlo el operador al volver a iniciar sesión (p. ej. un cobro confirmado cuya entrada no se registró
         // porque la sesión terminó con el cobro abierto: el bloqueo cierra la pantalla de acceso antes de poder avisar en ella).
-        private static string _avisoPendienteTrasLogin;
+        // Cada uno se guarda, mientras la aplicación siga abierta, hasta que entre alguien con el permiso de la operación (#122).
+        private static readonly List<KeyValuePair<PermisoOperacion, string>> _avisosPendientes = new List<KeyValuePair<PermisoOperacion, string>>();
 
-        internal static void RegistrarAvisoTrasLogin(string aviso)
+        internal static void RegistrarAvisoTrasLogin(PermisoOperacion permiso, string aviso)
         {
-            // Puede haber más de una entrada perdida en el mismo relevo: ninguna sustituye a otra (#122).
-            _avisoPendienteTrasLogin = _avisoPendienteTrasLogin == null ? aviso : _avisoPendienteTrasLogin + "\n\n" + aviso;
+            _avisosPendientes.Add(new KeyValuePair<PermisoOperacion, string>(permiso, aviso));
 
             // Si el resultado llega cuando ya se inició sesión, no habrá otro inicio de sesión que lo muestre.
             MainWindow principal = Application.Current != null ? Application.Current.MainWindow as MainWindow : null;
@@ -159,12 +161,20 @@ namespace Sistema_Gimnasio
 
         private static void MostrarAvisosPendientes()
         {
-            // Mientras uno está abierto puede llegar otro.
-            while (_avisoPendienteTrasLogin != null)
+            // Se repite porque mientras uno está abierto puede llegar otro.
+            int reservados = 0;
+            while (SesionOperador.EstaAutenticado)
             {
-                string aviso = _avisoPendienteTrasLogin;
-                _avisoPendienteTrasLogin = null;
-                MessageBox.Show(aviso, "Entrada por revisar", MessageBoxButton.OK, MessageBoxImage.Warning);
+                List<string> textos = _avisosPendientes.Where(a => Autorizacion.TienePermisoActual(a.Key)).Select(a => a.Value).ToList();
+                _avisosPendientes.RemoveAll(a => Autorizacion.TienePermisoActual(a.Key));
+                if (_avisosPendientes.Count > reservados)
+                {
+                    textos.Add("Una entrada pedida en una sesión anterior quedó por revisar. Tu cuenta no puede ver el detalle: avisa a quien la pidió o a un administrador.");
+                }
+
+                reservados = _avisosPendientes.Count;
+                if (textos.Count == 0) return;
+                MessageBox.Show(string.Join("\n\n", textos), "Entrada por revisar", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
         }
 
@@ -179,7 +189,10 @@ namespace Sistema_Gimnasio
             string usuarioPrevio = SesionOperador.Actual != null ? SesionOperador.Actual.Usuario : _ultimoUsuarioSesion;
 
             _monitorInactividad.Detener();
-            CerrarVentanasSecundariasAbiertas();
+            // Primero se oculta todo y se cierra la sesión; las ventanas se cierran después. Así no depende de SQL ni de lo que responda una
+            // ventana: con la sesión abierta, la de un cobro en curso no se deja cerrar y abre un mensaje. Ocultar una ventana modal hace además
+            // que su ShowDialog vuelva; si solo se cerrara su dueña, no volvería y no se avisaría de la entrada pendiente (#122).
+            OcultarVentanas();
 
             try
             {
@@ -190,10 +203,10 @@ namespace Sistema_Gimnasio
                 SesionOperador.Cerrar();
             }
 
+            CerrarVentanasSecundariasAbiertas();
             MainContent.Content = null;
             // Lo que el operador anterior buscó no debe verse al volver a entrar (otro operador, otro contexto).
             txtBusquedaGlobal.Clear();
-            this.Hide();
 
             // Diferir LoginWindow.ShowDialog() para permitir que cualquier bucle modal activo
             // (FormAgregar/FormEditar en WinForms o diálogos WPF) termine antes de mostrar el login.
@@ -204,6 +217,7 @@ namespace Sistema_Gimnasio
 
         private void MostrarLoginDesbloqueo(bool porInactividad, string mensajeBloqueo, string usuarioPrevio)
         {
+            bool entro = false;
             try
             {
                 if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
@@ -227,8 +241,7 @@ namespace Sistema_Gimnasio
                     this.Show();
                     this.Activate();
                     _monitorInactividad.ReanudarTrasDesbloqueo();
-
-                    MostrarAvisosPendientes();
+                    entro = true;
                 }
                 else if (Application.Current != null)
                 {
@@ -239,15 +252,40 @@ namespace Sistema_Gimnasio
             {
                 _bloqueoEnCurso = false;
             }
+
+            // Ya fuera del bloqueo: con un aviso abierto, la sesión también debe poder bloquearse.
+            if (entro) MostrarAvisosPendientes();
+        }
+
+        private void OcultarVentanas()
+        {
+            RegistroFormulariosAbiertos.CerrarTodos();
+            this.Hide();
+            if (Application.Current == null)
+            {
+                return;
+            }
+
+            foreach (Window w in Application.Current.Windows.Cast<Window>().ToList())
+            {
+                try
+                {
+                    w.Hide();
+                }
+                catch (InvalidOperationException)
+                {
+                    // Ya se estaba cerrando.
+                }
+            }
         }
 
         private void CerrarVentanasSecundariasAbiertas()
         {
+            CerrarVentanaAccesoSiAbierta();
             RegistroFormulariosAbiertos.CerrarTodos();
 
             if (Application.Current == null)
             {
-                CerrarVentanaAccesoSiAbierta();
                 return;
             }
 
@@ -255,13 +293,10 @@ namespace Sistema_Gimnasio
             // además de los diálogos WinForms cerrados arriba (FormAgregar, FormEditar), para impedir que permanezcan visibles tras el bloqueo.
             Window[] ventanas = new Window[Application.Current.Windows.Count];
             Application.Current.Windows.CopyTo(ventanas, 0);
-            // De la última abierta a la primera, y ninguna antes que las suyas: si se cierra la pantalla de acceso con un cobro abierto, Windows
-            // lo destruye sin que su ShowDialog vuelva, y nadie avisaría de que la entrada tras ese cobro no quedó registrada (#122).
-            // Un cobro en curso no se deja cerrar con la sesión abierta; se cierra, con su dueña, en la segunda pasada (MostrarLoginDesbloqueo).
-            for (int i = ventanas.Length - 1; i >= 0; i--)
+            for (int i = 0; i < ventanas.Length; i++)
             {
                 Window w = ventanas[i];
-                if (w != null && !ReferenceEquals(w, this) && w.OwnedWindows.Count == 0)
+                if (w != null && !ReferenceEquals(w, this))
                 {
                     try
                     {

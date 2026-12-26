@@ -1515,15 +1515,16 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Uno', DATEAD
 
     private static string _claveAdmin;
 
-    private static string CrearOperador(string usuario, string nombre)
+    private static string CrearOperador(string usuario, string nombre, string rol = "admin")
     {
         string clave = "Ficha#" + Guid.NewGuid().ToString("N");
         ClaveHashResultado hash = ClaveHasher.GenerarHash(clave);
         using (SqlConnection conn = new SqlConnection(_cs))
-        using (SqlCommand cmd = new SqlCommand("INSERT INTO dbo.Operadores (usuario, nombreCompleto, rol, claveHash, claveSal, claveIteraciones, claveAlgoritmo) VALUES (@u, @n, N'admin', @h, @s, @i, @a);", conn))
+        using (SqlCommand cmd = new SqlCommand("INSERT INTO dbo.Operadores (usuario, nombreCompleto, rol, claveHash, claveSal, claveIteraciones, claveAlgoritmo) VALUES (@u, @n, @r, @h, @s, @i, @a);", conn))
         {
             cmd.Parameters.AddWithValue("@u", usuario);
             cmd.Parameters.AddWithValue("@n", nombre);
+            cmd.Parameters.AddWithValue("@r", rol);
             cmd.Parameters.AddWithValue("@h", hash.HashBase64);
             cmd.Parameters.AddWithValue("@s", hash.SalBase64);
             cmd.Parameters.AddWithValue("@i", hash.Iteraciones);
@@ -1648,20 +1649,41 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Uno', DATEAD
     // ---------- Relevo de operador en mitad de una acción (#122) ----------
 
     private static OperadorAutenticado _turnoSiguiente;
-    // Las ventanas modales las cierra MainWindow, en su orden, y no la prueba.
-    private static bool _cierraLaAplicacion;
+    private static string _claveTurno;
+    // Usuario y clave con los que se inicia sesión en la ventana real tras un bloqueo. Mientras tanto la prueba no cierra ninguna otra ventana.
+    private static string[] _entrarComo;
 
     // Quien entra: una sesión real del servidor, abierta antes para que pueda empezar en el punto exacto de cada caso.
     private static void PrepararRelevo()
     {
         if (_turnoSiguiente != null) return;
-        string clave = CrearOperador("turno.ficha", "Turno Ficha");
-        Entrar("turno.ficha", clave);
+        _claveTurno = CrearOperador("turno.ficha", "Turno Ficha");
+        Entrar("turno.ficha", _claveTurno);
         _turnoSiguiente = SesionOperador.Actual;
         Entrar("admin.ficha", _claveAdmin);
     }
 
-    private static void Relevar() { typeof(SesionOperador).GetMethod("Iniciar", Todo).Invoke(null, new object[] { _turnoSiguiente, null, false }); }
+    private static void Relevar() { Relevar(_turnoSiguiente); }
+
+    private static void Relevar(OperadorAutenticado entra) { typeof(SesionOperador).GetMethod("Iniciar", Todo).Invoke(null, new object[] { entra, null, false }); }
+
+    // El botón «Bloquear» de la aplicación. Devuelve si, sin atender ningún mensaje, ya no hay sesión ni ventanas a la vista.
+    private static bool Bloquear()
+    {
+        Window ventana = Application.Current.MainWindow;
+        typeof(MainWindow).GetMethod("bloquearButton_Click", Todo).Invoke(ventana, new object[] { ventana, new RoutedEventArgs() });
+        return !SesionOperador.EstaAutenticado && !Application.Current.Windows.Cast<Window>().Any(w => w.IsVisible);
+    }
+
+    private static string[] BloquearYEntrar(string usuario, string clave)
+    {
+        int previos = DialogosPrevios();
+        _entrarComo = new[] { usuario, clave };
+        Bloquear();
+        Esperar(() => SesionOperador.EstaAutenticado && Application.Current.MainWindow.IsVisible);
+        _entrarComo = null;
+        return TomarDialogos(previos).Where(d => d.StartsWith("Entrada por revisar", StringComparison.Ordinal)).ToArray();
+    }
 
     private static int DialogosPrevios() { lock (Dialogos) return Dialogos.Count; }
 
@@ -1761,7 +1783,7 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Uno', DATEAD
                 Esperar(() => DialogosPrevios() > previos);
                 string[] avisos = TomarDialogos(previos);
                 string enVentana = Campo<TextBlock>(acceso, i == 1 ? "txtResultadoContingencia" : "txtMotivoDecision").Text;
-                if (avisos.Length != 1 || !avisos[0].Contains("socio " + id) || !avisos[0].Contains("NO quedó registrada") || entradas() != 0 || (!cerrada && !enVentana.Contains("NO quedó registrada")))
+                if (avisos.Length != 1 || !avisos[0].Contains("socio " + id) || !avisos[0].Contains("NO quedó registrada") || entradas() != 0 || (!cerrada && !enVentana.Contains(i == 1 ? "por revisar" : "No se registró la entrada")))
                     fallos.Add(nombres[i] + (cerrada ? " (cerrada)" : "") + ": entradas=" + entradas() + ", ventana=" + enVentana + ", diálogos=" + string.Join(" / ", avisos));
                 detalle = string.Join(" / ", avisos);
                 if (!cerrada) acceso.Close();
@@ -1771,40 +1793,31 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Uno', DATEAD
         Comprobar("Si entra otro operador antes de registrarse una entrada manual, de contingencia o tras un cobro, no queda a su nombre y se avisa de que no quedó, con la pantalla ya cerrada o abierta (#122)",
             fallos.Count == 0, fallos.Count == 0 ? detalle : string.Join(" | ", fallos));
 
-        // «Cobrar y dejar pasar» con el cobro confirmado aún en pantalla, o a medias: el bloqueo cierra las ventanas como en la aplicación y entra otro.
-        foreach (bool aMedias in new[] { false, true })
+        // El detalle solo lo ve quien tiene el permiso de esa operación; hasta entonces no se pierde.
         {
+            string claveRecepcion = CrearOperador("recepcion.ficha", "Recepción Ficha", "recepcion");
+            Entrar("recepcion.ficha", claveRecepcion);
+            OperadorAutenticado recepcion = SesionOperador.Actual;
+            Entrar("admin.ficha", _claveAdmin);
             SistemaAcceso acceso = new SistemaAcceso();
             acceso.Show();
             Bombear();
             int previos = DialogosPrevios();
-            bool bloqueada = false;
-            EventHandler alAbrirCobro = (s, e) => Dispatcher.CurrentDispatcher.BeginInvoke(new Action(() =>
+            lock (typeof(SesionOperador).GetField("_sync", Todo).GetValue(null))
             {
-                PagoButWindow cobro = Application.Current.Windows.OfType<PagoButWindow>().Last();
-                object coordinador = Campo<object>(cobro, "_coordinador");
-                if (aMedias) typeof(PagoButWindow).GetField("_cobroEnCurso", Todo).SetValue(cobro, true);
-                else coordinador.GetType().GetMethod("RegistrarConfirmado", Todo).Invoke(coordinador, new object[] { new ComprobanteInterno { IdPago = 7, Folio = "COMP-000007", NombreSocio = "Rita Relevo" }, false });
-                // Los pasos de BloquearPorInactividadOCambio y MostrarLoginDesbloqueo: con la sesión abierta, un cobro en curso no se deja cerrar.
-                MethodInfo cerrarVentanas = typeof(MainWindow).GetMethod("CerrarVentanasSecundariasAbiertas", Todo);
-                cerrarVentanas.Invoke(Application.Current.MainWindow, null);
-                SesionOperador.Cerrar();
-                cerrarVentanas.Invoke(Application.Current.MainWindow, null);
-                Relevar();
-                bloqueada = !acceso.IsVisible;
-            }), DispatcherPriority.Normal);
-            ComponentDispatcher.EnterThreadModal += alAbrirCobro;
-            _cierraLaAplicacion = true;
-            try { typeof(SistemaAcceso).GetMethod("AbrirCobro", Todo).Invoke(acceso, new object[] { id, true, OrigenAsistencia.Manual }); }
-            finally { ComponentDispatcher.EnterThreadModal -= alAbrirCobro; }
-            Bombear();
-            _cierraLaAplicacion = false;
-            string[] avisos = TomarDialogos(previos).Where(d => !d.StartsWith("Operación en curso", StringComparison.Ordinal)).ToArray();
-            Entrar("admin.ficha", _claveAdmin);
-            Comprobar("Si se bloquea la sesión con el cobro " + (aMedias ? "a medias" : "confirmado aún en pantalla") + " y entra otro, la entrada no se registra a su nombre y se avisa (#122)",
-                bloqueada && entradas() == 0 && avisos.Length == 1 && avisos[0].Contains(aMedias ? "mientras se cobraba al socio " + id : "El cobro del socio " + id + " quedó confirmado") && avisos[0].Contains("NO quedó registrada"),
-                "bloqueada=" + bloqueada + ", entradas=" + entradas() + ", avisos: " + string.Join(" / ", avisos));
+                contingencia(acceso);
+                Relevar(recepcion);
+            }
+            Esperar(() => DialogosPrevios() > previos);
+            string[] sinPermiso = TomarDialogos(previos).Concat(BloquearYEntrar("recepcion.ficha", claveRecepcion)).ToArray();
+            string[] conPermiso = BloquearYEntrar("admin.ficha", _claveAdmin), despues = BloquearYEntrar("admin.ficha", _claveAdmin);
+            Comprobar("Quien no tiene permiso ve un aviso sin datos de la contingencia perdida; el detalle espera a quien sí lo tiene y se muestra una vez (#122)",
+                sinPermiso.Length == 2 && sinPermiso.All(d => d.Contains("no puede ver el detalle") && !d.Contains("socio") && !d.Contains("contingencia") && !d.Any(char.IsDigit))
+                    && conPermiso.Length == 1 && conPermiso[0].Contains("La entrada de contingencia del socio " + id) && despues.Length == 0,
+                "sin permiso: " + string.Join(" / ", sinPermiso) + "; con permiso: " + string.Join(" / ", conPermiso) + "; después: " + string.Join(" / ", despues));
         }
+
+        foreach (string estado in new[] { "en curso", "incierto", "confirmado" }) ProbarBloqueoConCobro(estado);
 
         // Ya confirmada en SQL cuando ocurre el relevo, pero sin mostrarse todavía: no se da por perdida.
         {
@@ -1829,6 +1842,77 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Uno', DATEAD
         ResultadoAcceso incierto = ResultadoAcceso.NoDisponible(id, OrigenAsistencia.Manual, new TimeoutException());
         string sinConfirmar = (string)typeof(SistemaAcceso).GetMethod("AvisoTrasRelevo", Todo).Invoke(null, new object[] { "La entrada", System.Threading.Tasks.Task.FromResult(incierto), "Compruébalo." });
         Comprobar("Si además falló la conexión, el aviso dice que quedó sin confirmar, no que no quedó (#122)", sinConfirmar.Contains("sin confirmar") && !sinConfirmar.Contains("NO quedó"), sinConfirmar);
+    }
+
+    // «Cobrar y dejar pasar» cobrado de verdad en la vista táctil; con el cobro en ese estado se pulsa «Bloquear» y entra otro operador.
+    private static void ProbarBloqueoConCobro(string estado)
+    {
+        long id = Escalar("INSERT INTO dbo.Miembros (nombre, estado, fechaRegistro) VALUES (N'Cobro " + estado + "', N'Sin Membresía', GETDATE()); SELECT CAST(SCOPE_IDENTITY() AS BIGINT);");
+        SistemaAcceso acceso = new SistemaAcceso();
+        acceso.Show();
+        Bombear();
+        int previos = DialogosPrevios();
+        bool alcanzado = false, bloqueada = false;
+        PagoButWindow cobro = null;
+        using (SqlConnection otroPuesto = new SqlConnection(_cs))
+        {
+            otroPuesto.Open();
+            SqlTransaction retencion = null;
+            EventHandler alAbrirCobro = null;
+            alAbrirCobro = (s, e) =>
+            {
+                ComponentDispatcher.EnterThreadModal -= alAbrirCobro;
+                Dispatcher.CurrentDispatcher.BeginInvoke(new Action(() =>
+                {
+                    cobro = Application.Current.Windows.OfType<PagoButWindow>().Last();
+                    Bombear();
+                    Pulsar(Descendientes<Button>(Campo<ItemsControl>(cobro, "icTactilPlanes")).First(b => b.Tag is Membresias_agregar && ((Membresias_agregar)b.Tag).Nombre == "Premium"));
+                    Bombear();
+                    Pulsar(Descendientes<Button>(Campo<ItemsControl>(cobro, "icTactilMedios")).First(b => Equals(b.Tag, "Efectivo")));
+                    Bombear();
+                    Pulsar(Descendientes<Button>(Campo<StackPanel>(cobro, "panelEfectivo")).First(b => Equals(b.Tag, "E")));
+                    Bombear();
+                    Pulsar(Campo<Button>(cobro, "btnTactilCobrar"));
+                    Esperar(() => Campo<Border>(cobro, "tactilResumen").IsVisible);
+                    if (estado == "en curso")
+                    {
+                        // Otro puesto está leyendo dbo.Pagos: se puede consultar, pero el cobro espera para escribir.
+                        retencion = otroPuesto.BeginTransaction();
+                        using (SqlCommand cmd = new SqlCommand("SELECT COUNT(*) FROM dbo.Pagos WITH (TABLOCK, HOLDLOCK);", otroPuesto, retencion)) cmd.ExecuteScalar();
+                    }
+                    if (estado == "incierto") Escalar("ALTER TABLE dbo.Pagos WITH NOCHECK ADD CONSTRAINT CK_PruebaIncierto CHECK (IdMiembro <> " + id + "); SELECT CAST(1 AS BIGINT);");
+                    Pulsar(Campo<Button>(cobro, "btnTactilConfirmar"));
+                    Func<string> actual = () => Convert.ToString(typeof(CoordinadorEstadoCobro).GetProperty("EstadoActual").GetValue(Campo<object>(cobro, "_coordinador"), null));
+                    Func<bool> esperandoSql = () => Escalar("SELECT COUNT_BIG(*) FROM sys.dm_exec_requests WHERE blocking_session_id <> 0;") > 0;
+                    string buscado = estado == "en curso" ? "EnCurso" : estado == "incierto" ? "ResultadoIncierto" : "Confirmado";
+                    Esperar(() => actual() == buscado && (estado != "en curso" || esperandoSql()));
+                    alcanzado = actual() == buscado && (estado != "en curso" || esperandoSql());
+                    bloqueada = Bloquear();
+                }), DispatcherPriority.Normal);
+            };
+            _entrarComo = new[] { "turno.ficha", _claveTurno };
+            ComponentDispatcher.EnterThreadModal += alAbrirCobro;
+            try
+            {
+                typeof(SistemaAcceso).GetMethod("AbrirCobro", Todo).Invoke(acceso, new object[] { id, true, OrigenAsistencia.Manual });
+            }
+            finally
+            {
+                ComponentDispatcher.EnterThreadModal -= alAbrirCobro;
+                if (retencion != null) retencion.Rollback();
+                if (estado == "incierto") Escalar("ALTER TABLE dbo.Pagos DROP CONSTRAINT CK_PruebaIncierto; SELECT CAST(1 AS BIGINT);");
+            }
+        }
+        Esperar(() => SesionOperador.EstaAutenticado && Application.Current.MainWindow.IsVisible && !(bool)typeof(PagoButWindow).GetField("_cobroEnCurso", Todo).GetValue(cobro));
+        _entrarComo = null;
+        string[] dialogos = TomarDialogos(previos), avisos = dialogos.Where(d => d.StartsWith("Entrada por revisar", StringComparison.Ordinal)).ToArray();
+        string entro = SesionOperador.Actual.Usuario;
+        Entrar("admin.ficha", _claveAdmin);
+        long pagos = Escalar("SELECT COUNT_BIG(*) FROM dbo.Pagos WHERE IdMiembro = " + id + ";"), entradas = Escalar("SELECT COUNT_BIG(*) FROM dbo.Asistencias WHERE IdMiembro = " + id + ";");
+        Comprobar("Con el cobro " + estado + ", «Bloquear» cierra la sesión y oculta todo sin esperar ningún mensaje; quien entra ve que la entrada no quedó registrada (#122)",
+            alcanzado && bloqueada && entro == "turno.ficha" && !dialogos.Any(d => d.StartsWith("Operación en curso", StringComparison.Ordinal)) && pagos == (estado == "confirmado" ? 1 : 0) && entradas == 0
+                && avisos.Length == 1 && avisos[0].Contains("El cobro del socio " + id + (estado == "confirmado" ? " quedó confirmado" : " estaba sin confirmar")) && avisos[0].Contains("NO quedó registrada"),
+            "alcanzado=" + alcanzado + ", bloqueada=" + bloqueada + ", entró=" + entro + ", pagos=" + pagos + ", entradas=" + entradas + ", diálogos: " + string.Join(" / ", dialogos));
     }
 
     private static void ProbarOtroPuesto()
@@ -2071,6 +2155,8 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Uno', DATEAD
                     GetWindowText(hijo, parte, 1024);
                     texto.Append(parte);
                 }
+                // Todavía se está creando: se atiende en la vuelta siguiente.
+                if (titulo.Length + texto.Length == 0) return true;
                 lock (Dialogos) Dialogos.Add(titulo + ": " + texto);
                 Anotar("Diálogo: " + titulo + ": " + texto);
                 Action entretanto = _conPreguntaAbierta;
@@ -2096,7 +2182,15 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Uno', DATEAD
     // Una ventana WPF modal (p. ej. el inicio de sesión) también bloquearía la prueba: se anota su título y su texto y se cierra.
     private static void CerrarVentanasModales()
     {
-        if (_cierraLaAplicacion) return;
+        if (_entrarComo != null)
+        {
+            LoginWindow login = Application.Current.Windows.OfType<LoginWindow>().FirstOrDefault(w => w.IsVisible);
+            if (login == null) return;
+            Campo<TextBox>(login, "txtUsuario").Text = _entrarComo[0];
+            Campo<PasswordBox>(login, "pwdClave").Password = _entrarComo[1];
+            Pulsar(Campo<Button>(login, "btnIngresar"));
+            return;
+        }
         foreach (Window abierta in Application.Current.Windows.Cast<Window>().ToList())
         {
             if (abierta is MainWindow || !abierta.IsVisible) continue;

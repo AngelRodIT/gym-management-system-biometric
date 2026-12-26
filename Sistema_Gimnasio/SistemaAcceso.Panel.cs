@@ -458,11 +458,12 @@ namespace Sistema_Gimnasio
                 return;
             }
 
-            if (dejarPasar && ventana.CobroEnCurso && !EsSesionActual(sesion))
+            if (dejarPasar && ventana.CobroSinConfirmar && !EsSesionActual(sesion))
             {
-                // El bloqueo cerró el cobro a medias: puede confirmarse después, pero ya nadie registrará la entrada.
+                // El bloqueo cerró el cobro sin saber si quedó hecho: puede confirmarse después, pero ya nadie registrará la entrada.
                 MainWindow.RegistrarAvisoTrasLogin(
-                    "La sesión terminó mientras se cobraba al socio " + idMiembro + " y su entrada NO quedó registrada. " +
+                    PermisoOperacion.CobrarPlan,
+                    "El cobro del socio " + idMiembro + " estaba sin confirmar cuando terminó la sesión y su entrada NO quedó registrada. " +
                     "Comprueba en su ficha si el cobro se hizo antes de registrar la entrada.");
             }
 
@@ -483,6 +484,7 @@ namespace Sistema_Gimnasio
 
             // Esta ventana suele cerrarla ya el bloqueo de sesión: el aviso se repite tras volver a iniciar sesión.
             MainWindow.RegistrarAvisoTrasLogin(
+                PermisoOperacion.CobrarPlan,
                 "El cobro del socio " + idMiembro + " quedó confirmado, pero la sesión terminó antes de registrar su entrada, que NO quedó registrada. " +
                 "Registra su entrada con la huella o con la entrada manual.");
         }
@@ -499,12 +501,12 @@ namespace Sistema_Gimnasio
             if (origen == OrigenAsistencia.Huella)
             {
                 // Mismo flujo que una lectura de huella: evalúa con datos vigentes de SQL y registra si procede.
-                EjecutarAccesoConSolicitud(solicitud, () => ObtenerServicioAsistencia().RegistrarPorHuella(idMiembro, null, sesion), idMiembro, OrigenAsistencia.Huella, null, sesion, entrada);
+                EjecutarAccesoConSolicitud(solicitud, () => ObtenerServicioAsistencia().RegistrarPorHuella(idMiembro, null, sesion), idMiembro, OrigenAsistencia.Huella, null, sesion, entrada, PermisoOperacion.CobrarPlan);
             }
             else
             {
                 string motivo = MotivoEntradaTrasCobro;
-                EjecutarAccesoConSolicitud(solicitud, () => ObtenerServicioAsistencia().RegistrarManual(idMiembro, motivo, sesion), idMiembro, OrigenAsistencia.Manual, null, sesion, entrada);
+                EjecutarAccesoConSolicitud(solicitud, () => ObtenerServicioAsistencia().RegistrarManual(idMiembro, motivo, sesion), idMiembro, OrigenAsistencia.Manual, null, sesion, entrada, PermisoOperacion.CobrarPlan);
             }
         }
 

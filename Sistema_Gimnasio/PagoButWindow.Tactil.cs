@@ -33,6 +33,12 @@ namespace Sistema_Gimnasio
             get { return _coordinador.EstadoActual == EstadoInterfazCobro.Confirmado && _coordinador.ComprobanteConfirmado != null; }
         }
 
+        /// <summary>Se envió un cobro y aún no se sabe si quedó: está en curso o su resultado es incierto.</summary>
+        public bool CobroSinConfirmar
+        {
+            get { return _cobroEnCurso || _coordinador.EstadoActual == EstadoInterfazCobro.ResultadoIncierto; }
+        }
+
         /// <summary>Nombre del socio tal como lo devolvió el servidor al abrir el cobro.</summary>
         public string NombreSocio
         {
