@@ -1853,7 +1853,8 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Uno', DATEAD
                 "oculto=" + oculto + ", al bloquear y entrar otro: " + string.Join(" / ", sinAceptar));
         }
 
-        foreach (string estado in new[] { "en curso", "incierto", "confirmado", "sin enviar y la sesión caducada" }) ProbarBloqueoConCobro(estado);
+        foreach (string estado in new[] { "en curso", "incierto", "confirmado" }) ProbarBloqueoConCobro(estado);
+        ProbarMensajeSinSesion(id);
 
         // Ya confirmada en SQL cuando ocurre el relevo, pero sin mostrarse todavía: no se da por perdida.
         {
@@ -1888,7 +1889,7 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Uno', DATEAD
         acceso.Show();
         Bombear();
         int previos = DialogosPrevios();
-        bool alcanzado = false, bloqueada = false, caducada = estado.StartsWith("sin enviar", StringComparison.Ordinal);
+        bool alcanzado = false, bloqueada = false;
         PagoButWindow cobro = null;
         Func<PagoButWindow, string> estadoDe = v => Convert.ToString(typeof(CoordinadorEstadoCobro).GetProperty("EstadoActual").GetValue(Campo<object>(v, "_coordinador"), null));
         using (SqlConnection otroPuesto = new SqlConnection(_cs))
@@ -1918,15 +1919,6 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Uno', DATEAD
                         using (SqlCommand cmd = new SqlCommand("SELECT COUNT(*) FROM dbo.Pagos WITH (TABLOCK, HOLDLOCK);", otroPuesto, retencion)) cmd.ExecuteScalar();
                     }
                     if (estado == "incierto") Escalar("ALTER TABLE dbo.Pagos WITH NOCHECK ADD CONSTRAINT CK_PruebaIncierto CHECK (IdMiembro <> " + id + "); SELECT CAST(1 AS BIGINT);");
-                    if (caducada)
-                    {
-                        // La sesión termina sola (como al revocarla el servidor): el rechazo llega antes de que la aplicación se bloquee.
-                        alcanzado = estadoDe(cobro) == "Resumen";
-                        SesionOperador.Cerrar();
-                        Pulsar(Campo<Button>(cobro, "btnTactilConfirmar"));
-                        bloqueada = true;
-                        return;
-                    }
                     Pulsar(Campo<Button>(cobro, "btnTactilConfirmar"));
                     Func<bool> esperandoSql = () => Escalar("SELECT COUNT_BIG(*) FROM sys.dm_exec_requests WHERE blocking_session_id <> 0;") > 0;
                     string buscado = estado == "en curso" ? "EnCurso" : estado == "incierto" ? "ResultadoIncierto" : "Confirmado";
@@ -1959,18 +1951,32 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Uno', DATEAD
         string alReabrir = estadoDe(reabierto);
         reabierto.Close();
         long pagos = Escalar("SELECT COUNT_BIG(*) FROM dbo.Pagos WHERE IdMiembro = " + id + ";"), entradas = Escalar("SELECT COUNT_BIG(*) FROM dbo.Asistencias WHERE IdMiembro = " + id + ";");
-        if (caducada)
-        {
-            Comprobar("Con el cobro " + estado + ", el bloqueo no deja ningún mensaje de esa ventana ante quien entra y no hay cargo (#122)",
-                alcanzado && !cobro.IsVisible && entro == "turno.ficha" && dialogos.Length == 0 && pagos == 0 && entradas == 0 && alReabrir == "Seleccion",
-                "alcanzado=" + alcanzado + ", entró=" + entro + ", pagos=" + pagos + ", al reabrir=" + alReabrir + ", diálogos: " + string.Join(" / ", dialogos));
-            return;
-        }
-
         Comprobar("Con el cobro " + estado + ", «Bloquear» cierra la sesión y oculta todo; quien entra solo ve el aviso de que la entrada no quedó registrada, y el cobro sin resolver espera al reabrirlo (#122)",
             alcanzado && bloqueada && entro == "turno.ficha" && dialogos.Length == 1 && pagos == (estado == "confirmado" ? 1 : 0) && entradas == 0 && alReabrir == (estado == "confirmado" ? "Seleccion" : "ResultadoIncierto")
                 && avisos.Length == 1 && avisos[0].Contains("El cobro del socio " + id + (estado == "confirmado" ? " quedó confirmado" : " estaba sin confirmar")) && avisos[0].Contains("NO quedó registrada"),
             "alcanzado=" + alcanzado + ", bloqueada=" + bloqueada + ", entró=" + entro + ", pagos=" + pagos + ", entradas=" + entradas + ", al reabrir=" + alReabrir + ", diálogos: " + string.Join(" / ", dialogos));
+    }
+
+    // La sesión termina sola (como al revocarla el servidor) y la ventana de cobro rechaza la operación antes de que la aplicación se bloquee.
+    private static void ProbarMensajeSinSesion(long id)
+    {
+        List<string> mensajes = new List<string>();
+        Func<string, string, MessageBoxButton, MessageBoxImage, MessageBoxResult> anotar = (texto, titulo, botones, icono) => { mensajes.Add(titulo); return MessageBoxResult.OK; };
+        Func<Miembro_Conexion> miembros = () => new Miembro_Conexion();
+        Func<Gym_System.Data.Membresias_conexion> planes = () => new Gym_System.Data.Membresias_conexion();
+        PagoButWindow cobro = (PagoButWindow)Activator.CreateInstance(typeof(PagoButWindow), Todo, null, new object[] { id, new ControlReintentoCobro(), miembros, planes, anotar, false }, null);
+        cobro.Show();
+        Bombear();
+        Pulsar(Campo<Button>(cobro, "btnRevisarResumen"));
+        string conSesion = string.Join(", ", mensajes);
+        mensajes.Clear();
+        ElegirPlanYMedio(cobro);
+        SesionOperador.Cerrar();
+        Pulsar(Campo<Button>(cobro, "btnRevisarResumen"));
+        Entrar("admin.ficha", _claveAdmin);
+        cobro.Close();
+        Comprobar("La ventana de cobro avisa con la sesión abierta y no abre ningún mensaje si la sesión ya terminó (#122)", conSesion == "Advertencia" && mensajes.Count == 0,
+            "con sesión: " + conSesion + "; sin sesión: " + string.Join(", ", mensajes));
     }
 
     private static void ProbarOtroPuesto()
