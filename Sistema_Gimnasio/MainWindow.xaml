@@ -93,13 +93,13 @@
                     </Button>
                 </StackPanel>
 
-                <Button x:Name="minimizeButton" Grid.Column="1" Style="{DynamicResource topButton}" Click="minimizeButton_Click">
+                <Button x:Name="minimizeButton" AutomationProperties.Name="Minimizar" Grid.Column="1" Style="{DynamicResource topButton}" Click="minimizeButton_Click">
                     <Icon:PackIconMaterial Kind="WindowMinimize" Width="15" Height="15"/>
                 </Button>
-                <Button x:Name="maximizingButton" Grid.Column="2" Style="{DynamicResource topButton}" Click="maximizingButton_Click">
+                <Button x:Name="maximizingButton" AutomationProperties.Name="Maximizar o restaurar" Grid.Column="2" Style="{DynamicResource topButton}" Click="maximizingButton_Click">
                     <Icon:PackIconMaterial Kind="WindowMaximize" Width="15" Height="15"/>
                 </Button>
-                <Button x:Name="closeButton" Grid.Column="3" Style="{DynamicResource topButton}" Click="closeButton_Click_1">
+                <Button x:Name="closeButton" AutomationProperties.Name="Cerrar" Grid.Column="3" Style="{DynamicResource topButton}" Click="closeButton_Click_1">
                     <Icon:PackIconMaterial Kind="Close" Width="15" Height="15"/>
                 </Button>
             </Grid>

@@ -23,6 +23,8 @@ namespace Sistema_Gimnasio
         {
             Autorizacion.ExigirAutenticado("Abrir ventana principal");
             InitializeComponent();
+            // A 1366×768 con escala del 125 % el área de trabajo mide menos de 720: sin esto, la barra superior queda fuera.
+            Height = Math.Min(Height, SystemParameters.WorkArea.Height);
 
             _monitorInactividad = new MonitorInactividad(SesionOperador.TiempoInactividadPorDefecto);
             _monitorInactividad.InactividadDetectada += MonitorInactividad_InactividadDetectada;
@@ -304,7 +306,7 @@ namespace Sistema_Gimnasio
                 {
                     this.WindowState = WindowState.Normal;
                     this.Width = 1080;
-                    this.Height = 720;
+                    this.Height = Math.Min(720, SystemParameters.WorkArea.Height);
 
                     isMaximized = false;
                 }
