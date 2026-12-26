@@ -320,6 +320,7 @@ namespace Sistema_Gimnasio
                 txtTactilResPlan.Text = resumen.Concepto;
                 txtTactilResMonto.Text = TextoImporte(resumen.Monto, resumen.Periodos, resumen.PrecioPlan);
                 txtTactilResMedio.Text = _coordinador.MedioPagoSeleccionado ?? string.Empty;
+                txtTactilResFecha.Text = txtResumenFecha.Text;
                 txtTactilResVigencia.Text = txtResumenVigencia.Text;
 
                 bool efectivo = EsEfectivo(_coordinador.MedioPagoSeleccionado);
