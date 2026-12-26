@@ -21,16 +21,6 @@
             <Setter Property="BorderThickness" Value="0,0,0,1"/>
             <Setter Property="Padding" Value="0,10"/>
         </Style>
-        <!-- Foco de teclado visible en la ficha (los botones compartidos no lo muestran) -->
-        <Style x:Key="FichaFoco">
-            <Setter Property="Control.Template">
-                <Setter.Value>
-                    <ControlTemplate>
-                        <Rectangle Margin="-3" RadiusX="9" RadiusY="9" Stroke="{DynamicResource Ink2}" StrokeThickness="1.5"/>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
         <!-- Menú «…» de la ficha: misma superficie que los desplegables del tema -->
         <Style x:Key="FichaMenu" TargetType="ContextMenu">
             <Setter Property="OverridesDefaultStyle" Value="True"/>
@@ -87,15 +77,15 @@
                     <TextBlock x:Name="txtResumenMiembros" Style="{StaticResource MutedText}" Margin="1,2,0,0"/>
                 </StackPanel>
                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                    <TextBox x:Name="txtSearch" Style="{StaticResource SearchBox}" TextChanged="txtSearch_TextChanged"
-                             Tag="Buscar por nombre, ID o membresía" Margin="0,0,10,0"/>
-                    <Button Style="{StaticResource SecondaryAction}" Click="ActualizarEstados_Click" Margin="0,0,8,0">
+                    <TextBox x:Name="txtSearch" Style="{StaticResource SearchBox}" TextChanged="txtSearch_TextChanged" PreviewKeyDown="txtSearch_PreviewKeyDown"
+                             Tag="Buscar por nombre, ID o membresía" ToolTip="Flecha abajo: ir al primer resultado" Margin="0,0,10,0"/>
+                    <Button Style="{StaticResource SecondaryAction}" Click="ActualizarEstados_Click" Margin="0,0,8,0" AutomationProperties.Name="Actualizar estados">
                         <StackPanel Orientation="Horizontal">
                             <Icon:PackIconMaterial Kind="Refresh" Width="13" Height="13" VerticalAlignment="Center" Margin="0,0,8,0"/>
                             <TextBlock Text="Actualizar estados"/>
                         </StackPanel>
                     </Button>
-                    <Button Style="{StaticResource PrimaryAction}" Click="addButton_Click">
+                    <Button Style="{StaticResource PrimaryAction}" Click="addButton_Click" AutomationProperties.Name="Agregar miembro">
                         <StackPanel Orientation="Horizontal">
                             <Icon:PackIconMaterial Kind="Plus" Width="13" Height="13" VerticalAlignment="Center" Margin="0,0,8,0"/>
                             <TextBlock Text="Agregar miembro"/>
@@ -260,7 +250,7 @@
                     </TextBlock>
                     <Button x:Name="btnCerrarFicha" Style="{StaticResource GhostAction}" Width="30" Height="30" Padding="0"
                             HorizontalAlignment="Right" ToolTip="Cerrar ficha (Esc)" AutomationProperties.Name="Cerrar ficha"
-                            FocusVisualStyle="{StaticResource FichaFoco}" Click="CerrarFicha_Click">
+                            Click="CerrarFicha_Click">
                         <Icon:PackIconMaterial Kind="Close" Width="12" Height="12"/>
                     </Button>
                 </Grid>
@@ -292,14 +282,14 @@
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
                             <Button x:Name="btnPagoFicha" Style="{StaticResource PrimaryAction}" HorizontalAlignment="Stretch"
-                                    FocusVisualStyle="{StaticResource FichaFoco}" Click="payButton_Click">
+                                    AutomationProperties.Name="Registrar pago" Click="payButton_Click">
                                 <StackPanel Orientation="Horizontal">
                                     <Icon:PackIconMaterial Kind="Cash" Width="14" Height="14" VerticalAlignment="Center" Margin="0,0,8,0"/>
                                     <TextBlock Text="Registrar pago"/>
                                 </StackPanel>
                             </Button>
                             <Button x:Name="btnEditarFicha" Grid.Column="1" Style="{StaticResource SecondaryAction}" Margin="8,0,0,0"
-                                    FocusVisualStyle="{StaticResource FichaFoco}" Click="editButton_Click">
+                                    AutomationProperties.Name="Editar" Click="editButton_Click">
                                 <StackPanel Orientation="Horizontal">
                                     <Icon:PackIconMaterial Kind="PencilOutline" Width="14" Height="14" VerticalAlignment="Center" Margin="0,0,8,0"/>
                                     <TextBlock Text="Editar"/>
@@ -307,7 +297,7 @@
                             </Button>
                             <Button x:Name="btnMasFicha" Grid.Column="2" Style="{StaticResource SecondaryAction}" Width="38" Padding="0" Margin="8,0,0,0"
                                     ToolTip="Más opciones" AutomationProperties.Name="Más opciones"
-                                    FocusVisualStyle="{StaticResource FichaFoco}" Click="btnMasFicha_Click">
+                                    Click="btnMasFicha_Click">
                                 <Button.ContextMenu>
                                     <ContextMenu x:Name="menuFicha" Style="{StaticResource FichaMenu}">
                                         <MenuItem x:Name="receiptButton" Style="{StaticResource FichaMenuItem}" Click="receiptButton_Click"
@@ -391,7 +381,7 @@
                                         <TextBlock Text="Huella" Foreground="{DynamicResource Muted}" VerticalAlignment="Center"/>
                                         <!-- Registra o reemplaza la huella de un socio que ya existe (#81) -->
                                         <Button x:Name="btnHuellaFicha" DockPanel.Dock="Right" Style="{StaticResource SecondaryAction}" Height="28" Padding="10,0"
-                                                Margin="10,0,0,0" FontSize="12" FocusVisualStyle="{StaticResource FichaFoco}" Click="btnHuellaFicha_Click"/>
+                                                Margin="10,0,0,0" FontSize="12" Click="btnHuellaFicha_Click"/>
                                         <TextBlock x:Name="FichaHuella" Text="{Binding HuellaTexto}" Style="{StaticResource FichaValor}"
                                                    Foreground="{DynamicResource Ok}" FontWeight="SemiBold"/>
                                     </DockPanel>
@@ -400,8 +390,8 @@
                         </Border>
 
                         <Button x:Name="btnEliminarFicha" Style="{StaticResource GhostAction}" HorizontalAlignment="Stretch" Margin="0,12,0,0"
-                                Foreground="{DynamicResource Bad}" FocusVisualStyle="{StaticResource FichaFoco}"
-                                Click="trashButton_Click" Loaded="trashButton_Loaded">
+                                Foreground="{DynamicResource Bad}"
+                                AutomationProperties.Name="Eliminar miembro" Click="trashButton_Click" Loaded="trashButton_Loaded">
                             <StackPanel Orientation="Horizontal">
                                 <Icon:PackIconMaterial Kind="TrashCanOutline" Width="14" Height="14" VerticalAlignment="Center" Margin="0,0,8,0"/>
                                 <TextBlock Text="Eliminar miembro"/>
