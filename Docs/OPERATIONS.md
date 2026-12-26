@@ -578,6 +578,8 @@ La decisión de acceso se toma siempre con los datos vigentes de SQL Server ([AS
 1. Usar el bloque **«Entrada manual (sin lector)»** de la vista de acceso: ID de socio y motivo (p. ej. «lector sin respuesta»).
 2. El sistema aplica la misma regla que con la huella, registra la asistencia con origen `MANUAL` a nombre del operador y deja la auditoría `ASISTENCIA_MANUAL` en la misma transacción. Un intento no admitido también queda auditado como `DENEGADO`.
 
+Para un socio que no usa huella (no por una falla del lector), siga el procedimiento propuesto en [DATOS_BIOMETRICOS.md](DATOS_BIOMETRICOS.md#sin-huella), pendiente de aprobación. Ese documento explica también qué se guarda de cada huella, cómo quitarla y qué queda en los respaldos.
+
 ### 6.3. SQL Server caído: registro en papel
 
 1. **Avisar al responsable** del gimnasio y a soporte. Anotar la hora de inicio de la caída.
