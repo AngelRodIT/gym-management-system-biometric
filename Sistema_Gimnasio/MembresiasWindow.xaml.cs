@@ -76,6 +76,7 @@ namespace Sistema_Gimnasio.Views
             try
             {
                 Autorizacion.Exigir(PermisoOperacion.RetirarPlan, "Retirar plan de membresía");
+                long sesion = SesionOperador.Generacion;
 
                 Membresias_conexion conexion = new Membresias_conexion();
                 int sociosVigentes = conexion.ContarSociosVigentesPorMembresia(idMembresia);
@@ -90,6 +91,22 @@ namespace Sistema_Gimnasio.Views
 
                 if (result == MessageBoxResult.Yes)
                 {
+                    // La pregunta puede seguir abierta tras un relevo: solo vale en la sesión en que se hizo (#122).
+                    if (!SesionOperador.EstaAutenticado || SesionOperador.Generacion != sesion)
+                    {
+                        if (SesionOperador.EstaAutenticado)
+                        {
+                            System.Windows.MessageBox.Show(
+                                "No se retiró el plan: la sesión cambió antes de confirmar. Vuelve a intentarlo desde Membresías.",
+                                "Retirar plan",
+                                MessageBoxButton.OK,
+                                MessageBoxImage.Warning
+                            );
+                        }
+
+                        return;
+                    }
+
                     bool retirado = conexion.RetirarMembresia(idMembresia);
 
                     if (retirado)

@@ -1555,15 +1555,17 @@ namespace Gym_System.Core
         /// Lanza <see cref="AutorizacionException"/> si no hay sesión con permiso; cualquier fallo de datos devuelve DatosNoDisponibles.
         /// Con <paramref name="lecturaVigente"/>, se consulta justo antes de confirmar: si devuelve false no se registra nada (ni la entrada
         /// ni el rechazo) y la decisión es NoIdentificado.
+        /// Una lectura del lector queda a nombre de la sesión abierta en ese momento. <paramref name="sesionEsperada"/> es para la entrada que
+        /// pide un operador tras cobrar: con otra sesión o ninguna se rechaza sin escribir nada (#122).
         /// </summary>
-        public ResultadoAcceso RegistrarPorHuella(long idMiembro, Func<bool> lecturaVigente = null)
+        public ResultadoAcceso RegistrarPorHuella(long idMiembro, Func<bool> lecturaVigente = null, long? sesionEsperada = null)
         {
             ValidarIdMiembro(idMiembro);
 
             OperadorAutenticado operador;
             long generacionSesion;
             ResultadoAcceso noDisponible;
-            if (!TryExigir(PermisoOperacion.OperarAcceso, "Registrar acceso por huella", idMiembro, OrigenAsistencia.Huella, out operador, out generacionSesion, out noDisponible, false))
+            if (!TryExigir(PermisoOperacion.OperarAcceso, "Registrar acceso por huella", idMiembro, OrigenAsistencia.Huella, out operador, out generacionSesion, out noDisponible, sesionEsperada, false))
             {
                 return noDisponible;
             }
@@ -1585,15 +1587,16 @@ namespace Gym_System.Core
         /// <summary>
         /// Flujo manual sin lector: requiere operador autenticado con permiso <see cref="PermisoOperacion.RegistrarAsistenciaManual"/>
         /// y motivo; usa la misma decisión que la huella y queda auditado en la misma transacción (también si no se admite).
+        /// Con <paramref name="sesionEsperada"/> solo la registra la sesión que la pidió (#122).
         /// </summary>
-        public ResultadoAcceso RegistrarManual(long idMiembro, string motivo)
+        public ResultadoAcceso RegistrarManual(long idMiembro, string motivo, long? sesionEsperada = null)
         {
             ValidarIdMiembro(idMiembro);
 
             OperadorAutenticado operador;
             long generacionSesion;
             ResultadoAcceso noDisponible;
-            if (!TryExigir(PermisoOperacion.RegistrarAsistenciaManual, "Registrar entrada manual", idMiembro, OrigenAsistencia.Manual, out operador, out generacionSesion, out noDisponible))
+            if (!TryExigir(PermisoOperacion.RegistrarAsistenciaManual, "Registrar entrada manual", idMiembro, OrigenAsistencia.Manual, out operador, out generacionSesion, out noDisponible, sesionEsperada))
             {
                 return noDisponible;
             }
@@ -1625,6 +1628,7 @@ namespace Gym_System.Core
         /// Los extremos de la caída se convierten a UTC con la ocurrencia indicada (por defecto la interpretación más amplia:
         /// primera vez para el inicio, segunda para el fin) y TODAS las comparaciones se hacen en UTC: una caída de la primera
         /// 01:50 a la segunda 01:10 del atraso del reloj es válida aunque 01:10 sea «anterior» en hora local.
+        /// Con <paramref name="sesionEsperada"/> solo la carga la sesión que la pidió (#122).
         /// </summary>
         public ResultadoAcceso RegistrarCargaContingencia(
             long idMiembro,
@@ -1634,14 +1638,15 @@ namespace Gym_System.Core
             string motivo,
             DesambiguacionHora desambiguacion = DesambiguacionHora.NoIndicada,
             DesambiguacionHora desambiguacionInicio = DesambiguacionHora.PrimeraOcurrencia,
-            DesambiguacionHora desambiguacionFin = DesambiguacionHora.SegundaOcurrencia)
+            DesambiguacionHora desambiguacionFin = DesambiguacionHora.SegundaOcurrencia,
+            long? sesionEsperada = null)
         {
             ValidarIdMiembro(idMiembro);
 
             OperadorAutenticado operador;
             long generacionSesion;
             ResultadoAcceso noDisponible;
-            if (!TryExigir(PermisoOperacion.CargarAsistenciaContingencia, "Cargar hoja de contingencia de asistencia", idMiembro, OrigenAsistencia.Contingencia, out operador, out generacionSesion, out noDisponible))
+            if (!TryExigir(PermisoOperacion.CargarAsistenciaContingencia, "Cargar hoja de contingencia de asistencia", idMiembro, OrigenAsistencia.Contingencia, out operador, out generacionSesion, out noDisponible, sesionEsperada))
             {
                 return noDisponible;
             }
@@ -1780,6 +1785,7 @@ namespace Gym_System.Core
             out OperadorAutenticado operador,
             out long generacionSesion,
             out ResultadoAcceso noDisponible,
+            long? sesionEsperada,
             bool renovarSesion = true)
         {
             operador = null;
@@ -1789,9 +1795,9 @@ namespace Gym_System.Core
             {
                 // La lectura del lector es automática: valida sesión y permiso sin contar como actividad del operador.
                 operador = renovarSesion
-                    ? Autorizacion.Exigir(permiso, contexto)
-                    : Autorizacion.ValidarSinRenovar(permiso, contexto);
-                generacionSesion = SesionOperador.ObtenerGeneracionSiCoincide(operador);
+                    ? Autorizacion.Exigir(permiso, contexto, sesionEsperada)
+                    : Autorizacion.ValidarSinRenovar(permiso, contexto, sesionEsperada);
+                generacionSesion = sesionEsperada ?? SesionOperador.ObtenerGeneracionSiCoincide(operador);
                 if (generacionSesion <= 0)
                 {
                     Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, permiso);

@@ -146,7 +146,26 @@ namespace Sistema_Gimnasio
 
         internal static void RegistrarAvisoTrasLogin(string aviso)
         {
-            _avisoPendienteTrasLogin = aviso;
+            // Puede haber más de una entrada perdida en el mismo relevo: ninguna sustituye a otra (#122).
+            _avisoPendienteTrasLogin = _avisoPendienteTrasLogin == null ? aviso : _avisoPendienteTrasLogin + "\n\n" + aviso;
+
+            // Si el resultado llega cuando ya se inició sesión, no habrá otro inicio de sesión que lo muestre.
+            MainWindow principal = Application.Current != null ? Application.Current.MainWindow as MainWindow : null;
+            if (principal != null && !principal._bloqueoEnCurso && SesionOperador.EstaAutenticado)
+            {
+                MostrarAvisosPendientes();
+            }
+        }
+
+        private static void MostrarAvisosPendientes()
+        {
+            // Mientras uno está abierto puede llegar otro.
+            while (_avisoPendienteTrasLogin != null)
+            {
+                string aviso = _avisoPendienteTrasLogin;
+                _avisoPendienteTrasLogin = null;
+                MessageBox.Show(aviso, "Entrada por revisar", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
         }
 
         private void BloquearPorInactividadOCambio(bool porInactividad, string mensajeBloqueo)
@@ -209,12 +228,7 @@ namespace Sistema_Gimnasio
                     this.Activate();
                     _monitorInactividad.ReanudarTrasDesbloqueo();
 
-                    string aviso = _avisoPendienteTrasLogin;
-                    _avisoPendienteTrasLogin = null;
-                    if (!string.IsNullOrEmpty(aviso))
-                    {
-                        MessageBox.Show(aviso, "Entrada pendiente de registrar", MessageBoxButton.OK, MessageBoxImage.Warning);
-                    }
+                    MostrarAvisosPendientes();
                 }
                 else if (Application.Current != null)
                 {
@@ -229,11 +243,11 @@ namespace Sistema_Gimnasio
 
         private void CerrarVentanasSecundariasAbiertas()
         {
-            CerrarVentanaAccesoSiAbierta();
             RegistroFormulariosAbiertos.CerrarTodos();
 
             if (Application.Current == null)
             {
+                CerrarVentanaAccesoSiAbierta();
                 return;
             }
 
@@ -241,10 +255,13 @@ namespace Sistema_Gimnasio
             // además de los diálogos WinForms cerrados arriba (FormAgregar, FormEditar), para impedir que permanezcan visibles tras el bloqueo.
             Window[] ventanas = new Window[Application.Current.Windows.Count];
             Application.Current.Windows.CopyTo(ventanas, 0);
-            for (int i = 0; i < ventanas.Length; i++)
+            // De la última abierta a la primera, y ninguna antes que las suyas: si se cierra la pantalla de acceso con un cobro abierto, Windows
+            // lo destruye sin que su ShowDialog vuelva, y nadie avisaría de que la entrada tras ese cobro no quedó registrada (#122).
+            // Un cobro en curso no se deja cerrar con la sesión abierta; se cierra, con su dueña, en la segunda pasada (MostrarLoginDesbloqueo).
+            for (int i = ventanas.Length - 1; i >= 0; i--)
             {
                 Window w = ventanas[i];
-                if (w != null && !ReferenceEquals(w, this))
+                if (w != null && !ReferenceEquals(w, this) && w.OwnedWindows.Count == 0)
                 {
                     try
                     {

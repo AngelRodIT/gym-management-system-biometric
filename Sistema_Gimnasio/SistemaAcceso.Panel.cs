@@ -418,6 +418,9 @@ namespace Sistema_Gimnasio
         /// </summary>
         private void AbrirCobro(long idMiembro, bool dejarPasar, string origen)
         {
+            // La entrada es de quien pidió cobrar y dejar pasar. Un aviso del cobro puede seguir abierto tras un relevo, y entonces
+            // ShowDialog no vuelve hasta que lo responde quien entró (#122).
+            long sesion = SesionOperador.Generacion;
             PagoButWindow ventana;
             try
             {
@@ -443,41 +446,50 @@ namespace Sistema_Gimnasio
 
             if (dejarPasar && ventana.CobroConfirmado)
             {
-                if (SesionOperador.EstaAutenticado)
+                if (EsSesionActual(sesion))
                 {
-                    RegistrarEntradaTrasCobro(idMiembro, origen);
+                    RegistrarEntradaTrasCobro(idMiembro, origen, sesion);
                 }
                 else
                 {
-                    MostrarEntradaNoRegistradaTrasCobro();
+                    MostrarEntradaNoRegistradaTrasCobro(idMiembro);
                 }
 
                 return;
+            }
+
+            if (dejarPasar && ventana.CobroEnCurso && !EsSesionActual(sesion))
+            {
+                // El bloqueo cerró el cobro a medias: puede confirmarse después, pero ya nadie registrará la entrada.
+                MainWindow.RegistrarAvisoTrasLogin(
+                    "La sesión terminó mientras se cobraba al socio " + idMiembro + " y su entrada NO quedó registrada. " +
+                    "Comprueba en su ficha si el cobro se hizo antes de registrar la entrada.");
             }
 
             RefrescarActividad();
         }
 
         // El cobro quedó confirmado pero la sesión se cerró antes de registrar la entrada: no se afirma que pasó.
-        private void MostrarEntradaNoRegistradaTrasCobro()
+        private void MostrarEntradaNoRegistradaTrasCobro(long idMiembro)
         {
-            // Esta ventana suele cerrarla ya el bloqueo de sesión: el aviso se repite tras volver a iniciar sesión.
-            MainWindow.RegistrarAvisoTrasLogin(
-                "Un cobro quedó confirmado, pero la sesión terminó antes de registrar la entrada del socio. " +
-                "Registra su entrada con la huella o con la entrada manual.");
-
             _socioTarjeta = null;
             _origenTarjeta = null;
             PintarCabeceraLectura("Entrada no registrada", "!", "WarnBg", "Warn");
             txtDecision.Text = "Cobro confirmado";
             txtDecision.SetResourceReference(TextBlock.ForegroundProperty, "Warn");
             txtMotivoDecision.Text = "El cobro quedó registrado, pero la sesión del operador se cerró y la entrada NO se registró.";
-            txtAccionDecision.Text = "Inicia sesión de nuevo y registra la entrada con su huella o la entrada manual.";
+            txtAccionDecision.Text = "Registra la entrada con su huella o la entrada manual.";
             OcultarAccionesTarjeta();
+
+            // Esta ventana suele cerrarla ya el bloqueo de sesión: el aviso se repite tras volver a iniciar sesión.
+            MainWindow.RegistrarAvisoTrasLogin(
+                "El cobro del socio " + idMiembro + " quedó confirmado, pero la sesión terminó antes de registrar su entrada, que NO quedó registrada. " +
+                "Registra su entrada con la huella o con la entrada manual.");
         }
 
-        private void RegistrarEntradaTrasCobro(long idMiembro, string origen)
+        private void RegistrarEntradaTrasCobro(long idMiembro, string origen, long sesion)
         {
+            string entrada = "El cobro del socio " + idMiembro + " quedó confirmado, pero su entrada";
             // La solicitud se registra aquí para vincular «Pagó y pasó» a ella (EjecutarAcceso crearía otra sin que la conozcamos).
             long solicitud = _coordinadorSolicitudes.Iniciar();
             _solicitudTrasCobro = solicitud;
@@ -487,12 +499,12 @@ namespace Sistema_Gimnasio
             if (origen == OrigenAsistencia.Huella)
             {
                 // Mismo flujo que una lectura de huella: evalúa con datos vigentes de SQL y registra si procede.
-                EjecutarAccesoConSolicitud(solicitud, () => ObtenerServicioAsistencia().RegistrarPorHuella(idMiembro), idMiembro, OrigenAsistencia.Huella, null);
+                EjecutarAccesoConSolicitud(solicitud, () => ObtenerServicioAsistencia().RegistrarPorHuella(idMiembro, null, sesion), idMiembro, OrigenAsistencia.Huella, null, sesion, entrada);
             }
             else
             {
                 string motivo = MotivoEntradaTrasCobro;
-                EjecutarAccesoConSolicitud(solicitud, () => ObtenerServicioAsistencia().RegistrarManual(idMiembro, motivo), idMiembro, OrigenAsistencia.Manual, null);
+                EjecutarAccesoConSolicitud(solicitud, () => ObtenerServicioAsistencia().RegistrarManual(idMiembro, motivo, sesion), idMiembro, OrigenAsistencia.Manual, null, sesion, entrada);
             }
         }
 
