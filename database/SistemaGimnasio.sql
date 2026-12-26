@@ -722,6 +722,11 @@ CREATE TABLE dbo.SesionesOperador
 );
 GO
 
+-- Cerrar las sesiones de un operador sin recorrer ni bloquear las de los demás (migración 015)
+CREATE NONCLUSTERED INDEX IX_SesionesOperador_OperadorId
+    ON dbo.SesionesOperador (OperadorId) INCLUDE (CerradaUtc);
+GO
+
 /*==========================================================
   TABLA: ConfiguracionGimnasio (la fija el DBA; la app solo lee)
   - ZonaHorariaGimnasio: con ella el servidor deriva la hora local

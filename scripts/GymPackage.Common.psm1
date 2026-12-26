@@ -2483,6 +2483,8 @@ SELECT DB_NAME() AS baseDatos,
        CASE WHEN OBJECT_ID(N'dbo.usp_Configuracion_FijarMesesLimpieza', N'P') IS NOT NULL AND OBJECT_ID(N'dbo.usp_Limpieza_Respaldar', N'P') IS NOT NULL THEN 1 ELSE 0 END AS migracion013,
        CASE WHEN COL_LENGTH(N'dbo.Pagos', N'Periodos') IS NOT NULL
              AND (SELECT COUNT(*) FROM sys.check_constraints WHERE parent_object_id = OBJECT_ID(N'dbo.Pagos', N'U') AND name IN (N'CK_Pagos_Periodos_Rango', N'CK_Pagos_Periodos_Coherente') AND is_disabled = 0 AND is_not_trusted = 0) = 2 THEN 1 ELSE 0 END AS migracion014,
+       CASE WHEN EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'dbo.SesionesOperador', N'U') AND name = N'IX_SesionesOperador_OperadorId') THEN 1 ELSE 0 END AS migracion015,
+       CASE WHEN OBJECT_ID(N'dbo.SesionesOperador', N'U') IS NOT NULL THEN 1 ELSE 0 END AS sesionesVisible,
        CASE WHEN EXISTS (SELECT 1 FROM sys.triggers WHERE name = N'TR_Miembros_VersionHuellas' AND parent_id = OBJECT_ID(N'dbo.Miembros') AND is_disabled = 0) THEN 1 ELSE 0 END AS triggerHuellas,
        CASE WHEN DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime') IS NOT NULL THEN 1 ELSE 0 END AS rolRuntime,
        CAST(IS_SRVROLEMEMBER(N'sysadmin') AS INT) AS esSysadmin,
@@ -2505,7 +2507,12 @@ SELECT DB_NAME() AS baseDatos,
             if ([int]$schema.migracion011 -eq 1) { $migrations += "011" }
             if ([int]$schema.migracion013 -eq 1) { $migrations += "013" }
             if ([int]$schema.migracion014 -eq 1) { $migrations += "014" }
-            Add-Diag "Migraciones detectadas" $(if ($migrations.Count -eq 9) { "OK" } else { "ERROR" }) ("Presentes: " + $(if ($migrations.Count -gt 0) { $migrations -join ", " } else { "ninguna" }))
+            # La 015 es opcional: no decide si la base se acepta. La cuenta de la aplicación no ve los índices de esa tabla.
+            $opcional015 = if ([int]$schema.migracion015 -eq 1) { "presente" } elseif ([int]$schema.sesionesVisible -eq 1) { "falta" } else { "no comprobable (la cuenta no ve dbo.SesionesOperador o la tabla no existe)" }
+            Add-Diag "Migraciones detectadas" $(if ($migrations.Count -eq 9) { "OK" } else { "ERROR" }) ("Presentes: " + $(if ($migrations.Count -gt 0) { $migrations -join ", " } else { "ninguna" }) + ". Opcional 015: $opcional015")
+            if ($opcional015 -eq "falta") {
+                Add-Diag "Índice de sesiones por operador (015, opcional)" "AVISO" "Todo funciona sin él, pero dos cambios de contraseña o bajas de cuenta a la vez pueden fallar y hay que repetir uno. Aplique database/migrations/015_indice_sesiones_operador.sql"
+            }
             # Con el trigger ausente o deshabilitado la versión no cambia y los demás puestos seguirían aceptando huellas retiradas.
             if ([int]$schema.migracion011 -eq 1) {
                 Add-Diag "Aviso de cambios de huella entre puestos" $(if ([int]$schema.triggerHuellas -eq 1) { "OK" } else { "ERROR" }) $(if ([int]$schema.triggerHuellas -eq 1) { "Trigger TR_Miembros_VersionHuellas activo" } else { "El trigger TR_Miembros_VersionHuellas falta o está deshabilitado: otros puestos seguirían aceptando huellas retiradas. Reaplique database/migrations/011_version_huellas.sql y reinicie la aplicación en todos los puestos." })
