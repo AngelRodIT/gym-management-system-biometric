@@ -15,13 +15,14 @@
  dejar otros procedimientos en la versión de la 006, y son las migraciones quienes los reponen (Docs/TROUBLESHOOTING.md, 1.4).
 
  QUÉ HACE:
- - Crea los que faltan con su definición vigente y repone los que reconoce como versiones anteriores. Cualquier otra
-   definición se conserva: no degrada una más nueva. Usa el script del mismo paquete que la aplicación instalada.
+ - Crea los que faltan con su definición vigente. Uno que ya existe solo lo sustituye si su texto completo es exactamente
+   el de la versión anterior de una migración. Cualquier otro (una corrección posterior, un cambio propio) no se toca y se dice.
+   Usa el script del mismo paquete que la aplicación instalada.
  - Vuelve a aplicar sus permisos si existe el rol rl_GymAppRuntime.
  - No lee ni modifica filas. Es idempotente y atómico.
 
- MANTENIMIENTO: las definiciones son copia literal de la última migración que crea cada procedimiento.
- scripts/test-migraciones.ps1 falla si se separan.
+ MANTENIMIENTO: las definiciones son copia literal de la última migración que crea cada procedimiento, y la huella
+ (SHA-256) es la de su versión anterior. scripts/test-migraciones.ps1 falla si alguna deja de coincidir.
 ================================================================================
 */
 
@@ -49,14 +50,12 @@ BEGIN
     RETURN;
 END;
 
-BEGIN TRY
-    BEGIN TRANSACTION;
+-- HuellaAnterior: SHA-256 del texto que guarda SQL Server, sin retornos de carro (dependen de cómo se descargó el script).
+DECLARE @Procedimientos TABLE (Orden INT PRIMARY KEY, Nombre SYSNAME NOT NULL, HuellaAnterior VARBINARY(32) NOT NULL, Definicion NVARCHAR(MAX) NOT NULL);
 
-    -- 1. Definición vigente: migración 010. La de la 008 lee la hora antes de los bloqueos.
-    IF OBJECT_ID(N'dbo.usp_SesionOperador_ValidarEnTransaccion', N'P') IS NULL
-        OR CHARINDEX(N'DECLARE @Ahora DATETIME2(3) = SYSUTCDATETIME();', OBJECT_DEFINITION(OBJECT_ID(N'dbo.usp_SesionOperador_ValidarEnTransaccion', N'P'))) > 0
-    BEGIN
-        EXEC sp_executesql N'CREATE OR ALTER PROCEDURE dbo.usp_SesionOperador_ValidarEnTransaccion
+-- Vigente: migración 010. Anterior: 008, que lee la hora antes de los bloqueos.
+INSERT INTO @Procedimientos VALUES (1, N'usp_SesionOperador_ValidarEnTransaccion', 0xBA5B291D50EFEE513AF31E0F0D4A3AB6F99ADBF0A15DF3BDC92117EAFC1367B4,
+N'CREATE OR ALTER PROCEDURE dbo.usp_SesionOperador_ValidarEnTransaccion
     @TokenSesion VARBINARY(32),
     @ExigirAdmin BIT,
     @PermitirCambioClavePendiente BIT,
@@ -139,17 +138,11 @@ BEGIN
     SET @Usuario = @OpUsuario;
     SET @Rol = @OpRol;
     SET @ClaveHash = @OpHash;
-END';
-        PRINT N'Repuesto: dbo.usp_SesionOperador_ValidarEnTransaccion.';
-    END
-    ELSE
-        PRINT N'Sin cambios: dbo.usp_SesionOperador_ValidarEnTransaccion ya existe.';
+END');
 
-    -- 2. Definición vigente: migración 008. La de la 006 revela en la auditoría si la cuenta existe.
-    IF OBJECT_ID(N'dbo.usp_SesionOperador_Abrir', N'P') IS NULL
-        OR CHARINDEX(N'(cuenta inexistente o inactiva)', OBJECT_DEFINITION(OBJECT_ID(N'dbo.usp_SesionOperador_Abrir', N'P'))) > 0
-    BEGIN
-        EXEC sp_executesql N'CREATE OR ALTER PROCEDURE dbo.usp_SesionOperador_Abrir
+-- Vigente: migración 008. Anterior: 006, que revela en la auditoría si la cuenta existe.
+INSERT INTO @Procedimientos VALUES (2, N'usp_SesionOperador_Abrir', 0xD188F474CE575C3AF369CBF62F60F981BC76DBB1ECBA950DCC0A373EC7249F96,
+N'CREATE OR ALTER PROCEDURE dbo.usp_SesionOperador_Abrir
     @Usuario NVARCHAR(50),
     @ClaveHash NVARCHAR(256),
     @TokenSesion VARBINARY(32) OUTPUT,
@@ -294,17 +287,11 @@ BEGIN
     SET @Rol = @RolActual;
     SET @NombreCompleto = @Nombre;
     SET @RequiereCambioClave = @ReqCambio;
-END';
-        PRINT N'Repuesto: dbo.usp_SesionOperador_Abrir.';
-    END
-    ELSE
-        PRINT N'Sin cambios: dbo.usp_SesionOperador_Abrir ya existe.';
+END');
 
-    -- 3. Definición vigente: migración 008. La de la 006 valida la sesión fuera de la transacción.
-    IF OBJECT_ID(N'dbo.usp_Asistencia_RegistrarContingencia', N'P') IS NULL
-        OR CHARINDEX(N'INNER JOIN dbo.Operadores AS o ON o.id = s.OperadorId', OBJECT_DEFINITION(OBJECT_ID(N'dbo.usp_Asistencia_RegistrarContingencia', N'P'))) > 0
-    BEGIN
-        EXEC sp_executesql N'CREATE OR ALTER PROCEDURE dbo.usp_Asistencia_RegistrarContingencia
+-- Vigente: migración 008. Anterior: 006, que valida la sesión fuera de la transacción.
+INSERT INTO @Procedimientos VALUES (3, N'usp_Asistencia_RegistrarContingencia', 0xC7F85DF796C09DE30FC840BB815101F6AE478080E3C4A7A837D7F83FC1FCE9EA,
+N'CREATE OR ALTER PROCEDURE dbo.usp_Asistencia_RegistrarContingencia
     @TokenSesion VARBINARY(32),
     @IdMiembro BIGINT,
     @FechaUtc DATETIME2(3),
@@ -467,13 +454,38 @@ BEGIN
         SET @FechaHoraRegistrada = NULL;
         THROW;
     END CATCH;
-END';
-        PRINT N'Repuesto: dbo.usp_Asistencia_RegistrarContingencia.';
-    END
-    ELSE
-        PRINT N'Sin cambios: dbo.usp_Asistencia_RegistrarContingencia ya existe.';
+END');
 
-    -- 4. Permisos del rol de mínimos privilegios, si ya fue configurado (los mismos que conceden la 008 y la 010)
+DECLARE @Orden INT = 1, @Nombre SYSNAME, @HuellaAnterior VARBINARY(32), @Definicion NVARCHAR(MAX), @Id INT, @Huella VARBINARY(32), @HuellaVigente VARBINARY(32);
+
+BEGIN TRY
+    BEGIN TRANSACTION;
+
+    WHILE @Orden <= 3
+    BEGIN
+        SELECT @Nombre = Nombre, @HuellaAnterior = HuellaAnterior, @Definicion = Definicion FROM @Procedimientos WHERE Orden = @Orden;
+        SET @Id = OBJECT_ID(N'dbo.' + @Nombre);
+        SET @Huella = HASHBYTES('SHA2_256', REPLACE(OBJECT_DEFINITION(@Id), NCHAR(13), N''));
+        -- SQL Server guarda CREATE OR ALTER como CREATE con tres espacios.
+        SET @HuellaVigente = HASHBYTES('SHA2_256', REPLACE(REPLACE(@Definicion, NCHAR(13), N''), N'CREATE OR ALTER PROCEDURE', N'CREATE   PROCEDURE'));
+
+        IF @Id IS NULL OR @Huella = @HuellaAnterior
+        BEGIN
+            EXEC sp_executesql @Definicion;
+            IF @Id IS NULL
+                PRINT N'Repuesto: dbo.' + @Nombre + N' faltaba.';
+            ELSE
+                PRINT N'Repuesto: dbo.' + @Nombre + N' estaba en la versión anterior.';
+        END
+        ELSE IF @Huella = @HuellaVigente
+            PRINT N'Sin cambios: dbo.' + @Nombre + N' ya tiene la definición vigente.';
+        ELSE
+            PRINT N'AVISO: dbo.' + @Nombre + N' existe con una definición que este script no conoce. No se tocó.';
+
+        SET @Orden += 1;
+    END;
+
+    -- Permisos del rol de mínimos privilegios, si ya fue configurado (los mismos que conceden la 008 y la 010)
     IF DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime') IS NOT NULL
     BEGIN
         EXEC sp_executesql N'

@@ -554,7 +554,7 @@ El resultado queda en `estado\registro-puesto-<fechaUTC>.json` con cada comproba
 - SDK DigitalPersona en `app\` (versión y hash frente al manifiesto).
 - **Lector** `USB\VID_05BA&PID_000A`: dispositivo, estado y **driver** (proveedor, versión, fecha y firma), RTE instalado y bibliotecas nativas (`dpfpdd.dll`, `dpfj.dll`) de la bitness requerida. A partir de esos datos se calcula la **compatibilidad lector/arquitectura**.
 - Cadena `GymDbConnection` con la contraseña oculta y paridad con `BiometricApp.exe.config`.
-- Conexión SQL **con la misma cadena que usa la aplicación**, tablas base, migraciones 001..005, 010, 011, 013 y 014, presencia de `rl_GymAppRuntime` y aviso si la cuenta actual es `sysadmin`/`db_owner`.
+- Conexión SQL **con la misma cadena que usa la aplicación**, tablas base, migraciones 001..005, 010, 011, 013 y 014 (la 015 se muestra como opcional), presencia de `rl_GymAppRuntime` y aviso si la cuenta actual es `sysadmin`/`db_owner`.
 
 Códigos de salida de `Install-Gym.ps1`: `0` correcto, `1` operación fallida o cancelada (falla cerrada), `2` operación completada con errores de diagnóstico. Si obtiene `2`, revise [TROUBLESHOOTING.md](TROUBLESHOOTING.md) (sección 6) antes de operar.
 

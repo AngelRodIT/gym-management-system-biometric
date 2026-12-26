@@ -45,16 +45,20 @@ Assert-Check "El aviso se consulta en segundo plano al iniciar sesión" (
 
 # El guion de reparación lleva una copia de estos procedimientos: debe ser la de la última migración que los crea (#108).
 $reparacion = Get-Content -LiteralPath (Join-Path $RepoRoot "scripts\Reparar-ProcedimientosSesion.sql") -Raw -Encoding UTF8
+$sha256 = [System.Security.Cryptography.SHA256]::Create()
 foreach ($proc in @("usp_SesionOperador_ValidarEnTransaccion", "usp_SesionOperador_Abrir", "usp_Asistencia_RegistrarContingencia")) {
-    $patron = "(?s)CREATE OR ALTER PROCEDURE dbo\.$proc\b.*?\nEND';"
-    $origen = ""; $vigente = ""
-    foreach ($archivo in $archivos) {
-        $creadas = [regex]::Matches((Get-Content -LiteralPath (Join-Path $carpetaMigraciones $archivo) -Raw -Encoding UTF8).Replace("`r", ""), $patron)
-        if ($creadas.Count -gt 0) { $origen = $archivo; $vigente = $creadas[$creadas.Count - 1].Value }
-    }
+    $patron = "(?s)CREATE OR ALTER PROCEDURE dbo\.$proc\b.*?\nEND(?='(?!'))"
+    $creadas = @(foreach ($archivo in $archivos) {
+        $texto = (Get-Content -LiteralPath (Join-Path $carpetaMigraciones $archivo) -Raw -Encoding UTF8).Replace("`r", "")
+        foreach ($m in [regex]::Matches($texto, $patron)) { [pscustomobject]@{ Archivo = $archivo; Texto = $m.Value } }
+    })
     $copias = [regex]::Matches($reparacion.Replace("`r", ""), $patron)
-    Assert-Check "La reparación instala la definición vigente de $proc" ($vigente -ne "" -and $copias.Count -eq 1 -and $copias[0].Value -ceq $vigente) `
-        "Debe ser copia literal de la que crea $origen"
+    Assert-Check "La reparación instala la definición vigente de $proc" ($creadas.Count -ge 2 -and $copias.Count -eq 1 -and $copias[0].Value -ceq $creadas[-1].Texto) `
+        "Debe ser copia literal de la que crea $($creadas[-1].Archivo)"
+    # Texto que guarda SQL Server de la penúltima: la única que la reparación puede sustituir.
+    $guardado = $creadas[-2].Texto.Replace("''", "'").Replace("CREATE OR ALTER PROCEDURE", "CREATE   PROCEDURE")
+    $huella = "0x" + [BitConverter]::ToString($sha256.ComputeHash([System.Text.Encoding]::Unicode.GetBytes($guardado))).Replace("-", "")
+    Assert-Check "La reparación solo sustituye la versión anterior exacta de $proc" ($reparacion.Contains("N'$proc', $huella,")) "La de $($creadas[-2].Archivo): $huella"
 }
 
 if ([string]::IsNullOrWhiteSpace($SqlServerInstance)) {
@@ -142,20 +146,21 @@ public static class Prueba
     }
 
     // Migraciones que el diagnóstico del instalador da por ausentes, con su propia consulta.
-    private static Dictionary<string, bool> Diagnostico(string bd)
+    private static Dictionary<string, bool> Diagnostico(string bd, string login = null)
     {
         string consulta = Regex.Match(Leer("scripts", "GymPackage.Common.psm1"), "CommandText = @\"\\r?\\n(SELECT DB_NAME\\(\\).*?)\\r?\\n\"@", RegexOptions.Singleline).Groups[1].Value;
         var estados = new Dictionary<string, bool>();
         using (var c = new SqlConnection(Cadena(bd)))
         {
             c.Open();
+            if (login != null) using (var k = new SqlCommand("EXECUTE AS LOGIN = N'" + login + "';", c)) k.ExecuteNonQuery();
             using (var k = new SqlCommand(consulta, c))
             using (SqlDataReader lector = k.ExecuteReader())
             {
                 lector.Read();
                 for (int i = 0; i < lector.FieldCount; i++)
                     if (lector.GetName(i).StartsWith("migracion", StringComparison.Ordinal)) estados[lector.GetName(i).Substring(9)] = Convert.ToInt32(lector.GetValue(i)) == 1;
-                    else if (lector.GetName(i) == "triggerHuellas") estados["triggerHuellas"] = Convert.ToInt32(lector.GetValue(i)) == 1;
+                    else if (lector.GetName(i) == "triggerHuellas" || lector.GetName(i) == "sesionesVisible") estados[lector.GetName(i)] = Convert.ToInt32(lector.GetValue(i)) == 1;
             }
         }
         return estados;
@@ -164,9 +169,9 @@ public static class Prueba
     // El diagnóstico solo mira el trigger de la 011 si existe su tabla, y no da por aplicada la 014 sin sus restricciones activas.
     private static bool MismoCriterio(Dictionary<string, bool> diagnostico, ResultadoMigraciones r, out string distintas)
     {
-        distintas = string.Join(",", diagnostico.Where(d => d.Key == "triggerHuellas"
+        distintas = string.Join(",", diagnostico.Where(d => d.Key != "sesionesVisible" && (d.Key == "triggerHuellas"
             ? diagnostico["011"] && d.Value == r.Incompletas.Contains("011")
-            : d.Value == (r.Faltan.Contains(d.Key) || (d.Key == "014" && r.Incompletas.Contains("014")))).Select(d => d.Key));
+            : d.Value == (r.Faltan.Contains(d.Key) || (d.Key == "014" && r.Incompletas.Contains("014"))))).Select(d => d.Key));
         return diagnostico.Count >= 10 && diagnostico.ContainsKey("triggerHuellas") && distintas == "";
     }
 
@@ -262,6 +267,19 @@ INSERT INTO dbo.AuditoriaOperaciones (operadorId, operadorUsuario, operadorRol, 
     private static SqlException Error(Action accion)
     {
         try { accion(); return null; } catch (SqlException ex) { return ex; }
+    }
+
+    private static string Mensajes(string bd, string sql)
+    {
+        var mensajes = new List<string>();
+        using (var c = new SqlConnection(Cadena(bd)))
+        {
+            c.InfoMessage += (s, e) => mensajes.Add(e.Message);
+            c.Open();
+            foreach (string lote in Regex.Split(sql, @"(?im)^\s*GO\s*$").Where(l => l.Trim().Length > 0))
+                using (var k = new SqlCommand(lote, c)) k.ExecuteNonQuery();
+        }
+        return string.Join(" ", mensajes);
     }
 
     private static string Texto(SqlException ex) { return ex == null ? "sin error" : ex.Number + " " + ex.Message; }
@@ -540,11 +558,48 @@ INSERT INTO dbo.AuditoriaOperaciones (operadorId, operadorUsuario, operadorRol, 
                 sinProc.RequiereReparacion && sinProc.Detalle.Contains("Reparar-ProcedimientosSesion.sql") && distintas == "" && !Resultado(referencia, app).HayAviso, Resumen(sinProc) + "; distintas=[" + distintas + "]");
         }
 
-        string masNueva = Regex.Replace(esperadas["usp_SesionOperador_Abrir"].Substring(1), @"^\s*CREATE\s+(OR\s+ALTER\s+)?PROCEDURE", "CREATE OR ALTER PROCEDURE") + "\n-- versión posterior de prueba";
-        Lotes(referencia, masNueva);
-        string antesDeReparar = Definiciones(referencia)["usp_SesionOperador_Abrir"];
-        Lotes(referencia, reparar);
-        Comprobar("La reparación conserva una definición más nueva", antesDeReparar.Contains("versión posterior") && Definiciones(referencia)["usp_SesionOperador_Abrir"] == antesDeReparar);
+        // Una corrección posterior que conserva todo el texto de una versión, anterior o vigente: no se toca. La versión anterior exacta, sí.
+        foreach (string proc in new[] { "usp_SesionOperador_ValidarEnTransaccion", "usp_SesionOperador_Abrir", "usp_Asistencia_RegistrarContingencia" })
+        {
+            string anterior = Regex.Matches(Leer("database", "migrations", archivos.Single(x => x.StartsWith(proc == "usp_SesionOperador_ValidarEnTransaccion" ? "008_" : "006_", StringComparison.Ordinal))),
+                @"CREATE OR ALTER PROCEDURE dbo\." + proc + @"\b.*?\nEND(?='(?!'))", RegexOptions.Singleline)[0].Value.Replace("''", "'");
+            string vigente = Regex.Replace(esperadas[proc].Substring(1), @"^CREATE\s+PROCEDURE", "CREATE OR ALTER PROCEDURE");
+            var conservadas = new List<string>();
+            foreach (string corregida in new[] { anterior, vigente }.Select(x => Regex.Replace(x, @"\bSET NOCOUNT ON;", "SET NOCOUNT ON; SET LOCK_TIMEOUT 5000;")))
+            {
+                Lotes(referencia, corregida);
+                string antes = Definiciones(referencia)[proc], mensajes = Mensajes(referencia, reparar);
+                conservadas.Add((antes.Contains("LOCK_TIMEOUT") && Definiciones(referencia)[proc] == antes && mensajes.Contains("AVISO: dbo." + proc + " existe con una definición que este script no conoce. No se tocó.")).ToString());
+            }
+            Lotes(referencia, anterior);
+            bool eraAnterior = Definiciones(referencia)[proc] != esperadas[proc];
+            string repuesto = Mensajes(referencia, reparar), sinCambios = Mensajes(referencia, reparar);
+            Comprobar("La reparación conserva una corrección de " + proc + " y lo dice; solo sustituye la versión anterior exacta",
+                conservadas.All(x => x == "True") && eraAnterior && Definiciones(referencia)[proc] == esperadas[proc] && repuesto.Contains(proc + " estaba en la versión anterior") && sinCambios.Contains(proc + " ya tiene la definición vigente"),
+                "conservadas=[" + string.Join(",", conservadas) + "]; " + repuesto);
+        }
+
+        // Secuencia de Docs/TROUBLESHOOTING.md, 1.4: hasta tres vueltas desde la primera migración del aviso, sin parar en los errores.
+        foreach (string[] borrados in new[]
+        {
+            new[] { "usp_SesionOperador_Cerrar" },
+            new[] { "usp_SesionOperador_Cerrar", "usp_Operador_Crear", "usp_SesionOperador_VerificarVigente" },
+            new[] { "usp_SesionOperador_VerificarVigente", "usp_SesionOperador_ConsultarVigencia", "usp_Pago_ObtenerNombreOperador", "usp_SesionOperador_ValidarEnTransaccion" },
+            esperadas.Keys.Where(k => k.StartsWith("usp_", StringComparison.Ordinal)).ToArray()
+        })
+        {
+            foreach (string proc in borrados) Lotes(referencia, "DROP PROCEDURE dbo." + proc + ";");
+            ResultadoMigraciones sinVarios = Resultado(referencia, app);
+            if (sinVarios.RequiereReparacion) Lotes(referencia, reparar);
+            string desde = sinVarios.Faltan.First();
+            var vueltas = new List<string>();
+            do vueltas.Add(string.Join(",", archivos.Where(a => string.CompareOrdinal(a.Substring(0, 3), desde) >= 0).Where(a => Error(() => Lotes(referencia, Leer("database", "migrations", a))) != null).Select(a => a.Substring(0, 3))));
+            while (vueltas.Last() != "" && vueltas.Count < 3);
+            string quedan = Diferencias(esperadas, Definiciones(referencia)) + Diferencias(permisos, Permisos(referencia)) + Diferencias(filasReferencia, Filas(referencia));
+            Comprobar("Con " + (borrados.Length > 4 ? "todos los procedimientos borrados" : string.Join(" y ", borrados) + " borrado(s)") + ", la secuencia documentada los repone con sus permisos sin cambiar filas",
+                vueltas.Last() == "" && quedan == "" && !Resultado(referencia, app).HayAviso && sinVarios.RequiereReparacion == (borrados.Length == 4),
+                (sinVarios.RequiereReparacion ? "con reparación, " : "") + "desde la " + desde + ", fallos por vuelta=[" + string.Join(" | ", vueltas) + "]; distintas=[" + quedan + "]");
+        }
 
         // Un corte real durante la 008: la base aún no tiene la 010 y basta con repetir desde la 006.
         string cortada = CrearBase("cortada", Leer("scripts", "fixtures", "SistemaGimnasio_v1_inicial.sql"));
@@ -586,6 +641,12 @@ INSERT INTO dbo.SesionesOperador (OperadorId, TokenHash, ExpiraUtc, ExpiracionAb
         string conElIndice = RevocarTodas(sesiones);
         Comprobar("Sin el índice de la 015, dos cambios de clave, restablecimientos o bajas a la vez se interbloquean (1205); solo se avisa de que todo funciona",
             sinElIndice == bloqueada && Exacto(sinIndice, new[] { "015" }) && sinIndice.Detalle.Contains("015 · Operadores: todo funciona"), sinElIndice + "; " + Resumen(sinIndice));
+        // El diagnóstico del instalador la muestra sin exigirla; con la cuenta de la aplicación no se puede comprobar.
+        Lotes(referencia, "DROP INDEX IX_SesionesOperador_OperadorId ON dbo.SesionesOperador;");
+        Dictionary<string, bool> diagSin = Diagnostico(referencia), diagRol = Diagnostico(referencia, app);
+        Lotes(referencia, mig015);
+        Dictionary<string, bool> diagCon = Diagnostico(referencia);
+        Comprobar("El diagnóstico distingue si la 015 está, falta o no se puede comprobar", !diagSin["015"] && diagSin["sesionesVisible"] && diagCon["015"] && !diagRol["015"] && !diagRol["sesionesVisible"]);
         Comprobar("Con el índice (esquema inicial o migración 015, dos veces) no se esperan ni fallan, y no cambian filas",
             nuevaBase == fluida && conElIndice == fluida && Diferencias(filasSesiones, Filas(sesiones)) == "" && Exacto(Resultado(sesiones), new string[0]), "esquema inicial: " + nuevaBase + "; migración: " + conElIndice);
 

@@ -110,7 +110,7 @@ namespace Gym_System.Core
                 return "debe respaldar la base" +
                     (RequiereReparacion ? ", ejecutar scripts/Reparar-ProcedimientosSesion.sql y después aplicar " : " y aplicar ") +
                     (primera == ultima ? "la migración " + ultima : "en orden, sin detenerse, las migraciones " + primera + " a " + ultima) +
-                    " (carpeta database/migrations)" +
+                    " (carpeta database/migrations; pasos en docs/TROUBLESHOOTING.md, 1.4)" +
                     (SinAcceso.Count > 0 ? " y después scripts/Configure-SqlLeastPrivilege.sql, que devuelve los permisos" : string.Empty) +
                     ". Si se interrumpe, debe repetir desde la " + primera + " aunque este aviso ya no aparezca.";
             }
@@ -312,8 +312,8 @@ namespace Gym_System.Core
                 }
             }
 
-            // La 008 es atómica: si existe algo de lo que instala, se aplicó.
-            bool aplicada008 = Catalogo.Single(m => m.Numero == "008").Marcas.Any(x => estados[x] != EstadoMigracion.Falta);
+            // La 008 y la 010, que la exige, son atómicas: si existe algo de lo que instalan, la 008 se aplicó.
+            bool aplicada008 = Catalogo.Where(m => m.Numero == "008" || m.Numero == "010").SelectMany(m => m.Marcas).Any(x => estados[x] != EstadoMigracion.Falta);
             return new ResultadoMigraciones(Catalogo.Select(m =>
                 new KeyValuePair<Migracion, EstadoMigracion>(m, Resumir(m.Marcas.Select(x => estados[x]).ToList()))),
                 aplicada008 && marcas.Any(x => ProcedimientosReparables.Contains(x.Objeto) && estados[x] == EstadoMigracion.Falta));

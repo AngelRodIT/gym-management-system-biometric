@@ -1523,6 +1523,15 @@ SELECT FolioComprobante FROM dbo.Pagos WHERE id = SCOPE_IDENTITY();
                 ($null -ne $record) -and ([string]$record.versionPaquete -eq [string]$manifestV1.version) -and ([string]$record.arquitecturaEnsamblado -eq $archMain) -and
                 ($record.PSObject.Properties.Name -contains "lector") -and ($record.PSObject.Properties.Name -contains "compatibilidadLector") -and ([int]$record.bitsProcesoAplicacion -in @(32, 64)) -and ([int]$record.errores -eq 0)
             ) $(if ($record) { "errores=$($record.errores) avisos=$($record.avisos) bits=$($record.bitsProcesoAplicacion)" } else { "sin registro" })
+            # La 015 se muestra sin decidir si la base se acepta: una que llega a la 014 sigue siendo válida (#108).
+            $diag015 = { $d = Invoke-GymDiagnostics -AppDirectory $appDir -Manifest $manifestV1; $m = @($d.comprobaciones | Where-Object { $_.comprobacion -eq "Migraciones detectadas" })[0]
+                "$($m.estado)|$(($m.detalle -split 'Opcional ')[-1])|errores=$($d.errores)|avisos 015=$(@($d.comprobaciones | Where-Object { $_.comprobacion -match '015' -and $_.estado -eq 'AVISO' }).Count)" }
+            $con015 = & $diag015
+            Invoke-SqlNonQuery $testInstance $dbName "DROP INDEX IX_SesionesOperador_OperadorId ON dbo.SesionesOperador;"
+            $sin015 = & $diag015
+            Invoke-SqlNonQuery $testInstance $dbName "CREATE NONCLUSTERED INDEX IX_SesionesOperador_OperadorId ON dbo.SesionesOperador (OperadorId) INCLUDE (CerradaUtc);"
+            Assert-Check "El diagnóstico muestra la 015 como opcional: su falta avisa y no rechaza la base (#108)" (
+                $con015 -eq "OK|015: presente|errores=0|avisos 015=0" -and $sin015 -eq "OK|015: falta|errores=0|avisos 015=1") "con=$con015; sin=$sin015"
             $dbChecks = [int](Invoke-SqlScalar $testInstance $dbName @"
 SELECT CASE WHEN COL_LENGTH(N'dbo.Membresias', N'activa') IS NOT NULL AND OBJECT_ID(N'dbo.Operadores') IS NOT NULL AND COL_LENGTH(N'dbo.Pagos', N'ReferenciaOperacion') IS NOT NULL
  AND OBJECT_ID(N'dbo.Asistencias', N'U') IS NOT NULL AND OBJECT_ID(N'dbo.usp_Asistencia_RegistrarContingencia', N'P') IS NOT NULL AND OBJECT_ID(N'dbo.TR_Asistencias_ContingenciaSoloPorProcedimiento', N'TR') IS NOT NULL
