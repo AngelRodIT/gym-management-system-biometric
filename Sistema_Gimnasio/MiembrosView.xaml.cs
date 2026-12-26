@@ -46,7 +46,7 @@ namespace Sistema_Gimnasio.Views
             _filtroEstado = "todos";
             txtSearch.Text = texto ?? string.Empty;
             AplicarFiltros();
-            txtSearch.Focus();
+            EnfocarBusqueda();
         }
 
         /// <summary>Muestra solo los socios que vencen pronto (enlace "Ver todos" del tablero).</summary>
@@ -59,6 +59,11 @@ namespace Sistema_Gimnasio.Views
 
         /// <summary>"Registrar pago" de Inicio: deja la búsqueda lista; el cobro se abre desde la ficha del socio.</summary>
         public void PrepararCobro()
+        {
+            EnfocarBusqueda();
+        }
+
+        private void EnfocarBusqueda()
         {
             if (IsLoaded)
             {
@@ -211,6 +216,20 @@ namespace Sistema_Gimnasio.Views
             }
 
             CerrarFicha();
+            e.Handled = true;
+        }
+
+        // Flecha abajo en la búsqueda: selecciona el primer resultado y pasa a la tabla, sin recorrer antes botones y filtros.
+        private void txtSearch_PreviewKeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.Key != Key.Down || membersDataGrid.Items.Count == 0)
+            {
+                return;
+            }
+
+            object fila = membersDataGrid.Items[0];
+            membersDataGrid.SelectedItem = fila;
+            EnfocarFila(fila);
             e.Handled = true;
         }
 
@@ -799,12 +818,20 @@ namespace Sistema_Gimnasio.Views
             // El foco vuelve a la fila de la que salió la ficha, no al principio de la ventana; Enter la abre de nuevo.
             if (focoEnFicha && fila != null)
             {
-                membersDataGrid.CurrentCell = new DataGridCellInfo(fila, membersDataGrid.Columns[0]);
-                DataGridRow contenedor = membersDataGrid.ItemContainerGenerator.ContainerFromItem(fila) as DataGridRow;
-                if (contenedor == null || !contenedor.MoveFocus(new TraversalRequest(FocusNavigationDirection.First)))
-                {
-                    membersDataGrid.Focus();
-                }
+                EnfocarFila(fila);
+            }
+        }
+
+        private void EnfocarFila(object fila)
+        {
+            // La fila puede no tener contenedor todavía (tabla virtualizada o recién filtrada).
+            membersDataGrid.ScrollIntoView(fila);
+            membersDataGrid.UpdateLayout();
+            membersDataGrid.CurrentCell = new DataGridCellInfo(fila, membersDataGrid.Columns[0]);
+            DataGridRow contenedor = membersDataGrid.ItemContainerGenerator.ContainerFromItem(fila) as DataGridRow;
+            if (contenedor == null || !contenedor.MoveFocus(new TraversalRequest(FocusNavigationDirection.First)))
+            {
+                membersDataGrid.Focus();
             }
         }
 

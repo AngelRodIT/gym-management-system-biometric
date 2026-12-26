@@ -2486,7 +2486,7 @@ namespace Gym_System.Core
         /// Socios cuyo vencimiento cae entre (hoy - diasPasados) y (hoy + diasFuturos), ambos inclusivos.
         /// Solo lectura y parametrizada; la usa el tablero de inicio ("Vencen esta semana").
         /// </summary>
-        public DataTable ObtenerSociosPorVencer(DateTime hoy, int diasPasados, int diasFuturos, bool renovarSesion = true)
+        public DataTable ObtenerSociosPorVencer(DateTime hoy, int diasPasados, int diasFuturos, bool renovarSesion = true, long? sesionEsperada = null)
         {
             // Los refrescos automáticos (renovarSesion = false) validan sesión y permiso sin contar como actividad del operador.
             if (renovarSesion)
@@ -2495,7 +2495,7 @@ namespace Gym_System.Core
             }
             else
             {
-                Autorizacion.ValidarSinRenovar(PermisoOperacion.VerSocios, "Consultar socios por vencer");
+                Autorizacion.ValidarSinRenovar(PermisoOperacion.VerSocios, "Consultar socios por vencer", sesionEsperada);
             }
 
             DataTable dt = new DataTable();

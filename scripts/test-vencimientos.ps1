@@ -89,25 +89,16 @@ try {
     Write-Host "=================================================================" -ForegroundColor Cyan
 
     # ---------------------------------------------------------
-    # Sección 1: cableado de la interfaz que no se puede ejecutar sin escritorio
+    # Sección 1: configuración entregada
     # ---------------------------------------------------------
-    Write-Host "`n--- Sección 1: Cableado de Inicio y configuración ---" -ForegroundColor Yellow
+    Write-Host "`n--- Sección 1: Configuración ---" -ForegroundColor Yellow
 
-    $inicioText = Get-Content -LiteralPath (Join-Path $RepoRoot "Sistema_Gimnasio\InicioView.xaml.cs") -Raw -Encoding UTF8
     [xml]$appConfig = Get-Content -LiteralPath (Join-Path $RepoRoot "Sistema_Gimnasio\App.config") -Raw -Encoding UTF8
     $claveDias = $appConfig.configuration.appSettings.add | Where-Object { $_.key -eq "DiasVencePronto" }
 
     Assert-Check "App.config define DiasVencePronto con el valor por defecto" ($null -ne $claveDias -and $claveDias.value -eq "5") "Un solo valor para Inicio y Miembros"
-    Assert-Check "Inicio refresca la lista sin renovar la sesión y se detiene al salir de la vista" (
-        ($inicioText -match 'ObtenerSociosPorVencer\(hoy,\s*0,\s*VigenciaVista\.DiasVencePronto,\s*false\)') -and
-        ($inicioText -match 'Loaded\s*\+=[^;]*_refrescoPorVencer\.Start\(\)') -and
-        ($inicioText -match 'Unloaded\s*\+=[^;]*_refrescoPorVencer\.Stop\(\)')
-    ) "El refresco automático no cuenta como actividad del operador"
-    Assert-Check "Inicio descarta el refresco iniciado antes de mostrar una lista más reciente" (
-        ($inicioText -match 'int\s+version\s*=\s*_versionPorVencer\s*;') -and
-        ($inicioText -match 'version\s*==\s*_versionPorVencer') -and
-        ($inicioText -match '_versionPorVencer\+\+')
-    ) "Una consulta anterior al cobro no devuelve a la lista al socio que acaba de renovar"
+    # El refresco de Inicio (sin renovar la sesión, sin pisar una lista más reciente y sin borrar datos ante un fallo) se
+    # prueba sobre la aplicación compilada en test-miembros-ficha.ps1; aquí, la garantía de Core en la que se apoya.
 
     # ---------------------------------------------------------
     # Sección 2: Core y presentación compilados en fresco
@@ -189,7 +180,187 @@ namespace Gym_System.Tests
                 }
             });
 
+            Ejecutar(resultados, "Sesión: las consultas automáticas de Inicio no retrasan el bloqueo por inactividad; las del operador, sí", () =>
+            {
+                const string sinServidor = "Server=127.0.0.1,1;Database=NoDebeAbrirSql;Integrated Security=True;Connection Timeout=1;";
+                Miembro_Conexion socios = new Miembro_Conexion(sinServidor);
+                foreach (bool renovar in new[] { false, true })
+                {
+                    Pagos_conexion ingresos = new Pagos_conexion(sinServidor) { RenovarSesion = renovar };
+                    Dictionary<string, Action> consultas = new Dictionary<string, Action>
+                    {
+                        { "socios por vencer", () => socios.ObtenerSociosPorVencer(hoy, 0, 5, renovar) },
+                        { "total", () => ingresos.ObtenerTotal() },
+                        { "día", () => ingresos.ObtenerTotalDias(hoy) },
+                        { "semana", () => ingresos.ObtenerTotalSemana(hoy) },
+                        { "mes", () => ingresos.ObtenerTotalMes(hoy) },
+                        { "rango", () => ingresos.ObtenerTotalIngresosRango(hoy, hoy) },
+                        { "días de la semana", () => ingresos.ObtenerPagosSemanaActual(hoy) },
+                        { "semanas del mes", () => ingresos.ObtenerPagosPorSemanaDelMesActual(hoy) },
+                        { "esperado", () => ingresos.ObtenerTotalEsperadoPagado() },
+                        { "socios activos", () => ingresos.ObtenerReporteMembresiasActivos() },
+                        { "recientes", () => ingresos.ObtenerActividadReciente(8) }
+                    };
+                    foreach (KeyValuePair<string, Action> consulta in consultas)
+                    {
+                        DateTime inicio = new DateTime(2026, 7, 5, 12, 0, 0, DateTimeKind.Utc), ahora = inicio;
+                        OperadorAutenticado admin = new OperadorAutenticado(1, "admin.venc", "Admin Vencimientos", RolOperador.Admin, inicio, false, null);
+                        Autorizacion.ConfigurarValidadorOperador(id => new OperadorResumen(id, "admin.venc", "Admin Vencimientos", RolOperador.Admin, true, false, inicio));
+                        SesionOperador.ConfigurarRelojUtc(() => ahora);
+                        try
+                        {
+                            using (SesionOperador.UsarContextoTemporal(admin, inicio))
+                            {
+                                // Pasa la autorización (que es donde se renueva) y falla al conectar: no hay servidor.
+                                ahora = inicio.AddMinutes(6);
+                                try { consulta.Value(); throw new Exception("la consulta '" + consulta.Key + "' no llegó a SQL."); }
+                                catch (SqlException) { }
+                                ahora = inicio.AddMinutes(11);
+                                Igual(!renovar, SesionOperador.EstaInactiva(), "sesión vencida a los 11 min tras '" + consulta.Key + "' en el 6 (renovar=" + renovar + ")");
+                            }
+                        }
+                        finally
+                        {
+                            SesionOperador.RestablecerRelojPorDefecto();
+                            Autorizacion.RestablecerValidadorPorDefecto();
+                        }
+                    }
+                }
+            });
+
+            Ejecutar(resultados, "Sesión: lo que responda la revalidación pedida por A no cierra, degrada ni alarga la sesión que B abrió mientras tanto", () =>
+            {
+                DateTime inicio = new DateTime(2026, 7, 5, 12, 0, 0, DateTimeKind.Utc), ahora = inicio;
+                Func<bool, bool> relevarA = respuesta => { SesionOperador.Cerrar(); SesionOperador.Iniciar(Admin(2, inicio, 2), ahora); return respuesta; };
+                // El relevo ocurre dentro de la consulta: en la del operador o en la del token de la sesión.
+                Dictionary<string, Action> relevos = new Dictionary<string, Action>
+                {
+                    { "A desactivado", () => Autorizacion.ConfigurarValidadorOperador(id => { if (id == 1) relevarA(true); return Cuenta(id, RolOperador.Admin, id != 1, inicio); }) },
+                    { "A con otro rol", () => Autorizacion.ConfigurarValidadorOperador(id => { if (id == 1) relevarA(true); return Cuenta(id, id == 1 ? RolOperador.Recepcion : RolOperador.Admin, true, inicio); }) },
+                    { "A sin cambios", () => Autorizacion.ConfigurarValidadorOperador(id => { if (id == 1) relevarA(true); return Cuenta(id, RolOperador.Admin, true, inicio); }) },
+                    { "token de A rechazado", () => SesionOperador.VerificadorVigenciaSesionServidor = SesionOperador.RenovadorSesionServidor = t => relevarA(false) },
+                    { "token de A aceptado", () => SesionOperador.VerificadorVigenciaSesionServidor = SesionOperador.RenovadorSesionServidor = t => relevarA(true) },
+                    { "sin respuesta sobre el token de A", () => SesionOperador.VerificadorVigenciaSesionServidor = SesionOperador.RenovadorSesionServidor = t => { relevarA(true); throw new TimeoutException(); } }
+                };
+                foreach (KeyValuePair<string, Action> relevo in relevos)
+                foreach (bool renovar in new[] { false, true })
+                {
+                    string caso = relevo.Key + " (renovar=" + renovar + ")";
+                    ahora = inicio;
+                    Autorizacion.ConfigurarValidadorOperador(id => Cuenta(id, RolOperador.Admin, true, inicio));
+                    SesionOperador.ConfigurarRelojUtc(() => ahora);
+                    try
+                    {
+                        SesionOperador.Iniciar(Admin(1, inicio, 1), inicio);
+                        ahora = inicio.AddMinutes(5);
+                        relevo.Value();
+                        string mensaje = null;
+                        try
+                        {
+                            if (renovar) Autorizacion.Exigir(PermisoOperacion.VerReportesIngresos, "Prueba");
+                            else Autorizacion.ValidarSinRenovar(PermisoOperacion.VerReportesIngresos, "Prueba");
+                        }
+                        catch (AutorizacionException ex) { mensaje = ex.UsuarioActual; }
+                        Igual("operador1", mensaje, caso + ": la operación de A se rechaza");
+                        Igual(2L, SesionOperador.Actual == null ? 0L : SesionOperador.Actual.Id, caso + ": sigue la sesión de B");
+                        Igual(RolOperador.Admin, SesionOperador.Actual.Rol, caso + ": rol de B");
+                        Igual(null, SesionOperador.MotivoFinSesion, caso + ": B sin motivo de fin");
+                        Igual(ahora, SesionOperador.UltimaActividadUtc, caso + ": actividad de B");
+                    }
+                    finally
+                    {
+                        SesionOperador.VerificadorVigenciaSesionServidor = null;
+                        SesionOperador.RenovadorSesionServidor = null;
+                        SesionOperador.Cerrar();
+                        SesionOperador.RestablecerRelojPorDefecto();
+                        Autorizacion.RestablecerValidadorPorDefecto();
+                    }
+                }
+            });
+
+            Ejecutar(resultados, "Sesión: una consulta de Inicio que pidió A y se ejecuta con B (o sin nadie) se rechaza sin validar a B", () =>
+            {
+                const string sinServidor = "Server=127.0.0.1,1;Database=NoDebeAbrirSql;Integrated Security=True;Connection Timeout=1;";
+                DateTime inicio = new DateTime(2026, 7, 5, 12, 0, 0, DateTimeKind.Utc);
+                List<long> validados = new List<long>();
+                Autorizacion.ConfigurarValidadorOperador(id => { validados.Add(id); return Cuenta(id, RolOperador.Admin, true, inicio); });
+                SesionOperador.ConfigurarRelojUtc(() => inicio);
+                try
+                {
+                    foreach (bool entraB in new[] { true, false })
+                    {
+                        SesionOperador.Iniciar(Admin(1, inicio, 1), inicio);
+                        long sesionDeA = SesionOperador.Generacion;
+                        Pagos_conexion ingresos = new Pagos_conexion(sinServidor) { RenovarSesion = false, SesionEsperada = sesionDeA };
+                        Action[] consultas = { () => ingresos.ObtenerTotal(), () => new Miembro_Conexion(sinServidor).ObtenerSociosPorVencer(hoy, 0, 5, false, sesionDeA) };
+                        foreach (Action consulta in consultas)
+                        {
+                            try { consulta(); throw new Exception("la consulta de A no llegó a SQL con A dentro."); }
+                            catch (SqlException) { }
+                        }
+
+                        SesionOperador.Cerrar();
+                        if (entraB) SesionOperador.Iniciar(Admin(2, inicio, 2), inicio);
+                        validados.Clear();
+                        foreach (Action consulta in consultas)
+                        {
+                            try { consulta(); throw new Exception("se ejecutó la consulta de A."); }
+                            catch (AutorizacionException ex) { Igual("", ex.UsuarioActual, "no se atribuye a B"); }
+                        }
+
+                        Igual(0, validados.Count, "validaciones de B");
+                        Igual(entraB ? 2L : 0L, SesionOperador.Actual == null ? 0L : SesionOperador.Actual.Id, "sesión tras las consultas");
+                    }
+                }
+                finally
+                {
+                    SesionOperador.Cerrar();
+                    SesionOperador.RestablecerRelojPorDefecto();
+                    Autorizacion.RestablecerValidadorPorDefecto();
+                }
+            });
+
+            Ejecutar(resultados, "Sesión: sin relevo, la revalidación sigue cerrando a A si está desactivado o su token no vale, y le aplica el rol nuevo", () =>
+            {
+                DateTime inicio = new DateTime(2026, 7, 5, 12, 0, 0, DateTimeKind.Utc), ahora = inicio;
+                SesionOperador.ConfigurarRelojUtc(() => ahora);
+                try
+                {
+                    foreach (string caso in new[] { "desactivado", "token", "rol" })
+                    {
+                        ahora = inicio;
+                        SesionOperador.Iniciar(Admin(1, inicio, 1), inicio);
+                        Autorizacion.ConfigurarValidadorOperador(id => Cuenta(id, caso == "rol" ? RolOperador.Recepcion : RolOperador.Admin, caso != "desactivado", inicio));
+                        SesionOperador.VerificadorVigenciaSesionServidor = t => caso != "token";
+                        ahora = inicio.AddMinutes(5);
+                        bool rechazada = false;
+                        try { Autorizacion.ValidarSinRenovar(PermisoOperacion.VerReportesIngresos, "Prueba"); }
+                        catch (AutorizacionException) { rechazada = true; }
+                        Igual(true, rechazada, caso + ": rechazada");
+                        Igual(caso == "rol" ? RolOperador.Recepcion : null, SesionOperador.Actual == null ? null : SesionOperador.Actual.Rol, caso + ": sesión");
+                        Igual(caso == "desactivado" ? SesionOperador.MotivoFinCuentaDesactivada : caso == "token" ? SesionOperador.MotivoFinServidor : null, SesionOperador.UltimoMotivoCierre, caso + ": motivo");
+                    }
+                }
+                finally
+                {
+                    SesionOperador.VerificadorVigenciaSesionServidor = null;
+                    SesionOperador.Cerrar();
+                    SesionOperador.RestablecerRelojPorDefecto();
+                    Autorizacion.RestablecerValidadorPorDefecto();
+                }
+            });
+
             return resultados;
+        }
+
+        private static OperadorAutenticado Admin(long id, DateTime inicio, byte token)
+        {
+            return new OperadorAutenticado(id, "operador" + id, "Operador " + id, RolOperador.Admin, inicio, false, Enumerable.Repeat(token, 32).ToArray());
+        }
+
+        private static OperadorResumen Cuenta(long id, string rol, bool activo, DateTime inicio)
+        {
+            return new OperadorResumen(id, "operador" + id, "Operador " + id, rol, activo, false, inicio);
         }
 
         public static List<VencimientosResultado> EjecutarPruebasSqlEnVivo(string cs)

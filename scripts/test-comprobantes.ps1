@@ -1256,6 +1256,49 @@ namespace Gym_System.Tests
                         });
                     }
                 });
+
+                // Reintento de un cobro cuyo intento anterior pudo confirmarse en SQL: si la sesión cambia al revalidarla, no se da por no cobrado (#12)
+                Ejecutar(resultados, "PagoButWindow (#12): si entra otro operador al reintentar una pendiente, el cobro sigue sin resolver y no se da por rechazado", () =>
+                {
+                    Autorizacion.ConfigurarValidadorOperador(id => new OperadorResumen(id, "recep.ui", "Recepcion UI", RolOperador.Recepcion, true, false, reloj));
+                    DateTime ahora = reloj;
+                    Func<long, OperadorAutenticado> operador = id => new OperadorAutenticado(id, "recep.ui", "Recepcion UI", RolOperador.Recepcion, reloj, false, Enumerable.Repeat((byte)id, 32).ToArray());
+                    using (SesionOperador.UsarContextoTemporal(operador(3), reloj))
+                    {
+                        SesionOperador.ConfigurarRelojUtc(() => ahora);
+                        try
+                        {
+                            EjecutarEnStaConDispatcher((registrarErrorNoControlado) =>
+                            {
+                                ControlReintentoCobro ctrl = new ControlReintentoCobro(new RegistroReferenciasCobroPendientes());
+                                DateTime fecha = new DateTime(2026, 8, 10);
+                                bool ep;
+                                string referencia = ctrl.ObtenerOReutilizarReferenciaUnicaPorSocio(77, 1, fecha, 500m, out ep);
+                                ctrl.GuardarContextoPendiente(77, 1, fecha, 500m, "Efectivo", new InstantaneaPlanMostrado("Plan Mensual", 500m, 1, "Meses", fecha, fecha.AddMonths(1)));
+                                PagoButWindow win = new PagoButWindow(77, ctrl, () => new Miembro_Conexion(connNoSql), () => new Membresias_conexion(connNoSql), (msg, title, btn, img) => MessageBoxResult.OK);
+                                win.Coordinador.RegistrarVerificacionNoEncontrado();
+
+                                // El servidor acepta la sesión del operador 3 cuando ya entró el 4.
+                                SesionOperador.RenovadorSesionServidor = t => { SesionOperador.Cerrar(); SesionOperador.Iniciar(operador(4), ahora); return true; };
+                                ahora = reloj.AddMinutes(5);
+                                win.btnConfirmarCobro.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                                EsperarFinCobroEnDispatcher(win, 10000);
+                                ClaveOperacionCobro clave;
+                                string pendiente;
+                                if (win.CobroEnCurso || win.Coordinador.EstadoActual != EstadoInterfazCobro.ResultadoIncierto || win.Coordinador.ReferenciaIncierta != referencia
+                                    || !ctrl.TryObtenerPendientePorSocio(77, out clave, out pendiente) || pendiente != referencia)
+                                    throw new Exception("Estado=" + win.Coordinador.EstadoActual + ", mensaje=" + win.Coordinador.MensajeEstado);
+                                if (SesionOperador.Actual == null || SesionOperador.Actual.Id != 4L)
+                                    throw new Exception("El reintento del operador anterior afectó a la sesión del nuevo.");
+                            });
+                        }
+                        finally
+                        {
+                            SesionOperador.RenovadorSesionServidor = null;
+                            SesionOperador.ConfigurarRelojUtc(() => reloj);
+                        }
+                    }
+                });
             }
             finally
             {
