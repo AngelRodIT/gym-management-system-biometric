@@ -1405,6 +1405,67 @@ namespace Gym_System.Tests
                     }
                 });
 
+                Ejecutar(resultados, "Cierre (#125): con SQL detenido, bloquear no espera; la revocación queda pendiente si no se completa y la auditoría conserva a quien cerró aunque ya haya entrado otro", () =>
+                {
+                    Action<byte[]> cerradorPrevio = SesionOperador.CerradorSesionServidor;
+                    string rutaPrevia = SesionOperador.RutaArchivoPendientesRevocacion;
+                    string ruta = Path.Combine(Path.GetTempPath(), "gym_cierre_" + Guid.NewGuid().ToString("N") + ".txt");
+                    ServicioOperadores servicio = new ServicioOperadores(new Operadores_conexion(ConnSqlCaido), new ControlIntentosLogin());
+                    Func<byte, string, OperadorAutenticado> operador = (id, usuario) =>
+                    {
+                        byte[] token = new byte[32];
+                        token[0] = id;
+                        return new OperadorAutenticado(id, usuario, "Operador Memoria", RolOperador.Recepcion, reloj, false, token);
+                    };
+                    try
+                    {
+                        SesionOperador.LimpiarSoloMemoriaPendientesParaPruebas();
+                        SesionOperador.RutaArchivoPendientesRevocacion = ruta;
+                        foreach (bool responde in new[] { true, false })
+                        {
+                            using (ManualResetEventSlim sql = new ManualResetEventSlim(false))
+                            {
+                                byte revocado = 0;
+                                List<string> auditados = new List<string>();
+                                Auditoria.ConfigurarRepositorio(new AuditoriaFalsa
+                                {
+                                    AlInsertar = e => auditados.Add(e.Operacion + "|" + e.OperadorId + "|" + e.OperadorUsuario + "|" + (e.FechaUtc == reloj) + "|abierta=" + SesionOperador.Actual.Usuario)
+                                });
+                                SesionOperador.Iniciar(operador(5, "sale.mem"), reloj);
+                                // Con límite: si el cierre esperara a SQL, la prueba falla en vez de colgarse.
+                                SesionOperador.CerradorSesionServidor = t =>
+                                {
+                                    sql.Wait(15000);
+                                    if (!responde) throw new InvalidOperationException("SQL caído");
+                                    revocado = t[0];
+                                };
+                                servicio.CerrarSesionSinEsperar(true, reloj);
+                                if (SesionOperador.EstaAutenticado || sql.IsSet || revocado != 0 || auditados.Count != 0) throw new Exception("El cierre esperó a SQL.");
+                                // Anotada en disco antes de intentarlo: si la aplicación termina ahora, el siguiente arranque la reintenta.
+                                if (!File.Exists(ruta) || SesionOperador.ContarPendientesRevocacion() != 1) throw new Exception("La revocación sin completar no quedó pendiente.");
+                                if (ServicioOperadores.EsperarCierresEnCurso(TimeSpan.FromMilliseconds(50))) throw new Exception("La salida dio por terminado un cierre en curso.");
+
+                                SesionOperador.Iniciar(operador(6, "entra.mem"), reloj);
+                                sql.Set();
+                                if (!ServicioOperadores.EsperarCierresEnCurso(TimeSpan.FromSeconds(10))) throw new Exception("El cierre no terminó al responder SQL.");
+                                string esperado = "SESION_BLOQUEO_INACTIVIDAD|5|sale.mem|True|abierta=entra.mem";
+                                if (string.Join(" / ", auditados) != esperado) throw new Exception("Se esperaba " + esperado + " y se obtuvo " + string.Join(" / ", auditados));
+                                if (SesionOperador.Actual.Usuario != "entra.mem") throw new Exception("El cierre anterior afectó a la sesión de quien entró.");
+                                if (revocado != (responde ? 5 : 0) || SesionOperador.ContarPendientesRevocacion() != (responde ? 0 : 1))
+                                    throw new Exception("responde=" + responde + ": revocado=" + revocado + ", pendientes=" + SesionOperador.ContarPendientesRevocacion());
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        SesionOperador.CerradorSesionServidor = cerradorPrevio;
+                        Auditoria.RestablecerRepositorioPorDefecto();
+                        SesionOperador.Cerrar();
+                        SesionOperador.LimpiarPendientesRevocacionEnMemoriaYDisco();
+                        SesionOperador.RutaArchivoPendientesRevocacion = rutaPrevia;
+                    }
+                });
+
                 // Lo que pide un operador se ejecuta en segundo plano: puede empezar cuando ya entró otro.
                 Ejecutar(resultados, "Relevo (#122): la entrada manual, la de tras un cobro y la contingencia solo las registra la sesión que las pidió; la lectura del lector sigue a nombre de la sesión abierta", () =>
                 {

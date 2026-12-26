@@ -424,7 +424,8 @@ namespace Sistema_Gimnasio
             PagoButWindow ventana;
             try
             {
-                ventana = new PagoButWindow(idMiembro, true) { Owner = this };
+                ventana = new PagoButWindow(idMiembro, true);
+                if (SesionOperador.EstaAutenticado) ventana.Owner = this;
             }
             catch (AutorizacionException ex)
             {
@@ -441,7 +442,8 @@ namespace Sistema_Gimnasio
                 return;
             }
 
-            ventana.ShowDialog();
+            // Si se bloqueó con un mensaje de la propia apertura a la vista, la ventana ya está cerrada y no se puede mostrar (#125).
+            if (SesionOperador.EstaAutenticado) ventana.ShowDialog();
             _catalogoSocios = null;
 
             if (dejarPasar && ventana.CobroConfirmado)
