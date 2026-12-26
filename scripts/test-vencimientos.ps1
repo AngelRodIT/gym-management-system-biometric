@@ -238,7 +238,9 @@ namespace Gym_System.Tests
                     { "A desactivado", () => Autorizacion.ConfigurarValidadorOperador(id => { if (id == 1) relevarA(true); return Cuenta(id, RolOperador.Admin, id != 1, inicio); }) },
                     { "A con otro rol", () => Autorizacion.ConfigurarValidadorOperador(id => { if (id == 1) relevarA(true); return Cuenta(id, id == 1 ? RolOperador.Recepcion : RolOperador.Admin, true, inicio); }) },
                     { "A sin cambios", () => Autorizacion.ConfigurarValidadorOperador(id => { if (id == 1) relevarA(true); return Cuenta(id, RolOperador.Admin, true, inicio); }) },
-                    { "token de A rechazado", () => SesionOperador.VerificadorVigenciaSesionServidor = SesionOperador.RenovadorSesionServidor = t => relevarA(false) }
+                    { "token de A rechazado", () => SesionOperador.VerificadorVigenciaSesionServidor = SesionOperador.RenovadorSesionServidor = t => relevarA(false) },
+                    { "token de A aceptado", () => SesionOperador.VerificadorVigenciaSesionServidor = SesionOperador.RenovadorSesionServidor = t => relevarA(true) },
+                    { "sin respuesta sobre el token de A", () => SesionOperador.VerificadorVigenciaSesionServidor = SesionOperador.RenovadorSesionServidor = t => { relevarA(true); throw new TimeoutException(); } }
                 };
                 foreach (KeyValuePair<string, Action> relevo in relevos)
                 foreach (bool renovar in new[] { false, true })
@@ -273,6 +275,48 @@ namespace Gym_System.Tests
                         SesionOperador.RestablecerRelojPorDefecto();
                         Autorizacion.RestablecerValidadorPorDefecto();
                     }
+                }
+            });
+
+            Ejecutar(resultados, "Sesión: una consulta de Inicio que pidió A y se ejecuta con B (o sin nadie) se rechaza sin validar a B", () =>
+            {
+                const string sinServidor = "Server=127.0.0.1,1;Database=NoDebeAbrirSql;Integrated Security=True;Connection Timeout=1;";
+                DateTime inicio = new DateTime(2026, 7, 5, 12, 0, 0, DateTimeKind.Utc);
+                List<long> validados = new List<long>();
+                Autorizacion.ConfigurarValidadorOperador(id => { validados.Add(id); return Cuenta(id, RolOperador.Admin, true, inicio); });
+                SesionOperador.ConfigurarRelojUtc(() => inicio);
+                try
+                {
+                    foreach (bool entraB in new[] { true, false })
+                    {
+                        SesionOperador.Iniciar(Admin(1, inicio, 1), inicio);
+                        long sesionDeA = SesionOperador.Generacion;
+                        Pagos_conexion ingresos = new Pagos_conexion(sinServidor) { RenovarSesion = false, SesionEsperada = sesionDeA };
+                        Action[] consultas = { () => ingresos.ObtenerTotal(), () => new Miembro_Conexion(sinServidor).ObtenerSociosPorVencer(hoy, 0, 5, false, sesionDeA) };
+                        foreach (Action consulta in consultas)
+                        {
+                            try { consulta(); throw new Exception("la consulta de A no llegó a SQL con A dentro."); }
+                            catch (SqlException) { }
+                        }
+
+                        SesionOperador.Cerrar();
+                        if (entraB) SesionOperador.Iniciar(Admin(2, inicio, 2), inicio);
+                        validados.Clear();
+                        foreach (Action consulta in consultas)
+                        {
+                            try { consulta(); throw new Exception("se ejecutó la consulta de A."); }
+                            catch (AutorizacionException ex) { Igual("", ex.UsuarioActual, "no se atribuye a B"); }
+                        }
+
+                        Igual(0, validados.Count, "validaciones de B");
+                        Igual(entraB ? 2L : 0L, SesionOperador.Actual == null ? 0L : SesionOperador.Actual.Id, "sesión tras las consultas");
+                    }
+                }
+                finally
+                {
+                    SesionOperador.Cerrar();
+                    SesionOperador.RestablecerRelojPorDefecto();
+                    Autorizacion.RestablecerValidadorPorDefecto();
                 }
             });
 

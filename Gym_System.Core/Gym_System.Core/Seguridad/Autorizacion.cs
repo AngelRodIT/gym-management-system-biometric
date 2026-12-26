@@ -161,11 +161,15 @@ namespace Gym_System.Core
         /// no la reconoce (restablecimiento de clave o cierre en otro puesto), se cierra la sesión y se lanza AutorizacionException
         /// con el motivo. Así la huella y los refrescos detectan la revocación dentro del intervalo de verificación sin renovar jamás.
         /// </para>
+        /// <para>
+        /// <paramref name="sesionEsperada"/> (<see cref="SesionOperador.Generacion"/> al pedir la consulta) la liga a esa sesión: si
+        /// al ejecutarse ya hay otra o ninguna, se rechaza sin validar a la actual ni auditar un intento denegado.
+        /// </para>
         /// </summary>
-        public static OperadorAutenticado ValidarSinRenovar(PermisoOperacion permiso, string contextoOperacion = null)
+        public static OperadorAutenticado ValidarSinRenovar(PermisoOperacion permiso, string contextoOperacion = null, long? sesionEsperada = null)
         {
             long generacion;
-            OperadorAutenticado actual = ValidarSesionVigenteYActiva(permiso, contextoOperacion, out generacion);
+            OperadorAutenticado actual = ValidarSesionVigenteYActiva(permiso, contextoOperacion, out generacion, sesionEsperada);
 
             if (!TienePermiso(actual.Rol, permiso))
             {
@@ -186,6 +190,8 @@ namespace Gym_System.Core
                 CerrarSesionRevocadaEnServidor(actual, permiso, generacion);
             }
 
+            // También si el servidor respondió que sí (o no respondió): esa respuesta era para la sesión que preguntó.
+            ExigirMismaSesion(actual, generacion, permiso);
             return actual;
         }
 
@@ -232,6 +238,8 @@ namespace Gym_System.Core
                 BloquearSesionYLanzar(actual, permiso, generacion);
             }
 
+            // También si el servidor respondió que sí (o no respondió): esa respuesta era para la sesión que preguntó.
+            ExigirMismaSesion(actual, generacion, permiso);
             return actual;
         }
 
@@ -241,12 +249,17 @@ namespace Gym_System.Core
         {
             if (SesionOperador.ObtenerGeneracionSiCoincide(actual) != generacion)
             {
-                throw new AutorizacionException(
-                    SesionOperador.UltimoMotivoCierre ?? "La sesión se cerró antes de completar la operación. Inicia sesión nuevamente.",
-                    permiso,
-                    actual.Rol,
-                    actual.Usuario);
+                throw SesionYaNoVigente(actual, permiso);
             }
+        }
+
+        private static AutorizacionException SesionYaNoVigente(OperadorAutenticado operador, PermisoOperacion permiso)
+        {
+            return new AutorizacionException(
+                SesionOperador.UltimoMotivoCierre ?? "La sesión se cerró antes de completar la operación. Inicia sesión nuevamente.",
+                permiso,
+                operador != null ? operador.Rol : string.Empty,
+                operador != null ? operador.Usuario : string.Empty);
         }
 
         private static void BloquearSesionYLanzar(OperadorAutenticado actual, PermisoOperacion permiso, long generacion)
@@ -524,9 +537,14 @@ namespace Gym_System.Core
             }
         }
 
-        private static OperadorAutenticado ValidarSesionVigenteYActiva(PermisoOperacion permiso, string contextoOperacion, out long generacion)
+        private static OperadorAutenticado ValidarSesionVigenteYActiva(PermisoOperacion permiso, string contextoOperacion, out long generacion, long? sesionEsperada = null)
         {
             OperadorAutenticado actual = SesionOperador.ObtenerActual(out generacion);
+            if (sesionEsperada.HasValue && (actual == null || generacion != sesionEsperada.Value))
+            {
+                throw SesionYaNoVigente(null, permiso);
+            }
+
             if (actual == null)
             {
                 Auditoria.RegistrarIntentoDenegadoSeguro(permiso, contextoOperacion, null);

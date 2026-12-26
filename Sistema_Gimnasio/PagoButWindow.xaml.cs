@@ -1127,7 +1127,17 @@ namespace Sistema_Gimnasio
             }
             catch (AutorizacionException ex)
             {
-                _coordinador.RegistrarRechazoLimpio(ex.Message);
+                // Un cobro nuevo se rechaza siempre antes de confirmarse en el servidor. En un reintento, el intento anterior pudo
+                // quedar cobrado: sigue sin resolver hasta verificarlo.
+                if (tienePendienteSocio)
+                {
+                    _coordinador.RegistrarResultadoIncierto(referenciaPendiente, ex.Message, verificadoNoExiste: false);
+                }
+                else
+                {
+                    _coordinador.RegistrarRechazoLimpio(ex.Message);
+                }
+
                 ActualizarInterfazEstado();
                 _mostrarMensaje(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
             }

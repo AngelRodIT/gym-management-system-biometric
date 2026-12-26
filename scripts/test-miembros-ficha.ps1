@@ -825,6 +825,34 @@ public sealed class PruebaFicha : MarshalByRefObject
         bool importesAjenos = total() != cobrado;
         Comprobar("Lo que pidió una sesión no se entrega en otra, ni con otro operador ni al volver a entrar el mismo", !listaAjena && !importesAjenos,
             "con otro operador=" + listaAjena + ", al volver=" + importesAjenos);
+        // Carga suspendida antes de su consulta: con la sesión retenida, ningún hilo puede leerla hasta que ya entró otro operador.
+        Type autorizacion = typeof(Autorizacion);
+        Entrar("relevo.ficha", claveB);
+        OperadorAutenticado relevo = SesionOperador.Actual;
+        List<long> validados = new List<long>();
+        Func<long, OperadorResumen> validador = id => { lock (validados) validados.Add(id); return new OperadorResumen(id, "relevo.ficha", "Relevo Ficha", RolOperador.Admin, true, false, DateTime.UtcNow); };
+        List<string> ligadas = new List<string>();
+        foreach (string metodo in new[] { lista, importes })
+        {
+            Entrar("admin.ficha", _claveAdmin);
+            autorizacion.GetMethod("ConfigurarValidadorOperador", Todo).Invoke(null, new object[] { validador });
+            try
+            {
+                lock (typeof(SesionOperador).GetField("_sync", Todo).GetValue(null))
+                {
+                    typeof(InicioView).GetMethod(metodo, Todo).Invoke(inicio, new object[] { reloj.Date, true });
+                    typeof(SesionOperador).GetMethod("Iniciar", Todo).Invoke(null, new object[] { relevo, null, false });
+                }
+                respuestas.Tomar();
+                lock (validados) if (validados.Count == 0 && SesionOperador.Actual.Usuario == "relevo.ficha") ligadas.Add(metodo);
+            }
+            finally
+            {
+                autorizacion.GetMethod("RestablecerValidadorPorDefecto", Todo).Invoke(null, null);
+            }
+        }
+        Comprobar("Una carga suspendida que se ejecuta con otra sesión no consulta en nombre del nuevo operador", ligadas.Count == 2, "ligadas a quien las pidió: " + string.Join(", ", ligadas) + "; validaciones del nuevo: " + validados.Count);
+        Entrar("admin.ficha", _claveAdmin);
         pedir(lista)();
         pedir(importes)();
         bool alDia = conBruno() && total() == antes;
