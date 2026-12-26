@@ -1113,7 +1113,18 @@ namespace Gym_System.Core
                     lineas.Add(kv.Key + "|" + kv.Value.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
                 }
 
-                File.WriteAllLines(ruta, lineas.ToArray());
+                // En un archivo aparte de la misma carpeta y de una vez: si el proceso termina a mitad, queda completo el anterior o el nuevo.
+                // File.Replace conserva los permisos del que ya existe (#125).
+                string temporal = ruta + ".tmp";
+                File.WriteAllLines(temporal, lineas.ToArray());
+                if (File.Exists(ruta))
+                {
+                    File.Replace(temporal, ruta, null);
+                }
+                else
+                {
+                    File.Move(temporal, ruta);
+                }
             }
             catch
             {

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Data.SqlClient;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace Gym_System.Core
@@ -268,14 +269,7 @@ namespace Gym_System.Core
             Operadores_conexion sqlRepo = _repositorio as Operadores_conexion;
             if (sqlRepo != null)
             {
-                try
-                {
-                    SesionOperador.ReintentarRevocacionesPendientes(h => sqlRepo.CerrarSesionServidorPorHash(h));
-                }
-                catch
-                {
-                    // Reintento best-effort; no interrumpe el intento de inicio de sesión actual.
-                }
+                ReintentarRevocacionesEnSegundoPlano(sqlRepo);
 
                 OperadorParametrosClave parametros;
                 if (sqlRepo.TryObtenerParametrosClave(usuarioNormalizado, out parametros))
@@ -526,19 +520,51 @@ namespace Gym_System.Core
             Action revocar = SesionOperador.CerrarSinRevocar();
 
             // Ninguno de los dos pasos lanza: la tarea no puede fallar sin que nadie lo observe.
-            Task cierre = Task.Run(() =>
+            RegistrarCierreEnCurso(Task.Run(() =>
             {
                 revocar();
                 AuditarCierre(actual, porInactividad, marcaUtc);
-            });
+            }));
+        }
+
+        private static void RegistrarCierreEnCurso(Task cierre)
+        {
             lock (_syncCierres)
             {
                 _cierresEnCurso = _cierresEnCurso.IsCompleted ? cierre : Task.WhenAll(_cierresEnCurso, cierre);
             }
         }
 
+        private static int _reintentoEnCurso;
+
+        // Quien inicia sesión no espera por la revocación de otra sesión, que puede estar todavía en curso. Uno a la vez: lo que no se
+        // consiga sigue pendiente para el siguiente inicio de sesión o arranque (#125).
+        private static void ReintentarRevocacionesEnSegundoPlano(Operadores_conexion sql)
+        {
+            if (Interlocked.Exchange(ref _reintentoEnCurso, 1) == 1)
+            {
+                return;
+            }
+
+            RegistrarCierreEnCurso(Task.Run(() =>
+            {
+                try
+                {
+                    SesionOperador.ReintentarRevocacionesPendientes(h => sql.CerrarSesionServidorPorHash(h));
+                }
+                catch
+                {
+                    // Sigue pendiente; no interrumpe el inicio de sesión.
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _reintentoEnCurso, 0);
+                }
+            }));
+        }
+
         /// <summary>
-        /// Al salir de la aplicación: da un tiempo limitado a los cierres de <see cref="CerrarSesionSinEsperar"/>. Devuelve false si alguno no
+        /// Al salir de la aplicación: da un tiempo limitado a los cierres de <see cref="CerrarSesionSinEsperar"/> y a los reintentos. Devuelve false si alguno no
         /// terminó; su revocación queda pendiente para el siguiente arranque.
         /// </summary>
         public static bool EsperarCierresEnCurso(TimeSpan limite)
