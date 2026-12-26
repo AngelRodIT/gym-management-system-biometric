@@ -169,6 +169,9 @@ namespace Gym_System.Core
         /// </summary>
         public bool RenovarSesion { get; set; } = true;
 
+        /// <summary>Con <see cref="RenovarSesion"/> en false, sesión que pidió las consultas: en otra, se rechazan.</summary>
+        public long? SesionEsperada { get; set; }
+
         private void ExigirReportes(string contexto)
         {
             if (RenovarSesion)
@@ -177,7 +180,7 @@ namespace Gym_System.Core
             }
             else
             {
-                Autorizacion.ValidarSinRenovar(PermisoOperacion.VerReportesIngresos, contexto);
+                Autorizacion.ValidarSinRenovar(PermisoOperacion.VerReportesIngresos, contexto, SesionEsperada);
             }
         }
 

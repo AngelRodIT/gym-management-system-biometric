@@ -75,9 +75,6 @@ namespace Sistema_Gimnasio
             }
         }
 
-        // Las cargas van en segundo plano y pueden terminar mucho después del clic: no cuentan como actividad del operador.
-        private readonly Pagos_conexion pagosConexion = new Pagos_conexion { RenovarSesion = false };
-
         public event PropertyChangedEventHandler PropertyChanged;
 
         private SeriesCollection _seriesCollection;
@@ -227,11 +224,11 @@ namespace Sistema_Gimnasio
 
         // Consulta fuera del hilo de la interfaz y entrega el resultado en él (null = la consulta falló) solo si sigue siendo la
         // última carga pedida, de esta vista, y la sesión es la misma que la pidió.
-        private void ConsultarEnSegundoPlano<T>(Func<Func<bool>, T> consulta, Func<bool> esLaUltima, Action<T> mostrar) where T : class
+        // La consulta recibe el número de esa sesión para ligarse a ella: puede ejecutarse cuando ya hay otra.
+        private void ConsultarEnSegundoPlano<T>(Func<long, T> consulta, Func<bool> esLaUltima, Action<T> mostrar) where T : class
         {
             long sesion = SesionOperador.Generacion;
-            Func<bool> vigente = () => esLaUltima() && SesionOperador.EstaAutenticado && SesionOperador.Generacion == sesion;
-            Task.Run(() => consulta(vigente)).ContinueWith(t =>
+            Task.Run(() => consulta(sesion)).ContinueWith(t =>
             {
                 // Leer la excepción la marca como observada; el fallo se muestra con «Reintentar».
                 T resultado = t.Exception == null ? t.Result : null;
@@ -242,7 +239,7 @@ namespace Sistema_Gimnasio
 
                 _entregar(() =>
                 {
-                    if (vigente())
+                    if (esLaUltima() && SesionOperador.EstaAutenticado && SesionOperador.Generacion == sesion)
                     {
                         mostrar(resultado);
                     }
@@ -311,7 +308,7 @@ namespace Sistema_Gimnasio
             }
 
             ConsultarEnSegundoPlano(
-                vigente => LeerIngresos(referencia, vigente),
+                sesion => LeerIngresos(referencia, sesion, () => version == _versionIngresos),
                 () => version == _versionIngresos,
                 datos =>
                 {
@@ -327,23 +324,25 @@ namespace Sistema_Gimnasio
                 });
         }
 
-        // Se deja de consultar si ya se pidió otra carga o se cerró la sesión: sin sesión, cada consulta quedaría auditada como denegada.
-        private Ingresos LeerIngresos(DateTime referencia, Func<bool> vigente)
+        // Se deja de consultar si ya se pidió otra carga. Las consultas no cuentan como actividad del operador (pueden terminar mucho
+        // después del clic) y se rechazan si ya no está la sesión que las pidió.
+        private static Ingresos LeerIngresos(DateTime referencia, long sesion, Func<bool> esLaUltima)
         {
+            Pagos_conexion pagosConexion = new Pagos_conexion { RenovarSesion = false, SesionEsperada = sesion };
             Ingresos datos = new Ingresos { Referencia = referencia };
             Action[] consultas =
             {
                 () => datos.Semana = ReportesPeriodoCalculador.ProyectarMontosSemanaActual(pagosConexion.ObtenerPagosSemanaActual(referencia))
                     .Select(m => (double)m).ToArray(),
                 () => datos.Mes = pagosConexion.ObtenerPagosPorSemanaDelMesActual(referencia).Select(d => (double)d.Total).ToArray(),
-                () => LeerTotales(datos),
-                () => LeerEsperado(datos),
+                () => LeerTotales(pagosConexion, datos),
+                () => LeerEsperado(pagosConexion, datos),
                 () => datos.Recientes = pagosConexion.ObtenerActividadReciente(8)
             };
 
             foreach (Action consulta in consultas)
             {
-                if (!vigente())
+                if (!esLaUltima())
                 {
                     return null;
                 }
@@ -355,7 +354,7 @@ namespace Sistema_Gimnasio
         }
 
         // Totales y su variación contra el periodo anterior en la misma fecha (ayer, semana pasada, mes anterior).
-        private void LeerTotales(Ingresos datos)
+        private static void LeerTotales(Pagos_conexion pagosConexion, Ingresos datos)
         {
             DateTime referencia = datos.Referencia;
             datos.txtTotalPagado.Text = pagosConexion.ObtenerTotal().ToString("C2", Mexico);
@@ -379,7 +378,7 @@ namespace Sistema_Gimnasio
             CalcularVariacion(datos.deltaMes, datos.notaMes, mes, mesAnterior, "vs. " + inicioMesAnterior.ToString("MMMM", Mexico) + " a esta fecha");
         }
 
-        private void LeerEsperado(Ingresos datos)
+        private static void LeerEsperado(Pagos_conexion pagosConexion, Ingresos datos)
         {
             datos.txtTotalEsperado.Text = pagosConexion.ObtenerTotalEsperadoPagado().ToString("C2", Mexico);
             int sociosActivos = pagosConexion.ObtenerReporteMembresiasActivos().Sum(p => p.TotalUsuarios);
@@ -505,8 +504,8 @@ namespace Sistema_Gimnasio
             }
 
             ConsultarEnSegundoPlano(
-                vigente => !vigente() ? null : ListaPorVencer.Construir(
-                    new Miembro_Conexion().ObtenerSociosPorVencer(referencia, 0, renovarSesion: false, diasFuturos: VigenciaVista.DiasVencePronto),
+                sesion => ListaPorVencer.Construir(
+                    new Miembro_Conexion().ObtenerSociosPorVencer(referencia, 0, renovarSesion: false, sesionEsperada: sesion, diasFuturos: VigenciaVista.DiasVencePronto),
                     referencia),
                 () => version == _versionPorVencer,
                 lista =>
