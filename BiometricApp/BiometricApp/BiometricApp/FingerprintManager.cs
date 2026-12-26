@@ -283,25 +283,27 @@ namespace BiometricApp
         }
 
         /// <summary>
-        /// La apertura que pidió un alta superó el plazo. Si sigue dentro del SDK (o acaba de terminar bien), el alta queda pendiente y empieza
-        /// a capturar sola al abrirse el lector, siempre que ese turno siga siendo el vigente. Devuelve false si no hay nada que esperar.
+        /// El alta no obtuvo el lector, por el motivo dado. Si la apertura superó el plazo y sigue dentro del SDK (o acaba de terminar bien), el
+        /// alta queda pendiente y empieza a capturar sola al abrirse, siempre que ese turno siga siendo el vigente. Devuelve lo que hay que
+        /// mostrar: que está esperando; el error del SDK, si la apertura falló después del plazo; o el mismo motivo.
         /// </summary>
-        internal bool EsperarApertura(int turno)
+        internal string EsperarApertura(int turno, string motivo)
         {
             Task<string> apertura;
             lock (_peticion)
             {
                 apertura = _aperturaNativa;
-                if (_cerrado || apertura == null || (apertura.IsCompleted && !_isOpen)) return false;
+                if (_cerrado || apertura == null) return motivo;
+                if (apertura.IsCompleted && !_isOpen) return apertura.Result ?? motivo;
                 lock (_enrollFmds)
                 {
-                    if (turno != _turno) return false;
+                    if (turno != _turno) return motivo;
                     _modoActual = Modo.Enrolamiento;
                 }
             }
 
             ContinuarAlAbrir(apertura, turno);
-            return true;
+            return AperturaLenta;
         }
 
         private void ContinuarAlAbrir(Task<string> apertura, int turno)

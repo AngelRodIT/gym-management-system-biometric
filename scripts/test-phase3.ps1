@@ -1899,6 +1899,26 @@ namespace BiometricApp.Tests
                     }
                 }
             });
+            HuellasPuestosTest.Probar(resultados, "si la apertura falla después del plazo y antes de que la interfaz lo atienda, la captura muestra el error del SDK, no el del plazo (#96)", () =>
+            {
+                HuellasPuestosTest.SdkSimulado sdk = LectorCerrado();
+                sdk.FallarAlAbrir();
+                Func<string, Task<string>> tarea = campo => (Task<string>)typeof(FingerprintManager).GetField(campo, BindingFlags.Instance | BindingFlags.NonPublic).GetValue(sdk.Lector);
+                using (HuellasPuestosTest.AperturaLenta apertura = new HuellasPuestosTest.AperturaLenta(sdk))
+                using (frmDBEnrollment captura = AbrirCaptura())
+                {
+                    // La interfaz no atiende su cola hasta que vence el plazo y, después, el SDK contesta.
+                    Task<string> plazo = tarea("_aperturaEnCurso");
+                    HuellasPuestosTest.Exigir(plazo.Wait(15000) && plazo.Result.Contains("no terminó de abrirse"), "preparación: no venció el plazo");
+                    Task<string> nativa = tarea("_aperturaNativa");
+                    HuellasPuestosTest.Exigir(!nativa.IsCompleted, "preparación: el SDK contestó antes del plazo");
+                    apertura.Dispose();
+                    HuellasPuestosTest.Exigir(nativa.Wait(10000) && nativa.Result != null, "preparación: la apertura no falló");
+                    AtenderInterfaz(500);
+                    HuellasPuestosTest.Exigir(Etiqueta(captura) == "Error del lector: " + nativa.Result, "mostró «" + Etiqueta(captura) + "»");
+                    HuellasPuestosTest.Exigir(sdk.Lector.ModoActual == FingerprintManager.Modo.Ninguno, "dejó el alta esperando una apertura que ya falló");
+                }
+            });
             HuellasPuestosTest.Probar(resultados, "si el SDK no responde tras desconectar el lector, la recepción dice que hay que reiniciar, no borra ninguna decisión y vuelve a leer sola si responde (#96)", () =>
             {
                 foreach (string caso in new[] { "cerrar", "abrir" })
@@ -1943,7 +1963,7 @@ namespace BiometricApp.Tests
             });
             HuellasPuestosTest.Probar(resultados, "el aviso de que el SDK no responde no tapa «Coloque su dedo» si la recepción ya volvió a leer al entregarse o al pintarse (#96)", () =>
             {
-                foreach (string caso in new[] { "vigilante, sin pintar", "vigilante, sin entregar", "cambio de turno, sin entregar" })
+                foreach (string caso in new[] { "vigilante, sin pintar", "cambio de turno, sin entregar" })
                 {
                     HuellasPuestosTest.SdkSimulado sdk = LectorCerrado();
                     using (UCVerifyFingerprint acceso = new UCVerifyFingerprint())
@@ -1952,12 +1972,16 @@ namespace BiometricApp.Tests
                     using (ManualResetEventSlim leyendo = new ManualResetEventSlim())
                     using (ManualResetEventSlim entregado = new ManualResetEventSlim())
                     {
-                        // Suscrito antes que el control: detiene el hilo del aviso justo antes de que lo reciba.
+                        // Suscrito antes que el control. El aviso del cambio de turno se detiene aquí, justo antes de que el control lo reciba,
+                        // hasta que la recepción vuelve a leer. Con el del vigilante ese orden no puede darse: se entrega con el candado del
+                        // turno, que volver a leer necesita. Eso es lo que se comprueba.
+                        object candado = typeof(FingerprintManager).GetField("_enrollFmds", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(sdk.Lector);
+                        bool ordenado = false;
                         sdk.Lector.AvisoLector += (s, e) =>
                         {
                             if (!e.Mensaje.Contains("cierre la aplicación")) return;
                             avisando.Set();
-                            if (caso.EndsWith("sin entregar")) leyendo.Wait(3000);
+                            ordenado = caso.StartsWith("vigilante") ? Monitor.IsEntered(candado) : leyendo.Wait(10000);
                         };
                         Cargar(acceso);
                         sdk.Lector.AvisoLector += (s, e) => entregado.Set();
@@ -1986,6 +2010,7 @@ namespace BiometricApp.Tests
                         HuellasPuestosTest.Exigir(sdk.Lector.IniciarVerificacion(), caso + ": preparación: no volvió a leer");
                         leyendo.Set();
                         HuellasPuestosTest.Exigir(entregado.Wait(5000), caso + ": no entregó el aviso");
+                        HuellasPuestosTest.Exigir(ordenado, caso + (caso.StartsWith("vigilante") ? ": se entregó sin el candado del turno" : ": preparación: el aviso no esperó a que la recepción leyera"));
                         AtenderInterfaz(200);
                         sdk.EsperarLector();
                         HuellasPuestosTest.Exigir(Etiqueta(acceso) == "Coloque su dedo en el lector." && acceso.UltimoFallo == null, caso + ": leyendo mostró «" + Etiqueta(acceso) + "», último fallo «" + acceso.UltimoFallo + "»");
@@ -2654,7 +2679,7 @@ namespace BiometricApp.Tests
             foreach ($r in $huellasResultados) {
                 Assert-Check "Huellas (#81): $($r.Key)" ($null -eq $r.Value) $(if ($null -eq $r.Value) { "OK" } else { $r.Value })
             }
-            Assert-Check "Huellas (#81): se ejecutaron los 56 escenarios" ($huellasResultados.Count -eq 56) "$($huellasResultados.Count) escenarios"
+            Assert-Check "Huellas (#81): se ejecutaron los 57 escenarios" ($huellasResultados.Count -eq 57) "$($huellasResultados.Count) escenarios"
 
             # Clean up cache state
             $limpiarMethod.Invoke($null, @())

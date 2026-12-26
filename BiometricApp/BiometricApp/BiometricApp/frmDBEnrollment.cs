@@ -60,7 +60,7 @@ namespace BiometricApp
 
                         // El motivo solo se muestra en esta ventana: la recepción no ha leído nada. Si aún se está abriendo, el alta sigue
                         // pendiente y empieza sola (OnProgreso con 0).
-                        if (apertura.Result != null) MostrarErrorLector(lector.EsperarApertura(turno) ? FingerprintManager.AperturaLenta : apertura.Result);
+                        if (apertura.Result != null) MostrarErrorLector(lector.EsperarApertura(turno, apertura.Result));
                         else PedirPrimeraLectura(lector, turno);
                     }));
                 }
