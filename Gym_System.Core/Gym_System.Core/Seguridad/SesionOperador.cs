@@ -155,6 +155,31 @@ namespace Gym_System.Core
             }
         }
 
+        /// <summary>
+        /// Número de la sesión actual: cambia al iniciar o cerrar sesión, aunque vuelva a entrar el mismo operador, y se conserva
+        /// al cambiar su rol o su clave. Sirve para descartar el resultado de una consulta que pidió una sesión anterior.
+        /// </summary>
+        public static long Generacion
+        {
+            get
+            {
+                lock (_sync)
+                {
+                    return _generacionSesion;
+                }
+            }
+        }
+
+        /// <summary>Operador y número de la sesión actual, leídos a la vez.</summary>
+        internal static OperadorAutenticado ObtenerActual(out long generacion)
+        {
+            lock (_sync)
+            {
+                generacion = _generacionSesion;
+                return _actual;
+            }
+        }
+
         public static bool EstaAutenticado
         {
             get
@@ -208,13 +233,14 @@ namespace Gym_System.Core
             NotificarCambio(operador);
         }
 
-        internal static OperadorAutenticado ActualizarRolEnSesion(string nuevoRol)
+        /// <summary>Con <paramref name="generacionEsperada"/>, solo cambia esa sesión; devuelve null si ya no es la actual.</summary>
+        internal static OperadorAutenticado ActualizarRolEnSesion(string nuevoRol, long? generacionEsperada = null)
         {
             OperadorAutenticado actualizado = null;
             lock (_syncConfirmacion)
             lock (_sync)
             {
-                if (_actual == null)
+                if (_actual == null || (generacionEsperada.HasValue && _generacionSesion != generacionEsperada.Value))
                 {
                     return null;
                 }
@@ -575,6 +601,12 @@ namespace Gym_System.Core
         /// </summary>
         public static bool RegistrarActividad(DateTime? ahoraUtc = null, TimeSpan? limite = null)
         {
+            return RegistrarActividad(ahoraUtc, limite, null);
+        }
+
+        /// <summary>Con <paramref name="generacionEsperada"/>, solo cuenta para esa sesión; false si ya no es la actual.</summary>
+        internal static bool RegistrarActividad(DateTime? ahoraUtc, TimeSpan? limite, long? generacionEsperada)
+        {
             TimeSpan umbral = limite ?? TiempoInactividadPorDefecto;
             if (umbral <= TimeSpan.Zero)
             {
@@ -584,9 +616,11 @@ namespace Gym_System.Core
             DateTime marca = ahoraUtc ?? ObtenerAhoraUtc();
             byte[] tokenARenovar = null;
             TimeSpan timeout;
+            long generacion;
             lock (_sync)
             {
-                if (_actual == null)
+                generacion = _generacionSesion;
+                if (_actual == null || (generacionEsperada.HasValue && generacion != generacionEsperada.Value))
                 {
                     return false;
                 }
@@ -601,7 +635,7 @@ namespace Gym_System.Core
                 tokenARenovar = TokenARenovarSegunIntervalo(marca);
             }
 
-            return RenovarEnServidor(tokenARenovar, timeout);
+            return ConsultarServidorConToken(RenovadorSesionServidor, tokenARenovar, timeout, generacion);
         }
 
         /// <summary>
@@ -614,12 +648,20 @@ namespace Gym_System.Core
         /// </summary>
         public static bool VerificarVigenciaServidor(DateTime? ahoraUtc = null)
         {
+            return VerificarVigenciaServidor(ahoraUtc, null);
+        }
+
+        /// <summary>Con <paramref name="generacionEsperada"/>, solo consulta por esa sesión; false si ya no es la actual.</summary>
+        internal static bool VerificarVigenciaServidor(DateTime? ahoraUtc, long? generacionEsperada)
+        {
             DateTime marca = ahoraUtc ?? ObtenerAhoraUtc();
             byte[] tokenAVerificar = null;
             TimeSpan timeout;
+            long generacion;
             lock (_sync)
             {
-                if (_actual == null)
+                generacion = _generacionSesion;
+                if (_actual == null || (generacionEsperada.HasValue && generacion != generacionEsperada.Value))
                 {
                     return false;
                 }
@@ -633,7 +675,7 @@ namespace Gym_System.Core
                 tokenAVerificar = TokenAVerificarSegunIntervalo(marca);
             }
 
-            return ConsultarServidorConToken(VerificadorVigenciaSesionServidor, tokenAVerificar, timeout);
+            return ConsultarServidorConToken(VerificadorVigenciaSesionServidor, tokenAVerificar, timeout, generacion);
         }
 
         // Debe llamarse dentro de lock (_sync) con una sesión abierta: devuelve el token solo si toca renovar según el intervalo.
@@ -668,12 +710,8 @@ namespace Gym_System.Core
             return null;
         }
 
-        private static bool RenovarEnServidor(byte[] tokenARenovar, TimeSpan timeout)
-        {
-            return ConsultarServidorConToken(RenovadorSesionServidor, tokenARenovar, timeout);
-        }
-
-        private static bool ConsultarServidorConToken(Func<byte[], bool> accionServidor, byte[] token, TimeSpan timeout)
+        // generacion: la sesión a la que pertenece el token. Mientras responde el servidor puede haberse abierto otra, que no se toca.
+        private static bool ConsultarServidorConToken(Func<byte[], bool> accionServidor, byte[] token, TimeSpan timeout, long generacion)
         {
             if (token != null && accionServidor != null)
             {
@@ -694,7 +732,7 @@ namespace Gym_System.Core
                 {
                     lock (_sync)
                     {
-                        if (_actual != null && _motivoFinSesion == null)
+                        if (_actual != null && _generacionSesion == generacion && _motivoFinSesion == null)
                         {
                             _motivoFinSesion = MotivoFinServidor;
                         }
