@@ -208,7 +208,11 @@ El lector rechazó varios intentos seguidos de pedir la captura.
 
 Al repetir la captura, o al volver a la recepción después de un alta, espere un par de segundos antes de poner el dedo: la aplicación cierra la captura anterior y vuelve a abrir el lector, y un toque en ese intervalo no cuenta.
 
-Si en cambio aparece «El lector no terminó de cerrarse» o «El lector no terminó de abrirse», el dispositivo o su controlador no responden: desconéctelo y vuelva a conectarlo. La recepción vuelve a leer sola; en un alta, pulse «Repetir captura».
+Si en cambio aparece «El lector no terminó de cerrarse» o «El lector no terminó de abrirse», el dispositivo o su controlador no responden: desconéctelo y vuelva a conectarlo.
+
+- **En la recepción** no hay que hacer nada más: en cuanto el controlador responde, vuelve a leer sola (puede tardar hasta unos 30 segundos).
+- **En un alta o en la huella de un socio**, si aparece «El lector está tardando en abrirse», no hace falta pulsar nada: la captura empieza sola cuando el lector se abre y el aviso cambia a «Coloque su dedo (1/4)». Con cualquier otro aviso del lector, pulse «Repetir captura».
+- **Si un minuto después de reconectarlo sigue igual**, el controlador se quedó bloqueado y la aplicación no puede recuperarlo sin riesgo: ciérrela y vuelva a abrirla. Si tampoco basta, reinicie el equipo. Mientras tanto puede registrar las entradas a mano.
 
 #### Al registrar una huella aparece «No se pueden leer las huellas guardadas de: miembro #…, #…»
 Hay varias huellas guardadas que no se pueden leer. Ni repetir la captura ni reemplazarlas una a una desde la ficha funciona: cada reemplazo se detiene en las demás. Administración debe:

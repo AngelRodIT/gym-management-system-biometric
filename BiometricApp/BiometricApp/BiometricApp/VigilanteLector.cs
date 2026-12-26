@@ -63,13 +63,15 @@ namespace BiometricApp
         }
 
         // No avisa en cada fallo, porque un error del lector borra la decisión de la vista de acceso y aquí nadie lo ha tocado; el fallo
-        // original ya se mostró. Si mientras se abre empieza un alta o se cierra la recepción, el turno cambia y no se verifica.
+        // original ya se mostró. Solo si el SDK no responde se muestra qué hacer, sin borrar nada.
+        // Si mientras se abre empieza un alta o se cierra la recepción, el turno cambia y no se verifica.
         private void Reabrir(FingerprintManager lector)
         {
             int turno = lector.Turno;
             lector.AbrirAsync().ContinueWith(apertura =>
             {
                 if (apertura.Result == null) lector.IniciarVerificacion(turno);
+                else lector.AvisarSiAtascado(apertura.Result, turno);
             });
         }
     }
