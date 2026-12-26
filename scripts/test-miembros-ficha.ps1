@@ -112,6 +112,8 @@ public sealed class PruebaFicha : MarshalByRefObject
     private const BindingFlags Todo = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
     private static readonly List<string> Dialogos = new List<string>();
     private static readonly List<string> Resultados = new List<string>();
+    // El vigía responde No a toda pregunta, salvo mientras una prueba confirma a propósito.
+    private static volatile bool _responderSi;
     private static string _salida;
     private static string _cs;
 
@@ -292,7 +294,66 @@ public sealed class PruebaFicha : MarshalByRefObject
                 "diálogos: " + string.Join(" / ", Dialogos));
         }
 
+        ProbarQuitarHuella(vista, tabla, ficha, huella);
         RecorrerVistas(ventana);
+    }
+
+    // Quitar solo la huella (#11): desde la ficha, y desde otro puesto con la caché de este ya cargada.
+    private static void ProbarQuitarHuella(MiembrosView vista, DataGrid tabla, Border ficha, Button huella)
+    {
+        const string nombre = "Nicolás Martínez";
+        long id = Escalar("SELECT id FROM dbo.Miembros WHERE nombre = N'" + nombre + "';");
+        Button quitar = Campo<Button>(vista, "btnQuitarHuellaFicha");
+        TextBlock estado = Campo<TextBlock>(vista, "FichaHuella");
+        int previos;
+        lock (Dialogos) previos = Dialogos.Count;
+
+        tabla.SelectedItem = Fila(tabla, "Irene Valdés");
+        Bombear();
+        tabla.SelectedItem = Fila(tabla, nombre);
+        Bombear();
+        TextBlock entero = new TextBlock { Text = estado.Text, FontSize = estado.FontSize, FontFamily = estado.FontFamily, FontWeight = estado.FontWeight };
+        entero.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+        Comprobar("Con huella, la ficha ofrece «Quitar» con nombre accesible, sin recortar el estado ni el botón «Reemplazar»",
+            quitar.IsVisible && System.Windows.Automation.AutomationProperties.GetName(quitar) == "Quitar huella" && huella.IsVisible && estado.Text == "Registrada" && estado.ActualWidth >= entero.DesiredSize.Width - 1,
+            "estado " + N(estado.ActualWidth) + " de " + N(entero.DesiredSize.Width));
+
+        Pulsar(quitar);
+        Bombear();
+        bool conservada = HuellaDe(nombre) == "HUELLA_NICOLAS";
+        _responderSi = true;
+        try { Pulsar(quitar); }
+        finally { _responderSi = false; }
+        Bombear();
+        string[] avisos;
+        lock (Dialogos) avisos = Dialogos.Skip(previos).ToArray();
+        Comprobar("Quitar la huella pide confirmación (No la conserva) y deja al socio con su ficha abierta y sin huella",
+            conservada && HuellaDe(nombre) == null && Escalar("SELECT COUNT_BIG(*) FROM dbo.Miembros WHERE id = " + id + ";") == 1
+                && avisos.Length == 3 && avisos[0].Contains("¿Quitar la huella de " + nombre) && avisos[0].Contains("Se conservan el socio, sus pagos") && avisos[2].Contains("Se quitó la huella")
+                && ficha.IsVisible && Nombre(ficha.DataContext) == nombre && !quitar.IsVisible && Equals(huella.Content, "Registrar") && Lectura("HUELLA_NICOLAS") == null
+                && Escalar("SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'SOCIO_QUITAR_HUELLA' AND entidadId = " + id + ";") == 1,
+            "conservada con No=" + conservada + ", huella=" + HuellaDe(nombre) + ", diálogos: " + string.Join(" / ", avisos));
+        CapturarElemento(ficha, "ficha-huella-quitada");
+
+        // Se registra otra y la quita «otro puesto»: sin el aviso local, aquí solo dbo.VersionHuellas puede descartar la copia en memoria.
+        HuellaMiembro_conexion huellas = new HuellaMiembro_conexion();
+        huellas.Guardar(id, "HUELLA_NICOLAS_2", null, Escalar("SELECT Version FROM dbo.VersionHuellas;"));
+        bool antes = Lectura("HUELLA_NICOLAS_2") == id;
+        long version = BiometricCache.Version;
+        Action aviso = NotificadorCambioMiembro.OnMiembroModificado;
+        NotificadorCambioMiembro.OnMiembroModificado = null;
+        try { huellas.Quitar(id, huellas.ObtenerMarca(id)); }
+        finally { NotificadorCambioMiembro.OnMiembroModificado = aviso; }
+        bool cargada = BiometricCache.EstaCargada && BiometricCache.Version == version;
+        long? retirada = Lectura("HUELLA_NICOLAS_2");
+        Comprobar("Una huella quitada en otro puesto deja de admitirse en la siguiente lectura, aunque este la tuviera en memoria",
+            antes && cargada && retirada == null, "antes=" + antes + ", caché cargada=" + cargada + ", retirada=" + retirada);
+
+        // Las vistas que siguen esperan los datos y los diálogos de antes.
+        huellas.Guardar(id, "HUELLA_NICOLAS", null, Escalar("SELECT Version FROM dbo.VersionHuellas;"));
+        typeof(MiembrosView).GetMethod("CargarMiembros", Todo).Invoke(vista, null);
+        Bombear();
+        lock (Dialogos) Dialogos.RemoveRange(previos, Dialogos.Count - previos);
     }
 
     // Miembros abre en «Activos»; quien busca a un vencido debe enterarse de que existe.
@@ -1529,7 +1590,7 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Uno', DATEAD
         }
     }
 
-    // Un MessageBox bloquearía la prueba para siempre: se anota su texto y se responde No (o Aceptar si no hay No).
+    // Un MessageBox bloquearía la prueba para siempre: se anota su texto y se responde No (Sí con _responderSi; Aceptar si no hay No).
     private static void VigilarDialogos()
     {
         while (true)
@@ -1553,7 +1614,7 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Uno', DATEAD
                 }
                 lock (Dialogos) Dialogos.Add(titulo + ": " + texto);
                 Anotar("Diálogo: " + titulo + ": " + texto);
-                PostMessage(h, 0x0111, GetDlgItem(h, 7) != IntPtr.Zero ? (IntPtr)7 : (GetDlgItem(h, 1) != IntPtr.Zero ? (IntPtr)1 : (IntPtr)2), IntPtr.Zero);
+                PostMessage(h, 0x0111, GetDlgItem(h, 7) != IntPtr.Zero ? (IntPtr)(_responderSi ? 6 : 7) : (GetDlgItem(h, 1) != IntPtr.Zero ? (IntPtr)1 : (IntPtr)2), IntPtr.Zero);
                 Thread.Sleep(300);
                 return true;
             }, IntPtr.Zero);

@@ -464,6 +464,82 @@ namespace Sistema_Gimnasio.Views
             }
         }
 
+        // Quita solo la huella (#11); para borrar al socio está «Eliminar miembro».
+        private void btnQuitarHuellaFicha_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                long idOperador = Autorizacion.Exigir(PermisoOperacion.EditarSocio, "Quitar huella de socio").Id;
+
+                if (!(fichaPanel.DataContext is DataRowView fila))
+                {
+                    return;
+                }
+
+                long id = (long)fila.Row["id"];
+                string nombre = fila.Row["nombre"].ToString();
+                HuellaMiembro_conexion huellas = new HuellaMiembro_conexion();
+                string marcaActual = huellas.ObtenerMarca(id);
+                if (marcaActual == null)
+                {
+                    AvisarHuellaYRecargar(nombre + " ya no tiene huella registrada.");
+                    return;
+                }
+
+                if (System.Windows.MessageBox.Show(
+                    "¿Quitar la huella de " + nombre + " (miembro #" + id + ")?\n\n" +
+                    "Se conservan el socio, sus pagos, su vigencia y sus entradas. Ya no podrá entrar con la huella: usa la entrada manual o registra otra.\n\n" +
+                    "Los respaldos ya hechos la conservan hasta que se borren.",
+                    "Quitar huella",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Warning,
+                    MessageBoxResult.No) != MessageBoxResult.Yes)
+                {
+                    return;
+                }
+
+                // La pregunta sigue abierta aunque la sesión se bloquee: quien entra después no confirma por quien preguntó.
+                OperadorAutenticado actual = SesionOperador.Actual;
+                if (actual != null && actual.Id != idOperador)
+                {
+                    AvisarHuellaYRecargar("No se quitó la huella: cambió el operador. Vuelve a intentarlo.");
+                    return;
+                }
+
+                huellas.Quitar(id, marcaActual);
+                AvisarHuellaYRecargar("Se quitó la huella de " + nombre + ".");
+            }
+            catch (AutorizacionException ex)
+            {
+                // Sin sesión el bloqueo ya está en marcha (inicio de sesión): no se apila un aviso modal encima.
+                if (SesionOperador.EstaAutenticado)
+                {
+                    System.Windows.MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
+            }
+            catch (HuellaCambioException ex)
+            {
+                AvisarHuellaYRecargar(ex.MarcaActual == null
+                    ? "La huella ya se había quitado en otro puesto."
+                    : "No se quitó la huella: se registró otra en otro puesto. Si también quieres quitar esa, vuelve a intentarlo.");
+            }
+            catch (InvalidOperationException ex)
+            {
+                // El socio ya no existe o falta la migración 011: no se escribió nada.
+                AvisarHuellaYRecargar(ex.Message);
+            }
+            catch (Exception ex)
+            {
+                System.Windows.MessageBox.Show("No se pudo confirmar si la huella se quitó. Vuelve a intentarlo. Detalle: " + ex.Message, "Error", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+
+        private void AvisarHuellaYRecargar(string mensaje)
+        {
+            CargarMiembros();
+            System.Windows.MessageBox.Show(mensaje, "Huella", MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+
         private void receiptButton_Click(object sender, RoutedEventArgs e)
         {
             try
@@ -885,6 +961,7 @@ namespace Sistema_Gimnasio.Views
             btnHuellaFicha.Visibility = huellaConocida && Autorizacion.TienePermisoActual(PermisoOperacion.EditarSocio)
                 ? Visibility.Visible
                 : Visibility.Collapsed;
+            btnQuitarHuellaFicha.Visibility = tieneHuella ? btnHuellaFicha.Visibility : Visibility.Collapsed;
             btnHuellaFicha.Content = tieneHuella ? "Reemplazar" : "Registrar";
             AutomationProperties.SetName(btnHuellaFicha, tieneHuella ? "Reemplazar huella" : "Registrar huella");
             fichaPanel.Visibility = Visibility.Visible;
