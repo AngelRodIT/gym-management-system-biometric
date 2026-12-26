@@ -1852,8 +1852,13 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Uno', DATEAD
                 if (entretanto != null && GetDlgItem(h, 7) != IntPtr.Zero)
                 {
                     _conPreguntaAbierta = null;
-                    try { _interfaz.Invoke(entretanto); }
-                    catch (Exception ex) { Anotar("Falló la acción con la pregunta abierta: " + ex.GetBaseException().Message); }
+                    // Con límite: si la acción abre otro diálogo, no termina hasta que este hilo lo responda.
+                    DispatcherOperation accion = _interfaz.BeginInvoke(new Action(() =>
+                    {
+                        try { entretanto(); }
+                        catch (Exception ex) { Anotar("Falló la acción con la pregunta abierta: " + ex.GetBaseException().Message); }
+                    }));
+                    if (accion.Wait(TimeSpan.FromSeconds(10)) != DispatcherOperationStatus.Completed) Anotar("La acción con la pregunta abierta sigue en curso a los 10 s");
                 }
                 PostMessage(h, 0x0111, GetDlgItem(h, 7) != IntPtr.Zero ? (IntPtr)(_responderSi ? 6 : 7) : (GetDlgItem(h, 1) != IntPtr.Zero ? (IntPtr)1 : (IntPtr)2), IntPtr.Zero);
                 Thread.Sleep(300);

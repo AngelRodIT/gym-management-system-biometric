@@ -163,7 +163,8 @@ namespace Gym_System.Core
 
                         tenia = marcaActual != null;
                         // Al quitar, la versión queda reservada hasta el final: si cambia, la cambió este borrado y no otro puesto.
-                        // Mismo orden que al guardar (socio y después versión); los lectores pueden seguir consultándola.
+                        // Mismo orden que al guardar (socio y después versión). La reserva no detiene a los lectores; el UPDATE sí, igual
+                        // que al guardar: desde que el trigger cambia la versión esperan hasta el COMMIT, así que ahí solo va la auditoría.
                         long? versionAntes = plantillaXml == null ? LeerVersionHuellas(conn, transaccion) : null;
                         TrasLeerHuellaActual?.Invoke();
 

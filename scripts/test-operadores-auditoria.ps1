@@ -1574,7 +1574,7 @@ namespace Gym_System.Tests
                                     segundo = Task.Run(() => (string)otroPuesto.Invoke(null, new object[] { adminCs, runtimeCs, usuarioRuntime, OtroUsuario, registra, PlantillaB + "_V" + completo, null, version, null }));
                                     EsperarBloqueo(adminCs, () => segundo.IsCompleted);
                                     espero = !segundo.IsCompleted;
-                                    // El lector de cualquier puesto sigue pudiendo consultar la versión: no espera al retiro.
+                                    // Reservada y aún sin borrar, los lectores pueden consultar la versión; solo esperan desde el UPDATE hasta el COMMIT.
                                     NoQuery(adminCs, "SET LOCK_TIMEOUT 1000; DECLARE @v BIGINT = (SELECT Version FROM dbo.VersionHuellas WHERE id = 1);");
                                 };
                                 string marca = huellas.ObtenerMarca(otro);
