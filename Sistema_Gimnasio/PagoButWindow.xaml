@@ -67,7 +67,7 @@
 
                                 <StackPanel Grid.Column="2">
                                     <TextBlock Text="Fecha de pago:" FontWeight="SemiBold" Foreground="{DynamicResource Ink}"/>
-                                    <DatePicker x:Name="datePickerPago" SelectedDate="{x:Static sys:DateTime.Now}" SelectedDateChanged="datePickerPago_SelectedDateChanged" Margin="0,4,0,0" Height="28"/>
+                                    <DatePicker x:Name="datePickerPago" AutomationProperties.Name="Fecha de pago" SelectedDate="{x:Static sys:DateTime.Now}" SelectedDateChanged="datePickerPago_SelectedDateChanged" Margin="0,4,0,0" Height="28"/>
                                 </StackPanel>
                             </Grid>
 
