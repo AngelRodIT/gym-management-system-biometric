@@ -1404,10 +1404,10 @@ public sealed class PruebaFicha : MarshalByRefObject
         Bombear();
     }
 
-    private static void Esperar(Func<bool> condicion)
+    private static void Esperar(Func<bool> condicion, int limiteMs = 8000)
     {
         System.Diagnostics.Stopwatch reloj = System.Diagnostics.Stopwatch.StartNew();
-        while (!condicion() && reloj.ElapsedMilliseconds < 8000) Bombear();
+        while (!condicion() && reloj.ElapsedMilliseconds < limiteMs) Bombear();
         Bombear();
     }
 
@@ -2504,6 +2504,8 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Uno', DATEAD
         bool oculto = false, tardioAntesDeEntrar = false;
         int abiertos = 0, vistos = 0;
         _vigilar = false;
+        // Si algo no avanza, vuelve a responderlos el vigía: 8 s desde el bloqueo. Abrirlos todos puede tardar más en un equipo lento.
+        System.Threading.Timer rescate = new System.Threading.Timer(o => _vigilar = true, null, 40000, Timeout.Infinite);
         _alVerInicioDeSesion = () =>
         {
             tardioAntesDeEntrar = respuestas.All(r => r != null) && abiertos == cuadros.Length + 1 && !HayCuadros();
@@ -2531,13 +2533,12 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Uno', DATEAD
             vistos = CuadrosVisibles();
             // Este llega después de bloquear y antes del inicio de sesión.
             Dispatcher.CurrentDispatcher.BeginInvoke(new Action(() => { MessageBox.Show("Llega tarde", "Tardío"); abiertos++; }));
+            rescate.Change(8000, Timeout.Infinite);
             oculto = Bloquear() && !HayCuadros();
         };
         siguiente();
         System.Diagnostics.Stopwatch reloj = System.Diagnostics.Stopwatch.StartNew();
-        // Si el bloqueo no los cierra, a los 8 s vuelve a responderlos el vigía.
-        System.Threading.Timer rescate = new System.Threading.Timer(o => _vigilar = true, null, 8000, Timeout.Infinite);
-        Esperar(() => _alVerInicioDeSesion == null && SesionOperador.EstaAutenticado && Application.Current.MainWindow.IsVisible);
+        Esperar(() => _alVerInicioDeSesion == null && SesionOperador.EstaAutenticado && Application.Current.MainWindow.IsVisible, 50000);
         rescate.Dispose();
         _vigilar = true;
         _alVerInicioDeSesion = null;
