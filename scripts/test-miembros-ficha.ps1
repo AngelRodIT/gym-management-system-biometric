@@ -114,8 +114,11 @@ public sealed class PruebaFicha : MarshalByRefObject
     private static readonly List<string> Resultados = new List<string>();
     // El vigía responde No a toda pregunta, salvo mientras una prueba confirma a propósito.
     private static volatile bool _responderSi;
+    private static volatile bool _vigilar = true;
     // Lo que ocurre en el hilo de interfaz con la siguiente pregunta abierta, antes de responderla.
     private static volatile Action _conPreguntaAbierta;
+    // Lo mismo con cualquier cuadro de mensaje, sea o no una pregunta.
+    private static volatile Action _conMensajeAbierto;
     private static Dispatcher _interfaz;
     private static string _salida;
     private static string _cs;
@@ -302,6 +305,7 @@ public sealed class PruebaFicha : MarshalByRefObject
         ProbarQuitarHuellaInterrumpida(vista, tabla, ficha);
         ProbarQuitarHuella(vista, tabla, ficha, huella);
         RecorrerVistas(ventana);
+        ProbarSalidaConSqlDetenido();
     }
 
     // «Sí» solo vale en la ficha y la sesión en que se preguntó; un error de SQL no quita nada (#11).
@@ -620,6 +624,7 @@ public sealed class PruebaFicha : MarshalByRefObject
         RecorrerConfiguracion(ventana, contenido);
         RecorrerAcceso();
         ProbarRelevoEnAcceso();
+        ProbarBloqueoConMensajes();
         RecorrerCobro();
 
         ProbarAvisoMigraciones(ventana);
@@ -1674,6 +1679,12 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Uno', DATEAD
     private static string _claveTurno;
     // Usuario y clave con los que se inicia sesión en la ventana real tras un bloqueo. Mientras tanto la prueba no cierra ninguna otra ventana.
     private static string[] _entrarComo;
+    // Lo que abre la sesión de quien entra cuando la ventana de inicio de sesión ya está a la vista, sin derivar otra vez la clave.
+    private static Action _alVerInicioDeSesion;
+    // Pulsa «Cerrar app» en el inicio de sesión.
+    private static bool _cerrarDesdeLogin;
+    // Lo que tardó en responder el último envío de credenciales en la ventana real.
+    private static long _msIngresar;
     // Lo que ocurre con el siguiente aviso abierto, en vez de aceptarlo.
     private static Action _conAvisoAbierto;
 
@@ -1699,12 +1710,14 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Uno', DATEAD
         return !SesionOperador.EstaAutenticado && !Application.Current.Windows.Cast<Window>().Any(w => w.IsVisible);
     }
 
+    // Sin clave, la sesión se abre sin derivarla.
     private static string[] BloquearYEntrar(string usuario, string clave)
     {
         int previos = DialogosPrevios();
-        _entrarComo = new[] { usuario, clave };
+        if (clave == null) _alVerInicioDeSesion = () => Entrar(usuario, null);
+        else _entrarComo = new[] { usuario, clave };
         Bloquear();
-        Esperar(() => SesionOperador.EstaAutenticado && SesionOperador.Actual.Usuario == _entrarComo[0] && Application.Current.MainWindow.IsVisible);
+        Esperar(() => SesionOperador.EstaAutenticado && (_entrarComo == null || SesionOperador.Actual.Usuario == _entrarComo[0]) && Application.Current.MainWindow.IsVisible);
         _entrarComo = null;
         return TomarDialogos(previos).Where(d => d.StartsWith("Entrada por revisar", StringComparison.Ordinal)).ToArray();
     }
@@ -1842,12 +1855,24 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Uno', DATEAD
                 oculto = Bloquear();
             };
             string[] sinAceptar = BloquearYEntrar("admin.ficha", _claveAdmin);
+            // Primero lo cierra con la X, que no cuenta como leído (#125).
+            bool cerradoConX = false;
+            _conAvisoAbierto = () =>
+            {
+                Window aviso = Application.Current.Windows.Cast<Window>().First(w => w.Title == "Entrada por revisar" && w.IsVisible);
+                aviso.Close();
+                cerradoConX = !aviso.IsVisible;
+            };
+            string[] conX = BloquearYEntrar("admin.ficha", null);
             string[] conPermiso = BloquearYEntrar("admin.ficha", _claveAdmin), despues = BloquearYEntrar("admin.ficha", _claveAdmin);
             Func<string, bool> sinDatos = d => d.Contains("no puede ver el detalle") && !d.Contains("socio") && !d.Contains("contingencia") && !d.Any(char.IsDigit);
             string contingenciaPerdida = "La entrada de contingencia del socio " + id;
             Comprobar("Quien no tiene permiso ve un aviso sin datos de la contingencia perdida; el detalle espera a quien sí lo tiene y, aceptado, no se repite (#122)",
                 sinPermiso.Length == 2 && sinPermiso.All(sinDatos) && conPermiso.Length == 1 && conPermiso[0].Contains(contingenciaPerdida) && despues.Length == 0,
                 "sin permiso: " + string.Join(" / ", sinPermiso) + "; con permiso: " + string.Join(" / ", conPermiso) + "; después: " + string.Join(" / ", despues));
+            Comprobar("Cerrar «Entrada por revisar» con la X no cuenta como leída: no insiste en esa sesión y vuelve a salir en la siguiente (#125)",
+                cerradoConX && conX.Length == 1 && conX[0].Contains(contingenciaPerdida) && conPermiso.Length == 1 && conPermiso[0].Contains(contingenciaPerdida),
+                "cerrado=" + cerradoConX + ", con la X: " + string.Join(" / ", conX) + "; en la sesión siguiente: " + string.Join(" / ", conPermiso));
             Comprobar("Bloquear con el detalle a la vista lo oculta; quien entra sin permiso no lo ve y vuelve a mostrarse a quien sí lo tiene (#122)",
                 oculto && sinAceptar.Length == 2 && sinAceptar[0].Contains(contingenciaPerdida) && sinDatos(sinAceptar[1]) && conPermiso.Length == 1 && conPermiso[0].Contains(contingenciaPerdida),
                 "oculto=" + oculto + ", al bloquear y entrar otro: " + string.Join(" / ", sinAceptar));
@@ -1955,6 +1980,396 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Uno', DATEAD
             alcanzado && bloqueada && entro == "turno.ficha" && dialogos.Length == 1 && pagos == (estado == "confirmado" ? 1 : 0) && entradas == 0 && alReabrir == (estado == "confirmado" ? "Seleccion" : "ResultadoIncierto")
                 && avisos.Length == 1 && avisos[0].Contains("El cobro del socio " + id + (estado == "confirmado" ? " quedó confirmado" : " estaba sin confirmar")) && avisos[0].Contains("NO quedó registrada"),
             "alcanzado=" + alcanzado + ", bloqueada=" + bloqueada + ", entró=" + entro + ", pagos=" + pagos + ", entradas=" + entradas + ", al reabrir=" + alReabrir + ", diálogos: " + string.Join(" / ", dialogos));
+    }
+
+    // ---------- Bloqueo con cuadros de mensaje abiertos y con SQL detenido (#125) ----------
+
+    // Pulsa «Bloquear» con el mensaje que abre la acción a la vista y entra otro operador. Devuelve qué falló; vacío si nada.
+    private static string BloquearConMensaje(Action abrir, Action alVerLogin = null)
+    {
+        PrepararRelevo();
+        const string denegadas = "SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'PERMISO_DENEGADO';";
+        long denegadasAntes = Escalar(denegadas);
+        int previos = DialogosPrevios();
+        bool oculto = false, terminado = false, terminoAntesDeEntrar = false;
+        string error = null;
+        _alVerInicioDeSesion = () =>
+        {
+            terminoAntesDeEntrar = terminado && !HayCuadros();
+            if (alVerLogin != null) alVerLogin();
+            Relevar();
+        };
+        _conMensajeAbierto = () => oculto = Bloquear() && !HayCuadros();
+        // Si el bloqueo no los cierra, el vigía responde «Sí».
+        _responderSi = true;
+        try { abrir(); }
+        catch (Exception ex) { error = ex.GetBaseException().Message; }
+        terminado = true;
+        Esperar(() => _alVerInicioDeSesion == null && SesionOperador.EstaAutenticado && Application.Current.MainWindow.IsVisible);
+        _responderSi = false;
+        _conMensajeAbierto = null;
+        string entro = SesionOperador.Actual == null ? "nadie" : SesionOperador.Actual.Usuario;
+        string[] dialogos = TomarDialogos(previos);
+        long sinSesion = Escalar(denegadas) - denegadasAntes;
+        Entrar("admin.ficha", _claveAdmin);
+        return oculto && terminoAntesDeEntrar && error == null && entro == "turno.ficha" && dialogos.Length == 1 && sinSesion == 0 ? ""
+            : "oculto=" + oculto + ", terminó antes de entrar otro=" + terminoAntesDeEntrar + ", error=" + error + ", entró=" + entro + ", operaciones sin sesión=" + sinSesion + ", diálogos: " + string.Join(" / ", dialogos);
+    }
+
+    private static bool HayCuadros() { return CuadrosVisibles() > 0; }
+
+    private static int CuadrosVisibles()
+    {
+        int total = 0;
+        EnumWindows((h, p) =>
+        {
+            uint pid;
+            GetWindowThreadProcessId(h, out pid);
+            StringBuilder clase = new StringBuilder(64);
+            GetClassName(h, clase, 64);
+            if (pid == GetCurrentProcessId() && clase.ToString() == "#32770" && IsWindowVisible(h)) total++;
+            return true;
+        }, IntPtr.Zero);
+        return total;
+    }
+
+    private static void ProbarBloqueoConMensajes()
+    {
+        PrepararRelevo();
+        ProbarRespuestasAlBloquear();
+        ProbarBloqueoConSqlDetenido();
+        ProbarIngresoConRevocacionEnCurso();
+        ProbarImpresionTrasBloqueo();
+
+        // Lo que sigue a cada mensaje: recargar la lista, y mostrar una ventana que avisó antes de abrirse y que el bloqueo ya cerró.
+        MiembrosView vista = new MiembrosView();
+        DataRowView fila = Fila(Campo<DataGrid>(vista, "membersDataGrid"), "Sofía Ramírez");
+        Action<string> pulsar = manejador => typeof(MiembrosView).GetMethod(manejador, Todo).Invoke(vista, new object[] { new Button { DataContext = fila }, new RoutedEventArgs() });
+        string alRecargar = BloquearConMensaje(() => pulsar("ActualizarEstados_Click"));
+        string alAbrir;
+        Escalar("EXEC sp_rename N'dbo.Membresias', N'MembresiasPrueba'; SELECT CAST(1 AS BIGINT);");
+        // También al volver a Inicio faltaría la tabla: se repone en cuanto se ve el inicio de sesión.
+        Action reponer = () => Escalar("IF OBJECT_ID(N'dbo.MembresiasPrueba') IS NOT NULL EXEC sp_rename N'dbo.MembresiasPrueba', N'Membresias'; SELECT CAST(1 AS BIGINT);");
+        try { alAbrir = BloquearConMensaje(() => pulsar("payButton_Click"), reponer); }
+        finally { reponer(); }
+        Comprobar("Lo que sigue a un mensaje cerrado por el bloqueo no actúa sin sesión: ni recarga, ni falla al mostrar una ventana ya cerrada, ni abre otro mensaje (#125)",
+            alRecargar == "" && alAbrir == "", "al recargar: " + alRecargar + "; al abrir el cobro: " + alAbrir);
+    }
+
+    // Varios cuadros a la vez, de WPF y de WinForms: cada uno se abre desde el bucle del anterior. Con el último a la vista se bloquea.
+    private static void ProbarRespuestasAlBloquear()
+    {
+        Func<string>[] cuadros =
+        {
+            () => MessageBox.Show("¿Seguro?", "Sí o no", MessageBoxButton.YesNo).ToString(),
+            () => MessageBox.Show("¿Seguro?", "Aceptar o cancelar", MessageBoxButton.OKCancel).ToString(),
+            () => MessageBox.Show("¿Seguro?", "Sí, no o cancelar", MessageBoxButton.YesNoCancel).ToString(),
+            () => System.Windows.Forms.MessageBox.Show("¿Seguro?", "WinForms", System.Windows.Forms.MessageBoxButtons.YesNo).ToString(),
+            () => MessageBox.Show("Referencia sintética", "Informativo", MessageBoxButton.OK) == MessageBoxResult.Yes ? "Yes" : "cerrado"
+        };
+        string[] respuestas = new string[cuadros.Length];
+        bool oculto = false, tardioAntesDeEntrar = false;
+        int abiertos = 0, vistos = 0;
+        _vigilar = false;
+        _alVerInicioDeSesion = () =>
+        {
+            tardioAntesDeEntrar = respuestas.All(r => r != null) && abiertos == cuadros.Length + 1 && !HayCuadros();
+            Relevar();
+        };
+        Action paso = null;
+        // Un temporizador por paso: el de un paso que abre un cuadro no vuelve a sonar hasta que ese cuadro se cierra.
+        Action siguiente = () =>
+        {
+            DispatcherTimer turno = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(30) };
+            turno.Tick += (s, e) => { turno.Stop(); paso(); };
+            turno.Start();
+        };
+        paso = () =>
+        {
+            if (CuadrosVisibles() < abiertos) { siguiente(); return; }
+            if (abiertos < cuadros.Length)
+            {
+                int i = abiertos++;
+                siguiente();
+                respuestas[i] = cuadros[i]();
+                return;
+            }
+
+            vistos = CuadrosVisibles();
+            // Este llega después de bloquear y antes del inicio de sesión.
+            Dispatcher.CurrentDispatcher.BeginInvoke(new Action(() => { MessageBox.Show("Llega tarde", "Tardío"); abiertos++; }));
+            oculto = Bloquear() && !HayCuadros();
+        };
+        siguiente();
+        System.Diagnostics.Stopwatch reloj = System.Diagnostics.Stopwatch.StartNew();
+        // Si el bloqueo no los cierra, a los 8 s vuelve a responderlos el vigía.
+        System.Threading.Timer rescate = new System.Threading.Timer(o => _vigilar = true, null, 8000, Timeout.Infinite);
+        Esperar(() => _alVerInicioDeSesion == null && SesionOperador.EstaAutenticado && Application.Current.MainWindow.IsVisible);
+        rescate.Dispose();
+        _vigilar = true;
+        _alVerInicioDeSesion = null;
+        Entrar("admin.ficha", _claveAdmin);
+        Comprobar("«Bloquear» cierra los cuadros de mensaje abiertos y responde «No» o «Cancelar», nunca «Sí»; uno que llega después también se cierra, y termina antes de que entre nadie (#125)",
+            oculto && vistos == cuadros.Length && tardioAntesDeEntrar && string.Join(",", respuestas) == "No,Cancel,Cancel,No,cerrado",
+            "a la vista=" + vistos + ", ocultos=" + oculto + ", antes de entrar=" + tardioAntesDeEntrar + ", respuestas=" + string.Join(",", respuestas) + ", ms=" + reloj.ElapsedMilliseconds);
+    }
+
+    // Otro puesto retiene la sesión de quien bloquea y toda la auditoría: ni la revocación ni la auditoría pueden terminar.
+    private static SqlTransaction DetenerSql(SqlConnection otroPuesto, bool tambienAuditoria = true)
+    {
+        otroPuesto.Open();
+        SqlTransaction retencion = otroPuesto.BeginTransaction();
+        using (SqlCommand cmd = new SqlCommand("UPDATE dbo.SesionesOperador SET CerradaUtc = CerradaUtc WHERE CerradaUtc IS NULL AND TokenHash = @h; IF @@ROWCOUNT <> 1 THROW 50000, N'No está la sesión actual', 1;"
+            + (tambienAuditoria ? " SELECT TOP (0) id FROM dbo.AuditoriaOperaciones WITH (TABLOCKX, HOLDLOCK);" : ""), otroPuesto, retencion))
+        {
+            cmd.Parameters.Add("@h", SqlDbType.VarBinary, 32).Value = HashSesionActual();
+            cmd.ExecuteNonQuery();
+        }
+        return retencion;
+    }
+
+    private static byte[] HashSesionActual()
+    {
+        byte[] token = (byte[])typeof(OperadorAutenticado).GetProperty("TokenSesionServidor", Todo).GetValue(SesionOperador.Actual, null);
+        using (System.Security.Cryptography.SHA256 sha = System.Security.Cryptography.SHA256.Create()) return sha.ComputeHash(token);
+    }
+
+    private static bool Revocada(byte[] hash)
+    {
+        return Escalar("SELECT COUNT_BIG(*) FROM dbo.SesionesOperador WITH (NOLOCK) WHERE CerradaUtc IS NOT NULL AND TokenHash = 0x" + BitConverter.ToString(hash).Replace("-", "") + ";") == 1;
+    }
+
+    private static int Pendientes() { return (int)typeof(SesionOperador).GetMethod("ContarPendientesRevocacion", Todo).Invoke(null, null); }
+
+    private const string CierresDeAdmin = "SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WITH (NOLOCK) WHERE operacion = N'SESION_LOGOUT' AND operadorUsuario = N'admin.ficha';";
+
+    private static void ProbarBloqueoConSqlDetenido()
+    {
+        MiembrosView vista = new MiembrosView();
+        DataRowView fila = Fila(Campo<DataGrid>(vista, "membersDataGrid"), "Sofía Ramírez");
+        Esperar(() => Pendientes() == 0);
+        byte[] sesion = HashSesionActual();
+        long cierres = Escalar(CierresDeAdmin);
+        int previos = DialogosPrevios();
+        bool detenido = false, oculto = false, sinCompletar = false;
+        long espera = -1;
+        using (SqlConnection otroPuesto = new SqlConnection(_cs))
+        {
+            SqlTransaction retencion = null;
+            System.Diagnostics.Stopwatch reloj = new System.Diagnostics.Stopwatch();
+            _alVerInicioDeSesion = () =>
+            {
+                espera = reloj.ElapsedMilliseconds;
+                sinCompletar = !Revocada(sesion) && Escalar(CierresDeAdmin) == cierres && Pendientes() == 1;
+                Relevar();
+            };
+            _conMensajeAbierto = () =>
+            {
+                retencion = DetenerSql(otroPuesto);
+                detenido = true;
+                reloj.Start();
+                oculto = Bloquear() && !HayCuadros();
+            };
+            _responderSi = true;
+            typeof(MiembrosView).GetMethod("trashButton_Click", Todo).Invoke(vista, new object[] { new Button { DataContext = fila }, new RoutedEventArgs() });
+            Esperar(() => _alVerInicioDeSesion == null && SesionOperador.EstaAutenticado && Application.Current.MainWindow.IsVisible);
+            _responderSi = false;
+            // La revocación agota sus 3 s y la auditoría queda esperando: SQL vuelve cuando ya entró otro operador.
+            Esperar(() => Escalar("SELECT COUNT_BIG(*) FROM sys.dm_exec_requests r CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) t WHERE r.blocking_session_id <> 0 AND t.text LIKE N'%INSERT INTO dbo.AuditoriaOperaciones%';") > 0);
+            if (retencion != null) retencion.Rollback();
+        }
+        string entro = SesionOperador.Actual.Usuario;
+        Esperar(() => Escalar(CierresDeAdmin) > cierres);
+        long auditados = Escalar(CierresDeAdmin) - cierres;
+        bool quedoPendiente = !Revocada(sesion) && Pendientes() == 1;
+        ServicioOperadores.ReintentarRevocacionesPendientesSeguro();
+        string[] dialogos = TomarDialogos(previos);
+        Comprobar("Con SQL detenido y una pregunta abierta, el inicio de sesión sale enseguida; la auditoría queda a nombre de quien bloqueó aunque ya haya entrado otro, y la revocación, pendiente hasta reintentarla (#125)",
+            detenido && oculto && espera >= 0 && espera < 10000 && sinCompletar && entro == "turno.ficha" && auditados == 1 && quedoPendiente && Revocada(sesion) && Pendientes() == 0,
+            "oculto=" + oculto + ", ms hasta el inicio de sesión=" + espera + ", sin completar al verlo=" + sinCompletar + ", entró=" + entro + ", auditados=" + auditados + ", quedó pendiente=" + quedoPendiente + ", revocada al reintentar=" + Revocada(sesion));
+        Comprobar("Bloquear con la pregunta de eliminar a un socio abierta no lo elimina ni abre otro mensaje (#125)",
+            dialogos.Length == 1 && Escalar("SELECT COUNT_BIG(*) FROM dbo.Miembros WHERE nombre = N'Sofía Ramírez';") == 1, "diálogos: " + string.Join(" / ", dialogos));
+        Entrar("admin.ficha", _claveAdmin);
+    }
+
+    // Solo está detenida la revocación de quien bloqueó: se comparan dos envíos reales de credenciales, con y sin ella en curso. La diferencia
+    // no incluye lo que tarda en derivarse la clave.
+    private static void ProbarIngresoConRevocacionEnCurso()
+    {
+        BloquearYEntrar("turno.ficha", _claveTurno);
+        long normal = _msIngresar;
+        ServicioOperadores.EsperarCierresEnCurso(TimeSpan.FromSeconds(10));
+        Entrar("admin.ficha", _claveAdmin);
+        byte[] sesion = HashSesionActual();
+        long conRevocacion;
+        bool enCurso;
+        string entro;
+        using (SqlConnection otroPuesto = new SqlConnection(_cs))
+        {
+            SqlTransaction retencion = DetenerSql(otroPuesto, false);
+            BloquearYEntrar("turno.ficha", _claveTurno);
+            conRevocacion = _msIngresar;
+            enCurso = !Revocada(sesion) && Pendientes() == 1;
+            entro = SesionOperador.Actual.Usuario;
+            retencion.Rollback();
+        }
+        ServicioOperadores.EsperarCierresEnCurso(TimeSpan.FromSeconds(10));
+        ServicioOperadores.ReintentarRevocacionesPendientesSeguro();
+        // Sin el arreglo se suman los 3 s que agota el reintento.
+        Comprobar("Quien entra con la revocación anterior todavía en curso no espera por ella al enviar sus credenciales, y la revocación no se pierde (#125)",
+            enCurso && entro == "turno.ficha" && conRevocacion - normal < 2000 && Revocada(sesion) && Pendientes() == 0,
+            "ms al enviar: normal=" + normal + ", con la revocación en curso=" + conRevocacion + "; en curso al entrar=" + enCurso + ", entró=" + entro + ", revocada después=" + Revocada(sesion));
+        Entrar("admin.ficha", _claveAdmin);
+    }
+
+    // Las tres vías: el cobro confirmado, la reimpresión desde el historial y Ctrl+P en el visor. El diálogo de imprimir es del sistema: aquí
+    // se sustituye por uno que, abierto, deja bloquear y entrar a otro operador, y después se acepta.
+    private static void ProbarImpresionTrasBloqueo()
+    {
+        long id = Escalar("SELECT id FROM dbo.Miembros WHERE nombre = N'Cobro confirmado';");
+        Func<ComprobanteInterno> comprobante = () => new Miembro_Conexion().ObtenerComprobantesPorMiembro(id).First();
+        Action<ComprobanteWindow> conCtrlP = v => ApplicationCommands.Print.Execute(null, Campo<FlowDocumentScrollViewer>(v, "docViewerComprobante"));
+        Action<ComprobanteWindow> conBoton = v => Pulsar(Campo<Button>(v, "btnImprimir"));
+        Action<Action<ComprobanteWindow>> desdeHistorial = imprimir =>
+        {
+            HistorialComprobantesWindow historial = new HistorialComprobantesWindow(id, "Cobro confirmado");
+            historial.Show();
+            Bombear();
+            DataGrid lista = Campo<DataGrid>(historial, "dgComprobantes");
+            lista.SelectedItem = lista.Items[0];
+            EventHandler alAbrir = null;
+            alAbrir = (s, e) =>
+            {
+                ComponentDispatcher.EnterThreadModal -= alAbrir;
+                Dispatcher.CurrentDispatcher.BeginInvoke(new Action(() =>
+                {
+                    ComprobanteWindow reimpresion = Application.Current.Windows.OfType<ComprobanteWindow>().Last();
+                    imprimir(reimpresion);
+                    reimpresion.Close();
+                }), DispatcherPriority.Normal);
+            };
+            ComponentDispatcher.EnterThreadModal += alAbrir;
+            Pulsar(Campo<Button>(historial, "btnVerComprobante"));
+            historial.Close();
+        };
+        Action desdeCobro = () =>
+        {
+            PagoButWindow cobro = new PagoButWindow(id);
+            cobro.Show();
+            Bombear();
+            ((CoordinadorEstadoCobro)Campo<object>(cobro, "_coordinador")).RegistrarConfirmado(comprobante(), false);
+            Pulsar(Campo<Button>(cobro, "btnImprimirComprobante"));
+            cobro.Close();
+        };
+        Dictionary<string, Action> vias = new Dictionary<string, Action>
+        {
+            { "cobro", desdeCobro },
+            { "historial", () => desdeHistorial(conBoton) },
+            { "historial con Ctrl+P", () => desdeHistorial(conCtrlP) }
+        };
+        PropertyInfo elegir = typeof(ComprobanteDocumentoBuilder).GetProperty("ElegirImpresora", Todo), enviar = typeof(ComprobanteDocumentoBuilder).GetProperty("Enviar", Todo);
+        object elegirReal = elegir.GetValue(null, null), enviarReal = enviar.GetValue(null, null);
+        List<string> fallos = new List<string>();
+        int pedidas = 0, enviadas = 0;
+        bool bloquear = false;
+        Func<PrintDialog, bool> aceptar = d =>
+        {
+            pedidas++;
+            if (!bloquear) return true;
+            _alVerInicioDeSesion = Relevar;
+            Bloquear();
+            Esperar(() => _alVerInicioDeSesion == null && SesionOperador.EstaAutenticado && Application.Current.MainWindow.IsVisible);
+            return true;
+        };
+        Action<PrintDialog, ComprobanteInterno, bool> contar = (d, c, r) => enviadas++;
+        try
+        {
+            elegir.SetValue(null, aceptar, null);
+            enviar.SetValue(null, contar, null);
+            foreach (KeyValuePair<string, Action> via in vias)
+            {
+                foreach (bool conBloqueo in new[] { false, true })
+                {
+                    pedidas = enviadas = 0;
+                    bloquear = conBloqueo;
+                    int previos = DialogosPrevios();
+                    // Sin bloqueo, la prueba no debe cerrar la ventana del comprobante; no se llega a ver ningún inicio de sesión.
+                    if (!conBloqueo) _alVerInicioDeSesion = () => { };
+                    via.Value();
+                    _alVerInicioDeSesion = null;
+                    Bombear();
+                    string[] dialogos = TomarDialogos(previos);
+                    bool avisado = dialogos.Length == 1 && dialogos[0].Contains("No se imprimió: la sesión cambió");
+                    if (pedidas != 1 || enviadas != (conBloqueo ? 0 : 1) || (conBloqueo ? !avisado : dialogos.Length != 0))
+                        fallos.Add(via.Key + (conBloqueo ? " tras bloquear" : "") + ": diálogos de imprimir=" + pedidas + ", impresos=" + enviadas + ", mensajes=" + string.Join(" / ", dialogos));
+                    if (conBloqueo) Entrar("admin.ficha", _claveAdmin);
+                }
+            }
+        }
+        finally
+        {
+            elegir.SetValue(null, elegirReal, null);
+            enviar.SetValue(null, enviarReal, null);
+            _alVerInicioDeSesion = null;
+        }
+        Comprobar("Aceptar el diálogo de imprimir después de bloquear y entrar otro no imprime el comprobante, desde el cobro, el historial o Ctrl+P; sin bloqueo sí imprime (#125)",
+            fallos.Count == 0, fallos.Count == 0 ? string.Join(", ", vias.Keys) : string.Join(" | ", fallos));
+    }
+
+    // OnExit de la aplicación, sin crear App (abriría su inicio de sesión). Al final: libera el lector y cierra la aplicación.
+    private static void ProbarSalidaConSqlDetenido()
+    {
+        Esperar(() => Pendientes() == 0);
+        byte[] sesion = HashSesionActual();
+        long cierres = Escalar(CierresDeAdmin);
+        App app = (App)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(App));
+        ExitEventArgs args = (ExitEventArgs)Activator.CreateInstance(typeof(ExitEventArgs), Todo, null, new object[] { 0 }, null);
+        System.Diagnostics.Stopwatch reloj = new System.Diagnostics.Stopwatch();
+        using (SqlConnection otroPuesto = new SqlConnection(_cs))
+        {
+            SqlTransaction retencion = DetenerSql(otroPuesto);
+            reloj.Start();
+            typeof(App).GetMethod("OnExit", Todo).Invoke(app, new object[] { args });
+            reloj.Stop();
+            Comprobar("Con SQL detenido, salir de la aplicación no espera más que el límite y deja la revocación pendiente (#125)",
+                reloj.ElapsedMilliseconds >= 4000 && reloj.ElapsedMilliseconds < 8000 && !SesionOperador.EstaAutenticado && !Revocada(sesion) && Pendientes() == 1 && Escalar(CierresDeAdmin) == cierres,
+                "ms=" + reloj.ElapsedMilliseconds + ", pendientes=" + Pendientes());
+            retencion.Rollback();
+        }
+        ServicioOperadores.EsperarCierresEnCurso(TimeSpan.FromSeconds(10));
+        ServicioOperadores.ReintentarRevocacionesPendientesSeguro();
+
+        // Se bloquea y se pulsa «Cerrar app» en el inicio de sesión, con el cierre de quien bloqueó todavía en curso: SQL vuelve al segundo.
+        Entrar("admin.ficha", _claveAdmin);
+        byte[] bloqueada = HashSesionActual();
+        cierres = Escalar(CierresDeAdmin);
+        bool enCurso = false, completado = false;
+        long ms = -1;
+        using (SqlConnection otroPuesto = new SqlConnection(_cs))
+        {
+            SqlTransaction retencion = DetenerSql(otroPuesto);
+            Application.Current.Exit += (s, e) =>
+            {
+                enCurso = !SesionOperador.EstaAutenticado && !Revocada(bloqueada) && Escalar(CierresDeAdmin) == cierres;
+                System.Threading.Tasks.Task vuelve = System.Threading.Tasks.Task.Run(() => { Thread.Sleep(1000); retencion.Rollback(); });
+                System.Diagnostics.Stopwatch salida = System.Diagnostics.Stopwatch.StartNew();
+                typeof(App).GetMethod("OnExit", Todo).Invoke(app, new object[] { args });
+                ms = salida.ElapsedMilliseconds;
+                completado = Revocada(bloqueada) && Escalar(CierresDeAdmin) == cierres + 1;
+                vuelve.Wait();
+                // La prueba no arrancó con Application.Run: el bucle de mensajes lo termina ella.
+                Dispatcher.CurrentDispatcher.BeginInvokeShutdown(DispatcherPriority.Normal);
+            };
+            _cerrarDesdeLogin = true;
+            // Si no se llega a salir, la prueba falla en vez de colgarse.
+            DispatcherTimer limite = new DispatcherTimer { Interval = TimeSpan.FromSeconds(20) };
+            limite.Tick += (s, e) => Dispatcher.CurrentDispatcher.BeginInvokeShutdown(DispatcherPriority.Send);
+            limite.Start();
+            Bloquear();
+            Dispatcher.Run();
+        }
+        Comprobar("Salir desde el inicio de sesión con el cierre anterior en curso espera a que se revoque y se audite, sin pasar del límite (#125)",
+            enCurso && completado && ms < 8000 && Pendientes() == 0, "en curso al salir=" + enCurso + ", completado al terminar=" + completado + ", ms=" + ms + ", pendientes=" + Pendientes());
     }
 
     // La sesión termina sola (como al revocarla el servidor) y la ventana de cobro rechaza la operación antes de que la aplicación se bloquee.
@@ -2202,6 +2617,7 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Uno', DATEAD
     {
         while (true)
         {
+            if (!_vigilar) { Thread.Sleep(100); continue; }
             EnumWindows((h, p) =>
             {
                 uint pid;
@@ -2223,10 +2639,10 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Uno', DATEAD
                 if (titulo.Length + texto.Length == 0) return true;
                 lock (Dialogos) Dialogos.Add(titulo + ": " + texto);
                 Anotar("Diálogo: " + titulo + ": " + texto);
-                Action entretanto = _conPreguntaAbierta;
-                if (entretanto != null && GetDlgItem(h, 7) != IntPtr.Zero)
+                Action entretanto = _conMensajeAbierto ?? (GetDlgItem(h, 7) != IntPtr.Zero ? _conPreguntaAbierta : null);
+                if (entretanto != null)
                 {
-                    _conPreguntaAbierta = null;
+                    _conPreguntaAbierta = _conMensajeAbierto = null;
                     // Con límite: si la acción abre otro diálogo, no termina hasta que este hilo lo responda.
                     DispatcherOperation accion = _interfaz.BeginInvoke(new Action(() =>
                     {
@@ -2258,13 +2674,31 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Uno', DATEAD
             else Pulsar(Descendientes<Button>(aviso).First(b => Equals(b.Content, "Aceptar")));
             return;
         }
+        if (_cerrarDesdeLogin)
+        {
+            LoginWindow abierto = Application.Current.Windows.OfType<LoginWindow>().FirstOrDefault(w => w.IsVisible);
+            if (abierto != null) Pulsar(Campo<Button>(abierto, "btnCancelar"));
+            return;
+        }
+        if (_alVerInicioDeSesion != null)
+        {
+            LoginWindow visible = Application.Current.Windows.OfType<LoginWindow>().FirstOrDefault(w => w.IsVisible);
+            if (visible == null) return;
+            Action alVerlo = _alVerInicioDeSesion;
+            _alVerInicioDeSesion = null;
+            alVerlo();
+            visible.DialogResult = true;
+            return;
+        }
         if (_entrarComo != null)
         {
             LoginWindow login = Application.Current.Windows.OfType<LoginWindow>().FirstOrDefault(w => w.IsVisible);
             if (login == null) return;
             Campo<TextBox>(login, "txtUsuario").Text = _entrarComo[0];
             Campo<PasswordBox>(login, "pwdClave").Password = _entrarComo[1];
+            System.Diagnostics.Stopwatch envio = System.Diagnostics.Stopwatch.StartNew();
             Pulsar(Campo<Button>(login, "btnIngresar"));
+            _msIngresar = envio.ElapsedMilliseconds;
             return;
         }
         foreach (Window abierta in Application.Current.Windows.Cast<Window>().ToList())

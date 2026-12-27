@@ -18,7 +18,12 @@
         <Border Grid.Row="0" Background="{DynamicResource CardBg}" BorderBrush="{DynamicResource CardBorder}" BorderThickness="1" CornerRadius="6" Padding="4">
             <FlowDocumentScrollViewer x:Name="docViewerComprobante"
                                       VerticalScrollBarVisibility="Auto"
-                                      IsToolBarVisible="False"/>
+                                      IsToolBarVisible="False">
+                <!-- Ctrl+P: sin esto, el visor imprime por su cuenta, sin comprobar el permiso ni la sesión (#125). -->
+                <FlowDocumentScrollViewer.CommandBindings>
+                    <CommandBinding Command="ApplicationCommands.Print" Executed="btnImprimir_Click"/>
+                </FlowDocumentScrollViewer.CommandBindings>
+            </FlowDocumentScrollViewer>
         </Border>
 
         <StackPanel Grid.Row="1" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">

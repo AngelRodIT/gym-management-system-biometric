@@ -165,34 +165,39 @@ namespace Sistema_Gimnasio
         private void MostrarAvisosPendientes()
         {
             int reservados = 0;
+            // Cerrado con la X: no cuenta como leído y espera al siguiente inicio de sesión (#125).
+            List<KeyValuePair<PermisoOperacion, string>> sinLeer = new List<KeyValuePair<PermisoOperacion, string>>();
             long sesion = SesionOperador.Generacion;
             if (_sesionConAviso == sesion) return;
 
             _sesionConAviso = sesion;
             while (SesionOperador.EstaAutenticado && SesionOperador.Generacion == sesion)
             {
-                List<KeyValuePair<PermisoOperacion, string>> visibles = _avisosPendientes.Where(a => Autorizacion.TienePermisoActual(a.Key)).ToList();
+                ILookup<bool, KeyValuePair<PermisoOperacion, string>> avisos = _avisosPendientes.ToLookup(a => Autorizacion.TienePermisoActual(a.Key));
+                List<KeyValuePair<PermisoOperacion, string>> visibles = avisos[true].Where(a => !sinLeer.Contains(a)).ToList();
                 List<string> textos = visibles.Select(a => a.Value).ToList();
-                if (_avisosPendientes.Count - visibles.Count > reservados)
+                if (avisos[false].Count() > reservados)
                 {
                     textos.Add("Una entrada pedida en una sesión anterior quedó por revisar. Tu cuenta no puede ver el detalle: avisa a quien la pidió o a un administrador.");
                 }
 
-                reservados = _avisosPendientes.Count - visibles.Count;
+                reservados = avisos[false].Count();
                 if (textos.Count == 0) break;
-                AbrirAviso(string.Join("\n\n", textos));
 
-                // Si lo cerró un bloqueo, nadie lo aceptó: se conserva para el siguiente inicio de sesión.
-                if (SesionOperador.EstaAutenticado && SesionOperador.Generacion == sesion) visibles.ForEach(a => _avisosPendientes.Remove(a));
+                // Si lo cerró un bloqueo o la X, nadie lo aceptó: se conserva para el siguiente inicio de sesión.
+                if (AbrirAviso(string.Join("\n\n", textos))) visibles.ForEach(a => _avisosPendientes.Remove(a));
+                else sinLeer.AddRange(visibles);
             }
 
             if (_sesionConAviso == sesion) _sesionConAviso = null;
         }
 
         // Una ventana y no un MessageBox: el bloqueo la oculta y la cierra como a las demás, y no deja los datos a la vista (#122).
-        private void AbrirAviso(string texto)
+        // Devuelve si se pulsó «Aceptar».
+        private bool AbrirAviso(string texto)
         {
-            Button aceptar = new Button { Content = "Aceptar", IsDefault = true, IsCancel = true, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 16, 0, 0) };
+            bool aceptado = false;
+            Button aceptar = new Button { Content = "Aceptar", IsDefault = true, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 16, 0, 0) };
             aceptar.SetResourceReference(StyleProperty, "PrimaryAction");
             StackPanel contenido = new StackPanel { Margin = new Thickness(20) };
             contenido.Children.Add(new TextBlock { Text = texto, TextWrapping = TextWrapping.Wrap, FontSize = 14 });
@@ -209,8 +214,9 @@ namespace Sistema_Gimnasio
             };
             aviso.SetResourceReference(BackgroundProperty, "DialogBg");
             aviso.SetResourceReference(ForegroundProperty, "Ink");
-            aceptar.Click += (s, e) => aviso.Close();
+            aceptar.Click += (s, e) => { aceptado = true; aviso.Close(); };
             aviso.ShowDialog();
+            return aceptado;
         }
 
         private void BloquearPorInactividadOCambio(bool porInactividad, string mensajeBloqueo)
@@ -227,11 +233,13 @@ namespace Sistema_Gimnasio
             // Primero se oculta todo y se cierra la sesión; las ventanas se cierran después. Así no depende de SQL ni de lo que responda una
             // ventana: con la sesión abierta, la de un cobro en curso no se deja cerrar y abre un mensaje. Ocultar una ventana modal hace además
             // que su ShowDialog vuelva; si solo se cerrara su dueña, no volvería y no se avisaría de la entrada pendiente (#122).
+            // Los cuadros de mensaje van antes: se responden como «No» y lo que sigue a cada uno se ejecuta ya sin sesión (#125).
+            CuadrosMensaje.Cerrar();
             OcultarVentanas();
 
             try
             {
-                new ServicioOperadores().CerrarSesion(porInactividad: porInactividad);
+                new ServicioOperadores().CerrarSesionSinEsperar(porInactividad: porInactividad);
             }
             catch
             {
@@ -243,6 +251,11 @@ namespace Sistema_Gimnasio
             // Lo que el operador anterior buscó no debe verse al volver a entrar (otro operador, otro contexto).
             txtBusquedaGlobal.Clear();
 
+            DiferirLoginDesbloqueo(porInactividad, mensajeBloqueo, usuarioPrevio);
+        }
+
+        private void DiferirLoginDesbloqueo(bool porInactividad, string mensajeBloqueo, string usuarioPrevio)
+        {
             // Diferir LoginWindow.ShowDialog() para permitir que cualquier bucle modal activo
             // (FormAgregar/FormEditar en WinForms o diálogos WPF) termine antes de mostrar el login.
             Dispatcher.BeginInvoke(
@@ -252,6 +265,14 @@ namespace Sistema_Gimnasio
 
         private void MostrarLoginDesbloqueo(bool porInactividad, string mensajeBloqueo, string usuarioPrevio)
         {
+            // Un mensaje abierto después de bloquear: se cierra y se espera a que termine quien lo abrió. Si no, el inicio de sesión se
+            // abriría dentro de él y lo que lo sigue se ejecutaría con la sesión de quien entre (#125).
+            if (CuadrosMensaje.Cerrar() > 0)
+            {
+                DiferirLoginDesbloqueo(porInactividad, mensajeBloqueo, usuarioPrevio);
+                return;
+            }
+
             bool entro = false;
             try
             {
@@ -544,6 +565,7 @@ namespace Sistema_Gimnasio
             {
                 CerrarVentanaAccesoSiAbierta();
                 _ventanaAcceso = new SistemaAcceso();
+                if (!SesionOperador.EstaAutenticado) return; // El bloqueo ya la cerró (#125).
                 _ventanaAcceso.Closed += (s, args) => _ventanaAcceso = null;
                 _ventanaAcceso.Show();
             }
@@ -568,6 +590,7 @@ namespace Sistema_Gimnasio
             {
                 CerrarVentanaAccesoSiAbierta();
                 SistemaAcceso ventana = new SistemaAcceso(true);
+                if (!SesionOperador.EstaAutenticado) return; // El bloqueo ya la cerró (#125).
                 _ventanaAcceso = ventana;
                 ventana.Closed += (s, args) =>
                 {
@@ -623,7 +646,9 @@ namespace Sistema_Gimnasio
         {
             EjecutarConPermiso(PermisoOperacion.GestionarOperadores, "Administrar usuarios y roles", () =>
             {
-                UsuariosWindow ventana = new UsuariosWindow { Owner = this };
+                UsuariosWindow ventana = new UsuariosWindow();
+                if (!SesionOperador.EstaAutenticado) return; // El bloqueo ya la cerró (#125).
+                ventana.Owner = this;
                 ventana.ShowDialog();
             });
         }

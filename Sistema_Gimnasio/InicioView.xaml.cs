@@ -52,6 +52,8 @@ namespace Sistema_Gimnasio
                 Autorizacion.Exigir(PermisoOperacion.CobrarPlan, "Cobrar plan de membresía");
 
                 PagoButWindow pagoWindow = new PagoButWindow(socio.Id);
+                // Se bloqueó con un mensaje de la propia apertura a la vista: la ventana ya está cerrada y no se puede mostrar (#125).
+                if (!SesionOperador.EstaAutenticado) return;
                 pagoWindow.ShowDialog();
 
                 // Si la sesión se cerró durante el cobro, el bloqueo ya llevó al login: no se recarga sin sesión.

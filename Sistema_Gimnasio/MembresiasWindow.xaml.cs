@@ -313,6 +313,9 @@ namespace Sistema_Gimnasio.Views
 
         private void CargarMembresia()
         {
+            // Tras un mensaje que cerró el bloqueo ya no hay sesión (#125).
+            if (!SesionOperador.EstaAutenticado) return;
+
             try
             {
                 bool incluirRetiradas = chkMostrarRetiradas == null || chkMostrarRetiradas.IsChecked == true;

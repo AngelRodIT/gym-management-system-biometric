@@ -525,6 +525,9 @@ namespace Sistema_Gimnasio
 
         private void CargarComboMembresias()
         {
+            // Tras un mensaje que cerró el bloqueo ya no hay sesión (#125).
+            if (!SesionOperador.EstaAutenticado) return;
+
             try
             {
                 Membresias_conexion conexion = _crearMembresiasConexion();
