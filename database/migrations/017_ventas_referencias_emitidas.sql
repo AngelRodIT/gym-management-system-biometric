@@ -10,14 +10,17 @@
  PROPÓSITO (#129):
  - dbo.VentasReferenciasEmitidas y dbo.usp_Venta_EmitirReferencia (recepción y administración): cada venta queda anunciada en
    el servidor antes de cobrarla, con operador, hora, puesto y productos. Si la aplicación se cierra con un intento aún en
-   curso, al volver a abrirla se reconoce y hay que verificarlo o anularlo antes de repetir la venta.
- - dbo.usp_Venta_Registrar exige una referencia emitida (50158) y no anulada (50156).
- - FK_Ventas_ReferenciaEmitida lo garantiza también en la tabla: aunque se vuelva a ejecutar la 016, que instala el
+   curso, al volver a abrirla se reconoce y hay que verificarlo o anularlo antes de repetir la venta. Las emisiones van de una
+   en una: si aparece una venta igual después de lo que vio el operador, la nueva se rechaza (50159) y se le vuelve a preguntar.
+ - dbo.usp_Venta_Registrar exige una referencia emitida (50158) hace menos de 12 horas y no anulada (50156).
+ - dbo.usp_Venta_AnularReferencia no anula la que otro puesto emitió hace menos de 5 minutos (50161).
+ - FK_Ventas_ReferenciaEmitida exige la emisión también en la tabla: aunque se vuelva a ejecutar la 016, que instala el
    procedimiento anterior, ninguna venta nueva se guarda sin emisión. Las ventas anteriores quedan exentas (WITH NOCHECK).
  - usp_Venta_EmitirReferencia, usp_Venta_Registrar, usp_Venta_AnularReferencia y usp_Venta_Cancelar esperan cada bloqueo un
    máximo de 10 s. Si se agota, revierten y lo dicen (50160): la aplicación deja la venta pendiente de verificar.
  - El rol de la aplicación solo lee la tabla nueva (DENY INSERT, UPDATE, DELETE).
- - Idempotente y atómica. No modifica ventas, pagos, visitas ni socios. Si se vuelve a ejecutar la 016, ejecuta después esta.
+ - Idempotente y atómica. No modifica ventas, pagos, visitas ni socios. Las migraciones se repiten en orden y completas: ejecutar
+   la 016 sin esta después devuelve los procedimientos anteriores. La aplicación y el diagnóstico avisan entonces de la 017.
 
  DESPLIEGUE: actualiza la base y la aplicación de todos los puestos a la vez, con la aplicación cerrada. Una versión anterior
  de la aplicación no puede vender productos contra una base con la 017: avisa y no cobra nada. Lo demás no cambia.
@@ -60,13 +63,18 @@ BEGIN TRY
 
     OperadorUsuario NVARCHAR(50) NOT NULL,
 
-    -- Nombre del equipo que abrió la conexión (HOST_NAME)
+    -- Instalación de la aplicación que la emitió. El nombre del equipo (HOST_NAME) solo se muestra: puede repetirse o cambiar.
+    PuestoId UNIQUEIDENTIFIER NOT NULL,
+
     Puesto NVARCHAR(128) NOT NULL,
 
     MedioPago NVARCHAR(40) NOT NULL,
 
     -- <r n="1" p="ProductoId" c="Cantidad" precio="Precio que vio el operador"/> por producto
     Renglones XML NOT NULL,
+
+    -- Productos y cantidades, sin orden ni precios: dos ventas iguales tienen el mismo
+    ContenidoHash BINARY(32) NOT NULL,
 
     CONSTRAINT UQ_VentasReferenciasEmitidas_Referencia UNIQUE (ReferenciaOperacion),
 
@@ -85,13 +93,17 @@ BEGIN TRY
     @TokenSesion VARBINARY(32),
     @ReferenciaOperacion NVARCHAR(64),
     @MedioPago NVARCHAR(40),
-    @Renglones XML
+    @Renglones XML,
+    @PuestoId UNIQUEIDENTIFIER,
+    @UltimaEmisionVista BIGINT
 WITH EXECUTE AS OWNER
 AS
 BEGIN
     -- Deja constancia de una venta antes de cobrarla: quién, cuándo, en qué puesto y qué productos. Recepción y administración.
     -- No cobra nada. Si la aplicación se cierra sin saber el resultado, una referencia emitida sin venta ni anulación permite
     -- reconocer el intento al volver a abrirla. Repetirla con el mismo contenido no hace nada más; con otro se rechaza (50153).
+    -- @UltimaEmisionVista: MAX(id) al consultar lo que se mostró al operador (0 sin ninguna). Si después apareció otra venta igual,
+    -- registrada o en curso, se rechaza (50159) para que la vea antes de cobrar.
     SET NOCOUNT ON;
     SET XACT_ABORT ON;
     -- Muy por debajo de los 30 s que espera la aplicación: un intento cuya conexión se cortó no queda esperando sin límite.
@@ -101,7 +113,7 @@ BEGIN
     DECLARE @Ref NVARCHAR(64) = LTRIM(RTRIM(@ReferenciaOperacion));
     DECLARE @Medio NVARCHAR(40) = LTRIM(RTRIM(@MedioPago));
     DECLARE @SesionId BIGINT, @OperadorId BIGINT, @Usuario NVARCHAR(50), @Rol NVARCHAR(20), @ClaveHash NVARCHAR(256);
-    DECLARE @EmitidoMedio NVARCHAR(40), @Emitidos XML, @Contenido XML;
+    DECLARE @EmitidoMedio NVARCHAR(40), @Emitidos XML, @Contenido XML, @ContenidoHash BINARY(32), @Bloqueo INT;
     DECLARE @Pedido TABLE (Renglon INT NOT NULL PRIMARY KEY, ProductoId BIGINT NULL, Cantidad INT NULL, PrecioVisto DECIMAL(10,2) NULL);
 
     IF @Ref IS NULL OR LEN(@Ref) = 0
@@ -123,6 +135,10 @@ BEGIN
     IF (SELECT COUNT(DISTINCT ProductoId) FROM @Pedido) <> (SELECT COUNT(*) FROM @Pedido)
         THROW 50150, N''Un producto aparece dos veces en la venta: junta sus cantidades en un solo renglón.'', 1;
 
+    IF @PuestoId IS NULL OR @UltimaEmisionVista IS NULL
+        THROW 50150, N''Falta el puesto o lo que se mostró al operador antes de confirmar la venta.'', 1;
+
+    SELECT @ContenidoHash = HASHBYTES(''SHA2_256'', STRING_AGG(CONCAT(ProductoId, N'':'', Cantidad), N'','') WITHIN GROUP (ORDER BY ProductoId)) FROM @Pedido;
     SET @Contenido = (SELECT Renglon AS [@n], ProductoId AS [@p], Cantidad AS [@c], PrecioVisto AS [@precio]
                       FROM @Pedido ORDER BY Renglon FOR XML PATH(''r''), TYPE);
 
@@ -145,13 +161,25 @@ BEGIN
         IF @Rol IS NULL OR @Rol NOT IN (N''admin'', N''recepcion'')
             THROW 50157, N''El rol del operador no permite vender productos.'', 1;
 
+        -- Una emisión cada vez: los id se confirman en orden y @UltimaEmisionVista separa las que el operador vio de las posteriores.
+        EXEC @Bloqueo = sp_getapplock @Resource = N''VentasReferenciasEmitidas'', @LockMode = N''Exclusive'', @LockOwner = N''Transaction'', @LockTimeout = 10000;
+        IF @Bloqueo < 0
+            THROW 50160, N''Otra venta se está preparando y el servidor dejó de esperar. La venta no se envió a cobrar: vuelve a intentarlo.'', 1;
+
         SELECT @EmitidoMedio = MedioPago, @Emitidos = Renglones
         FROM dbo.VentasReferenciasEmitidas WITH (UPDLOCK, HOLDLOCK)
         WHERE ReferenciaOperacion = @Ref;
 
         IF @EmitidoMedio IS NULL
-            INSERT INTO dbo.VentasReferenciasEmitidas (ReferenciaOperacion, EmitidaUtc, OperadorId, OperadorUsuario, Puesto, MedioPago, Renglones)
-            VALUES (@Ref, SYSUTCDATETIME(), @OperadorId, @Usuario, ISNULL(HOST_NAME(), N''''), @Medio, @Contenido);
+        BEGIN
+            IF EXISTS (SELECT 1 FROM dbo.VentasReferenciasEmitidas AS e
+                       WHERE e.id > @UltimaEmisionVista AND e.ContenidoHash = @ContenidoHash
+                         AND NOT EXISTS (SELECT 1 FROM dbo.VentasReferenciasAnuladas AS a WHERE a.ReferenciaOperacion = e.ReferenciaOperacion))
+                THROW 50159, N''Mientras se confirmaba esta venta se empezó otra igual. No se cobró nada: revísala antes de cobrar.'', 1;
+
+            INSERT INTO dbo.VentasReferenciasEmitidas (ReferenciaOperacion, EmitidaUtc, OperadorId, OperadorUsuario, PuestoId, Puesto, MedioPago, Renglones, ContenidoHash)
+            VALUES (@Ref, SYSUTCDATETIME(), @OperadorId, @Usuario, @PuestoId, ISNULL(HOST_NAME(), N''''), @Medio, @Contenido, @ContenidoHash);
+        END
         ELSE IF @EmitidoMedio COLLATE Latin1_General_100_BIN2 <> @Medio
             OR CONVERT(NVARCHAR(MAX), @Emitidos) COLLATE Latin1_General_100_BIN2 <> CONVERT(NVARCHAR(MAX), @Contenido)
             THROW 50153, N''La referencia de operación ya se emitió para otra venta con distinto contenido. No se cobró nada.'', 1;
@@ -183,7 +211,8 @@ BEGIN
     -- El total lo calcula el servidor con los precios vigentes. Si un precio cambió o un producto ya no se vende desde que se
     -- mostró, se rechaza (50152) sin cobrar nada. La hora la pone el servidor.
     -- Reintentar con la misma referencia devuelve la venta original (YA_REGISTRADA); con otro contenido se rechaza (50153).
-    -- La referencia tiene que haberse emitido antes con dbo.usp_Venta_EmitirReferencia (50158) y no estar anulada (50156).
+    -- La referencia tiene que haberse emitido antes con dbo.usp_Venta_EmitirReferencia (50158), hace menos de 12 horas,
+    -- y no estar anulada (50156).
     SET NOCOUNT ON;
     SET XACT_ABORT ON;
     -- Muy por debajo de los 30 s que espera la aplicación: un intento cuya conexión se cortó no queda esperando sin límite.
@@ -197,7 +226,7 @@ BEGIN
     DECLARE @Medio NVARCHAR(40) = LTRIM(RTRIM(@MedioPago));
     DECLARE @SesionId BIGINT, @OperadorId BIGINT, @Usuario NVARCHAR(50), @Rol NVARCHAR(20), @ClaveHash NVARCHAR(256);
     DECLARE @Existente BIGINT, @ExistenteOperador BIGINT, @ExistenteMedio NVARCHAR(40);
-    DECLARE @EmitidoMedio NVARCHAR(40), @Emitidos XML;
+    DECLARE @EmitidoMedio NVARCHAR(40), @Emitidos XML, @EmitidaUtc DATETIME2(3);
     DECLARE @Total DECIMAL(18,2), @NombreOperador NVARCHAR(120), @Zona NVARCHAR(128), @Folio NVARCHAR(32);
     DECLARE @AhoraUtc DATETIME2(3), @AhoraLocal DATETIME;
     DECLARE @Pedido TABLE (Renglon INT NOT NULL PRIMARY KEY, ProductoId BIGINT NULL, Cantidad INT NULL, PrecioVisto DECIMAL(10,2) NULL);
@@ -271,7 +300,7 @@ BEGIN
             THROW 50156, N''Este intento de venta se anuló y ya no puede registrarse. Revisa la venta y vuelve a cobrar.'', 1;
 
         -- Sin emisión, un cierre inesperado no dejaría rastro de este intento en el servidor: no se cobra.
-        SELECT @EmitidoMedio = MedioPago, @Emitidos = Renglones
+        SELECT @EmitidoMedio = MedioPago, @Emitidos = Renglones, @EmitidaUtc = EmitidaUtc
         FROM dbo.VentasReferenciasEmitidas
         WHERE ReferenciaOperacion = @Ref;
 
@@ -314,6 +343,11 @@ BEGIN
         ELSE
             SET @AhoraLocal = CONVERT(DATETIME, SYSDATETIME());
 
+        -- A las 12 horas la aplicación deja de mostrar el intento como sin resolver: desde entonces tampoco puede registrarse. Se
+        -- comprueba aquí, después de esperar los bloqueos.
+        IF @EmitidaUtc <= DATEADD(HOUR, -12, SYSUTCDATETIME())
+            THROW 50156, N''Este intento de venta se empezó hace más de 12 horas y ya no puede registrarse. Revisa la venta y vuelve a cobrar.'', 1;
+
         INSERT INTO dbo.Ventas
             (FechaHora, RegistradoUtc, Total, MedioPago, OperadorId, OperadorUsuario, OperadorNombreHistorico, ReferenciaOperacion)
         OUTPUT INSERTED.id INTO @Insertada (id)
@@ -355,6 +389,7 @@ END';
     EXEC sp_executesql N'CREATE OR ALTER PROCEDURE dbo.usp_Venta_AnularReferencia
     @TokenSesion VARBINARY(32),
     @ReferenciaOperacion NVARCHAR(64),
+    @PuestoId UNIQUEIDENTIFIER = NULL,
     @VentaId BIGINT = NULL OUTPUT,
     @Estado NVARCHAR(30) = NULL OUTPUT
 WITH EXECUTE AS OWNER
@@ -363,6 +398,7 @@ BEGIN
     -- Anula un intento de venta cuyo resultado se desconoce, antes de abandonarlo. Recepción y administración.
     -- Con el mismo bloqueo por referencia que dbo.usp_Venta_Registrar: o la venta ya está registrada (YA_REGISTRADA, con su
     -- @VentaId, y no se anula nada) o la referencia queda anulada y un intento que siga en curso se rechazará (50156).
+    -- La emitida por otro puesto (@PuestoId) hace menos de 5 minutos no se anula (50161): puede estar cobrándola ahora.
     SET NOCOUNT ON;
     SET XACT_ABORT ON;
     -- Muy por debajo de los 30 s que espera la aplicación: un intento cuya conexión se cortó no queda esperando sin límite.
@@ -414,6 +450,11 @@ BEGIN
             COMMIT TRANSACTION;
             RETURN;
         END;
+
+        IF EXISTS (SELECT 1 FROM dbo.VentasReferenciasEmitidas
+                   WHERE ReferenciaOperacion = @Ref AND EmitidaUtc > DATEADD(MINUTE, -5, SYSUTCDATETIME())
+                     AND (@PuestoId IS NULL OR PuestoId <> @PuestoId))
+            THROW 50161, N''Otro puesto empezó esta venta hace menos de 5 minutos y puede estar cobrándola. No se anuló: espera e inténtalo de nuevo.'', 1;
 
         SET @AhoraUtc = SYSUTCDATETIME();
         INSERT INTO dbo.VentasReferenciasAnuladas (ReferenciaOperacion, AnuladaUtc, OperadorId, OperadorUsuario)
@@ -537,7 +578,7 @@ END';
 
     -- Verificación final
     IF OBJECT_ID(N'dbo.VentasReferenciasEmitidas', N'U') IS NULL OR OBJECT_ID(N'dbo.FK_Ventas_ReferenciaEmitida', N'F') IS NULL
-        OR NOT EXISTS (SELECT 1 FROM sys.parameters WHERE object_id = OBJECT_ID(N'dbo.usp_Venta_EmitirReferencia', N'P') AND name = N'@TokenSesion')
+        OR NOT EXISTS (SELECT 1 FROM sys.parameters WHERE object_id = OBJECT_ID(N'dbo.usp_Venta_EmitirReferencia', N'P') AND name = N'@PuestoId')
     BEGIN
         THROW 50150, N'ERROR: La migración 017 no dejó completas las referencias de venta. Se revierte la transacción.', 1;
     END;

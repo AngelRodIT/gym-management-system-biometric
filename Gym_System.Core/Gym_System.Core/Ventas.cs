@@ -4,6 +4,7 @@ using System.Configuration;
 using System.Data;
 using System.Data.SqlClient;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Text;
 
@@ -171,9 +172,66 @@ namespace Gym_System.Core
         }
     }
 
+    /// <summary>Lo que ya consta en el servidor antes de confirmar una venta (#129).</summary>
+    public sealed class RevisionVenta
+    {
+        /// <summary>Última venta anunciada al revisar: <see cref="Ventas_conexion.EmitirReferencia"/> rechaza la venta si después apareció otra igual.</summary>
+        public long UltimaEmision { get; set; }
+
+        /// <summary>Ver <see cref="Ventas_conexion.ListarIntentosSinResolver"/>.</summary>
+        public List<IntentoVenta> Intentos { get; set; }
+
+        /// <summary>Ver <see cref="Ventas_conexion.ListarVentasIgualesRecientes"/>.</summary>
+        public List<Venta> Iguales { get; set; }
+    }
+
+    /// <summary>
+    /// Identificador de esta instalación, guardado en la carpeta de datos local de la cuenta de Windows. El nombre del equipo no sirve: puede
+    /// repetirse o cambiar. Si no se puede guardar o se pierde, los intentos anteriores pasan a ser de otro puesto: se resuelven igual, pasado
+    /// el margen.
+    /// </summary>
+    internal static class IdentificadorPuesto
+    {
+        private static readonly Lazy<Guid> _actual = new Lazy<Guid>(() =>
+            Obtener(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SistemaGimnasio")));
+
+        public static Guid Actual { get { return _actual.Value; } }
+
+        internal static Guid Obtener(string carpeta)
+        {
+            string ruta = Path.Combine(carpeta, "puesto.txt");
+            Guid nuevo = Guid.NewGuid(), guardado;
+            try
+            {
+                if (File.Exists(ruta) && Guid.TryParse(File.ReadAllText(ruta).Trim(), out guardado) && guardado != Guid.Empty) return guardado;
+
+                // En un archivo aparte y de una vez: otra instancia que arranque a la vez no lo lee a medias.
+                Directory.CreateDirectory(carpeta);
+                string temporal = ruta + "." + nuevo.ToString("N");
+                File.WriteAllText(temporal, nuevo.ToString("D"));
+                try
+                {
+                    if (File.Exists(ruta)) File.Replace(temporal, ruta, null);
+                    else File.Move(temporal, ruta);
+                }
+                finally { File.Delete(temporal); }
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            {
+                // Otra instancia lo creó entretanto, o la carpeta no se puede escribir.
+            }
+
+            try { return Guid.TryParse(File.ReadAllText(ruta).Trim(), out guardado) ? guardado : nuevo; }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { return nuevo; }
+        }
+    }
+
     /// <summary>Error de negocio de ventas o del catálogo: el mensaje es para el operador y no se guardó nada.</summary>
     public class VentasException : InvalidOperationException
     {
+        /// <summary>Al anunciar la venta: apareció otra igual después de revisarla. No se anunció ni se cobró.</summary>
+        public const int OtraIgual = 50159;
+
         public int Numero { get; }
 
         public VentasException(int numero, string mensaje) : base(mensaje)
@@ -226,6 +284,7 @@ namespace Gym_System.Core
 
         private readonly string connectionString;
         private readonly Action<SqlConnection> alAbrirConexion;
+        private readonly Guid puestoId;
 
         public Ventas_conexion()
         {
@@ -237,10 +296,11 @@ namespace Gym_System.Core
 
             ValidadorConexionSql.ExigirCifradoSiEsRed(settings.ConnectionString);
             connectionString = settings.ConnectionString;
+            puestoId = IdentificadorPuesto.Actual;
         }
 
         /// <summary>Seam de pruebas: <paramref name="alAbrir"/> se ejecuta tras abrir la conexión (p. ej. EXECUTE AS LOGIN).</summary>
-        internal Ventas_conexion(string customConnectionString, Action<SqlConnection> alAbrir = null)
+        internal Ventas_conexion(string customConnectionString, Action<SqlConnection> alAbrir = null, Guid? puesto = null)
         {
             if (string.IsNullOrWhiteSpace(customConnectionString))
             {
@@ -250,6 +310,7 @@ namespace Gym_System.Core
             ValidadorConexionSql.ExigirCifradoSiEsRed(customConnectionString);
             connectionString = customConnectionString;
             alAbrirConexion = alAbrir;
+            puestoId = puesto ?? IdentificadorPuesto.Actual;
         }
 
         private SqlConnection Abrir()
@@ -413,11 +474,36 @@ namespace Gym_System.Core
         // ---------- Venta ----------
 
         /// <summary>
-        /// Anuncia la venta en el servidor, sin cobrarla: referencia, operador, hora, puesto y productos. Hay que hacerlo antes de
-        /// <see cref="RegistrarVenta"/>, que rechaza una referencia sin emitir. Si falla no se ha enviado ningún cobro.
+        /// Todo lo que hay que mostrar al operador antes de confirmar la venta. En este orden: lo que aparezca entre dos consultas se ve en la
+        /// siguiente o hace que <see cref="EmitirReferencia"/> la rechace.
         /// </summary>
+        public RevisionVenta RevisarVenta(SolicitudVenta solicitud, long? sesionEsperada = null)
+        {
+            Autorizacion.Exigir(PermisoOperacion.VenderProductos, "Revisar venta", sesionEsperada);
+
+            RevisionVenta revision = new RevisionVenta();
+            using (SqlConnection conn = Abrir())
+            // Las emisiones se confirman en orden: una sin confirmar tiene un id mayor.
+            using (SqlCommand cmd = new SqlCommand("SELECT ISNULL(MAX(id), 0) FROM dbo.VentasReferenciasEmitidas WITH (READPAST);", conn))
+            using (SqlDataReader r = Ejecutar(cmd, MigracionReferencias))
+            {
+                r.Read();
+                revision.UltimaEmision = r.GetInt64(0);
+            }
+
+            revision.Intentos = ListarIntentosSinResolver(sesionEsperada);
+            revision.Iguales = ListarVentasIgualesRecientes(solicitud, sesionEsperada);
+            return revision;
+        }
+
+        /// <summary>
+        /// Anuncia la venta en el servidor, sin cobrarla: referencia, operador, hora, puesto y productos. Hay que hacerlo antes de
+        /// <see cref="RegistrarVenta"/>, que rechaza una referencia sin emitir. Si falla no se ha enviado ningún cobro. Si apareció otra venta igual
+        /// después de revisarla, lanza <see cref="VentasException"/> con <see cref="VentasException.OtraIgual"/>.
+        /// </summary>
+        /// <param name="ultimaEmisionVista"><see cref="RevisionVenta.UltimaEmision"/> de lo que se mostró al operador.</param>
         /// <param name="sesionEsperada">Sesión en la que el operador confirmó la venta: si ya es otra, no se emite (#120).</param>
-        public void EmitirReferencia(SolicitudVenta solicitud, long? sesionEsperada = null)
+        public void EmitirReferencia(SolicitudVenta solicitud, long ultimaEmisionVista, long? sesionEsperada = null)
         {
             const PermisoOperacion permiso = PermisoOperacion.VenderProductos;
             OperadorAutenticado operador = Autorizacion.Exigir(permiso, "Vender productos", sesionEsperada);
@@ -426,14 +512,16 @@ namespace Gym_System.Core
             using (SqlCommand cmd = Procedimiento("dbo.usp_Venta_EmitirReferencia", conn))
             {
                 AgregarSolicitud(cmd, solicitud);
+                cmd.Parameters.Add("@PuestoId", SqlDbType.UniqueIdentifier).Value = puestoId;
+                cmd.Parameters.Add("@UltimaEmisionVista", SqlDbType.BigInt).Value = ultimaEmisionVista;
                 EjecutarProcedimiento(cmd, operador, permiso, MigracionReferencias);
             }
         }
 
         /// <summary>
         /// Ventas de cualquier puesto anunciadas en las últimas <see cref="AvisoCobroPrevio.HorasVentana"/> horas que no constan como registradas
-        /// ni anuladas, la más antigua primero. Más atrás ninguna puede seguir viva: la sesión que la envió dura 12 horas como máximo y el
-        /// registro la valida. No espera a las ventas en curso: las incluye.
+        /// ni anuladas, la más antigua primero. Más atrás ninguna puede seguir viva: usp_Venta_Registrar las rechaza con el mismo límite.
+        /// No espera a las ventas en curso: las incluye.
         /// </summary>
         public List<IntentoVenta> ListarIntentosSinResolver(long? sesionEsperada = null)
         {
@@ -444,7 +532,7 @@ namespace Gym_System.Core
             // READPAST: una emisión sin confirmar aún no ha enviado su cobro, y una venta sin confirmar sigue sin resolver.
             using (SqlCommand cmd = new SqlCommand(@"
                 SELECT e.ReferenciaOperacion, e.OperadorUsuario, e.Puesto, e.MedioPago, e.EmitidaUtc,
-                       CAST(CASE WHEN e.Puesto = ISNULL(HOST_NAME(), N'') THEN 1 ELSE 0 END AS BIT),
+                       CAST(CASE WHEN e.PuestoId = @PuestoId THEN 1 ELSE 0 END AS BIT),
                        CAST(CASE WHEN e.EmitidaUtc > DATEADD(MINUTE, -@Margen, SYSUTCDATETIME()) THEN 1 ELSE 0 END AS BIT),
                        x.r.value('@n', 'INT'), x.r.value('@p', 'BIGINT'), x.r.value('@c', 'INT'), x.r.value('@precio', 'DECIMAL(10,2)'),
                        ISNULL(p.Nombre, N'Producto desconocido'), ISNULL(c.Nombre, N'')
@@ -457,6 +545,7 @@ namespace Gym_System.Core
                   AND NOT EXISTS (SELECT 1 FROM dbo.VentasReferenciasAnuladas a WITH (READPAST) WHERE a.ReferenciaOperacion = e.ReferenciaOperacion)
                 ORDER BY e.id, 8;", conn))
             {
+                cmd.Parameters.Add("@PuestoId", SqlDbType.UniqueIdentifier).Value = puestoId;
                 cmd.Parameters.Add("@Margen", SqlDbType.Int).Value = AvisoCobroPrevio.MinutosEsperaReferencia;
                 cmd.Parameters.Add("@Horas", SqlDbType.Int).Value = AvisoCobroPrevio.HorasVentana;
                 using (SqlDataReader r = Ejecutar(cmd, MigracionReferencias))
@@ -591,7 +680,8 @@ namespace Gym_System.Core
         /// <summary>
         /// Anula un intento de venta de resultado desconocido, para poder abandonarlo. Null: quedó anulado y, aunque siga en curso en el
         /// servidor, ya no se registrará. Si ya estaba registrado no anula nada y devuelve esa venta (o lanza
-        /// <see cref="VentaSinComprobanteException"/> si no se puede leer su comprobante).
+        /// <see cref="VentaSinComprobanteException"/> si no se puede leer su comprobante). El servidor no anula la que otro puesto anunció hace menos
+        /// de <see cref="AvisoCobroPrevio.MinutosEsperaReferencia"/> minutos.
         /// </summary>
         public Venta AnularReferencia(string referencia, long? sesionEsperada = null)
         {
@@ -602,6 +692,7 @@ namespace Gym_System.Core
             using (SqlCommand cmd = Procedimiento("dbo.usp_Venta_AnularReferencia", conn))
             {
                 cmd.Parameters.Add("@ReferenciaOperacion", SqlDbType.NVarChar, CobroReferencia.LongitudMaxima).Value = normalizada;
+                cmd.Parameters.Add("@PuestoId", SqlDbType.UniqueIdentifier).Value = puestoId;
                 SqlParameter id = cmd.Parameters.Add("@VentaId", SqlDbType.BigInt);
                 id.Direction = ParameterDirection.Output;
                 SqlParameter estado = cmd.Parameters.Add("@Estado", SqlDbType.NVarChar, 30);
@@ -878,11 +969,16 @@ namespace Gym_System.Core
             {
                 throw FaltaMigracion(migracion);
             }
+            catch (SqlException ex) when (ex.Number == 8144 || ex.Number == 8145)
+            {
+                // El procedimiento es el de la 016: se volvió a ejecutar sin la 017 después.
+                throw FaltaMigracion(MigracionReferencias);
+            }
             catch (SqlException ex) when (ex.Number == 50152)
             {
                 throw new CatalogoCambiadoException(ex.Message);
             }
-            catch (SqlException ex) when (ex.Number >= 50150 && ex.Number <= 50159)
+            catch (SqlException ex) when ((ex.Number >= 50150 && ex.Number <= 50159) || ex.Number == 50161)
             {
                 throw new VentasException(ex.Number, ex.Message);
             }
@@ -890,9 +986,9 @@ namespace Gym_System.Core
 
         private static EsquemaIncompletoException FaltaMigracion(string migracion)
         {
-            return new EsquemaIncompletoException(migracion, "Falta la migración " + migracion + " en la base de datos: " + (migracion == Migracion
-                ? "las ventas de productos no están disponibles. No se cambió nada."
-                : "sin ella una venta podría cobrarse dos veces, así que no se puede cobrar. El historial y el catálogo siguen disponibles. Avisa al responsable del sistema."));
+            return new EsquemaIncompletoException(migracion, migracion == Migracion
+                ? "Falta la migración " + migracion + " en la base de datos: las ventas de productos no están disponibles. No se cambió nada."
+                : "Falta la migración " + migracion + " en la base de datos, o hay que volver a aplicarla: sin ella una venta podría cobrarse dos veces, así que no se puede cobrar. El historial y el catálogo siguen disponibles. Avisa al responsable del sistema.");
         }
     }
 }

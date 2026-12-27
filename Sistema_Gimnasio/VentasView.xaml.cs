@@ -164,7 +164,12 @@ namespace Sistema_Gimnasio
 
         private List<IntentoVenta> IntentosSinResolver(long sesion)
         {
-            return _conexion.ListarIntentosSinResolver(sesion).Where(i => !VentaPendiente.Descartadas.Contains(i.ReferenciaOperacion)).ToList();
+            return SinDescartadas(_conexion.ListarIntentosSinResolver(sesion));
+        }
+
+        private static List<IntentoVenta> SinDescartadas(List<IntentoVenta> intentos)
+        {
+            return intentos.Where(i => !VentaPendiente.Descartadas.Contains(i.ReferenciaOperacion)).ToList();
         }
 
         private void Retomar(IntentoVenta intento, string detalle)
@@ -347,18 +352,18 @@ namespace Sistema_Gimnasio
             }
 
             // La confirmación vale solo para la sesión que la dio: si el bloqueo la cierra mientras se revisa, no se cobra (#120).
-            long sesion = SesionOperador.Generacion;
-            SolicitudVenta solicitud = _carrito.CrearSolicitud(medio);
+            Cobrar(_carrito.CrearSolicitud(medio), SesionOperador.Generacion);
+        }
 
-            // Si la aplicación se cerró sin saber qué pasó con la venta, aquí no queda rastro: se pregunta al servidor. Primero los intentos
-            // sin resolver y después las ventas: uno que se registre entre las dos consultas aparece en la segunda.
-            List<IntentoVenta> intentos = null;
-            List<Venta> iguales = null;
-            if (!Intentar(() =>
-                {
-                    intentos = IntentosSinResolver(sesion);
-                    iguales = _conexion.ListarVentasIgualesRecientes(solicitud, sesion).Where(v => !VentaPendiente.Conocidas.Contains(v.Id)).ToList();
-                }, m => MostrarEstado(estadoVenta, txtEstadoVenta, "No se cobró nada. " + m, false), "comprobar si la venta ya estaba registrada")) return;
+        private void Cobrar(SolicitudVenta solicitud, long sesion)
+        {
+            // Si la aplicación se cerró sin saber qué pasó con la venta, aquí no queda rastro: se pregunta al servidor.
+            RevisionVenta revision = null;
+            if (!Intentar(() => revision = _conexion.RevisarVenta(solicitud, sesion),
+                    m => MostrarEstado(estadoVenta, txtEstadoVenta, "No se cobró nada. " + m, false), "comprobar si la venta ya estaba registrada")) return;
+
+            List<IntentoVenta> intentos = SinDescartadas(revision.Intentos);
+            List<Venta> iguales = revision.Iguales.Where(v => !VentaPendiente.Conocidas.Contains(v.Id)).ToList();
 
             IntentoVenta sinResolver = intentos.FirstOrDefault(i => i.ImpideCobrar(solicitud));
             if (sinResolver != null)
@@ -370,15 +375,27 @@ namespace Sistema_Gimnasio
             // Recién anunciadas en otro puesto: pueden estar cobrándose ahora. Se avisa, pero ni se anulan ni impiden vender aquí.
             List<IntentoVenta> enOtroPuesto = intentos.Where(i => i.EsLaMismaVenta(solicitud)).ToList();
             bool sospechosa = iguales.Count + enOtroPuesto.Count > 0;
-            if (!Confirmar(TextoVentasIguales(iguales) + TextoEnOtroPuesto(enOtroPuesto) + _carrito.Resumen(medio) + (sospechosa ? "\n\n¿Es otra venta distinta y quieres cobrarla?" : "\n\n¿Cobrar esta venta?"),
+            if (!Confirmar(TextoVentasIguales(iguales) + TextoEnOtroPuesto(enOtroPuesto) + _carrito.Resumen(solicitud.MedioPago) + (sospechosa ? "\n\n¿Es otra venta distinta y quieres cobrarla?" : "\n\n¿Cobrar esta venta?"),
                     iguales.Count > 0 ? "Esta venta ya se registró" : sospechosa ? "Venta igual en otro puesto" : "Revisar venta", sospechosa, sesion)) return;
 
             VentaPendiente.Conocidas.UnionWith(iguales.Select(v => v.Id));
-            if (!Intentar(() => _conexion.EmitirReferencia(solicitud, sesion), m => MostrarEstado(estadoVenta, txtEstadoVenta, "No se cobró nada. " + m, false), "preparar la venta"))
+            bool otraIgual = false;
+            if (!Intentar(() =>
+                {
+                    try { _conexion.EmitirReferencia(solicitud, revision.UltimaEmision, sesion); }
+                    catch (VentasException ex) when (ex.Numero == VentasException.OtraIgual) { otraIgual = true; }
+                }, m => MostrarEstado(estadoVenta, txtEstadoVenta, "No se cobró nada. " + m, false), "preparar la venta"))
             {
                 // El cobro no se envió: aunque la referencia haya quedado anunciada, no puede ser una venta.
                 VentaPendiente.Descartadas.Add(solicitud.ReferenciaOperacion);
                 _carrito.RenovarReferencia();
+                return;
+            }
+
+            // Con la pregunta abierta apareció otra venta igual, de otra ventana o de otro puesto: se muestra y se vuelve a preguntar.
+            if (otraIgual)
+            {
+                Cobrar(solicitud, sesion);
                 return;
             }
 

@@ -709,7 +709,7 @@ Para vender productos del gimnasio aparte de las membresías aplique [database/m
 sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/016_ventas_productos.sql"
 ```
 
-Después aplique [database/migrations/017_ventas_referencias_emitidas.sql](../database/migrations/017_ventas_referencias_emitidas.sql) (#129), necesaria para cobrar ventas: cada una se anuncia en el servidor antes de cobrarla, para reconocerla si la aplicación se cierra a medias. Aplíquela a la vez que actualiza la aplicación de **todos** los puestos: una versión anterior no puede vender productos contra una base con la 017, y la actual no cobra ventas sin ella. Lo demás no cambia. Si vuelve a ejecutar la 016, ejecute también esta:
+Después aplique [database/migrations/017_ventas_referencias_emitidas.sql](../database/migrations/017_ventas_referencias_emitidas.sql) (#129), necesaria para cobrar ventas: cada una se anuncia en el servidor antes de cobrarla, para reconocerla si la aplicación se cierra a medias. Aplíquela a la vez que actualiza la aplicación de **todos** los puestos: una versión anterior no puede vender productos contra una base con la 017, y la actual no cobra ventas sin ella. Lo demás no cambia. Las migraciones se repiten siempre en orden y completas: si se ejecuta la 016 sin esta después, la aplicación y el diagnóstico avisan de que falta la 017:
 
 ```powershell
 sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/017_ventas_referencias_emitidas.sql"

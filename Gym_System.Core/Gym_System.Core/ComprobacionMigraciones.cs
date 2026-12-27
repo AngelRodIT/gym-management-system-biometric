@@ -249,8 +249,9 @@ namespace Gym_System.Core
                 Procedimiento("usp_Producto_Guardar"), Procedimiento("usp_Producto_CambiarEstado"),
                 Procedimiento("usp_CategoriaProducto_Guardar"), Procedimiento("usp_CategoriaProducto_CambiarEstado")),
             new Migracion("017_ventas_referencias_emitidas.sql",
-                "Ventas: no se pueden cobrar productos; el historial y el catálogo siguen disponibles.",
-                Tabla("VentasReferenciasEmitidas"), Procedimiento("usp_Venta_EmitirReferencia"))
+                "Ventas: no se pueden cobrar productos o falta parte de la protección contra cobros dobles; el historial y el catálogo siguen disponibles.",
+                // Volver a ejecutar la 016 sin la 017 después devuelve la versión anterior de la anulación, sin @PuestoId, y la del registro.
+                Tabla("VentasReferenciasEmitidas"), Parametro("usp_Venta_EmitirReferencia", "@PuestoId"), Parametro("usp_Venta_AnularReferencia", "@PuestoId"))
         };
 
         /// <summary>

@@ -1507,7 +1507,7 @@ public sealed class PruebaFicha : MarshalByRefObject
         core.GuardarProducto(null, accesorios, "Candado para casillero", 95m);
         List<Producto> catalogo = core.ListarProductos(false);
         Func<string, int, RenglonSolicitud> r = (n, c) => { Producto p = catalogo.Single(x => x.Nombre == n); return new RenglonSolicitud { ProductoId = p.Id, Cantidad = c, PrecioVisto = p.Precio }; };
-        Func<SolicitudVenta, Venta> vender = s => { core.EmitirReferencia(s); return core.RegistrarVenta(s); };
+        Func<SolicitudVenta, Venta> vender = s => { core.EmitirReferencia(s, core.RevisarVenta(s).UltimaEmision); return core.RegistrarVenta(s); };
         Venta primera = vender(new SolicitudVenta { ReferenciaOperacion = CobroReferencia.GenerarNueva(), MedioPago = "Efectivo", Renglones = { r("Agua natural 1 L", 2), r("Barra de proteína", 1) } });
         vender(new SolicitudVenta { ReferenciaOperacion = CobroReferencia.GenerarNueva(), MedioPago = "Tarjeta", Renglones = { r("Toalla de microfibra", 1) } });
         Venta cancelada = vender(new SolicitudVenta { ReferenciaOperacion = CobroReferencia.GenerarNueva(), MedioPago = "Transferencia", Renglones = { r("Proteína en polvo (sobre)", 3) } });
@@ -1812,8 +1812,8 @@ public sealed class PruebaFicha : MarshalByRefObject
     {
         OlvidarVentas();
         long antes = VentasRegistradas();
-        OtroPuesto(@"INSERT INTO dbo.VentasReferenciasEmitidas (ReferenciaOperacion, OperadorId, OperadorUsuario, Puesto, MedioPago, Renglones)
-            SELECT N'venta-de-caja-2', o.id, o.usuario, N'CAJA-2', N'Tarjeta', (SELECT 1 AS [@n], p.id AS [@p], 1 AS [@c], p.Precio AS [@precio] FROM dbo.Productos p WHERE p.Nombre = N'" + producto + @"' FOR XML PATH('r'), TYPE)
+        OtroPuesto(@"INSERT INTO dbo.VentasReferenciasEmitidas (ReferenciaOperacion, ContenidoHash, OperadorId, OperadorUsuario, PuestoId, Puesto, MedioPago, Renglones)
+            SELECT N'venta-de-caja-2', 0x00, o.id, o.usuario, NEWID(), N'CAJA-2', N'Tarjeta', (SELECT 1 AS [@n], p.id AS [@p], 1 AS [@c], p.Precio AS [@precio] FROM dbo.Productos p WHERE p.Nombre = N'" + producto + @"' FOR XML PATH('r'), TYPE)
             FROM dbo.Operadores o WHERE o.usuario = N'turno.ficha';");
         const string anuladas = "SELECT COUNT_BIG(*) FROM dbo.VentasReferenciasAnuladas WHERE ReferenciaOperacion = N'venta-de-caja-2' AND OperadorUsuario = N'admin.ficha';";
         VentasView vista = AbrirVentas(ventana, contenido);
@@ -1861,6 +1861,35 @@ public sealed class PruebaFicha : MarshalByRefObject
         Comprobar("Sin la migración 017, Ventas avisa al abrirla y no cobra; el historial sigue disponible",
             aviso.Contains("017_ventas_referencias_emitidas.sql") && alIntentar.StartsWith("No se cobró nada", StringComparison.Ordinal) && alIntentar.Contains("017") && dialogos.Length == 0 && VentasRegistradas() == antes && enHistorial > 0,
             aviso + " / " + alIntentar);
+    }
+
+    // Con la pregunta «¿Cobrar esta venta?» abierta, otra ventana de este equipo cobra la misma venta, u otro puesto la empieza.
+    private static void ProbarMismaVentaConPreguntaAbierta(MainWindow ventana, ContentControl contenido, string producto)
+    {
+        foreach (bool enOtroPuesto in new[] { false, true })
+        {
+            long antes = VentasRegistradas();
+            VentasView vista = AbrirVentas(ventana, contenido);
+            Ventas_conexion otra = enOtroPuesto ? (Ventas_conexion)Activator.CreateInstance(typeof(Ventas_conexion), Todo, null, new object[] { _cs, null, (Guid?)Guid.NewGuid() }, null) : new Ventas_conexion();
+            Producto p = otra.ListarProductos(false).Single(x => x.Nombre == producto);
+            SolicitudVenta s = new SolicitudVenta { ReferenciaOperacion = CobroReferencia.GenerarNueva(), MedioPago = "Efectivo", Renglones = { new RenglonSolicitud { ProductoId = p.Id, Cantidad = 1, PrecioVisto = p.Precio } } };
+            _conPreguntaAbierta = () =>
+            {
+                otra.EmitirReferencia(s, otra.RevisarVenta(s).UltimaEmision);
+                if (!enOtroPuesto) otra.RegistrarVenta(s);
+                // A la primera pregunta se responde «Sí»; a la siguiente, «No».
+                _conPreguntaAbierta = () => _responderSi = false;
+            };
+            string[] dialogos;
+            try { dialogos = Vender(vista, producto); }
+            finally { _conPreguntaAbierta = null; }
+            long registradas = VentasRegistradas() - antes;
+            if (enOtroPuesto) otra.AnularReferencia(s.ReferenciaOperacion);
+            Comprobar("Si con la confirmación abierta " + (enOtroPuesto ? "otro puesto empieza" : "otra ventana cobra") + " la misma venta, aceptarla no la cobra: se muestra y se vuelve a preguntar",
+                dialogos.Length == 2 && !dialogos[0].Contains(enOtroPuesto ? "En otro puesto hay" : "Ya hay una venta") && dialogos[1].Contains(enOtroPuesto ? "En otro puesto hay una venta igual sin terminar" : "Ya hay una venta con los mismos productos")
+                    && registradas == (enOtroPuesto ? 0 : 1) && EstadoVenta(vista) == "cobrar" && Campo<ItemsControl>(vista, "listaCarrito").Items.Count == 1,
+                "ventas=" + registradas + ", diálogos: " + string.Join(" / ", dialogos));
+        }
     }
 
     // Recorrido real de la vista con cada fallo posible alrededor del COMMIT.
@@ -1936,6 +1965,7 @@ public sealed class PruebaFicha : MarshalByRefObject
             Entrar("admin.ficha", _claveAdmin);
         }
 
+        ProbarMismaVentaConPreguntaAbierta(ventana, contenido, producto);
         ProbarIntentoVivo(ventana, contenido, producto);
         ProbarReintentoConOtroPrecio(ventana, contenido, producto);
         ProbarCierreConIntentoVivo(ventana, contenido, producto);
