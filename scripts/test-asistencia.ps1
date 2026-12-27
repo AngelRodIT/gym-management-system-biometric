@@ -1499,7 +1499,7 @@ namespace Gym_System.Tests
                         if (Directory.GetFiles(carpeta, "*.tmp").Length != 0) throw new Exception("Quedó un archivo temporal.");
 
                         // Un temporal a medias de un proceso que terminó no cuenta ni estorba.
-                        File.WriteAllText(ruta + ".a.tmp", "A");
+                        File.WriteAllText(ruta + ".tmp", new string('A', 64));
                         SesionOperador.LimpiarSoloMemoriaPendientesParaPruebas();
                         if (SesionOperador.ContarPendientesRevocacion() != 2) throw new Exception("Un temporal a medias afectó a los pendientes.");
                         cerrarSinSql(13);
@@ -1564,8 +1564,8 @@ namespace Gym_System.Tests
                         SesionOperador.LimpiarSoloMemoriaPendientesParaPruebas();
                         List<byte[]> revocados = new List<byte[]>();
                         SesionOperador.ReintentarRevocacionesPendientes(h => revocados.Add(h));
-                        if (revocados.Count != 2 || Directory.GetFiles(interrumpida).Any(f => !f.EndsWith(".lock", StringComparison.Ordinal)))
-                            throw new Exception("El arranque siguiente no recuperó lo que no se publicó: " + revocados.Count + " de 2, o dejó archivos.");
+                        if (revocados.Count != 1 || Directory.GetFiles(interrumpida).Any(f => !f.EndsWith(".lock", StringComparison.Ordinal)))
+                            throw new Exception("El arranque siguiente no recuperó la lista anterior: " + revocados.Count + " de 1, o dejó archivos.");
                         SesionOperador.RutaArchivoPendientesRevocacion = ruta;
                         SesionOperador.LimpiarSoloMemoriaPendientesParaPruebas();
 

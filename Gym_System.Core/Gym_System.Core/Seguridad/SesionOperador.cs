@@ -1063,13 +1063,6 @@ namespace Gym_System.Core
             }
         }
 
-        // Temporales que dejó una instancia que terminó antes de publicarlos: se leen como el propio archivo y el siguiente guardado los borra.
-        private static string[] TemporalesPendientes(string ruta)
-        {
-            string dir = Path.GetDirectoryName(ruta);
-            return Directory.Exists(dir) ? Directory.GetFiles(dir, Path.GetFileName(ruta) + ".*.tmp") : new string[0];
-        }
-
         // Sin impedir que otra instancia lo sustituya mientras se lee.
         private static string[] LeerLineasPendientes(string ruta)
         {
@@ -1094,11 +1087,6 @@ namespace Gym_System.Core
                 if (File.Exists(ruta))
                 {
                     lineas.AddRange(LeerLineasPendientes(ruta));
-                }
-
-                foreach (string temporal in TemporalesPendientes(ruta))
-                {
-                    lineas.AddRange(LeerLineasPendientes(temporal));
                 }
 
                 for (int i = 0; i < lineas.Count; i++)
@@ -1185,6 +1173,9 @@ namespace Gym_System.Core
                 return;
             }
 
+            // Siempre el mismo nombre, así que no se acumulan: con la exclusión tomada nadie más lo usa. Uno que quedó sin publicar puede
+            // estar a medias: no se lee, el siguiente guardado lo pisa.
+            string temporal = ruta + ".tmp";
             try
             {
                 if (_pendientesMemoria.Count == 0)
@@ -1194,7 +1185,7 @@ namespace Gym_System.Core
                         File.Delete(ruta);
                     }
 
-                    BorrarTemporalesPendientes(ruta);
+                    File.Delete(temporal);
                     return;
                 }
 
@@ -1208,7 +1199,6 @@ namespace Gym_System.Core
                 // Si no se deja sustituir (antivirus, permisos), se escribe directamente (#125).
                 try
                 {
-                    string temporal = ruta + "." + Guid.NewGuid().ToString("N") + ".tmp";
                     File.WriteAllLines(temporal, lineas.ToArray());
                     PublicarPendientes(temporal, ruta);
                 }
@@ -1217,19 +1207,11 @@ namespace Gym_System.Core
                     File.WriteAllLines(ruta, lineas.ToArray());
                 }
 
-                BorrarTemporalesPendientes(ruta);
+                File.Delete(temporal);
             }
             catch
             {
                 // Si el disco no permite escribir, las entradas siguen en memoria hasta el próximo intento.
-            }
-        }
-
-        private static void BorrarTemporalesPendientes(string ruta)
-        {
-            foreach (string temporal in TemporalesPendientes(ruta))
-            {
-                File.Delete(temporal);
             }
         }
 
