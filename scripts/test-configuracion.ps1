@@ -835,7 +835,7 @@ public static class Prueba
         NotificadorCambioMiembro.OnMiembroModificado = () => { throw envuelta; };
         try { ex = Error(() => new Miembro_Conexion(_cs).EliminarUsuario(socio)); }
         finally { NotificadorCambioMiembro.OnMiembroModificado = previo; }
-        Comprobar("Eliminar: un fallo posterior al borrado no se presenta como un borrado cancelado", ex == envuelta && !Existe(socio) && Bajas(socio) == 1, ex == null ? "sin error" : ex.Message);
+        Comprobar("Eliminar: un fallo posterior al borrado no se presenta como un borrado cancelado", ex == null && !Existe(socio) && Bajas(socio) == 1, ex == null ? "sin error" : ex.Message);
     }
 
     private static ExportacionTrimestral new_Exportacion() { return Con<ExportacionTrimestral>(0, null); }

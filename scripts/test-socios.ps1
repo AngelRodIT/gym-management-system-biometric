@@ -814,8 +814,9 @@ namespace Gym_System.Tests
         {
             using (SqlConnection conn = new SqlConnection(connectionString))
             using (SqlCommand cmd = new SqlCommand(
+                "IF NOT EXISTS (SELECT 1 FROM dbo.Operadores WHERE usuario = @usuario) " +
                 "INSERT INTO dbo.Operadores (usuario, nombreCompleto, rol, claveHash, claveSal) " +
-                "VALUES (@usuario, @nombre, N'recepcion', @hash, N'SAL_SOCIOS93'); SELECT CAST(SCOPE_IDENTITY() AS BIGINT);", conn))
+                "VALUES (@usuario, @nombre, N'recepcion', @hash, N'SAL_SOCIOS93'); SELECT id FROM dbo.Operadores WHERE usuario = @usuario;", conn))
             {
                 cmd.Parameters.AddWithValue("@usuario", Usuario);
                 cmd.Parameters.AddWithValue("@nombre", Nombre);
@@ -836,6 +837,12 @@ namespace Gym_System.Tests
             Autorizacion.ConfigurarValidadorOperador(id => _operadores.ObtenerPorId(id));
             _contexto = SesionOperador.UsarContextoTemporal(
                 new OperadorAutenticado(OperadorId, Usuario, Nombre, RolOperador.Recepcion, DateTime.UtcNow, false, (byte[])_token.Clone()));
+        }
+
+        /// <summary>Otro puesto cierra la sesión en el servidor: aquí solo la detecta la transacción que escribe (#111).</summary>
+        public void Revocar()
+        {
+            _operadores.CerrarSesionServidor(_token);
         }
 
         public void Dispose()
@@ -1121,6 +1128,32 @@ FROM (
                 $auditoria = [string]$cmdAudit.ExecuteScalar()
                 Assert-Check "SQL aislado - Alta y edición auditadas con el operador de la sesión" ($auditoria -eq "1/1/2") `
                     "altas/ediciones del socio y operador esperados / total de auditorías de socios de cualquier operador = $auditoria (esperado 1/1/2)"
+
+                # SQL Test E (#111): con la sesión revocada en el servidor, el alta y la edición no escriben ni auditan
+                $sesionRevocada = $sesionSql
+                $cmdFoto = $verifyConn.CreateCommand()
+                $cmdFoto.CommandText = "SELECT CONCAT((SELECT * FROM dbo.Miembros ORDER BY id FOR XML PATH('m')), N'|', (SELECT COUNT(*) FROM dbo.AuditoriaOperaciones WHERE operacion LIKE N'SOCIO[_]%'));"
+                $fotoAntes = [string]$cmdFoto.ExecuteScalar()
+                $rechazos = foreach ($guardar in @(
+                    { [void][Activator]::CreateInstance($servicioType, @($conexionSql, $null)).RegistrarAlta("Socio Revocado", "555.010.2030", "Calle Prueba 123", "28", $null, "Sin Membresía") },
+                    { [void]$servicioEditSql.GuardarEdicion($idSocio, "Socio Revocado", "555.010.2030", "Calle Editada 200", "", $originalesSql) }
+                )) {
+                    $sesionRevocada.Dispose()
+                    $sesionRevocada = [Activator]::CreateInstance($compiledAssembly.GetType("Gym_System.Tests.SociosSesionSql"), @($testConnBuilder.ConnectionString))
+                    $sesionRevocada.Revocar()
+                    try {
+                        & $guardar
+                        "sin rechazo"
+                    } catch {
+                        $rechazo = $_.Exception
+                        while ($null -ne $rechazo.InnerException) { $rechazo = $rechazo.InnerException }
+                        $rechazo.GetType().Name
+                    }
+                }
+                $sesionSql = $sesionRevocada
+                $sinEscribir = ([string]$cmdFoto.ExecuteScalar()) -eq $fotoAntes
+                Assert-Check "SQL aislado - Con la sesión revocada en el servidor, alta y edición no escriben ni auditan (#111)" (($rechazos -join ',') -eq "AutorizacionException,AutorizacionException" -and $sinEscribir) `
+                    "alta, edición = $($rechazos -join ', '); datos y auditoría intactos = $sinEscribir"
             } finally {
                 # Con su propio catch: un fallo aquí cuenta como FAIL sin sustituir al error original de la prueba
                 if ($null -ne $sesionSql) {
