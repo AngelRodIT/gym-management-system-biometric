@@ -139,6 +139,13 @@ Assert-Check "No member disassociation in Membresias_conexion" (-not ($membresia
 Assert-Check "RetirarMembresia is transactional with UPDLOCK" (($membresiasConexionText -match 'public\s+bool\s+RetirarMembresia\s*\(\s*long') -and ($membresiasConexionText -match 'BeginTransaction') -and ($membresiasConexionText -match 'UPDLOCK,\s*ROWLOCK') -and ($membresiasConexionText -match 'SET\s+activa\s*=\s*0')) `
     "RetirarMembresia actualiza activa=0 dentro de transaccion con UPDLOCK, ROWLOCK"
 
+$planesSinRevalidar = @(foreach ($metodo in @("InsertarMembresia", "EditarMembresia", "RetirarMembresia")) {
+    $cuerpo = [regex]::Match($membresiasConexionText, "public\s+bool\s+$metodo\s*\([\s\S]*?\n        \}").Value
+    if ($cuerpo -notmatch 'BeginTransaction[\s\S]*?ExigirSesionContinuaVigente[\s\S]*?VerificarSesionServidorEnTransaccion[\s\S]*?(INSERT\s+INTO|UPDATE)\s+dbo\.Membresias[\s\S]*?RegistrarEnTransaccion[\s\S]*?ConfirmarConSesionContinuaVigente\([\s\S]*?\.Commit\(\)') { $metodo }
+})
+Assert-Check "Plan create, edit and retire revalidate the session inside their transaction (#111)" ($planesSinRevalidar.Count -eq 0) `
+    "Sin revalidar antes de escribir y al confirmar: [$($planesSinRevalidar -join ', ')]"
+
 Assert-Check "ObtenerMembresiasActivas filters activa = 1" ($membresiasConexionText -match 'ObtenerMembresiasActivas[\s\S]*?WHERE\s+activa\s*=\s*1') `
     "ObtenerMembresiasActivas filtra exclusivamente planes activos"
 
@@ -495,7 +502,7 @@ if (-not [string]::IsNullOrWhiteSpace($SqlServerInstance)) {
     Assert-Check "Unhandled exception guard in test-retiro-planes.ps1" $false "Excepcion no controlada: $($_.Exception.Message) $errPos"
 }
 
-$minimumExpectedChecks = if ($cscExe) { 36 } else { 27 }
+$minimumExpectedChecks = if ($cscExe) { 37 } else { 28 }
 if ($totalChecks -lt $minimumExpectedChecks) {
     Assert-Check "Minimum executed check count ($minimumExpectedChecks)" $false "Solo se ejecutaron $totalChecks comprobaciones (posible terminacion prematura)."
 }

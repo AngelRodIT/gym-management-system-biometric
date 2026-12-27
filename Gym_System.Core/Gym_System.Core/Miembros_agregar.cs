@@ -839,6 +839,15 @@ namespace Gym_System.Core
             _reloj = reloj ?? (() => DateTime.Now);
         }
 
+        // El repositorio vuelve a autorizar: solo escribe en la sesión que pidió este guardado, no en la de quien entre después.
+        private void LigarASesion(OperadorAutenticado operador)
+        {
+            if (_repositorio is Miembro_Conexion conexion)
+            {
+                conexion.SesionEsperada = SesionOperador.ObtenerGeneracionSiCoincide(operador);
+            }
+        }
+
         public MiembroGuardadoResultado RegistrarAlta(
             string nombreTexto,
             string telefonoTexto,
@@ -858,6 +867,7 @@ namespace Gym_System.Core
                 OperadorAutenticado operador = Autorizacion.Exigir(
                     PermisoOperacion.AltaSocio,
                     "Registrar nuevo socio");
+                LigarASesion(operador);
 
                 if (_altaConfirmada)
                 {
@@ -901,6 +911,11 @@ namespace Gym_System.Core
                 }
                 catch (AutorizacionException)
                 {
+                    throw;
+                }
+                catch (EsquemaIncompletoException)
+                {
+                    // No se escribió nada: no es un guardado sin confirmar.
                     throw;
                 }
                 catch (HuellasCambiaronException)
@@ -957,6 +972,7 @@ namespace Gym_System.Core
                 OperadorAutenticado operador = Autorizacion.Exigir(
                     PermisoOperacion.EditarSocio,
                     "Editar datos de socio");
+                LigarASesion(operador);
 
                 MiembrosValidacionResultado validacion = originales != null
                     ? MiembrosValidador.ValidarDatosEdicion(
@@ -1043,6 +1059,11 @@ namespace Gym_System.Core
                     {
                         throw;
                     }
+                    catch (EsquemaIncompletoException)
+                    {
+                        // No se escribió nada: no es un guardado sin confirmar.
+                        throw;
+                    }
                     catch (Exception ex)
                     {
                         // El estado en SQL para estos campos es ahora ambiguo: si el operador
@@ -1094,6 +1115,11 @@ namespace Gym_System.Core
                 }
                 catch (AutorizacionException)
                 {
+                    throw;
+                }
+                catch (EsquemaIncompletoException)
+                {
+                    // No se escribió nada: no es un guardado sin confirmar.
                     throw;
                 }
                 catch (Exception ex)

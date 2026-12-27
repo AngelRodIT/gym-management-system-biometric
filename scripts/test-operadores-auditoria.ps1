@@ -1836,8 +1836,380 @@ namespace Gym_System.Tests
 }
 '@
 
+    # Altas, ediciones y bajas de socios y planes (#111): la sesión se revalida en la transacción que escribe y audita.
+    $sesionHarnessCode = @'
+using System;
+using System.Collections.Generic;
+using System.Data.SqlClient;
+using System.Globalization;
+using System.Threading;
+using System.Threading.Tasks;
+using Gym_System.Core;
+using Gym_System.Data;
+
+namespace Gym_System.Tests
+{
+    public static class SociosPlanesSesionSqlTest
+    {
+        private const string Usuario = "admin.sesion111";
+        private const string OtroUsuario = "admin2.sesion111";
+        private const string Hash = "HASH_SESION111";
+
+        private sealed class Via
+        {
+            public string Nombre;
+            public string Operacion; // null = la vía no audita
+            public bool EsPlan;
+            public Action<long> Escribir;
+        }
+
+        private static string _adminCs, _runtimeCs, _usuarioRuntime;
+        private static Operadores_conexion _operadores;
+        private static Action _alAbrir;
+        private static int _serie;
+
+        /// <summary>Devuelve nombre de la prueba -> null si pasó, o el motivo del fallo.</summary>
+        public static List<KeyValuePair<string, string>> Ejecutar(string adminCs, string runtimeCs, string usuarioRuntime)
+        {
+            List<KeyValuePair<string, string>> resultados = new List<KeyValuePair<string, string>>();
+            _adminCs = adminCs;
+            _runtimeCs = runtimeCs;
+            _usuarioRuntime = usuarioRuntime;
+            _operadores = new Operadores_conexion(adminCs);
+            foreach (string usuario in new[] { Usuario, OtroUsuario })
+            {
+                NoQuery("INSERT INTO dbo.Operadores (usuario, nombreCompleto, rol, claveHash, claveSal) VALUES (N'" + usuario + "', N'Admin Sesion 111', N'admin', N'" + Hash + "', N'SAL_SESION111');");
+            }
+
+            Action avisoPrevio = NotificadorCambioMiembro.OnMiembroModificado;
+            NotificadorCambioMiembro.OnMiembroModificado = null;
+            SesionOperador.CerradorSesionServidor = t => _operadores.CerrarSesionServidor(t);
+            SesionOperador.RenovadorSesionServidor = t => _operadores.RenovarSesionServidor(t);
+            Autorizacion.ConfigurarValidadorOperador(id => new OperadorResumen(id, "admin", "Admin Sesion 111", RolOperador.Admin, true, false, DateTime.UtcNow));
+            try
+            {
+                Probar(resultados, "con la sesión vigente cada vía escribe una vez, la audita con su operador y la sesión sigue abierta", via =>
+                {
+                    using (Sesion(Usuario))
+                    {
+                        long id = Preparar(via);
+                        string antes = Datos();
+                        long eventos = Eventos(via, id);
+                        via.Escribir(id);
+                        if (Datos() == antes) throw new Exception("no escribió.");
+                        if (via.Operacion != null && Eventos(via, id) != eventos + 1) throw new Exception("eventos de auditoría: +" + (Eventos(via, id) - eventos) + ".");
+                        if (SesionOperador.Actual == null) throw new Exception("cerró la sesión.");
+                    }
+                });
+
+                foreach (bool caducada in new[] { false, true })
+                {
+                    Probar(resultados, "si la sesión " + (caducada ? "caduca" : "se revoca") + " en el servidor entre la comprobación y la escritura, no escribe ni audita y se cierra en el puesto", via =>
+                    {
+                        using (Sesion(Usuario))
+                        {
+                            long id = Preparar(via);
+                            string antes = Todo();
+                            byte[] token = SesionOperador.Actual.TokenSesionServidor;
+                            _alAbrir = () =>
+                            {
+                                if (caducada) NoQuery("UPDATE dbo.SesionesOperador SET EmitidaUtc = DATEADD(HOUR, -1, SYSUTCDATETIME()), ExpiraUtc = DATEADD(SECOND, -1, SYSUTCDATETIME()) WHERE OperadorId = " + Num(IdOperador(Usuario)) + " AND CerradaUtc IS NULL;");
+                                else _operadores.CerrarSesionServidor(token);
+                            };
+                            ExigirRechazo<AutorizacionException>(() => via.Escribir(id), antes);
+                            if (SesionOperador.Actual != null) throw new Exception("la sesión local siguió abierta.");
+                        }
+                    });
+                }
+
+                Probar(resultados, "si entra otro operador entre la comprobación y la escritura, no escribe ni audita y no le cierra la sesión", via =>
+                {
+                    using (Sesion(Usuario))
+                    {
+                        long id = Preparar(via);
+                        string antes = Todo();
+                        _alAbrir = () => SesionOperador.Iniciar(Abrir(OtroUsuario));
+                        ExigirRechazo<AutorizacionException>(() => via.Escribir(id), antes);
+                        ExigirOtroVigente();
+                    }
+                });
+
+                Probar(resultados, "si entra otro operador con la escritura ya en curso, se revierte antes del COMMIT", via =>
+                {
+                    using (Sesion(Usuario))
+                    using (SqlConnection conn = new SqlConnection(_adminCs))
+                    {
+                        long id = Preparar(via);
+                        string antes = Todo();
+                        conn.Open();
+                        using (SqlTransaction tx = conn.BeginTransaction())
+                        {
+                            // Detiene la escritura en su tabla, con la sesión ya revalidada en el servidor.
+                            using (SqlCommand cmd = new SqlCommand("SELECT COUNT(*) FROM " + (via.EsPlan ? "dbo.Membresias" : "dbo.Miembros") + " WITH (TABLOCKX, HOLDLOCK);", conn, tx)) cmd.ExecuteScalar();
+                            Task<Exception> escritura = Task.Run(() => Error(() => via.Escribir(id)));
+                            EsperarBloqueo(escritura);
+                            SesionOperador.Iniciar(Abrir(OtroUsuario));
+                            tx.Rollback();
+                            if (!escritura.Wait(TimeSpan.FromSeconds(40))) throw new Exception("la escritura no terminó.");
+                            ExigirTipo<AutorizacionException>(escritura.Result);
+                        }
+                        if (Todo() != antes) throw new Exception("escribió o auditó.");
+                        ExigirOtroVigente();
+                    }
+                });
+
+                Probar(resultados, "bloquea la sesión antes que al socio o al plan, igual que cobro, huella y limpieza", via =>
+                {
+                    using (Sesion(Usuario))
+                    using (SqlConnection conn = new SqlConnection(_adminCs))
+                    {
+                        long id = Preparar(via);
+                        conn.Open();
+                        using (SqlTransaction tx = conn.BeginTransaction())
+                        {
+                            using (SqlCommand cmd = new SqlCommand("SELECT COUNT(*) FROM dbo.Operadores WITH (UPDLOCK, HOLDLOCK) WHERE id = " + Num(IdOperador(Usuario)) + ";", conn, tx)) cmd.ExecuteScalar();
+                            Task<Exception> escritura = Task.Run(() => Error(() => via.Escribir(id)));
+                            EsperarBloqueo(escritura);
+                            // Mientras espera a la sesión no retiene ninguna fila de negocio.
+                            using (SqlCommand cmd = new SqlCommand("SET LOCK_TIMEOUT 2000; SELECT (SELECT COUNT(*) FROM dbo.Miembros WITH (TABLOCKX)) + (SELECT COUNT(*) FROM dbo.Membresias WITH (TABLOCKX));", conn, tx)) cmd.ExecuteScalar();
+                            tx.Rollback();
+                            if (!escritura.Wait(TimeSpan.FromSeconds(40))) throw new Exception("la escritura no terminó.");
+                            if (escritura.Result != null) throw escritura.Result;
+                        }
+                    }
+                });
+
+                Probar(resultados, "si falta dbo.usp_SesionOperador_VerificarVigente falla cerrado con EsquemaIncompletoException, como los cobros", via =>
+                {
+                    using (Sesion(Usuario))
+                    {
+                        long id = Preparar(via);
+                        string antes = Todo();
+                        NoQuery("EXEC sys.sp_rename N'dbo.usp_SesionOperador_VerificarVigente', N'usp_SesionOperador_VerificarVigente_oculto';");
+                        try { ExigirRechazo<EsquemaIncompletoException>(() => via.Escribir(id), antes); }
+                        finally { NoQuery("EXEC sys.sp_rename N'dbo.usp_SesionOperador_VerificarVigente_oculto', N'usp_SesionOperador_VerificarVigente';"); }
+                        if (SesionOperador.Actual == null) throw new Exception("cerró la sesión.");
+                    }
+                });
+
+                Probar(resultados, "un fallo al avisar del cambio, ya confirmado, no se presenta como una operación fallida", via =>
+                {
+                    using (Sesion(Usuario))
+                    {
+                        long id = Preparar(via);
+                        string antes = Datos();
+                        NotificadorCambioMiembro.OnMiembroModificado = () => { throw new ApplicationException("aviso"); };
+                        try { via.Escribir(id); }
+                        finally { NotificadorCambioMiembro.OnMiembroModificado = null; }
+                        if (Datos() == antes) throw new Exception("no escribió.");
+                    }
+                });
+
+                ProbarUna(resultados, "el formulario de alta no registra al socio a nombre de quien entra después de pedirlo", () =>
+                {
+                    using (Sesion(Usuario))
+                    {
+                        string antes = Todo();
+                        // El reloj se consulta entre la autorización del formulario y la del repositorio.
+                        MiembrosRegistroServicio alta = new MiembrosRegistroServicio(Socios(), () => { SesionOperador.Iniciar(Abrir(OtroUsuario)); return DateTime.Now; });
+                        ExigirRechazo<AutorizacionException>(() => alta.RegistrarAlta("Socio Relevo 111", "5550000111", "Calle 111", "30"), antes);
+                        if (alta.AltaConfirmada) throw new Exception("dio el alta por confirmada.");
+                        ExigirOtroVigente();
+                    }
+                });
+
+                ProbarUna(resultados, "el formulario de alta y el de edición no dicen «no se pudo confirmar» cuando la sesión se rechazó o falta la 008", () =>
+                {
+                    long id = NuevoSocio();
+                    MiembroDatosOriginales originales = new MiembroDatosOriginales("Otro", "5550000000", "Calle", "20", 20);
+                    foreach (bool sinProcedimiento in new[] { false, true })
+                    foreach (Func<MiembroGuardadoResultado> guardar in new Func<MiembroGuardadoResultado>[]
+                    {
+                        () => new MiembrosRegistroServicio(Socios()).RegistrarAlta("Socio Rechazo 111", "5550000111", "Calle 111", "30"),
+                        () => new MiembrosRegistroServicio(Socios()).GuardarEdicion(id, "Socio Rechazo 111", "5550000111", "Calle 111", "30"),
+                        () => new MiembrosRegistroServicio(Socios()).GuardarEdicion(id, "Socio Rechazo 111", "5550000111", "Calle 111", "30", originales)
+                    })
+                    {
+                        using (Sesion(Usuario))
+                        {
+                            string antes = Todo();
+                            byte[] token = SesionOperador.Actual.TokenSesionServidor;
+                            if (sinProcedimiento) NoQuery("EXEC sys.sp_rename N'dbo.usp_SesionOperador_VerificarVigente', N'usp_SesionOperador_VerificarVigente_oculto';");
+                            else _alAbrir = () => _operadores.CerrarSesionServidor(token);
+                            try
+                            {
+                                if (sinProcedimiento) ExigirRechazo<EsquemaIncompletoException>(() => guardar(), antes);
+                                else ExigirRechazo<AutorizacionException>(() => guardar(), antes);
+                            }
+                            finally
+                            {
+                                if (sinProcedimiento) NoQuery("EXEC sys.sp_rename N'dbo.usp_SesionOperador_VerificarVigente_oculto', N'usp_SesionOperador_VerificarVigente';");
+                            }
+                        }
+                    }
+                });
+            }
+            finally
+            {
+                _alAbrir = null;
+                SesionOperador.Cerrar();
+                SesionOperador.CerradorSesionServidor = null;
+                SesionOperador.RenovadorSesionServidor = null;
+                NotificadorCambioMiembro.OnMiembroModificado = avisoPrevio;
+                Autorizacion.RestablecerValidadorPorDefecto();
+            }
+
+            return resultados;
+        }
+
+        private static IEnumerable<Via> Vias()
+        {
+            yield return new Via { Nombre = "alta de socio", Operacion = "SOCIO_CREAR", Escribir = id => Socios().InsertarMiembro(new Miembros_agregar { Nombre = "Socio Alta 111", Telefono = "5550000111", Direccion = "Calle 111", Edad = 30, FechaRegistro = DateTime.Now }) };
+            yield return new Via { Nombre = "edición completa de socio", Operacion = "SOCIO_EDITAR", Escribir = id => Socios().ActualizarMiembro(new Miembros_agregar { id = id, Nombre = "Socio Editado 111", Telefono = "5550000112", Direccion = "Calle 112", Edad = 31 }) };
+            yield return new Via { Nombre = "edición parcial de socio", Operacion = "SOCIO_EDITAR", Escribir = id => Socios().ActualizarMiembroCampos(new MiembroEdicionSolicitud { IdUsuario = id, ActualizarTelefono = true, Telefono = "5550000113" }) };
+            yield return new Via { Nombre = "eliminar socio", Operacion = "SOCIO_ELIMINAR", Escribir = id => { if (!Socios().EliminarUsuario(id)) throw new Exception("no eliminó."); } };
+            yield return new Via { Nombre = "actualización masiva de estados", Operacion = "SOCIO_ACTUALIZAR_ESTADOS_MASIVO", Escribir = id => Socios().ActualizarEstadosMasivo() };
+            yield return new Via { Nombre = "estado de un socio", Escribir = id => Socios().ActualizarEstadoMiembro(id, "Suspendido") };
+            yield return new Via { Nombre = "alta de plan", Operacion = "PLAN_CREAR", EsPlan = true, Escribir = id => { if (!Planes().InsertarMembresia(new Membresias_agregar(0, "Plan Alta 111", 1, 500m, "Meses"))) throw new Exception("no creó."); } };
+            yield return new Via { Nombre = "edición de plan", Operacion = "PLAN_EDITAR", EsPlan = true, Escribir = id => { if (!Planes().EditarMembresia(new Membresias_agregar(id, "Plan Editado 111", 2, 600m, "Meses"))) throw new Exception("no editó."); } };
+            yield return new Via { Nombre = "retiro de plan", Operacion = "PLAN_RETIRAR", EsPlan = true, Escribir = id => { if (!Planes().RetirarMembresia(id)) throw new Exception("no retiró."); } };
+        }
+
+        private static void Probar(List<KeyValuePair<string, string>> resultados, string nombre, Action<Via> prueba)
+        {
+            ProbarUna(resultados, nombre, () =>
+            {
+                List<string> fallos = new List<string>();
+                foreach (Via via in Vias())
+                {
+                    _alAbrir = null;
+                    try { prueba(via); }
+                    catch (Exception ex) { fallos.Add(via.Nombre + ": " + ex.GetBaseException().Message); }
+                }
+                if (fallos.Count > 0) throw new Exception(string.Join(" | ", fallos));
+            });
+        }
+
+        private static void ProbarUna(List<KeyValuePair<string, string>> resultados, string nombre, Action prueba)
+        {
+            string fallo = null;
+            _alAbrir = null;
+            try { prueba(); }
+            catch (Exception ex) { fallo = ex.GetBaseException().Message; }
+            resultados.Add(new KeyValuePair<string, string>(nombre, fallo));
+        }
+
+        // Mismo rol de mínimos privilegios que la app (EXECUTE AS USER, sin pool). _alAbrir se ejecuta con la operación ya autorizada.
+        private static void AlAbrir(SqlConnection conn)
+        {
+            using (SqlCommand cmd = new SqlCommand("EXECUTE AS USER = N'" + _usuarioRuntime + "';", conn)) cmd.ExecuteNonQuery();
+            Action accion = _alAbrir;
+            _alAbrir = null;
+            if (accion != null) accion();
+        }
+
+        private static Miembro_Conexion Socios() { return new Miembro_Conexion(_runtimeCs, AlAbrir); }
+
+        private static Membresias_conexion Planes() { return new Membresias_conexion(_runtimeCs, AlAbrir); }
+
+        private static IDisposable Sesion(string usuario) { return SesionOperador.UsarContextoTemporal(Abrir(usuario)); }
+
+        private static OperadorAutenticado Abrir(string usuario)
+        {
+            byte[] token = _operadores.AbrirSesionServidor(usuario, Hash);
+            if (token == null || token.Length != 32) throw new Exception("no se abrió la sesión de servidor.");
+            return new OperadorAutenticado(IdOperador(usuario), usuario, "Admin Sesion 111", RolOperador.Admin, DateTime.UtcNow, false, token);
+        }
+
+        private static long Preparar(Via via)
+        {
+            return via.EsPlan
+                ? Escalar("INSERT INTO dbo.Membresias (nombre, duracion, precio, unidadDuracion) VALUES (N'Plan " + (++_serie) + "', 1, 500, N'Meses'); SELECT CAST(SCOPE_IDENTITY() AS BIGINT);")
+                : NuevoSocio();
+        }
+
+        // Vencido y «Activo»: la actualización masiva tiene algo que cambiar.
+        private static long NuevoSocio()
+        {
+            return Escalar("INSERT INTO dbo.Miembros (nombre, estado, fechaRegistro, fechaInicio, fechaFin) VALUES (N'Socio " + (++_serie) + "', N'Activo', SYSDATETIME(), '20260101', '20260201'); SELECT CAST(SCOPE_IDENTITY() AS BIGINT);");
+        }
+
+        private static void ExigirRechazo<T>(Action accion, string antes) where T : Exception
+        {
+            ExigirTipo<T>(Error(accion));
+            if (Todo() != antes) throw new Exception("escribió o auditó.");
+        }
+
+        private static void ExigirTipo<T>(Exception ex) where T : Exception
+        {
+            if (!(ex is T)) throw new Exception("se esperaba " + typeof(T).Name + " y " + (ex == null ? "no hubo error." : "hubo " + ex.GetType().Name + ": " + ex.Message));
+        }
+
+        private static void ExigirOtroVigente()
+        {
+            OperadorAutenticado actual = SesionOperador.Actual;
+            if (actual == null || actual.Usuario != OtroUsuario || !_operadores.RenovarSesionServidor(actual.TokenSesionServidor)) throw new Exception("la sesión del otro operador no siguió abierta.");
+        }
+
+        private static Exception Error(Action accion)
+        {
+            try { accion(); return null; }
+            catch (Exception ex) { return ex; }
+        }
+
+        private static void EsperarBloqueo(Task tarea)
+        {
+            DateTime limite = DateTime.UtcNow.AddSeconds(20);
+            while (Escalar("SELECT COUNT_BIG(*) FROM sys.dm_exec_requests WHERE blocking_session_id <> 0 AND database_id = DB_ID();") == 0)
+            {
+                if (tarea.IsCompleted || DateTime.UtcNow > limite) throw new Exception("la escritura no quedó esperando.");
+                Thread.Sleep(25);
+            }
+        }
+
+        private static long Eventos(Via via, long id)
+        {
+            bool sinEntidad = via.Operacion == "SOCIO_CREAR" || via.Operacion == "PLAN_CREAR" || via.Operacion == "SOCIO_ACTUALIZAR_ESTADOS_MASIVO";
+            return Escalar("SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'" + via.Operacion + "' AND resultado = N'EXITOSO' AND operadorUsuario = N'" + Usuario + "'" + (sinEntidad ? "" : " AND entidadId = " + Num(id)) + ";");
+        }
+
+        private static string Datos()
+        {
+            return Texto("SELECT CONCAT((SELECT * FROM dbo.Miembros ORDER BY id FOR XML PATH('m')), (SELECT * FROM dbo.Membresias ORDER BY id FOR XML PATH('p')));");
+        }
+
+        // Los intentos rechazados sí pueden auditar el bloqueo de la sesión: solo se cuentan las escrituras de socios y planes.
+        private static string Todo()
+        {
+            return Datos() + Num(Escalar("SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE operacion LIKE N'SOCIO[_]%' OR operacion LIKE N'PLAN[_]%';"));
+        }
+
+        private static long IdOperador(string usuario) { return Escalar("SELECT id FROM dbo.Operadores WHERE usuario = N'" + usuario + "';"); }
+
+        private static string Num(long valor) { return valor.ToString(CultureInfo.InvariantCulture); }
+
+        private static string Texto(string sql) { return Convert.ToString(Valor(sql), CultureInfo.InvariantCulture); }
+
+        private static long Escalar(string sql) { return Convert.ToInt64(Valor(sql), CultureInfo.InvariantCulture); }
+
+        private static void NoQuery(string sql) { Valor(sql); }
+
+        private static object Valor(string sql)
+        {
+            using (SqlConnection conn = new SqlConnection(_adminCs))
+            using (SqlCommand cmd = new SqlCommand(sql, conn))
+            {
+                conn.Open();
+                return cmd.ExecuteScalar();
+            }
+        }
+    }
+}
+'@
+
     $coreDir = Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core"
     $huellaHarnessPath = Join-Path $tempDir "HuellaSocioSqlTest.cs"
+    $sesionHarnessPath = Join-Path $tempDir "SociosPlanesSesionSqlTest.cs"
     $sourceFiles = @(
         (Join-Path $coreDir "Membresias_agregar.cs"),
         (Join-Path $coreDir "Membresias_conexion.cs"),
@@ -1851,11 +2223,12 @@ namespace Gym_System.Tests
         (Join-Path $coreDir "Pagos_conexion.cs"),
         (Join-Path $coreDir "VigenciaCalculador.cs"),
         (Join-Path $coreDir "NotificadorCambioMiembro.cs")
-    ) + ($segCsFiles | ForEach-Object { $_.FullName }) + @($harnessPath, $huellaHarnessPath)
+    ) + ($segCsFiles | ForEach-Object { $_.FullName }) + @($harnessPath, $huellaHarnessPath, $sesionHarnessPath)
 
     try {
         [System.IO.File]::WriteAllText($harnessPath, $harnessCode, (New-Object System.Text.UTF8Encoding($false)))
         [System.IO.File]::WriteAllText($huellaHarnessPath, $huellaHarnessCode, (New-Object System.Text.UTF8Encoding($false)))
+        [System.IO.File]::WriteAllText($sesionHarnessPath, $sesionHarnessCode, (New-Object System.Text.UTF8Encoding($false)))
         $cscArgs = @("/nologo", "/target:library", "/out:$tempDll", "/r:System.dll", "/r:System.Data.dll", "/r:System.Configuration.dll", "/r:System.Xml.dll", "/r:System.Core.dll") + $sourceFiles
         $compileOut = & $cscExe @cscArgs 2>&1
         if (Test-Path -LiteralPath $tempDll) {
@@ -2429,7 +2802,7 @@ SELECT CASE WHEN @Total = 2 AND @PendientesDespues = 0 THEN 1 ELSE 0 END;
 }
 
 # ---------------------------------------------------------
-# 5. Huella de un socio existente (#81): esquema real, sesión de operador y rol de mínimos privilegios
+# 5. Huella de un socio existente (#81) y sesión en altas, ediciones y bajas (#111): esquema real y rol de mínimos privilegios
 # ---------------------------------------------------------
 if (-not [string]::IsNullOrWhiteSpace($SqlServerInstance) -and $null -ne $compiledAssembly) {
     Write-Host "`n--- Sección 5: Registro, reemplazo y retiro de huella de un socio existente (SQL real) ---" -ForegroundColor Yellow
@@ -2497,6 +2870,14 @@ if (-not [string]::IsNullOrWhiteSpace($SqlServerInstance) -and $null -ne $compil
             Assert-Check "SQL huella (#81) - $($r.Key)" ($null -eq $r.Value) $(if ($null -eq $r.Value) { "OK" } else { $r.Value })
         }
         Assert-Check "SQL huella (#81) - se ejecutaron los 18 escenarios" ($resultados81.Count -eq 18) "$($resultados81.Count) escenarios"
+
+        # Mismo esquema y mismo rol para las demás escrituras de socios y planes (#111).
+        $resultados111 = $compiledAssembly.GetType("Gym_System.Tests.SociosPlanesSesionSqlTest").GetMethod("Ejecutar").Invoke($null, @(
+            $admin81.ConnectionString, $runtime81.ConnectionString, $login81))
+        foreach ($r in $resultados111) {
+            Assert-Check "SQL sesión de socios y planes (#111) - $($r.Key)" ($null -eq $r.Value) $(if ($null -eq $r.Value) { "OK" } else { $r.Value })
+        }
+        Assert-Check "SQL sesión de socios y planes (#111) - se ejecutaron los 10 escenarios" ($resultados111.Count -eq 10) "$($resultados111.Count) escenarios"
     } catch {
         $inner = $_.Exception
         while ($null -ne $inner.InnerException) { $inner = $inner.InnerException }

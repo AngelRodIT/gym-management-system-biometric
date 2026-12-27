@@ -4,6 +4,7 @@ using System.Collections.ObjectModel;
 using System.Configuration;
 using System.Data;
 using System.Data.SqlClient;
+using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
 using System.Text;
@@ -2062,6 +2063,7 @@ namespace Gym_System.Core
         private const string MigracionPeriodos = "014_periodos_por_pago.sql";
 
         private readonly string connectionString;
+        private readonly Action<SqlConnection> alAbrirConexion;
 
         // Última referencia que ESTA instancia dejó emitida y confirmada. dbo.ReferenciasCobroEmitidas es append-only y la
         // transacción del cobro revalida la sesión, así que repetir la emisión justo antes de cobrar no aporta nada (#75).
@@ -2074,7 +2076,7 @@ namespace Gym_System.Core
         public ResultadoRegistroPago UltimoResultadoPago { get; private set; }
 
         /// <summary>
-        /// <see cref="SesionOperador.Generacion"/> de quien confirmó el cobro. Todas las operaciones de cobro de esta instancia la
+        /// <see cref="SesionOperador.Generacion"/> de quien confirmó la operación. Los cobros y las escrituras de socios de esta instancia la
         /// exigen: si al ejecutarse ya hay otra sesión o ninguna, se rechazan sin escribir nada (#120). Con null usan la actual.
         /// </summary>
         public long? SesionEsperada { get; set; }
@@ -2105,11 +2107,36 @@ namespace Gym_System.Core
             connectionString = customConnectionString;
         }
 
+        /// <summary>
+        /// Seam de pruebas: <paramref name="alAbrir"/> se ejecuta tras abrir la conexión de cada escritura de socios, ya autorizada y antes
+        /// de su transacción (p. ej. EXECUTE AS USER para validar el rol de mínimos privilegios en LocalDB).
+        /// </summary>
+        internal Miembro_Conexion(string customConnectionString, Action<SqlConnection> alAbrir)
+            : this(customConnectionString)
+        {
+            alAbrirConexion = alAbrir;
+        }
+
+        // Va después del COMMIT: si el aviso falla, lo confirmado no puede presentarse como fallido.
+        private static void AvisarCambioConfirmado()
+        {
+            try
+            {
+                NotificadorCambioMiembro.Notificar();
+            }
+            catch (Exception ex)
+            {
+                Trace.TraceWarning("No se pudo avisar del cambio de un socio ya guardado: " + ex.Message);
+            }
+        }
+
         public void InsertarMiembro(Miembros_agregar miembro)
         {
             OperadorAutenticado operador = Autorizacion.Exigir(
                 PermisoOperacion.AltaSocio,
-                "Registrar nuevo socio");
+                "Registrar nuevo socio",
+                SesionEsperada);
+            long generacionSesion = SesionEsperada ?? SesionOperador.ObtenerGeneracionSiCoincide(operador);
 
             MiembrosValidacionResultado validacion = MiembrosValidador.ValidarEntidadParaAlta(miembro);
             if (!validacion.EsValido)
@@ -2126,10 +2153,17 @@ namespace Gym_System.Core
                 try
                 {
                     connection.Open();
+                    alAbrirConexion?.Invoke(connection);
                     using (SqlTransaction transaccion = connection.BeginTransaction())
                     {
+                        Action revertirSeguro = () => { try { transaccion.Rollback(); } catch { } };
                         try
                         {
+                            // La sesión se revalida antes de bloquear dbo.Miembros (orden canónico de bloqueos).
+                            Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, PermisoOperacion.AltaSocio, revertirSeguro);
+                            Autorizacion.VerificarSesionServidorEnTransaccion(
+                                connection, transaccion, operador, PermisoOperacion.AltaSocio, generacionSesion, renovarEnServidor: true, alRevertirAntesDeCerrar: revertirSeguro);
+
                             const string query = @"
                         INSERT INTO dbo.Miembros
                           (nombre, telefono, direccion, edad,
@@ -2188,7 +2222,8 @@ namespace Gym_System.Core
                                 operadorExplicito: operador);
 
                             Auditoria.RegistrarEnTransaccion(connection, transaccion, evento);
-                            transaccion.Commit();
+                            Autorizacion.ConfirmarConSesionContinuaVigente(
+                                operador, generacionSesion, PermisoOperacion.AltaSocio, () => transaccion.Commit(), revertirSeguro);
 
                             miembro.id = nuevoId;
                             miembro.Nombre = validacion.NombreNormalizado;
@@ -2197,16 +2232,20 @@ namespace Gym_System.Core
                             miembro.Edad = validacion.EdadValidada.Value;
                             miembro.Estado = estadoNormalizado;
 
-                            NotificadorCambioMiembro.Notificar();
+                            AvisarCambioConfirmado();
                         }
                         catch
                         {
-                            try { transaccion.Rollback(); } catch { }
+                            revertirSeguro();
                             throw;
                         }
                     }
                 }
                 catch (AutorizacionException)
+                {
+                    throw;
+                }
+                catch (EsquemaIncompletoException)
                 {
                     throw;
                 }
@@ -2242,7 +2281,9 @@ namespace Gym_System.Core
         {
             OperadorAutenticado operador = Autorizacion.Exigir(
                 PermisoOperacion.EditarSocio,
-                "Editar datos de socio");
+                "Editar datos de socio",
+                SesionEsperada);
+            long generacionSesion = SesionEsperada ?? SesionOperador.ObtenerGeneracionSiCoincide(operador);
 
             MiembrosValidacionResultado validacion = MiembrosValidador.ValidarEntidadParaEdicion(miembro);
             if (!validacion.EsValido)
@@ -2255,10 +2296,17 @@ namespace Gym_System.Core
                 try
                 {
                     connection.Open();
+                    alAbrirConexion?.Invoke(connection);
                     using (SqlTransaction transaccion = connection.BeginTransaction())
                     {
+                        Action revertirSeguro = () => { try { transaccion.Rollback(); } catch { } };
                         try
                         {
+                            // La sesión se revalida antes de bloquear dbo.Miembros (orden canónico de bloqueos).
+                            Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, PermisoOperacion.EditarSocio, revertirSeguro);
+                            Autorizacion.VerificarSesionServidorEnTransaccion(
+                                connection, transaccion, operador, PermisoOperacion.EditarSocio, generacionSesion, renovarEnServidor: true, alRevertirAntesDeCerrar: revertirSeguro);
+
                             const string query = @"
                         UPDATE dbo.Miembros
                         SET
@@ -2294,23 +2342,28 @@ namespace Gym_System.Core
                                 operadorExplicito: operador);
 
                             Auditoria.RegistrarEnTransaccion(connection, transaccion, evento);
-                            transaccion.Commit();
+                            Autorizacion.ConfirmarConSesionContinuaVigente(
+                                operador, generacionSesion, PermisoOperacion.EditarSocio, () => transaccion.Commit(), revertirSeguro);
 
                             miembro.Nombre = validacion.NombreNormalizado;
                             miembro.Telefono = validacion.TelefonoNormalizado;
                             miembro.Direccion = validacion.DireccionNormalizada;
                             miembro.Edad = validacion.EdadValidada.Value;
 
-                            NotificadorCambioMiembro.Notificar();
+                            AvisarCambioConfirmado();
                         }
                         catch
                         {
-                            try { transaccion.Rollback(); } catch { }
+                            revertirSeguro();
                             throw;
                         }
                     }
                 }
                 catch (AutorizacionException)
+                {
+                    throw;
+                }
+                catch (EsquemaIncompletoException)
                 {
                     throw;
                 }
@@ -2325,7 +2378,9 @@ namespace Gym_System.Core
         {
             OperadorAutenticado operador = Autorizacion.Exigir(
                 PermisoOperacion.EditarSocio,
-                "Editar campos de socio");
+                "Editar campos de socio",
+                SesionEsperada);
+            long generacionSesion = SesionEsperada ?? SesionOperador.ObtenerGeneracionSiCoincide(operador);
 
             MiembrosValidacionResultado validacion = MiembrosValidador.ValidarSolicitudEdicionParcial(solicitud);
             if (!validacion.EsValido)
@@ -2368,10 +2423,17 @@ namespace Gym_System.Core
                 try
                 {
                     connection.Open();
+                    alAbrirConexion?.Invoke(connection);
                     using (SqlTransaction transaccion = connection.BeginTransaction())
                     {
+                        Action revertirSeguro = () => { try { transaccion.Rollback(); } catch { } };
                         try
                         {
+                            // La sesión se revalida antes de bloquear dbo.Miembros (orden canónico de bloqueos).
+                            Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, PermisoOperacion.EditarSocio, revertirSeguro);
+                            Autorizacion.VerificarSesionServidorEnTransaccion(
+                                connection, transaccion, operador, PermisoOperacion.EditarSocio, generacionSesion, renovarEnServidor: true, alRevertirAntesDeCerrar: revertirSeguro);
+
                             using (SqlCommand command = new SqlCommand(query, connection, transaccion))
                             {
                                 command.Parameters.Add("@id", SqlDbType.BigInt).Value = solicitud.IdUsuario;
@@ -2415,18 +2477,23 @@ namespace Gym_System.Core
                                 operadorExplicito: operador);
 
                             Auditoria.RegistrarEnTransaccion(connection, transaccion, evento);
-                            transaccion.Commit();
+                            Autorizacion.ConfirmarConSesionContinuaVigente(
+                                operador, generacionSesion, PermisoOperacion.EditarSocio, () => transaccion.Commit(), revertirSeguro);
 
-                            NotificadorCambioMiembro.Notificar();
+                            AvisarCambioConfirmado();
                         }
                         catch
                         {
-                            try { transaccion.Rollback(); } catch { }
+                            revertirSeguro();
                             throw;
                         }
                     }
                 }
                 catch (AutorizacionException)
+                {
+                    throw;
+                }
+                catch (EsquemaIncompletoException)
                 {
                     throw;
                 }
@@ -2632,15 +2699,24 @@ namespace Gym_System.Core
         {
             OperadorAutenticado operador = Autorizacion.Exigir(
                 PermisoOperacion.EliminarSocio,
-                "Eliminar socio");
+                "Eliminar socio",
+                SesionEsperada);
+            long generacionSesion = SesionEsperada ?? SesionOperador.ObtenerGeneracionSiCoincide(operador);
 
             using (SqlConnection connection = new SqlConnection(connectionString))
             {
                 connection.Open();
+                alAbrirConexion?.Invoke(connection);
                 using (SqlTransaction transaccion = connection.BeginTransaction())
                 {
+                    Action revertirSeguro = () => { try { transaccion.Rollback(); } catch { } };
                     try
                     {
+                        // La sesión se revalida antes de bloquear dbo.Miembros (orden canónico de bloqueos).
+                        Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, PermisoOperacion.EliminarSocio, revertirSeguro);
+                        Autorizacion.VerificarSesionServidorEnTransaccion(
+                            connection, transaccion, operador, PermisoOperacion.EliminarSocio, generacionSesion, renovarEnServidor: true, alRevertirAntesDeCerrar: revertirSeguro);
+
                         // Espera a cualquier cobro en curso; con el socio bloqueado, ninguno puede empezar hasta terminar aquí.
                         ImpedimentoLimpieza? impedimento = LimpiezaSocios.BloquearYObtenerImpedimento(connection, transaccion, idUsuario);
                         if (impedimento.HasValue && impedimento.Value != ImpedimentoLimpieza.Ninguno)
@@ -2673,17 +2749,17 @@ namespace Gym_System.Core
                             operadorExplicito: operador);
 
                         Auditoria.RegistrarEnTransaccion(connection, transaccion, evento);
-                        transaccion.Commit();
+                        Autorizacion.ConfirmarConSesionContinuaVigente(
+                            operador, generacionSesion, PermisoOperacion.EliminarSocio, () => transaccion.Commit(), revertirSeguro);
                     }
                     catch (Exception ex)
                     {
-                        try { transaccion.Rollback(); } catch { }
+                        revertirSeguro();
                         if (LimpiezaSocios.EsInterbloqueo(ex)) throw LimpiezaSocios.ErrorOtraOperacion(ex);
                         throw;
                     }
 
-                    // Fuera del try: el socio ya está borrado y un fallo al avisar no puede presentarse como «No se borró a nadie».
-                    NotificadorCambioMiembro.Notificar();
+                    AvisarCambioConfirmado();
                     return true;
                 }
             }
@@ -4865,17 +4941,26 @@ namespace Gym_System.Core
         {
             OperadorAutenticado operador = Autorizacion.Exigir(
                 PermisoOperacion.EditarSocio,
-                "Actualizar estados de vigencia masivo");
+                "Actualizar estados de vigencia masivo",
+                SesionEsperada);
+            long generacionSesion = SesionEsperada ?? SesionOperador.ObtenerGeneracionSiCoincide(operador);
 
             DateTime fecha = fechaReferencia ?? DateTime.Now;
 
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
                 conn.Open();
+                alAbrirConexion?.Invoke(conn);
                 using (SqlTransaction transaccion = conn.BeginTransaction())
                 {
+                    Action revertirSeguro = () => { try { transaccion.Rollback(); } catch { } };
                     try
                     {
+                        // La sesión se revalida antes de bloquear dbo.Miembros (orden canónico de bloqueos).
+                        Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, PermisoOperacion.EditarSocio, revertirSeguro);
+                        Autorizacion.VerificarSesionServidorEnTransaccion(
+                            conn, transaccion, operador, PermisoOperacion.EditarSocio, generacionSesion, renovarEnServidor: true, alRevertirAntesDeCerrar: revertirSeguro);
+
                         const string query = @"
                             UPDATE Miembros
                             SET estado = CASE
@@ -4907,14 +4992,15 @@ namespace Gym_System.Core
                             operadorExplicito: operador);
 
                         Auditoria.RegistrarEnTransaccion(conn, transaccion, evento);
-                        transaccion.Commit();
+                        Autorizacion.ConfirmarConSesionContinuaVigente(
+                            operador, generacionSesion, PermisoOperacion.EditarSocio, () => transaccion.Commit(), revertirSeguro);
 
-                        NotificadorCambioMiembro.Notificar();
+                        AvisarCambioConfirmado();
                         return affected;
                     }
                     catch
                     {
-                        try { transaccion.Rollback(); } catch { }
+                        revertirSeguro();
                         throw;
                     }
                 }
@@ -4950,17 +5036,39 @@ namespace Gym_System.Core
 
         public void ActualizarEstadoMiembro(long id, string nuevoEstado)
         {
-            Autorizacion.Exigir(PermisoOperacion.EditarSocio, "Actualizar estado de socio");
+            OperadorAutenticado operador = Autorizacion.Exigir(PermisoOperacion.EditarSocio, "Actualizar estado de socio", SesionEsperada);
+            long generacionSesion = SesionEsperada ?? SesionOperador.ObtenerGeneracionSiCoincide(operador);
 
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
                 conn.Open();
-                string query = "UPDATE miembros SET estado = @estado WHERE id = @id";
-                SqlCommand command = new SqlCommand(query, conn);
-                command.Parameters.AddWithValue("@estado", nuevoEstado);
-                command.Parameters.AddWithValue("@id", id);
-                command.ExecuteNonQuery();
-                NotificadorCambioMiembro.Notificar();
+                alAbrirConexion?.Invoke(conn);
+                using (SqlTransaction transaccion = conn.BeginTransaction())
+                {
+                    Action revertirSeguro = () => { try { transaccion.Rollback(); } catch { } };
+                    try
+                    {
+                        // La sesión se revalida antes de bloquear dbo.Miembros (orden canónico de bloqueos).
+                        Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, PermisoOperacion.EditarSocio, revertirSeguro);
+                        Autorizacion.VerificarSesionServidorEnTransaccion(
+                            conn, transaccion, operador, PermisoOperacion.EditarSocio, generacionSesion, renovarEnServidor: true, alRevertirAntesDeCerrar: revertirSeguro);
+
+                        string query = "UPDATE miembros SET estado = @estado WHERE id = @id";
+                        SqlCommand command = new SqlCommand(query, conn, transaccion);
+                        command.Parameters.AddWithValue("@estado", nuevoEstado);
+                        command.Parameters.AddWithValue("@id", id);
+                        command.ExecuteNonQuery();
+                        Autorizacion.ConfirmarConSesionContinuaVigente(
+                            operador, generacionSesion, PermisoOperacion.EditarSocio, () => transaccion.Commit(), revertirSeguro);
+                    }
+                    catch
+                    {
+                        revertirSeguro();
+                        throw;
+                    }
+                }
+
+                AvisarCambioConfirmado();
             }
         }
 
