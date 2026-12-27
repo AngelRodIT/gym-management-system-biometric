@@ -46,8 +46,10 @@ La venta queda pendiente y no se puede capturar otra hasta resolverla. Sigue ah�
 | Aviso | Qué hacer |
 | :--- | :--- |
 | **Resultado incierto: no cobres de nuevo** | Pulsa **Verificar estado de la venta**. Si ya estaba registrada, se abre su comprobante y no se cobra otra vez. |
-| **La venta no se registró** | Pulsa **Reintentar el cobro**, que usa la misma referencia, o **Volver a la captura** para cambiarla. |
+| **La venta aún no está registrada** | El intento podría seguir en curso. Pulsa **Reintentar el cobro**, que usa la misma referencia y no cobra dos veces, o **Anular y volver a la captura** para cambiarla o descartarla. |
 | **Venta registrada: no la cobres otra vez** | Está cobrada, pero no se pudo mostrar su comprobante. Pulsa **Abrir comprobante** o **Empezar otra venta**. |
+
+**Anular y volver a la captura** invalida el intento en el servidor: aunque siguiera en curso, ya no puede registrarse. Si resulta que ya estaba registrado, no se anula nada y se muestra la venta. Si no se puede anular, por ejemplo sin conexión, la venta sigue pendiente.
 
 Si la aplicación se cierra antes de verificarla, la venta pendiente se olvida. Por eso, antes de cobrar se consulta al servidor si hay una venta con **los mismos productos y cantidades** en las últimas 12 horas, sin contar las canceladas:
 
@@ -76,14 +78,16 @@ Si la aplicación se cierra antes de verificarla, la venta pendiente se olvida. 
 | `dbo.Ventas` | Folio `VTA-000001`, hora local del gimnasio y UTC, total, medio de pago, operador y referencia de operación (única) | Leer |
 | `dbo.VentasDetalle` | Nombre, categoría y precio **del momento**, cantidad (1 a 999) e importe | Leer |
 | `dbo.VentasCanceladas` | Venta (una sola vez), motivo opcional, hora y quién canceló | Leer |
+| `dbo.VentasReferenciasAnuladas` | Referencia de un intento anulado (única), hora y quién lo anuló | Leer |
 
-El rol `rl_GymAppRuntime` tiene `DENY INSERT, UPDATE, DELETE` en las cinco tablas: las ventas y cancelaciones solo se añaden y nadie las modifica. Toda escritura pasa por un procedimiento `WITH EXECUTE AS OWNER` que recibe el token de la sesión y lo valida con `dbo.usp_SesionOperador_ValidarEnTransaccion`.
+El rol `rl_GymAppRuntime` tiene `DENY INSERT, UPDATE, DELETE` en las seis tablas: las ventas, cancelaciones y anulaciones solo se añaden y nadie las modifica. Toda escritura pasa por un procedimiento `WITH EXECUTE AS OWNER` que recibe el token de la sesión y lo valida con `dbo.usp_SesionOperador_ValidarEnTransaccion`.
 
 | Procedimiento | Quién | Qué hace |
 | :--- | :--- | :--- |
 | `usp_CategoriaProducto_Guardar`, `usp_CategoriaProducto_CambiarEstado` | Administración | Alta, nombre, retiro y reactivación de categorías |
 | `usp_Producto_Guardar`, `usp_Producto_CambiarEstado` | Administración | Alta, edición (nombre, categoría, precio), retiro y reactivación de productos |
 | `usp_Venta_Registrar` | Recepción y administración | Registra la venta (ver abajo) |
+| `usp_Venta_AnularReferencia` | Recepción y administración | Anula un intento de venta de resultado desconocido (ver abajo) |
 | `usp_Venta_Cancelar` | Administración | Cancela la venta completa; repetirla no hace nada más |
 
 `usp_Venta_Registrar` hace todo en una sola transacción:
@@ -94,6 +98,11 @@ El rol `rl_GymAppRuntime` tiene `DENY INSERT, UPDATE, DELETE` en las cinco tabla
 - Si la venta se guarda pero falla la lectura del comprobante, Core lanza `VentaSinComprobanteException` con el id de la venta: nunca se trata como no confirmada.
 - Con una referencia ya usada devuelve la venta original (`YA_REGISTRADA`). Si el contenido, el medio de pago o el operador son distintos, rechaza con `50153`.
 
+`usp_Venta_AnularReferencia` y `usp_Venta_Registrar` toman el mismo bloqueo, el del índice de la referencia, y cada uno comprueba al otro dentro de su transacción:
+
+- Si la venta ya está registrada, devuelve `YA_REGISTRADA` con su id y no anula nada.
+- Si no, guarda la anulación y su auditoría (`ANULADA`, o `YA_ANULADA` si se repite). Un registro posterior con esa referencia se rechaza con `50156`.
+
 Permisos en Core (`PermisoOperacion`):
 
 | Permiso | Recepción | Administración |
@@ -103,7 +112,7 @@ Permisos en Core (`PermisoOperacion`):
 | `GestionarProductos` | | ✓ |
 | `CancelarVenta` | | ✓ |
 
-La auditoría usa la categoría `VENTA` con las operaciones `VENTA_REGISTRAR`, `VENTA_CANCELAR`, `CATEGORIA_*` y `PRODUCTO_*` (`CREAR`, `EDITAR`, `RETIRAR`, `REACTIVAR`).
+La auditoría usa la categoría `VENTA` con las operaciones `VENTA_REGISTRAR`, `VENTA_ANULAR_REFERENCIA`, `VENTA_CANCELAR`, `CATEGORIA_*` y `PRODUCTO_*` (`CREAR`, `EDITAR`, `RETIRAR`, `REACTIVAR`).
 
 Errores del servidor:
 
@@ -115,6 +124,7 @@ Errores del servidor:
 | `50153` | Referencia usada con otro contenido |
 | `50154` | Categoría con productos activos |
 | `50155` | Nombre repetido |
+| `50156` | Intento de venta anulado |
 | `50157` | Rol sin permiso para vender |
 
 ## 4. Instalación
@@ -124,6 +134,7 @@ sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/016_ve
 ```
 
 - Se puede ejecutar varias veces y conserva el catálogo y las ventas.
+- Una base de pruebas con una 016 anterior, sin la anulación de intentos, se actualiza volviendo a aplicarla.
 - No modifica pagos, visitas ni socios.
 - No crea categorías ni productos: se capturan desde **Ventas > Catálogo**.
 

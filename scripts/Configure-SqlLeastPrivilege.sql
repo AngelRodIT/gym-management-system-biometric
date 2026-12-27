@@ -35,7 +35,7 @@
    EXECUTE no se concede sobre una versión anterior que no lo exija.
  - dbo.VersionHuellas (migración 011): solo SELECT; la actualiza el trigger TR_Miembros_VersionHuellas.
  - Ventas de productos (migración 016): dbo.CategoriasProducto, dbo.Productos, dbo.Ventas, dbo.VentasDetalle y
-   dbo.VentasCanceladas solo SELECT y DENY INSERT, UPDATE, DELETE; se escriben únicamente por sus procedimientos con token
+   dbo.VentasCanceladas y dbo.VentasReferenciasAnuladas solo SELECT y DENY INSERT, UPDATE, DELETE; se escriben únicamente por sus procedimientos con token
    (catálogo y cancelación exigen administrador). dbo.vw_Ingresos: SELECT.
  - dbo.SesionesOperador (migración 006): sin acceso directo; solo EXECUTE de los procedimientos de sesión y operadores.
    dbo.ConfiguracionGimnasio: solo SELECT (la zona horaria y la reparación de 004 son solo DBA).
@@ -279,6 +279,16 @@ BEGIN TRY
             GRANT EXECUTE ON dbo.usp_Producto_CambiarEstado TO [rl_GymAppRuntime];
             GRANT EXECUTE ON dbo.usp_Venta_Registrar TO [rl_GymAppRuntime];
             GRANT EXECUTE ON dbo.usp_Venta_Cancelar TO [rl_GymAppRuntime];
+        ';
+    END;
+
+    -- La 016 de pruebas anterior no tenía la anulación de intentos: volver a aplicar la 016 la añade.
+    IF OBJECT_ID(N'dbo.VentasReferenciasAnuladas', N'U') IS NOT NULL
+    BEGIN
+        EXEC sp_executesql N'
+            GRANT SELECT ON dbo.VentasReferenciasAnuladas TO [rl_GymAppRuntime];
+            DENY INSERT, UPDATE, DELETE ON dbo.VentasReferenciasAnuladas TO [rl_GymAppRuntime];
+            GRANT EXECUTE ON dbo.usp_Venta_AnularReferencia TO [rl_GymAppRuntime];
         ';
     END;
 

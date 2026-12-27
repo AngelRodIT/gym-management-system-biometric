@@ -16,6 +16,9 @@
  - dbo.usp_Venta_Registrar (recepción y administración): el servidor calcula el total con los precios vigentes y rechaza
    (50152) si un precio cambió o un producto se retiró desde que se mostró. Cada renglón guarda nombre, categoría y precio del
    momento. Reintentar con la misma referencia devuelve la venta original; con otro contenido se rechaza (50153).
+ - dbo.usp_Venta_AnularReferencia (recepción y administración): anula un intento de venta de resultado desconocido antes de
+   abandonarlo. Comparte el bloqueo de la referencia con el registro: una referencia anulada no se registra después (50156), y si
+   la venta ya estaba registrada no se anula nada y se devuelve.
  - dbo.usp_Venta_Cancelar (solo administración): cancela la venta completa, con motivo opcional. La venta se conserva.
  - dbo.vw_Ingresos: única fuente de los ingresos de Inicio y Pagos. Una cancelación resta el día en que se hace.
  - Todos los procedimientos exigen el token de la sesión y la validan con dbo.usp_SesionOperador_ValidarEnTransaccion. El rol
@@ -224,6 +227,29 @@ BEGIN TRY
 
     IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'dbo.VentasCanceladas') AND name = N'IX_VentasCanceladas_FechaHora')
         EXEC sp_executesql N'CREATE NONCLUSTERED INDEX IX_VentasCanceladas_FechaHora ON dbo.VentasCanceladas (FechaHora) INCLUDE (VentaId);';
+
+    -- Intentos de venta abandonados sin saber si llegaron a registrarse: su referencia ya no puede registrar ninguna venta.
+    IF OBJECT_ID(N'dbo.VentasReferenciasAnuladas', N'U') IS NULL
+        EXEC sp_executesql N'CREATE TABLE dbo.VentasReferenciasAnuladas
+(
+    id BIGINT IDENTITY(1,1) NOT NULL
+        CONSTRAINT PK_VentasReferenciasAnuladas PRIMARY KEY,
+
+    ReferenciaOperacion NVARCHAR(64) NOT NULL,
+
+    AnuladaUtc DATETIME2(3) NOT NULL
+        CONSTRAINT DF_VentasReferenciasAnuladas_AnuladaUtc DEFAULT (SYSUTCDATETIME()),
+
+    OperadorId BIGINT NOT NULL
+        CONSTRAINT FK_VentasReferenciasAnuladas_Operador REFERENCES dbo.Operadores (id),
+
+    OperadorUsuario NVARCHAR(50) NOT NULL,
+
+    CONSTRAINT UQ_VentasReferenciasAnuladas_Referencia UNIQUE (ReferenciaOperacion),
+
+    CONSTRAINT CK_VentasReferenciasAnuladas_Referencia_NoVacia
+        CHECK (LEN(LTRIM(RTRIM(ReferenciaOperacion))) > 0)
+);';
 
     EXEC sp_executesql N'CREATE OR ALTER VIEW dbo.vw_Ingresos
 AS
@@ -666,8 +692,10 @@ BEGIN
             THROW 50157, N''El rol del operador no permite vender productos.'', 1;
 
         -- Reintento de la misma venta: se devuelve la original sin cobrar otra vez.
+        -- FORCESEEK: siempre el bloqueo del índice de la referencia, el mismo que toma dbo.usp_Venta_AnularReferencia. Si el
+        -- plan recorriera la tabla, los bloqueos podrían no coincidir.
         SELECT @Existente = id, @ExistenteOperador = OperadorId, @ExistenteMedio = MedioPago
-        FROM dbo.Ventas WITH (UPDLOCK, HOLDLOCK)
+        FROM dbo.Ventas WITH (FORCESEEK (UX_Ventas_ReferenciaOperacion (ReferenciaOperacion)), UPDLOCK, HOLDLOCK)
         WHERE ReferenciaOperacion = @Ref;
 
         IF @Existente IS NOT NULL
@@ -685,6 +713,10 @@ BEGIN
             COMMIT TRANSACTION;
             RETURN;
         END;
+
+        -- El operador abandonó este intento sin saber su resultado: ya no puede registrarse.
+        IF EXISTS (SELECT 1 FROM dbo.VentasReferenciasAnuladas WITH (UPDLOCK, HOLDLOCK) WHERE ReferenciaOperacion = @Ref)
+            THROW 50156, N''Este intento de venta se anuló y ya no puede registrarse. Revisa la venta y vuelve a cobrar.'', 1;
 
         -- Precios y disponibilidad vigentes. El bloqueo hace esperar a quien edite estos productos hasta el COMMIT.
         INSERT INTO @Vigente (ProductoId, Nombre, Categoria, Precio, Disponible)
@@ -740,6 +772,90 @@ BEGIN
              CAST(YEAR(@AhoraUtc) AS NCHAR(4)) + N''-Q'' + CAST(DATEPART(QUARTER, @AhoraUtc) AS NCHAR(1)));
 
         SET @Estado = N''REGISTRADA'';
+        COMMIT TRANSACTION;
+    END TRY
+    BEGIN CATCH
+        IF @@TRANCOUNT > 0
+            ROLLBACK TRANSACTION;
+        SET @VentaId = NULL;
+        SET @Estado = NULL;
+        THROW;
+    END CATCH;
+END';
+
+    EXEC sp_executesql N'CREATE OR ALTER PROCEDURE dbo.usp_Venta_AnularReferencia
+    @TokenSesion VARBINARY(32),
+    @ReferenciaOperacion NVARCHAR(64),
+    @VentaId BIGINT = NULL OUTPUT,
+    @Estado NVARCHAR(30) = NULL OUTPUT
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    -- Anula un intento de venta cuyo resultado se desconoce, antes de abandonarlo. Recepción y administración.
+    -- Con el mismo bloqueo por referencia que dbo.usp_Venta_Registrar: o la venta ya está registrada (YA_REGISTRADA, con su
+    -- @VentaId, y no se anula nada) o la referencia queda anulada y un intento que siga en curso se rechazará (50156).
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    SET @VentaId = NULL;
+    SET @Estado = NULL;
+
+    DECLARE @Ref NVARCHAR(64) = LTRIM(RTRIM(@ReferenciaOperacion));
+    DECLARE @SesionId BIGINT, @OperadorId BIGINT, @Usuario NVARCHAR(50), @Rol NVARCHAR(20), @ClaveHash NVARCHAR(256);
+    DECLARE @AnulacionId BIGINT, @AhoraUtc DATETIME2(3);
+
+    IF @Ref IS NULL OR LEN(@Ref) = 0
+        THROW 50150, N''La referencia de operación es obligatoria.'', 1;
+
+    BEGIN TRY
+        BEGIN TRANSACTION;
+
+        EXEC dbo.usp_SesionOperador_ValidarEnTransaccion
+            @TokenSesion = @TokenSesion,
+            @ExigirAdmin = 0,
+            @PermitirCambioClavePendiente = 0,
+            @NumeroErrorSesion = 50097,
+            @MensajeErrorSesion = N''La sesión del operador ya no es válida en el servidor (cerrada, caducada o cuenta inactiva).'',
+            @SesionId = @SesionId OUTPUT,
+            @OperadorId = @OperadorId OUTPUT,
+            @Usuario = @Usuario OUTPUT,
+            @Rol = @Rol OUTPUT,
+            @ClaveHash = @ClaveHash OUTPUT;
+
+        IF @Rol IS NULL OR @Rol NOT IN (N''admin'', N''recepcion'')
+            THROW 50157, N''El rol del operador no permite vender productos.'', 1;
+
+        SELECT @VentaId = id
+        FROM dbo.Ventas WITH (FORCESEEK (UX_Ventas_ReferenciaOperacion (ReferenciaOperacion)), UPDLOCK, HOLDLOCK)
+        WHERE ReferenciaOperacion = @Ref;
+
+        IF @VentaId IS NOT NULL
+        BEGIN
+            SET @Estado = N''YA_REGISTRADA'';
+            COMMIT TRANSACTION;
+            RETURN;
+        END;
+
+        IF EXISTS (SELECT 1 FROM dbo.VentasReferenciasAnuladas WITH (UPDLOCK, HOLDLOCK) WHERE ReferenciaOperacion = @Ref)
+        BEGIN
+            SET @Estado = N''YA_ANULADA'';
+            COMMIT TRANSACTION;
+            RETURN;
+        END;
+
+        SET @AhoraUtc = SYSUTCDATETIME();
+        INSERT INTO dbo.VentasReferenciasAnuladas (ReferenciaOperacion, AnuladaUtc, OperadorId, OperadorUsuario)
+        VALUES (@Ref, @AhoraUtc, @OperadorId, @Usuario);
+        SET @AnulacionId = CAST(SCOPE_IDENTITY() AS BIGINT);
+
+        INSERT INTO dbo.AuditoriaOperaciones
+            (fechaUtc, operadorId, operadorUsuario, operadorRol, categoria, operacion, entidad, entidadId, motivo, detalle, resultado, trimestre)
+        VALUES
+            (CAST(@AhoraUtc AS DATETIME2(0)), @OperadorId, @Usuario, @Rol, N''VENTA'', N''VENTA_ANULAR_REFERENCIA'', N''ReferenciaVenta'', @AnulacionId, NULL,
+             LEFT(N''Ref='' + @Ref, 500), N''EXITOSO'',
+             CAST(YEAR(@AhoraUtc) AS NCHAR(4)) + N''-Q'' + CAST(DATEPART(QUARTER, @AhoraUtc) AS NCHAR(1)));
+
+        SET @Estado = N''ANULADA'';
         COMMIT TRANSACTION;
     END TRY
     BEGIN CATCH
@@ -844,6 +960,8 @@ END';
             DENY INSERT, UPDATE, DELETE ON dbo.VentasDetalle TO [rl_GymAppRuntime];
             GRANT SELECT ON dbo.VentasCanceladas TO [rl_GymAppRuntime];
             DENY INSERT, UPDATE, DELETE ON dbo.VentasCanceladas TO [rl_GymAppRuntime];
+            GRANT SELECT ON dbo.VentasReferenciasAnuladas TO [rl_GymAppRuntime];
+            DENY INSERT, UPDATE, DELETE ON dbo.VentasReferenciasAnuladas TO [rl_GymAppRuntime];
             GRANT SELECT ON dbo.vw_Ingresos TO [rl_GymAppRuntime];
             GRANT EXECUTE ON dbo.usp_CategoriaProducto_Guardar TO [rl_GymAppRuntime];
             GRANT EXECUTE ON dbo.usp_CategoriaProducto_CambiarEstado TO [rl_GymAppRuntime];
@@ -851,18 +969,20 @@ END';
             GRANT EXECUTE ON dbo.usp_Producto_CambiarEstado TO [rl_GymAppRuntime];
             GRANT EXECUTE ON dbo.usp_Venta_Registrar TO [rl_GymAppRuntime];
             GRANT EXECUTE ON dbo.usp_Venta_Cancelar TO [rl_GymAppRuntime];
+            GRANT EXECUTE ON dbo.usp_Venta_AnularReferencia TO [rl_GymAppRuntime];
         ';
     END;
 
-    -- Verificación final: tablas, vista y los seis procedimientos con el token de la sesión.
+    -- Verificación final: tablas, vista y los siete procedimientos con el token de la sesión.
     IF OBJECT_ID(N'dbo.CategoriasProducto', N'U') IS NULL OR OBJECT_ID(N'dbo.Productos', N'U') IS NULL
         OR OBJECT_ID(N'dbo.Ventas', N'U') IS NULL OR OBJECT_ID(N'dbo.VentasDetalle', N'U') IS NULL
-        OR OBJECT_ID(N'dbo.VentasCanceladas', N'U') IS NULL OR OBJECT_ID(N'dbo.vw_Ingresos', N'V') IS NULL
+        OR OBJECT_ID(N'dbo.VentasCanceladas', N'U') IS NULL OR OBJECT_ID(N'dbo.VentasReferenciasAnuladas', N'U') IS NULL OR OBJECT_ID(N'dbo.vw_Ingresos', N'V') IS NULL
         OR (SELECT COUNT(*) FROM sys.parameters
             WHERE name = N'@TokenSesion'
               AND object_id IN (OBJECT_ID(N'dbo.usp_CategoriaProducto_Guardar', N'P'), OBJECT_ID(N'dbo.usp_CategoriaProducto_CambiarEstado', N'P'),
                                 OBJECT_ID(N'dbo.usp_Producto_Guardar', N'P'), OBJECT_ID(N'dbo.usp_Producto_CambiarEstado', N'P'),
-                                OBJECT_ID(N'dbo.usp_Venta_Registrar', N'P'), OBJECT_ID(N'dbo.usp_Venta_Cancelar', N'P'))) <> 6
+                                OBJECT_ID(N'dbo.usp_Venta_Registrar', N'P'), OBJECT_ID(N'dbo.usp_Venta_Cancelar', N'P'),
+                                OBJECT_ID(N'dbo.usp_Venta_AnularReferencia', N'P'))) <> 7
     BEGIN
         THROW 50150, N'ERROR: La migración 016 no dejó completas las ventas de productos. Se revierte la transacción.', 1;
     END;

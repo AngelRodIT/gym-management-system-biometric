@@ -132,7 +132,7 @@ En **Ventas > Vender**:
 Al terminar se abre el comprobante para imprimirlo. En **Historial** puedes volver a ver o reimprimir el comprobante de cualquier venta.
 
 - Si el sistema avisa que **el catálogo cambió**, no se cobró nada: revisa el nuevo total y vuelve a cobrar.
-- Si aparece **Resultado incierto**, no cobres de nuevo: pulsa **Verificar estado de la venta**. Si ya estaba registrada, se abre su comprobante; si no, puedes reintentarla.
+- Si aparece **Resultado incierto**, no cobres de nuevo: pulsa **Verificar estado de la venta**. Si ya estaba registrada, se abre su comprobante; si no, puedes reintentarla o anularla para cambiarla.
 - Si avisa que **ya hay una venta con los mismos productos**, compara el folio y la hora. Responde **No** si es la misma y **Sí** solo si es otra.
 - Una venta equivocada solo la cancela un administrador. Detalle en [VENTAS.md](VENTAS.md).
 

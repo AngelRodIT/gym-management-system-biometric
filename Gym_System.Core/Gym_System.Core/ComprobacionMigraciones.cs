@@ -244,8 +244,8 @@ namespace Gym_System.Core
                 new Marca { Tipo = TipoMarca.Indice, Objeto = "SesionesOperador", Elemento = "IX_SesionesOperador_OperadorId" }),
             new Migracion("016_ventas_productos.sql",
                 "Ventas: no se pueden vender productos ni administrar su catálogo.",
-                Tabla("Ventas"), Tabla("VentasDetalle"), Tabla("VentasCanceladas"), Tabla("Productos"), Tabla("CategoriasProducto"),
-                Procedimiento("usp_Venta_Registrar"), Procedimiento("usp_Venta_Cancelar"),
+                Tabla("Ventas"), Tabla("VentasDetalle"), Tabla("VentasCanceladas"), Tabla("VentasReferenciasAnuladas"), Tabla("Productos"), Tabla("CategoriasProducto"),
+                Procedimiento("usp_Venta_Registrar"), Procedimiento("usp_Venta_Cancelar"), Procedimiento("usp_Venta_AnularReferencia"),
                 Procedimiento("usp_Producto_Guardar"), Procedimiento("usp_Producto_CambiarEstado"),
                 Procedimiento("usp_CategoriaProducto_Guardar"), Procedimiento("usp_CategoriaProducto_CambiarEstado"))
         };

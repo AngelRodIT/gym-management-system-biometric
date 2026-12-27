@@ -703,7 +703,7 @@ Para que dos cambios de contraseña, restablecimientos o bajas de cuenta simult�
 sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/015_indice_sesiones_operador.sql"
 ```
 
-Para vender productos del gimnasio aparte de las membresías aplique [database/migrations/016_ventas_productos.sql](../database/migrations/016_ventas_productos.sql) ([VENTAS.md](VENTAS.md)). Crea el catálogo, las ventas y la vista única de ingresos `dbo.vw_Ingresos`, con sus permisos. No modifica pagos, visitas ni socios, y no crea productos. Una aplicación actualizada sobre una base sin la 016 sigue cobrando membresías y visitas:
+Para vender productos del gimnasio aparte de las membresías aplique [database/migrations/016_ventas_productos.sql](../database/migrations/016_ventas_productos.sql) ([VENTAS.md](VENTAS.md)). Crea el catálogo, las ventas, la anulación de intentos de venta sin confirmar y la vista única de ingresos `dbo.vw_Ingresos`, con sus permisos. No modifica pagos, visitas ni socios, y no crea productos. Una aplicación actualizada sobre una base sin la 016 sigue cobrando membresías y visitas:
 
 ```powershell
 sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/016_ventas_productos.sql"

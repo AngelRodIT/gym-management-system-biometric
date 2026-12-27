@@ -151,6 +151,12 @@ namespace Sistema_Gimnasio
             ReferenciaOperacion = CobroReferencia.GenerarNueva();
         }
 
+        /// <summary>Conserva los productos con otra referencia. Solo si el servidor rechazó o anuló la anterior.</summary>
+        internal void RenovarReferencia()
+        {
+            ReferenciaOperacion = CobroReferencia.GenerarNueva();
+        }
+
         /// <summary>Vuelve a mostrar una venta pendiente, con su misma referencia.</summary>
         internal void Restaurar(VentaPendiente pendiente)
         {

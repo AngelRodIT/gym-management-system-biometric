@@ -1574,7 +1574,7 @@ SELECT CASE WHEN COL_LENGTH(N'dbo.Membresias', N'activa') IS NOT NULL AND OBJECT
  AND INDEXPROPERTY(OBJECT_ID(N'dbo.SesionesOperador'), N'IX_SesionesOperador_OperadorId', 'IndexID') IS NOT NULL
  AND OBJECT_ID(N'dbo.Ventas', N'U') IS NOT NULL AND OBJECT_ID(N'dbo.vw_Ingresos', N'V') IS NOT NULL
  AND (SELECT COUNT(*) FROM sys.database_permissions WHERE class = 1 AND permission_name = N'EXECUTE' AND state = 'G' AND grantee_principal_id = DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime')
-      AND major_id IN (OBJECT_ID(N'dbo.usp_Venta_Registrar'), OBJECT_ID(N'dbo.usp_Venta_Cancelar'), OBJECT_ID(N'dbo.usp_Producto_Guardar'))) = 3
+      AND major_id IN (OBJECT_ID(N'dbo.usp_Venta_Registrar'), OBJECT_ID(N'dbo.usp_Venta_Cancelar'), OBJECT_ID(N'dbo.usp_Venta_AnularReferencia'), OBJECT_ID(N'dbo.usp_Producto_Guardar'))) = 4
  AND DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime') IS NOT NULL AND IS_ROLEMEMBER(N'rl_GymAppRuntime', N'$runtimeLogin') = 1
  AND ISNULL(IS_ROLEMEMBER(N'db_datawriter', N'$runtimeLogin'), 0) = 0 AND ISNULL(IS_ROLEMEMBER(N'db_owner', N'$runtimeLogin'), 0) = 0 THEN 1 ELSE 0 END;
 "@)

@@ -380,8 +380,10 @@ namespace Sistema_Gimnasio
             }
             catch (CatalogoCambiadoException)
             {
-                // El servidor busca la referencia antes de comparar precios: si llega aquí, tampoco se registró un intento anterior.
+                // Rechazado este intento, uno anterior puede seguir en curso: antes de cambiar la venta hay que anularlo.
+                if (esReintento && !SinRegistrar(pendiente, () => _conexion.AnularReferencia(pendiente.Solicitud.ReferenciaOperacion, sesion), "anular el intento", sesion)) return;
                 VentaPendiente.Actual = null;
+                _carrito.RenovarReferencia();
                 MostrarPendiente(null);
                 List<string> cambios = new List<string>();
                 bool recargado = Intentar(() =>
@@ -398,9 +400,10 @@ namespace Sistema_Gimnasio
                     (recargado ? "\nRevisa el nuevo total y vuelve a cobrar." : "\nNo se pudieron recargar los precios; vuelve a abrir Ventas."), false);
                 return;
             }
-            catch (Exception ex) when (!esReintento && EsRechazo(ex))
+            catch (Exception ex) when (EsRechazo(ex, esReintento))
             {
                 VentaPendiente.Actual = null;
+                _carrito.RenovarReferencia();
                 MostrarPendiente(null);
                 if (!(ex is AutorizacionException) || SesionOperador.EstaAutenticado)
                 {
@@ -423,10 +426,13 @@ namespace Sistema_Gimnasio
             MostrarVentaRegistrada(pendiente, venta, sesion);
         }
 
-        // El primer intento no llegó a registrarse. Con 50153 la referencia ya tiene una venta: hay que verificarla.
-        private static bool EsRechazo(Exception ex)
+        // Con esa referencia no hay ni habrá venta: es el primer intento y se rechazó, o la referencia está anulada (50156). Con 50153 ya
+        // tiene una venta: hay que verificarla.
+        private static bool EsRechazo(Exception ex, bool esReintento)
         {
             VentasException negocio = ex as VentasException;
+            if (negocio != null && negocio.Numero == 50156) return true;
+            if (esReintento) return false;
             return ex is AutorizacionException || ex is EsquemaIncompletoException || ex is ArgumentException || (negocio != null && negocio.Numero != 50153);
         }
 
@@ -460,7 +466,7 @@ namespace Sistema_Gimnasio
 
         // ---------- Venta pendiente ----------
 
-        // Se comprobó en el servidor que la pendiente no existe. Es de esta vista: al volver a abrir Ventas hay que verificar otra vez.
+        // El servidor respondió que aún no la tiene. Es de esta vista: al volver a abrir Ventas hay que verificar otra vez.
         private bool _pendienteNoExiste;
 
         /// <summary>Muestra la venta pendiente y bloquea la captura; sin ninguna, vuelve a la captura normal.</summary>
@@ -476,14 +482,14 @@ namespace Sistema_Gimnasio
 
             OcultarEstado(estadoVenta);
             bool registrada = p.VentaId.HasValue;
-            txtPendienteTitulo.Text = registrada ? "Venta registrada: no la cobres otra vez" : noExiste ? "La venta no se registró" : "Resultado incierto: no cobres de nuevo";
+            txtPendienteTitulo.Text = registrada ? "Venta registrada: no la cobres otra vez" : noExiste ? "La venta aún no está registrada" : "Resultado incierto: no cobres de nuevo";
             txtPendienteDetalle.Text =
                 (registrada ? "La venta quedó cobrada, pero no se pudo mostrar su comprobante. También está en Historial."
-                    : noExiste ? "Se comprobó en el servidor: no hay ningún cargo. Puedes reintentar la misma venta o volver a la captura para cambiarla."
+                    : noExiste ? "El servidor no la tiene, pero el intento podría seguir en curso. Reintentar no la cobra dos veces. Para cambiarla o descartarla, anula antes el intento."
                     : "No se sabe si la venta quedó registrada. Verifica su estado antes de cobrar otra.")
                 + (string.IsNullOrEmpty(detalle) ? string.Empty : "\n" + detalle);
             btnResolverVenta.Content = registrada ? "Abrir comprobante" : noExiste ? "Reintentar el cobro" : "Verificar estado de la venta";
-            btnSoltarVenta.Content = registrada ? "Empezar otra venta" : "Volver a la captura";
+            btnSoltarVenta.Content = registrada ? "Empezar otra venta" : "Anular y volver a la captura";
             btnSoltarVenta.Visibility = registrada || noExiste ? Visibility.Visible : Visibility.Collapsed;
         }
 
@@ -510,34 +516,57 @@ namespace Sistema_Gimnasio
                 return;
             }
 
-            Venta venta = null;
-            if (!Intentar(() => venta = p.VentaId.HasValue ? _conexion.ObtenerVenta(p.VentaId.Value) : _conexion.BuscarVentaPorReferencia(p.Solicitud.ReferenciaOperacion, sesion),
-                    m => MostrarPendiente(m), p.VentaId.HasValue ? "leer el comprobante" : "verificar la venta")) return;
-
-            if (venta != null)
-            {
-                venta.EraExistente = true;
-                MostrarVentaRegistrada(p, venta, sesion);
-            }
-            else
+            if (SinRegistrar(p, () => p.VentaId.HasValue ? _conexion.ObtenerVenta(p.VentaId.Value) : _conexion.BuscarVentaPorReferencia(p.Solicitud.ReferenciaOperacion, sesion),
+                    p.VentaId.HasValue ? "leer el comprobante" : "verificar la venta", sesion))
             {
                 MostrarPendiente(null, !p.VentaId.HasValue);
             }
+        }
+
+        /// <summary>
+        /// Pregunta al servidor por la venta pendiente. True si respondió que no está registrada. Si lo está, la muestra; si no se pudo
+        /// saber, sigue pendiente con el motivo a la vista.
+        /// </summary>
+        private bool SinRegistrar(VentaPendiente p, Func<Venta> consulta, string contexto, long sesion)
+        {
+            Venta venta = null;
+            try
+            {
+                if (!Intentar(() => venta = consulta(), m => MostrarPendiente(m), contexto)) return false;
+            }
+            catch (VentaSinComprobanteException ex)
+            {
+                p.VentaId = ex.VentaId;
+                MostrarPendiente(null);
+                return false;
+            }
+
+            if (venta == null) return true;
+            venta.EraExistente = true;
+            MostrarVentaRegistrada(p, venta, sesion);
+            return false;
         }
 
         private void btnSoltarVenta_Click(object sender, RoutedEventArgs e)
         {
             VentaPendiente p = VentaPendiente.Actual;
             if (p == null || (!p.VentaId.HasValue && !_pendienteNoExiste)) return;
-            VentaPendiente.Actual = null;
             if (p.VentaId.HasValue)
             {
+                VentaPendiente.Actual = null;
                 VentaPendiente.Conocidas.Add(p.VentaId.Value);
                 VaciarCarrito();
+                MostrarPendiente(null);
+                return;
             }
 
-            // Si no se registró, el carrito conserva su referencia: si aun así apareciera ese intento, el servidor no la cobraría otra vez.
+            // El intento puede seguir vivo en el servidor: solo se abandona cuando ya no puede registrarse.
+            long sesion = SesionOperador.Generacion;
+            if (!SinRegistrar(p, () => _conexion.AnularReferencia(p.Solicitud.ReferenciaOperacion, sesion), "anular el intento", sesion)) return;
+            VentaPendiente.Actual = null;
+            _carrito.RenovarReferencia();
             MostrarPendiente(null);
+            MostrarEstado(estadoVenta, txtEstadoVenta, "Intento anulado: ya no puede registrarse y no se cobró nada. Cambia la venta o vuelve a cobrarla.", true);
         }
 
         private void AbrirComprobante(Venta venta, bool esReimpresion)

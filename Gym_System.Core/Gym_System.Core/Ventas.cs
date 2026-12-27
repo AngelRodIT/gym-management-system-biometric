@@ -370,11 +370,7 @@ namespace Gym_System.Core
             OperadorAutenticado operador = Autorizacion.Exigir(permiso, "Vender productos", sesionEsperada);
             if (solicitud == null) throw new ArgumentNullException(nameof(solicitud));
 
-            string referencia = CobroReferencia.Normalizar(solicitud.ReferenciaOperacion);
-            if (string.IsNullOrEmpty(referencia))
-            {
-                throw new ArgumentException("La referencia de operación es obligatoria.", nameof(solicitud));
-            }
+            string referencia = NormalizarReferencia(solicitud.ReferenciaOperacion);
 
             string medio = MedioPagoCatalogo.NormalizarYValidar(solicitud.MedioPago);
             List<RenglonSolicitud> renglones = solicitud.Renglones ?? new List<RenglonSolicitud>();
@@ -418,46 +414,73 @@ namespace Gym_System.Core
                 }
 
                 long ventaId = Convert.ToInt64(id.Value, CultureInfo.InvariantCulture);
-                Venta venta;
-                try
-                {
-                    venta = LeerVenta(conn, ventaId);
-                }
-                catch (Exception ex)
-                {
-                    throw new VentaSinComprobanteException(ventaId, ex);
-                }
-
-                if (venta == null)
-                {
-                    throw new VentaSinComprobanteException(ventaId, null);
-                }
-
+                Venta venta = LeerVentaRegistrada(conn, ventaId);
                 venta.EraExistente = string.Equals(estado.Value as string, "YA_REGISTRADA", StringComparison.Ordinal);
                 return venta;
             }
         }
 
         /// <summary>
-        /// Venta registrada con esa referencia, de cualquier operador; null si no hay ninguna. Espera a que termine un registro en curso
-        /// con la misma referencia (mismo bloqueo que toma el procedimiento): así no se da por inexistente lo que está a punto de confirmarse.
+        /// Venta registrada con esa referencia, de cualquier operador. Null: ahora mismo no hay ninguna, pero un intento que siga en curso
+        /// aún puede registrarla; para abandonarlo hay que anularlo con <see cref="AnularReferencia"/>. Si está registrada y no se puede leer
+        /// su comprobante, lanza <see cref="VentaSinComprobanteException"/>.
         /// </summary>
         public Venta BuscarVentaPorReferencia(string referencia, long? sesionEsperada = null)
         {
             Autorizacion.Exigir(PermisoOperacion.VenderProductos, "Verificar venta de productos", sesionEsperada);
+            string normalizada = NormalizarReferencia(referencia);
+            using (SqlConnection conn = Abrir())
+            // El mismo bloqueo que toma el registro: si ya lo tiene un intento en curso, se espera a su resultado.
+            using (SqlCommand cmd = new SqlCommand("SELECT id FROM dbo.Ventas WITH (FORCESEEK (UX_Ventas_ReferenciaOperacion (ReferenciaOperacion)), UPDLOCK, HOLDLOCK) WHERE ReferenciaOperacion = @Referencia;", conn))
+            {
+                cmd.Parameters.Add("@Referencia", SqlDbType.NVarChar, CobroReferencia.LongitudMaxima).Value = normalizada;
+                object id = cmd.ExecuteScalar();
+                return id == null || id == DBNull.Value ? null : LeerVentaRegistrada(conn, Convert.ToInt64(id, CultureInfo.InvariantCulture));
+            }
+        }
+
+        /// <summary>
+        /// Anula un intento de venta de resultado desconocido, para poder abandonarlo. Null: quedó anulado y, aunque siga en curso en el
+        /// servidor, ya no se registrará. Si ya estaba registrado no anula nada y devuelve esa venta (o lanza
+        /// <see cref="VentaSinComprobanteException"/> si no se puede leer su comprobante).
+        /// </summary>
+        public Venta AnularReferencia(string referencia, long? sesionEsperada = null)
+        {
+            const PermisoOperacion permiso = PermisoOperacion.VenderProductos;
+            OperadorAutenticado operador = Autorizacion.Exigir(permiso, "Anular intento de venta", sesionEsperada);
+            string normalizada = NormalizarReferencia(referencia);
+            using (SqlConnection conn = Abrir())
+            using (SqlCommand cmd = Procedimiento("dbo.usp_Venta_AnularReferencia", conn))
+            {
+                cmd.Parameters.Add("@ReferenciaOperacion", SqlDbType.NVarChar, CobroReferencia.LongitudMaxima).Value = normalizada;
+                SqlParameter id = cmd.Parameters.Add("@VentaId", SqlDbType.BigInt);
+                id.Direction = ParameterDirection.Output;
+                SqlParameter estado = cmd.Parameters.Add("@Estado", SqlDbType.NVarChar, 30);
+                estado.Direction = ParameterDirection.Output;
+                EjecutarProcedimiento(cmd, operador, permiso);
+
+                switch (estado.Value as string)
+                {
+                    case "ANULADA":
+                    case "YA_ANULADA":
+                        return null;
+                    case "YA_REGISTRADA":
+                        return LeerVentaRegistrada(conn, Convert.ToInt64(id.Value, CultureInfo.InvariantCulture));
+                    default:
+                        throw new InvalidOperationException("SQL Server no confirmó la anulación del intento de venta.");
+                }
+            }
+        }
+
+        private static string NormalizarReferencia(string referencia)
+        {
             string normalizada = CobroReferencia.Normalizar(referencia);
             if (string.IsNullOrEmpty(normalizada))
             {
                 throw new ArgumentException("La referencia de operación es obligatoria.", nameof(referencia));
             }
 
-            using (SqlConnection conn = Abrir())
-            using (SqlCommand cmd = new SqlCommand("SELECT id FROM dbo.Ventas WITH (UPDLOCK, HOLDLOCK) WHERE ReferenciaOperacion = @Referencia;", conn))
-            {
-                cmd.Parameters.Add("@Referencia", SqlDbType.NVarChar, CobroReferencia.LongitudMaxima).Value = normalizada;
-                object id = cmd.ExecuteScalar();
-                return id == null || id == DBNull.Value ? null : LeerVenta(conn, Convert.ToInt64(id, CultureInfo.InvariantCulture));
-            }
+            return normalizada;
         }
 
         /// <summary>
@@ -558,6 +581,23 @@ namespace Gym_System.Core
                 INNER JOIN dbo.Ventas v ON v.id = d.VentaId
                 WHERE " + filtro + @"
                 ORDER BY d.VentaId, d.Renglon;";
+        }
+
+        // La venta existe: si algo falla al leerla, no debe confundirse con que no se registró.
+        private static Venta LeerVentaRegistrada(SqlConnection conn, long ventaId)
+        {
+            Venta venta;
+            try
+            {
+                venta = LeerVenta(conn, ventaId);
+            }
+            catch (Exception ex)
+            {
+                throw new VentaSinComprobanteException(ventaId, ex);
+            }
+
+            if (venta == null) throw new VentaSinComprobanteException(ventaId, null);
+            return venta;
         }
 
         private static Venta LeerVenta(SqlConnection conn, long ventaId)

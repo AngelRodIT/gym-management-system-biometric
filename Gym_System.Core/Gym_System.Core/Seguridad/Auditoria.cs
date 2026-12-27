@@ -64,6 +64,7 @@ namespace Gym_System.Core
         // Ventas de productos (migración 016): los registra el servidor en la misma transacción que el cambio.
         public const string VentaRegistrar = "VENTA_REGISTRAR";
         public const string VentaCancelar = "VENTA_CANCELAR";
+        public const string VentaAnularReferencia = "VENTA_ANULAR_REFERENCIA";
         public const string CategoriaCrear = "CATEGORIA_CREAR";
         public const string CategoriaEditar = "CATEGORIA_EDITAR";
         public const string CategoriaRetirar = "CATEGORIA_RETIRAR";
