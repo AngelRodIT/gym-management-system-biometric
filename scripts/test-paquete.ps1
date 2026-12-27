@@ -904,7 +904,7 @@ try {
             (@($b | Where-Object { $_ -gt 127 }).Count -gt 0) -and -not ($b[0] -eq 0xEF -and $b[1] -eq 0xBB -and $b[2] -eq 0xBF)
         } | ForEach-Object { $_.Name })
         Assert-Check "Los .sql de esquema, migraciones y privilegios con acentos llevan BOM UTF-8 (sqlcmd.exe los lee bien) (#69)" ($sqlSinBom.Count -eq 0) "sin BOM: [$($sqlSinBom -join ', ')]"
-        Assert-Check "Paquete incluye esquema inicial y migraciones 001..015 en orden" (
+        Assert-Check "Paquete incluye esquema inicial y migraciones 001..016 en orden" (
             (Test-Path -LiteralPath (Join-Path $extractV1 "database\SistemaGimnasio.sql")) -and
             ($repoMigrations -contains "004_asistencia.sql") -and
             ($repoMigrations -contains "005_comprobantes.sql") -and
@@ -914,6 +914,7 @@ try {
             ($repoMigrations -contains "013_configuracion_limpieza.sql") -and
             ($repoMigrations -contains "014_periodos_por_pago.sql") -and
             ($repoMigrations -contains "015_indice_sesiones_operador.sql") -and
+            ($repoMigrations -contains "016_ventas_productos.sql") -and
             ((@($manifestV1.migraciones) -join ",") -eq ($repoMigrations -join ","))
         ) (@($manifestV1.migraciones) -join ", ")
         $forbidden = @(Get-ChildItem -LiteralPath $extractV1 -Recurse -File -Force | Where-Object { $_.Extension -in @(".pdb", ".bak", ".mdf", ".ldf", ".user") })
@@ -1571,6 +1572,9 @@ SELECT CASE WHEN COL_LENGTH(N'dbo.Membresias', N'activa') IS NOT NULL AND OBJECT
  AND (SELECT COUNT(*) FROM sys.check_constraints WHERE is_disabled = 0 AND name IN (N'CK_Membresias_Precio_NoNegativo', N'CK_Pagos_Monto_NoNegativo', N'CK_Pagos_PrecioPlanHistorico_NoNegativo', N'CK_Visitas_Precio_NoNegativo')) = 4
  AND COL_LENGTH(N'dbo.Pagos', N'Periodos') IS NOT NULL AND (SELECT COUNT(*) FROM sys.check_constraints WHERE is_disabled = 0 AND is_not_trusted = 0 AND name IN (N'CK_Pagos_Periodos_Rango', N'CK_Pagos_Periodos_Coherente')) = 2
  AND INDEXPROPERTY(OBJECT_ID(N'dbo.SesionesOperador'), N'IX_SesionesOperador_OperadorId', 'IndexID') IS NOT NULL
+ AND OBJECT_ID(N'dbo.Ventas', N'U') IS NOT NULL AND OBJECT_ID(N'dbo.vw_Ingresos', N'V') IS NOT NULL
+ AND (SELECT COUNT(*) FROM sys.database_permissions WHERE class = 1 AND permission_name = N'EXECUTE' AND state = 'G' AND grantee_principal_id = DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime')
+      AND major_id IN (OBJECT_ID(N'dbo.usp_Venta_Registrar'), OBJECT_ID(N'dbo.usp_Venta_Cancelar'), OBJECT_ID(N'dbo.usp_Venta_AnularReferencia'), OBJECT_ID(N'dbo.usp_Producto_Guardar'))) = 4
  AND DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime') IS NOT NULL AND IS_ROLEMEMBER(N'rl_GymAppRuntime', N'$runtimeLogin') = 1
  AND ISNULL(IS_ROLEMEMBER(N'db_datawriter', N'$runtimeLogin'), 0) = 0 AND ISNULL(IS_ROLEMEMBER(N'db_owner', N'$runtimeLogin'), 0) = 0 THEN 1 ELSE 0 END;
 "@)
@@ -1578,7 +1582,7 @@ SELECT CASE WHEN COL_LENGTH(N'dbo.Membresias', N'activa') IS NOT NULL AND OBJECT
             $modulosMal = Get-SqlRows $testInstance $dbName "SELECT OBJECT_NAME(object_id) FROM sys.sql_modules WHERE CHARINDEX(NCHAR(195) COLLATE Latin1_General_100_BIN2, definition) > 0 OR CHARINDEX(NCHAR(9500) COLLATE Latin1_General_100_BIN2, definition) > 0 OR CHARINDEX(NCHAR(65533) COLLATE Latin1_General_100_BIN2, definition) > 0;"
             $modulosAcento = [int](Invoke-SqlScalar $testInstance $dbName "SELECT COUNT(*) FROM sys.sql_modules WHERE CHARINDEX(N'sesi' + NCHAR(243) + N'n' COLLATE Latin1_General_100_BIN2, definition) > 0;")
             Assert-Check "Los procedimientos instalados conservan los acentos de sus mensajes (#69)" (($modulosMal.Count -eq 0) -and ($modulosAcento -ge 5)) "con texto corrupto: [$($modulosMal -join ', ')]; con 'sesión' correcto: $modulosAcento"
-            Assert-Check "Base creada, migrada (001..015, referencias de cobro con sesión, versión de huellas, importes no negativos, periodos por pago e índice de sesiones) y con rl_GymAppRuntime para la cuenta de operación" ($dbChecks -eq 1) "Login $runtimeLogin solo en rl_GymAppRuntime"
+            Assert-Check "Base creada, migrada (001..016, referencias de cobro con sesión, versión de huellas, importes no negativos, periodos por pago, índice de sesiones y ventas de productos) y con rl_GymAppRuntime para la cuenta de operación" ($dbChecks -eq 1) "Login $runtimeLogin solo en rl_GymAppRuntime"
 
             $r = Invoke-ChildScript $installScript ($baseArgs + @("-PackagePath", $zipV1, "-BackupDirectory", $backupDir))
             Assert-Check "Misma versión sin -Force: no hace cambios" (($r.ExitCode -eq 0) -and ($r.Output -match 'ya est. activa')) "código $($r.ExitCode)"

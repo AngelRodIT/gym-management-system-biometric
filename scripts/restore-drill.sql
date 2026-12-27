@@ -282,6 +282,26 @@ BEGIN TRY
         @pUltPago         = @UltPago OUTPUT,
         @pUltVisita       = @UltVisita OUTPUT;
 
+    -- Ventas de productos (migración 016): solo si el respaldo ya las tiene; uno anterior se sigue validando igual.
+    DECLARE @CountVentas INT = NULL, @CountCanceladas INT = NULL, @CountAnuladas INT = NULL, @TotalVentas DECIMAL(18,2) = NULL, @UltVenta DATETIME = NULL;
+    DECLARE @SqlVentas NVARCHAR(MAX) = N'
+    IF OBJECT_ID(N''' + REPLACE(QUOTENAME(@TargetDatabase), N'''', N'''''') + N'.dbo.Ventas'', N''U'') IS NOT NULL
+    BEGIN
+        SELECT @pCountVentas = COUNT(*), @pTotalVentas = ISNULL(SUM(Total), 0), @pUltVenta = MAX(FechaHora) FROM ' + QUOTENAME(@TargetDatabase) + N'.dbo.Ventas;
+        SELECT @pCountCanceladas = COUNT(*) FROM ' + QUOTENAME(@TargetDatabase) + N'.dbo.VentasCanceladas;
+        IF OBJECT_ID(N''' + REPLACE(QUOTENAME(@TargetDatabase), N'''', N'''''') + N'.dbo.VentasReferenciasAnuladas'', N''U'') IS NOT NULL
+            SELECT @pCountAnuladas = COUNT(*) FROM ' + QUOTENAME(@TargetDatabase) + N'.dbo.VentasReferenciasAnuladas;
+    END;';
+
+    EXEC sp_executesql
+        @SqlVentas,
+        N'@pCountVentas INT OUTPUT, @pCountCanceladas INT OUTPUT, @pCountAnuladas INT OUTPUT, @pTotalVentas DECIMAL(18,2) OUTPUT, @pUltVenta DATETIME OUTPUT',
+        @pCountVentas     = @CountVentas OUTPUT,
+        @pCountCanceladas = @CountCanceladas OUTPUT,
+        @pCountAnuladas   = @CountAnuladas OUTPUT,
+        @pTotalVentas     = @TotalVentas OUTPUT,
+        @pUltVenta        = @UltVenta OUTPUT;
+
     -- Consultar fecha de finalización del respaldo en msdb (mejor esfuerzo si hay permisos)
     BEGIN TRY
         SELECT TOP 1 @BackupFinish = bs.backup_finish_date
@@ -304,6 +324,10 @@ BEGIN TRY
     PRINT N'  - Registros en Miembros:   ' + CAST(@CountMiembros AS NVARCHAR(20)) + N' (Último registro: ' + ISNULL(CONVERT(NVARCHAR(30), @UltMiembro, 120), N'N/A') + N')';
     PRINT N'  - Registros en Pagos:      ' + CAST(@CountPagos AS NVARCHAR(20)) + N' (Suma Monto: ' + CAST(@TotalPagos AS NVARCHAR(30)) + N', Último pago: ' + ISNULL(CONVERT(NVARCHAR(30), @UltPago, 120), N'N/A') + N')';
     PRINT N'  - Registros en Visitas:    ' + CAST(@CountVisitas AS NVARCHAR(20)) + N' (Suma Precio: ' + CAST(@TotalVisitas AS NVARCHAR(30)) + N', Última visita: ' + ISNULL(CONVERT(NVARCHAR(30), @UltVisita, 120), N'N/A') + N')';
+    IF @CountVentas IS NULL
+        PRINT N'  - Ventas de productos:     sin la migración 016 en este respaldo';
+    ELSE
+        PRINT N'  - Ventas de productos:     ' + CAST(@CountVentas AS NVARCHAR(20)) + N' (Suma Total: ' + CAST(@TotalVentas AS NVARCHAR(30)) + N', Canceladas: ' + CAST(@CountCanceladas AS NVARCHAR(20)) + N', Intentos anulados: ' + ISNULL(CAST(@CountAnuladas AS NVARCHAR(20)), N'N/A') + N', Última venta: ' + ISNULL(CONVERT(NVARCHAR(30), @UltVenta, 120), N'N/A') + N')';
     PRINT N'Métricas para evaluación RTO / RPO:';
     PRINT N'  - Fin del respaldo restaurado (msdb): ' + ISNULL(CONVERT(NVARCHAR(30), @BackupFinish, 120), N'No disponible');
     PRINT N'  - Tiempo total de simulacro (RTO):    ' + CAST(@TotalElapsedSec AS NVARCHAR(20)) + N' s (' + CAST(@TotalElapsedMs AS NVARCHAR(20)) + N' ms)';

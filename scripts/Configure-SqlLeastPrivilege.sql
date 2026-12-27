@@ -34,6 +34,9 @@
    Ambos procedimientos (migración 010) exigen el token de una sesión vigente y obtienen de él el operador; el
    EXECUTE no se concede sobre una versión anterior que no lo exija.
  - dbo.VersionHuellas (migración 011): solo SELECT; la actualiza el trigger TR_Miembros_VersionHuellas.
+ - Ventas de productos (migración 016): dbo.CategoriasProducto, dbo.Productos, dbo.Ventas, dbo.VentasDetalle y
+   dbo.VentasCanceladas y dbo.VentasReferenciasAnuladas solo SELECT y DENY INSERT, UPDATE, DELETE; se escriben únicamente por sus procedimientos con token
+   (catálogo y cancelación exigen administrador). dbo.vw_Ingresos: SELECT.
  - dbo.SesionesOperador (migración 006): sin acceso directo; solo EXECUTE de los procedimientos de sesión y operadores.
    dbo.ConfiguracionGimnasio: solo SELECT (la zona horaria y la reparación de 004 son solo DBA).
  - dbo.AuditoriaLoginRechazado (migración 008): sin acceso directo (cuenta real de los logins rechazados, solo DBA);
@@ -253,6 +256,40 @@ BEGIN TRY
     IF OBJECT_ID(N'dbo.usp_Limpieza_Respaldar', N'P') IS NOT NULL
     BEGIN
         EXEC sp_executesql N'GRANT EXECUTE ON dbo.usp_Limpieza_Respaldar TO [rl_GymAppRuntime];';
+    END;
+
+    -- Migración 016: ventas de productos. Catálogo, ventas y cancelaciones solo se leen; se escriben por procedimiento con token.
+    IF OBJECT_ID(N'dbo.Ventas', N'U') IS NOT NULL
+    BEGIN
+        EXEC sp_executesql N'
+            GRANT SELECT ON dbo.CategoriasProducto TO [rl_GymAppRuntime];
+            DENY INSERT, UPDATE, DELETE ON dbo.CategoriasProducto TO [rl_GymAppRuntime];
+            GRANT SELECT ON dbo.Productos TO [rl_GymAppRuntime];
+            DENY INSERT, UPDATE, DELETE ON dbo.Productos TO [rl_GymAppRuntime];
+            GRANT SELECT ON dbo.Ventas TO [rl_GymAppRuntime];
+            DENY INSERT, UPDATE, DELETE ON dbo.Ventas TO [rl_GymAppRuntime];
+            GRANT SELECT ON dbo.VentasDetalle TO [rl_GymAppRuntime];
+            DENY INSERT, UPDATE, DELETE ON dbo.VentasDetalle TO [rl_GymAppRuntime];
+            GRANT SELECT ON dbo.VentasCanceladas TO [rl_GymAppRuntime];
+            DENY INSERT, UPDATE, DELETE ON dbo.VentasCanceladas TO [rl_GymAppRuntime];
+            GRANT SELECT ON dbo.vw_Ingresos TO [rl_GymAppRuntime];
+            GRANT EXECUTE ON dbo.usp_CategoriaProducto_Guardar TO [rl_GymAppRuntime];
+            GRANT EXECUTE ON dbo.usp_CategoriaProducto_CambiarEstado TO [rl_GymAppRuntime];
+            GRANT EXECUTE ON dbo.usp_Producto_Guardar TO [rl_GymAppRuntime];
+            GRANT EXECUTE ON dbo.usp_Producto_CambiarEstado TO [rl_GymAppRuntime];
+            GRANT EXECUTE ON dbo.usp_Venta_Registrar TO [rl_GymAppRuntime];
+            GRANT EXECUTE ON dbo.usp_Venta_Cancelar TO [rl_GymAppRuntime];
+        ';
+    END;
+
+    -- La 016 de pruebas anterior no tenía la anulación de intentos: volver a aplicar la 016 la añade.
+    IF OBJECT_ID(N'dbo.VentasReferenciasAnuladas', N'U') IS NOT NULL
+    BEGIN
+        EXEC sp_executesql N'
+            GRANT SELECT ON dbo.VentasReferenciasAnuladas TO [rl_GymAppRuntime];
+            DENY INSERT, UPDATE, DELETE ON dbo.VentasReferenciasAnuladas TO [rl_GymAppRuntime];
+            GRANT EXECUTE ON dbo.usp_Venta_AnularReferencia TO [rl_GymAppRuntime];
+        ';
     END;
 
     -- dbo.Operadores: prohibida toda lectura directa (usuarios, roles, estados y credenciales) y toda escritura directa.

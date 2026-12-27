@@ -615,6 +615,8 @@ public sealed class PruebaFicha : MarshalByRefObject
             Campo<TextBox>(visitas, "txtPrecio").Text == "80.00" && Campo<TextBlock>(visitas, "txtTotalHoy").Text == "$160.00",
             "precio=" + Campo<TextBox>(visitas, "txtPrecio").Text + ", hoy=" + Campo<TextBlock>(visitas, "txtTotalHoy").Text + ", mes=" + Campo<TextBlock>(visitas, "txtTotalMes").Text);
 
+        RecorrerVentas(ventana, contenido);
+
         ToggleButton hamburguesa = Campo<ToggleButton>(ventana, "hamburguerMenu");
         hamburguesa.IsChecked = false;
         Bombear();
@@ -625,6 +627,8 @@ public sealed class PruebaFicha : MarshalByRefObject
         RecorrerAcceso();
         ProbarRelevoEnAcceso();
         ProbarBloqueoConMensajes();
+        ProbarVentaIncierta(ventana, contenido);
+        ProbarRelevoEnVentas(ventana, contenido);
         RecorrerCobro();
 
         ProbarAvisoMigraciones(ventana);
@@ -1400,10 +1404,10 @@ public sealed class PruebaFicha : MarshalByRefObject
         Bombear();
     }
 
-    private static void Esperar(Func<bool> condicion)
+    private static void Esperar(Func<bool> condicion, int limiteMs = 8000)
     {
         System.Diagnostics.Stopwatch reloj = System.Diagnostics.Stopwatch.StartNew();
-        while (!condicion() && reloj.ElapsedMilliseconds < 8000) Bombear();
+        while (!condicion() && reloj.ElapsedMilliseconds < limiteMs) Bombear();
         Bombear();
     }
 
@@ -1485,6 +1489,410 @@ public sealed class PruebaFicha : MarshalByRefObject
         png.Frames.Add(BitmapFrame.Create(imagen));
         using (FileStream archivo = File.Create(Path.Combine(_salida, "vistas", nombre + ".png"))) png.Save(archivo);
         Anotar("Captura " + nombre);
+    }
+
+    // Ventas de productos (migración 016): catálogo y ventas ficticias creados con Core, y capturas de Vender, Historial, Catálogo
+    // y el comprobante para la revisión visual.
+    private static void RecorrerVentas(MainWindow ventana, ContentControl contenido)
+    {
+        Ventas_conexion core = new Ventas_conexion();
+        long bebidas = core.GuardarCategoria(null, "Bebidas");
+        long suplementos = core.GuardarCategoria(null, "Suplementos");
+        long accesorios = core.GuardarCategoria(null, "Accesorios");
+        core.GuardarProducto(null, bebidas, "Agua natural 1 L", 20m);
+        core.GuardarProducto(null, bebidas, "Bebida isotónica 600 ml", 32m);
+        core.GuardarProducto(null, suplementos, "Proteína en polvo (sobre)", 45.50m);
+        core.GuardarProducto(null, suplementos, "Barra de proteína", 38m);
+        core.GuardarProducto(null, accesorios, "Toalla de microfibra", 150m);
+        core.GuardarProducto(null, accesorios, "Candado para casillero", 95m);
+        List<Producto> catalogo = core.ListarProductos(false);
+        Func<string, int, RenglonSolicitud> r = (n, c) => { Producto p = catalogo.Single(x => x.Nombre == n); return new RenglonSolicitud { ProductoId = p.Id, Cantidad = c, PrecioVisto = p.Precio }; };
+        Venta primera = core.RegistrarVenta(new SolicitudVenta { ReferenciaOperacion = CobroReferencia.GenerarNueva(), MedioPago = "Efectivo", Renglones = { r("Agua natural 1 L", 2), r("Barra de proteína", 1) } });
+        core.RegistrarVenta(new SolicitudVenta { ReferenciaOperacion = CobroReferencia.GenerarNueva(), MedioPago = "Tarjeta", Renglones = { r("Toalla de microfibra", 1) } });
+        Venta cancelada = core.RegistrarVenta(new SolicitudVenta { ReferenciaOperacion = CobroReferencia.GenerarNueva(), MedioPago = "Transferencia", Renglones = { r("Proteína en polvo (sobre)", 3) } });
+        core.CancelarVenta(cancelada.Id, "Se cobró por error");
+
+        Navegar(ventana, "ventasButton_Click");
+        VentasView vista = (VentasView)contenido.Content;
+        DataGrid productos = Campo<DataGrid>(vista, "gridProductos");
+        MethodInfo agregar = typeof(VentasView).GetMethod("Agregar", Todo);
+        foreach (string n in new[] { "Bebida isotónica 600 ml", "Bebida isotónica 600 ml", "Proteína en polvo (sobre)", "Candado para casillero" })
+            agregar.Invoke(vista, new object[] { catalogo.Single(x => x.Nombre == n) });
+        Campo<ComboBox>(vista, "cmbMedioPago").SelectedIndex = 0;
+        Bombear();
+        CapturarVentana(ventana, "30-ventas-vender");
+        Comprobar("Ventas muestra los productos a la venta, la venta en curso y su total",
+            productos.Items.Count == 6 && Campo<ItemsControl>(vista, "listaCarrito").Items.Count == 3 && Campo<TextBlock>(vista, "txtTotalVenta").Text == "$204.50"
+                && Campo<WrapPanel>(vista, "chipsCategorias").Children.Count == 4,
+            "productos=" + productos.Items.Count + ", total=" + Campo<TextBlock>(vista, "txtTotalVenta").Text);
+
+        Campo<RadioButton>(vista, "apartadoHistorial").IsChecked = true;
+        Bombear();
+        DataGrid historial = Campo<DataGrid>(vista, "gridVentas");
+        historial.SelectedItem = historial.Items.Cast<Venta>().FirstOrDefault(v => v.Id == primera.Id);
+        Bombear();
+        CapturarVentana(ventana, "31-ventas-historial");
+        Comprobar("El historial lista las ventas del día con su estado", historial.Items.Count == 3 && historial.Items.Cast<Venta>().Count(v => v.Cancelada) == 1,
+            Campo<TextBlock>(vista, "txtResumenHistorial").Text);
+
+        Campo<RadioButton>(vista, "apartadoCatalogo").IsChecked = true;
+        Bombear();
+        Campo<DataGrid>(vista, "gridCatalogo").SelectedIndex = 0;
+        Bombear();
+        CapturarVentana(ventana, "32-ventas-catalogo");
+        Comprobar("El catálogo muestra categorías y productos para el administrador",
+            Campo<ListBox>(vista, "listaCategorias").Items.Count == 3 && Campo<DataGrid>(vista, "gridCatalogo").Items.Count == 6 && Campo<TextBox>(vista, "txtNombreProducto").Text.Length > 0, "categorías=" + Campo<ListBox>(vista, "listaCategorias").Items.Count);
+
+        foreach (Venta v in new[] { core.ObtenerVenta(primera.Id), core.ObtenerVenta(cancelada.Id) })
+        {
+            ComprobanteVentaWindow comprobante = new ComprobanteVentaWindow(v) { WindowStartupLocation = WindowStartupLocation.CenterScreen };
+            comprobante.Show();
+            Bombear();
+            CapturarVentana(comprobante, v.Cancelada ? "34-ventas-comprobante-cancelada" : "33-ventas-comprobante");
+            comprobante.Close();
+        }
+
+        Navegar(ventana, "pagosButton_Click");
+        Bombear();
+        CapturarVentana(ventana, "35-pagos-con-productos");
+        Comprobar("Pagos muestra el neto de productos como ingreso aparte", Campo<ContentControl>(contenido.Content, "TotalProductos").Content as string == "$228.00",
+            Campo<ContentControl>(contenido.Content, "TotalProductos").Content as string);
+    }
+
+    // ---------- Venta sin resultado conocido (PR #128) ----------
+
+    private static VentasView AbrirVentas(MainWindow ventana, ContentControl contenido)
+    {
+        Navegar(ventana, "ventasButton_Click");
+        return (VentasView)contenido.Content;
+    }
+
+    // Pulsa el botón y responde a lo que pregunte. Devuelve los diálogos que aparecieron, incluido el comprobante.
+    private static string[] PulsarEnVentas(VentasView vista, string boton, bool responderSi)
+    {
+        int previos = DialogosPrevios();
+        _responderSi = responderSi;
+        try { Pulsar(Campo<Button>(vista, boton)); }
+        finally { _responderSi = false; }
+        Bombear();
+        return TomarDialogos(previos);
+    }
+
+    private static string[] Vender(VentasView vista, string producto, bool responderSi = true)
+    {
+        Agregar(vista, producto);
+        Campo<ComboBox>(vista, "cmbMedioPago").SelectedIndex = 0;
+        return PulsarEnVentas(vista, "btnCobrar", responderSi);
+    }
+
+    private static void Agregar(VentasView vista, string producto)
+    {
+        Producto p = new Ventas_conexion().ListarProductos(false).Single(x => x.Nombre == producto);
+        typeof(VentasView).GetMethod("Agregar", Todo).Invoke(vista, new object[] { p });
+    }
+
+    private static long VentasRegistradas() { return Escalar("SELECT COUNT_BIG(*) FROM dbo.Ventas;"); }
+
+    // Lo que ve el operador: «cobrar» o el título de la venta pendiente.
+    private static string EstadoVenta(VentasView vista)
+    {
+        bool cobrar = Campo<Button>(vista, "btnCobrar").IsVisible, pendiente = Campo<Border>(vista, "panelVentaPendiente").IsVisible;
+        return cobrar == pendiente ? "cobrar=" + cobrar + " y pendiente=" + pendiente : cobrar ? "cobrar" : Campo<TextBlock>(vista, "txtPendienteTitulo").Text;
+    }
+
+    // Durante la acción, SQL Server corta la conexión al registrar una venta: con el COMMIT ya hecho o antes de empezar.
+    private static void ConVentaCortada(bool trasConfirmar, Action accion)
+    {
+        // Lo que envió la aplicación, para poder ejecutar después ese mismo intento como si SQL Server lo tuviera aún en curso.
+        OtroPuesto("IF OBJECT_ID(N'dbo.PruebaIntentoVenta') IS NULL CREATE TABLE dbo.PruebaIntentoVenta (Token VARBINARY(32), Ref NVARCHAR(64), Medio NVARCHAR(40), Renglones XML, Total DECIMAL(10,2));");
+        OtroPuesto("EXEC sp_rename N'dbo.usp_Venta_Registrar', N'usp_Venta_Registrar_Real';");
+        try
+        {
+            OtroPuesto(@"CREATE PROCEDURE dbo.usp_Venta_Registrar @TokenSesion VARBINARY(32), @ReferenciaOperacion NVARCHAR(64), @MedioPago NVARCHAR(40), @Renglones XML,
+                @TotalEsperado DECIMAL(10,2), @VentaId BIGINT = NULL OUTPUT, @Estado NVARCHAR(30) = NULL OUTPUT AS BEGIN "
+                + (trasConfirmar ? "EXEC dbo.usp_Venta_Registrar_Real @TokenSesion, @ReferenciaOperacion, @MedioPago, @Renglones, @TotalEsperado, @VentaId OUTPUT, @Estado OUTPUT; " : "")
+                + (trasConfirmar ? "" : "DELETE FROM dbo.PruebaIntentoVenta; INSERT INTO dbo.PruebaIntentoVenta VALUES (@TokenSesion, @ReferenciaOperacion, @MedioPago, @Renglones, @TotalEsperado); ")
+                + "RAISERROR(N'Conexión cortada por la prueba', 20, 1) WITH LOG; END");
+            accion();
+        }
+        finally { OtroPuesto("DROP PROCEDURE IF EXISTS dbo.usp_Venta_Registrar; EXEC sp_rename N'dbo.usp_Venta_Registrar_Real', N'usp_Venta_Registrar';"); }
+    }
+
+    // El intento cortado sigue vivo en el servidor: espera la sesión de quien lo envió, antes de llegar al bloqueo de su referencia.
+    private static System.Threading.Tasks.Task<int> SeguirIntento(string operador, SqlConnection otroPuesto, out SqlTransaction retencion)
+    {
+        otroPuesto.Open();
+        retencion = otroPuesto.BeginTransaction();
+        using (SqlCommand cmd = new SqlCommand("SELECT nombreCompleto FROM dbo.Operadores WITH (UPDLOCK, HOLDLOCK) WHERE id = " + Escalar("SELECT id FROM dbo.Operadores WHERE usuario = N'" + operador + "';") + ";", otroPuesto, retencion)) cmd.ExecuteScalar();
+        System.Threading.Tasks.Task<int> intento = System.Threading.Tasks.Task.Run(() =>
+        {
+            try
+            {
+                Escalar(@"DECLARE @t VARBINARY(32), @r NVARCHAR(64), @m NVARCHAR(40), @x XML, @i DECIMAL(10,2);
+                    SELECT @t = Token, @r = Ref, @m = Medio, @x = Renglones, @i = Total FROM dbo.PruebaIntentoVenta;
+                    EXEC dbo.usp_Venta_Registrar @t, @r, @m, @x, @i; SELECT CAST(1 AS BIGINT);");
+                return 0;
+            }
+            catch (SqlException ex) { return ex.Number; }
+        });
+        Esperar(() => Escalar("SELECT COUNT_BIG(*) FROM sys.dm_exec_requests WHERE blocking_session_id <> 0;") > 0);
+        return intento;
+    }
+
+    private static string OperadorDeVenta(string filtro)
+    {
+        using (SqlConnection conn = new SqlConnection(_cs))
+        using (SqlCommand cmd = new SqlCommand("SELECT TOP (1) OperadorUsuario FROM dbo.Ventas WHERE " + filtro + " ORDER BY id DESC;", conn))
+        {
+            conn.Open();
+            return cmd.ExecuteScalar() as string ?? "ninguno";
+        }
+    }
+
+    // El operador abandona una venta incierta que SQL Server aún puede registrar, y vende otra igual.
+    private static void ProbarIntentoVivo(MainWindow ventana, ContentControl contenido, string producto)
+    {
+        foreach (bool terminaAntes in new[] { false, true })
+        {
+            long antes = VentasRegistradas();
+            VentasView vista = AbrirVentas(ventana, contenido);
+            ConVentaCortada(false, () => Vender(vista, producto));
+            int resultado;
+            string verificada, alSoltar, operador;
+            string[] dialogos;
+            using (SqlConnection otroPuesto = new SqlConnection(_cs))
+            {
+                SqlTransaction retencion;
+                System.Threading.Tasks.Task<int> intento = SeguirIntento("admin.ficha", otroPuesto, out retencion);
+                Entrar("turno.ficha", null);
+                vista = AbrirVentas(ventana, contenido);
+                PulsarEnVentas(vista, "btnResolverVenta", false);
+                verificada = EstadoVenta(vista);
+                if (terminaAntes)
+                {
+                    retencion.Rollback();
+                    intento.Wait(15000);
+                }
+                dialogos = PulsarEnVentas(vista, "btnSoltarVenta", false);
+                alSoltar = EstadoVenta(vista);
+                if (!terminaAntes)
+                {
+                    dialogos = PulsarEnVentas(vista, "btnCobrar", true);
+                    retencion.Rollback();
+                }
+                resultado = intento.Wait(15000) ? intento.Result : -1;
+                operador = OperadorDeVenta("1 = 1");
+            }
+            Entrar("admin.ficha", _claveAdmin);
+            string detalle = "verificar: " + verificada + "; soltar: " + alSoltar + "; intento retenido=" + resultado + ", ventas=" + (VentasRegistradas() - antes) + ", operador=" + operador + ", diálogos: " + string.Join(" / ", dialogos);
+            if (terminaAntes)
+                Comprobar("Si el intento se registra antes de anularlo, anular muestra esa venta, a nombre de quien la cobró, y no se anula ni se cobra otra",
+                    verificada == "La venta aún no está registrada" && resultado == 0 && dialogos.Length == 1 && dialogos[0].StartsWith("ComprobanteVentaWindow", StringComparison.Ordinal)
+                        && alSoltar == "cobrar" && Campo<ItemsControl>(vista, "listaCarrito").Items.Count == 0 && VentasRegistradas() == antes + 1 && operador == "admin.ficha", detalle);
+            else
+                Comprobar("Un intento retenido en el servidor antes de bloquear su referencia, verificado y abandonado, ya no se registra: vender otra igual deja una sola venta, a nombre de quien la cobró",
+                    verificada == "La venta aún no está registrada" && alSoltar == "cobrar" && dialogos.Length == 2 && resultado == 50156 && VentasRegistradas() == antes + 1 && operador == "turno.ficha", detalle);
+        }
+    }
+
+    // Al reintentar una venta incierta, el precio ya es otro: cambiarla también exige anular antes el primer intento.
+    private static void ProbarReintentoConOtroPrecio(MainWindow ventana, ContentControl contenido, string producto)
+    {
+        long antes = VentasRegistradas();
+        VentasView vista = AbrirVentas(ventana, contenido);
+        ConVentaCortada(false, () => Vender(vista, producto));
+        string estado, mensaje;
+        OtroPuesto("UPDATE dbo.Productos SET Precio = Precio + 1 WHERE Nombre = N'" + producto + "';");
+        try
+        {
+            PulsarEnVentas(vista, "btnResolverVenta", false);
+            PulsarEnVentas(vista, "btnResolverVenta", true);
+            estado = EstadoVenta(vista);
+            mensaje = Campo<TextBlock>(vista, "txtEstadoVenta").Text;
+        }
+        finally { OtroPuesto("UPDATE dbo.Productos SET Precio = Precio - 1 WHERE Nombre = N'" + producto + "';"); }
+        Comprobar("Si al reintentar una venta incierta cambió el precio, el primer intento se anula antes de dejar cambiarla y no se cobra nada",
+            estado == "cobrar" && mensaje.Contains("el catálogo cambió") && VentasRegistradas() == antes
+                && Escalar("SELECT COUNT_BIG(*) FROM dbo.VentasReferenciasAnuladas a JOIN dbo.PruebaIntentoVenta p ON p.Ref = a.ReferenciaOperacion;") == 1, estado + ": " + mensaje);
+    }
+
+    // Recorrido real de la vista con cada fallo posible alrededor del COMMIT.
+    private static void ProbarVentaIncierta(MainWindow ventana, ContentControl contenido)
+    {
+        const string producto = "Candado para casillero";
+        PropertyInfo pendiente = typeof(VentasView).Assembly.GetType("Sistema_Gimnasio.VentaPendiente").GetProperty("Actual", Todo);
+        HashSet<long> conocidas = (HashSet<long>)pendiente.DeclaringType.GetProperty("Conocidas", Todo).GetValue(null, null);
+        PrepararRelevo();
+
+        // SQL registró la venta y se cortó la conexión: se cambia de sección, se bloquea y entra otro operador.
+        {
+            long antes = VentasRegistradas();
+            VentasView vista = AbrirVentas(ventana, contenido);
+            string[] alCobrar = null;
+            ConVentaCortada(true, () => alCobrar = Vender(vista, producto));
+            string trasFallo = EstadoVenta(vista);
+            Navegar(ventana, "miembrosButton_Click");
+            string trasSeccion = EstadoVenta(AbrirVentas(ventana, contenido));
+            BloquearYEntrar("turno.ficha", null);
+            vista = AbrirVentas(ventana, contenido);
+            string trasBloqueo = EstadoVenta(vista);
+            // Con la pendiente a la vista no se puede capturar otra cosa.
+            Agregar(vista, "Toalla de microfibra");
+            int renglones = Campo<ItemsControl>(vista, "listaCarrito").Items.Count;
+            CapturarVentana(ventana, "36-ventas-pendiente");
+            string[] alVerificar = PulsarEnVentas(vista, "btnResolverVenta", false);
+            string mensaje = Campo<TextBlock>(vista, "txtEstadoVenta").Text, folio = "VTA-" + Escalar("SELECT MAX(id) FROM dbo.Ventas;").ToString("000000", CultureInfo.InvariantCulture);
+            Comprobar("Si la conexión se corta después del COMMIT, la venta queda como resultado incierto; sobrevive a cambiar de sección, al bloqueo y a otro operador, y verificarla muestra la registrada sin cobrar otra vez",
+                alCobrar.Length == 1 && new[] { trasFallo, trasSeccion, trasBloqueo }.All(e => e == "Resultado incierto: no cobres de nuevo") && renglones == 1
+                    && alVerificar.Length == 1 && alVerificar[0].Contains(folio) && mensaje.Contains("ya estaba registrada") && mensaje.Contains(folio)
+                    && VentasRegistradas() == antes + 1 && EstadoVenta(vista) == "cobrar" && Campo<ItemsControl>(vista, "listaCarrito").Items.Count == 0 && OperadorDeVenta("Folio = N'" + folio + "'") == "admin.ficha",
+                "al cobrar: " + string.Join(" / ", alCobrar) + "; estados: " + trasFallo + " | " + trasSeccion + " | " + trasBloqueo + "; al verificar: " + string.Join(" / ", alVerificar) + "; " + mensaje + "; ventas=" + (VentasRegistradas() - antes) + ", operador=" + OperadorDeVenta("Folio = N'" + folio + "'"));
+
+            string[] otraIgual = Vender(vista, producto);
+            Comprobar("Una segunda venta igual, ya resuelta la anterior, se cobra sin avisos", otraIgual.Length == 2 && !otraIgual[0].Contains("Ya hay una venta") && VentasRegistradas() == antes + 2,
+                string.Join(" / ", otraIgual));
+            Entrar("admin.ficha", _claveAdmin);
+        }
+
+        // Se cortó antes de registrarla: solo tras comprobarlo puede otro operador reintentarla con la misma referencia, o anularla.
+        foreach (bool reintentar in new[] { true, false })
+        {
+            long antes = VentasRegistradas();
+            VentasView vista = AbrirVentas(ventana, contenido);
+            ConVentaCortada(false, () => Vender(vista, producto));
+            string trasFallo = EstadoVenta(vista);
+            bool sinSalida = !Campo<Button>(vista, "btnSoltarVenta").IsVisible;
+            object p = pendiente.GetValue(null, null);
+            string referencia = p == null ? "" : ((SolicitudVenta)p.GetType().GetProperty("Solicitud", Todo).GetValue(p, null)).ReferenciaOperacion;
+            Entrar("turno.ficha", null);
+            vista = AbrirVentas(ventana, contenido);
+            string[] alVerificar = PulsarEnVentas(vista, "btnResolverVenta", false);
+            string verificada = EstadoVenta(vista), sinAnular = "Resultado incierto: no cobres de nuevo";
+            long sinRegistrar = VentasRegistradas() - antes;
+            if (reintentar) CapturarVentana(ventana, "37-ventas-sin-registrar");
+            else
+            {
+                // Mientras no se pueda anular, sigue pendiente y no deja capturar otra.
+                OtroPuesto("EXEC sp_rename N'dbo.usp_Venta_AnularReferencia', N'usp_Venta_AnularReferencia_Real';");
+                try { PulsarEnVentas(vista, "btnSoltarVenta", false); }
+                finally { OtroPuesto("EXEC sp_rename N'dbo.usp_Venta_AnularReferencia_Real', N'usp_Venta_AnularReferencia';"); }
+                sinAnular = EstadoVenta(vista);
+                PulsarEnVentas(vista, "btnResolverVenta", false);
+                PulsarEnVentas(vista, "btnSoltarVenta", false);
+            }
+            string[] alCobrar = PulsarEnVentas(vista, reintentar ? "btnResolverVenta" : "btnCobrar", true);
+            Comprobar("Si la conexión se corta antes de registrar la venta, otro operador la comprueba y se cobra una sola vez a su nombre, " + (reintentar ? "al reintentarla con la misma referencia" : "con otra referencia tras anular la primera; si no se puede anular, sigue pendiente"),
+                trasFallo == "Resultado incierto: no cobres de nuevo" && sinSalida && alVerificar.Length == 0 && verificada == "La venta aún no está registrada" && sinAnular == "Resultado incierto: no cobres de nuevo" && sinRegistrar == 0 && alCobrar.Length == 2
+                    && VentasRegistradas() == antes + 1 && Escalar("SELECT COUNT_BIG(*) FROM dbo.Ventas WHERE ReferenciaOperacion = N'" + referencia + "';") == (reintentar ? 1 : 0)
+                    && Escalar("SELECT COUNT_BIG(*) FROM dbo.VentasReferenciasAnuladas WHERE ReferenciaOperacion = N'" + referencia + "' AND OperadorUsuario = N'turno.ficha';") == (reintentar ? 0 : 1)
+                    && OperadorDeVenta("1 = 1") == "turno.ficha" && EstadoVenta(vista) == "cobrar",
+                trasFallo + " -> " + verificada + "; sin poder anular: " + sinAnular + "; operador=" + OperadorDeVenta("1 = 1") + "; ventas=" + (VentasRegistradas() - antes) + ", diálogos: " + string.Join(" / ", alVerificar.Concat(alCobrar)));
+            Entrar("admin.ficha", _claveAdmin);
+        }
+
+        ProbarIntentoVivo(ventana, contenido, producto);
+        ProbarReintentoConOtroPrecio(ventana, contenido, producto);
+
+        // La venta se registra, pero no se puede leer su comprobante: al cobrar o, si además se perdió la respuesta, al verificar.
+        foreach (bool alVerificarla in new[] { false, true })
+        {
+            long antes = VentasRegistradas();
+            VentasView vista = AbrirVentas(ventana, contenido);
+            string[] alCobrar;
+            string estado, detalle;
+            const string ocultar = "EXEC sp_rename N'dbo.VentasCanceladas', N'VentasCanceladasPrueba';";
+            if (!alVerificarla) _conPreguntaAbierta = () => OtroPuesto(ocultar);
+            try
+            {
+                alCobrar = null;
+                if (!alVerificarla) alCobrar = Vender(vista, producto);
+                else
+                {
+                    ConVentaCortada(true, () => alCobrar = Vender(vista, producto));
+                    OtroPuesto(ocultar);
+                    PulsarEnVentas(vista, "btnResolverVenta", false);
+                }
+                estado = EstadoVenta(vista);
+                detalle = Campo<TextBlock>(vista, "txtPendienteDetalle").Text;
+            }
+            finally
+            {
+                _conPreguntaAbierta = null;
+                OtroPuesto("IF OBJECT_ID(N'dbo.VentasCanceladasPrueba') IS NOT NULL EXEC sp_rename N'dbo.VentasCanceladasPrueba', N'VentasCanceladas';");
+            }
+            string[] alAbrir = PulsarEnVentas(AbrirVentas(ventana, contenido), "btnResolverVenta", false);
+            Comprobar("Una venta confirmada cuyo comprobante no se pudo leer al " + (alVerificarla ? "verificarla" : "cobrarla") + " se anuncia como registrada, nunca como no confirmada, y su comprobante se abre después",
+                alCobrar.Length == 1 && estado == "Venta registrada: no la cobres otra vez" && detalle.Contains("quedó cobrada") && !detalle.Contains("No se cobró")
+                    && alAbrir.Length == 1 && alAbrir[0].StartsWith("ComprobanteVentaWindow", StringComparison.Ordinal) && VentasRegistradas() == antes + 1,
+                estado + ": " + detalle + "; al abrirlo: " + string.Join(" / ", alAbrir) + "; ventas=" + (VentasRegistradas() - antes));
+        }
+
+        // La aplicación se cierra con la venta incierta: otra ejecución no sabe nada de ella ni de las anteriores.
+        {
+            long antes = VentasRegistradas();
+            ConVentaCortada(true, () => Vender(AbrirVentas(ventana, contenido), producto));
+            string folio = "VTA-" + Escalar("SELECT MAX(id) FROM dbo.Ventas;").ToString("000000", CultureInfo.InvariantCulture);
+            pendiente.SetValue(null, null, null);
+            conocidas.Clear();
+            VentasView vista = AbrirVentas(ventana, contenido);
+            string[] conNo = Vender(vista, producto, false);
+            long trasNo = VentasRegistradas() - antes;
+            string[] conSi = PulsarEnVentas(vista, "btnCobrar", true);
+            string[] tercera = Vender(vista, producto);
+            Comprobar("Tras cerrar la aplicación con una venta incierta, repetirla avisa de la registrada: «No» no cobra; «Sí» cobra la que es distinta y no se vuelve a avisar",
+                conNo.Length == 1 && conNo[0].Contains("Ya hay una venta con los mismos productos") && conNo[0].Contains(folio) && trasNo == 1
+                    && conSi.Length == 2 && conSi[0].Contains(folio) && tercera.Length == 2 && !tercera[0].Contains("Ya hay una venta") && VentasRegistradas() == antes + 3,
+                "con No: " + string.Join(" / ", conNo) + "; ventas tras No=" + trasNo + "; después: " + string.Join(" / ", tercera) + "; ventas=" + (VentasRegistradas() - antes));
+        }
+    }
+
+    // Entra otro operador con la confirmación abierta: «Sí» no vale en su sesión.
+    private static void ProbarRelevoEnVentas(MainWindow ventana, ContentControl contenido)
+    {
+        long categoria = new Ventas_conexion().GuardarCategoria(null, "Categoría de prueba");
+        const string retiros = "SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE operacion IN (N'CATEGORIA_RETIRAR', N'PRODUCTO_RETIRAR');";
+        long retirosAntes = Escalar(retiros);
+        VentasView vista = AbrirVentas(ventana, contenido);
+        Campo<RadioButton>(vista, "apartadoCatalogo").IsChecked = true;
+        Bombear();
+        DataGrid catalogo = Campo<DataGrid>(vista, "gridCatalogo");
+        Producto toalla = catalogo.Items.Cast<Producto>().Single(p => p.Nombre == "Toalla de microfibra");
+        catalogo.SelectedItem = toalla;
+        string[] alRetirarProducto = ConfirmarConRelevo(vista, "btnEstadoProducto_Click", null);
+        ListBox categorias = Campo<ListBox>(vista, "listaCategorias");
+        categorias.SelectedItem = categorias.Items.Cast<CategoriaProducto>().Single(c => c.Id == categoria);
+        string[] alRetirarCategoria = ConfirmarConRelevo(vista, "btnEstadoCategoria_Click", null);
+        Comprobar("Si entra otro operador con la pregunta de retirar un producto o una categoría abierta, «Sí» no los retira",
+            alRetirarProducto.Length == 1 && alRetirarProducto[0].StartsWith("Retirar producto", StringComparison.Ordinal) && alRetirarCategoria.Length == 1 && alRetirarCategoria[0].StartsWith("Retirar categoría", StringComparison.Ordinal)
+                && Escalar("SELECT COUNT_BIG(*) FROM dbo.Productos WHERE Activo = 1 AND id = " + toalla.Id + ";") == 1
+                && Escalar("SELECT COUNT_BIG(*) FROM dbo.CategoriasProducto WHERE Activa = 1 AND id = " + categoria + ";") == 1 && Escalar(retiros) == retirosAntes,
+            "diálogos: " + string.Join(" / ", alRetirarProducto.Concat(alRetirarCategoria)) + ", retiros=" + (Escalar(retiros) - retirosAntes));
+
+        long canceladas = Escalar("SELECT COUNT_BIG(*) FROM dbo.VentasCanceladas;");
+        vista = AbrirVentas(ventana, contenido);
+        Campo<RadioButton>(vista, "apartadoHistorial").IsChecked = true;
+        Bombear();
+        DataGrid historial = Campo<DataGrid>(vista, "gridVentas");
+        historial.SelectedItem = historial.Items.Cast<Venta>().First(v => !v.Cancelada);
+        bool confirmada = false;
+        EventHandler alAbrir = null;
+        alAbrir = (s, e) =>
+        {
+            ComponentDispatcher.EnterThreadModal -= alAbrir;
+            Dispatcher.CurrentDispatcher.BeginInvoke(new Action(() =>
+            {
+                Window dialogo = Application.Current.Windows.Cast<Window>().Last(w => w.Title == "Cancelar venta");
+                Relevar();
+                Pulsar(((StackPanel)dialogo.Content).Children.OfType<StackPanel>().Last().Children.OfType<Button>().First());
+                confirmada = !dialogo.IsVisible;
+            }), DispatcherPriority.Normal);
+        };
+        ComponentDispatcher.EnterThreadModal += alAbrir;
+        string[] alCancelar = PulsarEnVentas(vista, "btnCancelarVenta", false);
+        string entro = SesionOperador.Actual.Usuario;
+        Entrar("admin.ficha", _claveAdmin);
+        Comprobar("Si entra otro operador con la confirmación de cancelar una venta abierta, no se cancela", confirmada && entro == "turno.ficha" && alCancelar.Length == 0
+            && Escalar("SELECT COUNT_BIG(*) FROM dbo.VentasCanceladas;") == canceladas, "confirmada=" + confirmada + ", entró=" + entro + ", diálogos: " + string.Join(" / ", alCancelar));
     }
 
     // Datos ficticios para que las vistas no salgan vacías: planes, socios, cobros y visitas de este mes y del anterior.
@@ -2096,6 +2504,8 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Uno', DATEAD
         bool oculto = false, tardioAntesDeEntrar = false;
         int abiertos = 0, vistos = 0;
         _vigilar = false;
+        // Si algo no avanza, vuelve a responderlos el vigía: 8 s desde el bloqueo. Abrirlos todos puede tardar más en un equipo lento.
+        System.Threading.Timer rescate = new System.Threading.Timer(o => _vigilar = true, null, 40000, Timeout.Infinite);
         _alVerInicioDeSesion = () =>
         {
             tardioAntesDeEntrar = respuestas.All(r => r != null) && abiertos == cuadros.Length + 1 && !HayCuadros();
@@ -2123,13 +2533,12 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Uno', DATEAD
             vistos = CuadrosVisibles();
             // Este llega después de bloquear y antes del inicio de sesión.
             Dispatcher.CurrentDispatcher.BeginInvoke(new Action(() => { MessageBox.Show("Llega tarde", "Tardío"); abiertos++; }));
+            rescate.Change(8000, Timeout.Infinite);
             oculto = Bloquear() && !HayCuadros();
         };
         siguiente();
         System.Diagnostics.Stopwatch reloj = System.Diagnostics.Stopwatch.StartNew();
-        // Si el bloqueo no los cierra, a los 8 s vuelve a responderlos el vigía.
-        System.Threading.Timer rescate = new System.Threading.Timer(o => _vigilar = true, null, 8000, Timeout.Infinite);
-        Esperar(() => _alVerInicioDeSesion == null && SesionOperador.EstaAutenticado && Application.Current.MainWindow.IsVisible);
+        Esperar(() => _alVerInicioDeSesion == null && SesionOperador.EstaAutenticado && Application.Current.MainWindow.IsVisible, 50000);
         rescate.Dispose();
         _vigilar = true;
         _alVerInicioDeSesion = null;
@@ -2253,29 +2662,43 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Uno', DATEAD
     {
         long id = Escalar("SELECT id FROM dbo.Miembros WHERE nombre = N'Cobro confirmado';");
         Func<ComprobanteInterno> comprobante = () => new Miembro_Conexion().ObtenerComprobantesPorMiembro(id).First();
-        Action<ComprobanteWindow> conCtrlP = v => ApplicationCommands.Print.Execute(null, Campo<FlowDocumentScrollViewer>(v, "docViewerComprobante"));
-        Action<ComprobanteWindow> conBoton = v => Pulsar(Campo<Button>(v, "btnImprimir"));
-        Action<Action<ComprobanteWindow>> desdeHistorial = imprimir =>
+        Action<Window> conCtrlP = v => ApplicationCommands.Print.Execute(null, Campo<FlowDocumentScrollViewer>(v, "docViewerComprobante"));
+        Action<Window> conBoton = v => Pulsar(Campo<Button>(v, "btnImprimir"));
+        // Abre el comprobante con el botón y, ya a la vista, lo imprime.
+        Action<Button, Action<Window>> reimprimir = (ver, imprimir) =>
         {
-            HistorialComprobantesWindow historial = new HistorialComprobantesWindow(id, "Cobro confirmado");
-            historial.Show();
-            Bombear();
-            DataGrid lista = Campo<DataGrid>(historial, "dgComprobantes");
-            lista.SelectedItem = lista.Items[0];
             EventHandler alAbrir = null;
             alAbrir = (s, e) =>
             {
                 ComponentDispatcher.EnterThreadModal -= alAbrir;
                 Dispatcher.CurrentDispatcher.BeginInvoke(new Action(() =>
                 {
-                    ComprobanteWindow reimpresion = Application.Current.Windows.OfType<ComprobanteWindow>().Last();
+                    Window reimpresion = Application.Current.Windows.Cast<Window>().Last(w => w is ComprobanteWindow || w is ComprobanteVentaWindow);
                     imprimir(reimpresion);
                     reimpresion.Close();
                 }), DispatcherPriority.Normal);
             };
             ComponentDispatcher.EnterThreadModal += alAbrir;
-            Pulsar(Campo<Button>(historial, "btnVerComprobante"));
+            Pulsar(ver);
+        };
+        Action<Action<Window>> desdeHistorial = imprimir =>
+        {
+            HistorialComprobantesWindow historial = new HistorialComprobantesWindow(id, "Cobro confirmado");
+            historial.Show();
+            Bombear();
+            DataGrid lista = Campo<DataGrid>(historial, "dgComprobantes");
+            lista.SelectedItem = lista.Items[0];
+            reimprimir(Campo<Button>(historial, "btnVerComprobante"), imprimir);
             historial.Close();
+        };
+        Action<Action<Window>> desdeVentas = imprimir =>
+        {
+            MainWindow panel = (MainWindow)Application.Current.MainWindow;
+            VentasView ventas = AbrirVentas(panel, Campo<ContentControl>(panel, "MainContent"));
+            Campo<RadioButton>(ventas, "apartadoHistorial").IsChecked = true;
+            Bombear();
+            Campo<DataGrid>(ventas, "gridVentas").SelectedIndex = 0;
+            reimprimir(Campo<Button>(ventas, "btnVerComprobante"), imprimir);
         };
         Action desdeCobro = () =>
         {
@@ -2290,13 +2713,15 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Uno', DATEAD
         {
             { "cobro", desdeCobro },
             { "historial", () => desdeHistorial(conBoton) },
-            { "historial con Ctrl+P", () => desdeHistorial(conCtrlP) }
+            { "historial con Ctrl+P", () => desdeHistorial(conCtrlP) },
+            { "venta", () => desdeVentas(conBoton) },
+            { "venta con Ctrl+P", () => desdeVentas(conCtrlP) }
         };
-        PropertyInfo elegir = typeof(ComprobanteDocumentoBuilder).GetProperty("ElegirImpresora", Todo), enviar = typeof(ComprobanteDocumentoBuilder).GetProperty("Enviar", Todo);
-        object elegirReal = elegir.GetValue(null, null), enviarReal = enviar.GetValue(null, null);
+        PropertyInfo[] seams = new[] { typeof(ComprobanteDocumentoBuilder), typeof(ComprobanteVentaDocumento) }.SelectMany(d => new[] { d.GetProperty("ElegirImpresora", Todo), d.GetProperty("Enviar", Todo) }).ToArray();
+        object[] reales = seams.Select(s => s.GetValue(null, null)).ToArray();
         List<string> fallos = new List<string>();
         int pedidas = 0, enviadas = 0;
-        bool bloquear = false;
+        bool bloquear = false, fallar = false;
         Func<PrintDialog, bool> aceptar = d =>
         {
             pedidas++;
@@ -2304,19 +2729,24 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Uno', DATEAD
             _alVerInicioDeSesion = Relevar;
             Bloquear();
             Esperar(() => _alVerInicioDeSesion == null && SesionOperador.EstaAutenticado && Application.Current.MainWindow.IsVisible);
+            if (fallar) throw new InvalidOperationException("Falló el diálogo de imprimir de la sesión anterior");
             return true;
         };
         Action<PrintDialog, ComprobanteInterno, bool> contar = (d, c, r) => enviadas++;
+        Action<PrintDialog, Venta, bool> contarVenta = (d, c, r) => enviadas++;
         try
         {
-            elegir.SetValue(null, aceptar, null);
-            enviar.SetValue(null, contar, null);
+            object[] pruebas = { aceptar, contar, aceptar, contarVenta };
+            for (int i = 0; i < seams.Length; i++) seams[i].SetValue(null, pruebas[i], null);
             foreach (KeyValuePair<string, Action> via in vias)
             {
-                foreach (bool conBloqueo in new[] { false, true })
+                // El diálogo que falla después del bloqueo tampoco puede avisar a quien entró: basta una vez por ventana.
+                foreach (string modo in via.Key == "historial" || via.Key == "venta" ? new[] { "", "tras bloquear", "con fallo tras bloquear" } : new[] { "", "tras bloquear" })
                 {
+                    bool conBloqueo = modo.Length > 0;
                     pedidas = enviadas = 0;
                     bloquear = conBloqueo;
+                    fallar = modo.StartsWith("con fallo", StringComparison.Ordinal);
                     int previos = DialogosPrevios();
                     // Sin bloqueo, la prueba no debe cerrar la ventana del comprobante; no se llega a ver ningún inicio de sesión.
                     if (!conBloqueo) _alVerInicioDeSesion = () => { };
@@ -2324,20 +2754,18 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Uno', DATEAD
                     _alVerInicioDeSesion = null;
                     Bombear();
                     string[] dialogos = TomarDialogos(previos);
-                    bool avisado = dialogos.Length == 1 && dialogos[0].Contains("No se imprimió: la sesión cambió");
-                    if (pedidas != 1 || enviadas != (conBloqueo ? 0 : 1) || (conBloqueo ? !avisado : dialogos.Length != 0))
-                        fallos.Add(via.Key + (conBloqueo ? " tras bloquear" : "") + ": diálogos de imprimir=" + pedidas + ", impresos=" + enviadas + ", mensajes=" + string.Join(" / ", dialogos));
+                    if (pedidas != 1 || enviadas != (conBloqueo ? 0 : 1) || dialogos.Length != 0)
+                        fallos.Add(via.Key + " " + modo + ": diálogos de imprimir=" + pedidas + ", impresos=" + enviadas + ", mensajes=" + string.Join(" / ", dialogos));
                     if (conBloqueo) Entrar("admin.ficha", _claveAdmin);
                 }
             }
         }
         finally
         {
-            elegir.SetValue(null, elegirReal, null);
-            enviar.SetValue(null, enviarReal, null);
+            for (int i = 0; i < seams.Length; i++) seams[i].SetValue(null, reales[i], null);
             _alVerInicioDeSesion = null;
         }
-        Comprobar("Aceptar el diálogo de imprimir después de bloquear y entrar otro no imprime el comprobante, desde el cobro, el historial o Ctrl+P; sin bloqueo sí imprime (#125)",
+        Comprobar("Aceptar el diálogo de imprimir después de bloquear y entrar otro no imprime el comprobante ni muestra nada a quien entró, sea de un cobro o de una venta, con el botón o con Ctrl+P; sin bloqueo sí imprime (#125)",
             fallos.Count == 0, fallos.Count == 0 ? string.Join(", ", vias.Keys) : string.Join(" | ", fallos));
     }
 

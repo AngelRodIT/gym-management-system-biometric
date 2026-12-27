@@ -554,7 +554,7 @@ El resultado queda en `estado\registro-puesto-<fechaUTC>.json` con cada comproba
 - SDK DigitalPersona en `app\` (versión y hash frente al manifiesto).
 - **Lector** `USB\VID_05BA&PID_000A`: dispositivo, estado y **driver** (proveedor, versión, fecha y firma), RTE instalado y bibliotecas nativas (`dpfpdd.dll`, `dpfj.dll`) de la bitness requerida. A partir de esos datos se calcula la **compatibilidad lector/arquitectura**.
 - Cadena `GymDbConnection` con la contraseña oculta y paridad con `BiometricApp.exe.config`.
-- Conexión SQL **con la misma cadena que usa la aplicación**, tablas base, migraciones 001..005, 010, 011, 013 y 014 (la 015 se muestra como opcional), presencia de `rl_GymAppRuntime` y aviso si la cuenta actual es `sysadmin`/`db_owner`.
+- Conexión SQL **con la misma cadena que usa la aplicación**, tablas base, migraciones 001..005, 010, 011, 013, 014 y 016 (la 015 se muestra como opcional), presencia de `rl_GymAppRuntime` y aviso si la cuenta actual es `sysadmin`/`db_owner`.
 
 Códigos de salida de `Install-Gym.ps1`: `0` correcto, `1` operación fallida o cancelada (falla cerrada), `2` operación completada con errores de diagnóstico. Si obtiene `2`, revise [TROUBLESHOOTING.md](TROUBLESHOOTING.md) (sección 6) antes de operar.
 
@@ -701,4 +701,10 @@ Para que dos cambios de contraseña, restablecimientos o bajas de cuenta simult�
 
 ```powershell
 sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/015_indice_sesiones_operador.sql"
+```
+
+Para vender productos del gimnasio aparte de las membresías aplique [database/migrations/016_ventas_productos.sql](../database/migrations/016_ventas_productos.sql) ([VENTAS.md](VENTAS.md)). Crea el catálogo, las ventas, la anulación de intentos de venta sin confirmar y la vista única de ingresos `dbo.vw_Ingresos`, con sus permisos. No modifica pagos, visitas ni socios, y no crea productos. Una aplicación actualizada sobre una base sin la 016 sigue cobrando membresías y visitas:
+
+```powershell
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/016_ventas_productos.sql"
 ```

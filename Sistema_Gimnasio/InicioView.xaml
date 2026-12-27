@@ -160,7 +160,7 @@
                 </DockPanel>
             </Border>
 
-            <!-- Movimientos recientes: membresías y visitas -->
+            <!-- Movimientos recientes: membresías, visitas y ventas de productos -->
             <Border Grid.Row="0" Grid.Column="2" Style="{StaticResource ReportPanel}" Padding="16,12">
                 <DockPanel>
                     <Grid DockPanel.Dock="Top" Margin="0,0,0,4">
@@ -190,6 +190,9 @@
                                         <DataTemplate.Triggers>
                                             <DataTrigger Binding="{Binding EsVisita}" Value="True">
                                                 <Setter TargetName="Punto" Property="Fill" Value="{DynamicResource Visitas}"/>
+                                            </DataTrigger>
+                                            <DataTrigger Binding="{Binding EsProducto}" Value="True">
+                                                <Setter TargetName="Punto" Property="Fill" Value="{DynamicResource Productos}"/>
                                             </DataTrigger>
                                         </DataTemplate.Triggers>
                                     </DataTemplate>

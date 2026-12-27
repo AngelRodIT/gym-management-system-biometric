@@ -18,6 +18,8 @@ namespace Gym_System.Core
         public const string Socio = "SOCIO";
         public const string Autorizacion = "AUTORIZACION";
         public const string Configuracion = "CONFIGURACION";
+        /// <summary>Ventas de productos y su catálogo (migración 016). Lo registran los procedimientos de la 016.</summary>
+        public const string Venta = "VENTA";
     }
 
     public static class OperacionAuditoria
@@ -59,6 +61,18 @@ namespace Gym_System.Core
         /// <summary>Se quitó solo la huella; el socio y su historial se conservan (#11).</summary>
         public const string SocioQuitarHuella = "SOCIO_QUITAR_HUELLA";
         public const string SocioActualizarEstadosMasivo = "SOCIO_ACTUALIZAR_ESTADOS_MASIVO";
+        // Ventas de productos (migración 016): los registra el servidor en la misma transacción que el cambio.
+        public const string VentaRegistrar = "VENTA_REGISTRAR";
+        public const string VentaCancelar = "VENTA_CANCELAR";
+        public const string VentaAnularReferencia = "VENTA_ANULAR_REFERENCIA";
+        public const string CategoriaCrear = "CATEGORIA_CREAR";
+        public const string CategoriaEditar = "CATEGORIA_EDITAR";
+        public const string CategoriaRetirar = "CATEGORIA_RETIRAR";
+        public const string CategoriaReactivar = "CATEGORIA_REACTIVAR";
+        public const string ProductoCrear = "PRODUCTO_CREAR";
+        public const string ProductoEditar = "PRODUCTO_EDITAR";
+        public const string ProductoRetirar = "PRODUCTO_RETIRAR";
+        public const string ProductoReactivar = "PRODUCTO_REACTIVAR";
     }
 
     public static class ResultadoAuditoria

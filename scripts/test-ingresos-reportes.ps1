@@ -63,38 +63,38 @@ if ($allFilesExist) {
     $inicioXamlText = Get-Content -LiteralPath $inicioXamlPath -Raw
     $inicioCsText = Get-Content -LiteralPath $inicioCsPath -Raw
 
-    # 1. ObtenerTotal protege contra NULL en tablas vacías
-    $obtenerTotalMatch = [regex]::Match($pagosConexionText, 'public\s+decimal\s+ObtenerTotal\s*\(\)\s*\{([\s\S]*?)return\s+total;')
-    $totalUsesIsNull = $obtenerTotalMatch.Success -and
-                       ($obtenerTotalMatch.Groups[1].Value -match 'ISNULL\s*\(\s*\(\s*SELECT\s+SUM\s*\(\s*Monto\s*\)') -and
-                       ($obtenerTotalMatch.Groups[1].Value -match 'ISNULL\s*\(\s*\(\s*SELECT\s+SUM\s*\(\s*Precio\s*\)')
-    Assert-Check "ObtenerTotal protege con ISNULL ambos acumulados" $totalUsesIsNull `
-        $(if ($totalUsesIsNull) { "ObtenerTotal envuelve Pagos y Visitas con ISNULL(..., 0)" } else { "ObtenerTotal puede devolver 0 si alguna tabla está vacía" })
+    # 1. Una sola fuente de ingresos: dbo.vw_Ingresos (migración 016: pagos, visitas, productos y ventas canceladas) o, en una
+    #    base sin la 016, pagos + visitas con UNION ALL. Protegida contra NULL y con escala DECIMAL(18, 2).
+    $esquemaIngresosText = Get-Content -LiteralPath (Join-Path $RepoRoot "database\SistemaGimnasio.sql") -Raw -Encoding UTF8
+    $vistaIngresos = [regex]::Match($esquemaIngresosText, '(?s)CREATE OR ALTER VIEW dbo\.vw_Ingresos(.*?)\r?\nGO').Groups[1].Value
+    $fuenteUnica = ($pagosConexionText -match 'IngresosSinVentas\s*=\s*\r?\n?\s*"\(SELECT N''MEMBRESIA''[^;]*FROM dbo\.Pagos AS p "\s*\+\s*\r?\n?\s*"UNION ALL SELECT N''VISITA''[^;]*FROM dbo\.Visitas AS v\)"') -and
+                   ($pagosConexionText -match 'OBJECT_ID\(N''dbo\.vw_Ingresos'', N''V''\) IS NOT NULL') -and
+                   ($vistaIngresos -match 'FROM dbo\.Pagos') -and ($vistaIngresos -match 'FROM dbo\.Visitas') -and
+                   ($vistaIngresos -match 'FROM dbo\.Ventas') -and ($vistaIngresos -match 'FROM dbo\.VentasCanceladas') -and ($vistaIngresos -match '-s\.Total')
+    Assert-Check "Inicio y Pagos leen una sola fuente de ingresos (dbo.vw_Ingresos o pagos + visitas)" $fuenteUnica `
+        $(if ($fuenteUnica) { "dbo.vw_Ingresos suma membresías, visitas y productos y resta las canceladas; sin la 016, Pagos + Visitas" } else { "Falta la fuente única de ingresos en Pagos_conexion.cs o en dbo.vw_Ingresos" })
 
-    # 1b. Todas las sumas combinadas Pagos + Visitas preservan escala DECIMAL(18, 2) (evita truncado SQL decimal(38,2)+decimal(38,2)->decimal(38,1))
+    $sumaIngresos = $pagosConexionText -match 'SumaIngresos\s*=\s*@"\s*SELECT\s+CAST\s*\(\s*ISNULL\s*\(\s*SUM\s*\(\s*CAST\s*\(\s*i\.Importe\s+AS\s+DECIMAL\s*\(\s*18\s*,\s*2\s*\)\s*\)\s*\)\s*,\s*0\s*\)\s*AS\s+DECIMAL\s*\(\s*18\s*,\s*2\s*\)\s*\)\s*AS\s+Total\s+FROM\s+\{Ingresos\}\s+AS\s+i"'
+    $obtenerTotalMatch = [regex]::Match($pagosConexionText, 'public\s+decimal\s+ObtenerTotal\s*\(\)\s*\{([\s\S]*?)return\s+total;')
+    $totalUsesIsNull = $sumaIngresos -and $obtenerTotalMatch.Success -and ($obtenerTotalMatch.Groups[1].Value -match 'ConIngresos\s*\(\s*SumaIngresos')
+    Assert-Check "ObtenerTotal protege con ISNULL el acumulado" $totalUsesIsNull `
+        $(if ($totalUsesIsNull) { "ObtenerTotal suma la fuente única con ISNULL(..., 0)" } else { "ObtenerTotal puede devolver NULL si las tablas están vacías" })
+
+    # 1b. Todas las tarjetas suman la misma fuente con escala DECIMAL(18, 2) (evita truncado SQL decimal(38,2)+decimal(38,2)->decimal(38,1))
     $metodosSumaCombinada = @(
         @{ Nombre = "ObtenerTotal"; Patron = 'public\s+decimal\s+ObtenerTotal\s*\(\)\s*\{([\s\S]*?)return\s+total;' },
         @{ Nombre = "ObtenerTotalDias"; Patron = 'public\s+decimal\s+ObtenerTotalDias\s*\(\s*DateTime\s+fechaReferencia\s*\)\s*\{([\s\S]*?)return\s+total;' },
         @{ Nombre = "ObtenerTotalSemana"; Patron = 'public\s+decimal\s+ObtenerTotalSemana\s*\(\s*DateTime\s+fechaReferencia\s*\)\s*\{([\s\S]*?)return\s+total;' },
-        @{ Nombre = "ObtenerTotalMes"; Patron = 'public\s+decimal\s+ObtenerTotalMes\s*\(\s*DateTime\s+fechaReferencia\s*\)\s*\{([\s\S]*?)return\s+total;' }
+        @{ Nombre = "ObtenerTotalMes"; Patron = 'public\s+decimal\s+ObtenerTotalMes\s*\(\s*DateTime\s+fechaReferencia\s*\)\s*\{([\s\S]*?)return\s+total;' },
+        @{ Nombre = "ObtenerTotalIngresosRango"; Patron = 'public\s+decimal\s+ObtenerTotalIngresosRango\s*\([^)]*\)\s*\{([\s\S]*?)return\s+total;' }
     )
     $fallosEscala = @()
     foreach ($mInfo in $metodosSumaCombinada) {
         $mMatch = [regex]::Match($pagosConexionText, $mInfo.Patron)
-        if (-not $mMatch.Success) {
-            $fallosEscala += "$($mInfo.Nombre) no encontrado"
-            continue
-        }
-        $cuerpo = $mMatch.Groups[1].Value
-        $tieneCastPagos = $cuerpo -match 'CAST\s*\(\s*ISNULL\s*\(\s*\(\s*SELECT\s+SUM\s*\(\s*Monto\s*\)[\s\S]*?\)\s*,\s*0\s*\)\s*AS\s+DECIMAL\s*\(\s*18\s*,\s*2\s*\)\s*\)'
-        $tieneCastVisitas = $cuerpo -match 'CAST\s*\(\s*ISNULL\s*\(\s*\(\s*SELECT\s+SUM\s*\(\s*Precio\s*\)[\s\S]*?\)\s*,\s*0\s*\)\s*AS\s+DECIMAL\s*\(\s*18\s*,\s*2\s*\)\s*\)'
-        $tieneCastTotal = $cuerpo -match 'AS\s+DECIMAL\s*\(\s*18\s*,\s*2\s*\)\s*\)\s*AS\s+Total'
-        if (-not ($tieneCastPagos -and $tieneCastVisitas -and $tieneCastTotal)) {
-            $fallosEscala += $mInfo.Nombre
-        }
+        if (-not $mMatch.Success -or -not ($mMatch.Groups[1].Value -match 'ConIngresos\s*\(\s*SumaIngresos')) { $fallosEscala += $mInfo.Nombre }
     }
-    Assert-Check "Sumas Pagos + Visitas preservan escala DECIMAL(18, 2) en todas las tarjetas" ($fallosEscala.Count -eq 0) `
-        $(if ($fallosEscala.Count -eq 0) { "ObtenerTotal, ObtenerTotalDias, ObtenerTotalSemana y ObtenerTotalMes convierten ambos subtotales y el total a DECIMAL(18, 2)" } else { "Posible pérdida de segundo decimal en: $($fallosEscala -join ', ')" })
+    Assert-Check "Sumas de ingresos preservan escala DECIMAL(18, 2) en todas las tarjetas" ($sumaIngresos -and $fallosEscala.Count -eq 0) `
+        $(if ($sumaIngresos -and $fallosEscala.Count -eq 0) { "ObtenerTotal, ObtenerTotalDias, ObtenerTotalSemana, ObtenerTotalMes y ObtenerTotalIngresosRango suman la misma fuente en DECIMAL(18, 2)" } else { "Posible pérdida de segundo decimal en: $($fallosEscala -join ', ')" })
 
     # 2. Sin DATEPART(WEEK ni SET LANGUAGE en Pagos_conexion
     $noDatepartWeek = -not ($pagosConexionText -match 'DATEPART\s*\(\s*WEEK')
@@ -109,18 +109,17 @@ if ($allFilesExist) {
     $totalSemanaMatch = [regex]::Match($pagosConexionText, 'public\s+decimal\s+ObtenerTotalSemana\s*\(\s*DateTime\s+fechaReferencia\s*\)\s*\{([\s\S]*?)return\s+total;')
     $semanaAlineada = $totalSemanaMatch.Success -and
                       ($totalSemanaMatch.Groups[1].Value -match 'CalcularSemanaLunesADomingo') -and
-                      ($totalSemanaMatch.Groups[1].Value -match 'Fecha\s*>=\s*@Lunes\s+AND\s+Fecha\s*<\s*@FinExclusivo')
+                      ($totalSemanaMatch.Groups[1].Value -match '(?:i\.)?Fecha\s*>=\s*@Lunes\s+AND\s+(?:i\.)?Fecha\s*<\s*@FinExclusivo')
     Assert-Check "ObtenerTotalSemana usa el mismo rango [Lunes, FinExclusivo) que el gráfico" $semanaAlineada `
         $(if ($semanaAlineada) { "ObtenerTotalSemana comparte CalcularSemanaLunesADomingo y rango semiabierto" } else { "ObtenerTotalSemana no usa el rango semiabierto compartido" })
 
     # 4. ObtenerPagosPorSemanaDelMesActual incluye Pagos + Visitas
     $semanasMesMatch = [regex]::Match($pagosConexionText, 'ObtenerPagosPorSemanaDelMesActual\s*\(\s*DateTime\s+fechaReferencia\s*\)\s*\{([\s\S]*?)return\s+lista;')
     $semanasMesIncluyeVisitas = $semanasMesMatch.Success -and
-                                ($semanasMesMatch.Groups[1].Value -match 'FROM\s+Pagos') -and
-                                ($semanasMesMatch.Groups[1].Value -match 'FROM\s+Visitas') -and
-                                ($semanasMesMatch.Groups[1].Value -match 'UNION\s+ALL')
+                                ($semanasMesMatch.Groups[1].Value -match 'ConIngresos\s*\(') -and
+                                ($semanasMesMatch.Groups[1].Value -match 'FROM\s+\{Ingresos\}\s+AS\s+i')
     Assert-Check "ObtenerPagosPorSemanaDelMesActual incluye Pagos y Visitas" $semanasMesIncluyeVisitas `
-        $(if ($semanasMesIncluyeVisitas) { "El gráfico semanal del mes consolida Pagos y Visitas con UNION ALL" } else { "ObtenerPagosPorSemanaDelMesActual omite Visitas" })
+        $(if ($semanasMesIncluyeVisitas) { "El gráfico semanal del mes lee la fuente única de ingresos (Pagos, Visitas y productos)" } else { "ObtenerPagosPorSemanaDelMesActual omite Visitas" })
 
     # 5. ObtenerPagosPorMesDeCadaAnio lee TotalGeneral (no columna 2 / solo pagos)
     $mensualAnualMatch = [regex]::Match($pagosConexionText, 'ObtenerPagosPorMesDeCadaAnio\s*\(\)\s*\{([\s\S]*?)return\s+lista;')
@@ -450,7 +449,7 @@ if (-not [string]::IsNullOrWhiteSpace($SqlServerInstance)) {
             $sqlExit = $LASTEXITCODE
             $sqlOutput | ForEach-Object { Write-Host $_ }
             Assert-Check "Verificación SQL Server en vivo (verify-ingresos-reportes.sql)" ($sqlExit -eq 0) `
-                $(if ($sqlExit -eq 0) { "5/5 escenarios SQL Server pasaron" } else { "sqlcmd terminó con código $sqlExit" })
+                $(if ($sqlExit -eq 0) { "6/6 escenarios SQL Server pasaron" } else { "sqlcmd terminó con código $sqlExit" })
         } finally {
             Pop-Location
         }

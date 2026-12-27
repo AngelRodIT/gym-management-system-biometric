@@ -121,6 +121,21 @@ En **Visitas**, o con **Pase de día** en el control de acceso, escribe el nombr
 
 ![Visitas](Images/guia/visitas.png)
 
+### Ventas de productos
+
+En **Ventas > Vender**:
+
+1. Agrega los productos y ajusta las cantidades con **−** y **+**.
+2. Elige el medio de pago.
+3. Pulsa **Revisar y cobrar**.
+
+Al terminar se abre el comprobante para imprimirlo. En **Historial** puedes volver a ver o reimprimir el comprobante de cualquier venta.
+
+- Si el sistema avisa que **el catálogo cambió**, no se cobró nada: revisa el nuevo total y vuelve a cobrar.
+- Si aparece **Resultado incierto**, no cobres de nuevo: pulsa **Verificar estado de la venta**. Si ya estaba registrada, se abre su comprobante; si no, puedes reintentarla o anularla para cambiarla.
+- Si avisa que **ya hay una venta con los mismos productos**, compara el folio y la hora. Responde **No** si es la misma y **Sí** solo si es otra.
+- Una venta equivocada solo la cancela un administrador. Detalle en [VENTAS.md](VENTAS.md).
+
 ## 6. Cuando algo no funciona
 
 | Qué pasa | Qué hacer |
@@ -144,6 +159,7 @@ En **Visitas**, o con **Pase de día** en el control de acceso, escribe el nombr
 
 - **Ingreso esperado** es la suma del precio del plan de cada socio activo. No es dinero cobrado.
 - El pago de varios periodos cuenta completo el día en que se cobra.
+- **Productos** son las ventas del periodo menos las canceladas en el periodo. Una cancelación resta el día en que se hace, no el de la venta.
 
 ![Pagos](Images/guia/pagos.png)
 
@@ -152,6 +168,19 @@ En **Visitas**, o con **Pase de día** en el control de acceso, escribe el nombr
 Crea un plan con nombre, duración, unidad y precio. Al cambiar un precio, los pagos anteriores no se modifican. **Retirar** oculta un plan de los cobros nuevos; quien ya lo pagó lo conserva.
 
 ![Membresías](Images/guia/membresias.png)
+
+### Catálogo de productos
+
+En **Ventas > Catálogo**:
+
+1. Crea primero las categorías.
+2. Crea después los productos con su precio.
+
+Cada tamaño o sabor con otro precio es otro producto. Cambiar un precio no modifica las ventas anteriores.
+
+**Retirar** deja de mostrar un producto al vender, pero sigue en el historial. Una categoría con productos activos no se puede retirar.
+
+En **Historial**, **Cancelar venta** cancela la venta completa. El motivo es opcional. La venta se conserva y su total se resta de los ingresos de ese día.
 
 ### Usuarios (en Configuración)
 

@@ -69,7 +69,9 @@ namespace Gym_System.Core
             PermisoOperacion.OperarAcceso,
             PermisoOperacion.RegistrarExcepcionAcceso,
             PermisoOperacion.RegistrarAsistenciaManual,
-            PermisoOperacion.VerPlanesActivos
+            PermisoOperacion.VerPlanesActivos,
+            PermisoOperacion.VenderProductos,
+            PermisoOperacion.VerVentas
         };
 
         private static readonly HashSet<PermisoOperacion> PermisosAdmin = ConstruirPermisosAdmin();

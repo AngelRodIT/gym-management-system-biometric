@@ -41,6 +41,12 @@ namespace Gym_System.Core
 
         // Configuración y extracción de datos (solo administración)
         ConfigurarSistema = 60,
-        ExportarDatos = 61
+        ExportarDatos = 61,
+
+        // Ventas de productos (migración 016): recepción vende y consulta; administración además gestiona el catálogo y cancela
+        VenderProductos = 70,
+        VerVentas = 71,
+        GestionarProductos = 72,
+        CancelarVenta = 73
     }
 }

@@ -62,20 +62,36 @@
             </DockPanel>
             <TextBlock x:Name="ErrorPeriodo" Foreground="{DynamicResource Bad}" TextWrapping="Wrap" Visibility="Collapsed" Margin="0,6,0,0"/>
         </StackPanel>
-        <UniformGrid Grid.Row="1" Rows="1" Columns="4" Margin="-5,14,-5,15">
+        <UniformGrid Grid.Row="1" Rows="1" Columns="5" Margin="-5,14,-5,15">
             <ContentControl Style="{StaticResource ReportMetric}" x:Name="TotalCobrado" Tag="Total cobrado" Background="{DynamicResource Brand}" Foreground="{DynamicResource OnBrand}"/>
             <ContentControl Style="{StaticResource ReportMetric}" x:Name="TotalPlanes" Tag="Membresías"/>
             <ContentControl Style="{StaticResource ReportMetric}" x:Name="TotalVisitas" Tag="Visitas"/>
+            <ContentControl Style="{StaticResource ReportMetric}" x:Name="TotalProductos" Tag="Productos"
+                            ToolTip="Ventas de productos del periodo, menos las canceladas en el periodo"/>
             <ContentControl Style="{StaticResource ReportMetric}" x:Name="CantidadVisitas" Tag="N.º de visitas"/>
         </UniformGrid>
         <StackPanel Grid.Row="2" Margin="0,0,0,15">
-            <ProgressBar x:Name="Distribucion" AutomationProperties.Name="Porcentaje de cobros de membresías"
-                         Maximum="1" Height="9" Foreground="{DynamicResource Brand}" Background="{DynamicResource Visitas}" BorderThickness="0"/>
+            <!-- Reparto del total cobrado: membresías, visitas y productos (las columnas las fija el código) -->
+            <Border x:Name="Distribucion" Height="9" CornerRadius="4" ClipToBounds="True" Background="{DynamicResource Track}"
+                    AutomationProperties.Name="Reparto de los cobros entre membresías, visitas y productos">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition x:Name="ParteMembresias" Width="1*"/>
+                        <ColumnDefinition x:Name="ParteVisitas" Width="0"/>
+                        <ColumnDefinition x:Name="ParteProductos" Width="0"/>
+                    </Grid.ColumnDefinitions>
+                    <Rectangle Fill="{DynamicResource Brand}"/>
+                    <Rectangle Grid.Column="1" Fill="{DynamicResource Visitas}"/>
+                    <Rectangle Grid.Column="2" Fill="{DynamicResource Productos}"/>
+                </Grid>
+            </Border>
             <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
-                <Ellipse Fill="{DynamicResource Brand}" Width="9" Height="9"/>
+                <Ellipse x:Name="PuntoPlanes" Fill="{DynamicResource Brand}" Width="9" Height="9"/>
                 <TextBlock x:Name="LeyendaPlanes" Margin="6,0,20,0"/>
                 <Ellipse x:Name="PuntoVisitas" Fill="{DynamicResource Visitas}" Width="9" Height="9"/>
-                <TextBlock x:Name="LeyendaVisitas" Margin="6,0,0,0"/>
+                <TextBlock x:Name="LeyendaVisitas" Margin="6,0,20,0"/>
+                <Ellipse x:Name="PuntoProductos" Fill="{DynamicResource Productos}" Width="9" Height="9"/>
+                <TextBlock x:Name="LeyendaProductos" Margin="6,0,0,0"/>
             </StackPanel>
         </StackPanel>
         <!-- Desglose por plan y, en el mismo lugar, los pagos del periodo («Ver pagos»); con un plan seleccionado, solo los suyos -->
