@@ -1,409 +1,363 @@
-# Cierre de Turno, Anulaciones y Conciliación de Caja
+# Cierre de Caja por Usuario, Cancelaciones y Conciliación
 
-**Estado:** propuesta de diseño (issue #16). Nada de lo descrito aquí está implementado. Las reglas marcadas **D1–D14** dependen de decisiones del dueño del gimnasio ([sección 1](#1-decisiones-del-dueño)); el resto del documento supone la opción recomendada.
+**Estado:** diseño aprobado en lo esencial por el dueño el 27-dic-2026 (issue #16). Nada de lo descrito aquí está implementado todavía.
 
-**En pocas palabras:** cada recepcionista abre un turno contando el fondo, cobra dentro de ese turno y al terminar cuenta la caja sin ver antes cuánto debería haber. El sistema compara lo contado con lo cobrado, por medio de pago, y guarda un corte que ya no se puede modificar. Un cobro equivocado nunca se borra: se registra un ajuste que lo compensa, autorizado por un administrador.
+## Resumen para el dueño
+
+- **No hay turnos.** Cada quien cobra con su cuenta, como hoy, y el sistema lleva la caja de cada usuario. No hay que abrir nada y nada impide cobrar.
+- **Hacer el corte.** Cuando el usuario quiera, entra en **Caja** y ve cuánto debería tener en efectivo, tarjeta y transferencia desde su corte anterior. Escribe lo que contó y, si tenía fondo, de cuánto era. El sistema guarda el corte con la diferencia, si la hay.
+- **Siempre se puede cerrar.** Una diferencia no bloquea ni obliga a explicar nada; hay un espacio para una nota.
+- **Un corte guardado ya no cambia.** Todos los usuarios pueden consultar los cortes.
+- **Solo el administrador** cancela un cobro, corrige un medio de pago, registra entradas y retiros de efectivo o cobra con otra fecha.
+- **Cancelar un cobro** devuelve siempre el total, por el mismo medio y hasta 7 días después. La membresía vuelve a la vigencia que tenía antes. El cobro original se conserva, marcado como cancelado.
+- **Lo cancelado se resta** de la caja de quien entrega el dinero. Si el dinero salió del cajón de quien cobró, o nunca se recibió, el administrador lo indica y se resta de esa persona.
+- **Ventas de productos, membresías y visitas** entran en el mismo corte.
+
+### Por confirmar
+
+1. **Caja por cuenta de usuario** (D3), no por cada inicio de sesión: la sesión se cierra sola por inactividad y al bloquear la pantalla, y habría un corte cada vez. Cada persona necesita su propia cuenta.
+2. **Exportar y revisar cortes, solo el administrador** (D14). Los demás los ven dentro del sistema.
+3. **De quién se resta una cancelación** (D15): de quien entrega el dinero, con la opción «de la caja de quien cobró».
+4. **Los 7 días valen también para las ventas de productos** (D9). Hoy una venta se puede cancelar sin límite de tiempo.
+5. **Efectivo, tarjeta y transferencia, y un solo medio por cobro** (D1, D2). No hubo respuesta expresa; se aplica lo recomendado, que es como se cobra hoy.
 
 ---
 
-## 1. Decisiones del dueño
+## 1. Decisiones
 
-| # | Pregunta | Recomendación | Alternativa y qué implica | Necesaria para |
-| :-- | :--- | :--- | :--- | :-- |
-| **D1** | ¿Qué medios de pago se aceptan? | Efectivo, Tarjeta y Transferencia, los que ya usa el cobro de planes. También serán obligatorios en las visitas. | Agregar otro (p. ej. depósito) es configuración, pero hay que definir contra qué se concilia. | PR 1 |
-| **D2** | ¿Se permite pagar una parte en efectivo y otra con tarjeta? | No en la primera versión: un cobro, un medio. | Permitirlo obliga a separar el pago en partes y cambia el comprobante y la anulación. Conviene decidirlo junto con #60. | PR 1 |
-| **D3** | ¿Cuántas cajas de efectivo hay y quién responde por cada una? | Una caja y un solo responsable por turno. Si cambia la persona, se cierra y se abre otro turno. | Varias personas en un turno evita cortes intermedios, pero un faltante ya no se puede atribuir a nadie. | PR 2 |
-| **D4** | ¿Puede un administrador cobrar en el turno de otra persona? | Sí. El corte muestra sus cobros por separado. | Prohibirlo obliga a hacer relevo hasta para cubrir unos minutos. | PR 2 |
-| **D5** | ¿Con cuánto fondo empieza la caja? | Monto fijo de **$500**, que se cuenta al abrir. El resto se entrega al cerrar. | Fondo variable: funciona igual, pero es más difícil notar faltantes entre turnos. | PR 3 |
-| **D6** | ¿Quien cierra ve el total esperado antes de contar? | No. Primero captura lo contado, luego ve la diferencia y puede recontar **una** vez. Ambos conteos quedan guardados. | Mostrarlo es más rápido, pero permite «cuadrar» el conteo con lo esperado. | PR 3 |
-| **D7** | ¿Qué diferencia requiere explicación? | Más de **$20** exige motivo y revisión del administrador. Cualquier diferencia se registra. Ninguna impide cerrar. | Impedir el cierre deja la recepción sin poder cobrar por un error de conteo. | PR 3 |
-| **D8** | ¿Quién autoriza anulaciones, devoluciones y correcciones de medio? | Solo un administrador, escribiendo su usuario y contraseña en el puesto o desde su propia sesión. Recepción solo las solicita. | Permitir a recepción anular cobros de su propio turno es más ágil, pero deja abierta la vía de cobrar, anular y quedarse el efectivo. | PR 4 |
-| **D9** | ¿Hasta cuándo se devuelve un pago y por cuánto? | Hasta **7 días**, siempre por el total. Si el socio ya asistió, el sistema avisa y decide el administrador, que también puede pasar del plazo con motivo. | Las devoluciones parciales exigen una regla de cálculo por días usados. | PR 4 |
-| **D10** | ¿Por qué medio se devuelve? | Por el mismo con el que se pagó. En tarjeta, primero se cancela en la terminal y luego se registra. | Devolver en efectivo un pago con tarjeta descuadra ambos medios y es una vía conocida de fraude. | PR 4 |
-| **D11** | ¿Qué pasa con la membresía al anular o devolver? | Vuelve a la vigencia que el socio tenía antes de ese pago. | Conservarla como cortesía queda disponible, solo con elección explícita del administrador y motivo. | PR 4 |
-| **D12** | ¿Quién puede sacar o meter efectivo durante el turno (retiros, gastos, cambio)? | Solo con autorización de un administrador y motivo. | Permitir gastos menores a recepción hasta un tope, p. ej. $200. | PR 4 |
-| **D13** | ¿Puede recepción registrar un cobro con fecha distinta a hoy? | No. Solo un administrador, y el corte lo señala. Hoy cualquier operador puede cambiar la fecha. | Mantenerlo libre: caja y reportes diarios no coincidirán cuando se use. | PR 2 |
-| **D14** | ¿Quién revisa y exporta los cortes? | El administrador revisa y exporta todos. Recepción solo ve e imprime los suyos. El archivo lleva el usuario del operador y ningún dato de socios ni visitantes. | Quitar también el usuario del operador, si el archivo va a salir del gimnasio. | PR 3 |
-
-**Por confirmar con recepción** (no cambia el diseño): horarios de relevo, si la terminal emite un total por turno, cómo se comprueba hoy una transferencia y si la impresora servirá para el corte.
+| # | Regla |
+| :-- | :--- |
+| **D1, D2** | Efectivo, Tarjeta y Transferencia. Un cobro, un medio. *Por confirmar.* |
+| **D3** | Sin turnos: caja por cuenta de usuario. Un corte abarca todo lo suyo desde su corte anterior. *Por confirmar.* |
+| **D4** | No aplica: cada cobro cuenta para quien lo hizo. |
+| **D5** | Sin fondo fijo. Dato opcional del corte, 0 por defecto. |
+| **D6** | Quien cierra ve el total esperado. |
+| **D7** | Siempre se puede cerrar. La diferencia se guarda y se muestra; la nota es opcional. |
+| **D8** | Cancelar un cobro o corregir su medio: solo el administrador. |
+| **D9, D10** | Hasta 7 días naturales desde el día en que se registró, siempre el total y por el mismo medio. *Por confirmar para las ventas.* |
+| **D11** | La membresía vuelve a la vigencia que tenía antes ([4.2](#42-la-vigencia-vuelve-a-la-anterior)). |
+| **D12** | Entradas y retiros de efectivo: solo el administrador, con motivo. |
+| **D13** | Solo el administrador cobra con fecha distinta a hoy. |
+| **D14** | Todos ven los cortes. Exportar y revisar, solo el administrador. *Por confirmar.* |
+| **D15** | Cancelar una venta también resta por usuario ([4.1](#41-de-qué-caja-se-resta)). *Por confirmar.* |
 
 ---
 
 ## 2. Situación actual
 
-Revisado en `main` (`62c1880`). Lo que condiciona el diseño:
+Revisado en `main` (`8930517`).
 
-| Hecho | Dónde | Consecuencia |
-| :--- | :--- | :--- |
-| `dbo.Visitas` solo guarda nombre, fecha y precio. | [SistemaGimnasio.sql](../database/SistemaGimnasio.sql), [Visitas_conexion.cs](../Gym_System.Core/Gym_System.Core/Visitas_conexion.cs) | Una visita no se puede conciliar por medio ni por operador. Su reintento tampoco es idempotente. **Es el primer cambio necesario.** |
-| `Pagos.Fecha` es la fecha que elige el operador; no hay hora de registro en la tabla. | [Miembros_Conexion.cs](../Gym_System.Core/Gym_System.Core/Miembros_Conexion.cs) (`RegistrarPagoIdempotenteInterno`) | El turno no puede deducirse de la fecha. El movimiento de caja necesita su propia hora del servidor. |
-| El cobro modifica la vigencia del socio, pero solo guarda la nueva, no la anterior. | `Pagos.VigenciaInicioHistorico` / `VigenciaFinHistorico` | Hoy no se puede deshacer un cobro con exactitud. |
-| «Anular cobro pendiente» cancela una **referencia que nunca se cobró**. | `usp_ReferenciaCobro_Anular`, [COMPROBANTES.md](COMPROBANTES.md) | No sirve para anular un cobro confirmado. Conserva su nombre y su función. |
-| `Pagos` y `Visitas` son append-only para la aplicación (`DENY UPDATE, DELETE`). | [Configure-SqlLeastPrivilege.sql](../scripts/Configure-SqlLeastPrivilege.sql) | Se mantiene: los ajustes son filas nuevas. |
-| La aplicación aún puede hacer `INSERT` directo en `Pagos` y `Visitas`, y los procedimientos de la 007 confían en el operador que reciben (#69). | [OPERADORES_SEGURIDAD.md](OPERADORES_SEGURIDAD.md) §4.2 | Los procedimientos nuevos exigen el token de sesión. Un cobro sin movimiento de caja se detecta y se muestra en el corte. |
-| `CobroReferencia.ValidarMonto` admite importes negativos. | `Miembros_Conexion.cs` | Se cierra: un cobro es ≥ 0 y toda salida de dinero va por un ajuste. |
-| Los reportes suman `Pagos` + `Visitas` directamente en cada consulta. | [Pagos_conexion.cs](../Gym_System.Core/Gym_System.Core/Pagos_conexion.cs) | Deben restar los ajustes; de lo contrario, Inicio y Pagos mostrarán ingresos ya devueltos. |
+| Hecho | Consecuencia |
+| :--- | :--- |
+| `dbo.Visitas` solo guarda nombre, fecha y precio. Su cobro no es idempotente ([Visitas_conexion.cs](../Gym_System.Core/Gym_System.Core/Visitas_conexion.cs)). | No se sabe quién cobró una visita ni con qué medio. **Es el primer cambio.** |
+| `dbo.Pagos` guarda la vigencia que dio el cobro, pero no la anterior. | Hoy no se puede deshacer un cobro con exactitud. |
+| `Pagos.Fecha` y `Visitas.fecha` las elige el operador. Ninguna de las dos tablas guarda la hora de registro; `Ventas` y `VentasCanceladas` sí (`RegistradoUtc`). | Hace falta esa hora para saber desde cuándo cuenta la caja. |
+| Cualquier operador puede cambiar la fecha del cobro (parte abierta de #78). | Lo cierra D13. |
+| Los importes negativos ya se rechazan en Core y en SQL (#84, migración 012). 0 es una cortesía válida. | Resuelto. Un cobro de 0 entra en el corte con importe 0. |
+| Emitir y anular una referencia exige el token de sesión (#79, migración 010), y cada paso del cobro exige la sesión de quien lo confirmó (#121). | Un cobro hecho desde la aplicación queda a nombre de quien lo confirmó. |
+| **Todo cobro bloquea la fila de su operador hasta el `COMMIT`** (`usp_SesionOperador_VerificarVigente` y `usp_SesionOperador_ValidarEnTransaccion`, `UPDLOCK, HOLDLOCK`). | Cobrar y cortar con la misma cuenta ya se hacen de uno en uno, también en dos puestos. No hacen falta bloqueos nuevos. |
+| Un pago puede cubrir varios periodos (#105, migración 014). | Es un solo pago: se cancela completo. |
+| La limpieza de socios (#97) borra al socio, pero conserva sus pagos sin vínculo. | El corte no depende del socio. |
+| Las ventas (#128, migración 016) guardan medio, operador, hora y referencia. Cancelarlas es solo del administrador y siempre por el total. | Ya sirven para el corte tal como están. |
+| `dbo.vw_Ingresos` es la fuente de los totales de Inicio y Pagos, y resta una venta cancelada el día en que se cancela. Algunos desgloses aún leen `Pagos` y `Visitas` directamente ([Pagos_conexion.cs](../Gym_System.Core/Gym_System.Core/Pagos_conexion.cs)). | El corte debe salir de las mismas filas, y esos desgloses también deben restar lo cancelado. |
+| `Pagos` y `Visitas` son de solo inserción para la aplicación. | Se mantiene: cancelar o corregir añade filas, nunca modifica el cobro. |
+
+«Anular cobro pendiente» ya existe y es otra cosa: invalida un intento que **nunca se cobró** ([COMPROBANTES.md](COMPROBANTES.md)). Para un cobro confirmado se usa aquí **cancelar**, igual que en las ventas.
 
 ---
 
-## 3. Flujo
+## 3. El corte
 
-### 3.1. Estados del turno
+### 3.1. Uso
+
+1. **Caja** muestra al usuario su pendiente: los movimientos desde su último corte y el esperado por medio.
+2. Escribe el efectivo contado y, si quiere, el fondo, una nota y lo comprobado en tarjeta y transferencia. Dejar en blanco tarjeta o transferencia significa «sin comprobar», no cero.
+3. Ve la diferencia y confirma. El corte recibe folio (`CORTE-000012`) y se puede imprimir.
 
 ```text
-            abrir (cuenta el fondo)          iniciar cierre               confirmar corte
- sin turno ─────────────────────────▶ ABIERTO ─────────────▶ EN_CIERRE ─────────────────▶ CERRADO
-                                         ▲                       │
-                                         └───── cancelar ────────┘
+Esperado(medio)   = movimientos pendientes del medio + fondo (solo efectivo)
+Diferencia(medio) = Contado − Esperado          (negativa: falta; positiva: sobra)
+Ingreso neto      = cobros − cancelaciones      (sin fondo, entradas, retiros ni correcciones de medio)
 ```
 
-- Hay como máximo un turno sin cerrar por caja.
-- `EN_CIERRE` detiene cobros y ajustes para que el total esperado no cambie mientras se cuenta el dinero.
-- `CERRADO` es definitivo. Un error descubierto después se corrige con un ajuste en el turno que esté abierto.
+Cada usuario corta su caja. El administrador puede cortar la de cualquiera; el corte guarda de quién es la caja y quién lo hizo.
 
-### 3.2. Abrir
+### 3.2. Qué entra: todo lo que aún no está en un corte
 
-1. Tras iniciar sesión, si no hay turno abierto, la pantalla ofrece **Abrir turno**. Se puede usar el resto del sistema, incluido el acceso por huella; solo quedan bloqueados los cobros.
-2. El operador cuenta el efectivo y captura el fondo. Si no coincide con lo que dejó el corte anterior, el sistema lo avisa y guarda la diferencia en el turno nuevo.
+Es la regla central. El sistema **no decide por horas ni por rangos de números**:
 
-### 3.3. Cobrar
+- Al cortar se guarda una fila por movimiento en `CortesCajaDetalle`. Un movimiento está **pendiente** si no tiene fila ahí.
+- **No se pierde:** lo que no entró en este corte sigue pendiente y entra en el siguiente.
+- **No se cuenta dos veces:** un índice único por movimiento impide que esté en dos cortes.
+- **No se descuadra:** los totales se suman de las filas recién guardadas, no de una segunda lectura.
 
-La pantalla de cobro de planes no cambia. Visitas añade el selector de medio, obligatorio y sin valor preseleccionado. En la misma transacción que ya valida la sesión, el servidor:
+```sql
+-- Dentro de la transacción, después de validar la sesión (la fila del operador queda bloqueada)
+INSERT INTO dbo.CortesCajaDetalle (CorteId, Tipo, OrigenId, MedioPago, Importe /* … */)
+SELECT @CorteId, m.Tipo, m.OrigenId, m.MedioPago, m.Importe /* … */
+FROM dbo.vw_MovimientosCaja AS m
+WHERE m.CajaOperadorId = @OperadorId
+  AND m.CorteId IS NULL
+  AND m.RegistradoUtc >= @CajaDesdeUtc;   -- instalación de los cortes (3.4)
+```
 
-1. comprueba que el turno esté `ABIERTO` y que el operador pueda cobrar en él;
-2. guarda el pago o la visita;
-3. guarda el movimiento de caja, tomando el importe y el medio de la fila recién creada, no de los parámetros;
-4. guarda la auditoría.
+### 3.3. Concurrencia
 
-Si algo falla, no queda nada guardado. Un reintento con la misma referencia devuelve el cobro original y no crea otro movimiento, aunque su turno ya esté cerrado.
+| Situación | Resultado |
+| :--- | :--- |
+| Un puesto cobra y otro corta con la misma cuenta | El segundo espera al primero, por el bloqueo del operador que ya existe. El cobro queda completo en este corte o en el siguiente. |
+| Entra un movimiento entre ver el esperado y confirmar | La aplicación envía el esperado que mostró. Si ya no coincide, no se guarda nada y se muestra el nuevo para volver a confirmar, igual que cuando cambia un precio en Ventas. |
+| Dos cortes de la misma caja a la vez | Uno se guarda. El otro ve que el esperado cambió o choca con el índice único; no guarda nada y vuelve a mostrar el pendiente. |
+| Se corta la conexión al confirmar | Se reintenta con la misma referencia y se devuelve el corte ya guardado. |
+| El administrador corta la caja de alguien que está cobrando, o resta algo de una caja mientras su dueño la corta | El movimiento entra en este corte o en el siguiente. |
 
-### 3.4. Corregir un cobro
+### 3.4. Primer corte
 
-| Situación | Operación | Efecto en caja | Membresía |
+La migración de los cortes guarda su hora en `ConfiguracionGimnasio` (`CajaDesdeUtc`); reejecutarla no la cambia. Solo cuenta lo registrado desde entonces: los cobros anteriores no aparecen en ningún corte. El efectivo que hubiera en el cajón se escribe como fondo del primer corte.
+
+### 3.5. Inmutable
+
+La aplicación solo puede leer las tablas de cortes. Se escriben por procedimiento y ninguno modifica ni borra. Cada corte guarda una copia de los importes, medios y totales. Lo que pase después se ve **junto** al corte, sin alterarlo: «VTA-000014, cancelada después por `admin1`».
+
+---
+
+## 4. Cancelaciones, correcciones y efectivo
+
+| Operación | Cuándo | Efecto en caja | Membresía |
 | :--- | :--- | :--- | :--- |
-| Se cobró por error (duplicado, socio o plan equivocado) y **su turno sigue abierto** | **Anulación** | − total, mismo medio | Se restaura |
-| Hay que regresar el dinero y **su turno ya cerró** | **Devolución** | − total en el turno abierto **hoy** | Se restaura |
-| Se eligió mal el medio de pago | **Corrección de medio** | − total en el medio equivocado, + total en el correcto | Sin cambios |
-| El cobro quedó sin confirmar por una falla | *Anular cobro pendiente* (ya existe) | Ninguno: nunca hubo cobro | Sin cambios |
+| **Cancelar cobro** (membresía, visita o venta) | Cobro equivocado, duplicado o dinero que se devuelve | − total, mismo medio, hoy | Vuelve a la anterior |
+| **Corregir medio** | El cobro es correcto, pero se eligió mal el medio | − total en el medio equivocado, + total en el correcto, en la caja de quien cobró | Sin cambios |
+| **Entrada / Retiro** | Mover efectivo que no es un cobro, por ejemplo pagar a un proveedor | ± efectivo en la caja del usuario que se elija | — |
 
-El sistema elige entre anulación y devolución según el turno del cobro. Pasos comunes:
+El administrador entra con su propia cuenta; no hay autorizaciones dentro de la sesión de otra persona. Cada cobro se cancela una sola vez y su medio se corrige una sola vez. Tras corregirlo todavía se puede cancelar, por el medio ya corregido. El límite de 7 días vale para ambas operaciones.
 
-1. Recepción abre el comprobante, pulsa **Solicitar ajuste**, elige una categoría y escribe el motivo.
-2. La pantalla muestra el cobro original, cuánto dinero sale y de qué medio, y la vigencia antes y después.
-3. El administrador se autentica **en ese diálogo**. La sesión del recepcionista sigue activa y la autorización sirve para esa única operación.
-4. El ajuste recibe folio (`AJU-000001`). El comprobante original se conserva y, al reimprimirlo, muestra `ANULADO`, `DEVUELTO` o `MEDIO CORREGIDO` con ese folio.
+### 4.1. De qué caja se resta
 
-**Un cobro se anula o devuelve una sola vez.** Después de corregir el medio todavía se puede anular; entonces la salida se hace en el medio ya corregido. Se admite una corrección de medio por cobro.
+Al cancelar, si el cobro es de otra persona, el administrador elige:
 
-### 3.5. Cerrar
+- **«De la mía: yo entregué el dinero».** Es la regla general y lo que ya hacen las ventas, que guardan a quien cancela.
+- **«De la de `recepcion1`: salió de su cajón o nunca se recibió».**
 
-1. **Iniciar cierre.** Si el puesto tiene un cobro sin resolver, primero hay que verificarlo.
-2. **Contar sin ver el esperado.** Se captura el efectivo contado, el total de la terminal y las transferencias comprobadas. Una ayuda en pantalla suma billetes y monedas; solo se guarda el total.
-3. **Ver la diferencia.** Se puede recontar una vez. Si supera la tolerancia, se pide un motivo.
-4. **Confirmar.** Se indica cuánto queda como fondo; lo demás es la entrega. El sistema guarda el corte, asigna folio (`CORTE-000001`) y ofrece imprimirlo.
-5. **Revisar.** El administrador ve los cortes pendientes y añade su revisión, sin alterar el corte.
+**Por qué.** La caja de un usuario debe coincidir con el dinero que tiene en la mano. Si el administrador devuelve de su bolsillo, restarlo de quien cobró le inventaría un sobrante. Pero si lo toma del cajón de recepción, o el cobro fue un duplicado que nadie pagó, restarlo del administrador dejaría un faltante en una caja y un sobrante en la otra. Una pregunta cubre los tres casos, sin traspasos entre cajas.
 
-### 3.6. Fórmulas
+Siempre entra en el corte **pendiente** de esa caja, nunca en uno cerrado. El corte de quien cobró muestra el aviso aunque la resta vaya a otra caja.
 
-Para cada medio de pago:
+Si el cobro ya estaba cortado y se corrige después, el efecto cae en el corte siguiente de quien cobró y compensa la diferencia del anterior: 450 que faltaron en uno sobran en el otro. La suma de sus diferencias queda en lo que de verdad faltó o sobró. Por eso conviene corregir **antes** de confirmar el corte, cuando la pantalla ya muestra la diferencia.
 
-```text
-Esperado(medio)    = Fondo inicial (solo efectivo)
-                   + cobros
-                   − anulaciones y devoluciones
-                   ± correcciones de medio
-                   + entradas − retiros (solo efectivo)
+### 4.2. La vigencia vuelve a la anterior
 
-Diferencia(medio)  = Declarado − Esperado        (negativa: falta; positiva: sobra)
-Entrega            = Efectivo contado − Fondo que queda
-Ingreso neto       = Cobros − anulaciones − devoluciones
-```
+Solo se puede cancelar **el último cobro vigente del socio**. Si después hubo una renovación, se cancela primero esa. Así, restaurar es copiar los valores guardados con el cobro (inicio, fin y plan) y no hay que calcular ni decidir nada.
 
-Los retiros, las entradas y el fondo no son ingresos ni gastos del reporte: solo mueven efectivo.
+- Con el socio bloqueado, se comprueba que su vigencia sea la que dio ese cobro. Si no lo es, se rechaza sin cambiar nada.
+- El estado Activo o Inactivo se recalcula con la regla de siempre. Quien no tenía vigencia vuelve a quedar sin ella.
+- Si el socio ya se eliminó, o es una visita, solo se devuelve el dinero.
+- Un cobro sin vigencia anterior guardada no se puede cancelar. Solo afecta a los anteriores al PR 1: si pasan 7 días entre instalar el PR 1 y el PR 6, no queda ninguno dentro del plazo.
 
 ---
 
-## 4. Corte de ejemplo
+## 5. Corte de ejemplo
 
-Datos ficticios. Es el caso de referencia para las pruebas automatizadas y para la validación con recepción.
+Datos ficticios. Es el caso de referencia de las pruebas y de la validación con recepción.
 
-**Turno 12 · caja RECEPCION · operador `recepcion1` · fondo $500.00**
+**CORTE-000012 · caja de `recepcion1` · 15/01/2026 14:00 · desde CORTE-000009 (14/01/2026 14:05) · fondo $500.00**
 
-| Hora | Folio | Tipo | Concepto | Medio | Importe |
-| :-- | :-- | :-- | :-- | :-- | --: |
-| 07:00 | TURNO-000012 | FONDO_INICIAL | Fondo contado | Efectivo | 500.00 |
-| 07:15 | COMP-000101 | COBRO_PLAN | Trimestral | Efectivo | 1,200.00 |
-| 07:40 | VIS-000031 | COBRO_VISITA | Visita | Efectivo | 60.00 |
-| 08:05 | COMP-000102 | COBRO_PLAN | Mensual | Tarjeta | 450.00 |
-| 08:30 | COMP-000103 | COBRO_PLAN | Trimestral | Transferencia | 1,200.00 |
-| 09:10 | VIS-000032 | COBRO_VISITA | Visita | Efectivo | 60.00 |
-| 09:20 | COMP-000104 | COBRO_PLAN | Mensual | Efectivo | 450.00 |
-| 09:24 | AJU-000001 | ANULACION | Anula COMP-000104 (duplicado) | Efectivo | −450.00 |
-| 10:00 | COMP-000105 | COBRO_PLAN | Mensual | Efectivo | 450.00 |
-| 10:03 | AJU-000002 | CORRECCION_MEDIO | Corrige COMP-000105 | Efectivo | −450.00 |
-| 10:03 | AJU-000002 | CORRECCION_MEDIO | Corrige COMP-000105 | Tarjeta | 450.00 |
-| 11:30 | AJU-000003 | DEVOLUCION | Devuelve COMP-000090 (turno 10) | Efectivo | −450.00 |
-| 12:00 | MOV-000001 | RETIRO | Pago a proveedor | Efectivo | −200.00 |
+| Hora | Folio | Tipo | Medio | Importe | Hecho por |
+| :-- | :-- | :-- | :-- | --: | :-- |
+| 07:15 | COMP-000101 | MEMBRESIA | Efectivo | 1,200.00 | recepcion1 |
+| 07:40 | VIS-000031 | VISITA | Efectivo | 60.00 | recepcion1 |
+| 08:05 | COMP-000102 | MEMBRESIA | Tarjeta | 450.00 | recepcion1 |
+| 08:30 | COMP-000103 | MEMBRESIA | Transferencia | 1,200.00 | recepcion1 |
+| 09:10 | VTA-000012 | PRODUCTO | Efectivo | 85.00 | recepcion1 |
+| 09:40 | VTA-000013 | PRODUCTO | Tarjeta | 120.00 | recepcion1 |
+| 10:00 | COMP-000104 | MEMBRESIA | Efectivo | 450.00 | recepcion1 |
+| 10:12 | COMP-000104 | MEMBRESIA_CANCELADA | Efectivo | −450.00 | admin1 |
+| 10:30 | COMP-000105 | MEMBRESIA | Efectivo | 450.00 | recepcion1 |
+| 10:33 | COMP-000105 | MEDIO_SALE | Efectivo | −450.00 | admin1 |
+| 10:33 | COMP-000105 | MEDIO_ENTRA | Tarjeta | 450.00 | admin1 |
+| 11:30 | VTA-000014 | PRODUCTO | Efectivo | 40.00 | recepcion1 |
+| 12:00 | MOV-000001 | RETIRO | Efectivo | −200.00 | admin1 |
 
-**Conciliación**
+COMP-000104 era un duplicado que nadie pagó: se restó de la caja de `recepcion1`. COMP-000105 se pagó con tarjeta.
+
+> VTA-000014, cancelada a las 11:50 por `admin1` desde su propia caja. No cambia este corte.
 
 | Concepto | Efectivo | Tarjeta | Transferencia | Total |
 | :-- | --: | --: | --: | --: |
-| Fondo inicial | 500.00 | — | — | 500.00 |
-| Cobros de planes | 2,100.00 | 450.00 | 1,200.00 | 3,750.00 |
-| Cobros de visitas | 120.00 | 0.00 | 0.00 | 120.00 |
-| Anulaciones | −450.00 | 0.00 | 0.00 | −450.00 |
-| Devoluciones | −450.00 | 0.00 | 0.00 | −450.00 |
+| Fondo | 500.00 | — | — | 500.00 |
+| Membresías | 2,100.00 | 450.00 | 1,200.00 | 3,750.00 |
+| Visitas | 60.00 | 0.00 | 0.00 | 60.00 |
+| Productos | 125.00 | 120.00 | 0.00 | 245.00 |
+| Cancelaciones | −450.00 | 0.00 | 0.00 | −450.00 |
 | Correcciones de medio | −450.00 | 450.00 | 0.00 | 0.00 |
-| Retiros y entradas | −200.00 | — | — | −200.00 |
-| **Esperado** | **1,170.00** | **900.00** | **1,200.00** | **3,270.00** |
-| Declarado | 1,160.00 | 900.00 | 1,200.00 | 3,260.00 |
+| Entradas y retiros | −200.00 | — | — | −200.00 |
+| **Esperado** | **1,685.00** | **1,020.00** | **1,200.00** | **3,905.00** |
+| Contado | 1,675.00 | 1,020.00 | 1,200.00 | 3,895.00 |
 | **Diferencia** | **−10.00** | **0.00** | **0.00** | **−10.00** |
 
-- Ingreso neto: 3,870.00 cobrados − 900.00 ajustados = **$2,970.00**.
-- Quedan $500.00 de fondo y se entregan **$660.00**.
-- Faltan $10.00, dentro de la tolerancia de $20.00: se registran sin exigir motivo.
+**CORTE-000013 · caja de `admin1`:** devolvió los $40.00 de VTA-000014 de los $100.00 que llevaba, que anota como fondo. Esperado 100.00 − 40.00 = **60.00**; contó 60.00; diferencia 0.00.
 
-### 4.1. Exportable
+**Cuadre con Inicio y Pagos:** ingreso neto de `recepcion1` 3,605.00 + `admin1` −40.00 = **$3,565.00**, el total del 15 de enero si nadie más cobró ese día.
 
-Dos archivos CSV (UTF-8 con BOM, punto decimal e importes sin separador de miles), generados desde el corte guardado:
+### 5.1. Exportable
+
+Dos CSV por corte (UTF-8 con BOM, punto decimal, sin separador de miles), generados de lo guardado.
 
 `CORTE-000012_resumen.csv`
 
 ```csv
-corte,caja,operador,apertura,cierre,medio,esperado,declarado,diferencia
-CORTE-000012,RECEPCION,recepcion1,2026-01-15T07:00:00,2026-01-15T14:00:00,Efectivo,1170.00,1160.00,-10.00
-CORTE-000012,RECEPCION,recepcion1,2026-01-15T07:00:00,2026-01-15T14:00:00,Tarjeta,900.00,900.00,0.00
-CORTE-000012,RECEPCION,recepcion1,2026-01-15T07:00:00,2026-01-15T14:00:00,Transferencia,1200.00,1200.00,0.00
+corte,usuario,hecho_por,desde,hasta,medio,fondo,esperado,contado,diferencia
+CORTE-000012,recepcion1,recepcion1,2026-01-14T14:05:00,2026-01-15T14:00:00,Efectivo,500.00,1685.00,1675.00,-10.00
+CORTE-000012,recepcion1,recepcion1,2026-01-14T14:05:00,2026-01-15T14:00:00,Tarjeta,0.00,1020.00,1020.00,0.00
+CORTE-000012,recepcion1,recepcion1,2026-01-14T14:05:00,2026-01-15T14:00:00,Transferencia,0.00,1200.00,1200.00,0.00
 ```
 
-`CORTE-000012_detalle.csv` contiene las filas de la primera tabla:
+`CORTE-000012_detalle.csv`, con todas las filas de la primera tabla:
 
 ```csv
-corte,fecha_hora,folio,tipo,concepto,folio_original,medio,importe,categoria_ajuste
-CORTE-000012,2026-01-15T09:20:00,COMP-000104,COBRO_PLAN,Mensual,,Efectivo,450.00,
-CORTE-000012,2026-01-15T09:24:00,AJU-000001,ANULACION,Anulación,COMP-000104,Efectivo,-450.00,DUPLICADO
+corte,registrado,fecha,folio,tipo,medio,importe,hecho_por
+CORTE-000012,2026-01-15T10:00:00,2026-01-15,COMP-000104,MEMBRESIA,Efectivo,450.00,recepcion1
+CORTE-000012,2026-01-15T10:12:00,2026-01-15,COMP-000104,MEMBRESIA_CANCELADA,Efectivo,-450.00,admin1
 ```
 
-La suma de `importe` por `medio` del detalle es igual a `esperado` del resumen.
-
-- **Nunca se incluye:** nombre, teléfono o identificador del socio, nombre del visitante, huella, referencia GUID ni el motivo en texto libre, donde alguien podría escribir un nombre. El folio basta para consultar el caso dentro del sistema.
-- Los textos que empiecen por `=`, `+`, `-` o `@` se neutralizan para que Excel no los ejecute como fórmula; un plan podría llamarse así. Las columnas numéricas no se alteran.
+- Por medio, la suma del detalle más el fondo es igual al esperado. «Sin comprobar» deja vacíos `contado` y `diferencia`.
+- **No incluye** nombres ni identificadores de socios o visitantes, notas ni motivos. El folio basta para buscar el caso en el sistema.
+- Los textos pasan por la misma protección contra fórmulas de Excel que la exportación trimestral.
 
 ---
 
-## 5. Datos y migraciones
+## 6. Datos
 
-### 5.1. Enfoque
+### 6.1. Una sola fuente
 
-Se añade un **libro de movimientos** (`MovimientosCaja`), append-only y con importes con signo, que solo escriben procedimientos del servidor. `Pagos` y `Visitas` siguen siendo el registro original del cobro. Se prefiere a poner un `TurnoId` en cada tabla porque todo lo que toca la caja queda en un solo lugar, y el corte es una suma.
+`dbo.vw_MovimientosCaja` reúne pagos, visitas, ventas, cancelaciones, correcciones, entradas y retiros. Cada fila tiene `Tipo`, `OrigenId`, folio, `CajaOperadorId` (a quién le cuenta), quién lo hizo, `RegistradoUtc`, `Fecha`, `MedioPago`, `Importe` con signo y, desde la 020, `CorteId` (vacío si está pendiente).
 
-No se usan triggers sobre `Pagos`: el cobro usa `OUTPUT INSERTED` sin `INTO`, que SQL Server rechaza (error 334) si la tabla tiene triggers habilitados.
+`dbo.vw_Ingresos` conserva su nombre y sus columnas, pero pasa a ser esa misma vista sin entradas, retiros ni correcciones de medio. Por eso Inicio, Pagos y los cortes **cuadran por construcción**: leen las mismas filas. Para cualquier periodo:
 
-### 5.2. Migración 010 — datos que hoy se pierden
+```text
+Ingresos en Pagos = ingresos ya en cortes + ingresos por cortar + ingresos anteriores a la caja
+```
 
-Conviene integrarla pronto: solo los cobros posteriores a ella podrán deshacerse con exactitud.
+Un día y un corte no tienen por qué dar lo mismo: Pagos agrupa por `Fecha`, y el corte por lo registrado desde el anterior. Pagos mostrará esos tres importes para comprobarlo.
 
-| Tabla | Cambio |
-| :--- | :--- |
-| `Visitas` | `MedioPago NVARCHAR(40)`, `OperadorId BIGINT` (FK), `OperadorUsuario NVARCHAR(50)`, `ReferenciaOperacion NVARCHAR(64)` con índice único filtrado. Admiten `NULL` en filas históricas y un `CHECK ... WITH NOCHECK` los exige en las nuevas, como hizo la 005 con `Pagos`. |
-| `Pagos` | `VigenciaInicioPrevia DATETIME`, `VigenciaFinPrevia DATETIME`, `IdMembresiaPrevia BIGINT` (FK) y `VigenciaPreviaCapturada BIT`. Este último distingue «no tenía vigencia» de «no se guardó». |
-| `Pagos`, `Visitas` | `CHECK (Monto >= 0)` / `CHECK (precio >= 0)`, `WITH NOCHECK` para no rechazar filas históricas. |
+No hace falta un libro de movimientos aparte ni cambiar cómo se guarda una venta.
 
-Las visitas históricas **no** se completan con un medio supuesto: aparecen como «Sin medio registrado» y no pertenecen a ningún corte.
+### 6.2. Tablas
 
-### 5.3. Migración 011 — turnos y cortes
+Todas de solo inserción. Los números de migración son orientativos y se reservan al empezar cada PR; la 017 es de #129.
 
-**`TurnosCaja`** — única tabla nueva que se actualiza, y solo mediante procedimientos.
+| Migración | Contenido |
+| :-- | :--- |
+| **018** Datos de cobro | `Visitas`: `MedioPago`, `OperadorId` (FK), `OperadorUsuario`, `ReferenciaOperacion` con índice único filtrado y `RegistradoUtc`. Obligatorios en las filas nuevas; las históricas quedan vacías, como hizo la 005 con `Pagos`. `Pagos`: `RegistradoUtc`, `VigenciaInicioPrevia`, `VigenciaFinPrevia`, `IdMembresiaPrevia` y `VigenciaPreviaGuardada`, que distingue «no tenía» de «no se guardó». `RegistradoUtc` lo pone SQL Server por defecto. |
+| **019** Vista de caja | `vw_MovimientosCaja`, y `vw_Ingresos` sobre ella. |
+| **020** Cortes | `CortesCaja`: folio, usuario de la caja, quién lo hizo, hora local y UTC, fondo, nota y referencia única. `CortesCajaMedios`: esperado, contado (admite vacío) y diferencia calculada. `CortesCajaDetalle`: copia de cada movimiento, única por (`Tipo`, `OrigenId`). `CajaDesdeUtc` en la configuración. |
+| **021** Efectivo | `MovimientosEfectivo`: folio `MOV-`, usuario de la caja, `ENTRADA` o `RETIRO`, importe > 0, motivo obligatorio, quién, hora y referencia única. |
+| **022** Cancelaciones | `CobrosCancelados`: un pago o una visita (único), importe, medio, usuario de la caja, motivo opcional, quién y hora. `VentasCanceladas.CajaOperadorId`: vacío equivale a quien canceló, como hoy. |
+| **023** Medio corregido | `CobrosMedioCorregido`: un pago, visita o venta (único), medio anterior y nuevo, importe, usuario de la caja, quién y hora. |
+| **024** Revisión | `CortesCajaRevisiones`: corte (único), administrador, hora y nota. |
 
-| Columna | Notas |
-| :--- | :--- |
-| `id`, `Caja NVARCHAR(40)` | `Caja` vale `RECEPCION`. Admite más cajas sin otra migración. |
-| `ResponsableId`, `ResponsableUsuario` | FK a `Operadores`. |
-| `Estado` | `ABIERTO`, `EN_CIERRE` o `CERRADO`. Índice único filtrado sobre `Caja` donde `Estado <> 'CERRADO'`. |
-| `FondoInicial`, `FondoAnterior` | Contado al abrir, y lo que dejó el corte previo (`NULL` en el primero). |
-| `AbiertoUtc`, `CierreIniciadoUtc`, `CerradoUtc` | Hora del servidor. |
+Las visitas históricas **no** se completan con un medio supuesto.
 
-**`MovimientosCaja`** — append-only.
+### 6.3. Procedimientos
 
-| Columna | Notas |
-| :--- | :--- |
-| `id`, `TurnoId` | FK. Índice `(TurnoId, MedioPago) INCLUDE (Tipo, Importe)`. |
-| `Tipo` | `COBRO_PLAN`, `COBRO_VISITA`, `ANULACION`, `DEVOLUCION`, `CORRECCION_MEDIO`, `ENTRADA`, `RETIRO`. |
-| `PagoId`, `VisitaId`, `AjusteId`, `ManualId` | FK; un `CHECK` exige el origen que corresponde al `Tipo`. Índices únicos filtrados: un solo `COBRO_PLAN` por pago y un solo `COBRO_VISITA` por visita. `AjusteId`, `ManualId` y los tipos que dependen de ellos se añaden en la 012, junto con sus tablas. |
-| `MedioPago`, `Importe DECIMAL(10,2)` | El `CHECK` de signo admite cero en cobros y en sus reversos (hoy una visita puede costar $0). `ENTRADA` > 0; `RETIRO` < 0. Ambos solo en `Efectivo`. |
-| `OperadorId`, `OperadorUsuario` | Quien ejecutó la operación. |
-| `FechaHora`, `RegistradoUtc` | Hora local y UTC del servidor, con la misma convención que `Asistencias`. |
-
-**`ConteosCaja`** (append-only): `TurnoId`, `Numero` (1 o 2), `MedioPago`, `Declarado`, operador y hora. Conserva el primer conteo aunque se repita.
-
-**`CortesCaja`** (append-only): `TurnoId` único, `Folio` calculado, `UltimoMovimientoId`, `FondoSiguiente`, `Entrega`, `MotivoDiferencia`, `TipoCierre` (`NORMAL`, `RELEVO`, `ADMINISTRATIVO`), operador que cierra, hora y `RequiereRevision`.
-
-**`CortesCajaMedios`** (append-only): `CorteId`, `MedioPago`, `Esperado`, `Declarado` y `Diferencia` calculada. Incluye todo medio con movimientos o declarado, aunque ya no esté en la configuración.
-
-**`CortesCajaRevisiones`** (append-only): `CorteId`, administrador, hora y nota.
-
-Claves nuevas en `ConfiguracionGimnasio`: `CajaActiva`, `CajaFondoSugerido`, `CajaTolerancia`, `CajaDiasDevolucion`, `CajaPagoIdBase` y `CajaVisitaIdBase`. Las dos últimas guardan el último `id` anterior a la activación, para no señalar como anomalías los cobros previos.
-
-### 5.4. Migración 012 — ajustes
-
-**`AjustesCobro`** (append-only): `Folio` calculado (`AJU-`), `Tipo`, `PagoId` o `VisitaId` (exactamente uno), `Importe`, `MedioOriginal`, `MedioNuevo`, `Categoria` (`DUPLICADO`, `SOCIO_EQUIVOCADO`, `PLAN_EQUIVOCADO`, `MEDIO_EQUIVOCADO`, `CANCELACION_CLIENTE`, `OTRO`), `Motivo`, solicitante, autorizador, hora, `ReferenciaOperacion` única y el resultado sobre la vigencia (`RESTAURADA`, `FIJADA`, `CONSERVADA`, `NO_APLICA`) con sus fechas antes y después.
-
-Dos índices únicos filtrados por cobro: uno para `ANULACION`/`DEVOLUCION` y otro para `CORRECCION_MEDIO`.
-
-**`MovimientosManualesCaja`** (append-only): `Folio` calculado (`MOV-`), `Tipo` (`ENTRADA`/`RETIRO`), `Importe`, `Motivo`, solicitante, autorizador, hora y `ReferenciaOperacion` única.
-
-**`vw_Ingresos`**: une planes, visitas, anulaciones y devoluciones con fecha, importe con signo y tipo. Todos los totales de `Pagos_conexion` pasan a leer de ella. Un ajuste resta en **el día en que se hizo**, por lo que un día ya reportado no cambia. Retiros, entradas y correcciones de medio no aparecen.
-
-### 5.5. Procedimientos
-
-Todos usan `WITH EXECUTE AS OWNER`, reciben el **token** de sesión (nunca un identificador de operador) y lo validan dentro de la transacción con `usp_SesionOperador_ValidarEnTransaccion`. Errores en el rango `50100–50129`, libre hoy.
+Consultar no necesita procedimientos: la aplicación lee la vista y las tablas. Escribir pasa por seis, con las reglas de siempre (`WITH EXECUTE AS OWNER`, token de sesión validado dentro de la transacción, auditoría en la misma transacción). Errores propuestos: `50170–50179`, libres hoy.
 
 | Procedimiento | Función |
 | :--- | :--- |
-| `usp_Caja_AbrirTurno` | Abre el turno; el índice único resuelve dos aperturas simultáneas. |
-| `usp_Caja_ObtenerEstado` | Estado del turno. No devuelve el esperado a recepción. |
-| `usp_Caja_ExigirTurnoAbierto` | Inicio del cobro: valida el turno y lo mantiene bloqueado hasta el `COMMIT`. |
-| `usp_Caja_RegistrarCobro` | Crea el movimiento leyendo la fila de `Pagos` o `Visitas`; comprueba que la registró el operador del token. |
-| `usp_Caja_IniciarCierre`, `usp_Caja_CancelarCierre` | Cambian entre `ABIERTO` y `EN_CIERRE`. |
-| `usp_Caja_RegistrarConteo` | Guarda el conteo y solo entonces devuelve las diferencias. |
-| `usp_Caja_ConfirmarCorte` | Calcula y guarda el corte. Repetirlo devuelve el mismo corte. |
-| `usp_Caja_RevisarCorte`, `usp_Caja_ObtenerCorte` | Revisión y lectura para pantalla, impresión y CSV. |
-| `usp_Caja_AjustarCobro` | Anula, devuelve o corrige el medio, con token de solicitante y de autorizador. |
-| `usp_Caja_MovimientoManual` | Entrada o retiro, también con dos tokens. |
-| `usp_Caja_Activar` | Solo DBA: guarda las bases y enciende el control de turnos. |
+| `usp_Caja_Cortar` | Guarda detalle, totales y corte. Recibe lo contado, el esperado que vio el usuario y la referencia. |
+| `usp_Caja_MoverEfectivo` | Entrada o retiro. |
+| `usp_Cobro_Cancelar` | Cancela una membresía o visita y restaura la vigencia. Repetirlo no hace nada más. |
+| `usp_Venta_Cancelar` (ya existe) | Añade el límite de 7 días y de qué caja se resta. |
+| `usp_Cobro_CorregirMedio` | Corrige el medio de cualquier cobro. |
+| `usp_Caja_RevisarCorte` | Registra la revisión del administrador. |
 
-### 5.6. Concurrencia
-
-- **Orden de bloqueo:** `Operadores → SesionesOperador → TurnosCaja → Miembros → Pagos/Visitas → MovimientosCaja`. Extiende el orden actual. Con dos tokens se valida **primero el del administrador**, igual que al editar cuentas, para evitar interbloqueos. Si ambos son la misma persona, se valida un solo token.
-- **Cobro contra cierre:** el cobro toma un bloqueo compartido sobre la fila del turno (`REPEATABLEREAD, ROWLOCK`, efectivo también con RCSI) y lo mantiene hasta el `COMMIT`. El cierre actualiza esa fila, así que espera a los cobros en curso y rechaza los siguientes. Ningún cobro queda fuera del corte.
-- **Salidas de efectivo:** toman `UPDLOCK` sobre el turno, por lo que dos salidas simultáneas no pueden gastar el mismo saldo.
-
-### 5.7. Restaurar la vigencia
-
-El ajuste bloquea al socio y compara su vigencia actual con la que otorgó el cobro:
-
-| Caso | Resultado |
-| :--- | :--- |
-| Es el último cobro que aplicó vigencia, coincide y se guardó la vigencia previa | `RESTAURADA`: vuelven inicio, fin y plan anteriores. Si no había, quedan en `NULL` y el socio, `Inactivo`. |
-| Hay una renovación posterior, o el cobro es anterior a la migración 010 | El administrador elige: `FIJADA`, con una nueva fecha de fin propuesta y no posterior a la actual, o `CONSERVADA`. También puede ajustar primero la renovación. |
-| El socio fue dado de baja, es una visita o un asiento sin vigencia | `NO_APLICA`. |
-
-La vigencia **solo se toca aquí y en el cobro**. La carga de asistencia por contingencia reconstruye la vigencia desde `Pagos` (`VigenciaHistorica`, [Asistencia.cs](../Gym_System.Core/Gym_System.Core/Asistencia.cs)). Si algún cobro del socio fue anulado o devuelto, debe responder `Inconsistente` y dejar la entrada «a revisar», no darla por válida.
+Orden de bloqueo: el actual, `Operadores → SesionesOperador → Miembros → Pagos`, y al final las tablas nuevas.
 
 ---
 
-## 6. Permisos y auditoría
+## 7. Permisos y auditoría
 
-### 6.1. Permisos en Core
-
-| Operación | Permiso nuevo | `recepcion` | `admin` |
+| Permiso en Core | Qué permite | `recepcion` | `admin` |
 | :--- | :--- | :---: | :---: |
-| Abrir, contar y cerrar el turno propio; ver e imprimir sus cortes | `OperarTurnoCaja` | Sí | Sí |
-| Cerrar un turno ajeno por relevo ([6.3](#63-turno-sin-cerrar)) | `OperarTurnoCaja` | Sí, señalado | Sí |
-| Cobrar en un turno ajeno | `CobrarEnTurnoAjeno` | No | Sí |
-| Cobrar con fecha distinta a hoy | `CobrarFechaDistinta` | No | Sí |
-| Autorizar anulación, devolución o corrección de medio | `AutorizarAjusteCobro` | No (solicita) | Sí |
-| Autorizar entradas y retiros | `AutorizarMovimientoCaja` | No (solicita) | Sí |
-| Ver, revisar y exportar todos los cortes | `RevisarCortes` | No | Sí |
+| `OperarCaja` | Ver su pendiente, hacer su corte, ver e imprimir todos los cortes | Sí | Sí |
+| `CobrarFechaDistinta` | Cobrar con una fecha que no es hoy | No | Sí |
+| `AdministrarCaja` | Ver el pendiente de todos y cortar la caja de otro, cancelar, corregir medio, mover efectivo, exportar y revisar | No | Sí |
 
-No se crea un rol nuevo de encargado. Si el dueño quiere delegar autorizaciones sin entregar una cuenta de administrador, será un cambio aparte de roles.
+`CancelarVenta` se mantiene. Los procedimientos de administración vuelven a exigir el rol en el servidor.
 
-### 6.2. Autorización en el puesto
-
-- El diálogo abre una sesión del administrador con `usp_SesionOperador_Abrir`, con la misma protección contra intentos repetidos que el inicio de sesión. La usa para una operación y la cierra, también si falla.
-- **No** reemplaza a `SesionOperador.Actual`. Hoy `ServicioOperadores` inicia siempre la sesión local, por lo que hace falta separar la apertura en el servidor de ese paso.
-- Se guardan solicitante y autorizador. Si el dueño trabaja solo y es ambos, se permite y el corte lo marca como «autorizado por quien lo solicitó».
-
-### 6.3. Turno sin cerrar
-
-Si quien abrió se fue sin cerrar, la siguiente persona no puede cobrar en ese turno, pero sí hacer un **cierre por relevo**: cuenta la caja, el corte queda a nombre del responsable original, registra a quien contó y siempre requiere revisión. Así, una ausencia no deja la recepción detenida.
-
-### 6.4. Permisos SQL
-
-Para `rl_GymAppRuntime`, en todas las tablas nuevas: `SELECT` y `DENY INSERT, UPDATE, DELETE`. Excepción: también `DENY SELECT` en `TurnosCaja`, `MovimientosCaja`, `ConteosCaja`, `CortesCaja`, `CortesCajaMedios` y `CortesCajaRevisiones`, para que el esperado se obtenga solo por procedimiento. `GRANT EXECUTE` en los procedimientos de caja, salvo `usp_Caja_Activar`.
-
-**Límite conocido:** el conteo a ciegas evita ajustes por comodidad, no a alguien decidido. Recepción puede sumar sus propios comprobantes, y el login SQL de la aplicación conserva la lectura de `Pagos` y `Visitas`.
-
-### 6.5. Auditoría
-
-Categoría nueva `CAJA`, escrita por el procedimiento en la misma transacción:
-
-`CAJA_TURNO_ABRIR`, `CAJA_CIERRE_INICIAR`, `CAJA_CIERRE_CANCELAR`, `CAJA_CONTEO`, `CAJA_CORTE_CONFIRMAR`, `CAJA_CORTE_REVISAR`, `CAJA_CORTE_EXPORTAR`, `CAJA_COBRO_ANULAR`, `CAJA_COBRO_DEVOLVER`, `CAJA_MEDIO_CORREGIR`, `CAJA_ENTRADA`, `CAJA_RETIRO`.
-
-- En los ajustes, el operador del evento es quien autoriza; el detalle incluye `SolicitanteId`, folios, importe y medio. No se escriben nombres de socios ni visitantes.
-- Un intento sin permiso se registra como `PERMISO_DENEGADO`, igual que hoy.
+- **SQL (`rl_GymAppRuntime`):** `SELECT` en las vistas y tablas nuevas, `DENY INSERT, UPDATE, DELETE` en las tablas y `EXECUTE` en los procedimientos.
+- **Auditoría:** `CAJA_CORTE`, `CAJA_ENTRADA`, `CAJA_RETIRO`, `CAJA_REVISAR`, `CAJA_EXPORTAR`, `COBRO_CANCELAR` y `COBRO_CORREGIR_MEDIO`, con folio, importe, medio y usuario de la caja. Sin nombres de socios ni visitantes.
+- **Límite conocido:** la aplicación conserva el `INSERT` directo en `Pagos` y `Visitas`, una deuda ya documentada en [OPERADORES_SEGURIDAD.md](OPERADORES_SEGURIDAD.md). Quien tenga el login SQL podría insertar un cobro falso; aparecería como pendiente de ese usuario.
 
 ---
 
-## 7. Casos límite
+## 8. Casos límite
 
 | Caso | Comportamiento |
 | :--- | :--- |
-| Dos puestos abren turno a la vez | Uno lo abre; el otro recibe el turno existente. |
-| Se pierde la conexión al confirmar el corte | Al reintentar se devuelve el corte ya guardado. |
-| Se pierde la conexión en un ajuste | Se reintenta con la misma referencia; no sale dinero dos veces. |
-| Cobro de resultado incierto al cerrar | El puesto exige verificarlo antes. Las referencias emitidas durante el turno que no se pagaron ni anularon, incluidas las de otros puestos o las perdidas al reiniciar, aparecen como aviso en el corte. |
-| La sesión se bloquea por inactividad | El turno sigue abierto. En `EN_CIERRE`, el cierre continúa al volver a entrar. |
-| El turno cruza la medianoche | Es un solo turno. Los reportes diarios separan por fecha y el corte no. |
-| Turno abierto más de 16 horas | Aviso al iniciar sesión; no se cierra solo, porque nadie contó el dinero. |
-| Falta efectivo para devolver o retirar | Se rechaza. Primero se registra una entrada autorizada. |
-| Tarjeta: la terminal cancela, pero falla el registro | Se reintenta el registro. Si se cierra antes, el corte muestra la diferencia. |
-| La terminal no da un total por turno | Se suman los vouchers. «No declarado» no equivale a cero: exige motivo y revisión. |
-| Transferencia aún sin reflejarse en el banco | Se declara solo lo comprobado; la diferencia queda para revisión. |
-| Caída de SQL Server | No se puede cobrar ni cerrar en el sistema. Se anota en papel y se captura **antes** de cerrar el turno. |
-| Cobro capturado con otra fecha | Entra a la caja del turno en que se captura, y al reporte del día indicado. El corte lo señala. |
-| El plan se retira después del cobro | El ajuste usa los datos históricos del pago. |
-| Se da de baja al socio y luego se devuelve | Se devuelve el dinero; la vigencia es `NO_APLICA`. |
-| Cobro sin movimiento de caja (versión anterior o SQL directo) | Aparece como «cobro sin turno» en el siguiente corte, obliga a revisarlo y no se suma en silencio. |
-| Se cobran varios periodos en una operación (#60) | Compatible: es un solo pago y se restaura la vigencia previa completa. |
-| Se desactiva la cuenta del responsable con turno abierto | Cierre por relevo o administrativo. |
-| Se restaura un respaldo | Los turnos vuelven al momento del respaldo. Hay que contar la caja y contrastarla con los cortes impresos posteriores. |
+| Cobro de resultado incierto al cortar | Se avisa, no se bloquea. Si se guardó, ya está en el pendiente. Si se registra después, entra en el corte siguiente: sobra en este y falta en el otro. |
+| El cobro incierto lo termina otra persona | Cuenta para quien lo registra, como hoy. Si el dinero quedó en otro cajón, el administrador registra un retiro y una entrada. |
+| Reintentar tras medianoche un cobro de membresía | Vale la fecha del día en que se emitió su referencia, sin permiso de administrador. |
+| Usuario desactivado con dinero sin cortar | Su pendiente sigue ahí. El administrador lo ve en la lista y hace el corte. |
+| Dos personas usan la misma cuenta | Sus cobros se mezclan en una sola caja. Hay que dar una cuenta a cada persona. |
+| Corte sin movimientos | Se permite tras un aviso. |
+| Semanas sin cortar | Un solo corte con todo. No hay cierre automático, porque nadie contó el dinero. |
+| Cobro capturado con otra fecha | Entra en el corte pendiente y en Pagos en el día indicado. El corte lo señala. |
+| Esperado de efectivo negativo | Posible si alguien devolvió dinero que no cobró. Debe anotar como fondo el efectivo del que salió; si no, verá un sobrante. |
+| La terminal da un solo total para varios usuarios | Cada quien suma sus vouchers o deja la tarjeta «sin comprobar». |
+| Transferencia aún sin reflejarse | Se deja «sin comprobar» o se anota lo que llegó. |
+| Cancelación hecha por error | No se deshace. Se vuelve a cobrar. |
+| Falta un número de folio | Un corte que no llegó a guardarse puede saltarse un número. No es un corte borrado. |
+| Entradas en papel cargadas después (contingencia) | Los cobros cancelados no cuentan como vigencia: la entrada queda «a revisar». |
+| Aviso de cobro previo (12 horas) | Muestra el cobro cancelado como tal, para que no impida cobrarlo bien. |
+| Cambia el reloj del servidor | No afecta a qué entra en cada corte. |
+| Se restaura un respaldo | Los cortes vuelven a ese momento. Se contrastan con los impresos. |
 
 ---
 
-## 8. Criterios de aceptación
+## 9. Criterios de aceptación
 
 **Del issue #16**
 
-- [ ] El dueño respondió D1–D14 y las respuestas quedaron registradas en este documento.
-- [ ] El corte de la [sección 4](#4-corte-de-ejemplo) se reproduce en SQL Server con los mismos totales por medio.
-- [ ] La suma del detalle exportado coincide con el esperado del resumen, y ninguno de los dos archivos contiene datos de socios o visitantes.
+- [x] Reglas acordadas con el dueño: medios, corte, quién autoriza y conservación del cobro original.
+- [ ] Puntos «por confirmar» respondidos.
+- [ ] Los dos cortes de la [sección 5](#5-corte-de-ejemplo) se reproducen en SQL Server con los mismos totales. Detalle más fondo = esperado, y los CSV no contienen datos de socios ni visitantes.
 
 **De la implementación**
 
-- [ ] Todo cobro nuevo, de plan o visita, tiene medio, operador y exactamente un movimiento en un turno.
-- [ ] Un cobro que compite con el cierre queda en el corte o es rechazado; nunca se guarda fuera de él.
-- [ ] Ninguna fila de `Pagos` o `Visitas` cambia al ajustar un cobro, y la aplicación no puede modificar ni borrar movimientos o cortes.
-- [ ] Repetir una apertura, un cobro, un ajuste o un cierre no duplica nada.
-- [ ] Recepción no puede ajustar un cobro ni mover efectivo sin autorización, aunque llame directamente a Core o al procedimiento. Una sesión vencida o revocada tampoco.
-- [ ] La vigencia vuelve exactamente a la anterior y el acceso del socio lo refleja de inmediato.
-- [ ] Inicio, Pagos y sus gráficos muestran el mismo ingreso neto para el mismo periodo.
-- [ ] Las migraciones 010–012 se pueden repetir, conservan los datos y dan el mismo esquema que una instalación nueva.
-- [ ] Con `CajaActiva` apagada, los cobros funcionan sin turno.
-- [ ] Recepción completa en el puesto un turno, un relevo, una anulación y un corte impreso.
+- [ ] Toda visita nueva tiene medio, operador y hora. Repetir su referencia no la cobra dos veces.
+- [ ] Con dos puestos cobrando y cortando a la vez con la misma cuenta, cada movimiento termina en exactamente un corte o pendiente.
+- [ ] Repetir un corte, una cancelación o un movimiento de efectivo no duplica nada.
+- [ ] Una cancelación posterior no cambia ni una columna de un corte guardado, y la aplicación no puede modificarlo.
+- [ ] Ninguna diferencia ni cobro incierto impide cortar. Sin cortar, se puede seguir cobrando.
+- [ ] Recepción no puede cancelar, corregir, mover efectivo, exportar ni cobrar con otra fecha, aunque llame directamente a Core. Los procedimientos rechazan también una sesión vencida o sin rol.
+- [ ] Cancelar deja inicio, fin y plan del socio exactamente como estaban, y el acceso lo refleja de inmediato.
+- [ ] Para el mismo periodo, los totales y desgloses de Inicio y Pagos coinciden, y son iguales a lo cortado más lo pendiente más lo anterior a la caja.
+- [ ] El primer corte no incluye cobros anteriores a la instalación.
+- [ ] Reejecutar cualquier migración conserva los datos y no devuelve una vista o un procedimiento a una versión anterior.
+- [ ] Recepción completa en el puesto un corte con venta, una cancelación y una impresión.
 
 ---
 
-## 9. Plan por PRs
+## 10. Plan por PR
 
-Cada PR deja `main` utilizable. El control de turnos permanece apagado hasta el último.
+Cada PR se puede integrar y usar sin los siguientes. No hay interruptor de activación: la caja empieza al instalar los cortes.
 
-| PR | Contenido | Depende de | Pruebas principales |
-| :-- | :--- | :--- | :--- |
-| **1. Datos de cobro** | Migración 010. Medio, operador y referencia idempotente en visitas, con su selector. Vigencia previa en cada cobro. Importes no negativos. | D1, D2 | Ampliar `test-visitas.ps1`, `test-cobro-idempotente.ps1` y `test-comprobantes.ps1`. |
-| **2. Turnos en el servidor** | Migración 011, procedimientos, permisos, integración con ambos cobros y con `RegistrarPagoHistorial`, y regla de fechas. Sin pantallas y apagado. | PR 1, D3, D4, D13 | `test-caja.ps1` nuevo: concurrencia, permisos con el rol restringido y reintentos. |
-| **3. Turno y corte en pantalla** | Abrir, contar, cerrar, relevo, revisión, impresión y CSV. | PR 2, D5–D7, D14 | Corte sin ajustes, contenido del CSV y conteo sin mostrar el esperado. |
-| **4. Ajustes en el servidor** | Migración 012, autorización con dos tokens, vigencia, contingencia de asistencia, entradas y retiros, y `vw_Ingresos` en todos los reportes. | PR 2, D8–D12 | Corte de ejemplo completo. Ampliar `test-asistencia.ps1` y `test-ingresos-reportes.ps1`. |
-| **5. Ajustes en pantalla** | Solicitud y autorización en el puesto, sello en comprobantes e ingreso neto en Inicio y Pagos. | PR 3, PR 4 | Estados de la interfaz y reimpresión. |
-| **6. Puesta en marcha** | Guías de operación y de usuario, procedimiento en papel, ensayo en recepción y activación. Cierra #16. | PR 5 | Lista de validación firmada con recepción. |
+| PR | Contenido | Qué aporta por sí solo |
+| :-- | :--- | :--- |
+| **1. Datos de cobro** | Migración 018. Medio (sin preselección), operador y referencia idempotente en visitas; vigencia previa y hora de registro en cada cobro. | Se sabe quién cobró cada visita y cómo, y no se duplica al reintentar. Empieza a guardar lo que permitirá deshacer un cobro. **Urge:** esos datos no se recuperan después. |
+| **2. Fecha de cobro** | D13, sin migración. | Recepción solo cobra con fecha de hoy. Termina #78. |
+| **3. Mi caja de hoy** | Migración 019 y pantalla **Caja** de solo lectura: lo de hoy por medio. Cada quien ve lo suyo; el administrador, lo de todos. | Ya se puede comparar el cajón con el sistema. |
+| **4. Corte** | Migración 020: cortar, historial, aviso de lo cancelado después e impresión. La pantalla pasa de «hoy» a «desde tu último corte». | Cierre de caja completo, con ventas canceladas incluidas. |
+| **5. Entradas y retiros** | Migración 021. | El efectivo que sale a un proveedor deja de aparecer como faltante. |
+| **6. Cancelar cobros** | Migración 022: membresías y visitas, vigencia anterior, de qué caja se resta y 7 días también en ventas. Sello en el comprobante y resta en todos los reportes, la exportación trimestral, la contingencia y el aviso de cobro previo. | Un cobro equivocado ya tiene arreglo. |
+| **7. Corregir medio** | Migración 023. | Tarjeta y efectivo cuadran sin cancelar el cobro. |
+| **8. Revisión y exportación** | Migración 024, CSV y cuadre con los cortes en Pagos. | El administrador concilia y archiva. |
 
-Los PR 3 y 4 pueden avanzar en paralelo. Los ajustes deben estar listos antes de activar los turnos: sin ellos, un cobro equivocado no tendría corrección.
+- **Orden:** 1 → 3 → 4 y, después, 5, 6 y 8 en cualquier orden; 7 va tras el 6. El 2 es independiente.
+- **Pruebas:** `test-visitas.ps1` y `test-cobro-idempotente.ps1` en el 1 y el 2; un `test-caja.ps1` nuevo desde el 3, con el corte de ejemplo y las pruebas con dos puestos en el 4; `test-ventas.ps1`, `test-ingresos-reportes.ps1` y `test-asistencia.ps1` en el 6.
+- **Cada PR con migración** actualiza también `SistemaGimnasio.sql`, `Configure-SqlLeastPrivilege.sql`, `ComprobacionMigraciones.cs`, `GymPackage.Common.psm1`, `ci.yml` y `DEPLOYMENT.md`, y protege las migraciones anteriores para que reejecutarlas no degrade lo nuevo, como ya hacen la 006 y la 008. En el 3, eso incluye `vw_Ingresos` en la 016.
+- **Instalación:** respaldar y actualizar la base y todos los puestos a la vez. Desde el PR 1, una aplicación anterior no podrá registrar visitas.
+- **Documentación:** cada PR actualiza [GUIA_DE_USO.md](GUIA_DE_USO.md), y el 4, la sección «Pendiente» de [VENTAS.md](VENTAS.md).
+- **Cierre de #16:** ensayo en recepción tras el PR 8.
 
-**En cada PR con migración** hay que actualizar también `SistemaGimnasio.sql`, `Configure-SqlLeastPrivilege.sql`, `DEPLOYMENT.md`, `ci.yml` y el diagnóstico de `GymPackage.Common.psm1`, que hoy solo reconoce las migraciones 001–005.
-
-**Activación:** actualizar todos los puestos, respaldar, contar la caja con el negocio cerrado, ejecutar `usp_Caja_Activar` y abrir el primer turno. Los números de migración se reservan al empezar cada PR, por si otro trabajo toma antes el 010.
-
-### Fuera de alcance
-
-Facturación fiscal, contabilidad, integración con la terminal o el banco, pagos mixtos, devoluciones parciales, varias monedas y nómina. Retirar el `INSERT` directo de la aplicación sobre `Pagos` y `Visitas` sigue como deuda aparte (#69); este diseño lo detecta, pero no lo sustituye.
+**Fuera de alcance:** turnos, conteo a ciegas, tolerancias, devoluciones parciales, pagos mixtos, facturación fiscal, integración con la terminal o el banco, y sustituir el `INSERT` directo en `Pagos` y `Visitas`.
