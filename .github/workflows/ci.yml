@@ -100,7 +100,7 @@ jobs:
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-configuracion.ps1 -SqlServerInstance "(localdb)\MSSQLLocalDB" -RequireSql
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Ventas de productos (migración 016, SQL LocalDB)
+      - name: Ventas de productos (migraciones 016 y 017, SQL LocalDB)
         id: test_ventas
         run: |
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-ventas.ps1 -SqlServerInstance "(localdb)\MSSQLLocalDB" -RequireSql
@@ -169,7 +169,7 @@ jobs:
             ('| `scripts/test-miembros-ficha.ps1` (ficha superpuesta de Miembros y registro de huella; capturas en el artefacto `ficha-miembros-capturas`) | {0} |' -f $env:OUTCOME_MIEMBROS_FICHA),
             ('| `scripts/test-configuracion.ps1` | {0} |' -f $env:OUTCOME_CONFIGURACION),
             ('| `scripts/test-migraciones.ps1` | {0} |' -f $env:OUTCOME_MIGRACIONES),
-            ('| `scripts/test-ventas.ps1` (ventas de productos, migración 016) | {0} |' -f $env:OUTCOME_VENTAS),
+            ('| `scripts/test-ventas.ps1` (ventas de productos, migraciones 016 y 017) | {0} |' -f $env:OUTCOME_VENTAS),
             '',
             '> Pendiente fuera del runner: instalación en el puesto Windows limpio real con lector físico (ver `Docs/DEPLOYMENT.md`, sección 10).'
           )

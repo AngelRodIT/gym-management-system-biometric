@@ -69,7 +69,16 @@ namespace Sistema_Gimnasio
         /// </summary>
         public static HashSet<long> Conocidas { get; } = new HashSet<long>();
 
+        /// <summary>
+        /// Referencias que esta ejecución anunció y que ya no pueden ser una venta: su cobro no llegó a enviarse o el servidor lo rechazó. No
+        /// son ventas sin terminar, aunque no se hayan podido anular.
+        /// </summary>
+        public static HashSet<string> Descartadas { get; } = new HashSet<string>();
+
         public SolicitudVenta Solicitud { get; }
+
+        /// <summary>Lo dejó otra ejecución de la aplicación y se reconoció por el servidor. Null: se envió desde esta.</summary>
+        public IntentoVenta Intento { get; }
 
         /// <summary>Copia de los renglones como los vio el operador, para mostrarlos otra vez.</summary>
         public List<RenglonCarrito> Renglones { get; }
@@ -81,6 +90,13 @@ namespace Sistema_Gimnasio
         {
             Solicitud = solicitud;
             Renglones = carrito.Renglones.Select(r => r.Copiar()).ToList();
+        }
+
+        public VentaPendiente(IntentoVenta intento)
+        {
+            Intento = intento;
+            Solicitud = intento.CrearSolicitud();
+            Renglones = intento.Renglones.Select(r => new RenglonCarrito { ProductoId = r.ProductoId, Nombre = r.Nombre, Categoria = r.Categoria, Precio = r.PrecioUnitario, Cantidad = r.Cantidad }).ToList();
         }
     }
 

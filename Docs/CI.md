@@ -56,7 +56,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/Build-Package.ps
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-paquete.ps1 -RequireSql
 # (Tras compilar Release: limpieza de socios y exportación trimestral)
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-configuracion.ps1 -SqlServerInstance "(localdb)\MSSQLLocalDB" -RequireSql
-# (Tras compilar Release: ventas de productos, migración 016; sin -SqlServerInstance solo comprueba la paridad y los permisos)
+# (Tras compilar Release: ventas de productos, migraciones 016 y 017; sin -SqlServerInstance solo comprueba la paridad y los permisos)
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-ventas.ps1 -SqlServerInstance "(localdb)\MSSQLLocalDB" -RequireSql
 # (Tras compilar Release: aviso de migraciones pendientes; sin -SqlServerInstance solo comprueba que no falte ninguna en la aplicación)
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-migraciones.ps1 -SqlServerInstance "(localdb)\MSSQLLocalDB" -RequireSql
