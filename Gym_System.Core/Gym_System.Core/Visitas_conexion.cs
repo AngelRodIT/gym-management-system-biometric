@@ -6,7 +6,7 @@ using System.Globalization;
 
 namespace Gym_System.Core
 {
-    public class Visitas_conexion : IRepositorioVisitas
+    public partial class Visitas_conexion : IRepositorioVisitas
     {
         private readonly string connectionString;
         private readonly Action<SqlConnection> configurarConexion;
@@ -46,16 +46,51 @@ namespace Gym_System.Core
             this.configurarConexion = configurarConexion;
         }
 
+        private SqlConnection Abrir()
+        {
+            SqlConnection conn = new SqlConnection(connectionString);
+            try
+            {
+                conn.Open();
+                configurarConexion?.Invoke(conn);
+                return conn;
+            }
+            catch
+            {
+                conn.Dispose();
+                throw;
+            }
+        }
+
+        /// <summary>
+        /// La base tiene la migración 018: las visitas se cobran con medio de pago y referencia (Visitas_intentos.cs). Sin ella, solo con
+        /// <see cref="InsertarVisita"/>.
+        /// </summary>
+        public bool AdmiteMedioPago()
+        {
+            using (SqlConnection conn = Abrir())
+            {
+                return AdmiteMedioPago(conn);
+            }
+        }
+
+        private static bool AdmiteMedioPago(SqlConnection conn)
+        {
+            using (SqlCommand cmd = new SqlCommand("SELECT CASE WHEN COL_LENGTH(N'dbo.Visitas', N'MedioPago') IS NOT NULL THEN 1 ELSE 0 END;", conn))
+            {
+                return (int)cmd.ExecuteScalar() == 1;
+            }
+        }
+
+        /// <summary>Cobro en una base sin la migración 018: sin medio de pago ni protección contra un doble envío.</summary>
         public void InsertarVisita(Visitas_agregar visita)
         {
+            long generacionSesion;
             OperadorAutenticado operador = Autorizacion.Exigir(
                 PermisoOperacion.CobrarVisita,
-                "Cobrar visita");
-            long generacionSesion = SesionOperador.ObtenerGeneracionSiCoincide(operador);
-            if (generacionSesion <= 0)
-            {
-                Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, PermisoOperacion.CobrarVisita);
-            }
+                "Cobrar visita",
+                null,
+                out generacionSesion);
 
             VisitasValidacionResultado validacion = VisitasValidador.ValidarVisita(visita);
             if (!validacion.EsValido)
@@ -65,14 +100,8 @@ namespace Gym_System.Core
 
             Visitas_agregar visitaValidada = validacion.VisitaValidada;
 
-            using (SqlConnection conn = new SqlConnection(connectionString))
+            using (SqlConnection conn = Abrir())
             {
-                conn.Open();
-                if (configurarConexion != null)
-                {
-                    configurarConexion(conn);
-                }
-
                 using (SqlTransaction transaccion = conn.BeginTransaction())
                 {
                     Action revertirSeguro = () => { try { transaccion.Rollback(); } catch { } };
@@ -207,21 +236,19 @@ namespace Gym_System.Core
 
             DataTable dt = new DataTable();
 
-            using (SqlConnection connection = new SqlConnection(connectionString))
+            using (SqlConnection connection = Abrir())
             {
-                connection.Open();
-
                 // Rango semiabierto [inicioMes, inicioMesSiguiente) para incluir todo el último día del mes.
                 DateTime ahora = DateTime.Now;
                 DateTime inicioMes = new DateTime(ahora.Year, ahora.Month, 1);
                 DateTime finMesExclusivo = inicioMes.AddMonths(1);
 
-                const string query = @"
+                string query = @"
                 SELECT
                     id,
                     nombre,
                     fecha,
-                    precio
+                    precio" + (AdmiteMedioPago(connection) ? ", ISNULL(MedioPago, N'Sin medio registrado') AS medioPago, ISNULL(OperadorUsuario, N'') AS operador" : string.Empty) + @"
                 FROM dbo.Visitas
                 WHERE fecha >= @InicioMes AND fecha < @FinMesExclusivo
                 ORDER BY fecha DESC, id DESC";

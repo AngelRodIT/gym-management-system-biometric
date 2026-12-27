@@ -19,6 +19,10 @@ namespace Sistema_Gimnasio
     public partial class VisitasView : UserControl
     {
         private VisitasCobroServicio _servicioVisitas;
+        private Visitas_conexion _conexion;
+        // Visita anunciada en el servidor cuyo resultado no se conoce: mientras exista no se captura otra. Al cerrar la vista la recuerda el servidor.
+        private IntentoVisita _pendiente;
+        private bool _pendienteEsDeEstaCaptura;
         private Func<DataTable> _cargarVisitasMes;
         private DatePickerTextBox _datePickerTextBox;
         private string _textoFechaInvalido;
@@ -28,6 +32,10 @@ namespace Sistema_Gimnasio
         private Brush _bordeOriginalNombre;
         private Brush _bordeOriginalPrecio;
         private Brush _bordeOriginalFecha;
+        private Brush _bordeOriginalMedioPago;
+
+        /// <summary>Pregunta si la visita es otra distinta de las iguales ya registradas. Las pruebas la sustituyen.</summary>
+        internal Func<string, bool> ConfirmarVisitaIgual { get; set; }
 
         public VisitasView()
         {
@@ -36,9 +44,7 @@ namespace Sistema_Gimnasio
 
             try
             {
-                Visitas_conexion conexion = new Visitas_conexion();
-                _servicioVisitas = new VisitasCobroServicio(conexion);
-                _cargarVisitasMes = conexion.ObtenerVisitasDelMesActual;
+                Conectar();
             }
             catch (Exception ex)
             {
@@ -48,6 +54,7 @@ namespace Sistema_Gimnasio
             if (_cargarVisitasMes != null)
             {
                 CargarVisitas(false);
+                RevisarUltimoIntento();
             }
         }
 
@@ -62,12 +69,23 @@ namespace Sistema_Gimnasio
             InicializarControles();
 
             _servicioVisitas = new VisitasCobroServicio(repositorio);
+            _conexion = repositorio as Visitas_conexion;
             _cargarVisitasMes = cargarVisitasMes;
 
             if (_cargarVisitasMes != null)
             {
                 CargarVisitas(false);
             }
+
+            RevisarUltimoIntento();
+        }
+
+        private void Conectar()
+        {
+            Visitas_conexion conexion = new Visitas_conexion();
+            _conexion = conexion;
+            _servicioVisitas = new VisitasCobroServicio(conexion);
+            _cargarVisitasMes = conexion.ObtenerVisitasDelMesActual;
         }
 
         // Pincel del tema actual (Temas/Oscuro.xaml o Claro.xaml); sin App.xaml (pruebas) cae a un gris neutro
@@ -81,6 +99,11 @@ namespace Sistema_Gimnasio
             _bordeOriginalNombre = txtNombre.BorderBrush;
             _bordeOriginalPrecio = txtPrecio.BorderBrush;
             _bordeOriginalFecha = datePickerPago.BorderBrush;
+            _bordeOriginalMedioPago = cmbMedioPago.BorderBrush;
+            cmbMedioPago.ItemsSource = MedioPagoCatalogo.ObtenerOpciones();
+            cmbMedioPago.SelectedIndex = -1;
+            ConfirmarVisitaIgual = texto => MessageBox.Show(Window.GetWindow(this), texto, "Esta visita ya se registró",
+                MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes;
 
             datePickerPago.Loaded += datePickerPago_Loaded;
             EstablecerFechaSeleccionadaInterna(DateTime.Today);
@@ -123,9 +146,7 @@ namespace Sistema_Gimnasio
             {
                 try
                 {
-                    Visitas_conexion conexion = new Visitas_conexion();
-                    _servicioVisitas = new VisitasCobroServicio(conexion);
-                    _cargarVisitasMes = conexion.ObtenerVisitasDelMesActual;
+                    Conectar();
                 }
                 catch (Exception ex)
                 {
@@ -134,6 +155,23 @@ namespace Sistema_Gimnasio
                         ex.Message);
                     return;
                 }
+            }
+
+            bool conMedioPago;
+            try
+            {
+                conMedioPago = ActualizarMedioPago();
+            }
+            catch (Exception ex)
+            {
+                MostrarEstadoError("No se cobró nada: no se pudo consultar SQL Server. Los datos del formulario se conservaron. Detalle: " + ex.Message);
+                return;
+            }
+
+            if (conMedioPago)
+            {
+                CobrarConReferencia(fechaSeleccionada, fechaTextoInvalido);
+                return;
             }
 
             VisitasCobroResultado resultado;
@@ -198,6 +236,264 @@ namespace Sistema_Gimnasio
             if (_cargarVisitasMes != null)
             {
                 CargarVisitas(true);
+            }
+        }
+
+        // Sin la migración 018 la base no guarda el medio de pago: no se pide y la visita se cobra como antes.
+        private bool ActualizarMedioPago()
+        {
+            bool admite = _conexion != null && _conexion.AdmiteMedioPago();
+            panelMedioPago.Visibility = admite ? Visibility.Visible : Visibility.Collapsed;
+            return admite;
+        }
+
+        // ---------- Cobro con referencia (migración 018) ----------
+
+        /// <summary>Al abrir la pantalla: qué pasó con la última visita de este puesto, por si la aplicación se cerró sin saberlo.</summary>
+        private void RevisarUltimoIntento()
+        {
+            if (_conexion == null)
+            {
+                return;
+            }
+
+            try
+            {
+                IntentoVisita ultimo = ActualizarMedioPago() ? _conexion.ObtenerUltimoIntento() : null;
+                if (ultimo == null)
+                {
+                    return;
+                }
+
+                if (ultimo.Estado == EstadoIntentoVisita.SinResolver)
+                {
+                    MostrarPendiente(ultimo, false, null);
+                }
+                else if (ultimo.Estado == EstadoIntentoVisita.Caducado)
+                {
+                    MostrarEstadoError("No consta que se registrara la visita " + Describir(ultimo) + ". Ya no puede registrarse: si se cobró, captúrala de nuevo.");
+                }
+                else if (ultimo.Estado == EstadoIntentoVisita.Registrada && ultimo.Hora > DateTime.Now.AddHours(-AvisoCobroPrevio.HorasVentana))
+                {
+                    MostrarEstadoExito("La última visita de este puesto quedó registrada: " + Describir(ultimo) + ". No la captures otra vez.");
+                }
+            }
+            catch (Exception ex)
+            {
+                MostrarEstadoError("No se pudo comprobar si quedó una visita sin terminar: " + ex.Message);
+            }
+        }
+
+        private static string Describir(IntentoVisita intento)
+        {
+            return string.Format(VisitasValidador.CulturaGimnasio, "{0} · {1} · {2} · {3:dd/MM/yyyy HH:mm} · {4}",
+                intento.Nombre, VisitasValidador.FormatearPrecioConMoneda(intento.Precio), intento.MedioPago, intento.Hora, intento.OperadorUsuario);
+        }
+
+        private void CobrarConReferencia(DateTime? fecha, bool fechaTextoInvalido)
+        {
+            string medio = cmbMedioPago.SelectedItem as string;
+            VisitasValidacionResultado validacion = VisitasValidador.ValidarFormulario(txtNombre.Text, txtPrecio.Text, fecha, fechaTextoInvalido);
+            if (!validacion.EsValido || medio == null)
+            {
+                if (medio == null)
+                {
+                    MostrarErrorCampo(txtErrorMedioPago, "Elige el medio de pago.", cmbMedioPago);
+                    cmbMedioPago.Focus();
+                }
+
+                MostrarErroresValidacion(validacion);
+                return;
+            }
+
+            // La confirmación vale solo para la sesión que la dio (#120).
+            long sesion = SesionOperador.Generacion;
+            IntentoVisita intento;
+            regPagoButton.IsEnabled = false;
+            try
+            {
+                List<VisitaIgual> iguales = _conexion.ListarVisitasIguales(validacion.VisitaValidada, sesion);
+                if (iguales.Count > 0 && !ConfirmarVisitaIgual(TextoVisitasIguales(iguales)))
+                {
+                    return;
+                }
+
+                intento = _conexion.EmitirReferencia(validacion.VisitaValidada, medio, iguales.Count > 0 ? iguales[0].Id : 0, sesion);
+            }
+            catch (FechaCobroNoPermitidaException ex)
+            {
+                // La vista llevaba abierta desde ayer: se pone la fecha de hoy y se vuelve a confirmar.
+                EstablecerFechaSeleccionadaInterna(ex.FechaDelDia);
+                MostrarEstadoError(ex.Message);
+                return;
+            }
+            catch (VisitasException ex) when (ex.Numero == VisitasException.OtroIntento)
+            {
+                // Otra ventana de este puesto, o una emisión cuya respuesta se perdió.
+                RevisarUltimoIntento();
+                if (_pendiente != null)
+                {
+                    bool esLaMisma = _pendiente.Nombre == validacion.VisitaValidada.Nombre && _pendiente.Precio == validacion.VisitaValidada.Precio;
+                    MostrarPendiente(_pendiente, esLaMisma, esLaMisma ? null : "La visita que estabas capturando no se cobró.");
+                }
+                else if (borderEstadoFormulario.Visibility != Visibility.Visible)
+                {
+                    MostrarEstadoError(ex.Message);
+                }
+
+                return;
+            }
+            catch (VisitasException ex)
+            {
+                MostrarEstadoError(ex.Message);
+                return;
+            }
+            catch (Exception ex)
+            {
+                MostrarEstadoError("No se cobró nada. Los datos del formulario se conservaron. Detalle: " + ex.Message);
+                return;
+            }
+            finally
+            {
+                regPagoButton.IsEnabled = true;
+            }
+
+            RegistrarIntento(intento, true, sesion);
+        }
+
+        private static string TextoVisitasIguales(List<VisitaIgual> iguales)
+        {
+            const int maximo = 3;
+            string texto = "Ya hay una visita con el mismo nombre y precio:";
+            for (int i = 0; i < iguales.Count && i < maximo; i++)
+            {
+                texto += string.Format(VisitasValidador.CulturaGimnasio, "\n• {0:dd/MM/yyyy HH:mm}, {1}, {2}", iguales[i].Hora, iguales[i].MedioPago, iguales[i].OperadorUsuario);
+            }
+
+            return texto + (iguales.Count > maximo ? "\n• y " + (iguales.Count - maximo) + " más" : string.Empty) +
+                "\n\nSi es la misma, responde «No»: ya está cobrada.\n\n¿Es otra visita distinta y quieres cobrarla?";
+        }
+
+        private void RegistrarIntento(IntentoVisita intento, bool deEstaCaptura, long sesion)
+        {
+            bool yaRegistrada;
+            try
+            {
+                _conexion.RegistrarVisita(intento.ReferenciaOperacion, sesion, out yaRegistrada);
+            }
+            catch (VisitasException ex) when (ex.Numero == VisitasException.YaNoRegistrable)
+            {
+                OcultarPendiente();
+                MostrarEstadoError(ex.Message);
+                return;
+            }
+            catch (Exception ex)
+            {
+                // Puede haberse registrado sin que llegara la respuesta.
+                MostrarPendiente(intento, deEstaCaptura, "Detalle: " + ex.Message);
+                return;
+            }
+
+            MostrarRegistrada(intento, deEstaCaptura, yaRegistrada);
+        }
+
+        private void MostrarRegistrada(IntentoVisita intento, bool deEstaCaptura, bool yaRegistrada)
+        {
+            OcultarPendiente();
+            if (deEstaCaptura)
+            {
+                LimpiarFormulario();
+            }
+
+            MostrarEstadoExito(string.Format(VisitasValidador.CulturaGimnasio, "{0}: {1} · {2} · {3} · {4}.",
+                yaRegistrada ? "Esta visita ya estaba registrada; no se cobró otra vez" : "Visita registrada correctamente",
+                intento.Nombre, VisitasValidador.FormatearPrecioConMoneda(intento.Precio), intento.MedioPago, VisitasValidador.FormatearFecha(intento.Fecha)));
+
+            if (_cargarVisitasMes != null)
+            {
+                CargarVisitas(true);
+            }
+        }
+
+        private void MostrarPendiente(IntentoVisita intento, bool deEstaCaptura, string detalle)
+        {
+            _pendiente = intento;
+            _pendienteEsDeEstaCaptura = deEstaCaptura;
+            OcultarEstadoFormulario();
+            txtPendienteDetalle.Text = Describir(intento) +
+                "\nNo se sabe si quedó registrada. Verifica su estado. Reintentar no la cobra dos veces; para capturar otra, anula antes esta." +
+                (string.IsNullOrEmpty(detalle) ? string.Empty : "\n" + detalle);
+            ActivarCaptura(false);
+        }
+
+        private void OcultarPendiente()
+        {
+            _pendiente = null;
+            ActivarCaptura(true);
+        }
+
+        private void ActivarCaptura(bool activa)
+        {
+            panelVisitaPendiente.Visibility = activa ? Visibility.Collapsed : Visibility.Visible;
+            panelCaptura.IsEnabled = activa;
+        }
+
+        private void btnVerificarVisita_Click(object sender, RoutedEventArgs e)
+        {
+            Resolver((p, sesion) =>
+            {
+                IntentoVisita actual = _conexion.VerificarIntento(p.ReferenciaOperacion, sesion);
+                if (actual != null && actual.Estado == EstadoIntentoVisita.Registrada)
+                {
+                    MostrarRegistrada(p, _pendienteEsDeEstaCaptura, true);
+                }
+                else if (actual != null && actual.Estado == EstadoIntentoVisita.SinResolver)
+                {
+                    MostrarPendiente(p, _pendienteEsDeEstaCaptura, "El servidor aún no la tiene registrada. Puedes reintentarla o anularla.");
+                }
+                else
+                {
+                    OcultarPendiente();
+                    MostrarEstadoError("La visita no se registró y ese intento ya no puede registrarse. Captúrala de nuevo.");
+                }
+            });
+        }
+
+        private void btnReintentarVisita_Click(object sender, RoutedEventArgs e)
+        {
+            Resolver((p, sesion) => RegistrarIntento(p, _pendienteEsDeEstaCaptura, sesion));
+        }
+
+        private void btnAnularVisita_Click(object sender, RoutedEventArgs e)
+        {
+            Resolver((p, sesion) =>
+            {
+                if (_conexion.AnularReferencia(p.ReferenciaOperacion, sesion).HasValue)
+                {
+                    MostrarRegistrada(p, _pendienteEsDeEstaCaptura, true);
+                    return;
+                }
+
+                OcultarPendiente();
+                MostrarEstadoExito("Intento anulado: ya no puede registrarse y no se cobró nada. Puedes capturar otra visita.");
+            });
+        }
+
+        private void Resolver(Action<IntentoVisita, long> accion)
+        {
+            IntentoVisita p = _pendiente;
+            if (p == null)
+            {
+                return;
+            }
+
+            try
+            {
+                accion(p, SesionOperador.Generacion);
+            }
+            catch (Exception ex)
+            {
+                MostrarPendiente(p, _pendienteEsDeEstaCaptura, "Detalle: " + ex.Message);
             }
         }
 
@@ -448,12 +744,14 @@ namespace Sistema_Gimnasio
             LimpiarErrorCampo(txtErrorNombre, txtNombre, _bordeOriginalNombre);
             LimpiarErrorCampo(txtErrorPrecio, txtPrecio, _bordeOriginalPrecio);
             LimpiarErrorCampo(txtErrorFecha, datePickerPago, _bordeOriginalFecha);
+            LimpiarErrorCampo(txtErrorMedioPago, cmbMedioPago, _bordeOriginalMedioPago);
         }
 
         private void LimpiarFormulario()
         {
             txtNombre.Text = string.Empty;
             txtPrecio.Text = string.Empty;
+            cmbMedioPago.SelectedIndex = -1;
             // Sin permiso para cambiarla, la que el servidor acaba de aceptar es la del día.
             if (_puedeCambiarFecha) EstablecerFechaSeleccionadaInterna(DateTime.Today);
             LimpiarErroresCampos();
@@ -500,6 +798,11 @@ namespace Sistema_Gimnasio
             LimpiarErrorCampo(txtErrorPrecio, txtPrecio, _bordeOriginalPrecio);
         }
 
+        private void cmbMedioPago_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            LimpiarErrorCampo(txtErrorMedioPago, cmbMedioPago, _bordeOriginalMedioPago);
+        }
+
         private void datePickerPago_Loaded(object sender, RoutedEventArgs e)
         {
             ObtenerDatePickerTextBox();
@@ -543,6 +846,7 @@ namespace Sistema_Gimnasio
                 if (dt != null)
                 {
                     PrepararResumenPorDia(dt);
+                    colMedioPago.Visibility = colOperador.Visibility = dt.Columns.Contains("medioPago") ? Visibility.Visible : Visibility.Collapsed;
                     dt.DefaultView.Sort = (visitasDataGrid.ItemsSource as DataView)?.Sort ?? "fecha DESC, id DESC";
                     FiltroTabla.Aplicar(dt.DefaultView, txtSearch.Text);
 
