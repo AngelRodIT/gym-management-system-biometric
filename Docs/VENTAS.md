@@ -114,7 +114,7 @@ El rol `rl_GymAppRuntime` tiene `DENY INSERT, UPDATE, DELETE` en las siete tabla
 | `usp_Venta_AnularReferencia` | Recepción y administración | Anula un intento de venta de resultado desconocido (ver abajo) |
 | `usp_Venta_Cancelar` | Administración | Cancela la venta completa; repetirla no hace nada más |
 
-`usp_Venta_EmitirReferencia` recibe la última emisión que existía cuando se consultó lo que vio el operador. Las emisiones van de una en una (`sp_getapplock`), y si después de esa hay otra con los mismos productos y cantidades, sin anular, se rechaza con `50159`.
+`usp_Venta_EmitirReferencia` recibe la última emisión con los mismos productos y cantidades que existía cuando se consultó lo que vio el operador. Si después hay otra igual, sin anular, se rechaza con `50159`. Las ventas iguales se emiten de una en una (`sp_getapplock` por contenido); las distintas no se esperan entre sí.
 
 `usp_Venta_Registrar` hace todo en una sola transacción:
 

@@ -263,6 +263,7 @@ public static class Prueba
         return s;
     }
 
+    private const string Bloqueadas = "SELECT COUNT(*) FROM sys.dm_exec_requests WHERE blocking_session_id <> 0 AND database_id = DB_ID()";
     private static int Ventas_() { return Sql<int>("SELECT COUNT(*) FROM dbo.Ventas"); }
     private static string D(decimal d) { return d.ToString("0.00", CultureInfo.InvariantCulture); }
 
@@ -828,6 +829,74 @@ public static class Prueba
             foreach (IntentoVenta i in ventas.ListarIntentosSinResolver()) ventas.AnularReferencia(i.ReferenciaOperacion);
         }
 
+        // El intento caduca mientras espera el bloqueo de sus productos.
+        using (Sesion("recep", RolOperador.Recepcion))
+        {
+            int antes = Ventas_();
+            SolicitudVenta alLimite = Pedido(CobroReferencia.GenerarNueva(), "Efectivo", agua, 13);
+            Emitir(ventas, alLimite);
+            Action<SqlCommand> parametros = ParametrosVenta(Token(), alLimite);
+            string vigente = "SELECT CASE WHEN EmitidaUtc > DATEADD(HOUR, -12, SYSUTCDATETIME()) THEN 1 ELSE 0 END FROM dbo.VentasReferenciasEmitidas WHERE ReferenciaOperacion = N'" + alLimite.ReferenciaOperacion + "'";
+            System.Threading.Tasks.Task<Exception> registro = null;
+            bool esperaba = false, vigenteAlEsperar = false;
+            Reteniendo("UPDATE dbo.Productos SET Precio = Precio WHERE id = " + agua.Id + ";", () =>
+            {
+                Sql<int>("UPDATE dbo.VentasReferenciasEmitidas SET EmitidaUtc = DATEADD(SECOND, 4, DATEADD(HOUR, -12, SYSUTCDATETIME())) WHERE ReferenciaOperacion = N'" + alLimite.ReferenciaOperacion + "'");
+                registro = System.Threading.Tasks.Task.Run(() => ComoAplicacion("dbo.usp_Venta_Registrar", parametros, CommandType.StoredProcedure));
+                for (int i = 0; i < 60 && Sql<int>(Bloqueadas) == 0; i++) System.Threading.Thread.Sleep(50);
+                vigenteAlEsperar = Sql<int>(vigente) == 1;
+                for (int i = 0; i < 100 && Sql<int>(vigente) == 1; i++) System.Threading.Thread.Sleep(50);
+                esperaba = !registro.IsCompleted;
+            });
+            Comprobar("Un intento que cumple las 12 horas mientras espera a sus productos no se registra", vigenteAlEsperar && esperaba && Numero(registro.Result, 50156) && Ventas_() == antes,
+                "vigente al esperar=" + vigenteAlEsperar + ", esperaba=" + esperaba + ", " + Texto(registro.Result));
+        }
+
+        // Con bloqueos, sin versiones de fila: una anulación sin confirmar solo hace esperar a quien vende lo mismo.
+        using (Sesion("jefa", RolOperador.Admin))
+        {
+            byte[] deJefa = Token();
+            using (Sesion("recep", RolOperador.Recepcion))
+            {
+                SolicitudVenta anulada = Pedido(CobroReferencia.GenerarNueva(), "Efectivo", agua, 14), igual = Pedido(CobroReferencia.GenerarNueva(), "Efectivo", agua, 14), distinta = Pedido(CobroReferencia.GenerarNueva(), "Efectivo", agua, 15);
+                Action<SqlCommand> parametrosIgual = ParametrosVenta(Token(), igual, false), parametrosDistinta = ParametrosVenta(deJefa, distinta, false);
+                long vista = ventas.RevisarVenta(anulada).UltimaEmision;
+                Emitir(ventas, anulada);
+                System.Threading.Tasks.Task<Exception> tareaIgual = null;
+                Exception alEmitirDistinta = null;
+                bool igualEspera = false;
+                System.Diagnostics.Stopwatch reloj = new System.Diagnostics.Stopwatch();
+                Reteniendo("INSERT INTO dbo.VentasReferenciasAnuladas (ReferenciaOperacion, OperadorId, OperadorUsuario) SELECT N'" + anulada.ReferenciaOperacion + "', id, usuario FROM dbo.Operadores WHERE usuario = N'jefa';", () =>
+                {
+                    tareaIgual = System.Threading.Tasks.Task.Run(() => ComoAplicacion("dbo.usp_Venta_EmitirReferencia", k => { parametrosIgual(k); k.Parameters["@UltimaEmisionVista"].Value = vista; }, CommandType.StoredProcedure));
+                    for (int i = 0; i < 100 && Sql<int>(Bloqueadas) == 0; i++) System.Threading.Thread.Sleep(50);
+                    reloj.Start();
+                    alEmitirDistinta = ComoAplicacion("dbo.usp_Venta_EmitirReferencia", parametrosDistinta, CommandType.StoredProcedure);
+                    reloj.Stop();
+                    igualEspera = !tareaIgual.IsCompleted;
+                });
+                Comprobar("Con una anulación sin confirmar, la misma venta espera y una distinta se anuncia enseguida", alEmitirDistinta == null && reloj.ElapsedMilliseconds < 3000 && igualEspera && Numero(tareaIgual.Result, 50159) &&
+                    Sql<int>("SELECT CAST(is_read_committed_snapshot_on AS INT) FROM sys.databases WHERE database_id = DB_ID()") == 0,
+                    "distinta: " + Texto(alEmitirDistinta) + " en " + reloj.ElapsedMilliseconds + " ms; igual esperaba=" + igualEspera + ", " + Texto(tareaIgual.Result));
+
+                // Una emisión sin confirmar puede tener un id menor que otra distinta ya confirmada: lo que vio el operador se mide entre las iguales.
+                SolicitudVenta lenta = Pedido(CobroReferencia.GenerarNueva(), "Efectivo", agua, 16), rapida = Pedido(CobroReferencia.GenerarNueva(), "Efectivo", agua, 17), repetida = Pedido(CobroReferencia.GenerarNueva(), "Efectivo", agua, 16);
+                RevisionVenta revision;
+                using (SqlConnection c = new SqlConnection(_cs))
+                {
+                    c.Open();
+                    SqlTransaction tx = c.BeginTransaction();
+                    using (SqlCommand k = new SqlCommand("dbo.usp_Venta_EmitirReferencia", c, tx) { CommandType = CommandType.StoredProcedure }) { ParametrosVenta(deJefa, lenta, false)(k); k.ExecuteNonQuery(); }
+                    Emitir(ventas, rapida);
+                    revision = ventas.RevisarVenta(repetida);
+                    tx.Commit();
+                }
+                Exception trasConfirmar = Error(() => ventas.EmitirReferencia(repetida, revision.UltimaEmision));
+                Comprobar("Una venta igual confirmada después de revisarla se detecta aunque entretanto se anunciara otra distinta", trasConfirmar is VentasException && ((VentasException)trasConfirmar).Numero == VentasException.OtraIgual && emitidas(repetida.ReferenciaOperacion) == 0, Texto(trasConfirmar));
+                foreach (IntentoVenta i in ventas.ListarIntentosSinResolver()) ventas.AnularReferencia(i.ReferenciaOperacion);
+            }
+        }
+
         // Dos emisiones iguales a la vez, la primera aún sin confirmar. Con versiones de fila la segunda no la vería: tiene que esperarla.
         SqlConnection.ClearAllPools();
         Sql<int>("DECLARE @s NVARCHAR(400) = N'ALTER DATABASE ' + QUOTENAME(DB_NAME()) + N' SET READ_COMMITTED_SNAPSHOT ON WITH ROLLBACK IMMEDIATE;'; EXEC (@s);");
@@ -878,6 +947,43 @@ public static class Prueba
             Guid sinGuardar = leer(ocupada);
             Comprobar("El identificador del puesto se conserva entre ejecuciones; dañado o sin poder guardarse, se usa otro", primero != Guid.Empty && primero == segundo && archivos == 1 &&
                 reparado != primero && reparado != Guid.Empty && reparado == trasReparar && sinGuardar != Guid.Empty, primero + " / " + reparado + " / " + sinGuardar);
+        }
+
+        // Varias instancias que arrancan a la vez, sin archivo o con uno dañado, acaban con el mismo identificador.
+        {
+            MethodInfo obtener = typeof(Ventas_conexion).Assembly.GetType("Gym_System.Core.IdentificadorPuesto").GetMethod("Obtener", Todo);
+            string carpeta = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "carrera"), ruta = Path.Combine(carpeta, "puesto.txt");
+            Guid deOtra = Guid.NewGuid();
+            List<string> distintos = new List<string>();
+            foreach (string inicial in new[] { null, "dañado" })
+            {
+                // La otra instancia ya creó el archivo (o está sustituyendo el dañado) y aún no ha terminado de escribirlo.
+                Directory.CreateDirectory(carpeta);
+                if (inicial != null) File.WriteAllText(ruta, inicial);
+                System.Threading.Tasks.Task<Guid> esta;
+                using (FileStream f = new FileStream(ruta, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+                {
+                    esta = System.Threading.Tasks.Task.Run(() => (Guid)obtener.Invoke(null, new object[] { carpeta }));
+                    esta.Wait(200);
+                    byte[] suyo = Encoding.ASCII.GetBytes(deOtra.ToString("D"));
+                    f.SetLength(0); f.Write(suyo, 0, suyo.Length);
+                }
+                if (esta.Result != deOtra || File.ReadAllText(ruta) != deOtra.ToString("D")) distintos.Add("escribiendo otra (" + (inicial ?? "sin archivo") + "): " + esta.Result);
+                Directory.Delete(carpeta, true);
+
+                for (int vuelta = 0; vuelta < 25; vuelta++)
+                {
+                    if (inicial != null) { Directory.CreateDirectory(carpeta); File.WriteAllText(ruta, inicial); }
+                    Guid[] ids = new Guid[6];
+                    System.Threading.Barrier salida = new System.Threading.Barrier(ids.Length);
+                    System.Threading.Thread[] hilos = Enumerable.Range(0, ids.Length).Select(i => new System.Threading.Thread(() => { salida.SignalAndWait(); ids[i] = (Guid)obtener.Invoke(null, new object[] { carpeta }); })).ToArray();
+                    foreach (System.Threading.Thread h in hilos) h.Start();
+                    foreach (System.Threading.Thread h in hilos) h.Join();
+                    if (ids.Distinct().Count() != 1 || File.ReadAllText(ruta) != ids[0].ToString("D")) distintos.Add("a la vez (" + (inicial ?? "sin archivo") + "): " + ids.Distinct().Count());
+                    Directory.Delete(carpeta, true);
+                }
+            }
+            Comprobar("Varias instancias que arrancan a la vez usan el mismo identificador, sin archivo o con uno dañado", distintos.Count == 0, distintos.Count + " fallos; " + distintos.FirstOrDefault());
         }
 
         // La aplicación se cerró con el intento retenido en SQL. Al reabrirla, sin nada en memoria, se repite la misma venta.
@@ -1080,7 +1186,7 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visita hoy', DATEADD(H
     $permisosAnulacion = [int](Get-Escalar $testCs "SELECT COUNT(*) FROM sys.database_permissions WHERE major_id = OBJECT_ID(N'dbo.VentasReferenciasAnuladas') AND grantee_principal_id = DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime') AND (state = 'G' AND permission_name = N'SELECT' OR state = 'D' AND permission_name IN (N'INSERT', N'UPDATE', N'DELETE'));")
     Assert-Check "Sobre la 016 anterior de pruebas, los privilegios se aplican y la 016 añade la anulación con sus permisos" (($sinAnulacion -eq 14) -and ($conAnulacion -eq 16) -and ($permisosAnulacion -eq 4)) "objetos: $sinAnulacion -> $conAnulacion; permisos: $permisosAnulacion"
 
-    Assert-Check "Se ejecutaron todas las comprobaciones" ($passedChecks + $failedChecks -ge 98) "$($passedChecks + $failedChecks)"
+    Assert-Check "Se ejecutaron todas las comprobaciones" ($passedChecks + $failedChecks -ge 103) "$($passedChecks + $failedChecks)"
 } catch {
     Assert-Check "Prueba de ventas" $false $_.Exception.Message
 } finally {

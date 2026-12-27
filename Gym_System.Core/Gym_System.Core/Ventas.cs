@@ -7,6 +7,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Threading;
 
 namespace Gym_System.Core
 {
@@ -175,7 +176,7 @@ namespace Gym_System.Core
     /// <summary>Lo que ya consta en el servidor antes de confirmar una venta (#129).</summary>
     public sealed class RevisionVenta
     {
-        /// <summary>Última venta anunciada al revisar: <see cref="Ventas_conexion.EmitirReferencia"/> rechaza la venta si después apareció otra igual.</summary>
+        /// <summary>Última venta igual anunciada al revisar: <see cref="Ventas_conexion.EmitirReferencia"/> rechaza la venta si después apareció otra igual.</summary>
         public long UltimaEmision { get; set; }
 
         /// <summary>Ver <see cref="Ventas_conexion.ListarIntentosSinResolver"/>.</summary>
@@ -200,29 +201,38 @@ namespace Gym_System.Core
         internal static Guid Obtener(string carpeta)
         {
             string ruta = Path.Combine(carpeta, "puesto.txt");
-            Guid nuevo = Guid.NewGuid(), guardado;
-            try
+            Guid nuevo = Guid.NewGuid();
+            for (int intento = 1; ; intento++)
             {
-                if (File.Exists(ruta) && Guid.TryParse(File.ReadAllText(ruta).Trim(), out guardado) && guardado != Guid.Empty) return guardado;
-
-                // En un archivo aparte y de una vez: otra instancia que arranque a la vez no lo lee a medias.
-                Directory.CreateDirectory(carpeta);
-                string temporal = ruta + "." + nuevo.ToString("N");
-                File.WriteAllText(temporal, nuevo.ToString("D"));
                 try
                 {
-                    if (File.Exists(ruta)) File.Replace(temporal, ruta, null);
-                    else File.Move(temporal, ruta);
-                }
-                finally { File.Delete(temporal); }
-            }
-            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
-            {
-                // Otra instancia lo creó entretanto, o la carpeta no se puede escribir.
-            }
+                    Directory.CreateDirectory(carpeta);
+                    // Se lee y, si está vacío o dañado, se escribe sin soltarlo: de varias instancias que arrancan a la vez, solo escribe la
+                    // primera; las demás esperan y usan el suyo.
+                    using (FileStream archivo = new FileStream(ruta, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+                    {
+                        byte[] contenido = new byte[64];
+                        int leidos = archivo.Read(contenido, 0, contenido.Length);
+                        Guid guardado;
+                        if (Guid.TryParse(Encoding.ASCII.GetString(contenido, 0, leidos).Trim(), out guardado) && guardado != Guid.Empty) return guardado;
 
-            try { return Guid.TryParse(File.ReadAllText(ruta).Trim(), out guardado) ? guardado : nuevo; }
-            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { return nuevo; }
+                        contenido = Encoding.ASCII.GetBytes(nuevo.ToString("D"));
+                        archivo.SetLength(0);
+                        archivo.Write(contenido, 0, contenido.Length);
+                    }
+
+                    return nuevo;
+                }
+                catch (IOException) when (intento < 40)
+                {
+                    // Lo tiene otra instancia. Hasta 1 s, por si algo ajeno lo retiene.
+                    Thread.Sleep(25);
+                }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                {
+                    return nuevo;
+                }
+            }
         }
     }
 
@@ -480,15 +490,21 @@ namespace Gym_System.Core
         public RevisionVenta RevisarVenta(SolicitudVenta solicitud, long? sesionEsperada = null)
         {
             Autorizacion.Exigir(PermisoOperacion.VenderProductos, "Revisar venta", sesionEsperada);
+            if (solicitud == null) throw new ArgumentNullException(nameof(solicitud));
 
             RevisionVenta revision = new RevisionVenta();
             using (SqlConnection conn = Abrir())
-            // Las emisiones se confirman en orden: una sin confirmar tiene un id mayor.
-            using (SqlCommand cmd = new SqlCommand("SELECT ISNULL(MAX(id), 0) FROM dbo.VentasReferenciasEmitidas WITH (READPAST);", conn))
-            using (SqlDataReader r = Ejecutar(cmd, MigracionReferencias))
+            // Solo entre las iguales, que se confirman en orden: una sin confirmar tiene un id mayor. Mismo texto que ContenidoHash en
+            // usp_Venta_EmitirReferencia; si no coincidiera, se rechazaría de más, nunca de menos.
+            using (SqlCommand cmd = new SqlCommand("SELECT ISNULL(MAX(id), 0) FROM dbo.VentasReferenciasEmitidas WITH (READPAST) WHERE ContenidoHash = HASHBYTES('SHA2_256', @Contenido);", conn))
             {
-                r.Read();
-                revision.UltimaEmision = r.GetInt64(0);
+                cmd.Parameters.Add("@Contenido", SqlDbType.NVarChar, 4000).Value = string.Join(",", solicitud.Renglones.OrderBy(r => r.ProductoId)
+                    .Select(r => r.ProductoId.ToString(CultureInfo.InvariantCulture) + ":" + r.Cantidad.ToString(CultureInfo.InvariantCulture)));
+                using (SqlDataReader r = Ejecutar(cmd, MigracionReferencias))
+                {
+                    r.Read();
+                    revision.UltimaEmision = r.GetInt64(0);
+                }
             }
 
             revision.Intentos = ListarIntentosSinResolver(sesionEsperada);

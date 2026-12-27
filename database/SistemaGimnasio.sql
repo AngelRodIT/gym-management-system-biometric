@@ -2913,6 +2913,10 @@ CREATE NONCLUSTERED INDEX IX_VentasReferenciasEmitidas_EmitidaUtc
     ON dbo.VentasReferenciasEmitidas (EmitidaUtc);
 GO
 
+CREATE NONCLUSTERED INDEX IX_VentasReferenciasEmitidas_ContenidoHash
+    ON dbo.VentasReferenciasEmitidas (ContenidoHash);
+GO
+
 -- Ninguna venta se guarda sin haberse emitido antes, venga del procedimiento que venga.
 ALTER TABLE dbo.Ventas ADD CONSTRAINT FK_Ventas_ReferenciaEmitida
     FOREIGN KEY (ReferenciaOperacion) REFERENCES dbo.VentasReferenciasEmitidas (ReferenciaOperacion);
@@ -3305,7 +3309,7 @@ BEGIN
     -- Deja constancia de una venta antes de cobrarla: quién, cuándo, en qué puesto y qué productos. Recepción y administración.
     -- No cobra nada. Si la aplicación se cierra sin saber el resultado, una referencia emitida sin venta ni anulación permite
     -- reconocer el intento al volver a abrirla. Repetirla con el mismo contenido no hace nada más; con otro se rechaza (50153).
-    -- @UltimaEmisionVista: MAX(id) al consultar lo que se mostró al operador (0 sin ninguna). Si después apareció otra venta igual,
+    -- @UltimaEmisionVista: MAX(id) entre las ventas iguales al consultar lo que se mostró al operador (0 sin ninguna). Si después apareció otra venta igual,
     -- registrada o en curso, se rechaza (50159) para que la vea antes de cobrar.
     SET NOCOUNT ON;
     SET XACT_ABORT ON;
@@ -3316,7 +3320,7 @@ BEGIN
     DECLARE @Ref NVARCHAR(64) = LTRIM(RTRIM(@ReferenciaOperacion));
     DECLARE @Medio NVARCHAR(40) = LTRIM(RTRIM(@MedioPago));
     DECLARE @SesionId BIGINT, @OperadorId BIGINT, @Usuario NVARCHAR(50), @Rol NVARCHAR(20), @ClaveHash NVARCHAR(256);
-    DECLARE @EmitidoMedio NVARCHAR(40), @Emitidos XML, @Contenido XML, @ContenidoHash BINARY(32), @Bloqueo INT;
+    DECLARE @EmitidoMedio NVARCHAR(40), @Emitidos XML, @Contenido XML, @ContenidoHash BINARY(32), @Recurso NVARCHAR(255), @Bloqueo INT;
     DECLARE @Pedido TABLE (Renglon INT NOT NULL PRIMARY KEY, ProductoId BIGINT NULL, Cantidad INT NULL, PrecioVisto DECIMAL(10,2) NULL);
 
     IF @Ref IS NULL OR LEN(@Ref) = 0
@@ -3364,20 +3368,22 @@ BEGIN
         IF @Rol IS NULL OR @Rol NOT IN (N'admin', N'recepcion')
             THROW 50157, N'El rol del operador no permite vender productos.', 1;
 
-        -- Una emisión cada vez: los id se confirman en orden y @UltimaEmisionVista separa las que el operador vio de las posteriores.
-        EXEC @Bloqueo = sp_getapplock @Resource = N'VentasReferenciasEmitidas', @LockMode = N'Exclusive', @LockOwner = N'Transaction', @LockTimeout = 10000;
+        -- Las ventas iguales, de una en una: sus id se confirman en orden y @UltimaEmisionVista separa las que el operador vio de las
+        -- posteriores. Solo espera quien vende lo mismo; por eso las lecturas de abajo tampoco tocan filas de otras ventas.
+        SET @Recurso = N'Venta:' + CONVERT(NVARCHAR(64), @ContenidoHash, 2);
+        EXEC @Bloqueo = sp_getapplock @Resource = @Recurso, @LockMode = N'Exclusive', @LockOwner = N'Transaction', @LockTimeout = 10000;
         IF @Bloqueo < 0
-            THROW 50160, N'Otra venta se está preparando y el servidor dejó de esperar. La venta no se envió a cobrar: vuelve a intentarlo.', 1;
+            THROW 50160, N'Otra venta igual se está preparando y el servidor dejó de esperar. La venta no se envió a cobrar: vuelve a intentarlo.', 1;
 
         SELECT @EmitidoMedio = MedioPago, @Emitidos = Renglones
-        FROM dbo.VentasReferenciasEmitidas WITH (UPDLOCK, HOLDLOCK)
+        FROM dbo.VentasReferenciasEmitidas
         WHERE ReferenciaOperacion = @Ref;
 
         IF @EmitidoMedio IS NULL
         BEGIN
-            IF EXISTS (SELECT 1 FROM dbo.VentasReferenciasEmitidas AS e
+            IF EXISTS (SELECT 1 FROM dbo.VentasReferenciasEmitidas AS e WITH (FORCESEEK (IX_VentasReferenciasEmitidas_ContenidoHash (ContenidoHash)))
                        WHERE e.id > @UltimaEmisionVista AND e.ContenidoHash = @ContenidoHash
-                         AND NOT EXISTS (SELECT 1 FROM dbo.VentasReferenciasAnuladas AS a WHERE a.ReferenciaOperacion = e.ReferenciaOperacion))
+                         AND NOT EXISTS (SELECT 1 FROM dbo.VentasReferenciasAnuladas AS a WITH (FORCESEEK) WHERE a.ReferenciaOperacion = e.ReferenciaOperacion))
                 THROW 50159, N'Mientras se confirmaba esta venta se empezó otra igual. No se cobró nada: revísala antes de cobrar.', 1;
 
             INSERT INTO dbo.VentasReferenciasEmitidas (ReferenciaOperacion, EmitidaUtc, OperadorId, OperadorUsuario, PuestoId, Puesto, MedioPago, Renglones, ContenidoHash)
@@ -3393,7 +3399,7 @@ BEGIN
         IF @@TRANCOUNT > 0
             ROLLBACK TRANSACTION;
         IF ERROR_NUMBER() = 1222
-            THROW 50160, N'Otra operación tiene ocupados los datos de la sesión y el servidor dejó de esperar. La venta no se envió a cobrar: vuelve a intentarlo.', 1;
+            THROW 50160, N'Otra operación tiene ocupados los datos de la sesión o una venta igual y el servidor dejó de esperar. La venta no se envió a cobrar: vuelve a intentarlo.', 1;
         THROW;
     END CATCH;
 END
