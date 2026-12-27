@@ -42,6 +42,7 @@ namespace Sistema_Gimnasio
             // Lo habitual es exportar el último trimestre completo.
             cmbAnio.SelectedItem = trimestreAnterior.Year;
             cmbTrimestre.SelectedIndex = (trimestreAnterior.Month - 1) / 3;
+            panelUsuarios.Visibility = Autorizacion.TienePermisoActual(PermisoOperacion.GestionarOperadores) ? Visibility.Visible : Visibility.Collapsed;
             panelAuditoria.Visibility = Autorizacion.TienePermisoActual(PermisoOperacion.VerAuditoria) ? Visibility.Visible : Visibility.Collapsed;
             _cargando = false;
 
@@ -145,6 +146,18 @@ namespace Sistema_Gimnasio
             {
                 btnExportar.IsEnabled = true;
             }
+        }
+
+        private void usuariosButton_Click(object sender, RoutedEventArgs e)
+        {
+            Ejecutar("No se pudieron abrir los usuarios", () =>
+            {
+                Autorizacion.Exigir(PermisoOperacion.GestionarOperadores, "Administrar usuarios y roles");
+                UsuariosWindow ventana = new UsuariosWindow();
+                if (!SesionOperador.EstaAutenticado) return; // El bloqueo ya la cerró (#125).
+                ventana.Owner = Window.GetWindow(this);
+                ventana.ShowDialog();
+            });
         }
 
         private void auditoriaButton_Click(object sender, RoutedEventArgs e)

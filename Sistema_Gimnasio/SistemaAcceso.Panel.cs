@@ -102,17 +102,32 @@ namespace Sistema_Gimnasio
             return DateTime.UtcNow.ToLocalTime();
         }
 
-        /// <summary>Modo "Bloquear · modo acceso": pantalla completa; salir exige la sesión de operador (ver MainWindow).</summary>
-        public SistemaAcceso(bool modoBloqueo)
+        /// <summary>Abre la vista ya bloqueada (pruebas); en la aplicación se bloquea con el botón «Bloquear pantalla».</summary>
+        public SistemaAcceso(bool bloqueada)
             : this()
         {
-            _modoBloqueo = modoBloqueo;
-            if (modoBloqueo)
+            if (bloqueada) ActivarPantallaBloqueada();
+        }
+
+        /// <summary>
+        /// Pantalla completa y sin botones de ventana, con el lector y la decisión en curso intactos. Salir exige la sesión de operador
+        /// (ver MainWindow.BloquearPantallaAcceso).
+        /// </summary>
+        internal void ActivarPantallaBloqueada()
+        {
+            if (_modoBloqueo) return;
+
+            _modoBloqueo = true;
+            // Una ventana ya maximizada conserva el hueco de la barra de tareas si solo se le quita el borde.
+            WindowState = WindowState.Normal;
+            WindowStyle = WindowStyle.None;
+            ResizeMode = ResizeMode.NoResize;
+            WindowState = WindowState.Maximized;
+            btnBloquearPantalla.Visibility = Visibility.Collapsed;
+            btnSalirModoAcceso.Visibility = Visibility.Visible;
+            if (_distribucionCompacta.HasValue)
             {
-                WindowStyle = WindowStyle.None;
-                ResizeMode = ResizeMode.NoResize;
-                WindowState = WindowState.Maximized;
-                btnSalirModoAcceso.Visibility = Visibility.Visible;
+                expPorCobrar.IsExpanded = expEntradasHoy.IsExpanded = !_distribucionCompacta.Value;
             }
         }
 
@@ -1134,13 +1149,22 @@ namespace Sistema_Gimnasio
             ActualizarReloj();
         }
 
-        // Salir del modo acceso: MainWindow cierra la sesión y pide el inicio de sesión del operador (LoginWindow en modo desbloqueo).
+        private void BloquearPantalla_Click(object sender, RoutedEventArgs e)
+        {
+            MainWindow principal = Application.Current != null ? Application.Current.MainWindow as MainWindow : null;
+            if (principal != null)
+            {
+                principal.BloquearPantallaAcceso(this);
+            }
+        }
+
+        // Salir de la pantalla bloqueada: MainWindow cierra la sesión y pide el inicio de sesión del operador (LoginWindow en modo desbloqueo).
         private void SalirModoAcceso_Click(object sender, RoutedEventArgs e)
         {
             MainWindow principal = Application.Current != null ? Application.Current.MainWindow as MainWindow : null;
             if (principal != null)
             {
-                principal.SalirModoAcceso();
+                principal.SalirPantallaBloqueada();
             }
         }
     }

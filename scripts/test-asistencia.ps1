@@ -331,13 +331,10 @@ try {
         ($despachadorAccesoText -match 'Verificador_LecturaNoIdentificada[\s\S]{0,700}_coordinadorSolicitudes\.Iniciar\(e\.Turno,\s*e\.Recibida\)[\s\S]{0,600}DecisionAcceso\.CrearNoIdentificado')
     ) "UCVerifyFingerprint avisa siempre; SistemaAcceso invalida resultados pendientes"
 
-    Assert-Check "UI: la carga histórica se presenta aparte y en neutro (nunca ADMITIR / Permitir el paso)" (
-        ($accesoCsText -match 'btnCargarContingencia_Click[\s\S]*?PresentacionCargaHistorica\.Describir\s*\(') -and
-        (-not ($accesoCsText -match 'OrigenAsistencia\.Contingencia')) -and
-        (-not ([regex]::Match($accesoCsText, 'private void btnCargarContingencia_Click[\s\S]*?private void MostrarResultadoHistorico').Value -match 'MostrarDecision|EjecutarAcceso|_coordinadorSolicitudes')) -and
-        ($accesoXamlText -match 'x:Name="txtResultadoContingencia"') -and
-        ($accesoXamlText -match 'x:Name="cmbContDesambiguacion"')
-    ) "btnCargarContingencia_Click no usa el panel de decisión ni el coordinador de lecturas en vivo"
+    Assert-Check "UI: el sistema de acceso ya no ofrece la hoja de contingencia ni las excepciones de acceso" (
+        ($accesoXamlText -notmatch 'ontingencia|xcepci') -and
+        ($accesoCsText -notmatch 'RegistrarCargaContingencia|ServicioExcepcionesAcceso')
+    ) "Quedan en Core y en la base para conservar el historial"
 
     Assert-Check "Core: zona horaria del gimnasio configurable" (
         ($asistenciaText -match 'ClaveConfigZonaHoraria\s*=\s*"ZonaHorariaGimnasio"') -and
@@ -353,12 +350,6 @@ try {
         ($despachadorAccesoText -match 'Verificador_HuellaVerificada[\s\S]{0,400}long\?\s+solicitud\s*=\s*_coordinadorSolicitudes\.Iniciar\(e\.Turno\);\s*if\s*\(!solicitud\.HasValue\)\s*return;[\s\S]{0,600}dispatcher\.BeginInvoke') -and
         ($accesoCsText -match '_coordinadorSolicitudes\.PublicarSiVigente\s*\(\s*solicitud\s*,\s*\(\)\s*=>\s*PublicarResultado\s*\(')
     ) "Todos los manejadores de captura incrementan atómicamente el número de secuencia antes de encolar en Dispatcher"
-
-    Assert-Check "UI (#39 menor): selector de ocurrencia del fin de caída en horas ambiguas DST" (
-        ($accesoXamlText -match 'x:Name="cmbContDesambiguacionFin"') -and
-        ($accesoCsText -match 'cmbContDesambiguacionFin') -and
-        ($accesoCsText -match 'desambiguacionFin')
-    ) "SistemaAcceso permite elegir también la ocurrencia del fin de la caída durante el atraso del reloj"
 
     $cuerpoVigentes = [regex]::Match($bioCacheText, 'private\s+static\s+string\s+AsegurarHuellasVigentes\(\)[\s\S]*?\n        \}\r?\n').Value
     Assert-Check "UI: fallos de SQL antes de decidir llegan al panel como DatosNoDisponibles" (

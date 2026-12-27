@@ -1,6 +1,6 @@
-# Configuración: limpieza de socios, exportación y auditoría
+# Configuración: limpieza de socios, exportación, usuarios y auditoría
 
-El botón **Configuración**, al pie del menú lateral, solo aparece para administración. Reúne la limpieza de socios vencidos, la exportación por trimestre y el acceso a la auditoría.
+El botón **Configuración**, al pie del menú lateral, solo aparece para administración. Reúne la limpieza de socios vencidos, la exportación por trimestre, los usuarios y la auditoría.
 
 Requiere la migración [013_configuracion_limpieza.sql](../database/migrations/013_configuracion_limpieza.sql), que se aplica después de la 012. Es idempotente y no modifica socios, pagos ni visitas:
 

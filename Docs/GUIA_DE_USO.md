@@ -47,13 +47,11 @@ Pasar el dedo dos veces seguidas no duplica la entrada.
 
 **Si al iniciar sesión aparece «Entrada por revisar»,** la sesión anterior se cerró antes de guardar esa entrada. Sigue lo que indica el aviso; si la persona sigue ahí, registra su entrada otra vez. Pulsa **Aceptar** cuando lo hayas leído; si lo cierras con la X, volverá a salir.
 
-**Excepción de acceso** sirve para dejar constancia de un caso especial, como un permiso de la dirección. Exige un motivo y queda a tu nombre. No renueva la membresía.
+### Bloquear pantalla
 
-### Modo acceso
+Si la computadora queda a la vista de los socios, pulsa **Bloquear pantalla** en el sistema de acceso. Queda solo la recepción, a pantalla completa y sin el menú. Verás desplegados **Por cobrar**, con quien intentó entrar vencido y quien está por vencer, y **Entradas de hoy**. Para volver al menú pulsa **Salir** y escribe tu contraseña.
 
-**Modo acceso** muestra solo la pantalla de recepción, completa. Al abrir **Por cobrar** verás a quien intentó entrar con el plan vencido y a quien está por vencer; en **Entradas de hoy**, los movimientos del día. Para volver al menú pulsa **Salir** y escribe tu contraseña.
-
-![Modo acceso](Images/guia/modo-acceso.png)
+![Pantalla bloqueada](Images/guia/modo-acceso.png)
 
 ## 3. Socios
 
@@ -134,7 +132,7 @@ En **Visitas**, o con **Pase de día** en el control de acceso, escribe el nombr
 | Un botón no aparece | Tu cuenta no tiene ese permiso |
 | La fecha está mal | Deja de cobrar y avisa: los vencimientos saldrían mal |
 
-**Si no hay sistema,** apunta en papel cada entrada: fecha y hora, número de socio, nombre, qué comprobante mostró y tu firma. Guarda la hoja bajo llave, porque tiene datos personales, y entrégala a la administración. Para pasarla al sistema con **Carga de hoja de contingencia**, soporte debe configurar antes la zona horaria del gimnasio.
+**Si no hay sistema,** apunta en papel cada entrada: fecha y hora, número de socio, nombre, qué comprobante mostró y tu firma. Guarda la hoja bajo llave, porque tiene datos personales, y entrégala a la administración. Esas entradas no se pasan al sistema.
 
 ## 7. Administración
 
@@ -155,9 +153,9 @@ Crea un plan con nombre, duración, unidad y precio. Al cambiar un precio, los p
 
 ![Membresías](Images/guia/membresias.png)
 
-### Usuarios
+### Usuarios (en Configuración)
 
-Crea una cuenta por persona. El rol `recepcion` cobra, atiende socios y controla el acceso. El rol `admin` puede hacer todo.
+En **Configuración**, pulsa **Administrar usuarios**. Crea una cuenta por persona. El rol `recepcion` cobra, atiende socios y controla el acceso. El rol `admin` puede hacer todo.
 
 ![Usuarios](Images/guia/usuarios.png)
 
@@ -171,6 +169,7 @@ Crea una cuenta por persona. El rol `recepcion` cobra, atiende socios y controla
 
 - **Limpieza de socios vencidos:** propone borrar a quienes vencieron hace más del plazo elegido. **Revisar lista** muestra a cada uno; quita la marca a quien quieras conservar. Se borran sus datos y su huella; sus pagos se conservan. **No se puede deshacer** desde el programa.
 - **Exportar datos por trimestre:** guarda tres archivos para Excel. Llevan nombres de socios: guárdalos en un lugar seguro.
+- **Usuarios:** cuentas y contraseñas; ver el apartado anterior.
 - **Auditoría:** quién hizo cada operación y cuándo.
 
 ### Rutina recomendada
