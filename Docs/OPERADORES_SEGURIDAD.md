@@ -13,6 +13,7 @@ Las restricciones se aplican directamente en `Gym_System.Core` mediante `Autoriz
 | Consultar planes activos para cobro | `VerPlanesActivos` | Sí | Sí |
 | Cobrar plan de membresía (`RegistrarPago`, `RegistrarPagoHistorial`, `PrepararResumenCobro` y consulta/reimpresión de comprobantes internos) | `CobrarPlan` | Sí | Sí |
 | Cobrar visita / ver visitas | `CobrarVisita`, `VerVisitas` | Sí | Sí |
+| Cobrar un plan o una visita con una fecha distinta a la de hoy; terminar un cobro pendiente con su fecha original no lo necesita ([COMPROBANTES.md](COMPROBANTES.md)) | `CobrarFechaDistinta` | No | Sí |
 | Consultar, dar de alta y editar socios; registrar, reemplazar o quitar la huella de un socio existente (`HuellaMiembro_conexion.Guardar` y `Quitar`; ver [DATOS_BIOMETRICOS.md](DATOS_BIOMETRICOS.md)) | `VerSocios`, `AltaSocio`, `EditarSocio` | Sí | Sí |
 | Operar acceso y registrar excepciones con motivo | `OperarAcceso`, `RegistrarExcepcionAcceso` | Sí | Sí |
 | Eliminar socios (`EliminarUsuario`); se rechaza si hay un cobro sin resolver o registros sin nombre guardado ([CONFIGURACION.md](CONFIGURACION.md)) | `EliminarSocio` | No | Sí |

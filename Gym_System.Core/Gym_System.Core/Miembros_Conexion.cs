@@ -1385,7 +1385,7 @@ namespace Gym_System.Core
         /// <summary>Periodos cobrados en el pago (migración 014); 1 en los pagos anteriores.</summary>
         public int Periodos { get; set; } = PeriodosCobro.PorDefecto;
 
-        /// <summary>Cuándo se cobró de verdad. Solo lo informa ConsultarCobrosPrevios; Fecha es la que eligió el operador.</summary>
+        /// <summary>Cuándo se cobró de verdad. Solo lo informa ConsultarCobrosPrevios; Fecha es la del cobro, que un administrador puede cambiar.</summary>
         public DateTime? RegistradoUtc { get; set; }
 
         public bool VinculacionDesconocida
@@ -2765,6 +2765,17 @@ namespace Gym_System.Core
             }
         }
 
+        /// <summary>Día actual del gimnasio según el servidor: la fecha con la que cobra quien no puede elegir otra (#78).</summary>
+        public DateTime ObtenerFechaDelDia()
+        {
+            Autorizacion.Exigir(PermisoOperacion.CobrarPlan, "Consultar la fecha del día para cobrar", SesionEsperada);
+            using (SqlConnection conn = new SqlConnection(connectionString))
+            {
+                conn.Open();
+                return FechaCobro.LeerHoy(conn, null);
+            }
+        }
+
         /// <summary>
         /// Prepara el resumen previo al cobro consultando socio y plan activo en SQL Server y
         /// calculando la nueva vigencia con la misma lógica del servidor (VigenciaCalculador).
@@ -2964,11 +2975,16 @@ namespace Gym_System.Core
 
         private ResultadoRegistroPago RegistrarPagoIdempotenteInterno(SolicitudCobro solicitud, OperadorAutenticado operador, long generacionSesion, ICollection<long> cobrosReconocidos)
         {
+            // Se decide antes de emitir para no dejar una referencia sin cobro, pero se rechaza dentro de la transacción: si la referencia
+            // ya está pagada, se devuelve su pago aunque sea de otro día (#78).
+            FechaCobroNoPermitidaException fechaRechazada = FechaCobro.EvaluarReferencia(
+                connectionString, operador, solicitud.IdMiembro, solicitud.ReferenciaOperacion, solicitud.FechaPago);
+
             // Vincular la referencia al socio fuera de la transacción de pago (migración 007) para
             // que sobreviva a cualquier reversión/timeout e impida anulaciones cruzadas por otro socio.
             // La emisión valida la sesión en su propia transacción antes de insertar (#47).
             // Si la ventana ya la emitió con esta misma instancia, no se repite la transacción (#75).
-            if (!YaEmitidaPorEstaInstancia(solicitud.IdMiembro, solicitud.ReferenciaOperacion))
+            if (fechaRechazada == null && !YaEmitidaPorEstaInstancia(solicitud.IdMiembro, solicitud.ReferenciaOperacion))
             {
                 AsegurarReferenciaEmitidaInterno(solicitud.IdMiembro, solicitud.ReferenciaOperacion, operador, generacionSesion, exigirSocioExistente: false);
             }
@@ -3046,6 +3062,12 @@ namespace Gym_System.Core
                         {
                             transaccion.Rollback();
                             return ResultadoRegistroPago.CrearRechazado("No se encontró el socio indicado.");
+                        }
+
+                        if (fechaRechazada != null)
+                        {
+                            transaccion.Rollback();
+                            throw FechaCobro.Denegar(fechaRechazada, "Cobrar plan de membresía", operador);
                         }
 
                         // Con el socio bloqueado ya no puede entrar otro cobro suyo: es la comprobación definitiva. Va después del
@@ -3433,6 +3455,7 @@ namespace Gym_System.Core
                             Periodos = periodos
                         };
 
+                        FechaCobro.Olvidar(solicitud.ReferenciaOperacion);
                         NotificadorCambioMiembro.Notificar();
                         return ResultadoRegistroPago.CrearNuevo(pagoRegistrado, nuevaFechaInicio, nuevaFechaFin);
                     }
@@ -3530,8 +3553,9 @@ namespace Gym_System.Core
         /// Registra en el servidor (dbo.ReferenciasCobroEmitidas, migración 007) la titularidad de una
         /// referencia de cobro antes del primer intento, de modo que ningún otro socio pueda anularla ni
         /// apropiarse de ella si el intento se revierte o queda con resultado incierto.
+        /// Con <paramref name="fechaPago"/> comprueba antes que el operador pueda cobrar con esa fecha (#78): si no, no emite nada.
         /// </summary>
-        public string RegistrarReferenciaPendiente(long idMiembro, string referenciaOperacion)
+        public string RegistrarReferenciaPendiente(long idMiembro, string referenciaOperacion, DateTime? fechaPago = null)
         {
             OperadorAutenticado operador = Autorizacion.Exigir(
                 PermisoOperacion.CobrarPlan,
@@ -3552,6 +3576,14 @@ namespace Gym_System.Core
             if (operador == null || operador.Id <= 0 || string.IsNullOrWhiteSpace(operador.Usuario))
             {
                 throw new InvalidOperationException("El registro de referencia requiere un operador autenticado válido.");
+            }
+
+            FechaCobroNoPermitidaException fechaRechazada = fechaPago.HasValue
+                ? FechaCobro.EvaluarReferencia(connectionString, operador, idMiembro, referencia, fechaPago.Value)
+                : null;
+            if (fechaRechazada != null)
+            {
+                throw FechaCobro.Denegar(fechaRechazada, "Registrar referencia pendiente de cobro", operador);
             }
 
             AsegurarReferenciaEmitidaInterno(idMiembro, referencia, operador, generacionSesion, exigirSocioExistente: true);
@@ -5115,11 +5147,16 @@ namespace Gym_System.Core
                 monto,
                 medioPago);
 
+            // Se decide antes de emitir para no dejar una referencia sin cobro, pero se rechaza dentro de la transacción: si la referencia
+            // ya está pagada, se devuelve su pago aunque sea de otro día (#78).
+            FechaCobroNoPermitidaException fechaRechazada = FechaCobro.EvaluarReferencia(
+                connectionString, operador, solicitud.IdMiembro, solicitud.ReferenciaOperacion, solicitud.FechaPago);
+
             // Vincular la referencia al socio fuera de la transacción de pago (migración 007) para
             // que sobreviva a cualquier reversión/timeout e impida anulaciones cruzadas por otro socio.
             // La emisión valida la sesión en su propia transacción antes de insertar (#47).
             // Si la ventana ya la emitió con esta misma instancia, no se repite la transacción (#75).
-            if (!YaEmitidaPorEstaInstancia(solicitud.IdMiembro, solicitud.ReferenciaOperacion))
+            if (fechaRechazada == null && !YaEmitidaPorEstaInstancia(solicitud.IdMiembro, solicitud.ReferenciaOperacion))
             {
                 AsegurarReferenciaEmitidaInterno(solicitud.IdMiembro, solicitud.ReferenciaOperacion, operador, generacionSesion, exigirSocioExistente: false);
             }
@@ -5185,6 +5222,12 @@ namespace Gym_System.Core
                             transaccion.Rollback();
                             UltimoResultadoPago = ResultadoRegistroPago.CrearRechazado("No se encontró el socio indicado.");
                             return false;
+                        }
+
+                        if (fechaRechazada != null)
+                        {
+                            transaccion.Rollback();
+                            throw FechaCobro.Denegar(fechaRechazada, "Registrar historial de cobro de plan", operador);
                         }
 
                         string medioPagoFinal = null;

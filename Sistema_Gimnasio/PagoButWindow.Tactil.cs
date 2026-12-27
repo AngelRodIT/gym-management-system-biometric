@@ -4,6 +4,7 @@ using System.Data;
 using System.Globalization;
 using System.Linq;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Media;
 using Gym_System.Core;
@@ -83,6 +84,11 @@ namespace Sistema_Gimnasio
 
             vistaClasica.Visibility = Visibility.Collapsed;
             panelTactil.Visibility = Visibility.Visible;
+
+            if (!_puedeCambiarFecha)
+            {
+                AutomationProperties.SetHelpText(txtTactilResFecha, FechaCobro.AvisoSoloAdministrador);
+            }
 
             CargarDatosSocioTactil();
 

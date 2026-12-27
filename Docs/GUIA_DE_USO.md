@@ -92,6 +92,8 @@ Los filtros **Vencen pronto**, **Inactivos** y **Sin huella** ayudan a dar segui
 ![Resumen antes de confirmar](Images/guia/cobro-resumen.png)
 
 - Si el plan sigue vigente, los días se suman al final: no pierde nada por pagar antes. Si ya venció, cuenta desde la fecha de pago.
+- El cobro lleva la fecha de hoy. Solo un administrador puede cambiarla.
+- Si recepción deja un cobro abierto y pasa la medianoche, al confirmar no se cobra: el sistema pone la fecha nueva y pide revisar el resumen y confirmar otra vez.
 - **Un cobro confirmado no se puede borrar ni corregir** desde la aplicación. Revisa el resumen con calma. Si te equivocas, avisa a la administración.
 - En el control de acceso, el cobro usa botones grandes. En efectivo, escribe lo recibido y te dice el cambio.
 
@@ -117,7 +119,7 @@ Antes de cobrar, el sistema avisa si ese socio tiene un cobro de las últimas 12
 
 ## 5. Visitas y pases de día
 
-En **Visitas**, o con **Pase de día** en el control de acceso, escribe el nombre, elige el precio y pulsa **Registrar pago**. Vale para ese día y no crea un socio. Tampoco se puede borrar.
+En **Visitas**, o con **Pase de día** en el control de acceso, escribe el nombre, elige el precio y pulsa **Registrar pago**. Vale para ese día y no crea un socio. Tampoco se puede borrar. Como en las membresías, solo un administrador puede cambiar la fecha.
 
 ![Visitas](Images/guia/visitas.png)
 

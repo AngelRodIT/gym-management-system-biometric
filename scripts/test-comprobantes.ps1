@@ -359,7 +359,7 @@ try {
         ($pagoButCsText -match 'btnVerificarCobro_Click[\s\S]{0,200}try[\s\S]{0,200}EjecutarVerificacionCobroAsync[\s\S]{0,200}catch\s*\(\s*Exception\s+ex\s*\)[\s\S]{0,120}ManejarErrorInesperadoAsync') -and
         ($pagoButCsText -match 'btnAnularPendiente_Click[\s\S]{0,200}try[\s\S]{0,200}EjecutarAnulacionPendienteAsync[\s\S]{0,200}catch\s*\(\s*Exception\s+ex\s*\)[\s\S]{0,120}ManejarErrorInesperadoAsync') -and
         ($pagoButCsText -match 'regPagoButton_Click[\s\S]{0,200}try[\s\S]{0,200}EjecutarConfirmacionCobroAsync[\s\S]{0,200}catch\s*\(\s*Exception\s+ex\s*\)[\s\S]{0,120}ManejarErrorInesperadoAsync') -and
-        ($pagoButCsText -match 'conexion\.RegistrarReferenciaPendiente\s*\(\s*_idMiembro\s*,\s*referenciaOperacion\s*\)')
+        ($pagoButCsText -match 'conexion\.RegistrarReferenciaPendiente\s*\(\s*_idMiembro\s*,\s*referenciaOperacion\s*,\s*fechaPago\s*\)')
     ) "Ningún manejador async void deja escapar excepciones y la referencia se vincula al socio antes de cobrar"
 
     Assert-Check "PagoButWindow usa ObtenerOReutilizarReferenciaUnicaPorSocio (la función probada) y ofrece anulación en servidor" (
@@ -1491,7 +1491,7 @@ namespace Gym_System.Tests
                     {
                         using (SesionOperador.UsarContextoTemporal(operador(tokenRevocable), relojUtc))
                         {
-                            ResumenCobro resumen = miembros.PrepararResumenCobro(idSocio, idPlan, new DateTime(2026, 8, 10, 9, 0, 0));
+                            ResumenCobro resumen = miembros.PrepararResumenCobro(idSocio, idPlan, DateTime.Today);
                             string referencia = CobroReferencia.GenerarNueva();
                             miembros.RegistrarReferenciaPendiente(idSocio, referencia);
                             EjecutarEscalarObj(conn, "EXEC dbo.usp_SesionOperador_Cerrar @TokenSesion = @T;", new SqlParameter("@T", SqlDbType.VarBinary, 32) { Value = tokenRevocable });
@@ -1505,10 +1505,10 @@ namespace Gym_System.Tests
                     {
                         using (SesionOperador.UsarContextoTemporal(operador(tokenVigente), relojUtc))
                         {
-                            ResumenCobro resumen = miembros.PrepararResumenCobro(idSocio, idPlan, new DateTime(2026, 8, 10, 9, 5, 0));
+                            ResumenCobro resumen = miembros.PrepararResumenCobro(idSocio, idPlan, DateTime.Today);
                             string referencia = CobroReferencia.GenerarNueva();
                             miembros.RegistrarReferenciaPendiente(idSocio, referencia);
-                            Visitas_agregar visita = new Visitas_agregar { Nombre = "Visita Limpia", Fecha = new DateTime(2026, 8, 10, 9, 0, 0), Precio = 50m };
+                            Visitas_agregar visita = new Visitas_agregar { Nombre = "Visita Limpia", Fecha = DateTime.Today, Precio = 50m };
                             Visitas_conexion visitas = new Visitas_conexion(runtimeConnectionString);
                             EjecutarEscalarObj(conn, "EXEC sp_rename N'dbo.usp_SesionOperador_VerificarVigente', N'usp_SesionOperador_VerificarVigente_oculto';");
                             try
@@ -1563,7 +1563,7 @@ namespace Gym_System.Tests
                     {
                         const string sqlFilas = "SELECT (SELECT COUNT_BIG(*) FROM dbo.ReferenciasCobroEmitidas) + (SELECT COUNT_BIG(*) FROM dbo.ReferenciasCobroAnuladas) + (SELECT COUNT_BIG(*) FROM dbo.Pagos) + (SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones);";
                         Miembro_Conexion miembros = new Miembro_Conexion(runtimeConnectionString);
-                        ResumenCobro resumen = miembros.PrepararResumenCobro(idSocio, 1, new DateTime(2026, 8, 10, 9, 0, 0));
+                        ResumenCobro resumen = miembros.PrepararResumenCobro(idSocio, 1, DateTime.Today);
                         using (SqlConnection conn = new SqlConnection(adminConnectionString))
                         {
                             conn.Open();
@@ -1627,7 +1627,7 @@ namespace Gym_System.Tests
                             long idSocio = EjecutarEscalarLong(conn, "INSERT INTO dbo.Miembros (nombre, estado, fechaRegistro) OUTPUT INSERTED.id VALUES (N'Socio Sin 014', N'Sin Membresía', '2026-01-12');");
                             long idPlan = EjecutarEscalarLong(conn, "SELECT id FROM dbo.Membresias WHERE nombre = N'Plan Mensual Comp';");
                             Miembro_Conexion miembros = new Miembro_Conexion(runtimeConnectionString);
-                            DateTime fecha = new DateTime(2026, 8, 9, 9, 0, 0);
+                            DateTime fecha = DateTime.Today;
 
                             foreach (Action varios in new Action[]
                             {
@@ -1687,11 +1687,14 @@ namespace Gym_System.Tests
             SesionOperador.ConfigurarRelojUtc(() => relojUtc);
             MedioPagoCatalogo.RestablecerPorDefecto();
 
+            // Recepción solo cobra con la fecha de hoy (#78): los casos con fechas fijas cobran con el rol de administración y los que cobran
+            // hoy, desde la ventana de varios periodos en adelante, con el de recepción.
+            string rolCaja = RolOperador.Admin;
             Autorizacion.ConfigurarValidadorOperador(id =>
             {
                 if (id == recepcionOperadorId || id == rcsiOperadorId)
                 {
-                    return new OperadorResumen(id, "recep.sql.comp", "Recepcion SQL Comprobantes", RolOperador.Recepcion, true, false, relojUtc);
+                    return new OperadorResumen(id, "recep.sql.comp", "Recepcion SQL Comprobantes", rolCaja, true, false, relojUtc);
                 }
                 return new OperadorResumen(id, "admin.sql.comp", "Admin SQL Comprobantes", RolOperador.Admin, true, false, relojUtc);
             });
@@ -1707,10 +1710,12 @@ namespace Gym_System.Tests
                 adminOperadorId, "admin.sql.comp", "Admin SQL Comprobantes", RolOperador.Admin, relojUtc, false, tokenAdmin);
             OperadorAutenticado opRecep = new OperadorAutenticado(
                 recepcionOperadorId, "recep.sql.comp", "Recepcion SQL Comprobantes", RolOperador.Recepcion, relojUtc, false, tokenRecepcion);
+            OperadorAutenticado opFechaFija = new OperadorAutenticado(
+                recepcionOperadorId, "recep.sql.comp", "Recepcion SQL Comprobantes", RolOperador.Admin, relojUtc, false, tokenRecepcion);
             OperadorAutenticado opRcsi = new OperadorAutenticado(
-                rcsiOperadorId, "recep.sql.comp", "Recepcion SQL Comprobantes", RolOperador.Recepcion, relojUtc, false, tokenRcsi);
+                rcsiOperadorId, "recep.sql.comp", "Recepcion SQL Comprobantes", RolOperador.Admin, relojUtc, false, tokenRcsi);
 
-            using (SesionOperador.UsarContextoTemporal(opRecep, relojUtc))
+            using (SesionOperador.UsarContextoTemporal(opFechaFija, relojUtc))
             {
                 try
                 {
@@ -3837,6 +3842,9 @@ namespace Gym_System.Tests
                             throw new Exception("Resultados: " + obtenido);
                     });
 
+                    rolCaja = RolOperador.Recepcion;
+                    SesionOperador.UsarContextoTemporal(opRecep, relojUtc); // la sesión anterior la restaura el using de fuera
+
                     Ejecutar(resultados, "SQL (#60): PagoButWindow cobra 3 periodos en las dos vistas, abre con 1 y conserva los periodos de un cobro pendiente al reabrir", () =>
                     {
                         EjecutarEnStaConDispatcher((registrarErrorNoControlado) =>
@@ -4527,6 +4535,214 @@ namespace Gym_System.Tests
                         Ejecutar(resultados, "SQL (#120): el mismo operador vuelve a entrar antes de " + (tras == 2 ? "emitir" : "RegistrarPago") + ": no se confirma y lo resuelve en la misma ventana con un solo cargo", () => probarRelevoCon("cobrar", tras, porVerificar, 0, 0, opRecep, 1));
                     Ejecutar(resultados, "SQL (#120): el mismo operador vuelve a entrar al reintentar una pendiente ya cobrada: al verificarla ve su comprobante, sin otro cargo", () => probarRelevoCon("reintentar", 1, porVerificar, 1, 0, opRecep, 1));
                     Ejecutar(resultados, "SQL (#120): relevo al abrir el cobro: la comprobación no se hace en la sesión de quien entró", () => probarRelevo("abrir", 0, EstadoInterfazCobro.Seleccion, 0, 0));
+
+                    // ---- #78: recepción cobra siempre con la fecha del día; solo administración puede usar otra ----
+                    // Mover la zona del gimnasio de UTC-12 a UTC+14 cambia de día en el servidor a cualquier hora: es la medianoche, sin esperarla.
+                    Action<string> fijarZona = zona =>
+                    {
+                        using (SqlConnection conn = new SqlConnection(adminConnectionString))
+                        {
+                            conn.Open();
+                            EjecutarEscalarObj(conn, "DELETE FROM dbo.ConfiguracionGimnasio WHERE Clave = N'ZonaHorariaGimnasio'; IF @Z <> N'' INSERT INTO dbo.ConfiguracionGimnasio (Clave, Valor) VALUES (N'ZonaHorariaGimnasio', @Z);",
+                                new SqlParameter("@Z", zona));
+                        }
+                    };
+                    string zonaPrevia;
+                    using (SqlConnection conn = new SqlConnection(adminConnectionString))
+                    {
+                        conn.Open();
+                        zonaPrevia = EjecutarEscalarObj(conn, "SELECT Valor FROM dbo.ConfiguracionGimnasio WHERE Clave = N'ZonaHorariaGimnasio';") as string ?? string.Empty;
+                    }
+                    const string zonaAntes = "Dateline Standard Time", zonaDespues = "Line Islands Standard Time";
+                    Func<long, long> escrito = socio => contar("Pagos", "IdMiembro = " + socio) + contar("ReferenciasCobroEmitidas", "IdMiembro = " + socio) +
+                        contar("Miembros", "id = " + socio + " AND fechaFin IS NOT NULL");
+                    Func<Miembro_Conexion, long, DateTime, string, bool> cobrarPlan = (conexion, socio, fecha, referencia) =>
+                    {
+                        ResumenCobro r = conexion.PrepararResumenCobro(socio, idPlanMes60, fecha);
+                        return conexion.RegistrarPago(socio, idPlanMes60, fecha, r.Monto, referencia, "Efectivo", r.CrearInstantaneaPlan(), Reconocidos(conexion, socio));
+                    };
+
+                    Ejecutar(resultados, "SQL (#78): recepción no cobra planes ni visitas con otra fecha llamando directamente a Core; con la de hoy sí, y administración con cualquiera", () =>
+                    {
+                        long socio = crearSocio("Socio Fecha 78");
+                        Visitas_conexion visitas = new Visitas_conexion(runtimeConnectionString);
+                        DateTime hoy = miembrosRuntime.ObtenerFechaDelDia();
+                        string denegados = "operacion = N'PERMISO_DENEGADO' AND operadorId = " + recepcionOperadorId + " AND detalle LIKE N'Permiso=CobrarFechaDistinta;%'";
+                        long auditadosAntes = contar("AuditoriaOperaciones", denegados);
+                        Auditoria.ConfigurarRepositorio(new Auditoria_conexion(runtimeConnectionString));
+                        foreach (DateTime fecha in new[] { hoy.AddDays(-1), hoy.AddDays(1).AddHours(9), hoy.AddYears(-1) })
+                        {
+                            Action[] vias =
+                            {
+                                () => cobrarPlan(miembrosRuntime, socio, fecha, CobroReferencia.GenerarNueva()),
+                                () => miembrosRuntime.RegistrarPagoIdempotente(SolicitudCobro.CrearConfirmada(miembrosRuntime.PrepararResumenCobro(socio, idPlanMes60, fecha), "Efectivo", CobroReferencia.GenerarNueva())),
+                                () => miembrosRuntime.RegistrarPagoHistorial(idPlanMes60, fecha, 349.50m, socio, CobroReferencia.GenerarNueva(), "Efectivo"),
+                                () => miembrosRuntime.RegistrarReferenciaPendiente(socio, CobroReferencia.GenerarNueva(), fecha),
+                                () => visitas.InsertarVisita(new Visitas_agregar { Nombre = "Visita Fecha 78", Fecha = fecha, Precio = 50m })
+                            };
+                            foreach (Action via in vias)
+                            {
+                                FechaCobroNoPermitidaException rechazo = null;
+                                try { via(); }
+                                catch (FechaCobroNoPermitidaException ex) { rechazo = ex; }
+                                if (rechazo == null || rechazo.FechaSolicitada != fecha.Date || rechazo.FechaDelDia != hoy || !rechazo.Message.Contains("Solo un administrador"))
+                                    throw new Exception("Vía " + Array.IndexOf(vias, via) + " con " + fecha.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + ": " + (rechazo == null ? "sin rechazo" : rechazo.Message));
+                            }
+                        }
+                        Auditoria.RestablecerRepositorioPorDefecto();
+                        if (escrito(socio) != 0 || contar("Visitas", "nombre = N'Visita Fecha 78'") != 0)
+                            throw new Exception("Un cobro rechazado dejó un pago, una visita, una referencia o vigencia.");
+                        if (contar("AuditoriaOperaciones", denegados) != auditadosAntes + 15)
+                            throw new Exception("Los 15 rechazos no quedaron auditados.");
+
+                        if (!cobrarPlan(miembrosRuntime, socio, hoy, CobroReferencia.GenerarNueva()))
+                            throw new Exception("Recepción no pudo cobrar con la fecha de hoy.");
+                        visitas.InsertarVisita(new Visitas_agregar { Nombre = "Visita Fecha 78", Fecha = hoy, Precio = 50m });
+                        using (SesionOperador.UsarContextoTemporal(opAdmin, relojUtc))
+                        {
+                            if (!cobrarPlan(miembrosRuntime, socio, hoy.AddDays(-3), CobroReferencia.GenerarNueva()))
+                                throw new Exception("Administración no pudo cobrar con otra fecha.");
+                            visitas.InsertarVisita(new Visitas_agregar { Nombre = "Visita Fecha 78", Fecha = hoy.AddDays(-3), Precio = 50m });
+                        }
+                        string deHaceTresDias = "Fecha = '" + hoy.AddDays(-3).ToString("yyyyMMdd", CultureInfo.InvariantCulture) + "'";
+                        if (contar("Pagos", "IdMiembro = " + socio) != 2 || contar("Pagos", deHaceTresDias + " AND IdMiembro = " + socio) != 1 || contar("Visitas", deHaceTresDias + " AND nombre = N'Visita Fecha 78'") != 1)
+                            throw new Exception("Los cobros permitidos no guardaron su fecha.");
+                    });
+
+                    Ejecutar(resultados, "SQL (#78): pasada la medianoche del gimnasio, reintentar una referencia ya aceptada conserva su fecha, también la que eligió un administrador, y no sirve para otra", () =>
+                    {
+                        try
+                        {
+                            fijarZona(zonaAntes);
+                            DateTime ayer = miembrosRuntime.ObtenerFechaDelDia();
+                            long socio = crearSocio("Socio Medianoche 78"), socioAdmin = crearSocio("Socio Admin 78");
+                            string referencia = CobroReferencia.GenerarNueva(), deAdmin = CobroReferencia.GenerarNueva();
+                            miembrosRuntime.RegistrarReferenciaPendiente(socio, referencia, ayer);
+                            DateTime elegida = ayer.AddDays(-10);
+                            using (SesionOperador.UsarContextoTemporal(opAdmin, relojUtc))
+                                miembrosRuntime.RegistrarReferenciaPendiente(socioAdmin, deAdmin, elegida);
+
+                            fijarZona(zonaDespues);
+                            DateTime hoy = miembrosRuntime.ObtenerFechaDelDia();
+                            if (hoy <= ayer || Math.Abs((DateTime.UtcNow.AddHours(14) - hoy).TotalHours - 12) > 12.1)
+                                throw new Exception("El día no salió de la zona del gimnasio en el servidor (" + ayer + " -> " + hoy + ").");
+
+                            Miembro_Conexion otra = new Miembro_Conexion(runtimeConnectionString);
+                            AssertLanza<FechaCobroNoPermitidaException>(() => cobrarPlan(otra, socio, ayer.AddDays(-1), referencia));
+                            AssertLanza<FechaCobroNoPermitidaException>(() => cobrarPlan(otra, socioAdmin, elegida.AddDays(1), deAdmin));
+                            AssertLanza<FechaCobroNoPermitidaException>(() => cobrarPlan(otra, socio, ayer, CobroReferencia.GenerarNueva()));
+                            if (contar("Pagos", "IdMiembro IN (" + socio + "," + socioAdmin + ")") != 0)
+                                throw new Exception("Se cobró con una fecha que no era la de la referencia.");
+
+                            ResumenCobro r = otra.PrepararResumenCobro(socio, idPlanMes60, ayer);
+                            if (!cobrarPlan(otra, socio, ayer, referencia) || !cobrarPlan(otra, socioAdmin, elegida, deAdmin))
+                                throw new Exception("Recepción no pudo terminar el cobro pendiente con su fecha original.");
+                            if (contar("Pagos", "ReferenciaOperacion = N'" + referencia + "' AND Fecha = '" + ayer.ToString("yyyyMMdd", CultureInfo.InvariantCulture) + "'") != 1 ||
+                                contar("Pagos", "ReferenciaOperacion = N'" + deAdmin + "' AND Fecha = '" + elegida.ToString("yyyyMMdd", CultureInfo.InvariantCulture) + "'") != 1)
+                                throw new Exception("El cobro pendiente cambió de fecha.");
+
+                            // Ya pagada: repetirla devuelve su pago aunque la fecha no sea la de hoy.
+                            if (!otra.RegistrarPago(socio, idPlanMes60, ayer, r.Monto, referencia, "Efectivo", r.CrearInstantaneaPlan()) || !otra.UltimoResultadoPago.FueReintentoIdempotente)
+                                throw new Exception("No se recuperó el pago ya registrado de ayer.");
+                        }
+                        finally
+                        {
+                            fijarZona(zonaPrevia);
+                        }
+                    });
+
+                    Ejecutar(resultados, "SQL (#78): PagoButWindow, en sus dos vistas, muestra la fecha a recepción sin dejar cambiarla, pide reconfirmar tras la medianoche y termina un pendiente de ayer", () =>
+                    {
+                        EjecutarEnStaConDispatcher((registrarErrorNoControlado) =>
+                        {
+                            try
+                            {
+                                foreach (bool tactil in new[] { false, true })
+                                {
+                                    fijarZona(zonaAntes);
+                                    DateTime ayer = miembrosRuntime.ObtenerFechaDelDia();
+                                    long socio = crearSocio("Socio Ventana 78");
+                                    ControlReintentoCobro ctrl = new ControlReintentoCobro(new RegistroReferenciasCobroPendientes());
+                                    string mensaje = null;
+                                    Func<PagoButWindow> abrir = () => new PagoButWindow(
+                                        socio,
+                                        ctrl,
+                                        () => new Miembro_Conexion(runtimeConnectionString),
+                                        () => new Membresias_conexion(runtimeConnectionString),
+                                        (msg, title, btn, img) => { mensaje = msg; return MessageBoxResult.OK; },
+                                        modoTactil: tactil);
+                                    PagoButWindow win = abrir();
+                                    Action<bool, string> exigir = (correcto, detalle) =>
+                                    {
+                                        if (!correcto)
+                                            throw new Exception("tactil=" + tactil + ": " + detalle + " (Estado=" + win.Coordinador.EstadoActual + ", fecha=" + win.datePickerPago.SelectedDate + ", " + win.Coordinador.MensajeEstado + ", " + mensaje + ").");
+                                    };
+                                    Func<string> fechaResumen = () => (tactil ? win.txtTactilResFecha : win.txtResumenFecha).Text;
+                                    Func<DateTime, string> corta = fecha => fecha.ToString("dd/MM/yyyy", CultureInfo.CurrentCulture);
+                                    exigir(!win.datePickerPago.IsEnabled && win.datePickerPago.SelectedDate == ayer, "recepción puede cambiar la fecha o no ve la del servidor");
+                                    exigir(System.Windows.Automation.AutomationProperties.GetName(win.datePickerPago) == "Fecha de pago. " + FechaCobro.AvisoSoloAdministrador &&
+                                        ToolTipService.GetShowOnDisabled(win.datePickerPago) &&
+                                        (!tactil || System.Windows.Automation.AutomationProperties.GetHelpText(win.txtTactilResFecha) == FechaCobro.AvisoSoloAdministrador), "falta el motivo para lectores de pantalla");
+                                    llegarAlResumen(win);
+                                    exigir(fechaResumen() == corta(ayer), "el resumen no lleva la fecha del servidor: " + fechaResumen());
+
+                                    // 23:58 -> 00:01 con el resumen a la vista.
+                                    fijarZona(zonaDespues);
+                                    DateTime hoy = miembrosRuntime.ObtenerFechaDelDia();
+                                    confirmar(win, tactil);
+                                    exigir(win.Coordinador.EstadoActual == EstadoInterfazCobro.Seleccion && escrito(socio) == 0 && mensaje != null && mensaje.Contains(corta(hoy)) &&
+                                        win.datePickerPago.SelectedDate == hoy && !win.datePickerPago.IsEnabled && Equals(win.cmbMedioPago.SelectedItem, "Tarjeta") && win.cmbMembresias.SelectedItem != null,
+                                        "no pidió reconfirmar con la fecha nueva o dejó algo escrito");
+                                    pulsar(win.btnRevisarResumen);
+                                    exigir(fechaResumen() == corta(hoy), "el resumen nuevo no lleva la fecha nueva: " + fechaResumen());
+                                    confirmar(win, tactil);
+                                    exigir(win.CobroConfirmado && win.Coordinador.ComprobanteConfirmado.Fecha == hoy, "no se cobró con la fecha nueva");
+
+                                    // Abierta desde ayer sin resumen: al revisarlo ya sale la fecha de hoy.
+                                    fijarZona(zonaAntes);
+                                    socio = crearSocio("Socio Abierta 78");
+                                    win = abrir();
+                                    fijarZona(zonaDespues);
+                                    llegarAlResumen(win);
+                                    exigir(fechaResumen() == corta(hoy) && win.datePickerPago.SelectedDate == hoy, "revisó con la fecha de ayer");
+
+                                    // Pendiente de ayer: recepción lo verifica y lo reintenta con su fecha.
+                                    fijarZona(zonaAntes);
+                                    socio = crearSocio("Socio Pendiente 78");
+                                    ResumenCobro r = miembrosRuntime.PrepararResumenCobro(socio, idPlanMes60, ayer);
+                                    bool eraPendiente;
+                                    string referencia = ctrl.ObtenerOReutilizarReferenciaUnicaPorSocio(socio, r.IdMembresia, r.FechaPago, r.Monto, out eraPendiente);
+                                    ctrl.GuardarContextoPendiente(socio, r.IdMembresia, r.FechaPago, r.Monto, "Tarjeta", r.CrearInstantaneaPlan());
+                                    miembrosRuntime.RegistrarReferenciaPendiente(socio, referencia, r.FechaPago);
+                                    fijarZona(zonaDespues);
+                                    win = abrir();
+                                    exigir(win.Coordinador.EstadoActual == EstadoInterfazCobro.ResultadoIncierto && win.datePickerPago.SelectedDate == ayer, "no abrió el pendiente con su fecha");
+                                    pulsar(tactil ? win.btnTactilVerificar : win.btnVerificarCobro);
+                                    EsperarFinCobroEnDispatcher(win, 15000);
+                                    pulsar(tactil ? win.btnTactilReintentar : win.btnReintentarMismaRef);
+                                    EsperarFinCobroEnDispatcher(win, 15000);
+                                    exigir(win.CobroConfirmado && win.Coordinador.ComprobanteConfirmado.Fecha == ayer && win.Coordinador.ComprobanteConfirmado.ReferenciaOperacion == referencia, "el pendiente no se cobró con su fecha original");
+
+                                    // Administración conserva la elección de fecha en la vista clásica.
+                                    if (tactil) continue;
+                                    using (SesionOperador.UsarContextoTemporal(opAdmin, relojUtc))
+                                    {
+                                        socio = crearSocio("Socio Administrador 78");
+                                        win = abrir();
+                                        exigir(win.datePickerPago.IsEnabled, "administración no puede cambiar la fecha");
+                                        win.datePickerPago.SelectedDate = ayer.AddDays(-5);
+                                        llegarAlResumen(win);
+                                        confirmar(win, false);
+                                        exigir(win.CobroConfirmado && win.Coordinador.ComprobanteConfirmado.Fecha == ayer.AddDays(-5), "administración no cobró con la fecha elegida");
+                                    }
+                                }
+                            }
+                            finally
+                            {
+                                fijarZona(zonaPrevia);
+                            }
+                        });
+                    });
                 }
                 finally
                 {
