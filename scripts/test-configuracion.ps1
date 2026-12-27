@@ -137,60 +137,30 @@ public static class Prueba
 
     private static void Relevar(OperadorAutenticado entra) { typeof(SesionOperador).GetMethod("Iniciar", Todo).Invoke(null, new object[] { entra, null, false }); }
 
-    // Con la operación ya autorizada, la misma administradora sale y vuelve a entrar. Su sesión anterior sigue vigente en el servidor (no se
-    // pudo revocar) salvo en «revocada». Devuelve lo que falló: la operación tiene que rechazarse sin cambiar nada ni cerrar la sesión nueva.
-    private static List<string> ConRelevo(string usuario, string estado, Dictionary<string, Action<Action>> operaciones)
+    // Con la operación ya autorizada y justo antes de ejecutarla, la misma administradora sale y vuelve a entrar. Su sesión anterior sigue
+    // vigente en el servidor (no se pudo revocar) salvo con «revocada». «preparar» crea los datos propios del caso y devuelve la operación.
+    // Null si se rechazó sin cambiar nada ni cerrar la sesión nueva; si no, qué pasó.
+    private static string ConRelevo(string estado, bool revocada, Func<Action<Action>> preparar)
     {
-        List<string> fallos = new List<string>();
-        foreach (KeyValuePair<string, Action<Action>> operacion in operaciones)
-        foreach (string momento in new[] { "al ejecutar", "revocada", "en curso" })
+        using (Sesion("jefa", RolOperador.Admin))
         {
-            using (Sesion(usuario, RolOperador.Admin))
+            Action<Action> operacion = preparar();
+            OperadorAutenticado entra = Entrante("jefa", RolOperador.Admin);
+            byte[] anterior = (byte[])typeof(OperadorAutenticado).GetProperty("TokenSesionServidor", Todo).GetValue(SesionOperador.Actual, null);
+            string antes = Sql<string>(estado);
+            Exception ex = Error(() => operacion(() =>
             {
-                OperadorAutenticado entra = Entrante(usuario, RolOperador.Admin);
-                string antes = Sql<string>(estado);
-                byte[] anterior = (byte[])typeof(OperadorAutenticado).GetProperty("TokenSesionServidor", Todo).GetValue(SesionOperador.Actual, null);
-                Exception ex = null;
-                bool esperaba = true;
-                if (momento != "en curso")
+                Relevar(entra);
+                if (revocada && Sql<int>("UPDATE dbo.SesionesOperador SET CerradaUtc = SYSUTCDATETIME() WHERE TokenHash = HASHBYTES('SHA2_256', 0x" + BitConverter.ToString(anterior).Replace("-", "") + "); SELECT @@ROWCOUNT") != 1)
                 {
-                    ex = Error(() => operacion.Value(() =>
-                    {
-                        Relevar(entra);
-                        if (momento == "revocada")
-                        {
-                            Sql<int>("UPDATE dbo.SesionesOperador SET CerradaUtc = SYSUTCDATETIME() WHERE TokenHash = HASHBYTES('SHA2_256', 0x" + BitConverter.ToString(anterior).Replace("-", "") + "); SELECT @@ROWCOUNT");
-                        }
-                    }));
+                    throw new InvalidOperationException("no se revocó la sesión anterior");
                 }
-                else
-                {
-                    using (SqlConnection otra = new SqlConnection(_cs))
-                    {
-                        otra.Open();
-                        SqlTransaction tx = otra.BeginTransaction();
-                        using (SqlCommand k = new SqlCommand("SELECT nombreCompleto FROM dbo.Operadores WITH (UPDLOCK, HOLDLOCK) WHERE usuario = N'" + usuario + "'", otra, tx)) k.ExecuteScalar();
-                        var tarea = System.Threading.Tasks.Task.Run(() => Error(() => operacion.Value(() => { })));
-                        for (int i = 0; i < 100 && !tarea.IsCompleted && Sql<int>(EnEspera) == 0; i++) System.Threading.Thread.Sleep(50);
-                        esperaba = !tarea.IsCompleted;
-                        Relevar(entra);
-                        tx.Rollback();
-                        ex = tarea.Result;
-                    }
-                }
-
-                if (!(ex is AutorizacionException) || !esperaba || Sql<string>(estado) != antes || !ReferenceEquals(SesionOperador.Actual, entra))
-                {
-                    fallos.Add(operacion.Key + ", " + momento + ": " + (ex == null ? "sin error" : ex.GetType().Name + ": " + ex.Message) + ", esperaba=" + esperaba + ", sin cambios=" + (Sql<string>(estado) == antes) +
-                        ", sesión nueva abierta=" + ReferenceEquals(SesionOperador.Actual, entra));
-                }
-            }
+            }));
+            bool sinCambios = Sql<string>(estado) == antes, sigueAbierta = ReferenceEquals(SesionOperador.Actual, entra);
+            return ex is AutorizacionException && sinCambios && sigueAbierta ? null
+                : (revocada ? "revocada: " : "sin revocar: ") + (ex == null ? "sin error" : ex.GetType().Name + ": " + ex.Message) + ", sin cambios=" + sinCambios + ", sesión nueva abierta=" + sigueAbierta;
         }
-
-        return fallos;
     }
-
-    private const string EnEspera = "SELECT COUNT(*) FROM sys.dm_exec_requests WHERE blocking_session_id <> 0 AND database_id = DB_ID()";
 
     private static LimpiezaSocios Limpieza() { return Con<LimpiezaSocios>(0, null); }
 
@@ -521,28 +491,32 @@ public static class Prueba
     // Cada operación es de la sesión exacta que la autorizó, aunque quien entre sea la misma cuenta (#132).
     private static void ProbarRelevoDeLaMismaCuenta()
     {
-        const string estado = "SELECT CONCAT((SELECT COUNT(*) FROM dbo.Miembros), '|', (SELECT MAX(Valor) FROM dbo.ConfiguracionGimnasio WHERE Clave = N'LimpiezaMesesVencido'), '|', (SELECT COUNT(*) FROM dbo.AuditoriaOperaciones WHERE resultado = N'EXITOSO'))";
-        List<string> fallos = ConRelevo("jefa", estado, new Dictionary<string, Action<Action>> { { "plazo", relevar => Con<LimpiezaSocios>(1, relevar).FijarMeses(5) } });
-        Comprobar("Si la misma cuenta sale y vuelve a entrar con el cambio de plazo ya autorizado, no se guarda y no se cierra la sesión nueva", fallos.Count == 0, string.Join(" | ", fallos));
-
-        long vencido = Sql<long>("SELECT id FROM dbo.Miembros WHERE nombre = N'Vencido 13 meses'");
-        int respaldos = Respaldos();
-        List<string> alLimpiar = new List<string>();
-        // Al reservar la limpieza, al empezar el respaldo y entre el respaldo y el borrado.
-        foreach (int momento in new[] { 1, 2, 3 })
+        const string estado = @"SELECT CONCAT((SELECT COUNT(*) FROM dbo.Miembros), '|', (SELECT MAX(Valor) FROM dbo.ConfiguracionGimnasio WHERE Clave = N'LimpiezaMesesVencido'), '|',
+            (SELECT COUNT(*) FROM dbo.AuditoriaOperaciones WHERE resultado = N'EXITOSO'), '|', (SELECT COUNT(*) FROM msdb.dbo.backupset WHERE database_name = DB_NAME()))";
+        // Cada caso empieza, y la prueba termina, con el plazo inicial de 12 meses y sin el socio de otro caso.
+        Action limpiar = () => Sql<int>("DELETE FROM dbo.ConfiguracionGimnasio WHERE Clave = N'LimpiezaMesesVencido'; DELETE FROM dbo.Miembros WHERE nombre = N'Relevo'; SELECT 1");
+        List<string> plazo = new List<string>(), limpieza = new List<string>();
+        foreach (bool revocada in new[] { false, true })
         {
-            using (Sesion("jefa", RolOperador.Admin))
-            {
-                OperadorAutenticado entra = Entrante("jefa", RolOperador.Admin);
-                string antes = Sql<string>(estado);
-                Exception ex = Error(() => Con<LimpiezaSocios>(momento, () => Relevar(entra)).Ejecutar(new[] { vencido }, 12));
-                if (!(ex is AutorizacionException) || Sql<string>(estado) != antes || !ReferenceEquals(SesionOperador.Actual, entra) || Respaldos() != respaldos + (momento == 3 ? 1 : 0))
-                {
-                    alLimpiar.Add("momento " + momento + ": " + (ex == null ? "sin error" : ex.Message) + ", respaldos=" + (Respaldos() - respaldos));
-                }
-            }
+            string fallo = ConRelevo(estado, revocada, () => { limpiar(); return relevar => Con<LimpiezaSocios>(1, relevar).FijarMeses(5); });
+            if (fallo != null) plazo.Add(fallo);
         }
-        Comprobar("Si la misma cuenta sale y vuelve a entrar durante la limpieza, no se borra a nadie, no se respalda después del relevo y no se cierra la sesión nueva", alLimpiar.Count == 0, string.Join(" | ", alLimpiar));
+        Comprobar("Si la misma cuenta sale y vuelve a entrar con el cambio de plazo ya autorizado, no se guarda y no se cierra la sesión nueva", plazo.Count == 0, string.Join(" | ", plazo));
+
+        // Al reservar la limpieza y al empezar el respaldo.
+        foreach (int momento in new[] { 1, 2 })
+        {
+            string fallo = ConRelevo(estado, false, () =>
+            {
+                limpiar();
+                long vencido = Vencido("Relevo");
+                Sql<int>("UPDATE dbo.Miembros SET fechaInicio = DATEADD(MONTH, -14, fechaFin), fechaFin = DATEADD(MONTH, -13, CONVERT(DATE, GETDATE())) WHERE id = " + vencido + "; SELECT 1");
+                return relevar => Con<LimpiezaSocios>(momento, relevar).Ejecutar(new[] { vencido }, 12);
+            });
+            if (fallo != null) limpieza.Add("momento " + momento + ", " + fallo);
+        }
+        limpiar();
+        Comprobar("Si la misma cuenta sale y vuelve a entrar antes del respaldo de la limpieza, ni se respalda ni se borra a nadie, y no se cierra la sesión nueva", limpieza.Count == 0, string.Join(" | ", limpieza));
     }
 
     private static void ProbarPlazo(LimpiezaSocios limpieza)

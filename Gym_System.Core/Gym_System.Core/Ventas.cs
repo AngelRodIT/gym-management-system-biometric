@@ -996,7 +996,10 @@ namespace Gym_System.Core
         {
             try
             {
-                Autorizacion.EjecutarYConfirmarConTokenSesion(cmd, operador, permiso);
+                // El procedimiento confirma por sí mismo: la sesión se comprueba justo antes (#132).
+                long generacionSesion = SesionOperador.ObtenerGeneracionSiCoincide(operador);
+                Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, permiso);
+                Autorizacion.EjecutarConTokenSesion(cmd, operador, permiso, generacionSesion);
             }
             catch (SqlException ex) when (ex.Number == 2812)
             {
