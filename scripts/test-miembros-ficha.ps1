@@ -494,8 +494,8 @@ public sealed class PruebaFicha : MarshalByRefObject
         Navegar(ventana, "configuracionButton_Click");
         ConfiguracionView vista = (ConfiguracionView)contenido.Content;
         CapturarVentana(ventana, "18-configuracion");
-        Comprobar("Configuración avisa en el menú de los socios por revisar y reúne limpieza, exportación y auditoría", menu.Text == "Configuración (2)" && Campo<ComboBox>(vista, "cmbMeses").Text == "12 meses"
-            && Campo<TextBlock>(vista, "txtPropuestos").Text.StartsWith("2 socios", StringComparison.Ordinal) && Campo<Button>(vista, "auditoriaButton").IsVisible, menu.Text + " / " + Campo<TextBlock>(vista, "txtPropuestos").Text);
+        Comprobar("Configuración avisa en el menú de los socios por revisar y reúne limpieza, exportación, usuarios y auditoría", menu.Text == "Configuración (2)" && Campo<ComboBox>(vista, "cmbMeses").Text == "12 meses"
+            && Campo<TextBlock>(vista, "txtPropuestos").Text.StartsWith("2 socios", StringComparison.Ordinal) && Campo<Button>(vista, "auditoriaButton").IsVisible && Campo<Button>(vista, "usuariosButton").IsVisible && typeof(MainWindow).GetField("usuariosButton", Todo) == null && typeof(MainWindow).GetField("bloquearAccesoButton", Todo) == null, menu.Text + " / " + Campo<TextBlock>(vista, "txtPropuestos").Text);
 
         // Como al renovar en este puesto: cambia el socio y Core lo notifica.
         const string vence = "UPDATE dbo.Miembros SET fechaFin = {0} WHERE nombre = N'Vencido Conservado'; SELECT CAST(1 AS BIGINT);";
@@ -545,14 +545,14 @@ public sealed class PruebaFicha : MarshalByRefObject
         Thread.Sleep(500);
         Bombear();
         CapturarVentana(ventana, "01-inicio");
-        ScrollViewer menuLateral = Ancestro<ScrollViewer>(Campo<Button>(ventana, "usuariosButton"));
-        double pieUsuarios = Campo<Button>(ventana, "usuariosButton").TransformToAncestor(ventana).Transform(new Point(0, Campo<Button>(ventana, "usuariosButton").ActualHeight)).Y;
+        ScrollViewer menuLateral = Ancestro<ScrollViewer>(Campo<Button>(ventana, "accesoButton"));
+        double pieMenu = Campo<Button>(ventana, "accesoButton").TransformToAncestor(ventana).Transform(new Point(0, Campo<Button>(ventana, "accesoButton").ActualHeight)).Y;
         Button ultimoBoton = Campo<Button>(ventana, "configuracionButton");
         double margenMenu = ventana.ActualHeight - ultimoBoton.TransformToAncestor(ventana).Transform(new Point(0, ultimoBoton.ActualHeight)).Y;
         Comprobar("Inicio muestra los cinco importes, los pagos recientes y los próximos vencimientos; el menú lateral cabe entero, con margen abajo",
             new[] { "txtTotalPagado", "txtTotalPagadoDias", "txtTotalPagadoSemana", "txtTotalPagadoMes", "txtTotalEsperado" }.All(n => Campo<TextBlock>(inicio, n).Text.StartsWith("$", StringComparison.Ordinal))
                 && Campo<ItemsControl>(inicio, "icPagosRecientes").Items.Count > 0 && Campo<ItemsControl>(inicio, "icPorVencer").Items.Count > 0 && menuLateral.ScrollableHeight == 0 && Dentro(ultimoBoton, ventana) && margenMenu >= 12 && margenMenu <= 40
-                && ultimoBoton.TransformToAncestor(ventana).Transform(new Point(0, 0)).Y >= pieUsuarios,
+                && ultimoBoton.TransformToAncestor(ventana).Transform(new Point(0, 0)).Y >= pieMenu,
             "recientes=" + Campo<ItemsControl>(inicio, "icPagosRecientes").Items.Count + ", por vencer=" + Campo<ItemsControl>(inicio, "icPorVencer").Items.Count + ", margen bajo «Configuración»=" + N(margenMenu));
         ProbarTecladoEInicio(ventana, contenido, inicio, menuLateral);
         ProbarCargaDeInicio(ventana, contenido);
@@ -1098,9 +1098,9 @@ public sealed class PruebaFicha : MarshalByRefObject
         modo.Show();
         Esperar(() => Campo<ItemsControl>(modo, "icPorVencer").Items.Count > 0);
         CapturarVentana(modo, "12-modo-acceso");
-        Comprobar("El modo acceso muestra desplegados «Por cobrar» y «Entradas de hoy», y la salida al panel",
+        Comprobar("La pantalla bloqueada muestra desplegados «Por cobrar» y «Entradas de hoy», y la salida al panel",
             Dentro(Campo<Border>(modo, "tarjetaEntradas"), modo) && Dentro(Campo<ItemsControl>(modo, "icIntentaron"), modo) && Dentro(Campo<Button>(modo, "btnSalirModoAcceso"), modo), "por vencer=" + Campo<ItemsControl>(modo, "icPorVencer").Items.Count);
-        // Se oculta en vez de cerrarse: cerrar el modo acceso pide iniciar sesión de nuevo.
+        // Se oculta en vez de cerrarse.
         modo.Hide();
         RecorrerAccesoBajo();
     }
@@ -1170,7 +1170,7 @@ public sealed class PruebaFicha : MarshalByRefObject
         Leer(bajo, "Daniela Uribe", "Vencido");
         CapturarVentana(bajo, "12-modo-acceso-480-rechazado");
         foreach (string n in new[] { "btnCobrarYPasar", "btnNoPasa", "txtDecision", "tarjetaLector" }) if (!Dentro(Campo<FrameworkElement>(bajo, n), bajo)) fuera.Add(n);
-        Comprobar("Modo acceso con 480 de alto: cabecera, lector, decisión y acciones dentro del área visible", fuera.Count == 0 && bajo.ActualHeight <= 480, "alto=" + N(bajo.ActualHeight) + ", fuera: " + string.Join(", ", fuera));
+        Comprobar("Pantalla bloqueada con 480 de alto: cabecera, lector, decisión y acciones dentro del área visible", fuera.Count == 0 && bajo.ActualHeight <= 480, "alto=" + N(bajo.ActualHeight) + ", fuera: " + string.Join(", ", fuera));
 
         fuera.Clear();
         // El lector es una ventana nativa: si siguiera visible, taparía los formularios aunque WPF los dé por visibles.
@@ -1179,7 +1179,7 @@ public sealed class PruebaFicha : MarshalByRefObject
         Pulsar(opciones);
         Bombear();
         bool lectorOculto = lectorAntes && !IsWindowVisible(ventanaLector);
-        for (int i = 0; i < 3; i++)
+        for (int i = 0; i < 1; i++)
         {
             Expander formulario = AbrirFormulario(bajo, i);
             foreach (string n in CamposFormulario(i)) if (!Dentro(Campo<FrameworkElement>(bajo, n), bajo)) fuera.Add(n);
@@ -1190,7 +1190,7 @@ public sealed class PruebaFicha : MarshalByRefObject
             formulario.IsExpanded = false;
             Bombear();
         }
-        Comprobar("Modo acceso con 480 de alto: «Más opciones» abre entrada manual, contingencia y excepción con sus campos, etiquetas y botón dentro del área visible",
+        Comprobar("Pantalla bloqueada con 480 de alto: «Más opciones» abre la entrada manual con sus campos, etiquetas y botón dentro del área visible",
             fuera.Count == 0 && lectorOculto, "lector oculto=" + lectorOculto + ", fuera: " + string.Join(", ", fuera));
 
         // Lectura nueva con el panel abierto, con el nombre y el plan más largos que admite la base (100 caracteres).
@@ -1220,7 +1220,7 @@ public sealed class PruebaFicha : MarshalByRefObject
             bool compacta = alto < 720;
             if (Math.Abs(bajo.ActualHeight - alto) > 0.5 || opciones.IsVisible != compacta || Campo<ScrollViewer>(bajo, "scrollFormularios").IsVisible == compacta) fuera.Add(alto + ": distribución");
             if (compacta) { Pulsar(opciones); Bombear(); }
-            for (int i = 0; i < 3; i++)
+            for (int i = 0; i < 1; i++)
             {
                 string[] campos = CamposFormulario(i);
                 Expander formulario = AbrirFormulario(bajo, i);
@@ -1236,7 +1236,7 @@ public sealed class PruebaFicha : MarshalByRefObject
             if (alto == 720) CapturarVentana(bajo, "12-modo-acceso-720");
             if (compacta) { Pulsar(opciones); Bombear(); }
         }
-        Comprobar("De 480 a 768 de alto, a ambos lados del umbral de 720, se alcanzan los tres formularios y el veredicto sigue a la vista", fuera.Count == 0, "fuera: " + string.Join(", ", fuera));
+        Comprobar("De 480 a 768 de alto, a ambos lados del umbral de 720, se alcanza la entrada manual y el veredicto sigue a la vista", fuera.Count == 0, "fuera: " + string.Join(", ", fuera));
         bajo.Hide();
     }
 
@@ -1244,9 +1244,7 @@ public sealed class PruebaFicha : MarshalByRefObject
     {
         return new[]
         {
-            new[] { "txtManualSocioId", "txtManualMotivo", "btnRegistrarManual" },
-            new[] { "txtContInicio", "txtContMotivo", "btnCargarContingencia" },
-            new[] { "txtExcepcionSocioId", "txtMotivoExcepcion", "btnRegistrarExcepcion" }
+            new[] { "txtManualSocioId", "txtManualMotivo", "btnRegistrarManual" }
         }[i];
     }
 
@@ -1786,20 +1784,11 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Uno', DATEAD
             Campo<TextBox>(a, "txtManualMotivo").Text = "Lector sin respuesta";
             Pulsar(Campo<Button>(a, "btnRegistrarManual"));
         };
-        Action<SistemaAcceso> contingencia = a =>
-        {
-            Campo<TextBox>(a, "txtContSocioId").Text = id.ToString(CultureInfo.InvariantCulture);
-            Campo<TextBox>(a, "txtContFechaHora").Text = DateTime.Now.AddHours(-3).ToString("dd/MM/yyyy HH:mm", CultureInfo.InvariantCulture);
-            Campo<TextBox>(a, "txtContInicio").Text = DateTime.Now.AddHours(-4).ToString("dd/MM/yyyy HH:mm", CultureInfo.InvariantCulture);
-            Campo<TextBox>(a, "txtContFin").Text = DateTime.Now.AddHours(-2).ToString("dd/MM/yyyy HH:mm", CultureInfo.InvariantCulture);
-            Campo<TextBox>(a, "txtContMotivo").Text = "Hoja de contingencia 1";
-            Pulsar(Campo<Button>(a, "btnCargarContingencia"));
-        };
         Func<string, Action<SistemaAcceso>> trasCobro = origen => a =>
             typeof(SistemaAcceso).GetMethod("RegistrarEntradaTrasCobro", Todo).Invoke(a, new object[] { id, origen, SesionOperador.Generacion });
 
-        string[] nombres = { "manual", "contingencia", "tras cobro con huella", "tras cobro manual" };
-        Action<SistemaAcceso>[] acciones = { manual, contingencia, trasCobro(OrigenAsistencia.Huella), trasCobro(OrigenAsistencia.Manual) };
+        string[] nombres = { "manual", "tras cobro con huella", "tras cobro manual" };
+        Action<SistemaAcceso>[] acciones = { manual, trasCobro(OrigenAsistencia.Huella), trasCobro(OrigenAsistencia.Manual) };
         List<string> fallos = new List<string>();
         string detalle = "";
         for (int i = 0; i < acciones.Length; i++)
@@ -1819,15 +1808,15 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Uno', DATEAD
                 if (cerrada) acceso.Close();
                 Esperar(() => DialogosPrevios() > previos);
                 string[] avisos = TomarDialogos(previos);
-                string enVentana = Campo<TextBlock>(acceso, i == 1 ? "txtResultadoContingencia" : "txtMotivoDecision").Text;
-                if (avisos.Length != 1 || !avisos[0].Contains("socio " + id) || !avisos[0].Contains("NO quedó registrada") || entradas() != 0 || (!cerrada && !enVentana.Contains(i == 1 ? "por revisar" : "No se registró la entrada")))
+                string enVentana = Campo<TextBlock>(acceso, "txtMotivoDecision").Text;
+                if (avisos.Length != 1 || !avisos[0].Contains("socio " + id) || !avisos[0].Contains("NO quedó registrada") || entradas() != 0 || (!cerrada && !enVentana.Contains("No se registró la entrada")))
                     fallos.Add(nombres[i] + (cerrada ? " (cerrada)" : "") + ": entradas=" + entradas() + ", ventana=" + enVentana + ", diálogos=" + string.Join(" / ", avisos));
                 detalle = string.Join(" / ", avisos);
                 if (!cerrada) acceso.Close();
                 Entrar("admin.ficha", _claveAdmin);
             }
         }
-        Comprobar("Si entra otro operador antes de registrarse una entrada manual, de contingencia o tras un cobro, no queda a su nombre y se avisa de que no quedó, con la pantalla ya cerrada o abierta (#122)",
+        Comprobar("Si entra otro operador antes de registrarse una entrada manual o tras un cobro, no queda a su nombre y se avisa de que no quedó, con la pantalla ya cerrada o abierta (#122)",
             fallos.Count == 0, fallos.Count == 0 ? detalle : string.Join(" | ", fallos));
 
         // El detalle solo lo ve quien tiene el permiso de esa operación; hasta entonces no se pierde.
@@ -1836,15 +1825,10 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Uno', DATEAD
             Entrar("recepcion.ficha", claveRecepcion);
             OperadorAutenticado recepcion = SesionOperador.Actual;
             Entrar("admin.ficha", _claveAdmin);
-            SistemaAcceso acceso = new SistemaAcceso();
-            acceso.Show();
-            Bombear();
+            // Un aviso reservado a administración. La operación que lo pide hoy es interna: se registra directamente.
             int previos = DialogosPrevios();
-            lock (typeof(SesionOperador).GetField("_sync", Todo).GetValue(null))
-            {
-                contingencia(acceso);
-                Relevar(recepcion);
-            }
+            Relevar(recepcion);
+            typeof(MainWindow).GetMethod("RegistrarAvisoTrasLogin", Todo).Invoke(null, new object[] { PermisoOperacion.CargarAsistenciaContingencia, "La entrada de contingencia del socio " + id + " NO quedó registrada." });
             Esperar(() => DialogosPrevios() > previos);
             string[] sinPermiso = TomarDialogos(previos).Concat(BloquearYEntrar("recepcion.ficha", claveRecepcion)).ToArray();
             // Con el detalle a la vista, sin aceptar, se bloquea y entra recepción.
@@ -2036,6 +2020,7 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Uno', DATEAD
     private static void ProbarBloqueoConMensajes()
     {
         PrepararRelevo();
+        ProbarBloquearPantalla();
         ProbarRespuestasAlBloquear();
         ProbarBloqueoConSqlDetenido();
         ProbarIngresoConRevocacionEnCurso();
@@ -2054,6 +2039,46 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Uno', DATEAD
         finally { reponer(); }
         Comprobar("Lo que sigue a un mensaje cerrado por el bloqueo no actúa sin sesión: ni recarga, ni falla al mostrar una ventana ya cerrada, ni abre otro mensaje (#125)",
             alRecargar == "" && alAbrir == "", "al recargar: " + alRecargar + "; al abrir el cobro: " + alAbrir);
+    }
+
+    // «Bloquear pantalla» no abre otra ventana: conserva lo que se estaba escribiendo. El panel solo vuelve iniciando sesión, también si
+    // la pantalla se cierra por otra vía (Alt+F4). Sin bloquear, cerrarla no pide nada.
+    private static void ProbarBloquearPantalla()
+    {
+        MainWindow panel = (MainWindow)Application.Current.MainWindow;
+        Func<SistemaAcceso> abrir = () =>
+        {
+            typeof(MainWindow).GetMethod("acessoButton_Click", Todo).Invoke(panel, new object[] { panel, new RoutedEventArgs() });
+            Bombear();
+            return Application.Current.Windows.OfType<SistemaAcceso>().Single(w => w.IsVisible);
+        };
+        SistemaAcceso libre = abrir();
+        bool conBoton = Campo<Button>(libre, "btnBloquearPantalla").IsVisible && !Campo<Button>(libre, "btnSalirModoAcceso").IsVisible;
+        libre.Close();
+        Bombear();
+        bool sinPedir = panel.IsVisible && SesionOperador.EstaAutenticado && SesionOperador.Actual.Usuario == "admin.ficha";
+
+        List<string> fallos = new List<string>();
+        foreach (bool conSalir in new[] { true, false })
+        {
+            SistemaAcceso acceso = abrir();
+            Campo<TextBox>(acceso, "txtManualMotivo").Text = "A medio escribir";
+            Pulsar(Campo<Button>(acceso, "btnBloquearPantalla"));
+            Bombear();
+            bool bloqueada = !panel.IsVisible && acceso.IsVisible && acceso.WindowState == WindowState.Maximized && acceso.WindowStyle == WindowStyle.None && SesionOperador.EstaAutenticado
+                && !Campo<Button>(acceso, "btnBloquearPantalla").IsVisible && Dentro(Campo<Button>(acceso, "btnSalirModoAcceso"), acceso)
+                && Application.Current.Windows.OfType<SistemaAcceso>().Count(w => w.IsVisible) == 1 && Campo<TextBox>(acceso, "txtManualMotivo").Text == "A medio escribir";
+            _entrarComo = new[] { "turno.ficha", _claveTurno };
+            if (conSalir) Pulsar(Campo<Button>(acceso, "btnSalirModoAcceso"));
+            else acceso.Close();
+            bool panelOculto = !panel.IsVisible && !SesionOperador.EstaAutenticado;
+            Esperar(() => SesionOperador.EstaAutenticado && SesionOperador.Actual.Usuario == "turno.ficha" && panel.IsVisible);
+            _entrarComo = null;
+            if (!bloqueada || !panelOculto || !panel.IsVisible) fallos.Add((conSalir ? "Salir" : "cerrar") + ": bloqueada=" + bloqueada + ", panel oculto hasta entrar=" + panelOculto + ", vuelve=" + panel.IsVisible);
+            Entrar("admin.ficha", _claveAdmin);
+        }
+        Comprobar("«Bloquear pantalla» deja el sistema de acceso a pantalla completa sin perder lo escrito y oculta el panel hasta iniciar sesión, también al cerrarla; sin bloquear, se cierra sin pedir nada",
+            conBoton && sinPedir && fallos.Count == 0, "botón=" + conBoton + ", cierra sin pedir=" + sinPedir + ", " + string.Join(" | ", fallos));
     }
 
     // Varios cuadros a la vez, de WPF y de WinForms: cada uno se abre desde el bucle del anterior. Con el último a la vista se bloquea.

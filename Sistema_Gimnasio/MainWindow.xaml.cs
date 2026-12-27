@@ -33,7 +33,7 @@ namespace Sistema_Gimnasio
             _monitorInactividad.Iniciar();
 
             // Cualquier cierre de sesión que no venga de la interfaz (caducidad detectada por una consulta automática del
-            // modo acceso, revocación en el servidor) debe acabar en el login: el monitor de inactividad no actúa sin sesión.
+            // sistema de acceso, revocación en el servidor) debe acabar en el login: el monitor de inactividad no actúa sin sesión.
             _ultimoUsuarioSesion = SesionOperador.Actual != null ? SesionOperador.Actual.Usuario : null;
             SesionOperador.SesionCambiada += SesionOperador_SesionCambiada;
             NotificadorCambioMiembro.OnMiembroModificado += MiembroModificado;
@@ -58,17 +58,14 @@ namespace Sistema_Gimnasio
 
             bool puedeVerReportes = Autorizacion.TienePermisoActual(PermisoOperacion.VerReportesIngresos);
             bool puedeGestionarPlanes = Autorizacion.TienePermisoActual(PermisoOperacion.VerCatalogoPlanes);
-            bool puedeGestionarUsuarios = Autorizacion.TienePermisoActual(PermisoOperacion.GestionarOperadores);
 
             InicioButton.Visibility = puedeVerReportes ? Visibility.Visible : Visibility.Collapsed;
             pagosButton.Visibility = puedeVerReportes ? Visibility.Visible : Visibility.Collapsed;
             membresiasButton.Visibility = puedeGestionarPlanes ? Visibility.Visible : Visibility.Collapsed;
-            usuariosButton.Visibility = puedeGestionarUsuarios ? Visibility.Visible : Visibility.Collapsed;
             configuracionButton.Visibility = Autorizacion.TienePermisoActual(PermisoOperacion.ConfigurarSistema) ? Visibility.Visible : Visibility.Collapsed;
             ActualizarAvisoLimpieza();
             ActualizarAvisoMigraciones();
             accesoButton.Visibility = Autorizacion.TienePermisoActual(PermisoOperacion.OperarAcceso) ? Visibility.Visible : Visibility.Collapsed;
-            bloquearAccesoButton.Visibility = Autorizacion.TienePermisoActual(PermisoOperacion.OperarAcceso) ? Visibility.Visible : Visibility.Collapsed;
         }
 
         private void MostrarVista(Button boton, UserControl vista)
@@ -117,7 +114,7 @@ namespace Sistema_Gimnasio
             // se toma de UltimoMotivoCierre ahora, antes de que otra sesión lo reemplace.
             string motivoCierre = SesionOperador.UltimoMotivoCierre ?? SesionOperador.MotivoFinInactividad;
 
-            // Puede llegar desde un hilo de fondo (consultas del modo acceso): se pasa al hilo de la interfaz.
+            // Puede llegar desde un hilo de fondo (consultas del sistema de acceso): se pasa al hilo de la interfaz.
             Dispatcher.BeginInvoke(DispatcherPriority.Normal, new Action(() =>
             {
                 // Un solo bloqueo a la vez: el guard _bloqueoEnCurso también cubre el aviso del MonitorInactividad
@@ -559,15 +556,16 @@ namespace Sistema_Gimnasio
 
         private void acessoButton_Click(object sender, RoutedEventArgs e)
         {
-            // SistemaAcceso comprueba el permiso (ServicioAsistencia.ComprobarAperturaVistaAcceso). Si SQL no responde
-            // al revalidar al operador, la vista se abre en modo contingencia (DatosNoDisponibles) en vez de lanzar.
+            // SistemaAcceso comprueba el permiso. Si SQL no responde al revalidar al operador, se abre sin admitir
+            // (DatosNoDisponibles) en vez de lanzar.
             try
             {
                 CerrarVentanaAccesoSiAbierta();
-                _ventanaAcceso = new SistemaAcceso();
+                SistemaAcceso ventana = new SistemaAcceso();
                 if (!SesionOperador.EstaAutenticado) return; // El bloqueo ya la cerró (#125).
-                _ventanaAcceso.Closed += (s, args) => _ventanaAcceso = null;
-                _ventanaAcceso.Show();
+                _ventanaAcceso = ventana;
+                ventana.Closed += (s, args) => AlCerrarAcceso(ventana);
+                ventana.Show();
             }
             catch (AutorizacionException ex)
             {
@@ -576,59 +574,46 @@ namespace Sistema_Gimnasio
             catch (Exception ex)
             {
                 MostrarDatosNoDisponibles("Abrir sistema de acceso", ex);
+            }
+        }
+
+        private void AlCerrarAcceso(SistemaAcceso ventana)
+        {
+            if (ReferenceEquals(_ventanaAcceso, ventana))
+            {
+                _ventanaAcceso = null;
+            }
+
+            // Con la pantalla bloqueada el panel está oculto: cerrarla de otra forma (Alt+F4, por ejemplo) equivale a pedir salir y
+            // exige iniciar sesión, también si el servidor ya revocó la sesión (EstaAutenticado falso). Solo se omite si ya hay un
+            // bloqueo o se está cerrando la aplicación.
+            bool cerrandoAplicacion = _cerrandoVentana || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished;
+            if (!_bloqueoEnCurso && !cerrandoAplicacion && !IsVisible)
+            {
+                SalirPantallaBloqueada();
             }
         }
 
         /// <summary>
-        /// "Bloquear · modo acceso": abre la pantalla de recepción a pantalla completa y oculta el panel. La sesión de operador
-        /// sigue activa (el acceso la necesita para registrar entradas). Para volver al panel se usa el mismo bloqueo de siempre:
-        /// se cierra la sesión y LoginWindow en modo desbloqueo pide las credenciales (ver SalirModoAcceso).
+        /// «Bloquear pantalla» del sistema de acceso: la deja a pantalla completa y oculta el panel. La sesión de operador sigue
+        /// activa (el acceso la necesita para registrar entradas). Para volver al panel se usa el mismo bloqueo de siempre:
+        /// se cierra la sesión y LoginWindow en modo desbloqueo pide las credenciales (ver SalirPantallaBloqueada).
         /// </summary>
-        private void bloquearAccesoButton_Click(object sender, RoutedEventArgs e)
+        internal void BloquearPantallaAcceso(SistemaAcceso ventana)
         {
-            try
-            {
-                CerrarVentanaAccesoSiAbierta();
-                SistemaAcceso ventana = new SistemaAcceso(true);
-                if (!SesionOperador.EstaAutenticado) return; // El bloqueo ya la cerró (#125).
-                _ventanaAcceso = ventana;
-                ventana.Closed += (s, args) =>
-                {
-                    if (ReferenceEquals(_ventanaAcceso, ventana))
-                    {
-                        _ventanaAcceso = null;
-                    }
+            if (!ReferenceEquals(_ventanaAcceso, ventana) || _bloqueoEnCurso) return;
 
-                    // Cerrar la pantalla de otra forma (Alt+F4, por ejemplo) con el panel oculto no devuelve al panel:
-                    // equivale a pedir salir del modo acceso y exige iniciar sesión, también si el servidor ya revocó
-                    // la sesión (EstaAutenticado falso). Solo se omite si ya hay un bloqueo o se está cerrando la aplicación.
-                    bool cerrandoAplicacion = _cerrandoVentana || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished;
-                    if (!_bloqueoEnCurso && !cerrandoAplicacion && !IsVisible)
-                    {
-                        SalirModoAcceso();
-                    }
-                };
-                ventana.Show();
-                Hide();
-            }
-            catch (AutorizacionException ex)
-            {
-                if (SesionOperador.EstaAutenticado) { MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning); }
-            }
-            catch (Exception ex)
-            {
-                _ventanaAcceso = null;
-                Show();
-                MostrarDatosNoDisponibles("Abrir sistema de acceso", ex);
-            }
+            ventana.ActivarPantallaBloqueada();
+            Hide();
+            ventana.Activate();
         }
 
-        /// <summary>Salida del modo acceso: mismo flujo que "Bloquear" (cierra sesión y pide credenciales para volver).</summary>
-        internal void SalirModoAcceso()
+        /// <summary>Salida de la pantalla bloqueada: mismo flujo que «Bloquear» (cierra sesión y pide credenciales para volver).</summary>
+        internal void SalirPantallaBloqueada()
         {
             BloquearPorInactividadOCambio(
                 porInactividad: false,
-                mensajeBloqueo: "Modo acceso finalizado. Inicia sesión para volver al panel.");
+                mensajeBloqueo: "Pantalla bloqueada. Inicia sesión para volver al panel.");
         }
 
         private static void MostrarDatosNoDisponibles(string contexto, Exception ex)
@@ -640,17 +625,6 @@ namespace Sistema_Gimnasio
                 "Datos no disponibles",
                 MessageBoxButton.OK,
                 MessageBoxImage.Warning);
-        }
-
-        private void usuariosButton_Click(object sender, RoutedEventArgs e)
-        {
-            EjecutarConPermiso(PermisoOperacion.GestionarOperadores, "Administrar usuarios y roles", () =>
-            {
-                UsuariosWindow ventana = new UsuariosWindow();
-                if (!SesionOperador.EstaAutenticado) return; // El bloqueo ya la cerró (#125).
-                ventana.Owner = this;
-                ventana.ShowDialog();
-            });
         }
 
         private void configuracionButton_Click(object sender, RoutedEventArgs e)

@@ -73,10 +73,13 @@
                     Margin="8,0,0,0" Content="Nuevo socio" Click="NuevoSocio_Click"/>
             <Button x:Name="btnMasOpciones" Grid.Column="6" Style="{StaticResource TactilSecondary}" MinHeight="44" FontSize="14" Padding="14,0"
                     Margin="8,0,0,0" Content="Más opciones" Visibility="Collapsed" Click="MasOpciones_Click"
-                    ToolTip="Por cobrar, entradas de hoy, entrada manual, hoja de contingencia y excepciones de acceso"/>
+                    ToolTip="Por cobrar, entradas de hoy y entrada manual"/>
+            <Button x:Name="btnBloquearPantalla" Grid.Column="7" Style="{StaticResource TactilSecondary}" MinHeight="44" FontSize="14" Padding="14,0"
+                    Margin="8,0,0,0" Content="Bloquear pantalla" Click="BloquearPantalla_Click"
+                    ToolTip="Pantalla completa sin acceso al menú; para salir se pide la contraseña"/>
             <Button x:Name="btnSalirModoAcceso" Grid.Column="7" Style="{StaticResource TactilSecondary}" MinHeight="44" FontSize="14" Padding="14,0"
-                    Margin="8,0,0,0" Content="Salir" AutomationProperties.Name="Salir del modo acceso" Visibility="Collapsed" Click="SalirModoAcceso_Click"
-                    ToolTip="Salir del modo acceso: pide la sesión de operador para volver al panel"/>
+                    Margin="8,0,0,0" Content="Salir" AutomationProperties.Name="Salir de la pantalla bloqueada" Visibility="Collapsed" Click="SalirModoAcceso_Click"
+                    ToolTip="Pide la contraseña para volver al menú"/>
         </Grid>
 
         <!-- Lector de huella (WindowsFormsHost): ningún elemento WPF se superpone a este control -->
@@ -154,7 +157,7 @@
         <ScrollViewer x:Name="scrollFormularios" Grid.Row="2" Grid.ColumnSpan="2" VerticalScrollBarVisibility="Auto" PanningMode="VerticalOnly" Margin="0,8,0,0">
         <StackPanel>
 
-            <!-- Actividad del día: a quién cobrar y quién ha entrado. En modo acceso se muestran desplegadas si hay espacio. -->
+            <!-- Actividad del día: a quién cobrar y quién ha entrado. Con la pantalla bloqueada se muestran desplegadas si hay espacio. -->
             <Grid Margin="0,8,0,0">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*"/>
@@ -311,145 +314,6 @@
                 </Expander>
             </Border>
 
-            <Border x:Name="bdContingencia" Style="{StaticResource Tarjeta}" Margin="0,8,0,0" Visibility="Collapsed">
-                <Expander Header="Carga de hoja de contingencia">
-                <StackPanel TextElement.FontWeight="Normal" TextElement.Foreground="{DynamicResource Ink}" Margin="14,4,14,14">
-                    <TextBlock Text="Registra cada entrada con la fecha y hora de la hoja (dd/MM/aaaa HH:mm). Debe estar dentro del periodo de caída. La carga queda auditada."
-                               FontSize="12" Foreground="{DynamicResource Ink2}" TextWrapping="Wrap" Margin="0,0,0,10"/>
-                    <Grid Margin="0,0,0,8">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0" Margin="0,0,8,0">
-                            <TextBlock Text="Inicio de la caída" FontSize="12" Foreground="{DynamicResource Ink2}"/>
-                            <TextBox x:Name="txtContInicio" Height="28" Padding="6,4" Margin="0,3,0,0"/>
-                        </StackPanel>
-                        <StackPanel Grid.Column="1">
-                            <TextBlock Text="Fin de la caída" FontSize="12" Foreground="{DynamicResource Ink2}"/>
-                            <TextBox x:Name="txtContFin" Height="28" Padding="6,4" Margin="0,3,0,0"/>
-                        </StackPanel>
-                    </Grid>
-                    <Grid Margin="0,0,0,8">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="80"/>
-                            <ColumnDefinition Width="140"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0" Margin="0,0,8,0">
-                            <TextBlock Text="ID Socio" FontSize="12" Foreground="{DynamicResource Ink2}"/>
-                            <TextBox x:Name="txtContSocioId" Height="28" Padding="6,4" Margin="0,3,0,0"/>
-                        </StackPanel>
-                        <StackPanel Grid.Column="1" Margin="0,0,8,0">
-                            <TextBlock Text="Hora en la hoja" FontSize="12" Foreground="{DynamicResource Ink2}"/>
-                            <TextBox x:Name="txtContFechaHora" Height="28" Padding="6,4" Margin="0,3,0,0"/>
-                        </StackPanel>
-                        <StackPanel Grid.Column="2">
-                            <TextBlock Text="Motivo (hoja y folio)" ToolTip="Por ejemplo: hoja 3, folio 12" FontSize="12" Foreground="{DynamicResource Ink2}"/>
-                            <TextBox x:Name="txtContMotivo" Height="28" Padding="6,4" MaxLength="300" Margin="0,3,0,0"/>
-                        </StackPanel>
-                    </Grid>
-                    <Grid Margin="0,0,0,8">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0" Margin="0,0,8,0">
-                            <TextBlock Text="Si la hora en la hoja se repite (atraso del reloj)" FontSize="12" Foreground="{DynamicResource Ink2}" TextWrapping="Wrap"/>
-                            <ComboBox x:Name="cmbContDesambiguacion" Height="28" Margin="0,3,0,0" SelectedIndex="0">
-                                <ComboBoxItem Content="La hora no se repite"/>
-                                <ComboBoxItem Content="Primera vez (antes de atrasar el reloj)"/>
-                                <ComboBoxItem Content="Segunda vez (después de atrasar el reloj)"/>
-                            </ComboBox>
-                        </StackPanel>
-                        <StackPanel Grid.Column="1">
-                            <TextBlock Text="Si el fin de la caída se repite (atraso del reloj)" FontSize="12" Foreground="{DynamicResource Ink2}" TextWrapping="Wrap"/>
-                            <ComboBox x:Name="cmbContDesambiguacionFin" Height="28" Margin="0,3,0,0" SelectedIndex="0">
-                                <ComboBoxItem Content="Automático / 2.ª vez (tras atrasar)"/>
-                                <ComboBoxItem Content="Primera vez (antes de atrasar el reloj)"/>
-                                <ComboBoxItem Content="Segunda vez (después de atrasar el reloj)"/>
-                            </ComboBox>
-                        </StackPanel>
-                    </Grid>
-                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,4,0,0">
-                        <Button x:Name="btnCargarContingencia"
-                                Style="{StaticResource TactilAction}"
-                                MinHeight="40" FontSize="14"
-                                Padding="16,0"
-                                Content="Cargar entrada de la hoja"
-                                Background="{DynamicResource Warn}"
-                                Foreground="{DynamicResource OnBrand}"
-                                Cursor="Hand"
-                                Click="btnCargarContingencia_Click"/>
-                    </StackPanel>
-                    <!-- Resultado de la carga histórica: neutro y separado del panel de decisión (no es una orden de admisión) -->
-                    <TextBlock x:Name="txtResultadoContingencia" FontSize="12" TextWrapping="Wrap" Margin="0,8,0,0" Visibility="Collapsed"/>
-                </StackPanel>
-                </Expander>
-            </Border>
-
-            <Border Style="{StaticResource Tarjeta}" Margin="0,8,0,0">
-                <Expander Header="Excepción de acceso">
-                <StackPanel TextElement.FontWeight="Normal" TextElement.Foreground="{DynamicResource Ink}" Margin="14,4,14,14">
-                    <TextBlock Text="Registra pases manuales o denegaciones excepcionales atribuidos al operador actual. Nunca se almacenan huellas en auditoría."
-                               FontSize="12"
-                               Foreground="{DynamicResource Ink2}"
-                               TextWrapping="Wrap"
-                               Margin="0,0,0,10"/>
-
-                    <Grid Margin="0,0,0,8">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="120"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0" Margin="0,0,8,0">
-                            <TextBlock Text="ID Socio (opcional)" FontSize="12" Foreground="{DynamicResource Ink2}"/>
-                            <TextBox x:Name="txtExcepcionSocioId" Height="28" Padding="6,4" Margin="0,3,0,0"/>
-                        </StackPanel>
-                        <StackPanel Grid.Column="1">
-                            <TextBlock Text="Referencia / Nombre (opcional)" FontSize="12" Foreground="{DynamicResource Ink2}"/>
-                            <TextBox x:Name="txtExcepcionReferencia" Height="28" Padding="6,4" MaxLength="100" Margin="0,3,0,0"/>
-                        </StackPanel>
-                    </Grid>
-
-                    <Grid Margin="0,0,0,8">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="160"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0" Margin="0,0,8,0">
-                            <TextBlock Text="Decisión" FontSize="12" Foreground="{DynamicResource Ink2}"/>
-                            <ComboBox x:Name="cmbDecisionExcepcion" Height="28" Margin="0,3,0,0" SelectedIndex="0">
-                                <ComboBoxItem Content="PERMITIDO"/>
-                                <ComboBoxItem Content="DENEGADO"/>
-                            </ComboBox>
-                        </StackPanel>
-                        <StackPanel Grid.Column="1">
-                            <TextBlock Text="Motivo (obligatorio, mín. 5 caracteres)" FontSize="12" Foreground="{DynamicResource Ink2}"/>
-                            <TextBox x:Name="txtMotivoExcepcion" Height="28" Padding="6,4" MaxLength="300" Margin="0,3,0,0"/>
-                        </StackPanel>
-                    </Grid>
-
-                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,4,0,0">
-                        <Button x:Name="btnRegistrarExcepcion"
-                                Style="{StaticResource TactilAction}"
-                                MinHeight="40" FontSize="14"
-                                Padding="16,0"
-                                Content="Registrar excepción"
-                                Background="{DynamicResource Brand}"
-                                Foreground="{DynamicResource OnBrand}"
-                                Cursor="Hand"
-                                Click="btnRegistrarExcepcion_Click"/>
-                    </StackPanel>
-
-                    <TextBlock x:Name="txtEstadoExcepcion"
-                               FontSize="12"
-                               TextWrapping="Wrap"
-                               Margin="0,8,0,0"
-                               Visibility="Collapsed"/>
-                </StackPanel>
-                </Expander>
-            </Border>
         </StackPanel>
         </ScrollViewer>
 

@@ -46,15 +46,30 @@
                 </StackPanel>
             </Border>
 
-            <!-- Auditoría -->
-            <Border x:Name="panelAuditoria" Style="{StaticResource GlassCard}" Padding="18" Margin="0,14,0,0">
-                <StackPanel>
-                    <TextBlock Text="Auditoría" FontSize="16" FontWeight="SemiBold"/>
-                    <TextBlock Style="{StaticResource MutedText}" TextWrapping="Wrap" Margin="0,4,0,12"
-                               Text="Consulta quién hizo cada operación y cuándo."/>
-                    <Button x:Name="auditoriaButton" HorizontalAlignment="Left" Style="{StaticResource SecondaryAction}" Content="Abrir auditoría" Click="auditoriaButton_Click"/>
-                </StackPanel>
-            </Border>
+            <!-- Usuarios y auditoría, lado a lado para que la vista quepa sin desplazarse -->
+            <Grid Margin="0,14,0,0">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition/>
+                    <ColumnDefinition Width="14"/>
+                    <ColumnDefinition/>
+                </Grid.ColumnDefinitions>
+                <Border x:Name="panelUsuarios" Style="{StaticResource GlassCard}" Padding="18">
+                    <StackPanel>
+                        <TextBlock Text="Usuarios" FontSize="16" FontWeight="SemiBold"/>
+                        <TextBlock Style="{StaticResource MutedText}" TextWrapping="Wrap" Margin="0,4,0,12"
+                                   Text="Cuentas, roles y contraseñas."/>
+                        <Button x:Name="usuariosButton" HorizontalAlignment="Left" Style="{StaticResource SecondaryAction}" Content="Administrar usuarios" Click="usuariosButton_Click"/>
+                    </StackPanel>
+                </Border>
+                <Border x:Name="panelAuditoria" Grid.Column="2" Style="{StaticResource GlassCard}" Padding="18">
+                    <StackPanel>
+                        <TextBlock Text="Auditoría" FontSize="16" FontWeight="SemiBold"/>
+                        <TextBlock Style="{StaticResource MutedText}" TextWrapping="Wrap" Margin="0,4,0,12"
+                                   Text="Quién hizo cada operación y cuándo."/>
+                        <Button x:Name="auditoriaButton" HorizontalAlignment="Left" Style="{StaticResource SecondaryAction}" Content="Abrir auditoría" Click="auditoriaButton_Click"/>
+                    </StackPanel>
+                </Border>
+            </Grid>
         </StackPanel>
     </ScrollViewer>
 </UserControl>

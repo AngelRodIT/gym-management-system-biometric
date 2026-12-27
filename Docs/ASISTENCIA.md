@@ -17,14 +17,14 @@ La vigencia se compara por **día calendario del gimnasio** (ver §8): la zona `
 | Estado | Cuándo | Motivo que ve recepción | Siguiente paso |
 | :--- | :--- | :--- | :--- |
 | `Admitir` | `fechaInicio` ≤ hoy ≤ `fechaFin` | Plan vigente hasta dd/MM/aaaa | Permitir el paso |
-| `Vencido` | `fechaFin` < hoy | El plan venció el dd/MM/aaaa | No admitir. Cobrar la renovación en Pagos y volver a pasar la huella; si procede, registrar una excepción con motivo |
+| `Vencido` | `fechaFin` < hoy | El plan venció el dd/MM/aaaa | No admitir. Cobrar la renovación en Pagos y volver a pasar la huella |
 | `SinPlan` | Sin plan asignado (`idMembresia` NULL, aunque quede una `fechaFin`) o sin `fechaFin` | No tiene plan asignado / sin vigencia registrada | No admitir. Ofrecer un plan o cobrar un pase de día |
 | `PendienteInicio` | `fechaInicio` > hoy | El plan inicia el dd/MM/aaaa | No admitir hasta esa fecha; si procede, pase de día |
 | `NoEncontrado` | El socio ya no existe (baja o eliminación) | Dado de baja o eliminado | No admitir. Verificar identidad; alta o pase de día |
 | `NoIdentificado` | La huella no coincide con ningún socio o falló el lector | Huella no reconocida | No admitir. Repetir la lectura o usar la entrada manual tras verificar la identidad |
 | `DatosNoDisponibles` | SQL no responde, tiempo de espera, permisos o cualquier fallo de lectura | No se pudo consultar la base de datos | No admitir automáticamente. Contingencia en papel ([OPERATIONS.md §6](OPERATIONS.md)) |
 
-Solo `Admitir` permite el paso. Las excepciones a la regla siguen el flujo existente de **excepción de acceso** con motivo obligatorio.
+Solo `Admitir` permite el paso. La interfaz ya no ofrece registrar **excepciones de acceso**: las anteriores se conservan en `dbo.ExcepcionesAcceso`, y `ServicioExcepcionesAcceso` sigue en Core.
 
 ## 3. Datos vigentes en cada acceso (sin caché)
 
@@ -74,6 +74,8 @@ Topología supuesta: uno o varios puestos de recepción contra la misma instanci
 - **Rechazos por huella de un socio identificado.** Si la huella identifica al socio y la decisión es `Vencido`, `SinPlan` o `PendienteInicio`, se guarda una fila en `dbo.AuditoriaOperaciones` (categoría `ACCESO`, operación `ACCESO_RECHAZO_HUELLA`, resultado `DENEGADO`, `entidadId` = socio, `motivo` = el estado, `detalle` con `SocioId=` y `Decision=`). Es un solo `INSERT ... WHERE NOT EXISTS` con `UPDLOCK, HOLDLOCK`: el mismo socio con el mismo motivo a menos de 60 s (`VentanaRechazoHuellaSegundos`), antes o después de la hora del evento, deja un solo registro, también con dos puestos a la vez; dos rechazos separados por 60 s o más se guardan ambos aunque sus escrituras terminen fuera de orden; otro motivo del mismo socio es otro registro. La comprobación usa el índice filtrado `IX_AuditoriaOperaciones_RechazoHuella` (migración `009_auditoria_rechazo_huella.sql`, también en `SistemaGimnasio.sql`), así el bloqueo queda en el rango de ese socio y no frena el resto de la auditoría. Se escribe después de confirmar la decisión y **en segundo plano**: `RegistrarPorHuella` devuelve el resultado al panel sin esperar la escritura, así que un SQL lento no retrasa la decisión visible. La escritura usa su propia conexión (con la misma identidad, `ConnectTimeout` acotado a 3 s) y `CommandTimeout` de 3 s; si falla o agota el tiempo, se descarta sin afectar la decisión ni la interfaz. Como no se espera, el rechazo puede quedar guardado unos instantes después de mostrarse el resultado (y, si la aplicación se cierra en ese momento o SQL no responde, puede no guardarse). No se guardan las huellas sin identificar, los fallos del lector ni los socios inexistentes. El rol de la aplicación ya tiene `SELECT, INSERT` en esa tabla: la migración solo crea el índice.
 
 ## 6. Carga posterior de la hoja de contingencia
+
+> **Retirada de la interfaz.** El sistema de acceso ya no ofrece este formulario porque el gimnasio no lo usa. El servicio, el procedimiento y las entradas `CONTINGENCIA` ya registradas se conservan; esta sección los describe por si se recupera.
 
 `ServicioAsistencia.RegistrarCargaContingencia(idMiembro, horaReal, inicioCaida, finCaida, motivo, desambiguacion, desambiguacionInicio, desambiguacionFin)` solo lo puede usar administración (`CargarAsistenciaContingencia`) y exige `ZonaHorariaGimnasio` en el puesto y la misma zona fijada en el servidor (migración 006).
 
@@ -158,4 +160,4 @@ La zona horaria del gimnasio define el «día» de la regla y la `FechaHora` reg
 - Si la caché biométrica no puede cargarse porque SQL no responde, o si SQL cae antes de abrir la vista, el recuadro muestra `DatosNoDisponibles` con la contingencia, no un error genérico.
 - Si la sesión del operador expiró, la vista lo indica y no registra nada.
 - **Relevo de operador (#122).** La entrada manual, la carga de contingencia y la entrada tras un cobro se registran en segundo plano y exigen la sesión de quien las pidió (`sesionEsperada`). Si antes de registrarse entra otro operador, o el mismo de nuevo, no se escribe nada. Como el bloqueo cierra esta ventana, el aviso «Entrada por revisar» aparece al iniciar sesión: dice qué entrada **no** quedó registrada y qué hacer. Si la conexión falló al guardarla, dice que está sin confirmar. Una entrada que sí se guardó no se anuncia. Si se bloquea con «Cobrar y dejar pasar» a medias o con resultado incierto, también se avisa. El detalle solo lo ve quien tiene el permiso de esa operación; los demás ven un texto sin datos, y el detalle se guarda, mientras la aplicación siga abierta, para quien sí pueda verlo. Si la sesión se bloquea con el aviso abierto, se oculta con las demás ventanas y vuelve a salir. Solo «Aceptar» cuenta como leído: cerrado con la X, vuelve a salir en el siguiente inicio de sesión (#125).
-- La lectura del lector no la pide un operador: queda a nombre de la sesión abierta en ese momento, también en el modo acceso, que conserva abierta la sesión de quien lo activó.
+- La lectura del lector no la pide un operador: queda a nombre de la sesión abierta en ese momento, también con la pantalla bloqueada, que conserva abierta la sesión de quien lo activó.
