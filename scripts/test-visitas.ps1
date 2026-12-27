@@ -366,8 +366,8 @@ namespace Gym_System.Tests
             OperadorAutenticado op = new OperadorAutenticado(
                 operadorId,
                 usuario,
-                "Recepcion SQL Aislada",
-                RolOperador.Recepcion,
+                "Administracion SQL Aislada",
+                RolOperador.Admin, // cobra con fechas fijas (#78)
                 ahora);
             IDisposable scope = SesionOperador.UsarContextoTemporal(op, ahora);
             return new RestablecedorSesionSql(scope);
@@ -611,7 +611,7 @@ namespace Gym_System.Tests
                 id,
                 "recep.visitas.wpf",
                 "Recepcion Pruebas WPF",
-                RolOperador.Recepcion,
+                RolOperador.Admin, // elige la fecha (#78)
                 true,
                 false,
                 ahora));
@@ -619,7 +619,7 @@ namespace Gym_System.Tests
                 1L,
                 "recep.visitas.wpf",
                 "Recepcion Pruebas WPF",
-                RolOperador.Recepcion,
+                RolOperador.Admin, // elige la fecha (#78)
                 ahora);
 
             using (SesionOperador.UsarContextoTemporal(recepPrueba))
@@ -672,7 +672,7 @@ namespace Gym_System.Tests
                 id,
                 "recep.visitas.wpf.form",
                 "Recepcion Pruebas WPF Formulario",
-                RolOperador.Recepcion,
+                RolOperador.Admin, // elige la fecha (#78)
                 true,
                 false,
                 ahora));
@@ -680,7 +680,7 @@ namespace Gym_System.Tests
                 1L,
                 "recep.visitas.wpf.form",
                 "Recepcion Pruebas WPF Formulario",
-                RolOperador.Recepcion,
+                RolOperador.Admin, // elige la fecha (#78)
                 ahora);
 
             using (SesionOperador.UsarContextoTemporal(recepPrueba))
@@ -926,6 +926,46 @@ namespace Gym_System.Tests
                     view.datePickerPago.SelectedDate != DateTime.Today)
                 {
                     fallos.Add("WPF 4 (reintento tras fallo): no guardó los datos conservados ni limpió tras confirmar.");
+                }
+            }
+
+            // Escenario WPF 5 (#78): recepción ve la fecha sin poder cambiarla; si el servidor ya está en otro día, reconfirma con la nueva
+            {
+                RepositorioVisitasFalso repo = new RepositorioVisitasFalso();
+                if (!new VisitasView(repo).datePickerPago.IsEnabled)
+                {
+                    fallos.Add("WPF 5: administración no puede cambiar la fecha.");
+                }
+
+                OperadorAutenticado recepcion = new OperadorAutenticado(2L, "recep.visitas.fecha", "Recepcion Fecha", RolOperador.Recepcion, DateTime.UtcNow);
+                Autorizacion.ConfigurarValidadorOperador(id => new OperadorResumen(id, "recep.visitas.fecha", "Recepcion Fecha", RolOperador.Recepcion, true, false, DateTime.UtcNow));
+                using (SesionOperador.UsarContextoTemporal(recepcion))
+                {
+                    VisitasView view = new VisitasView(repo);
+                    if (view.datePickerPago.IsEnabled || !view.datePickerPago.SelectedDate.HasValue ||
+                        System.Windows.Automation.AutomationProperties.GetName(view.datePickerPago) != "Fecha de pago. " + FechaCobro.AvisoSoloAdministrador ||
+                        !ToolTipService.GetShowOnDisabled(view.datePickerPago))
+                    {
+                        fallos.Add("WPF 5: recepción puede cambiar la fecha, no la ve o falta el motivo accesible.");
+                    }
+
+                    DateTime nueva = view.datePickerPago.SelectedDate.Value.AddDays(1);
+                    repo.ErrorSimulado = new FechaCobroNoPermitidaException(view.datePickerPago.SelectedDate.Value, nueva);
+                    view.txtNombre.Text = "Visitante Medianoche";
+                    view.txtPrecio.Text = "80";
+                    view.regPagoButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                    if (repo.Registradas.Count != 0 || view.datePickerPago.SelectedDate != nueva || view.txtNombre.Text != "Visitante Medianoche" || view.txtPrecio.Text != "80" ||
+                        view.txtEstadoFormulario.Text != repo.ErrorSimulado.Message)
+                    {
+                        fallos.Add("WPF 5: tras la medianoche no pidió confirmar con la fecha nueva o perdió los datos: " + view.txtEstadoFormulario.Text);
+                    }
+
+                    repo.ErrorSimulado = null;
+                    view.regPagoButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                    if (repo.Registradas.Count != 1 || repo.Registradas[0].Fecha != nueva || view.txtNombre.Text.Length != 0 || view.datePickerPago.SelectedDate != nueva)
+                    {
+                        fallos.Add("WPF 5: no guardó con la fecha nueva al confirmar otra vez o volvió a la del equipo.");
+                    }
                 }
             }
         }
@@ -1208,6 +1248,40 @@ namespace Gym_System.Tests
                     ExigirFilas(adminCs, "Visita cierre 47", 0);
                     if (Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.SesionesOperador WHERE CerradaUtc IS NULL AND OperadorId = " + Num(idOp) + " AND id = (SELECT MAX(id) FROM dbo.SesionesOperador WHERE OperadorId = " + Num(idOp) + ");") != 0)
                         throw new Exception("la sesión no quedó revocada en el servidor.");
+                });
+
+                Probar(resultados, "fecha (#78): recepción no guarda con otra fecha y, al cambiar el día en la zona del gimnasio, solo con la nueva", () =>
+                {
+                    // De UTC-12 a UTC+14 siempre cambia el día: es la medianoche, sin esperarla.
+                    Action<string> fijarZona = zona => NoQuery(adminCs, "DELETE FROM dbo.ConfiguracionGimnasio WHERE Clave = N'ZonaHorariaGimnasio'; " +
+                        "INSERT INTO dbo.ConfiguracionGimnasio (Clave, Valor) SELECT N'ZonaHorariaGimnasio', name FROM sys.time_zone_info WHERE name = N'" + zona + "';");
+                    Func<DateTime, FechaCobroNoPermitidaException> cobrar = fecha =>
+                    {
+                        try { visitas.InsertarVisita(new Visitas_agregar { Nombre = "Visita fecha 78", Precio = 50m, Fecha = fecha }); }
+                        catch (FechaCobroNoPermitidaException ex) { return ex; }
+                        return null;
+                    };
+                    const string filas = "SELECT COUNT_BIG(*) FROM dbo.Visitas WHERE nombre = N'Visita fecha 78';";
+                    try
+                    {
+                        using (SesionOperador.UsarContextoTemporal(Abrir(operadores, idOp)))
+                        {
+                            fijarZona("Dateline Standard Time");
+                            FechaCobroNoPermitidaException rechazo = cobrar(new DateTime(2020, 1, 1));
+                            if (rechazo == null) throw new Exception("guardó con una fecha pasada.");
+                            DateTime ayer = rechazo.FechaDelDia;
+                            if (cobrar(ayer.AddDays(1)) == null || Escalar(adminCs, filas) != 0) throw new Exception("guardó con una fecha futura.");
+                            if (cobrar(ayer) != null) throw new Exception("rechazó la fecha del día.");
+                            fijarZona("Line Islands Standard Time");
+                            rechazo = cobrar(ayer);
+                            if (rechazo == null || rechazo.FechaDelDia <= ayer || Escalar(adminCs, filas) != 1) throw new Exception("pasada la medianoche guardó con la fecha anterior.");
+                            if (cobrar(rechazo.FechaDelDia) != null || Escalar(adminCs, filas) != 2) throw new Exception("no guardó con la fecha nueva.");
+                        }
+                    }
+                    finally
+                    {
+                        NoQuery(adminCs, "DELETE FROM dbo.ConfiguracionGimnasio WHERE Clave = N'ZonaHorariaGimnasio';");
+                    }
                 });
             }
             finally
@@ -1496,7 +1570,7 @@ CREATE TABLE dbo.Operadores
 );
 
 INSERT INTO dbo.Operadores (usuario, nombreCompleto, rol, claveHash, claveSal, claveIteraciones, claveAlgoritmo, activo, requiereCambioClave)
-VALUES (N'recep.sql.test', N'Recepcion SQL Aislada', N'recepcion', N'HASH_SINTETICO', N'SAL_SINTETICA', 600000, N'PBKDF2-HMAC-SHA256', 1, 0);
+VALUES (N'recep.sql.test', N'Administracion SQL Aislada', N'admin', N'HASH_SINTETICO', N'SAL_SINTETICA', 600000, N'PBKDF2-HMAC-SHA256', 1, 0);
 
 CREATE TABLE dbo.AuditoriaOperaciones
 (
@@ -1787,8 +1861,8 @@ IF EXISTS (SELECT 1 FROM sys.server_principals WHERE name = N'$runtimeLogin') DR
     Assert-Check "Unhandled exception guard in test-visitas.ps1" $false "Excepción no controlada: $($_.Exception.Message) $errPos"
 }
 
-# Con -RequireSql deben ejecutarse además los 6 casos de la sección 3 y los 4 de la sección 4 (ningún SKIP).
-$minimumExpectedChecks = if ($RequireSql) { 22 } else { 12 }
+# Con -RequireSql deben ejecutarse además los 6 casos de la sección 3 y los 5 de la sección 4 (ningún SKIP).
+$minimumExpectedChecks = if ($RequireSql) { 23 } else { 12 }
 if ($totalChecks -lt $minimumExpectedChecks) {
     Assert-Check "Minimum executed check count ($minimumExpectedChecks)" $false "Solo se ejecutaron $totalChecks comprobaciones (posible terminación prematura)."
 }
