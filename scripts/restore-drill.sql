@@ -1,4 +1,4 @@
-/*
+﻿/*
 ================================================================================
  Gym System - Simulación Segura de Restauración Aislada (Restore Drill)
  Archivo: scripts/restore-drill.sql
@@ -282,6 +282,13 @@ BEGIN TRY
         @pUltPago         = @UltPago OUTPUT,
         @pUltVisita       = @UltVisita OUTPUT;
 
+    -- Intentos de visita (migración 018): solo si el respaldo ya los tiene.
+    DECLARE @CountReferenciasVisita INT = NULL;
+    DECLARE @SqlReferenciasVisita NVARCHAR(MAX) = N'
+    IF OBJECT_ID(N''' + REPLACE(QUOTENAME(@TargetDatabase), N'''', N'''''') + N'.dbo.VisitasReferencias'', N''U'') IS NOT NULL
+        SELECT @pCount = COUNT(*) FROM ' + QUOTENAME(@TargetDatabase) + N'.dbo.VisitasReferencias;';
+    EXEC sp_executesql @SqlReferenciasVisita, N'@pCount INT OUTPUT', @pCount = @CountReferenciasVisita OUTPUT;
+
     -- Ventas de productos (migración 016): solo si el respaldo ya las tiene; uno anterior se sigue validando igual.
     DECLARE @CountVentas INT = NULL, @CountCanceladas INT = NULL, @CountAnuladas INT = NULL, @CountEmitidas INT = NULL, @TotalVentas DECIMAL(18,2) = NULL, @UltVenta DATETIME = NULL;
     DECLARE @SqlVentas NVARCHAR(MAX) = N'
@@ -326,7 +333,7 @@ BEGIN TRY
     PRINT N'  - Registros en Membresias: ' + CAST(@CountMembresias AS NVARCHAR(20));
     PRINT N'  - Registros en Miembros:   ' + CAST(@CountMiembros AS NVARCHAR(20)) + N' (Último registro: ' + ISNULL(CONVERT(NVARCHAR(30), @UltMiembro, 120), N'N/A') + N')';
     PRINT N'  - Registros en Pagos:      ' + CAST(@CountPagos AS NVARCHAR(20)) + N' (Suma Monto: ' + CAST(@TotalPagos AS NVARCHAR(30)) + N', Último pago: ' + ISNULL(CONVERT(NVARCHAR(30), @UltPago, 120), N'N/A') + N')';
-    PRINT N'  - Registros en Visitas:    ' + CAST(@CountVisitas AS NVARCHAR(20)) + N' (Suma Precio: ' + CAST(@TotalVisitas AS NVARCHAR(30)) + N', Última visita: ' + ISNULL(CONVERT(NVARCHAR(30), @UltVisita, 120), N'N/A') + N')';
+    PRINT N'  - Registros en Visitas:    ' + CAST(@CountVisitas AS NVARCHAR(20)) + N' (Suma Precio: ' + CAST(@TotalVisitas AS NVARCHAR(30)) + N', Última visita: ' + ISNULL(CONVERT(NVARCHAR(30), @UltVisita, 120), N'N/A') + N', Intentos emitidos: ' + ISNULL(CAST(@CountReferenciasVisita AS NVARCHAR(20)), N'sin la migración 018') + N')';
     IF @CountVentas IS NULL
         PRINT N'  - Ventas de productos:     sin la migración 016 en este respaldo';
     ELSE
