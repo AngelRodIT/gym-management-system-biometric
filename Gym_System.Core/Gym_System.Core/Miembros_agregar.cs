@@ -839,15 +839,31 @@ namespace Gym_System.Core
             _reloj = reloj ?? (() => DateTime.Now);
         }
 
+        /// <summary>
+        /// Lo que se muestra cuando <see cref="RegistrarAlta"/> o <see cref="GuardarEdicion"/> rechazan la sesión o el permiso: no se
+        /// escribió nada, así que no es un guardado sin confirmar. Al terminar la sesión la ventana se cierra y lo capturado se
+        /// descarta (#111).
+        /// </summary>
+        public static string MensajeNoGuardado(AutorizacionException rechazo, long sesion)
+        {
+            string mensaje = "No se guardó: no se escribió ningún dato del socio. " + rechazo.Message;
+            return SesionOperador.EstaAutenticado && SesionOperador.Generacion == sesion
+                ? mensaje
+                : mensaje + " Hay que volver a capturar los datos.";
+        }
+
         // El repositorio vuelve a autorizar: solo escribe en la sesión que pidió este guardado, no en la de quien entre después.
-        private void LigarASesion(OperadorAutenticado operador)
+        private void LigarASesion(long sesion)
         {
             if (_repositorio is Miembro_Conexion conexion)
             {
-                conexion.SesionEsperada = SesionOperador.ObtenerGeneracionSiCoincide(operador);
+                conexion.SesionEsperada = sesion;
             }
         }
 
+        /// <param name="sesionEsperada">
+        /// <see cref="SesionOperador.Generacion"/> al pulsar Guardar: con otra sesión, aunque sea de la misma cuenta, se rechaza.
+        /// </param>
         public MiembroGuardadoResultado RegistrarAlta(
             string nombreTexto,
             string telefonoTexto,
@@ -855,7 +871,8 @@ namespace Gym_System.Core
             string edadTexto,
             string templateHuellaXml = null,
             string estadoInicial = MiembrosValidador.EstadoInicialPorDefecto,
-            long? versionHuellasComparada = null)
+            long? versionHuellasComparada = null,
+            long? sesionEsperada = null)
         {
             if (Interlocked.CompareExchange(ref _operacionEnCurso, 1, 0) != 0)
             {
@@ -866,8 +883,10 @@ namespace Gym_System.Core
             {
                 OperadorAutenticado operador = Autorizacion.Exigir(
                     PermisoOperacion.AltaSocio,
-                    "Registrar nuevo socio");
-                LigarASesion(operador);
+                    "Registrar nuevo socio",
+                    sesionEsperada,
+                    out long sesion);
+                LigarASesion(sesion);
 
                 if (_altaConfirmada)
                 {
@@ -954,13 +973,15 @@ namespace Gym_System.Core
             }
         }
 
+        /// <param name="sesionEsperada">Igual que en <see cref="RegistrarAlta"/>.</param>
         public MiembroGuardadoResultado GuardarEdicion(
             long idUsuario,
             string nombreTexto,
             string telefonoTexto,
             string direccionTexto,
             string edadTexto,
-            MiembroDatosOriginales originales = null)
+            MiembroDatosOriginales originales = null,
+            long? sesionEsperada = null)
         {
             if (Interlocked.CompareExchange(ref _operacionEnCurso, 1, 0) != 0)
             {
@@ -971,8 +992,10 @@ namespace Gym_System.Core
             {
                 OperadorAutenticado operador = Autorizacion.Exigir(
                     PermisoOperacion.EditarSocio,
-                    "Editar datos de socio");
-                LigarASesion(operador);
+                    "Editar datos de socio",
+                    sesionEsperada,
+                    out long sesion);
+                LigarASesion(sesion);
 
                 MiembrosValidacionResultado validacion = originales != null
                     ? MiembrosValidador.ValidarDatosEdicion(

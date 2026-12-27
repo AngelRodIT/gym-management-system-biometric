@@ -220,6 +220,15 @@ namespace Gym_System.Core
         public static OperadorAutenticado Exigir(PermisoOperacion permiso, string contextoOperacion = null, long? sesionEsperada = null)
         {
             long generacion;
+            return Exigir(permiso, contextoOperacion, sesionEsperada, out generacion);
+        }
+
+        /// <summary>
+        /// Igual, y devuelve la generación de la sesión autorizada, leída junto con el operador. Consultarla después no sirve: si la
+        /// misma cuenta abre otra sesión entretanto, se tomaría la nueva por la que se autorizó (#111).
+        /// </summary>
+        internal static OperadorAutenticado Exigir(PermisoOperacion permiso, string contextoOperacion, long? sesionEsperada, out long generacion)
+        {
             OperadorAutenticado actual = ValidarSesionVigenteYActiva(permiso, contextoOperacion, out generacion, sesionEsperada);
 
             if (!TienePermiso(actual.Rol, permiso))
