@@ -943,10 +943,14 @@ public static class Prueba
             int archivos = Directory.GetFiles(carpeta).Length;
             File.WriteAllText(Path.Combine(carpeta, "puesto.txt"), "dañado");
             Guid reparado = leer(carpeta), trasReparar = leer(carpeta);
+            // De solo lectura no se puede reescribir, pero el que ya tiene sigue siendo el de este puesto.
+            File.SetAttributes(Path.Combine(carpeta, "puesto.txt"), FileAttributes.ReadOnly);
+            Guid soloLectura = leer(carpeta);
+            File.SetAttributes(Path.Combine(carpeta, "puesto.txt"), FileAttributes.Normal);
             File.WriteAllText(ocupada, "no es una carpeta");
             Guid sinGuardar = leer(ocupada);
-            Comprobar("El identificador del puesto se conserva entre ejecuciones; dañado o sin poder guardarse, se usa otro", primero != Guid.Empty && primero == segundo && archivos == 1 &&
-                reparado != primero && reparado != Guid.Empty && reparado == trasReparar && sinGuardar != Guid.Empty, primero + " / " + reparado + " / " + sinGuardar);
+            Comprobar("El identificador del puesto se conserva entre ejecuciones, también si el archivo es de solo lectura; dañado o sin poder guardarse, se usa otro", primero != Guid.Empty && primero == segundo && archivos == 1 &&
+                reparado != primero && reparado != Guid.Empty && reparado == trasReparar && soloLectura == reparado && sinGuardar != Guid.Empty, primero + " / " + reparado + " / " + sinGuardar);
         }
 
         // Varias instancias que arrancan a la vez, sin archivo o con uno dañado, acaban con el mismo identificador.

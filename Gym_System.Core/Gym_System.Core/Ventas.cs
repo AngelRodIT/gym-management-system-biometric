@@ -211,12 +211,10 @@ namespace Gym_System.Core
                     // primera; las demás esperan y usan el suyo.
                     using (FileStream archivo = new FileStream(ruta, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
                     {
-                        byte[] contenido = new byte[64];
-                        int leidos = archivo.Read(contenido, 0, contenido.Length);
-                        Guid guardado;
-                        if (Guid.TryParse(Encoding.ASCII.GetString(contenido, 0, leidos).Trim(), out guardado) && guardado != Guid.Empty) return guardado;
+                        Guid? guardado = Leer(archivo);
+                        if (guardado.HasValue) return guardado.Value;
 
-                        contenido = Encoding.ASCII.GetBytes(nuevo.ToString("D"));
+                        byte[] contenido = Encoding.ASCII.GetBytes(nuevo.ToString("D"));
                         archivo.SetLength(0);
                         archivo.Write(contenido, 0, contenido.Length);
                     }
@@ -230,9 +228,28 @@ namespace Gym_System.Core
                 }
                 catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
                 {
-                    return nuevo;
+                    // Sin permiso para escribirlo (por ejemplo, de solo lectura), el que ya tiene sigue valiendo.
+                    try
+                    {
+                        using (FileStream archivo = new FileStream(ruta, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                        {
+                            return Leer(archivo) ?? nuevo;
+                        }
+                    }
+                    catch (Exception otra) when (otra is IOException || otra is UnauthorizedAccessException)
+                    {
+                        return nuevo;
+                    }
                 }
             }
+        }
+
+        private static Guid? Leer(FileStream archivo)
+        {
+            byte[] contenido = new byte[64];
+            int leidos = archivo.Read(contenido, 0, contenido.Length);
+            Guid guardado;
+            return Guid.TryParse(Encoding.ASCII.GetString(contenido, 0, leidos).Trim(), out guardado) && guardado != Guid.Empty ? guardado : (Guid?)null;
         }
     }
 
