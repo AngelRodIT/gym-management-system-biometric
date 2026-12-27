@@ -5,6 +5,7 @@ using System.Data;
 using System.Globalization;
 using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
@@ -26,6 +27,8 @@ namespace Sistema_Gimnasio
         private readonly HashSet<long> _cobrosReconocidos = new HashSet<long>();
         private bool _cobroEnCurso;
         private bool _modoTactil;
+        // Solo administración elige la fecha; los demás cobran con la del día que da el servidor (#78).
+        private readonly bool _puedeCambiarFecha;
 
         // Presentación táctil (PagoButWindow.Tactil.cs). Son métodos parciales: si ese archivo no se compila
         // (p. ej. una prueba que compila este archivo suelto) las llamadas desaparecen y la vista clásica no cambia.
@@ -77,6 +80,15 @@ namespace Sistema_Gimnasio
                 : mostrarMensaje(mensaje, titulo, botones, icono);
 
             InitializeComponent();
+            _puedeCambiarFecha = Autorizacion.TienePermisoActual(PermisoOperacion.CobrarFechaDistinta);
+            if (!_puedeCambiarFecha)
+            {
+                // Un control desactivado no recibe el foco: el motivo va en su nombre y en la ayuda emergente.
+                AutomationProperties.SetName(datePickerPago, "Fecha de pago. " + FechaCobro.AvisoSoloAdministrador);
+                datePickerPago.ToolTip = FechaCobro.AvisoSoloAdministrador;
+                ToolTipService.SetShowOnDisabled(datePickerPago, true);
+            }
+
             _idMiembro = idMiembro;
             _modoTactil = modoTactil;
 
@@ -86,6 +98,7 @@ namespace Sistema_Gimnasio
             cmbPeriodos.ItemsSource = PeriodosCobro.Opciones;
             cmbPeriodos.SelectedItem = PeriodosCobro.PorDefecto;
             datePickerPago.SelectedDate = DateTime.Today;
+            MostrarFechaDelDia();
             RestaurarOperacionPendiente();
             if (_modoTactil)
             {
@@ -430,6 +443,21 @@ namespace Sistema_Gimnasio
             }
         }
 
+        // Solo informativo: la fecha se vuelve a pedir al preparar el resumen y se comprueba al registrar el cobro.
+        private void MostrarFechaDelDia()
+        {
+            if (_puedeCambiarFecha || !SesionOperador.EstaAutenticado) return;
+
+            try
+            {
+                datePickerPago.SelectedDate = _crearMiembroConexion().ObtenerFechaDelDia();
+            }
+            catch (Exception)
+            {
+                // Sin respuesta del servidor queda la de este equipo; tampoco se podrá preparar el resumen.
+            }
+        }
+
         private void CargarComboMediosPago()
         {
             cmbMedioPago.ItemsSource = MedioPagoCatalogo.ObtenerOpciones();
@@ -649,6 +677,13 @@ namespace Sistema_Gimnasio
             try
             {
                 Miembro_Conexion conexion = _crearMiembroConexion();
+                if (!_puedeCambiarFecha)
+                {
+                    // La ventana puede llevar abierta desde ayer.
+                    fechaPago = conexion.ObtenerFechaDelDia();
+                    datePickerPago.SelectedDate = fechaPago;
+                }
+
                 ResumenCobro resumen = conexion.PrepararResumenCobro(_idMiembro, seleccionada.id, fechaPago, PeriodosSeleccionados);
                 _coordinador.MostrarResumen(resumen, medioSeleccionado);
                 ActualizarInterfazEstado();
@@ -856,6 +891,7 @@ namespace Sistema_Gimnasio
                         "Cobro pendiente anulado (Ref: {0}). No se realizó ningún cargo. Selecciona plan y medio de pago para un cobro nuevo.",
                         resultado.ReferenciaOperacion));
                     CargarComboMembresias();
+                    MostrarFechaDelDia();
                     cmbMedioPago.SelectedIndex = -1;
                     cmbPeriodos.SelectedItem = PeriodosCobro.PorDefecto;
                     return;
@@ -1128,7 +1164,7 @@ namespace Sistema_Gimnasio
 
                 // Vincular la referencia al socio titular en el servidor antes del intento de cobro
                 // (migración 007) para rechazar cualquier anulación cruzada por otro socio.
-                await Task.Run(() => conexion.RegistrarReferenciaPendiente(_idMiembro, referenciaOperacion));
+                await Task.Run(() => conexion.RegistrarReferenciaPendiente(_idMiembro, referenciaOperacion, fechaPago));
                 cobroEnviadoAlServidor = true;
 
                 // Registro atómico transaccional e idempotente con validación de plan mostrado, medio de pago y comprobante interno.
@@ -1180,6 +1216,27 @@ namespace Sistema_Gimnasio
 
                 _coordinador.MostrarCobroPrevio(ex.Aviso);
             }
+            catch (FechaCobroNoPermitidaException ex) when (tienePendienteSocio)
+            {
+                // Core ya no recuerda la fecha de esta pendiente. No se descarta: solo anularla en el servidor garantiza que nadie la complete.
+                string detalle = string.Format(
+                    CultureInfo.CurrentCulture,
+                    "Este cobro pendiente es del {0:dd/MM/yyyy} y ya no se puede reintentar con esa fecha.\n\nPulsa «Verificar estado del cobro». Si no está registrado, pulsa «Anular cobro pendiente» y cobra de nuevo con la fecha de hoy ({1:dd/MM/yyyy}).",
+                    ex.FechaSolicitada,
+                    ex.FechaDelDia);
+                _coordinador.RegistrarResultadoIncierto(referenciaPendiente, detalle, verificadoNoExiste: false, planMostrado: planMostrado, medioPago: medioPago);
+                ActualizarInterfazEstado();
+                _mostrarMensaje(detalle, "Cobro pendiente de verificar", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+            catch (FechaCobroNoPermitidaException ex)
+            {
+                // Pasó la medianoche con el resumen abierto: no hubo cargo. Se conserva lo elegido y se vuelve a confirmar con la fecha nueva.
+                _controlReintento.DescartarPendiente(_idMiembro, idMembresia, fechaPago, monto);
+                datePickerPago.SelectedDate = ex.FechaDelDia;
+                _coordinador.RegistrarRechazoLimpio(ex.Message);
+                ActualizarInterfazEstado();
+                _mostrarMensaje(ex.Message, "Confirma con la fecha de hoy", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
             catch (PlanModificadoDuranteCobroException ex)
             {
                 // El servidor revirtió la transacción antes de insertar: no se generó ningún cobro.
@@ -1204,6 +1261,7 @@ namespace Sistema_Gimnasio
                 _controlReintento.DescartarPendiente(_idMiembro, idMembresia, fechaPago, monto);
                 _coordinador.RegistrarAnulacion(ex.Message);
                 CargarComboMembresias();
+                MostrarFechaDelDia();
                 cmbMedioPago.SelectedIndex = -1;
                 cmbPeriodos.SelectedItem = PeriodosCobro.PorDefecto;
                 ActualizarInterfazEstado();
@@ -1348,7 +1406,7 @@ namespace Sistema_Gimnasio
             cmbMembresias.IsEnabled = edicionHabilitada;
             cmbPeriodos.IsEnabled = edicionHabilitada;
             cmbMedioPago.IsEnabled = edicionHabilitada;
-            datePickerPago.IsEnabled = edicionHabilitada;
+            datePickerPago.IsEnabled = edicionHabilitada && _puedeCambiarFecha;
             btnRevisarResumen.IsEnabled = edicionHabilitada;
 
             // Visibilidad de paneles según estado

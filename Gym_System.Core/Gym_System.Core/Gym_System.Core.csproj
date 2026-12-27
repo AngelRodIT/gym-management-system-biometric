@@ -68,6 +68,7 @@
     <Compile Include="Seguridad\ClaveHasher.cs" />
     <Compile Include="Seguridad\SesionOperador.cs" />
     <Compile Include="Seguridad\Autorizacion.cs" />
+    <Compile Include="Seguridad\FechaCobro.cs" />
     <Compile Include="Seguridad\Auditoria.cs" />
     <Compile Include="Seguridad\Auditoria_conexion.cs" />
     <Compile Include="Seguridad\Operadores_conexion.cs" />

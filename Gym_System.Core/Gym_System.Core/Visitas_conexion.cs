@@ -88,6 +88,13 @@ namespace Gym_System.Core
                             renovarEnServidor: true,
                             alRevertirAntesDeCerrar: revertirSeguro);
 
+                        FechaCobroNoPermitidaException fechaRechazada = FechaCobro.Evaluar(conn, transaccion, operador, visitaValidada.Fecha.Value);
+                        if (fechaRechazada != null)
+                        {
+                            transaccion.Rollback();
+                            throw FechaCobro.Denegar(fechaRechazada, "Cobrar visita", operador);
+                        }
+
                         // OUTPUT INSERTED.id INTO @Insertado devuelve el identificador tanto con SET NOCOUNT ON
                         // como con triggers AFTER INSERT habilitados (evitando SQL Error 334 y duplicados al reintentar).
                         const string query =

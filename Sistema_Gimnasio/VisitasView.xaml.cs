@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Data;
 using System.Globalization;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Data;
@@ -22,6 +23,7 @@ namespace Sistema_Gimnasio
         private DatePickerTextBox _datePickerTextBox;
         private string _textoFechaInvalido;
         private bool _actualizandoFechaInternamente;
+        private bool _puedeCambiarFecha;
 
         private Brush _bordeOriginalNombre;
         private Brush _bordeOriginalPrecio;
@@ -82,6 +84,16 @@ namespace Sistema_Gimnasio
 
             datePickerPago.Loaded += datePickerPago_Loaded;
             EstablecerFechaSeleccionadaInterna(DateTime.Today);
+
+            _puedeCambiarFecha = Autorizacion.TienePermisoActual(PermisoOperacion.CobrarFechaDistinta);
+            datePickerPago.IsEnabled = _puedeCambiarFecha;
+            if (!_puedeCambiarFecha)
+            {
+                // Un control desactivado no recibe el foco: el motivo va en su nombre y en la ayuda emergente (#78).
+                AutomationProperties.SetName(datePickerPago, "Fecha de pago. " + FechaCobro.AvisoSoloAdministrador);
+                datePickerPago.ToolTip = FechaCobro.AvisoSoloAdministrador;
+                ToolTipService.SetShowOnDisabled(datePickerPago, true);
+            }
         }
 
         private void EstablecerFechaSeleccionadaInterna(DateTime? fecha)
@@ -136,6 +148,13 @@ namespace Sistema_Gimnasio
             }
             catch (AutorizacionException ex)
             {
+                MostrarEstadoError(ex.Message);
+                return;
+            }
+            catch (FechaCobroNoPermitidaException ex)
+            {
+                // La vista llevaba abierta desde ayer: se pone la fecha de hoy y se vuelve a confirmar.
+                EstablecerFechaSeleccionadaInterna(ex.FechaDelDia);
                 MostrarEstadoError(ex.Message);
                 return;
             }
@@ -435,7 +454,8 @@ namespace Sistema_Gimnasio
         {
             txtNombre.Text = string.Empty;
             txtPrecio.Text = string.Empty;
-            EstablecerFechaSeleccionadaInterna(DateTime.Today);
+            // Sin permiso para cambiarla, la que el servidor acaba de aceptar es la del día.
+            if (_puedeCambiarFecha) EstablecerFechaSeleccionadaInterna(DateTime.Today);
             LimpiarErroresCampos();
         }
 

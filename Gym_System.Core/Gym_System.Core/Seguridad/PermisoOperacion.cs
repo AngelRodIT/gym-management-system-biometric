@@ -9,6 +9,8 @@ namespace Gym_System.Core
         CobrarPlan = 1,
         CobrarVisita = 2,
         VerVisitas = 3,
+        // Solo administración: registrar un cobro (plan o visita) con una fecha distinta a la del día (#78)
+        CobrarFechaDistinta = 4,
 
         // Socios (recepción: consulta, alta y edición; administración: también baja)
         VerSocios = 10,

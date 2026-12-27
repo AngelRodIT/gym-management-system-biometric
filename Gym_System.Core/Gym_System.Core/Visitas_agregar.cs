@@ -463,6 +463,10 @@ namespace Gym_System.Core
             {
                 throw;
             }
+            catch (FechaCobroNoPermitidaException)
+            {
+                throw;
+            }
             catch (Exception ex)
             {
                 string mensajeError = "No se pudo guardar la visita en SQL Server. " +
