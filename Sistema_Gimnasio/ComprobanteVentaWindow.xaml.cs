@@ -23,6 +23,7 @@ namespace Sistema_Gimnasio
 
         private void btnImprimir_Click(object sender, RoutedEventArgs e)
         {
+            long sesion = SesionOperador.Generacion;
             try
             {
                 Autorizacion.Exigir(PermisoOperacion.VerVentas, "Imprimir comprobante de venta");
@@ -38,6 +39,8 @@ namespace Sistema_Gimnasio
             }
             catch (Exception ex)
             {
+                // El diálogo del sistema pudo fallar después de un bloqueo: el error no es de quien entró.
+                if (!SesionOperador.EstaAutenticado || SesionOperador.Generacion != sesion) return;
                 MessageBox.Show(this, "No se pudo imprimir el comprobante: " + ex.Message, "Error de impresión", MessageBoxButton.OK, MessageBoxImage.Error);
             }
         }

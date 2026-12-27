@@ -39,6 +39,11 @@ namespace Sistema_Gimnasio
 
         public decimal Importe { get { return Precio * Cantidad; } }
 
+        internal RenglonCarrito Copiar()
+        {
+            return new RenglonCarrito { ProductoId = ProductoId, Nombre = Nombre, Categoria = Categoria, Precio = Precio, Cantidad = Cantidad };
+        }
+
         public string DetalleTexto { get { return Cantidad.ToString(CultureInfo.InvariantCulture) + " × " + Precio.ToString("C2", Mexico); } }
 
         public event PropertyChangedEventHandler PropertyChanged;
@@ -46,6 +51,36 @@ namespace Sistema_Gimnasio
         private void Avisar(string propiedad)
         {
             PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propiedad));
+        }
+    }
+
+    /// <summary>
+    /// Venta enviada a SQL Server cuyo resultado aún no conoce el operador. Es de la aplicación y no de la vista: sobrevive a cambiar de
+    /// sección, al bloqueo y al cambio de operador, y mientras exista no se puede cobrar otra (mismo criterio que
+    /// <see cref="RegistroReferenciasCobroPendientes"/>). Solo se usa desde el hilo de la interfaz.
+    /// </summary>
+    internal sealed class VentaPendiente
+    {
+        public static VentaPendiente Actual { get; set; }
+
+        /// <summary>
+        /// Ventas cuyo resultado ya vio un operador, o que reconoció como distintas: repetirlas no necesita aviso. Al cerrar la
+        /// aplicación se olvida, y entonces manda lo que diga el servidor.
+        /// </summary>
+        public static HashSet<long> Conocidas { get; } = new HashSet<long>();
+
+        public SolicitudVenta Solicitud { get; }
+
+        /// <summary>Copia de los renglones como los vio el operador, para mostrarlos otra vez.</summary>
+        public List<RenglonCarrito> Renglones { get; }
+
+        /// <summary>SQL Server ya confirmó la venta y solo falta mostrar su comprobante. Null: no se sabe si se registró.</summary>
+        public long? VentaId { get; set; }
+
+        public VentaPendiente(CarritoVenta carrito, SolicitudVenta solicitud)
+        {
+            Solicitud = solicitud;
+            Renglones = carrito.Renglones.Select(r => r.Copiar()).ToList();
         }
     }
 
@@ -114,6 +149,14 @@ namespace Sistema_Gimnasio
         {
             Renglones.Clear();
             ReferenciaOperacion = CobroReferencia.GenerarNueva();
+        }
+
+        /// <summary>Vuelve a mostrar una venta pendiente, con su misma referencia.</summary>
+        internal void Restaurar(VentaPendiente pendiente)
+        {
+            Renglones.Clear();
+            foreach (RenglonCarrito r in pendiente.Renglones) Renglones.Add(r.Copiar());
+            ReferenciaOperacion = pendiente.Solicitud.ReferenciaOperacion;
         }
 
         /// <summary>

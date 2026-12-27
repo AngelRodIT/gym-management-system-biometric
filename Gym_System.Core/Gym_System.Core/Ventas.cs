@@ -140,6 +140,21 @@ namespace Gym_System.Core
     }
 
     /// <summary>
+    /// La venta quedó registrada (SQL confirmó el COMMIT), pero falló la lectura de su comprobante. No hay que volver a cobrarla:
+    /// se consulta con <see cref="Ventas_conexion.ObtenerVenta"/>.
+    /// </summary>
+    public sealed class VentaSinComprobanteException : Exception
+    {
+        public long VentaId { get; }
+
+        public VentaSinComprobanteException(long ventaId, Exception causa)
+            : base("La venta quedó registrada, pero no se pudo leer su comprobante." + (causa != null ? " Detalle: " + causa.Message : string.Empty), causa)
+        {
+            VentaId = ventaId;
+        }
+    }
+
+    /// <summary>
     /// Ventas de productos del gimnasio (migración 016): catálogo, venta, historial, comprobante y cancelación.
     /// Toda escritura pasa por un procedimiento que valida el token de la sesión; el servidor calcula el total, comprueba los
     /// precios y guarda la hora. Recepción vende y consulta; solo administración cambia el catálogo y cancela.
@@ -345,7 +360,8 @@ namespace Gym_System.Core
         /// <summary>
         /// Registra la venta y devuelve su comprobante. El servidor pone la hora, calcula el total con los precios vigentes y
         /// rechaza con <see cref="CatalogoCambiadoException"/> si alguno cambió desde que se mostró. Con la misma referencia que una
-        /// venta ya registrada devuelve esa venta (<see cref="Venta.EraExistente"/>) sin cobrar otra vez.
+        /// venta ya registrada devuelve esa venta (<see cref="Venta.EraExistente"/>) sin cobrar otra vez. Si se registró pero no se
+        /// puede leer su comprobante, lanza <see cref="VentaSinComprobanteException"/>.
         /// </summary>
         /// <param name="sesionEsperada">Sesión en la que el operador confirmó la venta: si ya es otra, no se registra (#120).</param>
         public Venta RegistrarVenta(SolicitudVenta solicitud, long? sesionEsperada = null)
@@ -383,7 +399,6 @@ namespace Gym_System.Core
                 throw new ArgumentException("El total de la venta es demasiado alto.", nameof(solicitud));
             }
 
-            long ventaId;
             using (SqlConnection conn = Abrir())
             using (SqlCommand cmd = Procedimiento("dbo.usp_Venta_Registrar", conn))
             {
@@ -402,16 +417,72 @@ namespace Gym_System.Core
                     throw new InvalidOperationException("SQL Server no confirmó la venta. Revisa el historial antes de volver a cobrar.");
                 }
 
-                ventaId = Convert.ToInt64(id.Value, CultureInfo.InvariantCulture);
-                Venta venta = LeerVenta(conn, ventaId);
+                long ventaId = Convert.ToInt64(id.Value, CultureInfo.InvariantCulture);
+                Venta venta;
+                try
+                {
+                    venta = LeerVenta(conn, ventaId);
+                }
+                catch (Exception ex)
+                {
+                    throw new VentaSinComprobanteException(ventaId, ex);
+                }
+
                 if (venta == null)
                 {
-                    throw new InvalidOperationException("La venta se registró, pero no se pudo leer su comprobante. Búscala en el historial.");
+                    throw new VentaSinComprobanteException(ventaId, null);
                 }
 
                 venta.EraExistente = string.Equals(estado.Value as string, "YA_REGISTRADA", StringComparison.Ordinal);
                 return venta;
             }
+        }
+
+        /// <summary>
+        /// Venta registrada con esa referencia, de cualquier operador; null si no hay ninguna. Espera a que termine un registro en curso
+        /// con la misma referencia (mismo bloqueo que toma el procedimiento): así no se da por inexistente lo que está a punto de confirmarse.
+        /// </summary>
+        public Venta BuscarVentaPorReferencia(string referencia, long? sesionEsperada = null)
+        {
+            Autorizacion.Exigir(PermisoOperacion.VenderProductos, "Verificar venta de productos", sesionEsperada);
+            string normalizada = CobroReferencia.Normalizar(referencia);
+            if (string.IsNullOrEmpty(normalizada))
+            {
+                throw new ArgumentException("La referencia de operación es obligatoria.", nameof(referencia));
+            }
+
+            using (SqlConnection conn = Abrir())
+            using (SqlCommand cmd = new SqlCommand("SELECT id FROM dbo.Ventas WITH (UPDLOCK, HOLDLOCK) WHERE ReferenciaOperacion = @Referencia;", conn))
+            {
+                cmd.Parameters.Add("@Referencia", SqlDbType.NVarChar, CobroReferencia.LongitudMaxima).Value = normalizada;
+                object id = cmd.ExecuteScalar();
+                return id == null || id == DBNull.Value ? null : LeerVenta(conn, Convert.ToInt64(id, CultureInfo.InvariantCulture));
+            }
+        }
+
+        /// <summary>
+        /// Ventas sin cancelar con los mismos productos y cantidades registradas en las últimas <see cref="AvisoCobroPrevio.HorasVentana"/>
+        /// horas, la más reciente primero. Para avisar antes de capturar otra vez una venta que SQL confirmó y la aplicación se cerró
+        /// antes de saberlo. No compara el medio de pago ni el precio: al repetirla pueden ser otros.
+        /// </summary>
+        public List<Venta> ListarVentasIgualesRecientes(SolicitudVenta solicitud, long? sesionEsperada = null)
+        {
+            Autorizacion.Exigir(PermisoOperacion.VenderProductos, "Comprobar ventas recientes", sesionEsperada);
+            if (solicitud == null) throw new ArgumentNullException(nameof(solicitud));
+
+            Dictionary<long, int> pedido = solicitud.Renglones.ToDictionary(r => r.ProductoId, r => r.Cantidad);
+            List<Venta> lista = new List<Venta>();
+            using (SqlConnection conn = Abrir())
+            // FechaHora solo acota la búsqueda por su índice, con margen de un día: la zona del gimnasio puede no ser la del servidor.
+            using (SqlCommand cmd = new SqlCommand(ConsultaVentas(@"v.FechaHora > DATEADD(HOUR, -24 - @Horas, SYSDATETIME())
+                    AND v.RegistradoUtc > DATEADD(HOUR, -@Horas, SYSUTCDATETIME())
+                    AND NOT EXISTS (SELECT 1 FROM dbo.VentasCanceladas x WHERE x.VentaId = v.id)"), conn))
+            {
+                cmd.Parameters.Add("@Horas", SqlDbType.Int).Value = AvisoCobroPrevio.HorasVentana;
+                LeerVentas(cmd, lista, new Dictionary<long, Venta>());
+            }
+
+            return lista.Where(v => v.Renglones.Count == pedido.Count && v.Renglones.All(r => pedido.TryGetValue(r.ProductoId, out int cantidad) && cantidad == r.Cantidad)).ToList();
         }
 
         // ---------- Historial, comprobante y cancelación ----------

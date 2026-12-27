@@ -67,6 +67,7 @@ namespace Sistema_Gimnasio
             if (_puedeVender) apartadoVender.IsChecked = true;
             else if (_puedeVerHistorial) apartadoHistorial.IsChecked = true;
             else if (_puedeGestionar) apartadoCatalogo.IsChecked = true;
+            RestaurarPendiente();
         }
 
         private Brush Recurso(string clave)
@@ -251,6 +252,8 @@ namespace Sistema_Gimnasio
 
         private void Agregar(Producto producto)
         {
+            // Con una venta pendiente la captura está bloqueada; su panel dice cómo resolverla.
+            if (VentaPendiente.Actual != null) return;
             OcultarEstado(estadoVenta);
             if (!_carrito.Agregar(producto))
             {
@@ -287,10 +290,8 @@ namespace Sistema_Gimnasio
 
         private void btnVaciar_Click(object sender, RoutedEventArgs e)
         {
-            _carrito.Vaciar();
-            cmbMedioPago.SelectedIndex = -1;
+            VaciarCarrito();
             OcultarEstado(estadoVenta);
-            ActualizarTotal();
         }
 
         private void cmbMedioPago_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -327,18 +328,61 @@ namespace Sistema_Gimnasio
 
             // La confirmación vale solo para la sesión que la dio: si el bloqueo la cierra mientras se revisa, no se cobra (#120).
             long sesion = SesionOperador.Generacion;
-            MessageBoxResult respuesta = MessageBox.Show(Dueña, _carrito.Resumen(medio) + "\n\n¿Cobrar esta venta?", "Revisar venta",
-                MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.Yes);
-            if (respuesta != MessageBoxResult.Yes || !SesionOperador.EstaAutenticado) return;
+            SolicitudVenta solicitud = _carrito.CrearSolicitud(medio);
 
-            Venta venta = null;
+            // Si la aplicación se cerró sin saber que SQL había registrado la venta, aquí no queda rastro: se pregunta al servidor.
+            List<Venta> iguales = null;
+            if (!Intentar(() => iguales = _conexion.ListarVentasIgualesRecientes(solicitud, sesion).Where(v => !VentaPendiente.Conocidas.Contains(v.Id)).ToList(),
+                    m => MostrarEstado(estadoVenta, txtEstadoVenta, "No se cobró nada. " + m, false), "comprobar si la venta ya estaba registrada")) return;
+
+            if (!Confirmar(TextoVentasIguales(iguales) + _carrito.Resumen(medio) + (iguales.Count > 0 ? "\n\n¿Es otra venta distinta y quieres cobrarla?" : "\n\n¿Cobrar esta venta?"),
+                    iguales.Count > 0 ? "Esta venta ya se registró" : "Revisar venta", iguales.Count > 0, sesion)) return;
+
+            VentaPendiente.Conocidas.UnionWith(iguales.Select(v => v.Id));
+            VentaPendiente.Actual = new VentaPendiente(_carrito, solicitud);
+            Registrar(VentaPendiente.Actual, sesion, false);
+        }
+
+        private bool Confirmar(string texto, string titulo, bool sospechosa, long sesion)
+        {
+            return MessageBox.Show(Dueña, texto, titulo, MessageBoxButton.YesNo, sospechosa ? MessageBoxImage.Warning : MessageBoxImage.Question,
+                    sospechosa ? MessageBoxResult.No : MessageBoxResult.Yes) == MessageBoxResult.Yes
+                && SesionOperador.EstaAutenticado && SesionOperador.Generacion == sesion;
+        }
+
+        private static string TextoVentasIguales(List<Venta> iguales)
+        {
+            if (iguales.Count == 0) return string.Empty;
+            const int maximo = 3;
+            return "Ya hay una venta con los mismos productos:\n"
+                + string.Join("\n", iguales.Take(maximo).Select(v => "• " + v.Folio + ", " + v.FechaHora.ToString("dd/MM/yyyy HH:mm", Mexico) + ", " + v.Total.ToString("C2", Mexico) + ", " + v.MedioPago + ", " + v.OperadorVisible))
+                + (iguales.Count > maximo ? "\n• y " + (iguales.Count - maximo).ToString(Mexico) + " más" : string.Empty)
+                + "\n\nSi es la misma, responde «No»: ya está cobrada y su comprobante está en Historial.\n\n";
+        }
+
+        /// <summary>
+        /// Envía la venta pendiente. Solo deja de estar pendiente cuando se sabe qué pasó: se registró y se mostró, o el servidor la rechazó.
+        /// </summary>
+        private void Registrar(VentaPendiente pendiente, long sesion, bool esReintento)
+        {
+            Venta venta;
             btnCobrar.IsEnabled = false;
             try
             {
-                venta = _conexion.RegistrarVenta(_carrito.CrearSolicitud(medio), sesion);
+                venta = _conexion.RegistrarVenta(pendiente.Solicitud, sesion);
+            }
+            catch (VentaSinComprobanteException ex)
+            {
+                pendiente.VentaId = ex.VentaId;
+                // Sin el detalle: es el de la lectura y puede decir que «no se cambió nada».
+                MostrarPendiente(null);
+                return;
             }
             catch (CatalogoCambiadoException)
             {
+                // El servidor busca la referencia antes de comparar precios: si llega aquí, tampoco se registró un intento anterior.
+                VentaPendiente.Actual = null;
+                MostrarPendiente(null);
                 List<string> cambios = new List<string>();
                 bool recargado = Intentar(() =>
                 {
@@ -354,8 +398,10 @@ namespace Sistema_Gimnasio
                     (recargado ? "\nRevisa el nuevo total y vuelve a cobrar." : "\nNo se pudieron recargar los precios; vuelve a abrir Ventas."), false);
                 return;
             }
-            catch (Exception ex) when (ex is AutorizacionException || ex is EsquemaIncompletoException || ex is VentasException || ex is ArgumentException)
+            catch (Exception ex) when (!esReintento && EsRechazo(ex))
             {
+                VentaPendiente.Actual = null;
+                MostrarPendiente(null);
                 if (!(ex is AutorizacionException) || SesionOperador.EstaAutenticado)
                 {
                     MostrarEstado(estadoVenta, txtEstadoVenta, "No se cobró: " + ex.Message, false);
@@ -363,12 +409,10 @@ namespace Sistema_Gimnasio
 
                 return;
             }
-            catch (Exception ex) when (ex is SqlException || ex is InvalidOperationException)
+            catch (Exception ex)
             {
-                // Puede haberse registrado sin que llegara la respuesta: la venta conserva su referencia y volver a cobrarla no la duplica.
-                MostrarEstado(estadoVenta, txtEstadoVenta,
-                    "No se pudo confirmar la venta. Vuelve a pulsar «Revisar y cobrar» sin cambiar nada: si ya quedó registrada, se mostrará esa misma " +
-                    "venta y no se cobrará dos veces. Detalle: " + ex.Message, false);
+                // Puede haberse registrado sin que llegara la respuesta.
+                MostrarPendiente("Detalle: " + ex.Message);
                 return;
             }
             finally
@@ -376,14 +420,124 @@ namespace Sistema_Gimnasio
                 btnCobrar.IsEnabled = true;
             }
 
+            MostrarVentaRegistrada(pendiente, venta, sesion);
+        }
+
+        // El primer intento no llegó a registrarse. Con 50153 la referencia ya tiene una venta: hay que verificarla.
+        private static bool EsRechazo(Exception ex)
+        {
+            VentasException negocio = ex as VentasException;
+            return ex is AutorizacionException || ex is EsquemaIncompletoException || ex is ArgumentException || (negocio != null && negocio.Numero != 50153);
+        }
+
+        private void MostrarVentaRegistrada(VentaPendiente pendiente, Venta venta, long sesion)
+        {
+            if (!SesionOperador.EstaAutenticado || SesionOperador.Generacion != sesion)
+            {
+                // La sesión terminó mientras respondía SQL: nadie va a ver el resultado aquí. Lo verá quien abra Ventas.
+                pendiente.VentaId = venta.Id;
+                return;
+            }
+
+            VentaPendiente.Actual = null;
+            VentaPendiente.Conocidas.Add(venta.Id);
+            VaciarCarrito();
+            MostrarPendiente(null);
+            MostrarEstado(estadoVenta, txtEstadoVenta,
+                (venta.EraExistente ? "Esta venta ya estaba registrada; no se cobró otra vez. " : string.Empty) +
+                "Venta " + venta.Folio + " por " + venta.Total.ToString("C2", Mexico) + " (" + venta.MedioPago + ")." +
+                (venta.Cancelada ? " Después se canceló." : string.Empty), true);
+
+            AbrirComprobante(venta, false);
+        }
+
+        private void VaciarCarrito()
+        {
             _carrito.Vaciar();
             cmbMedioPago.SelectedIndex = -1;
             ActualizarTotal();
-            MostrarEstado(estadoVenta, txtEstadoVenta,
-                (venta.EraExistente ? "Esta venta ya estaba registrada; no se cobró otra vez. " : string.Empty) +
-                "Venta " + venta.Folio + " por " + venta.Total.ToString("C2", Mexico) + " (" + venta.MedioPago + ").", true);
+        }
 
-            AbrirComprobante(venta, false);
+        // ---------- Venta pendiente ----------
+
+        // Se comprobó en el servidor que la pendiente no existe. Es de esta vista: al volver a abrir Ventas hay que verificar otra vez.
+        private bool _pendienteNoExiste;
+
+        /// <summary>Muestra la venta pendiente y bloquea la captura; sin ninguna, vuelve a la captura normal.</summary>
+        private void MostrarPendiente(string detalle, bool noExiste = false)
+        {
+            VentaPendiente p = VentaPendiente.Actual;
+            _pendienteNoExiste = noExiste;
+            bool libre = p == null;
+            listaCarrito.IsEnabled = btnVaciar.IsEnabled = cmbMedioPago.IsEnabled = libre;
+            btnCobrar.Visibility = txtMedioPagoAyuda.Visibility = libre ? Visibility.Visible : Visibility.Collapsed;
+            panelVentaPendiente.Visibility = libre ? Visibility.Collapsed : Visibility.Visible;
+            if (libre) return;
+
+            OcultarEstado(estadoVenta);
+            bool registrada = p.VentaId.HasValue;
+            txtPendienteTitulo.Text = registrada ? "Venta registrada: no la cobres otra vez" : noExiste ? "La venta no se registró" : "Resultado incierto: no cobres de nuevo";
+            txtPendienteDetalle.Text =
+                (registrada ? "La venta quedó cobrada, pero no se pudo mostrar su comprobante. También está en Historial."
+                    : noExiste ? "Se comprobó en el servidor: no hay ningún cargo. Puedes reintentar la misma venta o volver a la captura para cambiarla."
+                    : "No se sabe si la venta quedó registrada. Verifica su estado antes de cobrar otra.")
+                + (string.IsNullOrEmpty(detalle) ? string.Empty : "\n" + detalle);
+            btnResolverVenta.Content = registrada ? "Abrir comprobante" : noExiste ? "Reintentar el cobro" : "Verificar estado de la venta";
+            btnSoltarVenta.Content = registrada ? "Empezar otra venta" : "Volver a la captura";
+            btnSoltarVenta.Visibility = registrada || noExiste ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        private void RestaurarPendiente()
+        {
+            VentaPendiente p = VentaPendiente.Actual;
+            if (p == null || !_puedeVender) return;
+            _carrito.Restaurar(p);
+            cmbMedioPago.SelectedItem = p.Solicitud.MedioPago;
+            ActualizarTotal();
+            MostrarPendiente(null);
+        }
+
+        private void btnResolverVenta_Click(object sender, RoutedEventArgs e)
+        {
+            VentaPendiente p = VentaPendiente.Actual;
+            if (p == null) return;
+            long sesion = SesionOperador.Generacion;
+
+            if (_pendienteNoExiste)
+            {
+                // Pudo dejarla pendiente otro operador: quien la reintenta la confirma y queda a su nombre.
+                if (Confirmar(_carrito.Resumen(p.Solicitud.MedioPago) + "\n\n¿Cobrar esta venta?", "Reintentar venta", false, sesion)) Registrar(p, sesion, true);
+                return;
+            }
+
+            Venta venta = null;
+            if (!Intentar(() => venta = p.VentaId.HasValue ? _conexion.ObtenerVenta(p.VentaId.Value) : _conexion.BuscarVentaPorReferencia(p.Solicitud.ReferenciaOperacion, sesion),
+                    m => MostrarPendiente(m), p.VentaId.HasValue ? "leer el comprobante" : "verificar la venta")) return;
+
+            if (venta != null)
+            {
+                venta.EraExistente = true;
+                MostrarVentaRegistrada(p, venta, sesion);
+            }
+            else
+            {
+                MostrarPendiente(null, !p.VentaId.HasValue);
+            }
+        }
+
+        private void btnSoltarVenta_Click(object sender, RoutedEventArgs e)
+        {
+            VentaPendiente p = VentaPendiente.Actual;
+            if (p == null || (!p.VentaId.HasValue && !_pendienteNoExiste)) return;
+            VentaPendiente.Actual = null;
+            if (p.VentaId.HasValue)
+            {
+                VentaPendiente.Conocidas.Add(p.VentaId.Value);
+                VaciarCarrito();
+            }
+
+            // Si no se registró, el carrito conserva su referencia: si aun así apareciera ese intento, el servidor no la cobraría otra vez.
+            MostrarPendiente(null);
         }
 
         private void AbrirComprobante(Venta venta, bool esReimpresion)
@@ -646,11 +800,13 @@ namespace Sistema_Gimnasio
             CategoriaProducto c = listaCategorias.SelectedItem as CategoriaProducto;
             if (c == null) return;
             bool activar = !c.Activa;
+            // Como al cobrar y al cancelar: la respuesta solo vale en la sesión en la que se preguntó.
+            long sesion = SesionOperador.Generacion;
             if (!activar && MessageBox.Show(Dueña, "¿Retirar la categoría «" + c.Nombre + "»? Deja de aparecer al vender; las ventas anteriores no cambian.",
                     "Retirar categoría", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes) return;
             if (!SesionOperador.EstaAutenticado) return;
 
-            if (Intentar(() => _conexion.CambiarEstadoCategoria(c.Id, activar), m => MostrarEstado(estadoCatalogo, txtEstadoCatalogo, m, false), activar ? "reactivar la categoría" : "retirar la categoría"))
+            if (Intentar(() => _conexion.CambiarEstadoCategoria(c.Id, activar, sesion), m => MostrarEstado(estadoCatalogo, txtEstadoCatalogo, m, false), activar ? "reactivar la categoría" : "retirar la categoría"))
             {
                 if (!activar) chkMostrarRetirados.IsChecked = true;
                 CargarCatalogo(c.Id, null);
@@ -729,11 +885,13 @@ namespace Sistema_Gimnasio
             Producto p = gridCatalogo.SelectedItem as Producto;
             if (p == null) return;
             bool activar = !p.Activo;
+            // Como al cobrar y al cancelar: la respuesta solo vale en la sesión en la que se preguntó.
+            long sesion = SesionOperador.Generacion;
             if (!activar && MessageBox.Show(Dueña, "¿Retirar «" + p.Nombre + "»? Deja de poder venderse; sigue apareciendo en las ventas anteriores.",
                     "Retirar producto", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes) return;
             if (!SesionOperador.EstaAutenticado) return;
 
-            if (Intentar(() => _conexion.CambiarEstadoProducto(p.Id, activar), m => MostrarEstado(estadoCatalogo, txtEstadoCatalogo, m, false), activar ? "reactivar el producto" : "retirar el producto"))
+            if (Intentar(() => _conexion.CambiarEstadoProducto(p.Id, activar, sesion), m => MostrarEstado(estadoCatalogo, txtEstadoCatalogo, m, false), activar ? "reactivar el producto" : "retirar el producto"))
             {
                 if (!activar) chkMostrarRetirados.IsChecked = true;
                 CargarCatalogo((listaCategorias.SelectedItem as CategoriaProducto)?.Id, p.Id);

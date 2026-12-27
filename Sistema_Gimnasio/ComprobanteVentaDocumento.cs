@@ -123,15 +123,10 @@ namespace Sistema_Gimnasio
             PrintDialog dialogo = new PrintDialog();
             if (!ElegirImpresora(dialogo)) return false;
 
-            // El diálogo es del sistema y sigue abierto tras un bloqueo: aceptarlo solo vale en la sesión que pidió imprimir (#125).
+            // El diálogo es del sistema y sigue abierto tras un bloqueo: aceptarlo solo vale en la sesión que pidió imprimir (#125). A quien
+            // entró después no se le dice nada: no es su operación.
             if (!SesionOperador.EstaAutenticado || SesionOperador.Generacion != sesion)
             {
-                if (SesionOperador.EstaAutenticado)
-                {
-                    MessageBox.Show("No se imprimió: la sesión cambió después de pedirlo. Vuelve a abrir el comprobante desde el historial de ventas.",
-                        "Imprimir comprobante", MessageBoxButton.OK, MessageBoxImage.Warning);
-                }
-
                 return false;
             }
 

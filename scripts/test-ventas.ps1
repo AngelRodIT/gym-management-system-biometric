@@ -503,6 +503,56 @@ public static class Prueba
             Comprobar("El historial marca la venta cancelada", ventas.ListarVentas(hoy, hoy).Single(x => x.Id == primera.Id).Cancelada &&
                 new Pagos_conexion(_cs).ObtenerActividadReciente(50).Any(a => a.EsProducto && a.Titulo == "Venta cancelada" && a.Monto == -85.50m));
         }
+
+        // ----- Resultado sin confirmar: con el login de la aplicación, que no puede escribir en dbo.Ventas -----
+        using (Sesion("recep", RolOperador.Recepcion))
+        {
+            Producto actual = P("Agua 1 L");
+            string sinLeer = CobroReferencia.GenerarNueva();
+            int antesDeFallar = Ventas_();
+            Exception sinComprobante;
+            Sql<int>("EXEC sp_rename N'dbo.VentasCanceladas', N'VentasCanceladasPrueba';");
+            try { sinComprobante = Error(() => ventas.RegistrarVenta(Pedido(sinLeer, "Efectivo", actual, 7))); }
+            finally { Sql<int>("EXEC sp_rename N'dbo.VentasCanceladasPrueba', N'VentasCanceladas';"); }
+            Venta encontrada = ventas.BuscarVentaPorReferencia(sinLeer);
+            Comprobar("Si SQL registra la venta y falla la lectura del comprobante, el error dice que quedó registrada y cuál es",
+                sinComprobante is VentaSinComprobanteException && Ventas_() == antesDeFallar + 1 && encontrada != null && encontrada.Id == ((VentaSinComprobanteException)sinComprobante).VentaId && encontrada.Total == 154m,
+                Texto(sinComprobante));
+            Comprobar("Una referencia sin venta se verifica como inexistente", ventas.BuscarVentaPorReferencia(CobroReferencia.GenerarNueva()) == null);
+
+            // Otra conexión está registrando esa referencia y aún no ha escrito la venta: verificar espera a que termine.
+            string enCurso = CobroReferencia.GenerarNueva();
+            Venta trasEsperar;
+            using (SqlConnection otra = new SqlConnection(_cs))
+            {
+                otra.Open();
+                SqlTransaction tx = otra.BeginTransaction();
+                using (SqlCommand k = new SqlCommand("SELECT id FROM dbo.Ventas WITH (UPDLOCK, HOLDLOCK) WHERE ReferenciaOperacion = N'" + enCurso + "';", otra, tx)) k.ExecuteScalar();
+                System.Threading.Tasks.Task confirmar = System.Threading.Tasks.Task.Run(() =>
+                {
+                    System.Threading.Thread.Sleep(1000);
+                    using (SqlCommand k = new SqlCommand(@"INSERT INTO dbo.Ventas (FechaHora, Total, MedioPago, OperadorId, OperadorUsuario, OperadorNombreHistorico, ReferenciaOperacion)
+                        SELECT GETDATE(), 1, N'Efectivo', id, usuario, usuario, N'" + enCurso + "' FROM dbo.Operadores WHERE usuario = N'recep';", otra, tx)) k.ExecuteNonQuery();
+                    tx.Commit();
+                });
+                trasEsperar = ventas.BuscarVentaPorReferencia(enCurso);
+                confirmar.Wait();
+            }
+            Comprobar("Verificar espera a un registro en curso con la misma referencia en vez de darlo por inexistente", trasEsperar != null && trasEsperar.ReferenciaOperacion == enCurso);
+
+            Func<int, int> iguales = cantidad => ventas.ListarVentasIgualesRecientes(Pedido(CobroReferencia.GenerarNueva(), "Tarjeta", actual, cantidad)).Count(v => v.Id == encontrada.Id);
+            int igual = iguales(7), otraCantidad = iguales(6), conOtro = ventas.ListarVentasIgualesRecientes(Pedido("x", "Efectivo", actual, 7, proteina, 1)).Count;
+            Sql<int>("UPDATE dbo.Ventas SET RegistradoUtc = DATEADD(MINUTE, -11 * 60 - 55, SYSUTCDATETIME()), FechaHora = DATEADD(MINUTE, -11 * 60 - 55, SYSDATETIME()) WHERE id = " + encontrada.Id);
+            int dentro = iguales(7);
+            Sql<int>("UPDATE dbo.Ventas SET RegistradoUtc = DATEADD(MINUTE, -12 * 60 - 5, SYSUTCDATETIME()) WHERE id = " + encontrada.Id);
+            int fuera = iguales(7);
+            Sql<int>("UPDATE dbo.Ventas SET RegistradoUtc = SYSUTCDATETIME() WHERE id = " + encontrada.Id);
+            using (Sesion("jefa", RolOperador.Admin)) ventas.CancelarVenta(encontrada.Id, null);
+            int yaCancelada = iguales(7);
+            Comprobar("Avisa de las ventas con los mismos productos y cantidades de las últimas 12 horas, sin contar canceladas",
+                igual == 1 && otraCantidad == 0 && conOtro == 0 && dentro == 1 && fuera == 0 && yaCancelada == 0,
+                string.Join(",", new[] { igual, otraCantidad, conOtro, dentro, fuera, yaCancelada }));
+        }
     }
 
     // Comprobación de migraciones con el login de la aplicación.
@@ -592,7 +642,7 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visita hoy', DATEADD(H
     $ventasDespues = Get-Escalar $testCs "SELECT CONCAT((SELECT CHECKSUM_AGG(CHECKSUM(*)) FROM dbo.Ventas), '|', (SELECT CHECKSUM_AGG(CHECKSUM(*)) FROM dbo.VentasDetalle), '|', (SELECT CHECKSUM_AGG(CHECKSUM(*)) FROM dbo.VentasCanceladas), '|', (SELECT CHECKSUM_AGG(CHECKSUM(*)) FROM dbo.Productos), '|', (SELECT COUNT(*) FROM dbo.Ventas));"
     Assert-Check "Reejecutar la 016 conserva el catálogo y las ventas" ($ventasAntes -eq $ventasDespues) "$ventasAntes -> $ventasDespues"
 
-    Assert-Check "Se ejecutaron todas las comprobaciones" ($passedChecks + $failedChecks -ge 54) "$($passedChecks + $failedChecks)"
+    Assert-Check "Se ejecutaron todas las comprobaciones" ($passedChecks + $failedChecks -ge 58) "$($passedChecks + $failedChecks)"
 } catch {
     Assert-Check "Prueba de ventas" $false $_.Exception.Message
 } finally {

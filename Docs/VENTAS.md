@@ -39,7 +39,22 @@ Si el precio de un producto cambia mientras se arma una venta, al cobrar el sist
 
 Lo mismo ocurre si alguien retira un producto que estaba en la venta.
 
-Si se corta la conexión al cobrar, pulsa otra vez **Revisar y cobrar** sin cambiar la venta. Si ya quedó registrada, se muestra esa misma venta y **no se cobra dos veces**.
+### Si se corta la conexión al cobrar
+
+La venta queda pendiente y no se puede capturar otra hasta resolverla. Sigue ahí al cambiar de sección, al bloquear la pantalla y cuando entra otro operador.
+
+| Aviso | Qué hacer |
+| :--- | :--- |
+| **Resultado incierto: no cobres de nuevo** | Pulsa **Verificar estado de la venta**. Si ya estaba registrada, se abre su comprobante y no se cobra otra vez. |
+| **La venta no se registró** | Pulsa **Reintentar el cobro**, que usa la misma referencia, o **Volver a la captura** para cambiarla. |
+| **Venta registrada: no la cobres otra vez** | Está cobrada, pero no se pudo mostrar su comprobante. Pulsa **Abrir comprobante** o **Empezar otra venta**. |
+
+Si la aplicación se cierra antes de verificarla, la venta pendiente se olvida. Por eso, antes de cobrar se consulta al servidor si hay una venta con **los mismos productos y cantidades** en las últimas 12 horas, sin contar las canceladas:
+
+- Si la hay y esta aplicación no la conocía, se muestra con su folio, hora y operador. **No** no cobra nada; **Sí** cobra la nueva.
+- Las ventas que se cobraron o reconocieron desde que se abrió la aplicación no vuelven a avisar: dos ventas iguales seguidas se cobran con normalidad.
+- También avisa de las ventas iguales hechas en otro puesto.
+- Si no se puede consultar, no se cobra.
 
 ## 2. Reportes
 
@@ -76,6 +91,7 @@ El rol `rl_GymAppRuntime` tiene `DENY INSERT, UPDATE, DELETE` en las cinco tabla
 - Calcula el total con los precios vigentes y pone la hora. Usa la zona `ZonaHorariaGimnasio` si está configurada en el servidor y, si no, la hora del servidor SQL.
 - Rechaza con `50152` si un precio no coincide con el que vio el operador o un producto ya no se vende.
 - Guarda la cabecera, los renglones y la auditoría.
+- Si la venta se guarda pero falla la lectura del comprobante, Core lanza `VentaSinComprobanteException` con el id de la venta: nunca se trata como no confirmada.
 - Con una referencia ya usada devuelve la venta original (`YA_REGISTRADA`). Si el contenido, el medio de pago o el operador son distintos, rechaza con `50153`.
 
 Permisos en Core (`PermisoOperacion`):

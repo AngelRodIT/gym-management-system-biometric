@@ -133,6 +133,17 @@
                         <Border x:Name="estadoVenta" Style="{StaticResource Estado}" Margin="0,10,0,0">
                             <TextBlock x:Name="txtEstadoVenta" TextWrapping="Wrap" FontSize="12"/>
                         </Border>
+                        <!-- Venta sin resultado conocido: sustituye a «Revisar y cobrar» hasta resolverla -->
+                        <Border x:Name="panelVentaPendiente" Style="{StaticResource Estado}" Margin="0,10,0,0" Background="{DynamicResource WarnBg}" BorderBrush="{DynamicResource Warn}">
+                            <StackPanel>
+                                <TextBlock x:Name="txtPendienteTitulo" FontWeight="SemiBold" Foreground="{DynamicResource Warn}" TextWrapping="Wrap"/>
+                                <TextBlock x:Name="txtPendienteDetalle" FontSize="12" Foreground="{DynamicResource Warn}" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                                <Button x:Name="btnResolverVenta" Style="{StaticResource PrimaryAction}" Height="36" Margin="0,10,0,0" HorizontalAlignment="Stretch"
+                                        Click="btnResolverVenta_Click"/>
+                                <Button x:Name="btnSoltarVenta" Style="{StaticResource SecondaryAction}" Height="34" Margin="0,8,0,0" HorizontalAlignment="Stretch"
+                                        Click="btnSoltarVenta_Click"/>
+                            </StackPanel>
+                        </Border>
                         <Button x:Name="btnCobrar" Content="Revisar y cobrar" Style="{StaticResource PrimaryAction}" Height="40" Margin="0,12,0,0" HorizontalAlignment="Stretch"
                                 Click="btnCobrar_Click"/>
                     </StackPanel>

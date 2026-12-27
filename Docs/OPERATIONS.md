@@ -592,11 +592,17 @@ Para un socio que no usa huella (no por una falla del lector), siga el procedimi
    La hoja contiene datos personales: se guarda bajo llave. Sus entradas **no se cargan al sistema** (ver §6.4): es la única constancia de ese día.
 4. **No** registrar pases de día ni cobros en papel como si fueran asistencia. Los cobros siguen su propio procedimiento.
 
-### 6.4. Carga posterior autorizada (con la hora real de la hoja)
+### 6.4. Cuando SQL Server vuelve
 
-> **No disponible en la interfaz.** El bloque «Carga de hoja de contingencia» y el de «Excepción de acceso» se retiraron del sistema de acceso porque el gimnasio no los usa. Lo que sigue describe el servicio de Core, que se conserva, por si se recuperan.
+- Recepción comprueba que la vista de acceso muestra decisiones normales y vuelve a registrar las entradas con la huella o con **«Entrada manual (sin lector)»**.
+- **No** pasar la hoja al sistema con la entrada manual: guardaría la hora actual, no la anotada en papel.
+- Recepción entrega la hoja a la administración, que la conserva bajo llave. Hoy nadie puede cargarla desde la aplicación, tampoco un administrador.
 
-Cuando SQL vuelva a estar disponible y la vista de acceso muestre decisiones normales, un **administrador** (permiso `CargarAsistenciaContingencia`) carga la hoja desde el bloque **«Carga de hoja de contingencia»** de la vista de acceso. Ese bloque solo es visible para administración.
+#### Referencia: carga posterior, retirada de la interfaz
+
+> Los bloques «Carga de hoja de contingencia» y «Excepción de acceso» se retiraron porque el gimnasio no los usa. Lo que sigue, incluida la conciliación, describe el servicio de Core, que se conserva, por si se recuperan. **No es un procedimiento vigente.**
+
+La carga era exclusiva de un **administrador** (permiso `CargarAsistenciaContingencia`).
 
 - **Requisito:** `ZonaHorariaGimnasio` debe estar configurada en el puesto y la misma zona fijada en el servidor por el DBA (§6.6). Sin ellas la carga se rechaza con un mensaje explícito.
 - **Sesión del servidor:** la carga se atribuye al administrador de la sesión que abrió el servidor al iniciar sesión, no al que declare el puesto. Si el sistema pide volver a iniciar sesión, cerrar sesión y entrar de nuevo con la cuenta de administración.
