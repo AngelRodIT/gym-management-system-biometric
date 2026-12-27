@@ -4570,7 +4570,8 @@ namespace Gym_System.Tests
                         string denegados = "operacion = N'PERMISO_DENEGADO' AND operadorId = " + recepcionOperadorId + " AND detalle LIKE N'Permiso=CobrarFechaDistinta;%'";
                         long auditadosAntes = contar("AuditoriaOperaciones", denegados);
                         Auditoria.ConfigurarRepositorio(new Auditoria_conexion(runtimeConnectionString));
-                        foreach (DateTime fecha in new[] { hoy.AddDays(-1), hoy.AddDays(1).AddHours(9), hoy.AddYears(-1) })
+                        // La última es de hoy, pero la columna DATETIME la guardaría como las 00:00 de mañana.
+                        foreach (DateTime fecha in new[] { hoy.AddDays(-1), hoy.AddDays(1).AddHours(9), hoy.AddYears(-1), hoy.AddDays(1).AddMilliseconds(-1) })
                         {
                             Action[] vias =
                             {
@@ -4585,19 +4586,19 @@ namespace Gym_System.Tests
                                 FechaCobroNoPermitidaException rechazo = null;
                                 try { via(); }
                                 catch (FechaCobroNoPermitidaException ex) { rechazo = ex; }
-                                if (rechazo == null || rechazo.FechaSolicitada != fecha.Date || rechazo.FechaDelDia != hoy || !rechazo.Message.Contains("Solo un administrador"))
-                                    throw new Exception("Vía " + Array.IndexOf(vias, via) + " con " + fecha.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + ": " + (rechazo == null ? "sin rechazo" : rechazo.Message));
+                                if (rechazo == null || rechazo.FechaSolicitada != fecha.AddMilliseconds(1).Date || rechazo.FechaDelDia != hoy || !rechazo.Message.Contains("Solo un administrador"))
+                                    throw new Exception("Vía " + Array.IndexOf(vias, via) + " con " + fecha.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture) + ": " + (rechazo == null ? "sin rechazo" : rechazo.Message));
                             }
                         }
                         Auditoria.RestablecerRepositorioPorDefecto();
                         if (escrito(socio) != 0 || contar("Visitas", "nombre = N'Visita Fecha 78'") != 0)
                             throw new Exception("Un cobro rechazado dejó un pago, una visita, una referencia o vigencia.");
-                        if (contar("AuditoriaOperaciones", denegados) != auditadosAntes + 15)
-                            throw new Exception("Los 15 rechazos no quedaron auditados.");
+                        if (contar("AuditoriaOperaciones", denegados) != auditadosAntes + 20)
+                            throw new Exception("Los 20 rechazos no quedaron auditados.");
 
                         if (!cobrarPlan(miembrosRuntime, socio, hoy, CobroReferencia.GenerarNueva()))
                             throw new Exception("Recepción no pudo cobrar con la fecha de hoy.");
-                        visitas.InsertarVisita(new Visitas_agregar { Nombre = "Visita Fecha 78", Fecha = hoy, Precio = 50m });
+                        visitas.InsertarVisita(new Visitas_agregar { Nombre = "Visita Fecha 78", Fecha = hoy.AddDays(1).AddMilliseconds(-3), Precio = 50m });
                         using (SesionOperador.UsarContextoTemporal(opAdmin, relojUtc))
                         {
                             if (!cobrarPlan(miembrosRuntime, socio, hoy.AddDays(-3), CobroReferencia.GenerarNueva()))
@@ -4634,6 +4635,8 @@ namespace Gym_System.Tests
                             if (contar("Pagos", "IdMiembro IN (" + socio + "," + socioAdmin + ")") != 0)
                                 throw new Exception("Se cobró con una fecha que no era la de la referencia.");
 
+                            // Aceptar hoy la misma referencia con otra fecha no le quita la original.
+                            otra.RegistrarReferenciaPendiente(socio, referencia, hoy);
                             ResumenCobro r = otra.PrepararResumenCobro(socio, idPlanMes60, ayer);
                             if (!cobrarPlan(otra, socio, ayer, referencia) || !cobrarPlan(otra, socioAdmin, elegida, deAdmin))
                                 throw new Exception("Recepción no pudo terminar el cobro pendiente con su fecha original.");
@@ -4735,6 +4738,109 @@ namespace Gym_System.Tests
                                         confirmar(win, false);
                                         exigir(win.CobroConfirmado && win.Coordinador.ComprobanteConfirmado.Fecha == ayer.AddDays(-5), "administración no cobró con la fecha elegida");
                                     }
+                                }
+                            }
+                            finally
+                            {
+                                fijarZona(zonaPrevia);
+                            }
+                        });
+                    });
+
+                    Ejecutar(resultados, "SQL (#78): un pendiente de ayer cuya fecha ya no consta nunca se da por no cobrado: se recupera si otro intento lo confirmó y, si no, se verifica o se anula y se cobra con la fecha de hoy", () =>
+                    {
+                        EjecutarEnStaConDispatcher((registrarErrorNoControlado) =>
+                        {
+                            Action alReanudar = null;
+                            SynchronizationContext.SetSynchronizationContext(new ContextoConRelevo(Dispatcher.CurrentDispatcher, () => { if (alReanudar != null) alReanudar(); }));
+                            try
+                            {
+                                foreach (bool tactil in new[] { false, true })
+                                foreach (string caso in new[] { "confirmado por otro intento", "sin poder comprobarlo", "sin confirmar", "programa reiniciado" })
+                                {
+                                    alReanudar = null;
+                                    fijarZona(zonaAntes);
+                                    DateTime ayer = miembrosRuntime.ObtenerFechaDelDia();
+                                    long socio = crearSocio("Socio Olvido 78");
+                                    ControlReintentoCobro ctrl = new ControlReintentoCobro(new RegistroReferenciasCobroPendientes());
+                                    ResumenCobro r = miembrosRuntime.PrepararResumenCobro(socio, idPlanMes60, ayer);
+                                    bool eraPendiente;
+                                    string referencia = ctrl.ObtenerOReutilizarReferenciaUnicaPorSocio(socio, r.IdMembresia, r.FechaPago, r.Monto, out eraPendiente);
+                                    ctrl.GuardarContextoPendiente(socio, r.IdMembresia, r.FechaPago, r.Monto, "Efectivo", r.CrearInstantaneaPlan());
+                                    miembrosRuntime.RegistrarReferenciaPendiente(socio, referencia, ayer);
+                                    envejecerIntentos(socio);
+                                    fijarZona(zonaDespues);
+                                    DateTime hoy = miembrosRuntime.ObtenerFechaDelDia();
+
+                                    bool reiniciado = caso == "programa reiniciado";
+                                    if (reiniciado) ctrl = new ControlReintentoCobro(new RegistroReferenciasCobroPendientes());
+                                    if (caso != "confirmado por otro intento") FechaCobro.Olvidar(referencia);
+                                    string mensaje = string.Empty;
+                                    PagoButWindow win = new PagoButWindow(
+                                        socio,
+                                        ctrl,
+                                        () => new Miembro_Conexion(runtimeConnectionString),
+                                        () => new Membresias_conexion(runtimeConnectionString),
+                                        (msg, title, btn, img) => { mensaje = msg; return MessageBoxResult.Yes; },
+                                        modoTactil: tactil);
+                                    Action<bool, string> exigir = (correcto, detalle) =>
+                                    {
+                                        if (!correcto)
+                                            throw new Exception(caso + ", tactil=" + tactil + ": " + detalle + " (Estado=" + win.Coordinador.EstadoActual + ", " + win.Coordinador.MensajeEstado + " / " + mensaje + ", " + estadoSocio(socio) + ").");
+                                    };
+                                    Func<bool> sigueIncierto = () => win.Coordinador.EstadoActual == EstadoInterfazCobro.ResultadoIncierto && win.Coordinador.ReferenciaIncierta == referencia &&
+                                        !(mensaje + win.Coordinador.MensajeEstado).Contains("ningún cargo");
+                                    Action reintentar = () =>
+                                    {
+                                        win.Coordinador.RegistrarVerificacionNoEncontrado();
+                                        pulsar(tactil ? win.btnTactilReintentar : win.btnReintentarMismaRef);
+                                        EsperarFinCobroEnDispatcher(win, 15000);
+                                    };
+
+                                    if (caso == "confirmado por otro intento")
+                                    {
+                                        // Justo después de la consulta inicial, que no lo encontró.
+                                        alReanudar = () => { alReanudar = null; cobrarPlan(new Miembro_Conexion(runtimeConnectionString), socio, ayer, referencia); };
+                                        reintentar();
+                                        exigir(alReanudar == null && win.CobroConfirmado && win.Coordinador.EsReintentoConfirmado && win.Coordinador.ComprobanteConfirmado.Fecha == ayer &&
+                                            pagosDe(socio).StartsWith("1|", StringComparison.Ordinal), "no recuperó el pago confirmado");
+                                        // También llamando a Core: la referencia ya está pagada y no hay nada que rechazar.
+                                        miembrosRuntime.RegistrarReferenciaPendiente(socio, referencia, ayer);
+                                        continue;
+                                    }
+
+                                    if (caso == "sin poder comprobarlo")
+                                    {
+                                        // Autorizaciones: la ventana, la consulta inicial, los cobros previos, la emisión y la consulta del pago, que falla.
+                                        int autorizadas = 0;
+                                        Autorizacion.ConfigurarValidadorOperador(id =>
+                                        {
+                                            if (Interlocked.Increment(ref autorizadas) == 5) throw new InvalidOperationException("corte de red de prueba");
+                                            return new OperadorResumen(id, "recep.sql.comp", "Recepcion SQL Comprobantes", RolOperador.Recepcion, true, false, relojUtc);
+                                        });
+                                        reintentar();
+                                        exigir(autorizadas == 5 && sigueIncierto() && win.Coordinador.MensajeEstado.Contains("corte de red"), "no quedó por verificar");
+                                        continue;
+                                    }
+
+                                    if (reiniciado)
+                                    {
+                                        AbrirConComprobacion(win);
+                                        exigir(avisa(win, tactil) && win.Coordinador.AvisoCobroPrevio.Referencias.Single().ReferenciaOperacion == referencia, "no avisó del intento de ayer");
+                                        continuar(win, tactil);
+                                    }
+                                    else
+                                    {
+                                        reintentar();
+                                        exigir(sigueIncierto() && win.Coordinador.MensajeEstado.Contains("Anular cobro pendiente"), "no ofreció verificar o anular");
+                                        pulsar(tactil ? win.btnTactilAnular : win.btnAnularPendiente);
+                                        EsperarFinCobroEnDispatcher(win, 15000);
+                                    }
+
+                                    exigir(win.Coordinador.EstadoActual == EstadoInterfazCobro.Seleccion && win.datePickerPago.SelectedDate == hoy && contar("ReferenciasCobroAnuladas", "ReferenciaOperacion = N'" + referencia + "'") == 1, "no anuló el intento de ayer");
+                                    llegarAlResumen(win);
+                                    confirmar(win, tactil);
+                                    exigir(win.CobroConfirmado && win.Coordinador.ComprobanteConfirmado.Fecha == hoy && pagosDe(socio).StartsWith("1|", StringComparison.Ordinal), "no cobró de nuevo con la fecha de hoy");
                                 }
                             }
                             finally
@@ -6568,7 +6674,7 @@ DELETE FROM dbo.Pagos WHERE id IN ($idPagoHuerfanoRefMal, $idPagoHuerfanoOk) OR 
 
 Write-Host "`n======================================================================" -ForegroundColor Cyan
 Write-Host " Comprobaciones ejecutadas: $($script:totalChecks) (Pasaron: $($script:passedChecks), Fallaron: $($script:failedChecks))" -ForegroundColor Cyan
-$minTotalChecks = if ($RequireSql) { 140 } else { 53 }
+$minTotalChecks = if ($RequireSql) { 194 } else { 53 }
 if ($script:totalChecks -lt $minTotalChecks) {
     Write-Host " Validación Issue #13: FALLO (se esperaban al menos $minTotalChecks comprobaciones, ejecutadas: $($script:totalChecks))" -ForegroundColor Red
     Write-Host "======================================================================" -ForegroundColor Cyan

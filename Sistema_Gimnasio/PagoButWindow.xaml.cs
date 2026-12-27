@@ -1216,6 +1216,18 @@ namespace Sistema_Gimnasio
 
                 _coordinador.MostrarCobroPrevio(ex.Aviso);
             }
+            catch (FechaCobroNoPermitidaException ex) when (tienePendienteSocio)
+            {
+                // Core ya no recuerda la fecha de esta pendiente. No se descarta: solo anularla en el servidor garantiza que nadie la complete.
+                string detalle = string.Format(
+                    CultureInfo.CurrentCulture,
+                    "Este cobro pendiente es del {0:dd/MM/yyyy} y ya no se puede reintentar con esa fecha.\n\nPulsa «Verificar estado del cobro». Si no está registrado, pulsa «Anular cobro pendiente» y cobra de nuevo con la fecha de hoy ({1:dd/MM/yyyy}).",
+                    ex.FechaSolicitada,
+                    ex.FechaDelDia);
+                _coordinador.RegistrarResultadoIncierto(referenciaPendiente, detalle, verificadoNoExiste: false, planMostrado: planMostrado, medioPago: medioPago);
+                ActualizarInterfazEstado();
+                _mostrarMensaje(detalle, "Cobro pendiente de verificar", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
             catch (FechaCobroNoPermitidaException ex)
             {
                 // Pasó la medianoche con el resumen abierto: no hubo cargo. Se conserva lo elegido y se vuelve a confirmar con la fecha nueva.

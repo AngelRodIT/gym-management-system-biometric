@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Data.SqlClient;
+using System.Data.SqlTypes;
 using System.Globalization;
 
 namespace Gym_System.Core
@@ -37,6 +38,12 @@ namespace Gym_System.Core
             }
         }
 
+        // El día que quedará guardado: la columna DATETIME redondea a 1/300 s y las 23:59:59.999 de hoy pasan a ser las 00:00 de mañana.
+        private static DateTime DiaGuardado(DateTime fecha)
+        {
+            return new SqlDateTime(fecha).Value.Date;
+        }
+
         /// <summary>Devuelve null si el operador puede cobrar con esa fecha; si no, el rechazo que debe lanzar quien llama.</summary>
         internal static FechaCobroNoPermitidaException Evaluar(SqlConnection conn, SqlTransaction transaccion, OperadorAutenticado operador, DateTime fecha)
         {
@@ -45,14 +52,15 @@ namespace Gym_System.Core
                 return null;
             }
 
+            DateTime dia = DiaGuardado(fecha);
             DateTime hoy = LeerHoy(conn, transaccion);
-            return fecha.Date == hoy ? null : new FechaCobroNoPermitidaException(fecha.Date, hoy);
+            return dia == hoy ? null : new FechaCobroNoPermitidaException(dia, hoy);
         }
 
         /// <summary>Igual, para un cobro con referencia: la fecha con la que ya se aceptó sigue valiendo.</summary>
         internal static FechaCobroNoPermitidaException EvaluarReferencia(string connectionString, OperadorAutenticado operador, long idMiembro, string referencia, DateTime fecha)
         {
-            Tuple<long, DateTime> propuesta = Tuple.Create(idMiembro, fecha.Date);
+            Tuple<long, DateTime> propuesta = Tuple.Create(idMiembro, DiaGuardado(fecha));
             Tuple<long, DateTime> aceptada;
             if (_aceptadas.TryGetValue(referencia, out aceptada) && aceptada.Equals(propuesta))
             {
@@ -65,7 +73,8 @@ namespace Gym_System.Core
                 FechaCobroNoPermitidaException rechazo = Evaluar(conn, null, operador, fecha);
                 if (rechazo == null)
                 {
-                    _aceptadas[referencia] = propuesta;
+                    // La primera no cambia: aceptar hoy otra fecha con la misma referencia no quita la original.
+                    _aceptadas.TryAdd(referencia, propuesta);
                 }
 
                 return rechazo;

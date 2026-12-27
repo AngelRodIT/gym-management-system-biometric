@@ -3553,7 +3553,7 @@ namespace Gym_System.Core
         /// Registra en el servidor (dbo.ReferenciasCobroEmitidas, migración 007) la titularidad de una
         /// referencia de cobro antes del primer intento, de modo que ningún otro socio pueda anularla ni
         /// apropiarse de ella si el intento se revierte o queda con resultado incierto.
-        /// Con <paramref name="fechaPago"/> comprueba antes que el operador pueda cobrar con esa fecha (#78): si no, no emite nada.
+        /// Con <paramref name="fechaPago"/> comprueba antes que el operador pueda cobrar con esa fecha (#78): si no, no emite nada, salvo que la referencia ya esté pagada.
         /// </summary>
         public string RegistrarReferenciaPendiente(long idMiembro, string referenciaOperacion, DateTime? fechaPago = null)
         {
@@ -3583,6 +3583,13 @@ namespace Gym_System.Core
                 : null;
             if (fechaRechazada != null)
             {
+                // Otro intento pudo confirmarla entretanto: ya no hay nada que emitir y el cobro devolverá ese pago. Si no se puede
+                // comprobar, se propaga ese error y no un rechazo «sin cargo».
+                if (VerificarPagoPendiente(idMiembro, referencia) != null)
+                {
+                    return referencia;
+                }
+
                 throw FechaCobro.Denegar(fechaRechazada, "Registrar referencia pendiente de cobro", operador);
             }
 
