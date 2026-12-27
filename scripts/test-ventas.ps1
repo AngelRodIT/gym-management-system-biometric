@@ -5,11 +5,12 @@ param(
     [switch]$RequireSql
 )
 
-# Ventas de productos (migración 016) contra una base aislada que llega a la 015 real.
+# Ventas de productos (migraciones 016 y 017) contra una base aislada que llega a la 015 real.
 # Usa Gym_System.Core.dll compilado en Release y un login restringido a rl_GymAppRuntime, como en producción.
 # Cubre los criterios de aceptación de la fase 1: permisos, total y folio, precios históricos, precio cambiado durante la
 # venta, reintento sin duplicar, productos retirados, cancelación (resta el día en que se cancela), reportes que cuadran con
-# la suma directa en SQL y membresías y visitas sin cambios.
+# la suma directa en SQL y membresías y visitas sin cambios. También la referencia emitida antes de cobrar (#129): intento
+# retenido en SQL mientras se repite la venta, otros puestos, límite de espera de bloqueos y versiones que no coinciden.
 
 if ([string]::IsNullOrWhiteSpace($RepoRoot)) { $RepoRoot = Split-Path -Parent $PSScriptRoot }
 $RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path
@@ -43,30 +44,37 @@ function Get-Escalar {
     try { $cmd = $conn.CreateCommand(); $cmd.CommandText = $Sql; return $cmd.ExecuteScalar() } finally { $conn.Dispose() }
 }
 
-Write-Host "=== Ventas de productos (migración 016) ===" -ForegroundColor Cyan
+Write-Host "=== Ventas de productos (migraciones 016 y 017) ===" -ForegroundColor Cyan
 
 $migPath = Join-Path $RepoRoot "database\migrations\016_ventas_productos.sql"
 $esquemaPath = Join-Path $RepoRoot "database\SistemaGimnasio.sql"
 $mig = Get-Content -LiteralPath $migPath -Raw -Encoding UTF8
+$mig17 = Get-Content -LiteralPath (Join-Path $RepoRoot "database\migrations\017_ventas_referencias_emitidas.sql") -Raw -Encoding UTF8
 $esquema = Get-Content -LiteralPath $esquemaPath -Raw -Encoding UTF8
 $privilegios = Get-Content -LiteralPath (Join-Path $RepoRoot "scripts\Configure-SqlLeastPrivilege.sql") -Raw -Encoding UTF8
 
 # El cuerpo de cada procedimiento y de la vista es el mismo en la migración (texto dinámico, comillas dobladas) y en el esquema inicial.
-$procedimientos = @("usp_CategoriaProducto_Guardar", "usp_CategoriaProducto_CambiarEstado", "usp_Producto_Guardar", "usp_Producto_CambiarEstado", "usp_Venta_Registrar", "usp_Venta_AnularReferencia", "usp_Venta_Cancelar")
+# La 017 sustituye los de la venta: cuenta la última migración que lo define.
+$procedimientos = @("usp_CategoriaProducto_Guardar", "usp_CategoriaProducto_CambiarEstado", "usp_Producto_Guardar", "usp_Producto_CambiarEstado", "usp_Venta_EmitirReferencia", "usp_Venta_Registrar", "usp_Venta_AnularReferencia", "usp_Venta_Cancelar")
 foreach ($proc in $procedimientos) {
-    $enMig = [regex]::Match($mig, "(?s)N'(CREATE OR ALTER PROCEDURE dbo\.$proc\b.*?\nEND)';").Groups[1].Value.Replace("''", "'").Replace("`r", "")
+    $deVenta = $proc -like "usp_Venta_*"
+    $enMig = [regex]::Match($(if ($deVenta) { $mig17 } else { $mig }), "(?s)N'(CREATE OR ALTER PROCEDURE dbo\.$proc\b.*?\nEND)';").Groups[1].Value.Replace("''", "'").Replace("`r", "")
     $enBase = [regex]::Match($esquema, "(?s)(CREATE OR ALTER PROCEDURE dbo\.$proc\b.*?\nEND)\r?\nGO").Groups[1].Value.Replace("`r", "")
     Assert-Check "Paridad de $proc entre migración y esquema" (($enMig.Length -gt 500) -and ($enMig -ceq $enBase)) "$($enMig.Length) caracteres"
-    $admin = if ($proc -in "usp_Venta_Registrar", "usp_Venta_AnularReferencia") { $enMig -match '@ExigirAdmin = 0' -and $enMig -match "NOT IN \(N'admin', N'recepcion'\)" } else { $enMig -match '@ExigirAdmin = 1' }
+    $admin = if ($proc -in "usp_Venta_EmitirReferencia", "usp_Venta_Registrar", "usp_Venta_AnularReferencia") { $enMig -match '@ExigirAdmin = 0' -and $enMig -match "NOT IN \(N'admin', N'recepcion'\)" } else { $enMig -match '@ExigirAdmin = 1' }
     Assert-Check "$proc valida el token y el rol, y tiene permiso de ejecución" ($admin -and ($enMig -match 'usp_SesionOperador_ValidarEnTransaccion') -and
-        ($privilegios -match "GRANT EXECUTE ON dbo\.$proc TO \[rl_GymAppRuntime\]") -and ($mig -match "GRANT EXECUTE ON dbo\.$proc TO \[rl_GymAppRuntime\]"))
+        ($privilegios -match "GRANT EXECUTE ON dbo\.$proc TO \[rl_GymAppRuntime\]") -and (($mig + $mig17) -match "GRANT EXECUTE ON dbo\.$proc TO \[rl_GymAppRuntime\]"))
+    if ($deVenta) {
+        Assert-Check "$proc espera cada bloqueo 10 s como máximo y lo dice con un error propio (50160)" (($enMig.IndexOf("SET LOCK_TIMEOUT 10000;") -gt 0) -and
+            ($enMig.IndexOf("SET LOCK_TIMEOUT 10000;") -lt $enMig.IndexOf("BEGIN TRANSACTION")) -and ($enMig -match "IF ERROR_NUMBER\(\) = 1222\s+THROW 50160, "))
+    }
 }
 $vistaMig = [regex]::Match($mig, "(?s)N'(CREATE OR ALTER VIEW dbo\.vw_Ingresos.*?);';").Groups[1].Value.Replace("''", "'").Replace("`r", "")
 $vistaBase = [regex]::Match($esquema, "(?s)(CREATE OR ALTER VIEW dbo\.vw_Ingresos.*?);\r?\nGO").Groups[1].Value.Replace("`r", "")
 Assert-Check "Paridad de dbo.vw_Ingresos entre migración y esquema" (($vistaMig.Length -gt 200) -and ($vistaMig -ceq $vistaBase)) "$($vistaMig.Length) caracteres"
-foreach ($tabla in @("CategoriasProducto", "Productos", "Ventas", "VentasDetalle", "VentasCanceladas", "VentasReferenciasAnuladas")) {
+foreach ($tabla in @("CategoriasProducto", "Productos", "Ventas", "VentasDetalle", "VentasCanceladas", "VentasReferenciasAnuladas", "VentasReferenciasEmitidas")) {
     Assert-Check "dbo.$($tabla): la aplicación solo lee (privilegios y migración)" (
-        ($privilegios -match "DENY INSERT, UPDATE, DELETE ON dbo\.$tabla TO \[rl_GymAppRuntime\]") -and ($mig -match "DENY INSERT, UPDATE, DELETE ON dbo\.$tabla TO \[rl_GymAppRuntime\]"))
+        ($privilegios -match "DENY INSERT, UPDATE, DELETE ON dbo\.$tabla TO \[rl_GymAppRuntime\]") -and (($mig + $mig17) -match "DENY INSERT, UPDATE, DELETE ON dbo\.$tabla TO \[rl_GymAppRuntime\]"))
 }
 
 if ([string]::IsNullOrWhiteSpace($SqlServerInstance)) {
@@ -155,10 +163,40 @@ public static class Prueba
     }
 
     // Como la aplicación: login restringido a rl_GymAppRuntime.
-    private static Ventas_conexion Ventas()
+    private static Ventas_conexion Ventas(string puesto = null)
     {
         return (Ventas_conexion)Activator.CreateInstance(typeof(Ventas_conexion), Todo, null,
-            new object[] { _cs + ";Pooling=False", (Action<SqlConnection>)Restringir }, null);
+            new object[] { _cs + ";Pooling=False" + (puesto == null ? "" : ";Workstation ID=" + puesto), (Action<SqlConnection>)Restringir }, null);
+    }
+
+    // Como la pantalla: anunciar la venta en el servidor y después cobrarla.
+    private static Venta Vender(Ventas_conexion ventas, SolicitudVenta solicitud, long? sesion = null)
+    {
+        ventas.EmitirReferencia(solicitud, sesion);
+        return ventas.RegistrarVenta(solicitud, sesion);
+    }
+
+    // Los parámetros de una venta para llamar al procedimiento sin pasar por Core.
+    private static Action<SqlCommand> ParametrosVenta(byte[] token, SolicitudVenta s, bool conTotal = true)
+    {
+        return k =>
+        {
+            k.Parameters.AddWithValue("@TokenSesion", token); k.Parameters.AddWithValue("@ReferenciaOperacion", s.ReferenciaOperacion); k.Parameters.AddWithValue("@MedioPago", s.MedioPago);
+            k.Parameters.Add("@Renglones", SqlDbType.Xml).Value = string.Concat(s.Renglones.Select((r, i) => "<r n=\"" + (i + 1) + "\" p=\"" + r.ProductoId + "\" c=\"" + r.Cantidad + "\" precio=\"" + D(r.PrecioVisto) + "\"/>"));
+            if (conTotal) k.Parameters.AddWithValue("@TotalEsperado", s.TotalEsperado);
+        };
+    }
+
+    // Otra conexión retiene lo que bloquea la instrucción mientras dura la acción.
+    private static void Reteniendo(string bloquear, Action accion)
+    {
+        using (SqlConnection otra = new SqlConnection(_cs))
+        {
+            otra.Open();
+            SqlTransaction tx = otra.BeginTransaction();
+            using (SqlCommand k = new SqlCommand(bloquear, otra, tx)) k.ExecuteNonQuery();
+            try { accion(); } finally { tx.Rollback(); }
+        }
     }
 
     // SQL directo con el login de la aplicación, saltándose Core.
@@ -272,6 +310,8 @@ public static class Prueba
         {
             ConfigurarAuditoria();
             if (args[2] == "base") { Base(archivoBase); return 0; }
+            if (args[2] == "sin017") { Sin017(); return 0; }
+            if (args[2] == "tras016") { Tras016(); return 0; }
             Correr(archivoBase);
         }
         catch (Exception ex) { Comprobar("La prueba terminó", false, ex.ToString()); }
@@ -295,6 +335,37 @@ public static class Prueba
         }
     }
 
+    // Aplicación nueva sobre una base en la 016: no cobra sin poder anunciar la venta; lo demás funciona.
+    private static void Sin017()
+    {
+        using (Sesion("jefa", RolOperador.Admin))
+        {
+            Ventas_conexion ventas = Ventas();
+            SolicitudVenta s = new SolicitudVenta { ReferenciaOperacion = CobroReferencia.GenerarNueva(), MedioPago = "Efectivo", Renglones = { new RenglonSolicitud { ProductoId = 1, Cantidad = 1, PrecioVisto = 1m } } };
+            Exception alAbrir = Error(() => ventas.ListarIntentosSinResolver()), alCobrar = Error(() => Vender(ventas, s));
+            Comprobar("Con la 016 y sin la 017, abrir Ventas y cobrar avisan de la migración que falta y no se cobra",
+                new[] { alAbrir, alCobrar }.All(e => e is EsquemaIncompletoException && e.Message.Contains("017") && e.Message.Contains("no se puede cobrar")) && Ventas_() == 0, Texto(alAbrir) + " / " + Texto(alCobrar));
+            Exception resto = Error(() => { ventas.ListarProductos(true); ventas.ListarCategorias(true); ventas.ListarVentas(DateTime.Today, DateTime.Today); Dictionary<string, decimal> v; Reportes(DateTime.Today, out v); });
+            ResultadoMigraciones r = new ComprobacionMigraciones_(_cs).Comprobar();
+            Comprobar("Sin la 017 el catálogo, el historial y los reportes siguen igual, y el aviso de migraciones indica solo esa", resto == null && r.Faltan.SequenceEqual(new[] { "017" }) && r.Detalle.Contains("Ventas:"),
+                Texto(resto) + " / " + r.Detalle);
+        }
+    }
+
+    // Reejecutar la 016 devuelve el procedimiento anterior, que no exige la emisión: lo impide la tabla.
+    private static void Tras016()
+    {
+        using (Sesion("recep", RolOperador.Recepcion))
+        {
+            int antes = Ventas_();
+            Producto agua = P("Agua 1 L");
+            Exception anterior = ComoAplicacion("dbo.usp_Venta_Registrar", ParametrosVenta(Token(), Pedido(CobroReferencia.GenerarNueva(), "Efectivo", agua, 1)), CommandType.StoredProcedure);
+            Comprobar("Si se reejecuta la 016 después de la 017, una aplicación anterior sigue sin poder registrar una venta sin emitir", Numero(anterior, 547) && Ventas_() == antes, Texto(anterior));
+            Venta nueva = Vender(Ventas(), Pedido(CobroReferencia.GenerarNueva(), "Efectivo", agua, 1));
+            Comprobar("La aplicación actual sigue vendiendo aunque se reejecute la 016", nueva != null && Ventas_() == antes + 1);
+        }
+    }
+
     private static void Correr(string archivoBase)
     {
         string[] linea = File.ReadAllLines(archivoBase, Encoding.UTF8);
@@ -303,10 +374,10 @@ public static class Prueba
 
         using (Sesion("jefa", RolOperador.Admin))
         {
-            Comprobar("Con la 016 y sin ventas, Inicio y Pagos dan exactamente lo mismo que antes", Reportes(hoy, out antes) == linea[0] && MembresiasYVisitas(hoy) == linea[1],
+            Comprobar("Con la 016 y la 017, y sin ventas, Inicio y Pagos dan exactamente lo mismo que antes", Reportes(hoy, out antes) == linea[0] && MembresiasYVisitas(hoy) == linea[1],
                 Reportes(hoy, out antes) + " / " + linea[0]);
             ResultadoMigraciones r = new ComprobacionMigraciones_(_cs).Comprobar();
-            Comprobar("Con la 016 el aviso de migraciones no la reclama", !r.Faltan.Contains("016") && !r.SinAcceso.Contains("016") && !r.Incompletas.Contains("016"), r.Detalle);
+            Comprobar("Con la 016 y la 017 el aviso de migraciones no las reclama", !r.Faltan.Concat(r.SinAcceso).Concat(r.Incompletas).Any(m => m == "016" || m == "017"), r.Detalle);
         }
 
         Ventas_conexion ventas = Ventas();
@@ -365,7 +436,7 @@ public static class Prueba
                 Error(() => ventas.ListarCategorias(true)) is AutorizacionException);
 
             DateTime antesDeVender = DateTime.Now.AddSeconds(-5);
-            primera = ventas.RegistrarVenta(Pedido(referencia, "Efectivo", agua, 2, proteina, 1));
+            primera = Vender(ventas, Pedido(referencia, "Efectivo", agua, 2, proteina, 1));
             Comprobar("Una venta con varios productos y cantidades guarda el total correcto y un solo folio",
                 primera.Total == 85.50m && primera.Folio == "VTA-000001" && primera.Renglones.Count == 2 && Ventas_() == 1 &&
                 Sql<int>("SELECT COUNT(*) FROM dbo.VentasDetalle WHERE VentaId = " + primera.Id) == 2 &&
@@ -376,35 +447,32 @@ public static class Prueba
                 Sql<int>("SELECT COUNT(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'VENTA_REGISTRAR' AND entidadId = " + primera.Id + " AND operadorUsuario = N'recep' AND detalle LIKE N'Folio=VTA-000001; Total=85.50 MXN%'") == 1,
                 primera.FechaHora.ToString("s"));
 
-            Venta repetida = ventas.RegistrarVenta(Pedido(referencia, "Efectivo", agua, 2, proteina, 1));
+            Venta repetida = Vender(ventas, Pedido(referencia, "Efectivo", agua, 2, proteina, 1));
             Comprobar("Repetir la confirmación tras una falla no duplica la venta", repetida.EraExistente && repetida.Id == primera.Id && Ventas_() == 1 &&
                 Sql<int>("SELECT COUNT(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'VENTA_REGISTRAR'") == 1);
 
-            Exception otroContenido = Error(() => ventas.RegistrarVenta(Pedido(referencia, "Efectivo", agua, 3)));
-            Exception otroMedio = Error(() => ventas.RegistrarVenta(Pedido(referencia, "Tarjeta", agua, 2, proteina, 1)));
+            Exception otroContenido = Error(() => Vender(ventas, Pedido(referencia, "Efectivo", agua, 3)));
+            Exception otroMedio = Error(() => Vender(ventas, Pedido(referencia, "Tarjeta", agua, 2, proteina, 1)));
             Comprobar("La misma referencia con otro contenido o medio de pago se rechaza", otroContenido is VentasException && ((VentasException)otroContenido).Numero == 50153 &&
                 otroMedio is VentasException && Ventas_() == 1, Texto(otroContenido));
 
-            Exception sinMedio = Error(() => ventas.RegistrarVenta(Pedido(CobroReferencia.GenerarNueva(), "", agua, 1)));
-            Exception vacia = Error(() => ventas.RegistrarVenta(Pedido(CobroReferencia.GenerarNueva(), "Efectivo")));
-            Exception cero = Error(() => ventas.RegistrarVenta(new SolicitudVenta { ReferenciaOperacion = CobroReferencia.GenerarNueva(), MedioPago = "Efectivo",
+            Exception sinMedio = Error(() => Vender(ventas, Pedido(CobroReferencia.GenerarNueva(), "", agua, 1)));
+            Exception vacia = Error(() => Vender(ventas, Pedido(CobroReferencia.GenerarNueva(), "Efectivo")));
+            Exception cero = Error(() => Vender(ventas, new SolicitudVenta { ReferenciaOperacion = CobroReferencia.GenerarNueva(), MedioPago = "Efectivo",
                 Renglones = { new RenglonSolicitud { ProductoId = agua.Id, Cantidad = 0, PrecioVisto = agua.Precio } } }));
             Comprobar("Sin medio de pago, sin productos o con cantidad 0 no se vende", sinMedio is ArgumentException && vacia is ArgumentException && cero is ArgumentException && Ventas_() == 1);
 
             byte[] token = Token();
-            Exception precioInventado = ComoAplicacion("dbo.usp_Venta_Registrar", k =>
-            {
-                k.Parameters.AddWithValue("@TokenSesion", token); k.Parameters.AddWithValue("@ReferenciaOperacion", CobroReferencia.GenerarNueva());
-                k.Parameters.AddWithValue("@MedioPago", "Efectivo"); k.Parameters.Add("@Renglones", SqlDbType.Xml).Value = "<r n=\"1\" p=\"" + agua.Id + "\" c=\"5\" precio=\"1.00\"/>";
-                k.Parameters.AddWithValue("@TotalEsperado", 5m);
-            }, CommandType.StoredProcedure);
+            SolicitudVenta aUnPeso = new SolicitudVenta { ReferenciaOperacion = CobroReferencia.GenerarNueva(), MedioPago = "Efectivo", Renglones = { new RenglonSolicitud { ProductoId = agua.Id, Cantidad = 5, PrecioVisto = 1m } } };
+            Exception emitida = ComoAplicacion("dbo.usp_Venta_EmitirReferencia", ParametrosVenta(token, aUnPeso, false), CommandType.StoredProcedure);
+            Exception precioInventado = ComoAplicacion("dbo.usp_Venta_Registrar", ParametrosVenta(token, aUnPeso), CommandType.StoredProcedure);
             Exception insertDirecto = ComoAplicacion("INSERT INTO dbo.Ventas (FechaHora, Total, MedioPago, OperadorId, OperadorUsuario, OperadorNombreHistorico, ReferenciaOperacion) SELECT GETDATE(), 1, N'Efectivo', id, usuario, usuario, N'x' FROM dbo.Operadores WHERE usuario = N'recep';");
             Exception tocar = ComoAplicacion("UPDATE dbo.Ventas SET Total = 0;");
             Exception borrar = ComoAplicacion("DELETE FROM dbo.VentasDetalle;");
-            Comprobar("Saltándose Core no se cobra a otro precio ni se escriben, cambian o borran ventas", Numero(precioInventado, 50152) && SinPermiso(insertDirecto) && SinPermiso(tocar) && SinPermiso(borrar) &&
+            Comprobar("Saltándose Core no se cobra a otro precio ni se escriben, cambian o borran ventas", emitida == null && Numero(precioInventado, 50152) && SinPermiso(insertDirecto) && SinPermiso(tocar) && SinPermiso(borrar) &&
                 Ventas_() == 1 && Sql<decimal>("SELECT Total FROM dbo.Ventas WHERE id = " + primera.Id) == 85.50m, Texto(precioInventado) + " / " + Texto(tocar));
 
-            segunda = ventas.RegistrarVenta(Pedido(CobroReferencia.GenerarNueva(), "Tarjeta", barra, 1));
+            segunda = Vender(ventas, Pedido(CobroReferencia.GenerarNueva(), "Tarjeta", barra, 1));
         }
 
         // ----- Precio cambiado y producto retirado -----
@@ -422,13 +490,13 @@ public static class Prueba
         using (Sesion("recep", RolOperador.Recepcion))
         {
             string otra = CobroReferencia.GenerarNueva();
-            Exception viejo = Error(() => ventas.RegistrarVenta(Pedido(otra, "Efectivo", agua, 1)));
+            Exception viejo = Error(() => Vender(ventas, Pedido(otra, "Efectivo", agua, 1)));
             Comprobar("Si el precio cambia mientras se vende, el sistema avisa y no cobra el importe anterior", viejo is CatalogoCambiadoException && Ventas_() == 2, Texto(viejo));
 
-            Venta actualizada = ventas.RegistrarVenta(Pedido(otra, "Efectivo", P("Agua 1 L"), 1));
+            Venta actualizada = Vender(ventas, Pedido(CobroReferencia.GenerarNueva(), "Efectivo", P("Agua 1 L"), 1));
             Comprobar("Con el precio vigente la misma venta se cobra", actualizada.Total == 22m && Ventas_() == 3);
 
-            Exception retirado = Error(() => ventas.RegistrarVenta(Pedido(CobroReferencia.GenerarNueva(), "Efectivo", barra, 1)));
+            Exception retirado = Error(() => Vender(ventas, Pedido(CobroReferencia.GenerarNueva(), "Efectivo", barra, 1)));
             Venta anterior = ventas.ObtenerVenta(segunda.Id);
             Comprobar("Un producto retirado no se puede vender y sigue visible en ventas anteriores",
                 retirado is CatalogoCambiadoException && !ventas.ListarProductos(false).Any(p => p.Id == barra.Id) && anterior.Renglones.Single().Nombre == "Barra de proteína" &&
@@ -441,7 +509,7 @@ public static class Prueba
             long deRecep = SesionOperador.Generacion;
             using (Sesion("jefa", RolOperador.Admin))
             {
-                Exception cruzada = Error(() => ventas.RegistrarVenta(Pedido(CobroReferencia.GenerarNueva(), "Efectivo", P("Agua 1 L"), 1), deRecep));
+                Exception cruzada = Error(() => Vender(ventas, Pedido(CobroReferencia.GenerarNueva(), "Efectivo", P("Agua 1 L"), 1), deRecep));
                 Comprobar("Una venta confirmada en otra sesión no se registra en la actual", cruzada is AutorizacionException && Ventas_() == 3, Texto(cruzada));
             }
         }
@@ -481,6 +549,7 @@ public static class Prueba
         // ----- Cancelación -----
         // Venta de ayer (la escribe el DBA en la prueba): cancelarla hoy no cambia el día de ayer.
         long deAyer = Sql<long>(@"DECLARE @op BIGINT = (SELECT id FROM dbo.Operadores WHERE usuario = N'recep'), @id BIGINT;
+            INSERT INTO dbo.VentasReferenciasEmitidas (ReferenciaOperacion, OperadorId, OperadorUsuario, Puesto, MedioPago, Renglones) VALUES (N'venta-de-ayer', @op, N'recep', N'PRUEBA', N'Efectivo', N'');
             INSERT INTO dbo.Ventas (FechaHora, Total, MedioPago, OperadorId, OperadorUsuario, OperadorNombreHistorico, ReferenciaOperacion)
             VALUES (DATEADD(DAY, -1, CONVERT(DATETIME, CONVERT(DATE, GETDATE()))) + '12:00', 40, N'Efectivo', @op, N'recep', N'Recepción', N'venta-de-ayer');
             SET @id = SCOPE_IDENTITY();
@@ -533,7 +602,7 @@ public static class Prueba
             Sql<int>("EXEC sp_rename N'dbo.VentasCanceladas', N'VentasCanceladasPrueba';");
             try
             {
-                sinComprobante = Error(() => ventas.RegistrarVenta(Pedido(sinLeer, "Efectivo", actual, 7)));
+                sinComprobante = Error(() => Vender(ventas, Pedido(sinLeer, "Efectivo", actual, 7)));
                 alBuscar = Error(() => ventas.BuscarVentaPorReferencia(sinLeer));
                 alAnular = Error(() => ventas.AnularReferencia(sinLeer));
             }
@@ -546,7 +615,9 @@ public static class Prueba
             Comprobar("Una referencia sin venta se verifica como inexistente", ventas.BuscarVentaPorReferencia(CobroReferencia.GenerarNueva()) == null);
 
             // Otra conexión tiene el bloqueo de la referencia y aún no ha escrito nada: verificar, anular y registrar esperan a que termine.
-            const string insertarVenta = @"INSERT INTO dbo.Ventas (FechaHora, Total, MedioPago, OperadorId, OperadorUsuario, OperadorNombreHistorico, ReferenciaOperacion)
+            const string insertarVenta = @"INSERT INTO dbo.VentasReferenciasEmitidas (ReferenciaOperacion, OperadorId, OperadorUsuario, Puesto, MedioPago, Renglones)
+                SELECT N'{0}', id, usuario, N'PRUEBA', N'Efectivo', N'' FROM dbo.Operadores WHERE usuario = N'recep';
+                INSERT INTO dbo.Ventas (FechaHora, Total, MedioPago, OperadorId, OperadorUsuario, OperadorNombreHistorico, ReferenciaOperacion)
                 SELECT GETDATE(), 1, N'Efectivo', id, usuario, usuario, N'{0}' FROM dbo.Operadores WHERE usuario = N'recep';";
             const string insertarAnulacion = "INSERT INTO dbo.VentasReferenciasAnuladas (ReferenciaOperacion, OperadorId, OperadorUsuario) SELECT N'{0}', id, usuario FROM dbo.Operadores WHERE usuario = N'recep';";
             string buscada = CobroReferencia.GenerarNueva(), anulada = CobroReferencia.GenerarNueva(), registrada = CobroReferencia.GenerarNueva();
@@ -558,12 +629,12 @@ public static class Prueba
                 Sql<int>("SELECT COUNT(*) FROM dbo.VentasReferenciasAnuladas") == 0);
             int antesDeAnular = Ventas_();
             Exception trasAnulacion = null;
-            ConReferenciaEnCurso(registrada, insertarAnulacion, () => trasAnulacion = Error(() => ventas.RegistrarVenta(Pedido(registrada, "Efectivo", actual, 1))));
+            ConReferenciaEnCurso(registrada, insertarAnulacion, () => trasAnulacion = Error(() => Vender(ventas, Pedido(registrada, "Efectivo", actual, 1))));
             Comprobar("Registrar espera a una anulación en curso de la misma referencia y se rechaza", trasAnulacion is VentasException && ((VentasException)trasAnulacion).Numero == 50156 && Ventas_() == antesDeAnular, Texto(trasAnulacion));
 
             string abandonada = CobroReferencia.GenerarNueva();
             Venta primeraAnulacion = ventas.AnularReferencia(abandonada), repetida2 = ventas.AnularReferencia(abandonada);
-            Exception tardia = Error(() => ventas.RegistrarVenta(Pedido(abandonada, "Efectivo", actual, 1)));
+            Exception tardia = Error(() => Vender(ventas, Pedido(abandonada, "Efectivo", actual, 1)));
             byte[] token = Token();
             Exception sinToken = ComoAplicacion("dbo.usp_Venta_AnularReferencia", k => { k.Parameters.Add("@TokenSesion", SqlDbType.VarBinary, 32).Value = DBNull.Value; k.Parameters.AddWithValue("@ReferenciaOperacion", "sin-token"); }, CommandType.StoredProcedure);
             Exception directa = ComoAplicacion("DELETE FROM dbo.VentasReferenciasAnuladas;"), insertada = ComoAplicacion(string.Format(insertarAnulacion, "directa"));
@@ -585,6 +656,150 @@ public static class Prueba
             Comprobar("Avisa de las ventas con los mismos productos y cantidades de las últimas 12 horas, sin contar canceladas",
                 igual == 1 && otraCantidad == 0 && conOtro == 0 && dentro == 1 && fuera == 0 && yaCancelada == 0,
                 string.Join(",", new[] { igual, otraCantidad, conOtro, dentro, fuera, yaCancelada }));
+        }
+
+        ProbarReferenciasEmitidas(ventas);
+    }
+
+    // ----- La venta se anuncia en el servidor antes de cobrarla (#129) -----
+    private static void ProbarReferenciasEmitidas(Ventas_conexion ventas)
+    {
+        Producto agua, proteina;
+        Func<string, int> emitidas = referencia => Sql<int>("SELECT COUNT(*) FROM dbo.VentasReferenciasEmitidas WHERE ReferenciaOperacion = N'" + referencia + "'");
+        using (Sesion("recep", RolOperador.Recepcion))
+        {
+            agua = P("Agua 1 L"); proteina = P("Proteína en polvo");
+            // Las que rechazó el servidor en las pruebas anteriores: la pantalla las anula.
+            foreach (IntentoVenta i in ventas.ListarIntentosSinResolver()) ventas.AnularReferencia(i.ReferenciaOperacion);
+
+            byte[] token = Token();
+            int antes = Ventas_();
+            SolicitudVenta sinEmitir = Pedido(CobroReferencia.GenerarNueva(), "Efectivo", agua, 1);
+            Exception anterior = ComoAplicacion("dbo.usp_Venta_Registrar", ParametrosVenta(token, sinEmitir), CommandType.StoredProcedure);
+            Exception desdeCore = Error(() => ventas.RegistrarVenta(sinEmitir));
+            Comprobar("Una aplicación anterior, que no emite la referencia, no puede cobrar y el error dice que hay que actualizarla",
+                Numero(anterior, 50158) && anterior.Message.Contains("Actualízala") && desdeCore is VentasException && ((VentasException)desdeCore).Numero == 50158 && Ventas_() == antes, Texto(anterior));
+
+            SolicitudVenta s = Pedido(CobroReferencia.GenerarNueva(), "Tarjeta", agua, 2, proteina, 1);
+            ventas.EmitirReferencia(s);
+            ventas.EmitirReferencia(s);
+            Exception otroContenido = Error(() => ventas.EmitirReferencia(Pedido(s.ReferenciaOperacion, "Tarjeta", agua, 3)));
+            Exception otroAlRegistrar = Error(() => ventas.RegistrarVenta(Pedido(s.ReferenciaOperacion, "Tarjeta", agua, 3)));
+            Exception otroMedio = Error(() => ventas.RegistrarVenta(Pedido(s.ReferenciaOperacion, "Efectivo", agua, 2, proteina, 1)));
+            Exception sinToken = ComoAplicacion("dbo.usp_Venta_EmitirReferencia", k => { ParametrosVenta(token, Pedido("sin-token", "Efectivo", agua, 1), false)(k); k.Parameters["@TokenSesion"].Value = new byte[32]; }, CommandType.StoredProcedure);
+            Exception directa = ComoAplicacion("INSERT INTO dbo.VentasReferenciasEmitidas (ReferenciaOperacion, OperadorId, OperadorUsuario, Puesto, MedioPago, Renglones) VALUES (N'directa', 1, N'recep', N'x', N'Efectivo', N'');");
+            Exception borrar = ComoAplicacion("DELETE FROM dbo.VentasReferenciasEmitidas;");
+            Comprobar("Emitir guarda una sola vez operador, puesto y productos, no cobra nada, y ni emitir ni registrar aceptan después otro contenido",
+                emitidas(s.ReferenciaOperacion) == 1 && Ventas_() == antes && new[] { otroContenido, otroAlRegistrar, otroMedio }.All(e => e is VentasException && ((VentasException)e).Numero == 50153) &&
+                Sql<int>("SELECT COUNT(*) FROM dbo.VentasReferenciasEmitidas WHERE ReferenciaOperacion = N'" + s.ReferenciaOperacion + "' AND OperadorUsuario = N'recep' AND Puesto <> N'' AND ABS(DATEDIFF(SECOND, EmitidaUtc, SYSUTCDATETIME())) < 60") == 1,
+                Texto(otroContenido) + " / " + Texto(otroAlRegistrar));
+            Comprobar("Emitir exige el token de la sesión; la aplicación no escribe ni borra emisiones con SQL directo", Numero(sinToken, 50097) && SinPermiso(directa) && SinPermiso(borrar), Texto(sinToken) + " / " + Texto(directa));
+
+            // Qué ve cada puesto de una venta anunciada y sin resolver, según el tiempo que lleva.
+            SolicitudVenta repetida = Pedido(CobroReferencia.GenerarNueva(), "Efectivo", proteina, 1, agua, 2), distinta = Pedido(CobroReferencia.GenerarNueva(), "Efectivo", agua, 2);
+            Func<string, string> visto = puesto =>
+            {
+                IntentoVenta i = Ventas(puesto).ListarIntentosSinResolver().SingleOrDefault(x => x.ReferenciaOperacion == s.ReferenciaOperacion);
+                return i == null ? "nada" : (i.EsDeEstePuesto ? "propio" : "ajeno") + (i.EsReciente ? "+reciente" : "") + (i.ImpideCobrar(repetida) ? "+impide la misma" : "") + (i.ImpideCobrar(distinta) ? "+impide otra" : "");
+            };
+            Action<int> hace = minutos => Sql<int>("UPDATE dbo.VentasReferenciasEmitidas SET EmitidaUtc = DATEADD(MINUTE, -" + minutos + ", SYSUTCDATETIME()) WHERE ReferenciaOperacion = N'" + s.ReferenciaOperacion + "'");
+            string propio = visto(null), ajeno = visto("CAJA-2");
+            hace(6);
+            string propioDespues = visto(null), ajenoDespues = visto("CAJA-2");
+            hace(12 * 60 + 5);
+            string viejo = visto(null);
+            hace(0);
+            Comprobar("Sin resolver, impide cobrar en su puesto; en otro, solo la misma venta y pasados 5 minutos; a las 12 horas ya no cuenta",
+                propio == "propio+reciente+impide la misma+impide otra" && ajeno == "ajeno+reciente" && propioDespues == "propio+impide la misma+impide otra" && ajenoDespues == "ajeno+impide la misma" && viejo == "nada",
+                string.Join(" | ", propio, ajeno, propioDespues, ajenoDespues, viejo));
+
+            IntentoVenta recuperado = ventas.ListarIntentosSinResolver().Single();
+            Venta alReintentar = ventas.RegistrarVenta(recuperado.CrearSolicitud());
+            Comprobar("El intento guardado basta para reintentarlo con su referencia, y registrado deja de estar pendiente",
+                recuperado.OperadorUsuario == "recep" && recuperado.Renglones.Select(r => r.Nombre).SequenceEqual(new[] { "Agua 1 L", "Proteína en polvo" }) && alReintentar.ReferenciaOperacion == s.ReferenciaOperacion &&
+                alReintentar.Total == s.TotalEsperado && alReintentar.MedioPago == "Tarjeta" && Ventas_() == antes + 1 && ventas.ListarIntentosSinResolver().Count == 0);
+        }
+
+        // La aplicación se cerró con el intento retenido en SQL. Al reabrirla, sin nada en memoria, se repite la misma venta.
+        foreach (bool terminaAntes in new[] { false, true })
+        {
+            SolicitudVenta primera;
+            byte[] tokenPrimera;
+            using (Sesion("recep", RolOperador.Recepcion))
+            {
+                primera = Pedido(CobroReferencia.GenerarNueva(), "Efectivo", agua, 4);
+                ventas.EmitirReferencia(primera);
+                tokenPrimera = Token();
+                int antes = Ventas_();
+                System.Threading.Tasks.Task<Exception> intento = null;
+                string detalle = "";
+                bool avisa = false;
+                Venta alAnular = null;
+                Action reabrir = () =>
+                {
+                    using (Sesion("jefa", RolOperador.Admin))
+                    {
+                        SolicitudVenta otraVez = Pedido(CobroReferencia.GenerarNueva(), "Efectivo", agua, 4);
+                        IntentoVenta sinResolver = Ventas().ListarIntentosSinResolver().SingleOrDefault(i => i.ImpideCobrar(otraVez));
+                        // Sin el aviso solo quedaría la consulta de ventas iguales, que aún no ve nada, y se cobraría.
+                        detalle = "intento visto=" + (sinResolver != null) + ", ventas iguales=" + Ventas().ListarVentasIgualesRecientes(otraVez).Count;
+                        avisa = sinResolver != null && sinResolver.ReferenciaOperacion == primera.ReferenciaOperacion;
+                        if (!terminaAntes)
+                        {
+                            if (avisa) alAnular = Ventas().AnularReferencia(sinResolver.ReferenciaOperacion);
+                            Vender(Ventas(), otraVez);
+                        }
+                    }
+                };
+                Reteniendo("SELECT nombreCompleto FROM dbo.Operadores WITH (UPDLOCK, HOLDLOCK) WHERE usuario = N'recep';", () =>
+                {
+                    intento = System.Threading.Tasks.Task.Run(() => ComoAplicacion("dbo.usp_Venta_Registrar", ParametrosVenta(tokenPrimera, primera), CommandType.StoredProcedure));
+                    for (int i = 0; i < 100 && Sql<int>("SELECT COUNT(*) FROM sys.dm_exec_requests WHERE blocking_session_id <> 0") == 0; i++) System.Threading.Thread.Sleep(50);
+                    reabrir();
+                });
+                Exception resultado = intento.Result;
+                if (terminaAntes) using (Sesion("jefa", RolOperador.Admin)) alAnular = Ventas().AnularReferencia(primera.ReferenciaOperacion);
+                detalle += ", intento retenido: " + Texto(resultado) + ", ventas=" + (Ventas_() - antes);
+                if (terminaAntes)
+                    Comprobar("Si el intento retenido termina registrándose antes de anularlo, anular devuelve esa venta y hay una sola", avisa && resultado == null && alAnular != null && alAnular.ReferenciaOperacion == primera.ReferenciaOperacion && Ventas_() == antes + 1, detalle);
+                else
+                    Comprobar("Con el intento retenido en SQL y la aplicación reabierta, se reconoce, se anula y repetir la venta deja una sola", avisa && alAnular == null && Numero(resultado, 50156) && Ventas_() == antes + 1, detalle);
+            }
+        }
+
+        using (Sesion("recep", RolOperador.Recepcion))
+        {
+            // El intento ya escribió la venta y no ha confirmado: se ve como sin resolver, sin esperarlo.
+            SolicitudVenta s = Pedido(CobroReferencia.GenerarNueva(), "Efectivo", agua, 5);
+            ventas.EmitirReferencia(s);
+            System.Diagnostics.Stopwatch reloj = new System.Diagnostics.Stopwatch();
+            bool sinResolver = false;
+            Reteniendo("INSERT INTO dbo.Ventas (FechaHora, Total, MedioPago, OperadorId, OperadorUsuario, OperadorNombreHistorico, ReferenciaOperacion) SELECT GETDATE(), 1, N'Efectivo', id, usuario, usuario, N'" + s.ReferenciaOperacion + "' FROM dbo.Operadores WHERE usuario = N'recep';", () =>
+            {
+                reloj.Start();
+                sinResolver = Ventas("CAJA-2").ListarIntentosSinResolver().Any(i => i.ReferenciaOperacion == s.ReferenciaOperacion);
+                reloj.Stop();
+            });
+            Comprobar("Buscar intentos sin resolver no espera a una venta en curso de otro puesto: la cuenta como sin resolver", sinResolver && reloj.ElapsedMilliseconds < 5000, reloj.ElapsedMilliseconds + " ms");
+
+            // Un bloqueo largo: el servidor deja de esperar antes que la aplicación y la venta no se da por no cobrada.
+            int antes = Ventas_();
+            Exception alRegistrar = null, alAnular = null;
+            long msRegistrar = 0, msAnular = 0;
+            Reteniendo("UPDATE dbo.Productos SET Precio = Precio WHERE id = " + agua.Id + ";", () =>
+            {
+                reloj.Restart(); alRegistrar = Error(() => ventas.RegistrarVenta(s)); msRegistrar = reloj.ElapsedMilliseconds;
+            });
+            Reteniendo("SELECT id FROM dbo.Ventas WITH (FORCESEEK (UX_Ventas_ReferenciaOperacion (ReferenciaOperacion)), UPDLOCK, HOLDLOCK) WHERE ReferenciaOperacion = N'" + s.ReferenciaOperacion + "';", () =>
+            {
+                reloj.Restart(); alAnular = Error(() => ventas.AnularReferencia(s.ReferenciaOperacion)); msAnular = reloj.ElapsedMilliseconds;
+            });
+            bool sigue = ventas.ListarIntentosSinResolver().Any(i => i.ReferenciaOperacion == s.ReferenciaOperacion);
+            Comprobar("Si algo bloquea la venta, registrar y anular dejan de esperar a los 10 s con un error claro que no es un rechazo, y sigue pendiente",
+                Numero(alRegistrar, 50160) && alRegistrar.Message.Contains("Verifica su estado") && Numero(alAnular, 50160) && msRegistrar >= 9000 && msRegistrar < 25000 && msAnular >= 9000 && msAnular < 25000 && sigue && Ventas_() == antes,
+                Texto(alRegistrar) + " (" + msRegistrar + " ms) / " + Texto(alAnular) + " (" + msAnular + " ms)");
+            Venta despues = ventas.RegistrarVenta(s);
+            Comprobar("Liberado el bloqueo, el mismo intento se registra una sola vez", !despues.EraExistente && Ventas_() == antes + 1);
         }
     }
 
@@ -645,35 +860,54 @@ FROM (VALUES (@m, DATEADD(HOUR, 9, @h), 450.00), (@s, DATEADD(HOUR, 10, DATEADD(
 INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visita hoy', DATEADD(HOUR, 8, @h), 60), (N'Visita ayer', DATEADD(DAY, -1, @h), 50), (N'Visita antigua', DATEADD(MONTH, -14, @h), 80);
 "@
 
-    $psi = New-Object System.Diagnostics.ProcessStartInfo($exe, "`"$testCs`" `"$login`" base `"$(Join-Path $tempDir 'base.txt')`"")
-    $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
-    $proc = [System.Diagnostics.Process]::Start($psi)
-    $lineasBase = $proc.StandardOutput.ReadToEnd() -split "`r?`n"; $proc.WaitForExit()
+    function Invoke-Arnes {
+        param([string]$Modo)
+        $psi = New-Object System.Diagnostics.ProcessStartInfo($exe, "`"$testCs`" `"$login`" $Modo `"$(Join-Path $tempDir 'base.txt')`"")
+        $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        $proc.StandardOutput.ReadToEnd() -split "`r?`n"; $proc.WaitForExit()
+    }
+    $lineasBase = @(Invoke-Arnes "base")
 
-    # Actualización a la 016, dos veces: añade sus objetos y permisos sin tocar los datos.
+    # Actualización a la 016 y a la 017, dos veces cada una: añade sus objetos y permisos sin tocar los datos.
     $resumenDatos = "SELECT CONCAT((SELECT CHECKSUM_AGG(CHECKSUM(*)) FROM dbo.Miembros), '|', (SELECT CHECKSUM_AGG(CHECKSUM(*)) FROM dbo.Pagos), '|', (SELECT CHECKSUM_AGG(CHECKSUM(*)) FROM dbo.Visitas), '|', (SELECT COUNT(*) FROM dbo.Pagos), '|', (SELECT COUNT(*) FROM dbo.AuditoriaOperaciones));"
-    $contarObjetos = "SELECT (SELECT COUNT(*) FROM sys.tables WHERE name IN (N'CategoriasProducto', N'Productos', N'Ventas', N'VentasDetalle', N'VentasCanceladas', N'VentasReferenciasAnuladas')) + (SELECT COUNT(*) FROM sys.views WHERE name = N'vw_Ingresos') + (SELECT COUNT(*) FROM sys.procedures p WHERE p.name IN (N'usp_CategoriaProducto_Guardar', N'usp_CategoriaProducto_CambiarEstado', N'usp_Producto_Guardar', N'usp_Producto_CambiarEstado', N'usp_Venta_Registrar', N'usp_Venta_Cancelar', N'usp_Venta_AnularReferencia') AND EXISTS (SELECT 1 FROM sys.database_permissions d WHERE d.major_id = p.object_id AND d.permission_name = N'EXECUTE' AND d.state = 'G' AND d.grantee_principal_id = DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime')));"
+    $contarObjetos = "SELECT (SELECT COUNT(*) FROM sys.tables WHERE name IN (N'CategoriasProducto', N'Productos', N'Ventas', N'VentasDetalle', N'VentasCanceladas', N'VentasReferenciasAnuladas', N'VentasReferenciasEmitidas')) + (SELECT COUNT(*) FROM sys.views WHERE name = N'vw_Ingresos') + (SELECT COUNT(*) FROM sys.procedures p WHERE p.name IN (N'usp_CategoriaProducto_Guardar', N'usp_CategoriaProducto_CambiarEstado', N'usp_Producto_Guardar', N'usp_Producto_CambiarEstado', N'usp_Venta_Registrar', N'usp_Venta_Cancelar', N'usp_Venta_AnularReferencia', N'usp_Venta_EmitirReferencia') AND EXISTS (SELECT 1 FROM sys.database_permissions d WHERE d.major_id = p.object_id AND d.permission_name = N'EXECUTE' AND d.state = 'G' AND d.grantee_principal_id = DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime')));"
     $datosAntes = Get-Escalar $testCs $resumenDatos; $objetosAntes = [int](Get-Escalar $testCs $contarObjetos)
     Invoke-LotesSql $testCs $mig
     Invoke-LotesSql $testCs $mig
+    $datosCon016 = Get-Escalar $testCs $resumenDatos
+    $lineasBase += Invoke-Arnes "sin017"
+    $datosAntes017 = Get-Escalar $testCs $resumenDatos
+    Invoke-LotesSql $testCs $mig17
+    Invoke-LotesSql $testCs $mig17
     $datosDespues = Get-Escalar $testCs $resumenDatos; $objetos = [int](Get-Escalar $testCs $contarObjetos)
-    Assert-Check "Una base en la 015 real se actualiza a la 016 (dos veces) sin cambiar datos" (($anteriores.Count -eq 15) -and ($objetosAntes -eq 0) -and ($objetos -eq 14) -and ($datosAntes -eq $datosDespues)) "objetos: $objetosAntes -> $objetos; datos: $datosAntes -> $datosDespues"
+    Assert-Check "Una base en la 015 real se actualiza a la 016 y a la 017 (dos veces cada una) sin cambiar datos" (($anteriores.Count -eq 15) -and ($objetosAntes -eq 0) -and ($objetos -eq 16) -and ($datosAntes -eq $datosCon016) -and ($datosAntes017 -eq $datosDespues)) "objetos: $objetosAntes -> $objetos; datos: $datosAntes -> $datosCon016; $datosAntes017 -> $datosDespues"
     Invoke-LotesSql $testCs $sqlPriv
 
-    $psi = New-Object System.Diagnostics.ProcessStartInfo($exe, "`"$testCs`" `"$login`" ventas `"$(Join-Path $tempDir 'base.txt')`"")
-    $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
-    $proc = [System.Diagnostics.Process]::Start($psi)
-    $lineas = $lineasBase + ($proc.StandardOutput.ReadToEnd() -split "`r?`n"); $proc.WaitForExit()
-    foreach ($linea in $lineas) {
-        $partes = $linea -split "`t", 3
-        if ($partes.Count -eq 3) { Assert-Check $partes[1] ($partes[0] -eq "PASS") $partes[2] }
+    function Write-Arnes {
+        param([string[]]$Lineas)
+        foreach ($linea in $Lineas) {
+            $partes = $linea -split "`t", 3
+            if ($partes.Count -eq 3) { Assert-Check $partes[1] ($partes[0] -eq "PASS") $partes[2] }
+        }
     }
+    Write-Arnes ($lineasBase + @(Invoke-Arnes "ventas"))
 
     # Reejecutar la 016 con ventas ya registradas no cambia nada.
     $ventasAntes = Get-Escalar $testCs "SELECT CONCAT((SELECT CHECKSUM_AGG(CHECKSUM(*)) FROM dbo.Ventas), '|', (SELECT CHECKSUM_AGG(CHECKSUM(*)) FROM dbo.VentasDetalle), '|', (SELECT CHECKSUM_AGG(CHECKSUM(*)) FROM dbo.VentasCanceladas), '|', (SELECT CHECKSUM_AGG(CHECKSUM(*)) FROM dbo.Productos), '|', (SELECT COUNT(*) FROM dbo.Ventas));"
     Invoke-LotesSql $testCs $mig
     $ventasDespues = Get-Escalar $testCs "SELECT CONCAT((SELECT CHECKSUM_AGG(CHECKSUM(*)) FROM dbo.Ventas), '|', (SELECT CHECKSUM_AGG(CHECKSUM(*)) FROM dbo.VentasDetalle), '|', (SELECT CHECKSUM_AGG(CHECKSUM(*)) FROM dbo.VentasCanceladas), '|', (SELECT CHECKSUM_AGG(CHECKSUM(*)) FROM dbo.Productos), '|', (SELECT COUNT(*) FROM dbo.Ventas));"
     Assert-Check "Reejecutar la 016 conserva el catálogo y las ventas" ($ventasAntes -eq $ventasDespues) "$ventasAntes -> $ventasDespues"
+
+    Write-Arnes @(Invoke-Arnes "tras016")
+    # La 017 lo repone y no toca las ventas; las anteriores a ella, sin emisión, se conservan.
+    Invoke-LotesSql $testCs "ALTER TABLE dbo.Ventas NOCHECK CONSTRAINT FK_Ventas_ReferenciaEmitida; INSERT INTO dbo.Ventas (FechaHora, Total, MedioPago, OperadorId, OperadorUsuario, OperadorNombreHistorico, ReferenciaOperacion) SELECT GETDATE(), 1, N'Efectivo', id, usuario, usuario, N'anterior-a-la-017' FROM dbo.Operadores WHERE usuario = N'recep'; ALTER TABLE dbo.Ventas DROP CONSTRAINT FK_Ventas_ReferenciaEmitida;"
+    $sumaVentas = "SELECT CONCAT((SELECT CHECKSUM_AGG(CHECKSUM(*)) FROM dbo.Ventas), '|', (SELECT COUNT(*) FROM dbo.Ventas), '|', (SELECT COUNT(*) FROM dbo.VentasReferenciasEmitidas));"
+    $ventasAntes = Get-Escalar $testCs $sumaVentas
+    Invoke-LotesSql $testCs $mig17
+    $ventasDespues = Get-Escalar $testCs $sumaVentas
+    $repuesta = [int](Get-Escalar $testCs "SELECT CASE WHEN OBJECT_DEFINITION(OBJECT_ID(N'dbo.usp_Venta_Registrar')) LIKE N'%THROW 50158%' AND EXISTS (SELECT 1 FROM sys.foreign_keys WHERE name = N'FK_Ventas_ReferenciaEmitida' AND is_disabled = 0) THEN 1 ELSE 0 END;")
+    Assert-Check "Aplicar la 017 después repone la comprobación y conserva las ventas, también las anteriores a ella" (($ventasAntes -eq $ventasDespues) -and ($repuesta -eq 1)) "$ventasAntes -> $ventasDespues"
 
     # Una base de pruebas con la 016 anterior, que no tenía la anulación de intentos.
     Invoke-LotesSql $testCs "DROP PROCEDURE dbo.usp_Venta_AnularReferencia; DROP TABLE dbo.VentasReferenciasAnuladas;"
@@ -682,9 +916,9 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visita hoy', DATEADD(H
     Invoke-LotesSql $testCs $mig
     $conAnulacion = [int](Get-Escalar $testCs $contarObjetos)
     $permisosAnulacion = [int](Get-Escalar $testCs "SELECT COUNT(*) FROM sys.database_permissions WHERE major_id = OBJECT_ID(N'dbo.VentasReferenciasAnuladas') AND grantee_principal_id = DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime') AND (state = 'G' AND permission_name = N'SELECT' OR state = 'D' AND permission_name IN (N'INSERT', N'UPDATE', N'DELETE'));")
-    Assert-Check "Sobre la 016 anterior de pruebas, los privilegios se aplican y la 016 añade la anulación con sus permisos" (($sinAnulacion -eq 12) -and ($conAnulacion -eq 14) -and ($permisosAnulacion -eq 4)) "objetos: $sinAnulacion -> $conAnulacion; permisos: $permisosAnulacion"
+    Assert-Check "Sobre la 016 anterior de pruebas, los privilegios se aplican y la 016 añade la anulación con sus permisos" (($sinAnulacion -eq 14) -and ($conAnulacion -eq 16) -and ($permisosAnulacion -eq 4)) "objetos: $sinAnulacion -> $conAnulacion; permisos: $permisosAnulacion"
 
-    Assert-Check "Se ejecutaron todas las comprobaciones" ($passedChecks + $failedChecks -ge 66) "$($passedChecks + $failedChecks)"
+    Assert-Check "Se ejecutaron todas las comprobaciones" ($passedChecks + $failedChecks -ge 88) "$($passedChecks + $failedChecks)"
 } catch {
     Assert-Check "Prueba de ventas" $false $_.Exception.Message
 } finally {

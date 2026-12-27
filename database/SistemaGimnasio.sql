@@ -2654,7 +2654,7 @@ GO
 
 
 /*==========================================================
-  VENTAS DE PRODUCTOS (migración 016)
+  VENTAS DE PRODUCTOS (migraciones 016 y 017)
   - Catálogo de categorías y productos con precio, ventas con varios renglones y cancelación completa.
   - Las ventas, sus renglones y sus cancelaciones solo se añaden: nadie las modifica ni las borra.
   - Toda escritura pasa por un procedimiento que valida el token de la sesión: el catálogo solo administración;
@@ -2871,6 +2871,46 @@ CREATE TABLE dbo.VentasReferenciasAnuladas
     CONSTRAINT CK_VentasReferenciasAnuladas_Referencia_NoVacia
         CHECK (LEN(LTRIM(RTRIM(ReferenciaOperacion))) > 0)
 );
+GO
+
+-- Cada venta se anuncia aquí antes de cobrarla. Sin venta ni anulación, el intento quedó sin resolver.
+CREATE TABLE dbo.VentasReferenciasEmitidas
+(
+    id BIGINT IDENTITY(1,1) NOT NULL
+        CONSTRAINT PK_VentasReferenciasEmitidas PRIMARY KEY,
+
+    ReferenciaOperacion NVARCHAR(64) NOT NULL,
+
+    EmitidaUtc DATETIME2(3) NOT NULL
+        CONSTRAINT DF_VentasReferenciasEmitidas_EmitidaUtc DEFAULT (SYSUTCDATETIME()),
+
+    OperadorId BIGINT NOT NULL
+        CONSTRAINT FK_VentasReferenciasEmitidas_Operador REFERENCES dbo.Operadores (id),
+
+    OperadorUsuario NVARCHAR(50) NOT NULL,
+
+    -- Nombre del equipo que abrió la conexión (HOST_NAME)
+    Puesto NVARCHAR(128) NOT NULL,
+
+    MedioPago NVARCHAR(40) NOT NULL,
+
+    -- <r n="1" p="ProductoId" c="Cantidad" precio="Precio que vio el operador"/> por producto
+    Renglones XML NOT NULL,
+
+    CONSTRAINT UQ_VentasReferenciasEmitidas_Referencia UNIQUE (ReferenciaOperacion),
+
+    CONSTRAINT CK_VentasReferenciasEmitidas_Referencia_NoVacia
+        CHECK (LEN(LTRIM(RTRIM(ReferenciaOperacion))) > 0)
+);
+GO
+
+CREATE NONCLUSTERED INDEX IX_VentasReferenciasEmitidas_EmitidaUtc
+    ON dbo.VentasReferenciasEmitidas (EmitidaUtc);
+GO
+
+-- Ninguna venta se guarda sin haberse emitido antes, venga del procedimiento que venga.
+ALTER TABLE dbo.Ventas ADD CONSTRAINT FK_Ventas_ReferenciaEmitida
+    FOREIGN KEY (ReferenciaOperacion) REFERENCES dbo.VentasReferenciasEmitidas (ReferenciaOperacion);
 GO
 
 CREATE OR ALTER VIEW dbo.vw_Ingresos
@@ -3247,6 +3287,93 @@ BEGIN
 END
 GO
 
+CREATE OR ALTER PROCEDURE dbo.usp_Venta_EmitirReferencia
+    @TokenSesion VARBINARY(32),
+    @ReferenciaOperacion NVARCHAR(64),
+    @MedioPago NVARCHAR(40),
+    @Renglones XML
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    -- Deja constancia de una venta antes de cobrarla: quién, cuándo, en qué puesto y qué productos. Recepción y administración.
+    -- No cobra nada. Si la aplicación se cierra sin saber el resultado, una referencia emitida sin venta ni anulación permite
+    -- reconocer el intento al volver a abrirla. Repetirla con el mismo contenido no hace nada más; con otro se rechaza (50153).
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+    -- Muy por debajo de los 30 s que espera la aplicación: un intento cuya conexión se cortó no queda esperando sin límite.
+    -- Vale para cada bloqueo de este procedimiento, incluidos los de la validación de la sesión.
+    SET LOCK_TIMEOUT 10000;
+
+    DECLARE @Ref NVARCHAR(64) = LTRIM(RTRIM(@ReferenciaOperacion));
+    DECLARE @Medio NVARCHAR(40) = LTRIM(RTRIM(@MedioPago));
+    DECLARE @SesionId BIGINT, @OperadorId BIGINT, @Usuario NVARCHAR(50), @Rol NVARCHAR(20), @ClaveHash NVARCHAR(256);
+    DECLARE @EmitidoMedio NVARCHAR(40), @Emitidos XML, @Contenido XML;
+    DECLARE @Pedido TABLE (Renglon INT NOT NULL PRIMARY KEY, ProductoId BIGINT NULL, Cantidad INT NULL, PrecioVisto DECIMAL(10,2) NULL);
+
+    IF @Ref IS NULL OR LEN(@Ref) = 0
+        THROW 50150, N'La referencia de operación es obligatoria.', 1;
+
+    IF @Medio IS NULL OR LEN(@Medio) = 0
+        THROW 50150, N'Elige el medio de pago.', 1;
+
+    INSERT INTO @Pedido (Renglon, ProductoId, Cantidad, PrecioVisto)
+    SELECT r.value('@n', 'INT'), r.value('@p', 'BIGINT'), r.value('@c', 'INT'), r.value('@precio', 'DECIMAL(10,2)')
+    FROM @Renglones.nodes('/r') AS x(r);
+
+    IF (SELECT COUNT(*) FROM @Pedido) NOT BETWEEN 1 AND 50
+        THROW 50150, N'La venta debe tener entre 1 y 50 productos distintos.', 1;
+
+    IF EXISTS (SELECT 1 FROM @Pedido WHERE ProductoId IS NULL OR ProductoId <= 0 OR Cantidad IS NULL OR Cantidad NOT BETWEEN 1 AND 999)
+        THROW 50150, N'Cada producto de la venta debe tener una cantidad de 1 a 999.', 1;
+
+    IF (SELECT COUNT(DISTINCT ProductoId) FROM @Pedido) <> (SELECT COUNT(*) FROM @Pedido)
+        THROW 50150, N'Un producto aparece dos veces en la venta: junta sus cantidades en un solo renglón.', 1;
+
+    SET @Contenido = (SELECT Renglon AS [@n], ProductoId AS [@p], Cantidad AS [@c], PrecioVisto AS [@precio]
+                      FROM @Pedido ORDER BY Renglon FOR XML PATH('r'), TYPE);
+
+    BEGIN TRY
+        BEGIN TRANSACTION;
+
+        -- Primero la sesión (Operadores -> SesionesOperador), antes de leer o bloquear nada de la venta.
+        EXEC dbo.usp_SesionOperador_ValidarEnTransaccion
+            @TokenSesion = @TokenSesion,
+            @ExigirAdmin = 0,
+            @PermitirCambioClavePendiente = 0,
+            @NumeroErrorSesion = 50097,
+            @MensajeErrorSesion = N'La sesión del operador ya no es válida en el servidor (cerrada, caducada o cuenta inactiva).',
+            @SesionId = @SesionId OUTPUT,
+            @OperadorId = @OperadorId OUTPUT,
+            @Usuario = @Usuario OUTPUT,
+            @Rol = @Rol OUTPUT,
+            @ClaveHash = @ClaveHash OUTPUT;
+
+        IF @Rol IS NULL OR @Rol NOT IN (N'admin', N'recepcion')
+            THROW 50157, N'El rol del operador no permite vender productos.', 1;
+
+        SELECT @EmitidoMedio = MedioPago, @Emitidos = Renglones
+        FROM dbo.VentasReferenciasEmitidas WITH (UPDLOCK, HOLDLOCK)
+        WHERE ReferenciaOperacion = @Ref;
+
+        IF @EmitidoMedio IS NULL
+            INSERT INTO dbo.VentasReferenciasEmitidas (ReferenciaOperacion, EmitidaUtc, OperadorId, OperadorUsuario, Puesto, MedioPago, Renglones)
+            VALUES (@Ref, SYSUTCDATETIME(), @OperadorId, @Usuario, ISNULL(HOST_NAME(), N''), @Medio, @Contenido);
+        ELSE IF @EmitidoMedio COLLATE Latin1_General_100_BIN2 <> @Medio
+            OR CONVERT(NVARCHAR(MAX), @Emitidos) COLLATE Latin1_General_100_BIN2 <> CONVERT(NVARCHAR(MAX), @Contenido)
+            THROW 50153, N'La referencia de operación ya se emitió para otra venta con distinto contenido. No se cobró nada.', 1;
+
+        COMMIT TRANSACTION;
+    END TRY
+    BEGIN CATCH
+        IF @@TRANCOUNT > 0
+            ROLLBACK TRANSACTION;
+        IF ERROR_NUMBER() = 1222
+            THROW 50160, N'Otra operación tiene ocupados los datos de la sesión y el servidor dejó de esperar. La venta no se envió a cobrar: vuelve a intentarlo.', 1;
+        THROW;
+    END CATCH;
+END
+GO
+
 CREATE OR ALTER PROCEDURE dbo.usp_Venta_Registrar
     @TokenSesion VARBINARY(32),
     @ReferenciaOperacion NVARCHAR(64),
@@ -3263,8 +3390,12 @@ BEGIN
     -- El total lo calcula el servidor con los precios vigentes. Si un precio cambió o un producto ya no se vende desde que se
     -- mostró, se rechaza (50152) sin cobrar nada. La hora la pone el servidor.
     -- Reintentar con la misma referencia devuelve la venta original (YA_REGISTRADA); con otro contenido se rechaza (50153).
+    -- La referencia tiene que haberse emitido antes con dbo.usp_Venta_EmitirReferencia (50158) y no estar anulada (50156).
     SET NOCOUNT ON;
     SET XACT_ABORT ON;
+    -- Muy por debajo de los 30 s que espera la aplicación: un intento cuya conexión se cortó no queda esperando sin límite.
+    -- Vale para cada bloqueo de este procedimiento, incluidos los de la validación de la sesión.
+    SET LOCK_TIMEOUT 10000;
 
     SET @VentaId = NULL;
     SET @Estado = NULL;
@@ -3273,6 +3404,7 @@ BEGIN
     DECLARE @Medio NVARCHAR(40) = LTRIM(RTRIM(@MedioPago));
     DECLARE @SesionId BIGINT, @OperadorId BIGINT, @Usuario NVARCHAR(50), @Rol NVARCHAR(20), @ClaveHash NVARCHAR(256);
     DECLARE @Existente BIGINT, @ExistenteOperador BIGINT, @ExistenteMedio NVARCHAR(40);
+    DECLARE @EmitidoMedio NVARCHAR(40), @Emitidos XML;
     DECLARE @Total DECIMAL(18,2), @NombreOperador NVARCHAR(120), @Zona NVARCHAR(128), @Folio NVARCHAR(32);
     DECLARE @AhoraUtc DATETIME2(3), @AhoraLocal DATETIME;
     DECLARE @Pedido TABLE (Renglon INT NOT NULL PRIMARY KEY, ProductoId BIGINT NULL, Cantidad INT NULL, PrecioVisto DECIMAL(10,2) NULL);
@@ -3345,6 +3477,21 @@ BEGIN
         IF EXISTS (SELECT 1 FROM dbo.VentasReferenciasAnuladas WITH (UPDLOCK, HOLDLOCK) WHERE ReferenciaOperacion = @Ref)
             THROW 50156, N'Este intento de venta se anuló y ya no puede registrarse. Revisa la venta y vuelve a cobrar.', 1;
 
+        -- Sin emisión, un cierre inesperado no dejaría rastro de este intento en el servidor: no se cobra.
+        SELECT @EmitidoMedio = MedioPago, @Emitidos = Renglones
+        FROM dbo.VentasReferenciasEmitidas
+        WHERE ReferenciaOperacion = @Ref;
+
+        IF @EmitidoMedio IS NULL
+            THROW 50158, N'La aplicación de este puesto es de una versión anterior a la base de datos y no puede vender productos sin riesgo de cobrarlos dos veces. Actualízala.', 1;
+
+        IF @EmitidoMedio COLLATE Latin1_General_100_BIN2 <> @Medio
+            OR EXISTS (SELECT ProductoId, Cantidad FROM @Pedido
+                       EXCEPT SELECT r.value('@p', 'BIGINT'), r.value('@c', 'INT') FROM @Emitidos.nodes('/r') AS x(r))
+            OR EXISTS (SELECT r.value('@p', 'BIGINT'), r.value('@c', 'INT') FROM @Emitidos.nodes('/r') AS x(r)
+                       EXCEPT SELECT ProductoId, Cantidad FROM @Pedido)
+            THROW 50153, N'La referencia de operación se emitió para otra venta con distinto contenido. No se cobró nada.', 1;
+
         -- Precios y disponibilidad vigentes. El bloqueo hace esperar a quien edite estos productos hasta el COMMIT.
         INSERT INTO @Vigente (ProductoId, Nombre, Categoria, Precio, Disponible)
         SELECT p.id, p.Nombre, c.Nombre, p.Precio, CASE WHEN p.Activo = 1 AND c.Activa = 1 THEN 1 ELSE 0 END
@@ -3406,6 +3553,8 @@ BEGIN
             ROLLBACK TRANSACTION;
         SET @VentaId = NULL;
         SET @Estado = NULL;
+        IF ERROR_NUMBER() = 1222
+            THROW 50160, N'Otra operación tiene ocupados los datos de la venta y el servidor dejó de esperar. Verifica su estado antes de cobrar otra.', 1;
         THROW;
     END CATCH;
 END
@@ -3424,6 +3573,9 @@ BEGIN
     -- @VentaId, y no se anula nada) o la referencia queda anulada y un intento que siga en curso se rechazará (50156).
     SET NOCOUNT ON;
     SET XACT_ABORT ON;
+    -- Muy por debajo de los 30 s que espera la aplicación: un intento cuya conexión se cortó no queda esperando sin límite.
+    -- Vale para cada bloqueo de este procedimiento, incluidos los de la validación de la sesión.
+    SET LOCK_TIMEOUT 10000;
 
     SET @VentaId = NULL;
     SET @Estado = NULL;
@@ -3491,6 +3643,8 @@ BEGIN
             ROLLBACK TRANSACTION;
         SET @VentaId = NULL;
         SET @Estado = NULL;
+        IF ERROR_NUMBER() = 1222
+            THROW 50160, N'Otra operación tiene ocupado este intento de venta y el servidor dejó de esperar. No se anuló: vuelve a intentarlo.', 1;
         THROW;
     END CATCH;
 END
@@ -3508,6 +3662,9 @@ BEGIN
     -- Cancelar dos veces la misma venta no hace nada más (YA_CANCELADA).
     SET NOCOUNT ON;
     SET XACT_ABORT ON;
+    -- Muy por debajo de los 30 s que espera la aplicación: un intento cuya conexión se cortó no queda esperando sin límite.
+    -- Vale para cada bloqueo de este procedimiento, incluidos los de la validación de la sesión.
+    SET LOCK_TIMEOUT 10000;
 
     SET @Estado = NULL;
 
@@ -3571,6 +3728,8 @@ BEGIN
         IF @@TRANCOUNT > 0
             ROLLBACK TRANSACTION;
         SET @Estado = NULL;
+        IF ERROR_NUMBER() = 1222
+            THROW 50160, N'Otra operación tiene ocupada la venta y el servidor dejó de esperar. No se canceló: vuelve a intentarlo.', 1;
         THROW;
     END CATCH;
 END

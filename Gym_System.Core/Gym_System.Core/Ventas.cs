@@ -47,13 +47,19 @@ namespace Gym_System.Core
     {
         /// <summary>
         /// Identifica el intento de venta. Reintentar con la misma referencia (p. ej. tras un corte de red) devuelve la venta ya
-        /// registrada en vez de cobrar otra vez. Se genera con <see cref="CobroReferencia.GenerarNueva"/> al empezar la venta.
+        /// registrada en vez de cobrar otra vez. Se genera con <see cref="CobroReferencia.GenerarNueva"/> al empezar la venta y se
+        /// anuncia al servidor con <see cref="Ventas_conexion.EmitirReferencia"/> antes de cobrarla.
         /// </summary>
         public string ReferenciaOperacion { get; set; }
         public string MedioPago { get; set; }
         public List<RenglonSolicitud> Renglones { get; set; } = new List<RenglonSolicitud>();
 
         public decimal TotalEsperado { get { return Renglones.Sum(r => r.PrecioVisto * r.Cantidad); } }
+
+        internal bool MismosProductos(ICollection<RenglonVenta> otros)
+        {
+            return otros.Count == Renglones.Count && Renglones.All(r => otros.Any(o => o.ProductoId == r.ProductoId && o.Cantidad == r.Cantidad));
+        }
     }
 
     public sealed class RenglonVenta
@@ -117,6 +123,54 @@ namespace Gym_System.Core
         }
     }
 
+    /// <summary>
+    /// Venta anunciada en el servidor que no consta como registrada ni anulada: el intento puede seguir en curso, o la aplicación se cerró
+    /// sin saber su resultado (#129).
+    /// </summary>
+    public sealed class IntentoVenta
+    {
+        public string ReferenciaOperacion { get; set; }
+        public string OperadorUsuario { get; set; }
+        public string Puesto { get; set; }
+        public string MedioPago { get; set; }
+
+        /// <summary>Hora de este equipo.</summary>
+        public DateTime EmitidoEl { get; set; }
+
+        public bool EsDeEstePuesto { get; set; }
+
+        /// <summary>Se anunció hace menos de <see cref="AvisoCobroPrevio.MinutosEsperaReferencia"/> minutos, según el servidor.</summary>
+        public bool EsReciente { get; set; }
+
+        public List<RenglonVenta> Renglones { get; } = new List<RenglonVenta>();
+
+        /// <summary>
+        /// Hay que verificarlo o anularlo antes de cobrar <paramref name="solicitud"/>. Uno de este puesto, siempre: aquí no hay otra venta en
+        /// marcha. Uno de otro puesto, solo si es la misma venta y ya pasó el margen: antes puede estar cobrándola ahora mismo.
+        /// </summary>
+        public bool ImpideCobrar(SolicitudVenta solicitud)
+        {
+            return EsDeEstePuesto || (!EsReciente && EsLaMismaVenta(solicitud));
+        }
+
+        /// <summary>Mismos productos y cantidades. El medio de pago y el precio pueden ser otros al repetirla.</summary>
+        public bool EsLaMismaVenta(SolicitudVenta solicitud)
+        {
+            return solicitud.MismosProductos(Renglones);
+        }
+
+        /// <summary>El mismo intento, para reintentarlo con su referencia sin riesgo de cobrarlo dos veces.</summary>
+        public SolicitudVenta CrearSolicitud()
+        {
+            return new SolicitudVenta
+            {
+                ReferenciaOperacion = ReferenciaOperacion,
+                MedioPago = MedioPago,
+                Renglones = Renglones.Select(r => new RenglonSolicitud { ProductoId = r.ProductoId, Cantidad = r.Cantidad, PrecioVisto = r.PrecioUnitario }).ToList()
+            };
+        }
+    }
+
     /// <summary>Error de negocio de ventas o del catálogo: el mensaje es para el operador y no se guardó nada.</summary>
     public class VentasException : InvalidOperationException
     {
@@ -155,13 +209,14 @@ namespace Gym_System.Core
     }
 
     /// <summary>
-    /// Ventas de productos del gimnasio (migración 016): catálogo, venta, historial, comprobante y cancelación.
+    /// Ventas de productos del gimnasio (migraciones 016 y 017): catálogo, venta, historial, comprobante y cancelación.
     /// Toda escritura pasa por un procedimiento que valida el token de la sesión; el servidor calcula el total, comprueba los
     /// precios y guarda la hora. Recepción vende y consulta; solo administración cambia el catálogo y cancela.
     /// </summary>
     public sealed class Ventas_conexion
     {
         public const string Migracion = "016_ventas_productos.sql";
+        public const string MigracionReferencias = "017_ventas_referencias_emitidas.sql";
         public const int MaximoRenglones = 50;
         public const int CantidadMaxima = 999;
         public const int NombreCategoriaLongitudMaxima = 60;
@@ -358,7 +413,95 @@ namespace Gym_System.Core
         // ---------- Venta ----------
 
         /// <summary>
-        /// Registra la venta y devuelve su comprobante. El servidor pone la hora, calcula el total con los precios vigentes y
+        /// Anuncia la venta en el servidor, sin cobrarla: referencia, operador, hora, puesto y productos. Hay que hacerlo antes de
+        /// <see cref="RegistrarVenta"/>, que rechaza una referencia sin emitir. Si falla no se ha enviado ningún cobro.
+        /// </summary>
+        /// <param name="sesionEsperada">Sesión en la que el operador confirmó la venta: si ya es otra, no se emite (#120).</param>
+        public void EmitirReferencia(SolicitudVenta solicitud, long? sesionEsperada = null)
+        {
+            const PermisoOperacion permiso = PermisoOperacion.VenderProductos;
+            OperadorAutenticado operador = Autorizacion.Exigir(permiso, "Vender productos", sesionEsperada);
+
+            using (SqlConnection conn = Abrir())
+            using (SqlCommand cmd = Procedimiento("dbo.usp_Venta_EmitirReferencia", conn))
+            {
+                AgregarSolicitud(cmd, solicitud);
+                EjecutarProcedimiento(cmd, operador, permiso, MigracionReferencias);
+            }
+        }
+
+        /// <summary>
+        /// Ventas de cualquier puesto anunciadas en las últimas <see cref="AvisoCobroPrevio.HorasVentana"/> horas que no constan como registradas
+        /// ni anuladas, la más antigua primero. Más atrás ninguna puede seguir viva: la sesión que la envió dura 12 horas como máximo y el
+        /// registro la valida. No espera a las ventas en curso: las incluye.
+        /// </summary>
+        public List<IntentoVenta> ListarIntentosSinResolver(long? sesionEsperada = null)
+        {
+            Autorizacion.Exigir(PermisoOperacion.VenderProductos, "Comprobar ventas sin terminar", sesionEsperada);
+
+            List<IntentoVenta> lista = new List<IntentoVenta>();
+            using (SqlConnection conn = Abrir())
+            // READPAST: una emisión sin confirmar aún no ha enviado su cobro, y una venta sin confirmar sigue sin resolver.
+            using (SqlCommand cmd = new SqlCommand(@"
+                SELECT e.ReferenciaOperacion, e.OperadorUsuario, e.Puesto, e.MedioPago, e.EmitidaUtc,
+                       CAST(CASE WHEN e.Puesto = ISNULL(HOST_NAME(), N'') THEN 1 ELSE 0 END AS BIT),
+                       CAST(CASE WHEN e.EmitidaUtc > DATEADD(MINUTE, -@Margen, SYSUTCDATETIME()) THEN 1 ELSE 0 END AS BIT),
+                       x.r.value('@n', 'INT'), x.r.value('@p', 'BIGINT'), x.r.value('@c', 'INT'), x.r.value('@precio', 'DECIMAL(10,2)'),
+                       ISNULL(p.Nombre, N'Producto desconocido'), ISNULL(c.Nombre, N'')
+                FROM dbo.VentasReferenciasEmitidas e WITH (READPAST)
+                CROSS APPLY e.Renglones.nodes('/r') AS x(r)
+                LEFT JOIN dbo.Productos p ON p.id = x.r.value('@p', 'BIGINT')
+                LEFT JOIN dbo.CategoriasProducto c ON c.id = p.CategoriaId
+                WHERE e.EmitidaUtc > DATEADD(HOUR, -@Horas, SYSUTCDATETIME())
+                  AND NOT EXISTS (SELECT 1 FROM dbo.Ventas v WITH (READPAST) WHERE v.ReferenciaOperacion = e.ReferenciaOperacion)
+                  AND NOT EXISTS (SELECT 1 FROM dbo.VentasReferenciasAnuladas a WITH (READPAST) WHERE a.ReferenciaOperacion = e.ReferenciaOperacion)
+                ORDER BY e.id, 8;", conn))
+            {
+                cmd.Parameters.Add("@Margen", SqlDbType.Int).Value = AvisoCobroPrevio.MinutosEsperaReferencia;
+                cmd.Parameters.Add("@Horas", SqlDbType.Int).Value = AvisoCobroPrevio.HorasVentana;
+                using (SqlDataReader r = Ejecutar(cmd, MigracionReferencias))
+                {
+                    while (r.Read())
+                    {
+                        string referencia = r.GetString(0);
+                        IntentoVenta intento = lista.LastOrDefault();
+                        if (intento == null || intento.ReferenciaOperacion != referencia)
+                        {
+                            intento = new IntentoVenta
+                            {
+                                ReferenciaOperacion = referencia,
+                                OperadorUsuario = r.GetString(1),
+                                Puesto = r.GetString(2),
+                                MedioPago = r.GetString(3),
+                                EmitidoEl = DateTime.SpecifyKind(r.GetDateTime(4), DateTimeKind.Utc).ToLocalTime(),
+                                EsDeEstePuesto = r.GetBoolean(5),
+                                EsReciente = r.GetBoolean(6)
+                            };
+                            lista.Add(intento);
+                        }
+
+                        decimal precio = r.IsDBNull(10) ? 0m : r.GetDecimal(10);
+                        int cantidad = r.GetInt32(9);
+                        intento.Renglones.Add(new RenglonVenta
+                        {
+                            Renglon = r.GetInt32(7),
+                            ProductoId = r.GetInt64(8),
+                            Cantidad = cantidad,
+                            PrecioUnitario = precio,
+                            Importe = precio * cantidad,
+                            Nombre = r.GetString(11),
+                            Categoria = r.GetString(12)
+                        });
+                    }
+                }
+            }
+
+            return lista;
+        }
+
+        /// <summary>
+        /// Registra la venta, anunciada antes con <see cref="EmitirReferencia"/>, y devuelve su comprobante. El servidor pone la
+        /// hora, calcula el total con los precios vigentes y
         /// rechaza con <see cref="CatalogoCambiadoException"/> si alguno cambió desde que se mostró. Con la misma referencia que una
         /// venta ya registrada devuelve esa venta (<see cref="Venta.EraExistente"/>) sin cobrar otra vez. Si se registró pero no se
         /// puede leer su comprobante, lanza <see cref="VentaSinComprobanteException"/>.
@@ -368,6 +511,33 @@ namespace Gym_System.Core
         {
             const PermisoOperacion permiso = PermisoOperacion.VenderProductos;
             OperadorAutenticado operador = Autorizacion.Exigir(permiso, "Vender productos", sesionEsperada);
+
+            using (SqlConnection conn = Abrir())
+            using (SqlCommand cmd = Procedimiento("dbo.usp_Venta_Registrar", conn))
+            {
+                AgregarSolicitud(cmd, solicitud);
+                AgregarImporte(cmd, "@TotalEsperado", solicitud.TotalEsperado);
+                SqlParameter id = cmd.Parameters.Add("@VentaId", SqlDbType.BigInt);
+                id.Direction = ParameterDirection.Output;
+                SqlParameter estado = cmd.Parameters.Add("@Estado", SqlDbType.NVarChar, 30);
+                estado.Direction = ParameterDirection.Output;
+                EjecutarProcedimiento(cmd, operador, permiso);
+
+                if (id.Value == null || id.Value == DBNull.Value)
+                {
+                    throw new InvalidOperationException("SQL Server no confirmó la venta. Revisa el historial antes de volver a cobrar.");
+                }
+
+                long ventaId = Convert.ToInt64(id.Value, CultureInfo.InvariantCulture);
+                Venta venta = LeerVentaRegistrada(conn, ventaId);
+                venta.EraExistente = string.Equals(estado.Value as string, "YA_REGISTRADA", StringComparison.Ordinal);
+                return venta;
+            }
+        }
+
+        /// <summary>Valida la venta y añade lo que comparten emitirla y registrarla.</summary>
+        private static void AgregarSolicitud(SqlCommand cmd, SolicitudVenta solicitud)
+        {
             if (solicitud == null) throw new ArgumentNullException(nameof(solicitud));
 
             string referencia = NormalizarReferencia(solicitud.ReferenciaOperacion);
@@ -389,35 +559,14 @@ namespace Gym_System.Core
                 throw new ArgumentException("Un producto aparece dos veces en la venta.", nameof(solicitud));
             }
 
-            decimal totalEsperado = solicitud.TotalEsperado;
-            if (totalEsperado > CobroReferencia.MontoMaximo)
+            if (solicitud.TotalEsperado > CobroReferencia.MontoMaximo)
             {
                 throw new ArgumentException("El total de la venta es demasiado alto.", nameof(solicitud));
             }
 
-            using (SqlConnection conn = Abrir())
-            using (SqlCommand cmd = Procedimiento("dbo.usp_Venta_Registrar", conn))
-            {
-                cmd.Parameters.Add("@ReferenciaOperacion", SqlDbType.NVarChar, CobroReferencia.LongitudMaxima).Value = referencia;
-                cmd.Parameters.Add("@MedioPago", SqlDbType.NVarChar, MedioPagoCatalogo.LongitudMaxima).Value = medio;
-                cmd.Parameters.Add("@Renglones", SqlDbType.Xml).Value = RenglonesXml(renglones);
-                AgregarImporte(cmd, "@TotalEsperado", totalEsperado);
-                SqlParameter id = cmd.Parameters.Add("@VentaId", SqlDbType.BigInt);
-                id.Direction = ParameterDirection.Output;
-                SqlParameter estado = cmd.Parameters.Add("@Estado", SqlDbType.NVarChar, 30);
-                estado.Direction = ParameterDirection.Output;
-                EjecutarProcedimiento(cmd, operador, permiso);
-
-                if (id.Value == null || id.Value == DBNull.Value)
-                {
-                    throw new InvalidOperationException("SQL Server no confirmó la venta. Revisa el historial antes de volver a cobrar.");
-                }
-
-                long ventaId = Convert.ToInt64(id.Value, CultureInfo.InvariantCulture);
-                Venta venta = LeerVentaRegistrada(conn, ventaId);
-                venta.EraExistente = string.Equals(estado.Value as string, "YA_REGISTRADA", StringComparison.Ordinal);
-                return venta;
-            }
+            cmd.Parameters.Add("@ReferenciaOperacion", SqlDbType.NVarChar, CobroReferencia.LongitudMaxima).Value = referencia;
+            cmd.Parameters.Add("@MedioPago", SqlDbType.NVarChar, MedioPagoCatalogo.LongitudMaxima).Value = medio;
+            cmd.Parameters.Add("@Renglones", SqlDbType.Xml).Value = RenglonesXml(renglones);
         }
 
         /// <summary>
@@ -493,7 +642,6 @@ namespace Gym_System.Core
             Autorizacion.Exigir(PermisoOperacion.VenderProductos, "Comprobar ventas recientes", sesionEsperada);
             if (solicitud == null) throw new ArgumentNullException(nameof(solicitud));
 
-            Dictionary<long, int> pedido = solicitud.Renglones.ToDictionary(r => r.ProductoId, r => r.Cantidad);
             List<Venta> lista = new List<Venta>();
             using (SqlConnection conn = Abrir())
             // FechaHora solo acota la búsqueda por su índice, con margen de un día: la zona del gimnasio puede no ser la del servidor.
@@ -505,7 +653,7 @@ namespace Gym_System.Core
                 LeerVentas(cmd, lista, new Dictionary<long, Venta>());
             }
 
-            return lista.Where(v => v.Renglones.Count == pedido.Count && v.Renglones.All(r => pedido.TryGetValue(r.ProductoId, out int cantidad) && cantidad == r.Cantidad)).ToList();
+            return lista.Where(v => solicitud.MismosProductos(v.Renglones)).ToList();
         }
 
         // ---------- Historial, comprobante y cancelación ----------
@@ -708,7 +856,7 @@ namespace Gym_System.Core
             return new SqlCommand(nombre, conn) { CommandType = CommandType.StoredProcedure };
         }
 
-        private static SqlDataReader Ejecutar(SqlCommand cmd)
+        private static SqlDataReader Ejecutar(SqlCommand cmd, string migracion = Migracion)
         {
             try
             {
@@ -716,11 +864,11 @@ namespace Gym_System.Core
             }
             catch (SqlException ex) when (ex.Number == 208)
             {
-                throw FaltaMigracion();
+                throw FaltaMigracion(migracion);
             }
         }
 
-        private static void EjecutarProcedimiento(SqlCommand cmd, OperadorAutenticado operador, PermisoOperacion permiso)
+        private static void EjecutarProcedimiento(SqlCommand cmd, OperadorAutenticado operador, PermisoOperacion permiso, string migracion = Migracion)
         {
             try
             {
@@ -728,7 +876,7 @@ namespace Gym_System.Core
             }
             catch (SqlException ex) when (ex.Number == 2812)
             {
-                throw FaltaMigracion();
+                throw FaltaMigracion(migracion);
             }
             catch (SqlException ex) when (ex.Number == 50152)
             {
@@ -740,9 +888,11 @@ namespace Gym_System.Core
             }
         }
 
-        private static EsquemaIncompletoException FaltaMigracion()
+        private static EsquemaIncompletoException FaltaMigracion(string migracion)
         {
-            return new EsquemaIncompletoException(Migracion, "Falta la migración " + Migracion + " en la base de datos: las ventas de productos no están disponibles. No se cambió nada.");
+            return new EsquemaIncompletoException(migracion, "Falta la migración " + migracion + " en la base de datos: " + (migracion == Migracion
+                ? "las ventas de productos no están disponibles. No se cambió nada."
+                : "sin ella una venta podría cobrarse dos veces, así que no se puede cobrar. El historial y el catálogo siguen disponibles. Avisa al responsable del sistema."));
         }
     }
 }

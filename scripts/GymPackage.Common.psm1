@@ -2487,6 +2487,7 @@ SELECT DB_NAME() AS baseDatos,
        CASE WHEN OBJECT_ID(N'dbo.Ventas', N'U') IS NOT NULL AND OBJECT_ID(N'dbo.vw_Ingresos', N'V') IS NOT NULL
              AND OBJECT_ID(N'dbo.usp_Venta_Registrar', N'P') IS NOT NULL AND OBJECT_ID(N'dbo.usp_Venta_Cancelar', N'P') IS NOT NULL AND OBJECT_ID(N'dbo.usp_Venta_AnularReferencia', N'P') IS NOT NULL
              AND OBJECT_ID(N'dbo.usp_Producto_Guardar', N'P') IS NOT NULL AND OBJECT_ID(N'dbo.usp_CategoriaProducto_Guardar', N'P') IS NOT NULL THEN 1 ELSE 0 END AS migracion016,
+       CASE WHEN OBJECT_ID(N'dbo.VentasReferenciasEmitidas', N'U') IS NOT NULL AND OBJECT_ID(N'dbo.usp_Venta_EmitirReferencia', N'P') IS NOT NULL THEN 1 ELSE 0 END AS migracion017,
        CASE WHEN OBJECT_ID(N'dbo.SesionesOperador', N'U') IS NOT NULL THEN 1 ELSE 0 END AS sesionesVisible,
        CASE WHEN EXISTS (SELECT 1 FROM sys.triggers WHERE name = N'TR_Miembros_VersionHuellas' AND parent_id = OBJECT_ID(N'dbo.Miembros') AND is_disabled = 0) THEN 1 ELSE 0 END AS triggerHuellas,
        CASE WHEN DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime') IS NOT NULL THEN 1 ELSE 0 END AS rolRuntime,
@@ -2511,9 +2512,10 @@ SELECT DB_NAME() AS baseDatos,
             if ([int]$schema.migracion013 -eq 1) { $migrations += "013" }
             if ([int]$schema.migracion014 -eq 1) { $migrations += "014" }
             if ([int]$schema.migracion016 -eq 1) { $migrations += "016" }
+            if ([int]$schema.migracion017 -eq 1) { $migrations += "017" }
             # La 015 es opcional: no decide si la base se acepta. La cuenta de la aplicación no ve los índices de esa tabla.
             $opcional015 = if ([int]$schema.migracion015 -eq 1) { "presente" } elseif ([int]$schema.sesionesVisible -eq 1) { "falta" } else { "no comprobable (la cuenta no ve dbo.SesionesOperador o la tabla no existe)" }
-            Add-Diag "Migraciones detectadas" $(if ($migrations.Count -eq 10) { "OK" } else { "ERROR" }) ("Presentes: " + $(if ($migrations.Count -gt 0) { $migrations -join ", " } else { "ninguna" }) + ". Opcional 015: $opcional015")
+            Add-Diag "Migraciones detectadas" $(if ($migrations.Count -eq 11) { "OK" } else { "ERROR" }) ("Presentes: " + $(if ($migrations.Count -gt 0) { $migrations -join ", " } else { "ninguna" }) + ". Opcional 015: $opcional015")
             if ($opcional015 -eq "falta") {
                 Add-Diag "Índice de sesiones por operador (015, opcional)" "AVISO" "Todo funciona sin él, pero dos cambios de contraseña o bajas de cuenta a la vez pueden fallar y hay que repetir uno. Aplique database/migrations/015_indice_sesiones_operador.sql"
             }

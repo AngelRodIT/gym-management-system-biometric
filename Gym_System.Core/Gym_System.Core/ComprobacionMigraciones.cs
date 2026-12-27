@@ -247,7 +247,10 @@ namespace Gym_System.Core
                 Tabla("Ventas"), Tabla("VentasDetalle"), Tabla("VentasCanceladas"), Tabla("VentasReferenciasAnuladas"), Tabla("Productos"), Tabla("CategoriasProducto"),
                 Procedimiento("usp_Venta_Registrar"), Procedimiento("usp_Venta_Cancelar"), Procedimiento("usp_Venta_AnularReferencia"),
                 Procedimiento("usp_Producto_Guardar"), Procedimiento("usp_Producto_CambiarEstado"),
-                Procedimiento("usp_CategoriaProducto_Guardar"), Procedimiento("usp_CategoriaProducto_CambiarEstado"))
+                Procedimiento("usp_CategoriaProducto_Guardar"), Procedimiento("usp_CategoriaProducto_CambiarEstado")),
+            new Migracion("017_ventas_referencias_emitidas.sql",
+                "Ventas: no se pueden cobrar productos; el historial y el catálogo siguen disponibles.",
+                Tabla("VentasReferenciasEmitidas"), Procedimiento("usp_Venta_EmitirReferencia"))
         };
 
         /// <summary>
