@@ -2425,9 +2425,75 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Uno', DATEAD
         return total;
     }
 
+    // «Guardar» con la sesión cambiada o revocada: el formulario dice que no se guardó, no ofrece reintentar y el bloqueo lo cierra (#111).
+    private static void ProbarGuardarSocioSinSesion()
+    {
+        const string sinGuardar = "SELECT COUNT_BIG(*) FROM dbo.Miembros WHERE nombre = N'Socio Sin Sesion' OR telefono = N'5550000111';";
+        List<string> avisos = new List<string>();
+        Func<System.Windows.Forms.Form, string> estado = form =>
+        {
+            string texto = Campo<System.Windows.Forms.Label>(form, "lblEstadoGuardado").Text;
+            avisos.Add(texto);
+            bool claro = texto.StartsWith("No se guardó") && texto.Contains("volver a capturar") && !texto.Contains("Verifique") && !Campo<System.Windows.Forms.Button>(form, "ReintentarBut").Visible;
+            return claro && Escalar(sinGuardar) == 0 ? "" : "mal";
+        };
+        Action revocar = () => OtroPuesto("UPDATE dbo.SesionesOperador SET CerradaUtc = SYSUTCDATETIME() WHERE TokenHash = 0x" + BitConverter.ToString(HashSesionActual()).Replace("-", "") + ";");
+
+        string alta, edicion;
+        using (FormAgregar form = AltaCompleta())
+        {
+            // La misma cuenta abre otra sesión después de pulsar «Guardar» y antes de escribir.
+            Completar(form, "Huella", "HUELLA_SIN_SESION");
+            Func<Fmd, string> relevar = f => { Entrar("admin.ficha", _claveAdmin); return "HUELLA_SIN_SESION"; };
+            typeof(FormAgregar).GetProperty("SerializarPlantilla", Todo).SetValue(form, relevar, null);
+            Campo<System.Windows.Forms.Button>(form, "AceptarBut").PerformClick();
+            alta = estado(form);
+        }
+
+        using (FormEditar form = new FormEditar(Escalar("SELECT id FROM dbo.Miembros WHERE nombre = N'Irene Valdés';")))
+        {
+            form.Show();
+            Campo<System.Windows.Forms.TextBox>(form, "TelefonoText").Text = "5550000111";
+            revocar();
+            Campo<System.Windows.Forms.Button>(form, "ContinuarBut").PerformClick();
+            edicion = estado(form);
+            // Con otra sesión ya abierta, el bloqueo pendiente no llega a empezar.
+            Entrar("admin.ficha", _claveAdmin);
+        }
+
+        string revocada;
+        bool cerrada;
+        using (FormAgregar form = AltaCompleta())
+        {
+            revocar();
+            Campo<System.Windows.Forms.Button>(form, "AceptarBut").PerformClick();
+            revocada = estado(form);
+            bool visibleAlEntrar = true;
+            _alVerInicioDeSesion = () => { visibleAlEntrar = form.Visible; Entrar("admin.ficha", _claveAdmin); };
+            Esperar(() => _alVerInicioDeSesion == null && SesionOperador.EstaAutenticado && Application.Current.MainWindow.IsVisible);
+            cerrada = !visibleAlEntrar && !form.Visible;
+        }
+
+        Comprobar("Si la sesión cambió o se revocó, el alta y la edición dicen que no se guardó y que hay que volver a capturar, sin ofrecer reintentar, y el bloqueo cierra el aviso (#111)",
+            alta + edicion + revocada == "" && cerrada, "alta con otra sesión de la misma cuenta=" + alta + ", edición=" + edicion + ", alta revocada=" + revocada + ", cerrada al bloquear=" + cerrada + ", avisos: " + string.Join(" / ", avisos));
+    }
+
+    private static FormAgregar AltaCompleta()
+    {
+        FormAgregar form = new FormAgregar();
+        form.Show();
+        Campo<System.Windows.Forms.TextBox>(form, "NombreText").Text = "Socio Sin Sesion";
+        Campo<System.Windows.Forms.TextBox>(form, "TelefonoText").Text = "5550000111";
+        Campo<System.Windows.Forms.TextBox>(form, "DireccionText").Text = "Calle 111";
+        Campo<System.Windows.Forms.TextBox>(form, "EdadText").Text = "30";
+        Campo<System.Windows.Forms.Button>(form, "ContinuarBut").PerformClick();
+        return form;
+    }
+
     private static void ProbarBloqueoConMensajes()
     {
         PrepararRelevo();
+        ProbarGuardarSocioSinSesion();
         ProbarBloquearPantalla();
         ProbarRespuestasAlBloquear();
         ProbarBloqueoConSqlDetenido();

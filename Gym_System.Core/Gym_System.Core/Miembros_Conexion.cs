@@ -2135,8 +2135,8 @@ namespace Gym_System.Core
             OperadorAutenticado operador = Autorizacion.Exigir(
                 PermisoOperacion.AltaSocio,
                 "Registrar nuevo socio",
-                SesionEsperada);
-            long generacionSesion = SesionEsperada ?? SesionOperador.ObtenerGeneracionSiCoincide(operador);
+                SesionEsperada,
+                out long generacionSesion);
 
             MiembrosValidacionResultado validacion = MiembrosValidador.ValidarEntidadParaAlta(miembro);
             if (!validacion.EsValido)
@@ -2282,8 +2282,8 @@ namespace Gym_System.Core
             OperadorAutenticado operador = Autorizacion.Exigir(
                 PermisoOperacion.EditarSocio,
                 "Editar datos de socio",
-                SesionEsperada);
-            long generacionSesion = SesionEsperada ?? SesionOperador.ObtenerGeneracionSiCoincide(operador);
+                SesionEsperada,
+                out long generacionSesion);
 
             MiembrosValidacionResultado validacion = MiembrosValidador.ValidarEntidadParaEdicion(miembro);
             if (!validacion.EsValido)
@@ -2379,8 +2379,8 @@ namespace Gym_System.Core
             OperadorAutenticado operador = Autorizacion.Exigir(
                 PermisoOperacion.EditarSocio,
                 "Editar campos de socio",
-                SesionEsperada);
-            long generacionSesion = SesionEsperada ?? SesionOperador.ObtenerGeneracionSiCoincide(operador);
+                SesionEsperada,
+                out long generacionSesion);
 
             MiembrosValidacionResultado validacion = MiembrosValidador.ValidarSolicitudEdicionParcial(solicitud);
             if (!validacion.EsValido)
@@ -2700,8 +2700,8 @@ namespace Gym_System.Core
             OperadorAutenticado operador = Autorizacion.Exigir(
                 PermisoOperacion.EliminarSocio,
                 "Eliminar socio",
-                SesionEsperada);
-            long generacionSesion = SesionEsperada ?? SesionOperador.ObtenerGeneracionSiCoincide(operador);
+                SesionEsperada,
+                out long generacionSesion);
 
             using (SqlConnection connection = new SqlConnection(connectionString))
             {
@@ -4974,8 +4974,8 @@ namespace Gym_System.Core
             OperadorAutenticado operador = Autorizacion.Exigir(
                 PermisoOperacion.EditarSocio,
                 "Actualizar estados de vigencia masivo",
-                SesionEsperada);
-            long generacionSesion = SesionEsperada ?? SesionOperador.ObtenerGeneracionSiCoincide(operador);
+                SesionEsperada,
+                out long generacionSesion);
 
             DateTime fecha = fechaReferencia ?? DateTime.Now;
 
@@ -5068,8 +5068,7 @@ namespace Gym_System.Core
 
         public void ActualizarEstadoMiembro(long id, string nuevoEstado)
         {
-            OperadorAutenticado operador = Autorizacion.Exigir(PermisoOperacion.EditarSocio, "Actualizar estado de socio", SesionEsperada);
-            long generacionSesion = SesionEsperada ?? SesionOperador.ObtenerGeneracionSiCoincide(operador);
+            OperadorAutenticado operador = Autorizacion.Exigir(PermisoOperacion.EditarSocio, "Actualizar estado de socio", SesionEsperada, out long generacionSesion);
 
             using (SqlConnection conn = new SqlConnection(connectionString))
             {

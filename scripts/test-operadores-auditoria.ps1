@@ -1866,6 +1866,7 @@ namespace Gym_System.Tests
         private static string _adminCs, _runtimeCs, _usuarioRuntime;
         private static Operadores_conexion _operadores;
         private static Action _alAbrir;
+        private static long? _sesionEsperada;
         private static int _serie;
 
         /// <summary>Devuelve nombre de la prueba -> null si pasó, o el motivo del fallo.</summary>
@@ -1922,41 +1923,63 @@ namespace Gym_System.Tests
                     });
                 }
 
-                Probar(resultados, "si entra otro operador entre la comprobación y la escritura, no escribe ni audita y no le cierra la sesión", via =>
+                // También con la misma cuenta: su sesión nueva no confirma lo que pidió la anterior.
+                foreach (string quien in new[] { OtroUsuario, Usuario })
                 {
-                    using (Sesion(Usuario))
+                    string relevo = quien == Usuario ? "la misma cuenta abre otra sesión" : "entra otro operador";
+                    Probar(resultados, "si " + relevo + " entre la comprobación y la escritura, no escribe ni audita y no le cierra la sesión", via =>
                     {
-                        long id = Preparar(via);
-                        string antes = Todo();
-                        _alAbrir = () => SesionOperador.Iniciar(Abrir(OtroUsuario));
-                        ExigirRechazo<AutorizacionException>(() => via.Escribir(id), antes);
-                        ExigirOtroVigente();
-                    }
-                });
-
-                Probar(resultados, "si entra otro operador con la escritura ya en curso, se revierte antes del COMMIT", via =>
-                {
-                    using (Sesion(Usuario))
-                    using (SqlConnection conn = new SqlConnection(_adminCs))
-                    {
-                        long id = Preparar(via);
-                        string antes = Todo();
-                        conn.Open();
-                        using (SqlTransaction tx = conn.BeginTransaction())
+                        using (Sesion(Usuario))
                         {
-                            // Detiene la escritura en su tabla, con la sesión ya revalidada en el servidor.
-                            using (SqlCommand cmd = new SqlCommand("SELECT COUNT(*) FROM " + (via.EsPlan ? "dbo.Membresias" : "dbo.Miembros") + " WITH (TABLOCKX, HOLDLOCK);", conn, tx)) cmd.ExecuteScalar();
-                            Task<Exception> escritura = Task.Run(() => Error(() => via.Escribir(id)));
-                            EsperarBloqueo(escritura);
-                            SesionOperador.Iniciar(Abrir(OtroUsuario));
-                            tx.Rollback();
-                            if (!escritura.Wait(TimeSpan.FromSeconds(40))) throw new Exception("la escritura no terminó.");
-                            ExigirTipo<AutorizacionException>(escritura.Result);
+                            long id = Preparar(via);
+                            string antes = Todo();
+                            OperadorAutenticado entra = Abrir(quien);
+                            _alAbrir = () => SesionOperador.Iniciar(entra);
+                            ExigirRechazo<AutorizacionException>(() => via.Escribir(id), antes);
+                            ExigirVigente(entra);
                         }
-                        if (Todo() != antes) throw new Exception("escribió o auditó.");
-                        ExigirOtroVigente();
-                    }
-                });
+                    });
+
+                    Probar(resultados, "si " + relevo + " con la escritura ya en curso, se revierte antes del COMMIT", via =>
+                    {
+                        using (Sesion(Usuario))
+                        using (SqlConnection conn = new SqlConnection(_adminCs))
+                        {
+                            long id = Preparar(via);
+                            string antes = Todo();
+                            OperadorAutenticado entra = Abrir(quien);
+                            conn.Open();
+                            using (SqlTransaction tx = conn.BeginTransaction())
+                            {
+                                // Detiene la escritura en su tabla, con la sesión ya revalidada en el servidor.
+                                using (SqlCommand cmd = new SqlCommand("SELECT COUNT(*) FROM " + (via.EsPlan ? "dbo.Membresias" : "dbo.Miembros") + " WITH (TABLOCKX, HOLDLOCK);", conn, tx)) cmd.ExecuteScalar();
+                                Task<Exception> escritura = Task.Run(() => Error(() => via.Escribir(id)));
+                                EsperarBloqueo(escritura);
+                                SesionOperador.Iniciar(entra);
+                                tx.Rollback();
+                                if (!escritura.Wait(TimeSpan.FromSeconds(40))) throw new Exception("la escritura no terminó.");
+                                ExigirTipo<AutorizacionException>(escritura.Result);
+                            }
+                            if (Todo() != antes) throw new Exception("escribió o auditó.");
+                            ExigirVigente(entra);
+                        }
+                    });
+
+                    Probar(resultados, "si " + relevo + " entre pulsar y ejecutar, no escribe ni audita y no le cierra la sesión", via =>
+                    {
+                        using (Sesion(Usuario))
+                        {
+                            long id = Preparar(via);
+                            string antes = Todo();
+                            OperadorAutenticado entra = Abrir(quien);
+                            _sesionEsperada = SesionOperador.Generacion;
+                            SesionOperador.Iniciar(entra);
+                            try { ExigirRechazo<AutorizacionException>(() => via.Escribir(id), antes); }
+                            finally { _sesionEsperada = null; }
+                            ExigirVigente(entra);
+                        }
+                    });
+                }
 
                 Probar(resultados, "bloquea la sesión antes que al socio o al plan, igual que cobro, huella y limpieza", via =>
                 {
@@ -2010,11 +2033,37 @@ namespace Gym_System.Tests
                     using (Sesion(Usuario))
                     {
                         string antes = Todo();
+                        OperadorAutenticado entra = Abrir(OtroUsuario);
                         // El reloj se consulta entre la autorización del formulario y la del repositorio.
-                        MiembrosRegistroServicio alta = new MiembrosRegistroServicio(Socios(), () => { SesionOperador.Iniciar(Abrir(OtroUsuario)); return DateTime.Now; });
+                        MiembrosRegistroServicio alta = new MiembrosRegistroServicio(Socios(), () => { SesionOperador.Iniciar(entra); return DateTime.Now; });
                         ExigirRechazo<AutorizacionException>(() => alta.RegistrarAlta("Socio Relevo 111", "5550000111", "Calle 111", "30"), antes);
                         if (alta.AltaConfirmada) throw new Exception("dio el alta por confirmada.");
-                        ExigirOtroVigente();
+                        ExigirVigente(entra);
+                    }
+                });
+
+                ProbarUna(resultados, "un guardado pedido en una sesión no se hace en otra de la misma cuenta, y el aviso dice que no se guardó y hay que volver a capturarlo", () =>
+                {
+                    long id = NuevoSocio();
+                    foreach (Func<long, MiembroGuardadoResultado> guardar in new Func<long, MiembroGuardadoResultado>[]
+                    {
+                        pedida => new MiembrosRegistroServicio(Socios()).RegistrarAlta("Socio Relevo 111", "5550000111", "Calle 111", "30", sesionEsperada: pedida),
+                        pedida => new MiembrosRegistroServicio(Socios()).GuardarEdicion(id, "Socio Relevo 111", "5550000111", "Calle 111", "30", sesionEsperada: pedida)
+                    })
+                    {
+                        using (Sesion(Usuario))
+                        {
+                            string antes = Todo();
+                            long pedida = SesionOperador.Generacion;
+                            SesionOperador.Iniciar(Abrir(Usuario));
+                            Exception ex = Error(() => guardar(pedida));
+                            ExigirTipo<AutorizacionException>(ex);
+                            if (Todo() != antes) throw new Exception("escribió o auditó.");
+                            string aviso = MiembrosRegistroServicio.MensajeNoGuardado((AutorizacionException)ex, pedida);
+                            if (!aviso.StartsWith("No se guardó") || !aviso.Contains("volver a capturar")) throw new Exception("aviso: " + aviso);
+                            // Con la misma sesión abierta (sin permiso) los datos siguen en la ventana.
+                            if (MiembrosRegistroServicio.MensajeNoGuardado((AutorizacionException)ex, SesionOperador.Generacion).Contains("volver a capturar")) throw new Exception("pide volver a capturar sin haber cambiado de sesión.");
+                        }
                     }
                 });
 
@@ -2108,9 +2157,9 @@ namespace Gym_System.Tests
             if (accion != null) accion();
         }
 
-        private static Miembro_Conexion Socios() { return new Miembro_Conexion(_runtimeCs, AlAbrir); }
+        private static Miembro_Conexion Socios() { return new Miembro_Conexion(_runtimeCs, AlAbrir) { SesionEsperada = _sesionEsperada }; }
 
-        private static Membresias_conexion Planes() { return new Membresias_conexion(_runtimeCs, AlAbrir); }
+        private static Membresias_conexion Planes() { return new Membresias_conexion(_runtimeCs, AlAbrir) { SesionEsperada = _sesionEsperada }; }
 
         private static IDisposable Sesion(string usuario) { return SesionOperador.UsarContextoTemporal(Abrir(usuario)); }
 
@@ -2145,10 +2194,9 @@ namespace Gym_System.Tests
             if (!(ex is T)) throw new Exception("se esperaba " + typeof(T).Name + " y " + (ex == null ? "no hubo error." : "hubo " + ex.GetType().Name + ": " + ex.Message));
         }
 
-        private static void ExigirOtroVigente()
+        private static void ExigirVigente(OperadorAutenticado entro)
         {
-            OperadorAutenticado actual = SesionOperador.Actual;
-            if (actual == null || actual.Usuario != OtroUsuario || !_operadores.RenovarSesionServidor(actual.TokenSesionServidor)) throw new Exception("la sesión del otro operador no siguió abierta.");
+            if (!ReferenceEquals(SesionOperador.Actual, entro) || !_operadores.RenovarSesionServidor(entro.TokenSesionServidor)) throw new Exception("la sesión de quien entró no siguió abierta.");
         }
 
         private static Exception Error(Action accion)
@@ -2877,7 +2925,7 @@ if (-not [string]::IsNullOrWhiteSpace($SqlServerInstance) -and $null -ne $compil
         foreach ($r in $resultados111) {
             Assert-Check "SQL sesión de socios y planes (#111) - $($r.Key)" ($null -eq $r.Value) $(if ($null -eq $r.Value) { "OK" } else { $r.Value })
         }
-        Assert-Check "SQL sesión de socios y planes (#111) - se ejecutaron los 10 escenarios" ($resultados111.Count -eq 10) "$($resultados111.Count) escenarios"
+        Assert-Check "SQL sesión de socios y planes (#111) - se ejecutaron los 15 escenarios" ($resultados111.Count -eq 15) "$($resultados111.Count) escenarios"
     } catch {
         $inner = $_.Exception
         while ($null -ne $inner.InnerException) { $inner = $inner.InnerException }

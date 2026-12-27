@@ -19,6 +19,12 @@ namespace Gym_System.Data
         private readonly string connectionString;
         private readonly Action<SqlConnection> alAbrirConexion;
 
+        /// <summary>
+        /// <see cref="SesionOperador.Generacion"/> de quien pidió el alta, la edición o el retiro de un plan: si al ejecutarse ya hay
+        /// otra sesión o ninguna, se rechaza sin escribir nada. Con null usa la actual.
+        /// </summary>
+        public long? SesionEsperada { get; set; }
+
         public Membresias_conexion()
             : this(ConfigurationManager.ConnectionStrings["GymDbConnection"].ConnectionString)
         {
@@ -148,8 +154,9 @@ namespace Gym_System.Data
         {
             OperadorAutenticado operador = Autorizacion.Exigir(
                 PermisoOperacion.CrearPlan,
-                "Crear plan de membresía");
-            long generacionSesion = SesionOperador.ObtenerGeneracionSiCoincide(operador);
+                "Crear plan de membresía",
+                SesionEsperada,
+                out long generacionSesion);
 
             ValidarMembresiaParaAlta(membresia);
 
@@ -234,8 +241,9 @@ namespace Gym_System.Data
         {
             OperadorAutenticado operador = Autorizacion.Exigir(
                 PermisoOperacion.EditarPlan,
-                "Editar plan de membresía");
-            long generacionSesion = SesionOperador.ObtenerGeneracionSiCoincide(operador);
+                "Editar plan de membresía",
+                SesionEsperada,
+                out long generacionSesion);
 
             ValidarMembresiaParaAlta(membresia);
             if (membresia.id <= 0)
@@ -435,8 +443,9 @@ namespace Gym_System.Data
         {
             OperadorAutenticado operador = Autorizacion.Exigir(
                 PermisoOperacion.RetirarPlan,
-                "Retirar plan de membresía");
-            long generacionSesion = SesionOperador.ObtenerGeneracionSiCoincide(operador);
+                "Retirar plan de membresía",
+                SesionEsperada,
+                out long generacionSesion);
 
             if (idMembresia <= 0)
             {
