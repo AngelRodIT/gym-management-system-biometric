@@ -171,7 +171,7 @@ namespace Gym_System.Core
             {
                 decision.Estado = EstadoDecisionAcceso.Vencido;
                 decision.Motivo = "El plan venció el " + Fecha(datos.FechaFin.Value) + ".";
-                decision.AccionSugerida = "No admitir. Cobrar la renovación en Pagos y volver a pasar la huella; si procede una excepción, registrarla con motivo.";
+                decision.AccionSugerida = "No admitir. Cobrar la renovación en Pagos y volver a pasar la huella.";
                 return decision;
             }
 

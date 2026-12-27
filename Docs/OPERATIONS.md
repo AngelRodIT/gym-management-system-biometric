@@ -589,10 +589,12 @@ Para un socio que no usa huella (no por una falla del lector), siga el procedimi
    | Fecha y hora | ID de socio | Nombre | Evidencia revisada | Operador | Firma |
    | :--- | :--- | :--- | :--- | :--- | :--- |
 
-   La hoja contiene datos personales: se guarda bajo llave y se destruye una vez cargada y verificada.
+   La hoja contiene datos personales: se guarda bajo llave. Sus entradas **no se cargan al sistema** (ver §6.4): es la única constancia de ese día.
 4. **No** registrar pases de día ni cobros en papel como si fueran asistencia. Los cobros siguen su propio procedimiento.
 
 ### 6.4. Carga posterior autorizada (con la hora real de la hoja)
+
+> **No disponible en la interfaz.** El bloque «Carga de hoja de contingencia» y el de «Excepción de acceso» se retiraron del sistema de acceso porque el gimnasio no los usa. Lo que sigue describe el servicio de Core, que se conserva, por si se recuperan.
 
 Cuando SQL vuelva a estar disponible y la vista de acceso muestre decisiones normales, un **administrador** (permiso `CargarAsistenciaContingencia`) carga la hoja desde el bloque **«Carga de hoja de contingencia»** de la vista de acceso. Ese bloque solo es visible para administración.
 
