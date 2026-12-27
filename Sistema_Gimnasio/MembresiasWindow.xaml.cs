@@ -75,8 +75,9 @@ namespace Sistema_Gimnasio.Views
 
             try
             {
-                Autorizacion.Exigir(PermisoOperacion.RetirarPlan, "Retirar plan de membresía");
+                // Antes de autorizar: después podría ser ya otra sesión de la misma cuenta (#132).
                 long sesion = SesionOperador.Generacion;
+                Autorizacion.Exigir(PermisoOperacion.RetirarPlan, "Retirar plan de membresía", sesion);
 
                 Membresias_conexion conexion = new Membresias_conexion { SesionEsperada = sesion };
                 int sociosVigentes = conexion.ContarSociosVigentesPorMembresia(idMembresia);

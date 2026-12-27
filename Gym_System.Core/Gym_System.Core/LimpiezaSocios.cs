@@ -194,7 +194,7 @@ namespace Gym_System.Core
             {
                 cmd.CommandType = CommandType.StoredProcedure;
                 cmd.Parameters.Add("@Meses", SqlDbType.Int).Value = meses;
-                EjecutarProcedimiento(cmd, operador, permiso, SesionOperador.ObtenerGeneracionSiCoincide(operador));
+                EjecutarProcedimiento(() => Autorizacion.EjecutarYConfirmarConTokenSesion(cmd, operador, permiso));
             }
         }
 
@@ -609,7 +609,9 @@ namespace Gym_System.Core
                 cmd.CommandTimeout = 600;
                 SqlParameter archivo = cmd.Parameters.Add("@Archivo", SqlDbType.NVarChar, 400);
                 archivo.Direction = ParameterDirection.Output;
-                EjecutarProcedimiento(cmd, operador, permiso, generacionSesion);
+                // El respaldo no puede ir en una transacción: se comprueba antes, y el borrado vuelve a comprobarlo.
+                Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, permiso);
+                EjecutarProcedimiento(() => Autorizacion.EjecutarConTokenSesion(cmd, operador, permiso, generacionSesion));
 
                 string ruta = archivo.Value as string;
                 if (string.IsNullOrWhiteSpace(ruta))
@@ -621,11 +623,11 @@ namespace Gym_System.Core
             }
         }
 
-        private static void EjecutarProcedimiento(SqlCommand cmd, OperadorAutenticado operador, PermisoOperacion permiso, long generacionSesion)
+        private static void EjecutarProcedimiento(Action ejecutar)
         {
             try
             {
-                Autorizacion.EjecutarConTokenSesion(cmd, operador, permiso, generacionSesion);
+                ejecutar();
             }
             catch (SqlException ex) when (ex.Number == 2812)
             {

@@ -224,8 +224,8 @@ namespace Gym_System.Core
         }
 
         /// <summary>
-        /// Igual, y devuelve la generación de la sesión autorizada, leída junto con el operador. Consultarla después no sirve: si la
-        /// misma cuenta abre otra sesión entretanto, se tomaría la nueva por la que se autorizó (#111).
+        /// Igual, y devuelve la generación de la sesión autorizada, leída junto con el operador. No sirve leer después
+        /// <see cref="SesionOperador.Generacion"/>: si la misma cuenta abre otra sesión entretanto, se tomaría la nueva por la que se autorizó (#111).
         /// </summary>
         internal static OperadorAutenticado Exigir(PermisoOperacion permiso, string contextoOperacion, long? sesionEsperada, out long generacion)
         {
@@ -541,6 +541,32 @@ namespace Gym_System.Core
             }
         }
 
+        /// <summary>
+        /// Ejecuta un procedimiento que valida la sesión y confirma por sí mismo, pero dentro de una transacción de la aplicación: así
+        /// solo se confirma si sigue abierta la sesión que lo autorizó, como en los cobros. El token no basta: el de una sesión cerrada
+        /// puede seguir vigente en el servidor si no se pudo revocar (#132).
+        /// </summary>
+        internal static void EjecutarYConfirmarConTokenSesion(SqlCommand cmd, OperadorAutenticado operador, PermisoOperacion permiso)
+        {
+            long generacion = SesionOperador.ObtenerGeneracionSiCoincide(operador);
+            using (SqlTransaction tx = cmd.Connection.BeginTransaction())
+            {
+                Action revertirSeguro = () => { try { tx.Rollback(); } catch { } };
+                cmd.Transaction = tx;
+                try
+                {
+                    ExigirSesionContinuaVigente(operador, generacion, permiso, revertirSeguro);
+                    EjecutarConTokenSesion(cmd, operador, permiso, generacion, revertirSeguro);
+                    ConfirmarConSesionContinuaVigente(operador, generacion, permiso, tx.Commit, revertirSeguro);
+                }
+                catch
+                {
+                    revertirSeguro();
+                    throw;
+                }
+            }
+        }
+
         internal static void CerrarSiSigueMismaSesion(
             OperadorAutenticado operadorEsperado,
             long generacionEsperada,
@@ -613,7 +639,7 @@ namespace Gym_System.Core
             }
 
             ExigirMismaSesion(actual, generacion, permiso);
-            return actual;
+            return actual.AutorizadoEn(generacion);
         }
 
         private static OperadorResumen ConsultarEstadoOperadorVivo(long operadorId)

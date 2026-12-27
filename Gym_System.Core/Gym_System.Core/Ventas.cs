@@ -996,7 +996,7 @@ namespace Gym_System.Core
         {
             try
             {
-                Autorizacion.EjecutarConTokenSesion(cmd, operador, permiso, SesionOperador.ObtenerGeneracionSiCoincide(operador));
+                Autorizacion.EjecutarYConfirmarConTokenSesion(cmd, operador, permiso);
             }
             catch (SqlException ex) when (ex.Number == 2812)
             {
