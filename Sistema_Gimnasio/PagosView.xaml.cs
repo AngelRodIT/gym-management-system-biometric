@@ -10,6 +10,26 @@ namespace Sistema_Gimnasio
 {
     public partial class PagosView : UserControl
     {
+        // Reparto del total entre membresías, visitas y productos. Un neto de productos negativo (más cancelado que vendido en el
+        // periodo) no ocupa barra: se muestra en su leyenda y ya está restado del total cobrado.
+        private void MostrarDistribucion(decimal planes, decimal visitas, decimal productos)
+        {
+            decimal p = Math.Max(0m, planes), v = Math.Max(0m, visitas), r = Math.Max(0m, productos);
+            decimal suma = p + v + r;
+            bool hay = suma > 0;
+            Distribucion.Visibility = PuntoPlanes.Visibility = hay ? Visibility.Visible : Visibility.Collapsed;
+            PuntoVisitas.Visibility = hay ? Visibility.Visible : Visibility.Collapsed;
+            PuntoProductos.Visibility = hay || productos != 0 ? Visibility.Visible : Visibility.Collapsed;
+            ParteMembresias.Width = new GridLength(hay ? (double)p : 1, GridUnitType.Star);
+            ParteVisitas.Width = new GridLength(hay ? (double)v : 0, GridUnitType.Star);
+            ParteProductos.Width = new GridLength(hay ? (double)r : 0, GridUnitType.Star);
+            LeyendaPlanes.Text = hay ? "Membresías " + (p / suma).ToString("P1", Mexico) : (productos != 0 ? string.Empty : "Sin cobros en el periodo seleccionado.");
+            LeyendaVisitas.Text = hay ? "Visitas " + (v / suma).ToString("P1", Mexico) : string.Empty;
+            LeyendaProductos.Text = productos < 0
+                ? "Productos: " + productos.ToString("C2", Mexico) + " (cancelaciones de ventas anteriores)"
+                : hay ? "Productos " + (r / suma).ToString("P1", Mexico) : string.Empty;
+        }
+
         private static readonly CultureInfo Mexico = CultureInfo.GetCultureInfo("es-MX");
         private readonly Pagos_conexion conexion = new Pagos_conexion();
         private bool cambiandoPeriodo;
@@ -75,6 +95,19 @@ namespace Sistema_Gimnasio
             Desglose.SelectedItem = null;
         }
 
+        // Los pagos ocupan el lugar del desglose hasta volver con «Ver desglose»; el plan seleccionado se conserva.
+        private void VerPagos_Click(object sender, RoutedEventArgs e)
+        {
+            PanelDesglose.Visibility = Visibility.Collapsed;
+            PanelPagos.Visibility = Visibility.Visible;
+        }
+
+        private void VerDesglose_Click(object sender, RoutedEventArgs e)
+        {
+            PanelPagos.Visibility = Visibility.Collapsed;
+            PanelDesglose.Visibility = Visibility.Visible;
+        }
+
         // Lista los pagos del periodo; si hay un plan elegido en el desglose, solo los de ese plan.
         private void MostrarPagos(DesglosePlan plan)
         {
@@ -89,6 +122,7 @@ namespace Sistema_Gimnasio
             SinPagos.Visibility = visibles.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
             TituloPagos.Text = plan == null ? "Pagos del periodo" : "Pagos · " + plan.Nombre;
             QuitarFiltroPlan.Visibility = plan == null ? Visibility.Collapsed : Visibility.Visible;
+            VerPagos.Content = plan == null ? "Ver pagos del periodo →" : "Ver pagos de este plan →";
         }
 
         private void CargarDatos()
@@ -112,8 +146,9 @@ namespace Sistema_Gimnasio
                 var activos = conexion.ObtenerReporteMembresiasActivos();
                 var pagos = conexion.ReportePagosConNombreMembresia(inicio, fin);
                 var visitas = conexion.ObtenerTotalesVisitasPorFecha(inicio, fin);
+                var productos = conexion.ObtenerTotalesProductosPorFecha(inicio, fin);
                 decimal planes = pagos.Sum(p => p.Monto);
-                decimal total = planes + visitas.TotalVisitas;
+                decimal total = planes + visitas.TotalVisitas + productos.TotalProductos;
                 var filas = DesglosePlan.Combinar(activos, pagos, planes);
 
                 pagosPeriodo = conexion.ObtenerPagosDelPeriodo(inicio, fin);
@@ -123,14 +158,12 @@ namespace Sistema_Gimnasio
                 TotalCobrado.Content = total.ToString("C2", Mexico);
                 TotalPlanes.Content = planes.ToString("C2", Mexico);
                 TotalVisitas.Content = visitas.TotalVisitas.ToString("C2", Mexico);
+                TotalProductos.Content = productos.TotalProductos.ToString("C2", Mexico);
                 CantidadVisitas.Content = visitas.TotalIds.ToString("N0", Mexico);
                 Resumen.Text = string.Format(Mexico, "{0:N0} socios activos     ·     Esperado actual {1:C2}     ·     Cobrado en planes {2:C2}",
                     activos.Sum(p => p.TotalUsuarios), activos.Sum(p => p.TotalEsperado), planes);
                 PeriodoAplicado.Text = $"Periodo aplicado · {inicio:dd/MM/yyyy} – {fin:dd/MM/yyyy}";
-                Distribucion.Visibility = PuntoVisitas.Visibility = total > 0 ? Visibility.Visible : Visibility.Collapsed;
-                Distribucion.Value = total > 0 ? (double)(planes / total) : 0;
-                LeyendaPlanes.Text = total > 0 ? "Membresías " + (planes / total).ToString("P1", Mexico) : "Sin cobros en el periodo seleccionado.";
-                LeyendaVisitas.Text = total > 0 ? "Visitas " + (visitas.TotalVisitas / total).ToString("P1", Mexico) : "";
+                MostrarDistribucion(planes, visitas.TotalVisitas, productos.TotalProductos);
                 ErrorPeriodo.Visibility = Visibility.Collapsed;
             }
             catch (Exception)

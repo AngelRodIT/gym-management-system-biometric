@@ -1,4 +1,4 @@
-/*
+﻿/*
 ================================================================================
  Gym System - Migración 002: Operadores, permisos, excepciones de acceso y auditoría
  Archivo: database/migrations/002_operadores_auditoria.sql

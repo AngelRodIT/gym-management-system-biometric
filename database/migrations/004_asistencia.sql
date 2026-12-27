@@ -1,4 +1,4 @@
-/*
+﻿/*
 ================================================================================
  Gym System - Migración 004: Registro de asistencia separado de Visitas
  Archivo: database/migrations/004_asistencia.sql

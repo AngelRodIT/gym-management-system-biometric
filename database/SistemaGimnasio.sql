@@ -1,4 +1,4 @@
-/*
+﻿/*
 ===========================================================
  Gym System
  Base de Datos: SistemaGimnasio
@@ -55,7 +55,11 @@ CREATE TABLE dbo.Membresias
     fechaRetiro DATETIME NULL,
 
     CONSTRAINT CK_Membresias_Activa_FechaRetiro
-        CHECK (activa = 0 OR fechaRetiro IS NULL)
+        CHECK (activa = 0 OR fechaRetiro IS NULL),
+
+    -- Importes (migración 012): 0 es una cortesía; un importe negativo no es válido.
+    CONSTRAINT CK_Membresias_Precio_NoNegativo
+        CHECK (precio >= 0)
 );
 GO
 
@@ -135,6 +139,9 @@ CREATE TABLE dbo.Pagos
 
     AplicaVigencia BIT NULL,
 
+    Periodos INT NOT NULL
+        CONSTRAINT DF_Pagos_Periodos DEFAULT (1),
+
     FolioComprobante AS (
         CASE
             WHEN MedioPago IS NOT NULL AND LEN(LTRIM(RTRIM(MedioPago))) > 0
@@ -186,6 +193,30 @@ CREATE TABLE dbo.Pagos
             VigenciaInicioHistorico IS NULL
             OR VigenciaFinHistorico IS NULL
             OR VigenciaFinHistorico >= VigenciaInicioHistorico
+        ),
+
+    CONSTRAINT CK_Pagos_Monto_NoNegativo
+        CHECK (Monto >= 0),
+
+    CONSTRAINT CK_Pagos_PrecioPlanHistorico_NoNegativo
+        CHECK (PrecioPlanHistorico >= 0),
+
+    -- Varios periodos en un solo pago (migración 014)
+    CONSTRAINT CK_Pagos_Periodos_Rango
+        CHECK (Periodos BETWEEN 1 AND 12),
+
+    CONSTRAINT CK_Pagos_Periodos_Coherente
+        CHECK (
+            Periodos = 1
+            OR (
+                PrecioPlanHistorico IS NOT NULL
+                AND Monto = PrecioPlanHistorico * Periodos
+                AND ReferenciaOperacion IS NOT NULL
+                AND VigenciaInicioHistorico IS NOT NULL
+                AND VigenciaFinHistorico IS NOT NULL
+                AND AplicaVigencia IS NOT NULL
+                AND AplicaVigencia = 1
+            )
         )
 );
 GO
@@ -204,6 +235,11 @@ CREATE NONCLUSTERED INDEX IX_Pagos_IdMiembro_Fecha
     ON dbo.Pagos (IdMiembro, Fecha DESC, id DESC);
 GO
 
+-- Totales por periodo de Inicio y Pagos (migración 013)
+CREATE NONCLUSTERED INDEX IX_Pagos_Fecha
+    ON dbo.Pagos (Fecha) INCLUDE (Monto);
+GO
+
 
 /*==========================================================
   TABLA: Visitas
@@ -217,8 +253,16 @@ CREATE TABLE dbo.Visitas
 
     fecha DATETIME NOT NULL,
 
-    precio DECIMAL(10,2) NOT NULL
+    precio DECIMAL(10,2) NOT NULL,
+
+    CONSTRAINT CK_Visitas_Precio_NoNegativo
+        CHECK (precio >= 0)
 );
+GO
+
+-- Totales por periodo de Inicio y Pagos (migración 013)
+CREATE NONCLUSTERED INDEX IX_Visitas_Fecha
+    ON dbo.Visitas (fecha) INCLUDE (precio);
 GO
 
 
@@ -448,6 +492,27 @@ GO
 
 
 /*==========================================================
+  TABLA: AuditoriaLoginRechazado (migración 008)
+  - Cuenta real y motivo de los inicios de sesión rechazados. Solo
+    DBA: el rol de la aplicación no la lee ni la escribe.
+==========================================================*/
+
+CREATE TABLE dbo.AuditoriaLoginRechazado
+(
+    AuditoriaId BIGINT NOT NULL
+        CONSTRAINT PK_AuditoriaLoginRechazado PRIMARY KEY,
+    OperadorId BIGINT NULL,
+    Motivo NVARCHAR(30) NOT NULL
+        CONSTRAINT CK_AuditoriaLoginRechazado_Motivo
+            CHECK (Motivo IN (N'CUENTA_INEXISTENTE', N'CUENTA_INACTIVA', N'CLAVE_INCORRECTA')),
+    FechaUtc DATETIME2(0) NOT NULL,
+    CONSTRAINT FK_AuditoriaLoginRechazado_Auditoria
+        FOREIGN KEY (AuditoriaId) REFERENCES dbo.AuditoriaOperaciones(id)
+);
+GO
+
+
+/*==========================================================
   TABLA: AuditoriaArchivoTrimestral (append-only: revisión trimestral sin borrado)
 ==========================================================*/
 
@@ -657,6 +722,11 @@ CREATE TABLE dbo.SesionesOperador
 );
 GO
 
+-- Cerrar las sesiones de un operador sin recorrer ni bloquear las de los demás (migración 015)
+CREATE NONCLUSTERED INDEX IX_SesionesOperador_OperadorId
+    ON dbo.SesionesOperador (OperadorId) INCLUDE (CerradaUtc);
+GO
+
 /*==========================================================
   TABLA: ConfiguracionGimnasio (la fija el DBA; la app solo lee)
   - ZonaHorariaGimnasio: con ella el servidor deriva la hora local
@@ -763,8 +833,12 @@ AS
 BEGIN
     -- Devuelve únicamente la sal y parámetros PBKDF2 para derivar en cliente; nunca expone claveHash.
     -- No permite enumerar cuentas: para usuarios inexistentes o inactivos devuelve una sal determinista falsa
-    -- (HMAC-SHA256 con el secreto del servidor), con el mismo formato y parámetros que una cuenta real, y
-    -- @Encontrado = 1 siempre. La decisión real la toma dbo.usp_SesionOperador_Abrir (limitada por intentos).
+    -- (HMAC-SHA256 con el secreto del servidor, 32 bytes en base64 como una sal real) e iteraciones elegidas de
+    -- forma determinista por usuario (HMAC-SHA256 con etiqueta 'iter') siguiendo la misma distribución empírica
+    -- de iteraciones que las cuentas activas (mínimo 600 000), y @Encontrado = 1 siempre.
+    -- Así, incluso si coexisten cuentas activas con 600 000 y 900 000 iteraciones, los valores devueltos para
+    -- cuentas inexistentes siguen la misma distribución y no revelan si el usuario existe.
+    -- La decisión real la toma dbo.usp_SesionOperador_Abrir (limitada por intentos).
     SET NOCOUNT ON;
     SET XACT_ABORT ON;
 
@@ -785,9 +859,34 @@ BEGIN
 
     IF @ClaveSal IS NULL
     BEGIN
+        DECLARE @TotalActivas INT;
+        SELECT @TotalActivas = COUNT(*)
+        FROM dbo.Operadores
+        WHERE activo = 1 AND claveAlgoritmo = N'PBKDF2-SHA256' AND claveIteraciones >= 600000;
+
+        DECLARE @IteracionesFalsas INT = 600000;
+        IF @TotalActivas > 0
+        BEGIN
+            DECLARE @HmacIter VARBINARY(32) = dbo.fn_Operador_HmacUsuario(N'iter', @UsuarioLimpio);
+            -- 7 bytes precedidos de 0x00 -> BIGINT siempre >= 0 (56 bits sin riesgo de desbordamiento en ABS)
+            DECLARE @Posicion BIGINT = CONVERT(BIGINT, 0x00 + SUBSTRING(@HmacIter, 1, 7)) % @TotalActivas;
+
+            ;WITH ActivasOrdenadas AS
+            (
+                SELECT
+                    claveIteraciones,
+                    ROW_NUMBER() OVER (ORDER BY claveIteraciones ASC, id ASC) - 1 AS Rn
+                FROM dbo.Operadores
+                WHERE activo = 1 AND claveAlgoritmo = N'PBKDF2-SHA256' AND claveIteraciones >= 600000
+            )
+            SELECT @IteracionesFalsas = claveIteraciones
+            FROM ActivasOrdenadas
+            WHERE Rn = @Posicion;
+        END;
+
         DECLARE @SalFalsa VARBINARY(32) = dbo.fn_Operador_HmacUsuario(N'sal', @UsuarioLimpio);
         SET @ClaveSal = CAST(N'' AS XML).value('xs:base64Binary(sql:variable("@SalFalsa"))', 'NVARCHAR(128)');
-        SET @ClaveIteraciones = 600000;
+        SET @ClaveIteraciones = CASE WHEN @IteracionesFalsas >= 600000 THEN @IteracionesFalsas ELSE 600000 END;
         SET @ClaveAlgoritmo = N'PBKDF2-SHA256';
     END;
 
@@ -812,7 +911,9 @@ BEGIN
     -- con la credencial anterior. Emite token de 32 bytes (solo se guarda su SHA-256) con expiración deslizante
     -- de 12 min (bloqueo local de 10 min + intervalo de renovación de 2 min) y tope absoluto de 12 h.
     -- Limitación de intentos por usuario (HMAC con secreto del servidor; no revela si la cuenta existe):
-    -- 10 fallos en 15 minutos pausan nuevos intentos (50079). Los fallos se auditan aquí mismo.
+    -- 10 fallos en 15 minutos pausan nuevos intentos (50079).
+    -- Un rechazo se audita SIEMPRE igual en dbo.AuditoriaOperaciones (legible por el rol de la app), exista o no la
+    -- cuenta; la cuenta real y el motivo quedan en dbo.AuditoriaLoginRechazado (sin acceso para el rol de la app).
     SET NOCOUNT ON;
     SET XACT_ABORT ON;
 
@@ -867,20 +968,27 @@ BEGIN
 
         IF @Valida = 0
         BEGIN
-            -- Fallo: se registra el intento (por HMAC, nunca el texto tecleado) y se audita sin revelar existencia.
+            -- Fallo: se registra el intento (por HMAC, nunca el texto tecleado). La fila de auditoría es idéntica
+            -- exista o no la cuenta; el detalle forense va a una tabla que el rol de la app no puede leer.
             INSERT INTO dbo.IntentosLoginFallidos (UsuarioMac, FechaUtc) VALUES (@Mac, @Ahora);
             DELETE FROM dbo.IntentosLoginFallidos WHERE UsuarioMac = @Mac AND FechaUtc < DATEADD(DAY, -1, @Ahora);
 
             INSERT INTO dbo.AuditoriaOperaciones
                 (fechaUtc, operadorId, operadorUsuario, operadorRol, categoria, operacion, entidad, entidadId, motivo, detalle, resultado, trimestre)
             VALUES
-                (CAST(@Ahora AS DATETIME2(0)), @Id, ISNULL(@UsuarioReal, N'desconocido'), ISNULL(@RolActual, N'sistema'),
-                 N'SESION', N'SESION_LOGIN', N'Operador', @Id, NULL,
-                 CASE WHEN @Id IS NULL OR @Activo = 0
-                      THEN N'Intento de inicio de sesión rechazado (cuenta inexistente o inactiva).'
-                      ELSE N'Intento de inicio de sesión rechazado.' END,
+                (CAST(@Ahora AS DATETIME2(0)), NULL, N'desconocido', N'sistema',
+                 N'SESION', N'SESION_LOGIN', N'Operador', NULL, NULL,
+                 N'Intento de inicio de sesión rechazado.',
                  N'DENEGADO',
                  CAST(YEAR(@Ahora) AS NCHAR(4)) + N'-Q' + CAST(DATEPART(QUARTER, @Ahora) AS NCHAR(1)));
+
+            INSERT INTO dbo.AuditoriaLoginRechazado (AuditoriaId, OperadorId, Motivo, FechaUtc)
+            VALUES
+                (CAST(SCOPE_IDENTITY() AS BIGINT), @Id,
+                 CASE WHEN @Id IS NULL THEN N'CUENTA_INEXISTENTE'
+                      WHEN @Activo = 0 THEN N'CUENTA_INACTIVA'
+                      ELSE N'CLAVE_INCORRECTA' END,
+                 CAST(@Ahora AS DATETIME2(0)));
 
             IF @TranPropia = 1
                 COMMIT TRANSACTION;
@@ -949,32 +1057,44 @@ BEGIN
 
     IF @TokenSesion IS NULL OR DATALENGTH(@TokenSesion) <> 32 RETURN;
 
-    DECLARE @Ahora DATETIME2(3) = SYSUTCDATETIME();
-    DECLARE @SesionId BIGINT, @Absoluta DATETIME2(3);
+    DECLARE @TokenHash VARBINARY(32) = HASHBYTES('SHA2_256', @TokenSesion);
+    DECLARE @Candidato BIGINT, @Activo BIT, @SesionId BIGINT;
+    DECLARE @Expira DATETIME2(3), @Absoluta DATETIME2(3), @Cerrada DATETIME2(3), @Ahora DATETIME2(3), @NuevaExpira DATETIME2(3);
 
-    SELECT @SesionId = s.id, @Absoluta = s.ExpiracionAbsolutaUtc
-    FROM dbo.SesionesOperador AS s
-    INNER JOIN dbo.Operadores AS o ON o.id = s.OperadorId
-    WHERE s.TokenHash = HASHBYTES('SHA2_256', @TokenSesion)
-      AND s.CerradaUtc IS NULL
-      AND s.ExpiraUtc > @Ahora
-      AND s.ExpiracionAbsolutaUtc > @Ahora
-      AND o.activo = 1;
+    SELECT @Candidato = OperadorId FROM dbo.SesionesOperador WHERE TokenHash = @TokenHash;
+    IF @Candidato IS NULL RETURN;
 
-    IF @SesionId IS NULL RETURN;
+    -- Mismo orden de bloqueo que las demás operaciones (operador -> sesión), mantenido hasta escribir.
+    BEGIN TRANSACTION;
 
-    DECLARE @NuevaExpira DATETIME2(3) = CASE
-        WHEN DATEADD(MINUTE, 12, @Ahora) < @Absoluta THEN DATEADD(MINUTE, 12, @Ahora)
-        ELSE @Absoluta
+    SELECT @Activo = activo
+    FROM dbo.Operadores WITH (UPDLOCK, HOLDLOCK)
+    WHERE id = @Candidato;
+
+    SELECT @SesionId = id, @Expira = ExpiraUtc, @Absoluta = ExpiracionAbsolutaUtc, @Cerrada = CerradaUtc
+    FROM dbo.SesionesOperador WITH (UPDLOCK, HOLDLOCK)
+    WHERE TokenHash = @TokenHash AND OperadorId = @Candidato;
+
+    -- La hora se toma DESPUÉS de obtener los bloqueos (#69): una sesión que caduca mientras se espera ya no autoriza.
+    SET @Ahora = SYSUTCDATETIME();
+
+    IF @SesionId IS NOT NULL AND @Activo = 1 AND @Cerrada IS NULL AND @Expira > @Ahora AND @Absoluta > @Ahora
+    BEGIN
+        SET @NuevaExpira = CASE
+            WHEN DATEADD(MINUTE, 12, @Ahora) < @Absoluta THEN DATEADD(MINUTE, 12, @Ahora)
+            ELSE @Absoluta
+        END;
+
+        UPDATE dbo.SesionesOperador
+        SET UltimaActividadUtc = @Ahora,
+            ExpiraUtc = @NuevaExpira
+        WHERE id = @SesionId;
+
+        SET @Vigente = 1;
+        SET @ExpiraUtc = @NuevaExpira;
     END;
 
-    UPDATE dbo.SesionesOperador
-    SET UltimaActividadUtc = @Ahora,
-        ExpiraUtc = @NuevaExpira
-    WHERE id = @SesionId AND CerradaUtc IS NULL;
-
-    SET @Vigente = 1;
-    SET @ExpiraUtc = @NuevaExpira;
+    COMMIT TRANSACTION;
 END
 GO
 
@@ -1003,6 +1123,253 @@ BEGIN
     UPDATE dbo.SesionesOperador
     SET CerradaUtc = SYSUTCDATETIME()
     WHERE TokenHash = @TokenHash AND CerradaUtc IS NULL;
+END
+GO
+
+/*==========================================================
+  PROCEDIMIENTO INTERNO: Validación de la sesión dentro de la transacción (migraciones 008 y 010)
+  - Lo invocan otros procedimientos WITH EXECUTE AS OWNER; rl_GymAppRuntime no puede ejecutarlo.
+==========================================================*/
+
+CREATE OR ALTER PROCEDURE dbo.usp_SesionOperador_ValidarEnTransaccion
+    @TokenSesion VARBINARY(32),
+    @ExigirAdmin BIT,
+    @PermitirCambioClavePendiente BIT,
+    @NumeroErrorSesion INT,
+    @MensajeErrorSesion NVARCHAR(400),
+    @SesionId BIGINT OUTPUT,
+    @OperadorId BIGINT OUTPUT,
+    @Usuario NVARCHAR(50) OUTPUT,
+    @Rol NVARCHAR(20) OUTPUT,
+    @ClaveHash NVARCHAR(256) OUTPUT
+AS
+BEGIN
+    -- Solo la invocan procedimientos WITH EXECUTE AS OWNER dentro de SU transacción (rl_GymAppRuntime: DENY EXECUTE).
+    -- Orden de bloqueo: fila del operador y después fila de la sesión (UPDLOCK, HOLDLOCK), el mismo que siguen
+    -- restablecer clave, editar perfil y cambiar la clave propia (operador -> sesiones). Así, un restablecimiento,
+    -- una desactivación o un cierre confirmados antes ya se ven aquí, y los posteriores esperan al COMMIT de la operación.
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    SET @SesionId = NULL;
+    SET @OperadorId = NULL;
+    SET @Usuario = NULL;
+    SET @Rol = NULL;
+    SET @ClaveHash = NULL;
+
+    IF @@TRANCOUNT = 0
+    BEGIN
+        THROW 50077, N'La validación de la sesión de operador debe ejecutarse dentro de la transacción de la operación.', 1;
+    END;
+
+    DECLARE @Ahora DATETIME2(3), @Expira DATETIME2(3), @Cerrada DATETIME2(3);
+    DECLARE @TokenHash VARBINARY(32), @Candidato BIGINT, @Activo BIT, @ReqCambio BIT, @Absoluta DATETIME2(3);
+    DECLARE @OpId BIGINT, @OpUsuario NVARCHAR(50), @OpRol NVARCHAR(20), @OpHash NVARCHAR(256), @Sid BIGINT;
+
+    IF @TokenSesion IS NOT NULL AND DATALENGTH(@TokenSesion) = 32
+    BEGIN
+        SET @TokenHash = HASHBYTES('SHA2_256', @TokenSesion);
+        SELECT @Candidato = OperadorId FROM dbo.SesionesOperador WHERE TokenHash = @TokenHash;
+    END;
+
+    IF @Candidato IS NOT NULL
+    BEGIN
+        SELECT
+            @OpId = id,
+            @OpUsuario = usuario,
+            @OpRol = rol,
+            @OpHash = claveHash,
+            @Activo = activo,
+            @ReqCambio = requiereCambioClave
+        FROM dbo.Operadores WITH (UPDLOCK, HOLDLOCK)
+        WHERE id = @Candidato;
+
+        SELECT @Sid = id, @Absoluta = ExpiracionAbsolutaUtc, @Expira = ExpiraUtc, @Cerrada = CerradaUtc
+        FROM dbo.SesionesOperador WITH (UPDLOCK, HOLDLOCK)
+        WHERE TokenHash = @TokenHash
+          AND OperadorId = @Candidato;
+    END;
+
+    -- La hora se toma DESPUÉS de obtener los bloqueos (#69): una sesión que caduca mientras se espera ya no autoriza.
+    SET @Ahora = SYSUTCDATETIME();
+
+    IF @Sid IS NULL OR @Cerrada IS NOT NULL OR @Expira <= @Ahora OR @Absoluta <= @Ahora
+        OR @OpId IS NULL OR ISNULL(@Activo, 0) = 0 OR (@ExigirAdmin = 1 AND ISNULL(@OpRol, N'') <> N'admin')
+    BEGIN
+        THROW @NumeroErrorSesion, @MensajeErrorSesion, 1;
+    END;
+
+    IF ISNULL(@PermitirCambioClavePendiente, 0) = 0 AND @ReqCambio = 1
+    BEGIN
+        THROW 50078, N'Debes cambiar tu contraseña antes de ejecutar operaciones en el servidor.', 1;
+    END;
+
+    UPDATE dbo.SesionesOperador
+    SET UltimaActividadUtc = @Ahora,
+        ExpiraUtc = CASE WHEN DATEADD(MINUTE, 12, @Ahora) < @Absoluta THEN DATEADD(MINUTE, 12, @Ahora) ELSE @Absoluta END
+    WHERE id = @Sid;
+
+    SET @SesionId = @Sid;
+    SET @OperadorId = @OpId;
+    SET @Usuario = @OpUsuario;
+    SET @Rol = @OpRol;
+    SET @ClaveHash = @OpHash;
+END
+GO
+
+
+/*==========================================================
+  PROCEDIMIENTOS: Vigencia de la sesión (migraciones 008 y 010) y nombre del operador en comprobantes (008)
+  - Core los exige en cada escritura con sesión; si faltan, no escribe nada.
+==========================================================*/
+
+CREATE OR ALTER PROCEDURE dbo.usp_SesionOperador_VerificarVigente
+    @TokenSesion VARBINARY(32),
+    @Renovar BIT = 0
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    IF @@TRANCOUNT = 0
+    BEGIN
+        THROW 50077, N'La verificación de la sesión de operador debe ejecutarse dentro de la transacción de la operación.', 1;
+    END;
+
+    DECLARE @Ahora DATETIME2(3), @Expira DATETIME2(3), @Cerrada DATETIME2(3);
+    DECLARE @TokenHash VARBINARY(32), @Candidato BIGINT, @Activo BIT, @ReqCambio BIT, @Absoluta DATETIME2(3);
+    DECLARE @OpId BIGINT, @Sid BIGINT;
+
+    IF @TokenSesion IS NOT NULL AND DATALENGTH(@TokenSesion) = 32
+    BEGIN
+        SET @TokenHash = HASHBYTES('SHA2_256', @TokenSesion);
+        SELECT @Candidato = OperadorId FROM dbo.SesionesOperador WHERE TokenHash = @TokenHash;
+    END;
+
+    IF @Candidato IS NOT NULL
+    BEGIN
+        SELECT
+            @OpId = id,
+            @Activo = activo,
+            @ReqCambio = requiereCambioClave
+        FROM dbo.Operadores WITH (UPDLOCK, HOLDLOCK)
+        WHERE id = @Candidato;
+
+        SELECT @Sid = id, @Absoluta = ExpiracionAbsolutaUtc, @Expira = ExpiraUtc, @Cerrada = CerradaUtc
+        FROM dbo.SesionesOperador WITH (UPDLOCK, HOLDLOCK)
+        WHERE TokenHash = @TokenHash
+          AND OperadorId = @Candidato;
+    END;
+
+    -- La hora se toma DESPUÉS de obtener los bloqueos (#69): una sesión que caduca mientras se espera ya no autoriza.
+    SET @Ahora = SYSUTCDATETIME();
+
+    IF @Sid IS NULL OR @Cerrada IS NOT NULL OR @Expira <= @Ahora OR @Absoluta <= @Ahora
+        OR @OpId IS NULL OR ISNULL(@Activo, 0) = 0
+    BEGIN
+        THROW 50097, N'La sesión del operador ya no es válida en el servidor (cerrada, caducada o cuenta inactiva).', 1;
+    END;
+
+    IF @ReqCambio = 1
+    BEGIN
+        THROW 50078, N'Debes cambiar tu contraseña antes de ejecutar operaciones en el servidor.', 1;
+    END;
+
+    IF ISNULL(@Renovar, 0) = 1
+    BEGIN
+        UPDATE dbo.SesionesOperador
+        SET UltimaActividadUtc = @Ahora,
+            ExpiraUtc = CASE WHEN DATEADD(MINUTE, 12, @Ahora) < @Absoluta THEN DATEADD(MINUTE, 12, @Ahora) ELSE @Absoluta END
+        WHERE id = @Sid;
+    END;
+END
+GO
+
+CREATE OR ALTER PROCEDURE dbo.usp_SesionOperador_ConsultarVigencia
+    @TokenSesion VARBINARY(32),
+    @Vigente BIT OUTPUT,
+    @ExpiraUtc DATETIME2(3) OUTPUT
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    SET @Vigente = 0;
+    SET @ExpiraUtc = NULL;
+
+    IF @TokenSesion IS NULL OR DATALENGTH(@TokenSesion) <> 32 RETURN;
+
+    DECLARE @Ahora DATETIME2(3) = SYSUTCDATETIME();
+    SELECT
+        @Vigente = 1,
+        @ExpiraUtc = s.ExpiraUtc
+    FROM dbo.SesionesOperador AS s
+    INNER JOIN dbo.Operadores AS o ON o.id = s.OperadorId
+    WHERE s.TokenHash = HASHBYTES('SHA2_256', @TokenSesion)
+      AND s.CerradaUtc IS NULL
+      AND s.ExpiraUtc > @Ahora
+      AND s.ExpiracionAbsolutaUtc > @Ahora
+      AND o.activo = 1;
+END
+GO
+
+CREATE OR ALTER PROCEDURE dbo.usp_Pago_ObtenerNombreOperador
+    @TokenSesion VARBINARY(32),
+    @PagoId BIGINT,
+    @NombreCompleto NVARCHAR(120) OUTPUT
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    -- Resuelve el nombre completo del operador de un comprobante cuando OperadorNombreHistorico es NULL,
+    -- sin conceder SELECT directo sobre dbo.Operadores al rol de la app. Exige sesión vigente y solo
+    -- consulta el operador vinculado al pago indicado (no admite enumeración por OperadorId).
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    SET @NombreCompleto = NULL;
+    IF @PagoId IS NULL OR @PagoId <= 0 RETURN;
+    IF @TokenSesion IS NULL OR DATALENGTH(@TokenSesion) <> 32 RETURN;
+
+    DECLARE @Ahora DATETIME2(3) = SYSUTCDATETIME();
+    IF NOT EXISTS (
+        SELECT 1
+        FROM dbo.SesionesOperador AS s
+        INNER JOIN dbo.Operadores AS o ON o.id = s.OperadorId
+        WHERE s.TokenHash = HASHBYTES('SHA2_256', @TokenSesion)
+          AND s.CerradaUtc IS NULL
+          AND s.ExpiraUtc > @Ahora
+          AND s.ExpiracionAbsolutaUtc > @Ahora
+          AND o.activo = 1
+          AND o.requiereCambioClave = 0
+    )
+    BEGIN
+        RETURN;
+    END;
+
+    IF OBJECT_ID(N'dbo.Pagos', N'U') IS NULL
+        OR COL_LENGTH(N'dbo.Pagos', N'OperadorId') IS NULL
+        OR COL_LENGTH(N'dbo.Pagos', N'OperadorNombreHistorico') IS NULL
+        OR COL_LENGTH(N'dbo.Pagos', N'MedioPago') IS NULL
+        OR COL_LENGTH(N'dbo.Pagos', N'FolioComprobante') IS NULL
+    BEGIN
+        RETURN;
+    END;
+
+    DECLARE @Sql NVARCHAR(MAX) = N'
+        SELECT @NombreOut = NULLIF(LTRIM(RTRIM(COALESCE(p.OperadorNombreHistorico, o.nombreCompleto))), N'''')
+        FROM dbo.Pagos AS p
+        LEFT JOIN dbo.Operadores AS o ON o.id = p.OperadorId
+        WHERE p.id = @IdPago
+          AND p.MedioPago IS NOT NULL
+          AND p.FolioComprobante IS NOT NULL;';
+
+    EXEC sp_executesql
+        @Sql,
+        N'@IdPago BIGINT, @NombreOut NVARCHAR(120) OUTPUT',
+        @IdPago = @PagoId,
+        @NombreOut = @NombreCompleto OUTPUT;
 END
 GO
 
@@ -1117,48 +1484,10 @@ BEGIN
     SET @NuevoOperadorId = NULL;
 
     DECLARE @Ahora DATETIME2(3) = SYSUTCDATETIME();
-    DECLARE @SesionId BIGINT, @AdminId BIGINT, @AdminUsuario NVARCHAR(50), @AdminRol NVARCHAR(20), @Absoluta DATETIME2(3);
-
-    IF @TokenSesion IS NOT NULL AND DATALENGTH(@TokenSesion) = 32
-    BEGIN
-        SELECT @SesionId = s.id, @AdminId = o.id, @AdminUsuario = o.usuario, @AdminRol = o.rol, @Absoluta = s.ExpiracionAbsolutaUtc
-        FROM dbo.SesionesOperador AS s
-        INNER JOIN dbo.Operadores AS o ON o.id = s.OperadorId
-        WHERE s.TokenHash = HASHBYTES('SHA2_256', @TokenSesion)
-          AND s.CerradaUtc IS NULL
-          AND s.ExpiraUtc > @Ahora
-          AND s.ExpiracionAbsolutaUtc > @Ahora
-          AND o.activo = 1;
-    END;
-
-    IF @AdminId IS NULL OR @AdminRol <> N'admin'
-    BEGIN
-        THROW 50081, N'Solo un administrador activo con sesión vigente en el servidor puede gestionar operadores.', 1;
-    END;
-    IF EXISTS (SELECT 1 FROM dbo.Operadores WHERE id = @AdminId AND requiereCambioClave = 1)
-    BEGIN
-        THROW 50078, N'Debes cambiar tu contraseña antes de ejecutar operaciones en el servidor.', 1;
-    END;
-
-    UPDATE dbo.SesionesOperador
-    SET UltimaActividadUtc = @Ahora,
-        ExpiraUtc = CASE WHEN DATEADD(MINUTE, 12, @Ahora) < @Absoluta THEN DATEADD(MINUTE, 12, @Ahora) ELSE @Absoluta END
-    WHERE id = @SesionId AND CerradaUtc IS NULL;
-
+    DECLARE @SesionId BIGINT, @AdminId BIGINT, @AdminUsuario NVARCHAR(50), @AdminRol NVARCHAR(20), @AdminHash NVARCHAR(256);
     DECLARE @UsuarioLimpio NVARCHAR(50) = LOWER(LTRIM(RTRIM(@Usuario)));
     DECLARE @NombreLimpio NVARCHAR(120) = LTRIM(RTRIM(@NombreCompleto));
     DECLARE @RolLimpio NVARCHAR(20) = LOWER(LTRIM(RTRIM(@Rol)));
-
-    IF @UsuarioLimpio IS NULL OR LEN(@UsuarioLimpio) < 3 OR LEN(@UsuarioLimpio) > 50
-        THROW 50085, N'El usuario del operador no es válido.', 1;
-    IF @NombreLimpio IS NULL OR LEN(@NombreLimpio) < 2 OR LEN(@NombreLimpio) > 120
-        THROW 50085, N'El nombre completo del operador no es válido.', 1;
-    IF @RolLimpio NOT IN (N'admin', N'recepcion')
-        THROW 50085, N'El rol del operador debe ser admin o recepcion.', 1;
-    IF @ClaveHash IS NULL OR LEN(@ClaveHash) = 0 OR @ClaveSal IS NULL OR LEN(@ClaveSal) = 0
-        OR @ClaveIteraciones IS NULL OR @ClaveIteraciones < 600000
-        OR @ClaveAlgoritmo <> N'PBKDF2-SHA256'
-        THROW 50085, N'Los parámetros criptográficos de la contraseña no cumplen la política.', 1;
 
     DECLARE @TranPropia BIT = CASE WHEN @@TRANCOUNT = 0 THEN 1 ELSE 0 END;
     IF @TranPropia = 1
@@ -1167,6 +1496,29 @@ BEGIN
         SAVE TRANSACTION sp_OperadorCrear;
 
     BEGIN TRY
+        EXEC dbo.usp_SesionOperador_ValidarEnTransaccion
+            @TokenSesion = @TokenSesion,
+            @ExigirAdmin = 1,
+            @PermitirCambioClavePendiente = 0,
+            @NumeroErrorSesion = 50081,
+            @MensajeErrorSesion = N'Solo un administrador activo con sesión vigente en el servidor puede gestionar operadores.',
+            @SesionId = @SesionId OUTPUT,
+            @OperadorId = @AdminId OUTPUT,
+            @Usuario = @AdminUsuario OUTPUT,
+            @Rol = @AdminRol OUTPUT,
+            @ClaveHash = @AdminHash OUTPUT;
+
+        IF @UsuarioLimpio IS NULL OR LEN(@UsuarioLimpio) < 3 OR LEN(@UsuarioLimpio) > 50
+            THROW 50085, N'El usuario del operador no es válido.', 1;
+        IF @NombreLimpio IS NULL OR LEN(@NombreLimpio) < 2 OR LEN(@NombreLimpio) > 120
+            THROW 50085, N'El nombre completo del operador no es válido.', 1;
+        IF @RolLimpio NOT IN (N'admin', N'recepcion')
+            THROW 50085, N'El rol del operador debe ser admin o recepcion.', 1;
+        IF @ClaveHash IS NULL OR LEN(@ClaveHash) = 0 OR @ClaveSal IS NULL OR LEN(@ClaveSal) = 0
+            OR @ClaveIteraciones IS NULL OR @ClaveIteraciones < 600000
+            OR @ClaveAlgoritmo <> N'PBKDF2-SHA256'
+            THROW 50085, N'Los parámetros criptográficos de la contraseña no cumplen la política.', 1;
+
         IF EXISTS (SELECT 1 FROM dbo.Operadores WITH (UPDLOCK, HOLDLOCK) WHERE usuario = @UsuarioLimpio)
         BEGIN
             THROW 50082, N'Ya existe un operador con el usuario indicado.', 1;
@@ -1245,40 +1597,9 @@ BEGIN
     SET @Actualizado = 0;
 
     DECLARE @Ahora DATETIME2(3) = SYSUTCDATETIME();
-    DECLARE @SesionId BIGINT, @AdminId BIGINT, @AdminUsuario NVARCHAR(50), @AdminRol NVARCHAR(20), @Absoluta DATETIME2(3);
-
-    IF @TokenSesion IS NOT NULL AND DATALENGTH(@TokenSesion) = 32
-    BEGIN
-        SELECT @SesionId = s.id, @AdminId = o.id, @AdminUsuario = o.usuario, @AdminRol = o.rol, @Absoluta = s.ExpiracionAbsolutaUtc
-        FROM dbo.SesionesOperador AS s
-        INNER JOIN dbo.Operadores AS o ON o.id = s.OperadorId
-        WHERE s.TokenHash = HASHBYTES('SHA2_256', @TokenSesion)
-          AND s.CerradaUtc IS NULL
-          AND s.ExpiraUtc > @Ahora
-          AND s.ExpiracionAbsolutaUtc > @Ahora
-          AND o.activo = 1;
-    END;
-
-    IF @AdminId IS NULL OR @AdminRol <> N'admin'
-    BEGIN
-        THROW 50081, N'Solo un administrador activo con sesión vigente en el servidor puede gestionar operadores.', 1;
-    END;
-    IF EXISTS (SELECT 1 FROM dbo.Operadores WHERE id = @AdminId AND requiereCambioClave = 1)
-    BEGIN
-        THROW 50078, N'Debes cambiar tu contraseña antes de ejecutar operaciones en el servidor.', 1;
-    END;
-
-    UPDATE dbo.SesionesOperador
-    SET UltimaActividadUtc = @Ahora,
-        ExpiraUtc = CASE WHEN DATEADD(MINUTE, 12, @Ahora) < @Absoluta THEN DATEADD(MINUTE, 12, @Ahora) ELSE @Absoluta END
-    WHERE id = @SesionId AND CerradaUtc IS NULL;
-
+    DECLARE @SesionId BIGINT, @AdminId BIGINT, @AdminUsuario NVARCHAR(50), @AdminRol NVARCHAR(20), @AdminHash NVARCHAR(256);
     DECLARE @NombreLimpio NVARCHAR(120) = LTRIM(RTRIM(@NombreCompleto));
     DECLARE @RolLimpio NVARCHAR(20) = LOWER(LTRIM(RTRIM(@Rol)));
-    IF @NombreLimpio IS NULL OR LEN(@NombreLimpio) < 2 OR LEN(@NombreLimpio) > 120
-        THROW 50085, N'El nombre completo del operador no es válido.', 1;
-    IF @RolLimpio NOT IN (N'admin', N'recepcion')
-        THROW 50085, N'El rol del operador debe ser admin o recepcion.', 1;
 
     DECLARE @TranPropia BIT = CASE WHEN @@TRANCOUNT = 0 THEN 1 ELSE 0 END;
     IF @TranPropia = 1
@@ -1287,6 +1608,23 @@ BEGIN
         SAVE TRANSACTION sp_OperadorEditar;
 
     BEGIN TRY
+        EXEC dbo.usp_SesionOperador_ValidarEnTransaccion
+            @TokenSesion = @TokenSesion,
+            @ExigirAdmin = 1,
+            @PermitirCambioClavePendiente = 0,
+            @NumeroErrorSesion = 50081,
+            @MensajeErrorSesion = N'Solo un administrador activo con sesión vigente en el servidor puede gestionar operadores.',
+            @SesionId = @SesionId OUTPUT,
+            @OperadorId = @AdminId OUTPUT,
+            @Usuario = @AdminUsuario OUTPUT,
+            @Rol = @AdminRol OUTPUT,
+            @ClaveHash = @AdminHash OUTPUT;
+
+        IF @NombreLimpio IS NULL OR LEN(@NombreLimpio) < 2 OR LEN(@NombreLimpio) > 120
+            THROW 50085, N'El nombre completo del operador no es válido.', 1;
+        IF @RolLimpio NOT IN (N'admin', N'recepcion')
+            THROW 50085, N'El rol del operador debe ser admin o recepcion.', 1;
+
         DECLARE @UsuarioObj NVARCHAR(50), @RolActual NVARCHAR(20), @ActivoActual BIT;
         SELECT @UsuarioObj = usuario, @RolActual = rol, @ActivoActual = activo
         FROM dbo.Operadores WITH (UPDLOCK, HOLDLOCK)
@@ -1371,38 +1709,7 @@ BEGIN
     SET @Actualizado = 0;
 
     DECLARE @Ahora DATETIME2(3) = SYSUTCDATETIME();
-    DECLARE @SesionId BIGINT, @AdminId BIGINT, @AdminUsuario NVARCHAR(50), @AdminRol NVARCHAR(20), @Absoluta DATETIME2(3);
-
-    IF @TokenSesion IS NOT NULL AND DATALENGTH(@TokenSesion) = 32
-    BEGIN
-        SELECT @SesionId = s.id, @AdminId = o.id, @AdminUsuario = o.usuario, @AdminRol = o.rol, @Absoluta = s.ExpiracionAbsolutaUtc
-        FROM dbo.SesionesOperador AS s
-        INNER JOIN dbo.Operadores AS o ON o.id = s.OperadorId
-        WHERE s.TokenHash = HASHBYTES('SHA2_256', @TokenSesion)
-          AND s.CerradaUtc IS NULL
-          AND s.ExpiraUtc > @Ahora
-          AND s.ExpiracionAbsolutaUtc > @Ahora
-          AND o.activo = 1;
-    END;
-
-    IF @AdminId IS NULL OR @AdminRol <> N'admin'
-    BEGIN
-        THROW 50081, N'Solo un administrador activo con sesión vigente en el servidor puede restablecer contraseñas.', 1;
-    END;
-    IF EXISTS (SELECT 1 FROM dbo.Operadores WHERE id = @AdminId AND requiereCambioClave = 1)
-    BEGIN
-        THROW 50078, N'Debes cambiar tu contraseña antes de ejecutar operaciones en el servidor.', 1;
-    END;
-
-    UPDATE dbo.SesionesOperador
-    SET UltimaActividadUtc = @Ahora,
-        ExpiraUtc = CASE WHEN DATEADD(MINUTE, 12, @Ahora) < @Absoluta THEN DATEADD(MINUTE, 12, @Ahora) ELSE @Absoluta END
-    WHERE id = @SesionId AND CerradaUtc IS NULL;
-
-    IF @ClaveHash IS NULL OR LEN(@ClaveHash) = 0 OR @ClaveSal IS NULL OR LEN(@ClaveSal) = 0
-        OR @ClaveIteraciones IS NULL OR @ClaveIteraciones < 600000
-        OR @ClaveAlgoritmo <> N'PBKDF2-SHA256'
-        THROW 50085, N'Los parámetros criptográficos de la contraseña no cumplen la política.', 1;
+    DECLARE @SesionId BIGINT, @AdminId BIGINT, @AdminUsuario NVARCHAR(50), @AdminRol NVARCHAR(20), @AdminHash NVARCHAR(256);
 
     DECLARE @TranPropia BIT = CASE WHEN @@TRANCOUNT = 0 THEN 1 ELSE 0 END;
     IF @TranPropia = 1
@@ -1411,6 +1718,23 @@ BEGIN
         SAVE TRANSACTION sp_OperadorResetClave;
 
     BEGIN TRY
+        EXEC dbo.usp_SesionOperador_ValidarEnTransaccion
+            @TokenSesion = @TokenSesion,
+            @ExigirAdmin = 1,
+            @PermitirCambioClavePendiente = 0,
+            @NumeroErrorSesion = 50081,
+            @MensajeErrorSesion = N'Solo un administrador activo con sesión vigente en el servidor puede restablecer contraseñas.',
+            @SesionId = @SesionId OUTPUT,
+            @OperadorId = @AdminId OUTPUT,
+            @Usuario = @AdminUsuario OUTPUT,
+            @Rol = @AdminRol OUTPUT,
+            @ClaveHash = @AdminHash OUTPUT;
+
+        IF @ClaveHash IS NULL OR LEN(@ClaveHash) = 0 OR @ClaveSal IS NULL OR LEN(@ClaveSal) = 0
+            OR @ClaveIteraciones IS NULL OR @ClaveIteraciones < 600000
+            OR @ClaveAlgoritmo <> N'PBKDF2-SHA256'
+            THROW 50085, N'Los parámetros criptográficos de la contraseña no cumplen la política.', 1;
+
         DECLARE @UsuarioObj NVARCHAR(50);
         SELECT @UsuarioObj = usuario FROM dbo.Operadores WITH (UPDLOCK, HOLDLOCK) WHERE id = @OperadorId;
 
@@ -1475,52 +1799,15 @@ CREATE OR ALTER PROCEDURE dbo.usp_Operador_CambiarClavePropia
 WITH EXECUTE AS OWNER
 AS
 BEGIN
+    -- La prueba de la contraseña actual se compara con la fila del operador BLOQUEADA dentro de la transacción:
+    -- si un administrador la restablece en medio, el cambio propio espera y después falla (sesión cerrada).
     SET NOCOUNT ON;
     SET XACT_ABORT ON;
 
     SET @Actualizado = 0;
 
     DECLARE @Ahora DATETIME2(3) = SYSUTCDATETIME();
-    DECLARE @SesionId BIGINT, @OperadorId BIGINT, @Usuario NVARCHAR(50), @Rol NVARCHAR(20), @HashGuardado NVARCHAR(256), @Absoluta DATETIME2(3);
-
-    IF @TokenSesion IS NOT NULL AND DATALENGTH(@TokenSesion) = 32
-    BEGIN
-        SELECT
-            @SesionId = s.id,
-            @OperadorId = o.id,
-            @Usuario = o.usuario,
-            @Rol = o.rol,
-            @HashGuardado = o.claveHash,
-            @Absoluta = s.ExpiracionAbsolutaUtc
-        FROM dbo.SesionesOperador AS s
-        INNER JOIN dbo.Operadores AS o ON o.id = s.OperadorId
-        WHERE s.TokenHash = HASHBYTES('SHA2_256', @TokenSesion)
-          AND s.CerradaUtc IS NULL
-          AND s.ExpiraUtc > @Ahora
-          AND s.ExpiracionAbsolutaUtc > @Ahora
-          AND o.activo = 1;
-    END;
-
-    IF @OperadorId IS NULL
-    BEGIN
-        THROW 50084, N'Se requiere una sesión vigente en el servidor para cambiar la contraseña propia.', 1;
-    END;
-
-    UPDATE dbo.SesionesOperador
-    SET UltimaActividadUtc = @Ahora,
-        ExpiraUtc = CASE WHEN DATEADD(MINUTE, 12, @Ahora) < @Absoluta THEN DATEADD(MINUTE, 12, @Ahora) ELSE @Absoluta END
-    WHERE id = @SesionId AND CerradaUtc IS NULL;
-
-    IF @ClaveHashActual IS NULL OR LEN(@ClaveHashActual) = 0
-        OR CONVERT(VARBINARY(512), @HashGuardado) <> CONVERT(VARBINARY(512), @ClaveHashActual)
-    BEGIN
-        THROW 50080, N'La contraseña actual no es correcta.', 1;
-    END;
-
-    IF @ClaveHashNueva IS NULL OR LEN(@ClaveHashNueva) = 0 OR @ClaveSalNueva IS NULL OR LEN(@ClaveSalNueva) = 0
-        OR @ClaveIteracionesNueva IS NULL OR @ClaveIteracionesNueva < 600000
-        OR @ClaveAlgoritmoNueva <> N'PBKDF2-SHA256'
-        THROW 50085, N'Los parámetros criptográficos de la nueva contraseña no cumplen la política.', 1;
+    DECLARE @SesionId BIGINT, @OperadorId BIGINT, @Usuario NVARCHAR(50), @Rol NVARCHAR(20), @HashGuardado NVARCHAR(256);
 
     DECLARE @TranPropia BIT = CASE WHEN @@TRANCOUNT = 0 THEN 1 ELSE 0 END;
     IF @TranPropia = 1
@@ -1529,6 +1816,29 @@ BEGIN
         SAVE TRANSACTION sp_OperadorCambiarClave;
 
     BEGIN TRY
+        EXEC dbo.usp_SesionOperador_ValidarEnTransaccion
+            @TokenSesion = @TokenSesion,
+            @ExigirAdmin = 0,
+            @PermitirCambioClavePendiente = 1,
+            @NumeroErrorSesion = 50084,
+            @MensajeErrorSesion = N'Se requiere una sesión vigente en el servidor para cambiar la contraseña propia.',
+            @SesionId = @SesionId OUTPUT,
+            @OperadorId = @OperadorId OUTPUT,
+            @Usuario = @Usuario OUTPUT,
+            @Rol = @Rol OUTPUT,
+            @ClaveHash = @HashGuardado OUTPUT;
+
+        IF @ClaveHashActual IS NULL OR LEN(@ClaveHashActual) = 0
+            OR CONVERT(VARBINARY(512), @HashGuardado) <> CONVERT(VARBINARY(512), @ClaveHashActual)
+        BEGIN
+            THROW 50080, N'La contraseña actual no es correcta.', 1;
+        END;
+
+        IF @ClaveHashNueva IS NULL OR LEN(@ClaveHashNueva) = 0 OR @ClaveSalNueva IS NULL OR LEN(@ClaveSalNueva) = 0
+            OR @ClaveIteracionesNueva IS NULL OR @ClaveIteracionesNueva < 600000
+            OR @ClaveAlgoritmoNueva <> N'PBKDF2-SHA256'
+            THROW 50085, N'Los parámetros criptográficos de la nueva contraseña no cumplen la política.', 1;
+
         UPDATE dbo.Operadores
         SET claveHash = @ClaveHashNueva,
             claveSal = @ClaveSalNueva,
@@ -1592,13 +1902,15 @@ WITH EXECUTE AS OWNER
 AS
 BEGIN
     -- Única vía para registrar entradas CONTINGENCIA (el trigger TR_Asistencias_ContingenciaSoloPorProcedimiento
-    -- rechaza el INSERT directo). La entrada y su auditoría se confirman juntas o no se confirma ninguna.
+    -- rechaza el INSERT directo). La entrada y su auditoría se confirman juntas o no se confirma ninguna, y la sesión
+    -- del administrador se valida con su fila bloqueada en esa misma transacción: un restablecimiento hecho en otro
+    -- puesto antes del COMMIT impide la carga.
     SET NOCOUNT ON;
     SET XACT_ABORT ON;
 
     DECLARE @Ahora DATETIME2(3) = SYSUTCDATETIME();
     DECLARE @MotivoLimpio NVARCHAR(300) = LTRIM(RTRIM(@Motivo));
-    DECLARE @SesionId BIGINT, @OperadorId BIGINT, @Usuario NVARCHAR(50), @Rol NVARCHAR(20), @Absoluta DATETIME2(3);
+    DECLARE @SesionId BIGINT, @OperadorId BIGINT, @Usuario NVARCHAR(50), @Rol NVARCHAR(20), @HashOperador NVARCHAR(256);
     DECLARE @Zona NVARCHAR(128);
     DECLARE @FechaHora DATETIME2(3), @InicioLocal DATETIME2(3), @FinLocal DATETIME2(3);
 
@@ -1636,46 +1948,6 @@ BEGIN
         THROW 50096, N'Ventana anti-duplicado fuera de rango (1 a 120 minutos).', 1;
     END;
 
-    -- Identidad: la de la sesión emitida por el servidor (expiración deslizante de 12 min y tope de 12 h).
-    IF @TokenSesion IS NOT NULL AND DATALENGTH(@TokenSesion) = 32
-    BEGIN
-        SELECT @SesionId = s.id, @OperadorId = o.id, @Usuario = o.usuario, @Rol = o.rol, @Absoluta = s.ExpiracionAbsolutaUtc
-        FROM dbo.SesionesOperador AS s
-        INNER JOIN dbo.Operadores AS o ON o.id = s.OperadorId
-        WHERE s.TokenHash = HASHBYTES('SHA2_256', @TokenSesion)
-          AND s.CerradaUtc IS NULL
-          AND s.ExpiraUtc > @Ahora
-          AND s.ExpiracionAbsolutaUtc > @Ahora
-          AND o.activo = 1;
-    END;
-    IF @OperadorId IS NULL OR @Rol <> N'admin'
-    BEGIN
-        THROW 50097, N'Solo un administrador activo con una sesión abierta en el servidor puede cargar la hoja de contingencia.', 1;
-    END;
-    IF EXISTS (SELECT 1 FROM dbo.Operadores WHERE id = @OperadorId AND requiereCambioClave = 1)
-    BEGIN
-        THROW 50078, N'Debes cambiar tu contraseña antes de ejecutar operaciones en el servidor.', 1;
-    END;
-
-    UPDATE dbo.SesionesOperador
-    SET UltimaActividadUtc = @Ahora,
-        ExpiraUtc = CASE WHEN DATEADD(MINUTE, 12, @Ahora) < @Absoluta THEN DATEADD(MINUTE, 12, @Ahora) ELSE @Absoluta END
-    WHERE id = @SesionId AND CerradaUtc IS NULL;
-
-    -- Hora local derivada de la UTC con la zona que fijó el DBA (no se acepta una hora local del llamador).
-    SELECT @Zona = Valor FROM dbo.ConfiguracionGimnasio WHERE Clave = N'ZonaHorariaGimnasio';
-    IF @Zona IS NULL
-    BEGIN
-        THROW 50089, N'Falta la zona horaria del gimnasio en el servidor: el DBA debe ejecutar dbo.usp_Configuracion_FijarZonaHoraria (Docs/OPERATIONS.md §6.6).', 1;
-    END;
-    IF @ZonaHorariaPuesto IS NULL OR @ZonaHorariaPuesto <> @Zona
-    BEGIN
-        THROW 50089, N'La zona horaria del puesto (ZonaHorariaGimnasio) no coincide con la del servidor; corrige App.config o la configuración del servidor.', 1;
-    END;
-    SET @FechaHora = CONVERT(DATETIME2(3), (CAST(@FechaUtc AS DATETIMEOFFSET(3)) AT TIME ZONE @Zona));
-    SET @InicioLocal = CONVERT(DATETIME2(3), (CAST(@InicioUtc AS DATETIMEOFFSET(3)) AT TIME ZONE @Zona));
-    SET @FinLocal = CONVERT(DATETIME2(3), (CAST(@FinUtc AS DATETIMEOFFSET(3)) AT TIME ZONE @Zona));
-
     -- Transacción propia (autocommit) o punto de guardado (transacción del llamador).
     DECLARE @TranPropia BIT = CASE WHEN @@TRANCOUNT = 0 THEN 1 ELSE 0 END;
     IF @TranPropia = 1
@@ -1684,6 +1956,34 @@ BEGIN
         SAVE TRANSACTION sp_AsistenciaContingencia;
 
     BEGIN TRY
+        -- Identidad: la de la sesión emitida por el servidor, validada con la fila del operador y la de la sesión
+        -- bloqueadas hasta el COMMIT (expiración deslizante de 12 min y tope de 12 h).
+        EXEC dbo.usp_SesionOperador_ValidarEnTransaccion
+            @TokenSesion = @TokenSesion,
+            @ExigirAdmin = 1,
+            @PermitirCambioClavePendiente = 0,
+            @NumeroErrorSesion = 50097,
+            @MensajeErrorSesion = N'Solo un administrador activo con una sesión abierta en el servidor puede cargar la hoja de contingencia.',
+            @SesionId = @SesionId OUTPUT,
+            @OperadorId = @OperadorId OUTPUT,
+            @Usuario = @Usuario OUTPUT,
+            @Rol = @Rol OUTPUT,
+            @ClaveHash = @HashOperador OUTPUT;
+
+        -- Hora local derivada de la UTC con la zona que fijó el DBA (no se acepta una hora local del llamador).
+        SELECT @Zona = Valor FROM dbo.ConfiguracionGimnasio WHERE Clave = N'ZonaHorariaGimnasio';
+        IF @Zona IS NULL
+        BEGIN
+            THROW 50089, N'Falta la zona horaria del gimnasio en el servidor: el DBA debe ejecutar dbo.usp_Configuracion_FijarZonaHoraria (Docs/OPERATIONS.md §6.6).', 1;
+        END;
+        IF @ZonaHorariaPuesto IS NULL OR @ZonaHorariaPuesto <> @Zona
+        BEGIN
+            THROW 50089, N'La zona horaria del puesto (ZonaHorariaGimnasio) no coincide con la del servidor; corrige App.config o la configuración del servidor.', 1;
+        END;
+        SET @FechaHora = CONVERT(DATETIME2(3), (CAST(@FechaUtc AS DATETIMEOFFSET(3)) AT TIME ZONE @Zona));
+        SET @InicioLocal = CONVERT(DATETIME2(3), (CAST(@InicioUtc AS DATETIMEOFFSET(3)) AT TIME ZONE @Zona));
+        SET @FinLocal = CONVERT(DATETIME2(3), (CAST(@FinUtc AS DATETIMEOFFSET(3)) AT TIME ZONE @Zona));
+
         IF NOT EXISTS (SELECT 1 FROM dbo.Miembros WITH (UPDLOCK, HOLDLOCK) WHERE id = @IdMiembro)
         BEGIN
             THROW 50098, N'El socio indicado no existe.', 1;
@@ -1792,9 +2092,10 @@ GO
 
 
 /*==========================================================
-  PROCEDIMIENTOS: Emisión y anulación de referencias de cobro (migración 007)
+  PROCEDIMIENTOS: Emisión y anulación de referencias de cobro (migraciones 007 y 010)
   - Únicas vías de alta para rl_GymAppRuntime (DENY INSERT directo en
     dbo.ReferenciasCobroEmitidas y dbo.ReferenciasCobroAnuladas).
+  - El operador sale del token de su sesión vigente, nunca de un parámetro.
 ==========================================================*/
 
 -- Forma canónica de la referencia: misma regla que AuditoriaSanitizador.ColapsarEspacios en Core.
@@ -1810,10 +2111,14 @@ BEGIN
             + NCHAR(0x2009) + NCHAR(0x200A) + NCHAR(0x2028) + NCHAR(0x2029) + NCHAR(0x202F) + NCHAR(0x205F)
             + NCHAR(0x3000);
     DECLARE @Marca NCHAR(1) = NCHAR(0x0001);
-    DECLARE @Texto NVARCHAR(200) = TRANSLATE(
-        @Referencia COLLATE Latin1_General_100_BIN2,
-        @Espacios,
-        REPLICATE(N' ', DATALENGTH(@Espacios) / 2));
+    DECLARE @Texto NVARCHAR(200) = @Referencia;
+    -- REPLACE por carácter: la función TRANSLATE exige un nivel de compatibilidad que una base restaurada puede no tener.
+    DECLARE @i INT = 1;
+    WHILE @i <= DATALENGTH(@Espacios) / 2
+    BEGIN
+        SET @Texto = REPLACE(@Texto COLLATE Latin1_General_100_BIN2, SUBSTRING(@Espacios, @i, 1), N' ');
+        SET @i += 1;
+    END;
 
     SET @Texto = REPLACE(@Texto COLLATE Latin1_General_100_BIN2, N' ', N' ' + @Marca);
     SET @Texto = REPLACE(@Texto COLLATE Latin1_General_100_BIN2, @Marca + N' ', N'');
@@ -1823,10 +2128,9 @@ END
 GO
 
 CREATE OR ALTER PROCEDURE dbo.usp_ReferenciaCobro_Emitir
+    @TokenSesion VARBINARY(32),
     @ReferenciaOperacion NVARCHAR(64),
     @IdMiembro BIGINT,
-    @OperadorId BIGINT,
-    @OperadorUsuario NVARCHAR(50),
     @ExigirSocioExistente BIT = 1,
     @Estado NVARCHAR(30) = NULL OUTPUT
 WITH EXECUTE AS OWNER
@@ -1848,24 +2152,8 @@ BEGIN
         THROW 50072, N'El identificador del socio debe ser mayor a cero.', 1;
     END;
 
-    DECLARE @OpUsuarioSolicitado NVARCHAR(50) = LOWER(LTRIM(RTRIM(@OperadorUsuario)));
-    DECLARE @OpUsuarioReal NVARCHAR(50) = NULL;
-    DECLARE @OpRol NVARCHAR(20) = NULL;
-    DECLARE @OpActivo BIT = NULL;
-
-    SELECT @OpUsuarioReal = usuario, @OpRol = rol, @OpActivo = activo
-    FROM dbo.Operadores
-    WHERE id = @OperadorId;
-
-    IF @OpUsuarioReal IS NULL
-        OR @OpActivo <> 1
-        OR @OpRol NOT IN (N'admin', N'recepcion')
-        OR @OpUsuarioSolicitado IS NULL
-        OR LEN(@OpUsuarioSolicitado) = 0
-        OR LOWER(@OpUsuarioReal) <> @OpUsuarioSolicitado
-    BEGIN
-        THROW 50073, N'Operador no válido o inactivo para registrar referencias de cobro.', 1;
-    END;
+    -- Identidad: solo la de la sesión emitida por el servidor (migración 010); no se acepta un operador declarado.
+    DECLARE @SesionId BIGINT, @OperadorId BIGINT, @OpUsuario NVARCHAR(50), @OpRol NVARCHAR(20), @OpClaveHash NVARCHAR(256);
 
     DECLARE @TranPropia BIT = CASE WHEN @@TRANCOUNT = 0 THEN 1 ELSE 0 END;
     IF @TranPropia = 1
@@ -1874,6 +2162,24 @@ BEGIN
         SAVE TRANSACTION sp_RefCobroEmitir;
 
     BEGIN TRY
+        -- Primero la sesión (Operadores -> SesionesOperador), antes de leer o bloquear nada del negocio.
+        EXEC dbo.usp_SesionOperador_ValidarEnTransaccion
+            @TokenSesion = @TokenSesion,
+            @ExigirAdmin = 0,
+            @PermitirCambioClavePendiente = 0,
+            @NumeroErrorSesion = 50097,
+            @MensajeErrorSesion = N'La sesión del operador ya no es válida en el servidor (cerrada, caducada o cuenta inactiva).',
+            @SesionId = @SesionId OUTPUT,
+            @OperadorId = @OperadorId OUTPUT,
+            @Usuario = @OpUsuario OUTPUT,
+            @Rol = @OpRol OUTPUT,
+            @ClaveHash = @OpClaveHash OUTPUT;
+
+        IF @OpRol IS NULL OR @OpRol NOT IN (N'admin', N'recepcion')
+        BEGIN
+            THROW 50073, N'El rol del operador no permite registrar referencias de cobro.', 1;
+        END;
+
         -- Orden consistente de bloqueos (Miembros -> Pagos -> ReferenciasCobroAnuladas -> ReferenciasCobroEmitidas)
         DECLARE @MiembroExiste BIT = 0;
         IF EXISTS (SELECT 1 FROM dbo.Miembros WITH (UPDLOCK, ROWLOCK) WHERE id = @IdMiembro)
@@ -1910,7 +2216,7 @@ BEGIN
                     @TotalAuditPago = COUNT_BIG(*),
                     @CoincidenAuditPago = ISNULL(SUM(CASE
                         WHEN resultado = N'EXITOSO'
-                         AND detalle LIKE @PatronSocioPago
+                         AND detalle COLLATE Latin1_General_100_BIN2 LIKE @PatronSocioPago
                          AND CHARINDEX(@SegmentoRefPago COLLATE Latin1_General_100_BIN2, detalle + N';') > 0
                         THEN CAST(1 AS BIGINT)
                         ELSE CAST(0 AS BIGINT)
@@ -1979,7 +2285,7 @@ BEGIN
         END;
 
         INSERT INTO dbo.ReferenciasCobroEmitidas (ReferenciaOperacion, IdMiembro, OperadorId, OperadorUsuario)
-        VALUES (@Ref, @IdMiembro, @OperadorId, @OpUsuarioReal);
+        VALUES (@Ref, @IdMiembro, @OperadorId, @OpUsuario);
 
         SET @Estado = N'EMITIDA';
         IF @TranPropia = 1
@@ -2001,11 +2307,10 @@ END
 GO
 
 CREATE OR ALTER PROCEDURE dbo.usp_ReferenciaCobro_Anular
+    @TokenSesion VARBINARY(32),
     @ReferenciaOperacion NVARCHAR(64),
     @IdMiembro BIGINT,
     @Motivo NVARCHAR(250),
-    @OperadorId BIGINT,
-    @OperadorUsuario NVARCHAR(50),
     @IdAnulacion BIGINT = NULL OUTPUT,
     @Estado NVARCHAR(30) = NULL OUTPUT
 WITH EXECUTE AS OWNER
@@ -2034,24 +2339,8 @@ BEGIN
         THROW 50072, N'Indica el motivo de la anulación (mínimo 3 caracteres).', 1;
     END;
 
-    DECLARE @OpUsuarioSolicitado NVARCHAR(50) = LOWER(LTRIM(RTRIM(@OperadorUsuario)));
-    DECLARE @OpUsuarioReal NVARCHAR(50) = NULL;
-    DECLARE @OpRol NVARCHAR(20) = NULL;
-    DECLARE @OpActivo BIT = NULL;
-
-    SELECT @OpUsuarioReal = usuario, @OpRol = rol, @OpActivo = activo
-    FROM dbo.Operadores
-    WHERE id = @OperadorId;
-
-    IF @OpUsuarioReal IS NULL
-        OR @OpActivo <> 1
-        OR @OpRol NOT IN (N'admin', N'recepcion')
-        OR @OpUsuarioSolicitado IS NULL
-        OR LEN(@OpUsuarioSolicitado) = 0
-        OR LOWER(@OpUsuarioReal) <> @OpUsuarioSolicitado
-    BEGIN
-        THROW 50073, N'Operador no válido o inactivo para anular referencias de cobro.', 1;
-    END;
+    -- Identidad: solo la de la sesión emitida por el servidor (migración 010); no se acepta un operador declarado.
+    DECLARE @SesionId BIGINT, @OperadorId BIGINT, @OpUsuario NVARCHAR(50), @OpRol NVARCHAR(20), @OpClaveHash NVARCHAR(256);
 
     DECLARE @TranPropia BIT = CASE WHEN @@TRANCOUNT = 0 THEN 1 ELSE 0 END;
     IF @TranPropia = 1
@@ -2060,6 +2349,24 @@ BEGIN
         SAVE TRANSACTION sp_RefCobroAnular;
 
     BEGIN TRY
+        -- Primero la sesión (Operadores -> SesionesOperador), antes de leer o bloquear nada del negocio.
+        EXEC dbo.usp_SesionOperador_ValidarEnTransaccion
+            @TokenSesion = @TokenSesion,
+            @ExigirAdmin = 0,
+            @PermitirCambioClavePendiente = 0,
+            @NumeroErrorSesion = 50097,
+            @MensajeErrorSesion = N'La sesión del operador ya no es válida en el servidor (cerrada, caducada o cuenta inactiva).',
+            @SesionId = @SesionId OUTPUT,
+            @OperadorId = @OperadorId OUTPUT,
+            @Usuario = @OpUsuario OUTPUT,
+            @Rol = @OpRol OUTPUT,
+            @ClaveHash = @OpClaveHash OUTPUT;
+
+        IF @OpRol IS NULL OR @OpRol NOT IN (N'admin', N'recepcion')
+        BEGIN
+            THROW 50073, N'El rol del operador no permite anular referencias de cobro.', 1;
+        END;
+
         -- 1. Serializar con cualquier cobro del mismo socio
         DECLARE @MiembroExiste BIT = 0;
         IF EXISTS (SELECT 1 FROM dbo.Miembros WITH (UPDLOCK, ROWLOCK) WHERE id = @IdMiembro)
@@ -2097,7 +2404,7 @@ BEGIN
                     @TotalAuditPago = COUNT_BIG(*),
                     @CoincidenAuditPago = ISNULL(SUM(CASE
                         WHEN resultado = N'EXITOSO'
-                         AND detalle LIKE @PatronSocioPago
+                         AND detalle COLLATE Latin1_General_100_BIN2 LIKE @PatronSocioPago
                          AND CHARINDEX(@SegmentoRefPago COLLATE Latin1_General_100_BIN2, detalle + N';') > 0
                         THEN CAST(1 AS BIGINT)
                         ELSE CAST(0 AS BIGINT)
@@ -2156,7 +2463,7 @@ BEGIN
 
         -- 5. Registrar anulación y auditoría COBRO_ANULAR_REFERENCIA en la misma transacción
         INSERT INTO dbo.ReferenciasCobroAnuladas (ReferenciaOperacion, IdMiembro, Motivo, OperadorId, OperadorUsuario)
-        VALUES (@Ref, @IdMiembro, @MotivoLimpio, @OperadorId, @OpUsuarioReal);
+        VALUES (@Ref, @IdMiembro, @MotivoLimpio, @OperadorId, @OpUsuario);
 
         SET @IdAnulacion = CAST(SCOPE_IDENTITY() AS BIGINT);
 
@@ -2165,7 +2472,7 @@ BEGIN
         INSERT INTO dbo.AuditoriaOperaciones
             (fechaUtc, operadorId, operadorUsuario, operadorRol, categoria, operacion, entidad, entidadId, motivo, detalle, resultado, trimestre)
         VALUES
-            (@AhoraUtc, @OperadorId, @OpUsuarioReal, @OpRol, N'COBRO', N'COBRO_ANULAR_REFERENCIA', N'ReferenciaCobro', @IdAnulacion,
+            (@AhoraUtc, @OperadorId, @OpUsuario, @OpRol, N'COBRO', N'COBRO_ANULAR_REFERENCIA', N'ReferenciaCobro', @IdAnulacion,
              @MotivoLimpio, @Detalle, N'EXITOSO',
              CAST(YEAR(@AhoraUtc) AS NCHAR(4)) + N'-Q' + CAST(DATEPART(QUARTER, @AhoraUtc) AS NCHAR(1)));
 
@@ -2186,5 +2493,1113 @@ BEGIN
         SET @Estado = NULL;
         THROW;
     END CATCH;
+END
+GO
+
+
+/*==========================================================
+  TABLA: VersionHuellas (migración 011)
+  - Una fila que cambia al registrar, reemplazar o eliminar una huella:
+    cada puesto la compara para saber si su copia en memoria sigue vigente.
+==========================================================*/
+
+CREATE TABLE dbo.VersionHuellas
+(
+    id TINYINT NOT NULL
+        CONSTRAINT PK_VersionHuellas PRIMARY KEY
+        CONSTRAINT CK_VersionHuellas_Unica CHECK (id = 1),
+    Version BIGINT NOT NULL
+);
+GO
+
+INSERT INTO dbo.VersionHuellas (id, Version) VALUES (1, 1);
+GO
+
+CREATE OR ALTER TRIGGER dbo.TR_Miembros_VersionHuellas
+ON dbo.Miembros
+AFTER INSERT, UPDATE, DELETE
+AS
+BEGIN
+    -- Cubre cualquier vía (aplicación de cualquier puesto, importación o script). La tabla es del mismo dueño (dbo): el rol
+    -- de la aplicación no necesita, ni tiene, permiso para escribirla.
+    SET NOCOUNT ON;
+
+    IF EXISTS (SELECT 1 FROM inserted) AND NOT UPDATE(huella)
+        RETURN;
+
+    IF EXISTS (SELECT 1 FROM inserted WHERE huella IS NOT NULL) OR EXISTS (SELECT 1 FROM deleted WHERE huella IS NOT NULL)
+    BEGIN
+        UPDATE dbo.VersionHuellas SET Version = Version + 1 WHERE id = 1;
+        IF @@ROWCOUNT <> 1
+        BEGIN
+            THROW 50111, N'Falta la fila de dbo.VersionHuellas: vuelve a aplicar la migración 011 antes de cambiar huellas.', 1;
+        END;
+    END;
+END
+GO
+
+
+/*==========================================================
+  CONFIGURACIÓN Y LIMPIEZA DE SOCIOS (migración 013)
+  - Plazo de limpieza y respaldo previo, solo con sesión de administrador.
+==========================================================*/
+
+CREATE OR ALTER PROCEDURE dbo.usp_Configuracion_FijarMesesLimpieza
+    @TokenSesion VARBINARY(32),
+    @Meses INT
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    -- Plazo, en meses con la membresía vencida, para proponer la limpieza de socios. Solo administración.
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    DECLARE @SesionId BIGINT, @OperadorId BIGINT, @Usuario NVARCHAR(50), @Rol NVARCHAR(20), @ClaveHash NVARCHAR(256);
+    DECLARE @Anterior NVARCHAR(256);
+
+    BEGIN TRY
+        BEGIN TRANSACTION;
+
+        EXEC dbo.usp_SesionOperador_ValidarEnTransaccion
+            @TokenSesion = @TokenSesion,
+            @ExigirAdmin = 1,
+            @PermitirCambioClavePendiente = 0,
+            @NumeroErrorSesion = 50097,
+            @MensajeErrorSesion = N'Solo un administrador con sesión vigente puede cambiar la configuración.',
+            @SesionId = @SesionId OUTPUT,
+            @OperadorId = @OperadorId OUTPUT,
+            @Usuario = @Usuario OUTPUT,
+            @Rol = @Rol OUTPUT,
+            @ClaveHash = @ClaveHash OUTPUT;
+
+        IF @Meses IS NULL OR @Meses NOT BETWEEN 3 AND 12
+            THROW 50120, N'El plazo de limpieza debe estar entre 3 y 12 meses.', 1;
+
+        SELECT @Anterior = Valor FROM dbo.ConfiguracionGimnasio WITH (UPDLOCK, HOLDLOCK) WHERE Clave = N'LimpiezaMesesVencido';
+
+        IF @Anterior IS NULL
+            INSERT INTO dbo.ConfiguracionGimnasio (Clave, Valor) VALUES (N'LimpiezaMesesVencido', CONVERT(NVARCHAR(10), @Meses));
+        ELSE
+            UPDATE dbo.ConfiguracionGimnasio
+            SET Valor = CONVERT(NVARCHAR(10), @Meses), ActualizadoUtc = SYSUTCDATETIME()
+            WHERE Clave = N'LimpiezaMesesVencido';
+
+        INSERT INTO dbo.AuditoriaOperaciones
+            (fechaUtc, operadorId, operadorUsuario, operadorRol, categoria, operacion, entidad, entidadId, motivo, detalle, resultado, trimestre)
+        VALUES
+            (SYSUTCDATETIME(), @OperadorId, @Usuario, @Rol, N'CONFIGURACION', N'CONFIGURACION_EDITAR', N'Configuracion', NULL, NULL,
+             N'LimpiezaMesesVencido: ' + ISNULL(@Anterior, N'12') + N' -> ' + CONVERT(NVARCHAR(10), @Meses), N'EXITOSO',
+             CONVERT(CHAR(4), YEAR(SYSUTCDATETIME())) + '-Q' + CONVERT(CHAR(1), DATEPART(QUARTER, SYSUTCDATETIME())));
+
+        COMMIT TRANSACTION;
+    END TRY
+    BEGIN CATCH
+        IF @@TRANCOUNT > 0
+            ROLLBACK TRANSACTION;
+        THROW;
+    END CATCH;
+END
+GO
+
+CREATE OR ALTER PROCEDURE dbo.usp_Limpieza_Respaldar
+    @TokenSesion VARBINARY(32),
+    @Archivo NVARCHAR(400) = NULL OUTPUT
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    -- Respaldo completo previo a una limpieza de socios, en la carpeta de respaldos de la instancia. La ruta la decide el servidor.
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    DECLARE @SesionId BIGINT, @OperadorId BIGINT, @Usuario NVARCHAR(50), @Rol NVARCHAR(20), @ClaveHash NVARCHAR(256);
+    SET @Archivo = NULL;
+
+    IF @@TRANCOUNT > 0
+        THROW 50121, N'El respaldo no puede ejecutarse dentro de una transacción.', 1;
+
+    BEGIN TRY
+        BEGIN TRANSACTION;
+        EXEC dbo.usp_SesionOperador_ValidarEnTransaccion
+            @TokenSesion = @TokenSesion,
+            @ExigirAdmin = 1,
+            @PermitirCambioClavePendiente = 0,
+            @NumeroErrorSesion = 50097,
+            @MensajeErrorSesion = N'Solo un administrador con sesión vigente puede respaldar antes de una limpieza.',
+            @SesionId = @SesionId OUTPUT,
+            @OperadorId = @OperadorId OUTPUT,
+            @Usuario = @Usuario OUTPUT,
+            @Rol = @Rol OUTPUT,
+            @ClaveHash = @ClaveHash OUTPUT;
+        COMMIT TRANSACTION;
+    END TRY
+    BEGIN CATCH
+        IF @@TRANCOUNT > 0
+            ROLLBACK TRANSACTION;
+        THROW;
+    END CATCH;
+
+    DECLARE @Carpeta NVARCHAR(260) = CONVERT(NVARCHAR(260), SERVERPROPERTY('InstanceDefaultBackupPath'));
+    IF @Carpeta IS NULL OR LEN(@Carpeta) = 0
+        THROW 50121, N'La instancia no tiene una carpeta de respaldos configurada.', 1;
+    IF RIGHT(@Carpeta, 1) NOT IN (N'\', N'/')
+        SET @Carpeta += N'\';
+
+    DECLARE @Base SYSNAME = DB_NAME();
+    DECLARE @Ruta NVARCHAR(400) = @Carpeta + @Base + N'_antes_limpieza_' + FORMAT(SYSDATETIME(), N'yyyyMMdd_HHmmss_fff') + N'.bak';
+
+    BACKUP DATABASE @Base TO DISK = @Ruta WITH COPY_ONLY, CHECKSUM, STOP_ON_ERROR, INIT;
+    SET @Archivo = @Ruta;
+END
+GO
+
+
+/*==========================================================
+  VENTAS DE PRODUCTOS (migración 016)
+  - Catálogo de categorías y productos con precio, ventas con varios renglones y cancelación completa.
+  - Las ventas, sus renglones y sus cancelaciones solo se añaden: nadie las modifica ni las borra.
+  - Toda escritura pasa por un procedimiento que valida el token de la sesión: el catálogo solo administración;
+    vender, recepción y administración; cancelar, solo administración.
+==========================================================*/
+
+CREATE TABLE dbo.CategoriasProducto
+(
+    id BIGINT IDENTITY(1,1) NOT NULL
+        CONSTRAINT PK_CategoriasProducto PRIMARY KEY,
+
+    Nombre NVARCHAR(60) NOT NULL,
+
+    Activa BIT NOT NULL
+        CONSTRAINT DF_CategoriasProducto_Activa DEFAULT (1),
+
+    CreadaUtc DATETIME2(0) NOT NULL
+        CONSTRAINT DF_CategoriasProducto_CreadaUtc DEFAULT (SYSUTCDATETIME()),
+
+    CONSTRAINT CK_CategoriasProducto_Nombre
+        CHECK (LEN(LTRIM(RTRIM(Nombre))) >= 2)
+);
+GO
+
+-- Dos categorías activas no pueden llamarse igual; una retirada no impide reutilizar su nombre.
+CREATE UNIQUE NONCLUSTERED INDEX UX_CategoriasProducto_Nombre_Activa
+    ON dbo.CategoriasProducto (Nombre)
+    WHERE Activa = 1;
+GO
+
+CREATE TABLE dbo.Productos
+(
+    id BIGINT IDENTITY(1,1) NOT NULL
+        CONSTRAINT PK_Productos PRIMARY KEY,
+
+    CategoriaId BIGINT NOT NULL
+        CONSTRAINT FK_Productos_Categoria REFERENCES dbo.CategoriasProducto (id),
+
+    Nombre NVARCHAR(100) NOT NULL,
+
+    Precio DECIMAL(10,2) NOT NULL,
+
+    Activo BIT NOT NULL
+        CONSTRAINT DF_Productos_Activo DEFAULT (1),
+
+    CreadoUtc DATETIME2(0) NOT NULL
+        CONSTRAINT DF_Productos_CreadoUtc DEFAULT (SYSUTCDATETIME()),
+
+    ActualizadoUtc DATETIME2(0) NULL,
+
+    CONSTRAINT CK_Productos_Nombre
+        CHECK (LEN(LTRIM(RTRIM(Nombre))) >= 2),
+
+    CONSTRAINT CK_Productos_Precio_NoNegativo
+        CHECK (Precio >= 0)
+);
+GO
+
+CREATE UNIQUE NONCLUSTERED INDEX UX_Productos_Nombre_Activo
+    ON dbo.Productos (Nombre)
+    WHERE Activo = 1;
+GO
+
+CREATE NONCLUSTERED INDEX IX_Productos_CategoriaId
+    ON dbo.Productos (CategoriaId, Activo);
+GO
+
+CREATE TABLE dbo.Ventas
+(
+    id BIGINT IDENTITY(1,1) NOT NULL
+        CONSTRAINT PK_Ventas PRIMARY KEY,
+
+    Folio AS (
+        CONVERT(
+            NVARCHAR(32),
+            N'VTA-' + CASE
+                WHEN id < 1000000 THEN RIGHT(N'000000' + CAST(id AS NVARCHAR(20)), 6)
+                ELSE CAST(id AS NVARCHAR(20))
+            END
+        )
+    ) PERSISTED,
+
+    -- Hora local del gimnasio puesta por el servidor; con ella cuentan Inicio y Pagos.
+    FechaHora DATETIME NOT NULL,
+
+    RegistradoUtc DATETIME2(3) NOT NULL
+        CONSTRAINT DF_Ventas_RegistradoUtc DEFAULT (SYSUTCDATETIME()),
+
+    Total DECIMAL(10,2) NOT NULL,
+
+    MedioPago NVARCHAR(40) NOT NULL,
+
+    OperadorId BIGINT NOT NULL
+        CONSTRAINT FK_Ventas_Operador REFERENCES dbo.Operadores (id),
+
+    OperadorUsuario NVARCHAR(50) NOT NULL,
+
+    OperadorNombreHistorico NVARCHAR(120) NOT NULL,
+
+    ReferenciaOperacion NVARCHAR(64) NOT NULL,
+
+    CONSTRAINT CK_Ventas_Total_NoNegativo
+        CHECK (Total >= 0),
+
+    CONSTRAINT CK_Ventas_MedioPago_NoVacio
+        CHECK (LEN(LTRIM(RTRIM(MedioPago))) > 0),
+
+    CONSTRAINT CK_Ventas_Referencia_NoVacia
+        CHECK (LEN(LTRIM(RTRIM(ReferenciaOperacion))) > 0)
+);
+GO
+
+CREATE UNIQUE NONCLUSTERED INDEX UX_Ventas_ReferenciaOperacion
+    ON dbo.Ventas (ReferenciaOperacion);
+GO
+
+CREATE UNIQUE NONCLUSTERED INDEX UX_Ventas_Folio
+    ON dbo.Ventas (Folio);
+GO
+
+-- Totales por periodo de Inicio y Pagos
+CREATE NONCLUSTERED INDEX IX_Ventas_FechaHora
+    ON dbo.Ventas (FechaHora) INCLUDE (Total);
+GO
+
+-- Cada renglón guarda el nombre, la categoría y el precio del momento: editar el catálogo no cambia ventas anteriores.
+CREATE TABLE dbo.VentasDetalle
+(
+    id BIGINT IDENTITY(1,1) NOT NULL
+        CONSTRAINT PK_VentasDetalle PRIMARY KEY,
+
+    VentaId BIGINT NOT NULL
+        CONSTRAINT FK_VentasDetalle_Venta REFERENCES dbo.Ventas (id),
+
+    Renglon INT NOT NULL,
+
+    ProductoId BIGINT NOT NULL
+        CONSTRAINT FK_VentasDetalle_Producto REFERENCES dbo.Productos (id),
+
+    NombreHistorico NVARCHAR(100) NOT NULL,
+
+    CategoriaHistorica NVARCHAR(60) NOT NULL,
+
+    PrecioUnitario DECIMAL(10,2) NOT NULL,
+
+    Cantidad INT NOT NULL,
+
+    Importe DECIMAL(10,2) NOT NULL,
+
+    CONSTRAINT UQ_VentasDetalle_Renglon UNIQUE (VentaId, Renglon),
+
+    CONSTRAINT UQ_VentasDetalle_Producto UNIQUE (VentaId, ProductoId),
+
+    CONSTRAINT CK_VentasDetalle_Cantidad
+        CHECK (Cantidad BETWEEN 1 AND 999),
+
+    CONSTRAINT CK_VentasDetalle_Precio_NoNegativo
+        CHECK (PrecioUnitario >= 0),
+
+    CONSTRAINT CK_VentasDetalle_Importe
+        CHECK (Importe = PrecioUnitario * Cantidad)
+);
+GO
+
+-- Cancelación completa de una venta. La venta se conserva; Inicio y Pagos restan su total el día de la cancelación.
+CREATE TABLE dbo.VentasCanceladas
+(
+    id BIGINT IDENTITY(1,1) NOT NULL
+        CONSTRAINT PK_VentasCanceladas PRIMARY KEY,
+
+    VentaId BIGINT NOT NULL
+        CONSTRAINT FK_VentasCanceladas_Venta REFERENCES dbo.Ventas (id),
+
+    Motivo NVARCHAR(250) NULL,
+
+    FechaHora DATETIME NOT NULL,
+
+    RegistradoUtc DATETIME2(3) NOT NULL
+        CONSTRAINT DF_VentasCanceladas_RegistradoUtc DEFAULT (SYSUTCDATETIME()),
+
+    OperadorId BIGINT NOT NULL
+        CONSTRAINT FK_VentasCanceladas_Operador REFERENCES dbo.Operadores (id),
+
+    OperadorUsuario NVARCHAR(50) NOT NULL,
+
+    OperadorNombreHistorico NVARCHAR(120) NOT NULL,
+
+    CONSTRAINT UQ_VentasCanceladas_Venta UNIQUE (VentaId)
+);
+GO
+
+CREATE NONCLUSTERED INDEX IX_VentasCanceladas_FechaHora
+    ON dbo.VentasCanceladas (FechaHora) INCLUDE (VentaId);
+GO
+
+-- Intentos de venta abandonados sin saber si llegaron a registrarse: su referencia ya no puede registrar ninguna venta.
+CREATE TABLE dbo.VentasReferenciasAnuladas
+(
+    id BIGINT IDENTITY(1,1) NOT NULL
+        CONSTRAINT PK_VentasReferenciasAnuladas PRIMARY KEY,
+
+    ReferenciaOperacion NVARCHAR(64) NOT NULL,
+
+    AnuladaUtc DATETIME2(3) NOT NULL
+        CONSTRAINT DF_VentasReferenciasAnuladas_AnuladaUtc DEFAULT (SYSUTCDATETIME()),
+
+    OperadorId BIGINT NOT NULL
+        CONSTRAINT FK_VentasReferenciasAnuladas_Operador REFERENCES dbo.Operadores (id),
+
+    OperadorUsuario NVARCHAR(50) NOT NULL,
+
+    CONSTRAINT UQ_VentasReferenciasAnuladas_Referencia UNIQUE (ReferenciaOperacion),
+
+    CONSTRAINT CK_VentasReferenciasAnuladas_Referencia_NoVacia
+        CHECK (LEN(LTRIM(RTRIM(ReferenciaOperacion))) > 0)
+);
+GO
+
+CREATE OR ALTER VIEW dbo.vw_Ingresos
+AS
+    -- Única fuente de los ingresos de Inicio y Pagos: membresías, visitas, productos y, en negativo, las ventas canceladas
+    -- el día en que se cancelan (no cambia lo ya reportado de días anteriores).
+    SELECT N'MEMBRESIA' AS Origen, p.id AS OrigenId, p.Fecha AS Fecha, p.Monto AS Importe
+    FROM dbo.Pagos AS p
+    UNION ALL
+    SELECT N'VISITA', v.id, v.fecha, v.precio
+    FROM dbo.Visitas AS v
+    UNION ALL
+    SELECT N'PRODUCTO', s.id, s.FechaHora, s.Total
+    FROM dbo.Ventas AS s
+    UNION ALL
+    SELECT N'PRODUCTO_CANCELADO', c.VentaId, c.FechaHora, -s.Total
+    FROM dbo.VentasCanceladas AS c
+    INNER JOIN dbo.Ventas AS s ON s.id = c.VentaId;
+GO
+
+CREATE OR ALTER PROCEDURE dbo.usp_CategoriaProducto_Guardar
+    @TokenSesion VARBINARY(32),
+    @Id BIGINT = NULL,
+    @Nombre NVARCHAR(60),
+    @IdResultado BIGINT = NULL OUTPUT
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    -- Alta (@Id NULL) o cambio de nombre de una categoría de productos. Solo administración.
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    DECLARE @SesionId BIGINT, @OperadorId BIGINT, @Usuario NVARCHAR(50), @Rol NVARCHAR(20), @ClaveHash NVARCHAR(256);
+    DECLARE @Limpio NVARCHAR(60) = LTRIM(RTRIM(REPLACE(REPLACE(REPLACE(ISNULL(@Nombre, N''), NCHAR(13), N' '), NCHAR(10), N' '), NCHAR(9), N' ')));
+    DECLARE @Anterior NVARCHAR(60), @Activa BIT, @Detalle NVARCHAR(500);
+    DECLARE @AhoraUtc DATETIME2(0) = SYSUTCDATETIME();
+    SET @IdResultado = NULL;
+
+    BEGIN TRY
+        BEGIN TRANSACTION;
+
+        EXEC dbo.usp_SesionOperador_ValidarEnTransaccion
+            @TokenSesion = @TokenSesion,
+            @ExigirAdmin = 1,
+            @PermitirCambioClavePendiente = 0,
+            @NumeroErrorSesion = 50097,
+            @MensajeErrorSesion = N'Solo un administrador con sesión vigente puede cambiar el catálogo de productos.',
+            @SesionId = @SesionId OUTPUT,
+            @OperadorId = @OperadorId OUTPUT,
+            @Usuario = @Usuario OUTPUT,
+            @Rol = @Rol OUTPUT,
+            @ClaveHash = @ClaveHash OUTPUT;
+
+        IF LEN(@Limpio) < 2
+            THROW 50150, N'El nombre de la categoría debe tener al menos 2 caracteres.', 1;
+
+        IF @Id IS NOT NULL
+        BEGIN
+            SELECT @Anterior = Nombre, @Activa = Activa
+            FROM dbo.CategoriasProducto WITH (UPDLOCK, HOLDLOCK)
+            WHERE id = @Id;
+
+            IF @Anterior IS NULL
+                THROW 50151, N'La categoría ya no existe.', 1;
+        END;
+
+        IF EXISTS (SELECT 1 FROM dbo.CategoriasProducto WITH (UPDLOCK, HOLDLOCK)
+                   WHERE Activa = 1 AND Nombre = @Limpio AND (@Id IS NULL OR id <> @Id))
+            THROW 50155, N'Ya hay una categoría activa con ese nombre.', 1;
+
+        IF @Id IS NULL
+        BEGIN
+            INSERT INTO dbo.CategoriasProducto (Nombre) VALUES (@Limpio);
+            SET @IdResultado = CAST(SCOPE_IDENTITY() AS BIGINT);
+            SET @Detalle = N'Nombre=' + @Limpio;
+        END
+        ELSE
+        BEGIN
+            SET @IdResultado = @Id;
+            IF @Anterior COLLATE Latin1_General_100_BIN2 = @Limpio
+            BEGIN
+                COMMIT TRANSACTION;
+                RETURN;
+            END;
+
+            UPDATE dbo.CategoriasProducto SET Nombre = @Limpio WHERE id = @Id;
+            SET @Detalle = N'Nombre: ' + @Anterior + N' -> ' + @Limpio;
+        END;
+
+        INSERT INTO dbo.AuditoriaOperaciones
+            (fechaUtc, operadorId, operadorUsuario, operadorRol, categoria, operacion, entidad, entidadId, motivo, detalle, resultado, trimestre)
+        VALUES
+            (@AhoraUtc, @OperadorId, @Usuario, @Rol, N'VENTA', CASE WHEN @Id IS NULL THEN N'CATEGORIA_CREAR' ELSE N'CATEGORIA_EDITAR' END,
+             N'CategoriaProducto', @IdResultado, NULL, LEFT(@Detalle, 500), N'EXITOSO',
+             CAST(YEAR(@AhoraUtc) AS NCHAR(4)) + N'-Q' + CAST(DATEPART(QUARTER, @AhoraUtc) AS NCHAR(1)));
+
+        COMMIT TRANSACTION;
+    END TRY
+    BEGIN CATCH
+        IF @@TRANCOUNT > 0
+            ROLLBACK TRANSACTION;
+        SET @IdResultado = NULL;
+        THROW;
+    END CATCH;
+END
+GO
+
+CREATE OR ALTER PROCEDURE dbo.usp_CategoriaProducto_CambiarEstado
+    @TokenSesion VARBINARY(32),
+    @Id BIGINT,
+    @Activa BIT
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    -- Retira o reactiva una categoría; nunca se borra. No se retira mientras tenga productos activos. Solo administración.
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    DECLARE @SesionId BIGINT, @OperadorId BIGINT, @Usuario NVARCHAR(50), @Rol NVARCHAR(20), @ClaveHash NVARCHAR(256);
+    DECLARE @Nombre NVARCHAR(60), @Actual BIT, @ConProductos INT;
+    DECLARE @AhoraUtc DATETIME2(0) = SYSUTCDATETIME();
+
+    BEGIN TRY
+        BEGIN TRANSACTION;
+
+        EXEC dbo.usp_SesionOperador_ValidarEnTransaccion
+            @TokenSesion = @TokenSesion,
+            @ExigirAdmin = 1,
+            @PermitirCambioClavePendiente = 0,
+            @NumeroErrorSesion = 50097,
+            @MensajeErrorSesion = N'Solo un administrador con sesión vigente puede cambiar el catálogo de productos.',
+            @SesionId = @SesionId OUTPUT,
+            @OperadorId = @OperadorId OUTPUT,
+            @Usuario = @Usuario OUTPUT,
+            @Rol = @Rol OUTPUT,
+            @ClaveHash = @ClaveHash OUTPUT;
+
+        IF @Activa IS NULL
+            THROW 50150, N'Indica si la categoría queda activa o retirada.', 1;
+
+        SELECT @Nombre = Nombre, @Actual = Activa
+        FROM dbo.CategoriasProducto WITH (UPDLOCK, HOLDLOCK)
+        WHERE id = @Id;
+
+        IF @Nombre IS NULL
+            THROW 50151, N'La categoría ya no existe.', 1;
+
+        IF @Actual = @Activa
+        BEGIN
+            COMMIT TRANSACTION;
+            RETURN;
+        END;
+
+        IF @Activa = 0
+        BEGIN
+            SELECT @ConProductos = COUNT(*) FROM dbo.Productos WITH (UPDLOCK, HOLDLOCK) WHERE CategoriaId = @Id AND Activo = 1;
+            IF @ConProductos > 0
+            BEGIN
+                DECLARE @Mensaje NVARCHAR(300) = N'No se puede retirar la categoría: tiene ' + CAST(@ConProductos AS NVARCHAR(10)) +
+                    N' producto(s) activo(s). Retíralos o pásalos a otra categoría antes.';
+                THROW 50154, @Mensaje, 1;
+            END;
+        END
+        ELSE IF EXISTS (SELECT 1 FROM dbo.CategoriasProducto WITH (UPDLOCK, HOLDLOCK) WHERE Activa = 1 AND Nombre = @Nombre AND id <> @Id)
+            THROW 50155, N'Ya hay una categoría activa con ese nombre.', 1;
+
+        UPDATE dbo.CategoriasProducto SET Activa = @Activa WHERE id = @Id;
+
+        INSERT INTO dbo.AuditoriaOperaciones
+            (fechaUtc, operadorId, operadorUsuario, operadorRol, categoria, operacion, entidad, entidadId, motivo, detalle, resultado, trimestre)
+        VALUES
+            (@AhoraUtc, @OperadorId, @Usuario, @Rol, N'VENTA', CASE WHEN @Activa = 1 THEN N'CATEGORIA_REACTIVAR' ELSE N'CATEGORIA_RETIRAR' END,
+             N'CategoriaProducto', @Id, NULL, LEFT(N'Nombre=' + @Nombre, 500), N'EXITOSO',
+             CAST(YEAR(@AhoraUtc) AS NCHAR(4)) + N'-Q' + CAST(DATEPART(QUARTER, @AhoraUtc) AS NCHAR(1)));
+
+        COMMIT TRANSACTION;
+    END TRY
+    BEGIN CATCH
+        IF @@TRANCOUNT > 0
+            ROLLBACK TRANSACTION;
+        THROW;
+    END CATCH;
+END
+GO
+
+CREATE OR ALTER PROCEDURE dbo.usp_Producto_Guardar
+    @TokenSesion VARBINARY(32),
+    @Id BIGINT = NULL,
+    @CategoriaId BIGINT,
+    @Nombre NVARCHAR(100),
+    @Precio DECIMAL(10,2),
+    @IdResultado BIGINT = NULL OUTPUT
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    -- Alta (@Id NULL) o edición de un producto: nombre, categoría y precio. Solo administración.
+    -- Las ventas ya registradas conservan el nombre, la categoría y el precio que tenían.
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    DECLARE @SesionId BIGINT, @OperadorId BIGINT, @Usuario NVARCHAR(50), @Rol NVARCHAR(20), @ClaveHash NVARCHAR(256);
+    DECLARE @Limpio NVARCHAR(100) = LTRIM(RTRIM(REPLACE(REPLACE(REPLACE(ISNULL(@Nombre, N''), NCHAR(13), N' '), NCHAR(10), N' '), NCHAR(9), N' ')));
+    DECLARE @Categoria NVARCHAR(60), @CategoriaActiva BIT;
+    DECLARE @NombreAnt NVARCHAR(100), @CategoriaAnt BIGINT, @PrecioAnt DECIMAL(10,2), @Activo BIT, @CategoriaAntNombre NVARCHAR(60);
+    DECLARE @Detalle NVARCHAR(500);
+    DECLARE @AhoraUtc DATETIME2(0) = SYSUTCDATETIME();
+    SET @IdResultado = NULL;
+
+    BEGIN TRY
+        BEGIN TRANSACTION;
+
+        EXEC dbo.usp_SesionOperador_ValidarEnTransaccion
+            @TokenSesion = @TokenSesion,
+            @ExigirAdmin = 1,
+            @PermitirCambioClavePendiente = 0,
+            @NumeroErrorSesion = 50097,
+            @MensajeErrorSesion = N'Solo un administrador con sesión vigente puede cambiar el catálogo de productos.',
+            @SesionId = @SesionId OUTPUT,
+            @OperadorId = @OperadorId OUTPUT,
+            @Usuario = @Usuario OUTPUT,
+            @Rol = @Rol OUTPUT,
+            @ClaveHash = @ClaveHash OUTPUT;
+
+        IF LEN(@Limpio) < 2
+            THROW 50150, N'El nombre del producto debe tener al menos 2 caracteres.', 1;
+
+        IF @Precio IS NULL OR @Precio < 0
+            THROW 50150, N'El precio del producto no puede ser negativo.', 1;
+
+        -- Orden de bloqueo: categoría y después producto, el mismo que al retirar una categoría.
+        SELECT @Categoria = Nombre, @CategoriaActiva = Activa
+        FROM dbo.CategoriasProducto WITH (UPDLOCK, HOLDLOCK)
+        WHERE id = @CategoriaId;
+
+        IF @Categoria IS NULL
+            THROW 50151, N'La categoría ya no existe.', 1;
+
+        IF @Id IS NOT NULL
+        BEGIN
+            SELECT @NombreAnt = p.Nombre, @CategoriaAnt = p.CategoriaId, @PrecioAnt = p.Precio, @Activo = p.Activo, @CategoriaAntNombre = c.Nombre
+            FROM dbo.Productos AS p WITH (UPDLOCK, HOLDLOCK)
+            INNER JOIN dbo.CategoriasProducto AS c ON c.id = p.CategoriaId
+            WHERE p.id = @Id;
+
+            IF @NombreAnt IS NULL
+                THROW 50151, N'El producto ya no existe.', 1;
+        END;
+
+        IF @CategoriaActiva = 0 AND (@Id IS NULL OR @Activo = 1)
+            THROW 50150, N'La categoría está retirada: elige una categoría activa.', 1;
+
+        IF (@Id IS NULL OR @Activo = 1)
+            AND EXISTS (SELECT 1 FROM dbo.Productos WITH (UPDLOCK, HOLDLOCK) WHERE Activo = 1 AND Nombre = @Limpio AND (@Id IS NULL OR id <> @Id))
+            THROW 50155, N'Ya hay un producto activo con ese nombre.', 1;
+
+        IF @Id IS NULL
+        BEGIN
+            INSERT INTO dbo.Productos (CategoriaId, Nombre, Precio) VALUES (@CategoriaId, @Limpio, @Precio);
+            SET @IdResultado = CAST(SCOPE_IDENTITY() AS BIGINT);
+            SET @Detalle = N'Nombre=' + @Limpio + N'; Categoria=' + @Categoria + N'; Precio=' + CONVERT(NVARCHAR(20), @Precio);
+        END
+        ELSE
+        BEGIN
+            SET @IdResultado = @Id;
+            IF @NombreAnt COLLATE Latin1_General_100_BIN2 = @Limpio AND @CategoriaAnt = @CategoriaId AND @PrecioAnt = @Precio
+            BEGIN
+                COMMIT TRANSACTION;
+                RETURN;
+            END;
+
+            UPDATE dbo.Productos
+            SET Nombre = @Limpio, CategoriaId = @CategoriaId, Precio = @Precio, ActualizadoUtc = @AhoraUtc
+            WHERE id = @Id;
+
+            SET @Detalle = N'Producto=' + @Limpio
+                + CASE WHEN @PrecioAnt <> @Precio THEN N'; Precio: ' + CONVERT(NVARCHAR(20), @PrecioAnt) + N' -> ' + CONVERT(NVARCHAR(20), @Precio) ELSE N'' END
+                + CASE WHEN @NombreAnt COLLATE Latin1_General_100_BIN2 <> @Limpio THEN N'; Nombre: ' + @NombreAnt + N' -> ' + @Limpio ELSE N'' END
+                + CASE WHEN @CategoriaAnt <> @CategoriaId THEN N'; Categoria: ' + @CategoriaAntNombre + N' -> ' + @Categoria ELSE N'' END;
+        END;
+
+        INSERT INTO dbo.AuditoriaOperaciones
+            (fechaUtc, operadorId, operadorUsuario, operadorRol, categoria, operacion, entidad, entidadId, motivo, detalle, resultado, trimestre)
+        VALUES
+            (@AhoraUtc, @OperadorId, @Usuario, @Rol, N'VENTA', CASE WHEN @Id IS NULL THEN N'PRODUCTO_CREAR' ELSE N'PRODUCTO_EDITAR' END,
+             N'Producto', @IdResultado, NULL, LEFT(@Detalle, 500), N'EXITOSO',
+             CAST(YEAR(@AhoraUtc) AS NCHAR(4)) + N'-Q' + CAST(DATEPART(QUARTER, @AhoraUtc) AS NCHAR(1)));
+
+        COMMIT TRANSACTION;
+    END TRY
+    BEGIN CATCH
+        IF @@TRANCOUNT > 0
+            ROLLBACK TRANSACTION;
+        SET @IdResultado = NULL;
+        THROW;
+    END CATCH;
+END
+GO
+
+CREATE OR ALTER PROCEDURE dbo.usp_Producto_CambiarEstado
+    @TokenSesion VARBINARY(32),
+    @Id BIGINT,
+    @Activo BIT
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    -- Retira o reactiva un producto; nunca se borra y sigue visible en las ventas anteriores. Solo administración.
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    DECLARE @SesionId BIGINT, @OperadorId BIGINT, @Usuario NVARCHAR(50), @Rol NVARCHAR(20), @ClaveHash NVARCHAR(256);
+    DECLARE @CategoriaId BIGINT, @CategoriaActiva BIT, @Nombre NVARCHAR(100), @Actual BIT;
+    DECLARE @AhoraUtc DATETIME2(0) = SYSUTCDATETIME();
+
+    BEGIN TRY
+        BEGIN TRANSACTION;
+
+        EXEC dbo.usp_SesionOperador_ValidarEnTransaccion
+            @TokenSesion = @TokenSesion,
+            @ExigirAdmin = 1,
+            @PermitirCambioClavePendiente = 0,
+            @NumeroErrorSesion = 50097,
+            @MensajeErrorSesion = N'Solo un administrador con sesión vigente puede cambiar el catálogo de productos.',
+            @SesionId = @SesionId OUTPUT,
+            @OperadorId = @OperadorId OUTPUT,
+            @Usuario = @Usuario OUTPUT,
+            @Rol = @Rol OUTPUT,
+            @ClaveHash = @ClaveHash OUTPUT;
+
+        IF @Activo IS NULL
+            THROW 50150, N'Indica si el producto queda activo o retirado.', 1;
+
+        -- Orden de bloqueo: categoría y después producto.
+        SELECT @CategoriaId = CategoriaId FROM dbo.Productos WHERE id = @Id;
+        SELECT @CategoriaActiva = Activa FROM dbo.CategoriasProducto WITH (UPDLOCK, HOLDLOCK) WHERE id = @CategoriaId;
+
+        SELECT @Nombre = Nombre, @Actual = Activo, @CategoriaId = CategoriaId
+        FROM dbo.Productos WITH (UPDLOCK, HOLDLOCK)
+        WHERE id = @Id;
+
+        IF @Nombre IS NULL
+            THROW 50151, N'El producto ya no existe.', 1;
+
+        IF @Actual = @Activo
+        BEGIN
+            COMMIT TRANSACTION;
+            RETURN;
+        END;
+
+        IF @Activo = 1
+        BEGIN
+            IF ISNULL(@CategoriaActiva, 0) = 0 OR NOT EXISTS (SELECT 1 FROM dbo.CategoriasProducto WHERE id = @CategoriaId AND Activa = 1)
+                THROW 50150, N'Su categoría está retirada: reactívala o pasa el producto a otra categoría antes.', 1;
+
+            IF EXISTS (SELECT 1 FROM dbo.Productos WITH (UPDLOCK, HOLDLOCK) WHERE Activo = 1 AND Nombre = @Nombre AND id <> @Id)
+                THROW 50155, N'Ya hay un producto activo con ese nombre.', 1;
+        END;
+
+        UPDATE dbo.Productos SET Activo = @Activo, ActualizadoUtc = @AhoraUtc WHERE id = @Id;
+
+        INSERT INTO dbo.AuditoriaOperaciones
+            (fechaUtc, operadorId, operadorUsuario, operadorRol, categoria, operacion, entidad, entidadId, motivo, detalle, resultado, trimestre)
+        VALUES
+            (@AhoraUtc, @OperadorId, @Usuario, @Rol, N'VENTA', CASE WHEN @Activo = 1 THEN N'PRODUCTO_REACTIVAR' ELSE N'PRODUCTO_RETIRAR' END,
+             N'Producto', @Id, NULL, LEFT(N'Nombre=' + @Nombre, 500), N'EXITOSO',
+             CAST(YEAR(@AhoraUtc) AS NCHAR(4)) + N'-Q' + CAST(DATEPART(QUARTER, @AhoraUtc) AS NCHAR(1)));
+
+        COMMIT TRANSACTION;
+    END TRY
+    BEGIN CATCH
+        IF @@TRANCOUNT > 0
+            ROLLBACK TRANSACTION;
+        THROW;
+    END CATCH;
+END
+GO
+
+CREATE OR ALTER PROCEDURE dbo.usp_Venta_Registrar
+    @TokenSesion VARBINARY(32),
+    @ReferenciaOperacion NVARCHAR(64),
+    @MedioPago NVARCHAR(40),
+    @Renglones XML,
+    @TotalEsperado DECIMAL(10,2),
+    @VentaId BIGINT = NULL OUTPUT,
+    @Estado NVARCHAR(30) = NULL OUTPUT
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    -- Registra una venta de productos: cabecera, renglones y auditoría en una sola transacción. Recepción y administración.
+    -- @Renglones: <r n="1" p="ProductoId" c="Cantidad" precio="Precio que vio el operador"/> por producto.
+    -- El total lo calcula el servidor con los precios vigentes. Si un precio cambió o un producto ya no se vende desde que se
+    -- mostró, se rechaza (50152) sin cobrar nada. La hora la pone el servidor.
+    -- Reintentar con la misma referencia devuelve la venta original (YA_REGISTRADA); con otro contenido se rechaza (50153).
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    SET @VentaId = NULL;
+    SET @Estado = NULL;
+
+    DECLARE @Ref NVARCHAR(64) = LTRIM(RTRIM(@ReferenciaOperacion));
+    DECLARE @Medio NVARCHAR(40) = LTRIM(RTRIM(@MedioPago));
+    DECLARE @SesionId BIGINT, @OperadorId BIGINT, @Usuario NVARCHAR(50), @Rol NVARCHAR(20), @ClaveHash NVARCHAR(256);
+    DECLARE @Existente BIGINT, @ExistenteOperador BIGINT, @ExistenteMedio NVARCHAR(40);
+    DECLARE @Total DECIMAL(18,2), @NombreOperador NVARCHAR(120), @Zona NVARCHAR(128), @Folio NVARCHAR(32);
+    DECLARE @AhoraUtc DATETIME2(3), @AhoraLocal DATETIME;
+    DECLARE @Pedido TABLE (Renglon INT NOT NULL PRIMARY KEY, ProductoId BIGINT NULL, Cantidad INT NULL, PrecioVisto DECIMAL(10,2) NULL);
+    DECLARE @Vigente TABLE (ProductoId BIGINT NOT NULL PRIMARY KEY, Nombre NVARCHAR(100) NOT NULL, Categoria NVARCHAR(60) NOT NULL,
+                            Precio DECIMAL(10,2) NOT NULL, Disponible BIT NOT NULL);
+    DECLARE @Insertada TABLE (id BIGINT NOT NULL);
+
+    IF @Ref IS NULL OR LEN(@Ref) = 0
+        THROW 50150, N'La referencia de operación es obligatoria.', 1;
+
+    IF @Medio IS NULL OR LEN(@Medio) = 0
+        THROW 50150, N'Elige el medio de pago.', 1;
+
+    INSERT INTO @Pedido (Renglon, ProductoId, Cantidad, PrecioVisto)
+    SELECT r.value('@n', 'INT'), r.value('@p', 'BIGINT'), r.value('@c', 'INT'), r.value('@precio', 'DECIMAL(10,2)')
+    FROM @Renglones.nodes('/r') AS x(r);
+
+    IF (SELECT COUNT(*) FROM @Pedido) NOT BETWEEN 1 AND 50
+        THROW 50150, N'La venta debe tener entre 1 y 50 productos distintos.', 1;
+
+    IF EXISTS (SELECT 1 FROM @Pedido WHERE ProductoId IS NULL OR ProductoId <= 0 OR Cantidad IS NULL OR Cantidad NOT BETWEEN 1 AND 999)
+        THROW 50150, N'Cada producto de la venta debe tener una cantidad de 1 a 999.', 1;
+
+    IF (SELECT COUNT(DISTINCT ProductoId) FROM @Pedido) <> (SELECT COUNT(*) FROM @Pedido)
+        THROW 50150, N'Un producto aparece dos veces en la venta: junta sus cantidades en un solo renglón.', 1;
+
+    BEGIN TRY
+        BEGIN TRANSACTION;
+
+        -- Primero la sesión (Operadores -> SesionesOperador), antes de leer o bloquear nada de la venta.
+        EXEC dbo.usp_SesionOperador_ValidarEnTransaccion
+            @TokenSesion = @TokenSesion,
+            @ExigirAdmin = 0,
+            @PermitirCambioClavePendiente = 0,
+            @NumeroErrorSesion = 50097,
+            @MensajeErrorSesion = N'La sesión del operador ya no es válida en el servidor (cerrada, caducada o cuenta inactiva).',
+            @SesionId = @SesionId OUTPUT,
+            @OperadorId = @OperadorId OUTPUT,
+            @Usuario = @Usuario OUTPUT,
+            @Rol = @Rol OUTPUT,
+            @ClaveHash = @ClaveHash OUTPUT;
+
+        IF @Rol IS NULL OR @Rol NOT IN (N'admin', N'recepcion')
+            THROW 50157, N'El rol del operador no permite vender productos.', 1;
+
+        -- Reintento de la misma venta: se devuelve la original sin cobrar otra vez.
+        -- FORCESEEK: siempre el bloqueo del índice de la referencia, el mismo que toma dbo.usp_Venta_AnularReferencia. Si el
+        -- plan recorriera la tabla, los bloqueos podrían no coincidir.
+        SELECT @Existente = id, @ExistenteOperador = OperadorId, @ExistenteMedio = MedioPago
+        FROM dbo.Ventas WITH (FORCESEEK (UX_Ventas_ReferenciaOperacion (ReferenciaOperacion)), UPDLOCK, HOLDLOCK)
+        WHERE ReferenciaOperacion = @Ref;
+
+        IF @Existente IS NOT NULL
+        BEGIN
+            IF @ExistenteOperador <> @OperadorId
+                OR @ExistenteMedio COLLATE Latin1_General_100_BIN2 <> @Medio
+                OR EXISTS (SELECT ProductoId, Cantidad FROM @Pedido
+                           EXCEPT SELECT ProductoId, Cantidad FROM dbo.VentasDetalle WHERE VentaId = @Existente)
+                OR EXISTS (SELECT ProductoId, Cantidad FROM dbo.VentasDetalle WHERE VentaId = @Existente
+                           EXCEPT SELECT ProductoId, Cantidad FROM @Pedido)
+                THROW 50153, N'La referencia de operación ya se usó en otra venta con distinto contenido. No se cobró nada.', 1;
+
+            SET @VentaId = @Existente;
+            SET @Estado = N'YA_REGISTRADA';
+            COMMIT TRANSACTION;
+            RETURN;
+        END;
+
+        -- El operador abandonó este intento sin saber su resultado: ya no puede registrarse.
+        IF EXISTS (SELECT 1 FROM dbo.VentasReferenciasAnuladas WITH (UPDLOCK, HOLDLOCK) WHERE ReferenciaOperacion = @Ref)
+            THROW 50156, N'Este intento de venta se anuló y ya no puede registrarse. Revisa la venta y vuelve a cobrar.', 1;
+
+        -- Precios y disponibilidad vigentes. El bloqueo hace esperar a quien edite estos productos hasta el COMMIT.
+        INSERT INTO @Vigente (ProductoId, Nombre, Categoria, Precio, Disponible)
+        SELECT p.id, p.Nombre, c.Nombre, p.Precio, CASE WHEN p.Activo = 1 AND c.Activa = 1 THEN 1 ELSE 0 END
+        FROM dbo.Productos AS p WITH (UPDLOCK, HOLDLOCK)
+        INNER JOIN dbo.CategoriasProducto AS c ON c.id = p.CategoriaId
+        WHERE p.id IN (SELECT ProductoId FROM @Pedido);
+
+        SELECT @Total = SUM(CAST(v.Precio AS DECIMAL(18,2)) * pe.Cantidad)
+        FROM @Pedido AS pe
+        INNER JOIN @Vigente AS v ON v.ProductoId = pe.ProductoId;
+
+        IF EXISTS (SELECT 1 FROM @Pedido AS pe LEFT JOIN @Vigente AS v ON v.ProductoId = pe.ProductoId
+                   WHERE v.ProductoId IS NULL OR v.Disponible = 0 OR pe.PrecioVisto IS NULL OR pe.PrecioVisto <> v.Precio)
+            OR @TotalEsperado IS NULL OR @Total IS NULL OR @TotalEsperado <> @Total
+            THROW 50152, N'El catálogo cambió desde que se mostró la venta: un precio es distinto o un producto ya no está a la venta. Revisa el total y confirma de nuevo. No se cobró nada.', 1;
+
+        IF @Total > 99999999.99
+            THROW 50150, N'El total de la venta es demasiado alto.', 1;
+
+        SELECT @NombreOperador = nombreCompleto FROM dbo.Operadores WHERE id = @OperadorId;
+
+        -- Hora local del gimnasio: con la zona configurada en el servidor (ZonaHorariaGimnasio) o, sin ella, la del servidor SQL.
+        SET @AhoraUtc = SYSUTCDATETIME();
+        SELECT @Zona = Valor FROM dbo.ConfiguracionGimnasio WHERE Clave = N'ZonaHorariaGimnasio';
+        IF @Zona IS NOT NULL AND EXISTS (SELECT 1 FROM sys.time_zone_info WHERE name = @Zona)
+            SET @AhoraLocal = CONVERT(DATETIME, CONVERT(DATETIME2(3), (CAST(@AhoraUtc AS DATETIMEOFFSET(3)) AT TIME ZONE @Zona)));
+        ELSE
+            SET @AhoraLocal = CONVERT(DATETIME, SYSDATETIME());
+
+        INSERT INTO dbo.Ventas
+            (FechaHora, RegistradoUtc, Total, MedioPago, OperadorId, OperadorUsuario, OperadorNombreHistorico, ReferenciaOperacion)
+        OUTPUT INSERTED.id INTO @Insertada (id)
+        VALUES
+            (@AhoraLocal, @AhoraUtc, @Total, @Medio, @OperadorId, @Usuario, ISNULL(NULLIF(LTRIM(RTRIM(@NombreOperador)), N''), @Usuario), @Ref);
+
+        SELECT @VentaId = id FROM @Insertada;
+
+        INSERT INTO dbo.VentasDetalle (VentaId, Renglon, ProductoId, NombreHistorico, CategoriaHistorica, PrecioUnitario, Cantidad, Importe)
+        SELECT @VentaId, ROW_NUMBER() OVER (ORDER BY pe.Renglon), pe.ProductoId, v.Nombre, v.Categoria, v.Precio, pe.Cantidad, v.Precio * pe.Cantidad
+        FROM @Pedido AS pe
+        INNER JOIN @Vigente AS v ON v.ProductoId = pe.ProductoId;
+
+        SELECT @Folio = Folio FROM dbo.Ventas WHERE id = @VentaId;
+
+        INSERT INTO dbo.AuditoriaOperaciones
+            (fechaUtc, operadorId, operadorUsuario, operadorRol, categoria, operacion, entidad, entidadId, motivo, detalle, resultado, trimestre)
+        VALUES
+            (CAST(@AhoraUtc AS DATETIME2(0)), @OperadorId, @Usuario, @Rol, N'VENTA', N'VENTA_REGISTRAR', N'Venta', @VentaId, NULL,
+             LEFT(N'Folio=' + @Folio + N'; Total=' + CONVERT(NVARCHAR(20), CAST(@Total AS DECIMAL(10,2))) + N' MXN; Medio=' + @Medio +
+                  N'; Productos=' + CAST((SELECT COUNT(*) FROM @Pedido) AS NVARCHAR(10)) + N'; Ref=' + @Ref, 500),
+             N'EXITOSO',
+             CAST(YEAR(@AhoraUtc) AS NCHAR(4)) + N'-Q' + CAST(DATEPART(QUARTER, @AhoraUtc) AS NCHAR(1)));
+
+        SET @Estado = N'REGISTRADA';
+        COMMIT TRANSACTION;
+    END TRY
+    BEGIN CATCH
+        IF @@TRANCOUNT > 0
+            ROLLBACK TRANSACTION;
+        SET @VentaId = NULL;
+        SET @Estado = NULL;
+        THROW;
+    END CATCH;
+END
+GO
+
+CREATE OR ALTER PROCEDURE dbo.usp_Venta_AnularReferencia
+    @TokenSesion VARBINARY(32),
+    @ReferenciaOperacion NVARCHAR(64),
+    @VentaId BIGINT = NULL OUTPUT,
+    @Estado NVARCHAR(30) = NULL OUTPUT
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    -- Anula un intento de venta cuyo resultado se desconoce, antes de abandonarlo. Recepción y administración.
+    -- Con el mismo bloqueo por referencia que dbo.usp_Venta_Registrar: o la venta ya está registrada (YA_REGISTRADA, con su
+    -- @VentaId, y no se anula nada) o la referencia queda anulada y un intento que siga en curso se rechazará (50156).
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    SET @VentaId = NULL;
+    SET @Estado = NULL;
+
+    DECLARE @Ref NVARCHAR(64) = LTRIM(RTRIM(@ReferenciaOperacion));
+    DECLARE @SesionId BIGINT, @OperadorId BIGINT, @Usuario NVARCHAR(50), @Rol NVARCHAR(20), @ClaveHash NVARCHAR(256);
+    DECLARE @AnulacionId BIGINT, @AhoraUtc DATETIME2(3);
+
+    IF @Ref IS NULL OR LEN(@Ref) = 0
+        THROW 50150, N'La referencia de operación es obligatoria.', 1;
+
+    BEGIN TRY
+        BEGIN TRANSACTION;
+
+        EXEC dbo.usp_SesionOperador_ValidarEnTransaccion
+            @TokenSesion = @TokenSesion,
+            @ExigirAdmin = 0,
+            @PermitirCambioClavePendiente = 0,
+            @NumeroErrorSesion = 50097,
+            @MensajeErrorSesion = N'La sesión del operador ya no es válida en el servidor (cerrada, caducada o cuenta inactiva).',
+            @SesionId = @SesionId OUTPUT,
+            @OperadorId = @OperadorId OUTPUT,
+            @Usuario = @Usuario OUTPUT,
+            @Rol = @Rol OUTPUT,
+            @ClaveHash = @ClaveHash OUTPUT;
+
+        IF @Rol IS NULL OR @Rol NOT IN (N'admin', N'recepcion')
+            THROW 50157, N'El rol del operador no permite vender productos.', 1;
+
+        SELECT @VentaId = id
+        FROM dbo.Ventas WITH (FORCESEEK (UX_Ventas_ReferenciaOperacion (ReferenciaOperacion)), UPDLOCK, HOLDLOCK)
+        WHERE ReferenciaOperacion = @Ref;
+
+        IF @VentaId IS NOT NULL
+        BEGIN
+            SET @Estado = N'YA_REGISTRADA';
+            COMMIT TRANSACTION;
+            RETURN;
+        END;
+
+        IF EXISTS (SELECT 1 FROM dbo.VentasReferenciasAnuladas WITH (UPDLOCK, HOLDLOCK) WHERE ReferenciaOperacion = @Ref)
+        BEGIN
+            SET @Estado = N'YA_ANULADA';
+            COMMIT TRANSACTION;
+            RETURN;
+        END;
+
+        SET @AhoraUtc = SYSUTCDATETIME();
+        INSERT INTO dbo.VentasReferenciasAnuladas (ReferenciaOperacion, AnuladaUtc, OperadorId, OperadorUsuario)
+        VALUES (@Ref, @AhoraUtc, @OperadorId, @Usuario);
+        SET @AnulacionId = CAST(SCOPE_IDENTITY() AS BIGINT);
+
+        INSERT INTO dbo.AuditoriaOperaciones
+            (fechaUtc, operadorId, operadorUsuario, operadorRol, categoria, operacion, entidad, entidadId, motivo, detalle, resultado, trimestre)
+        VALUES
+            (CAST(@AhoraUtc AS DATETIME2(0)), @OperadorId, @Usuario, @Rol, N'VENTA', N'VENTA_ANULAR_REFERENCIA', N'ReferenciaVenta', @AnulacionId, NULL,
+             LEFT(N'Ref=' + @Ref, 500), N'EXITOSO',
+             CAST(YEAR(@AhoraUtc) AS NCHAR(4)) + N'-Q' + CAST(DATEPART(QUARTER, @AhoraUtc) AS NCHAR(1)));
+
+        SET @Estado = N'ANULADA';
+        COMMIT TRANSACTION;
+    END TRY
+    BEGIN CATCH
+        IF @@TRANCOUNT > 0
+            ROLLBACK TRANSACTION;
+        SET @VentaId = NULL;
+        SET @Estado = NULL;
+        THROW;
+    END CATCH;
+END
+GO
+
+CREATE OR ALTER PROCEDURE dbo.usp_Venta_Cancelar
+    @TokenSesion VARBINARY(32),
+    @VentaId BIGINT,
+    @Motivo NVARCHAR(250) = NULL,
+    @Estado NVARCHAR(30) = NULL OUTPUT
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    -- Cancela una venta completa. La venta se conserva; el motivo es opcional. Solo administración.
+    -- Cancelar dos veces la misma venta no hace nada más (YA_CANCELADA).
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    SET @Estado = NULL;
+
+    DECLARE @SesionId BIGINT, @OperadorId BIGINT, @Usuario NVARCHAR(50), @Rol NVARCHAR(20), @ClaveHash NVARCHAR(256);
+    DECLARE @Folio NVARCHAR(32), @Total DECIMAL(10,2), @NombreOperador NVARCHAR(120), @Zona NVARCHAR(128);
+    DECLARE @AhoraUtc DATETIME2(3), @AhoraLocal DATETIME;
+    DECLARE @MotivoLimpio NVARCHAR(250) = NULLIF(LTRIM(RTRIM(REPLACE(REPLACE(REPLACE(ISNULL(@Motivo, N''), NCHAR(13), N' '), NCHAR(10), N' '), NCHAR(9), N' '))), N'');
+
+    BEGIN TRY
+        BEGIN TRANSACTION;
+
+        EXEC dbo.usp_SesionOperador_ValidarEnTransaccion
+            @TokenSesion = @TokenSesion,
+            @ExigirAdmin = 1,
+            @PermitirCambioClavePendiente = 0,
+            @NumeroErrorSesion = 50097,
+            @MensajeErrorSesion = N'Solo un administrador con sesión vigente puede cancelar ventas.',
+            @SesionId = @SesionId OUTPUT,
+            @OperadorId = @OperadorId OUTPUT,
+            @Usuario = @Usuario OUTPUT,
+            @Rol = @Rol OUTPUT,
+            @ClaveHash = @ClaveHash OUTPUT;
+
+        SELECT @Folio = Folio, @Total = Total
+        FROM dbo.Ventas WITH (UPDLOCK, HOLDLOCK)
+        WHERE id = @VentaId;
+
+        IF @Folio IS NULL
+            THROW 50151, N'La venta no existe.', 1;
+
+        IF EXISTS (SELECT 1 FROM dbo.VentasCanceladas WITH (UPDLOCK, HOLDLOCK) WHERE VentaId = @VentaId)
+        BEGIN
+            SET @Estado = N'YA_CANCELADA';
+            COMMIT TRANSACTION;
+            RETURN;
+        END;
+
+        SELECT @NombreOperador = nombreCompleto FROM dbo.Operadores WHERE id = @OperadorId;
+
+        SET @AhoraUtc = SYSUTCDATETIME();
+        SELECT @Zona = Valor FROM dbo.ConfiguracionGimnasio WHERE Clave = N'ZonaHorariaGimnasio';
+        IF @Zona IS NOT NULL AND EXISTS (SELECT 1 FROM sys.time_zone_info WHERE name = @Zona)
+            SET @AhoraLocal = CONVERT(DATETIME, CONVERT(DATETIME2(3), (CAST(@AhoraUtc AS DATETIMEOFFSET(3)) AT TIME ZONE @Zona)));
+        ELSE
+            SET @AhoraLocal = CONVERT(DATETIME, SYSDATETIME());
+
+        INSERT INTO dbo.VentasCanceladas (VentaId, Motivo, FechaHora, RegistradoUtc, OperadorId, OperadorUsuario, OperadorNombreHistorico)
+        VALUES (@VentaId, @MotivoLimpio, @AhoraLocal, @AhoraUtc, @OperadorId, @Usuario, ISNULL(NULLIF(LTRIM(RTRIM(@NombreOperador)), N''), @Usuario));
+
+        INSERT INTO dbo.AuditoriaOperaciones
+            (fechaUtc, operadorId, operadorUsuario, operadorRol, categoria, operacion, entidad, entidadId, motivo, detalle, resultado, trimestre)
+        VALUES
+            (CAST(@AhoraUtc AS DATETIME2(0)), @OperadorId, @Usuario, @Rol, N'VENTA', N'VENTA_CANCELAR', N'Venta', @VentaId, @MotivoLimpio,
+             LEFT(N'Folio=' + @Folio + N'; Total=' + CONVERT(NVARCHAR(20), @Total) + N' MXN', 500), N'EXITOSO',
+             CAST(YEAR(@AhoraUtc) AS NCHAR(4)) + N'-Q' + CAST(DATEPART(QUARTER, @AhoraUtc) AS NCHAR(1)));
+
+        SET @Estado = N'CANCELADA';
+        COMMIT TRANSACTION;
+    END TRY
+    BEGIN CATCH
+        IF @@TRANCOUNT > 0
+            ROLLBACK TRANSACTION;
+        SET @Estado = NULL;
+        THROW;
+    END CATCH;
+END
+GO
+
+
+/*==========================================================
+  TRIGGER DE BASE: versiones sin sesión de los procedimientos de referencias de cobro (migración 010)
+  - Va al final: rechaza que un script anterior los reemplace.
+==========================================================*/
+
+CREATE OR ALTER TRIGGER TR_GymReferenciasCobro_ExigirSesion
+ON DATABASE
+FOR CREATE_PROCEDURE, ALTER_PROCEDURE
+AS
+BEGIN
+    -- La versión de estos procedimientos se reconoce por su firma: todas las que exigen la sesión tienen @TokenSesion y las
+    -- anteriores a la 010 reciben el operador como parámetro. Se comprueba el resultado, venga del script que venga.
+    SET NOCOUNT ON;
+
+    IF EXISTS (
+        SELECT 1
+        FROM (VALUES (OBJECT_ID(N'dbo.usp_ReferenciaCobro_Emitir', N'P')), (OBJECT_ID(N'dbo.usp_ReferenciaCobro_Anular', N'P'))) AS v(id)
+        WHERE v.id IS NOT NULL
+          AND (NOT EXISTS (SELECT 1 FROM sys.parameters AS p WHERE p.object_id = v.id AND p.name = N'@TokenSesion')
+               OR EXISTS (SELECT 1 FROM sys.parameters AS p WHERE p.object_id = v.id AND p.name IN (N'@OperadorId', N'@OperadorUsuario')))
+    )
+    BEGIN
+        THROW 50110, N'Esta base ya tiene la migración 010: no se admite una versión de usp_ReferenciaCobro_Emitir o usp_ReferenciaCobro_Anular que no exija la sesión del operador. El paquete o el script es anterior a la base; usa uno igual o más reciente.', 1;
+    END;
 END
 GO

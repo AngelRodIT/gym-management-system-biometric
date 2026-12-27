@@ -15,7 +15,7 @@ using System.Windows.Threading;
 namespace Sistema_Gimnasio
 {
     /// <summary>
-    /// Pantalla de recepción táctil: barra superior, tarjeta de última lectura, "Por cobrar" y "Entradas de hoy".
+    /// Pantalla de recepción: búsqueda, lector y reloj, última lectura, "Por cobrar" y "Entradas de hoy".
     /// Solo presentación y navegación: la decisión de acceso, el registro de entrada y el cobro siguen en
     /// ServicioAsistencia y PagoButWindow (sin lógica nueva de admisión).
     /// </summary>
@@ -46,15 +46,8 @@ namespace Sistema_Gimnasio
         private List<SocioBusqueda> _catalogoSocios;
         private bool _cargandoCatalogo;
 
-        // Vigilancia del lector: ticks seguidos en modo verificación sin captura activa, espera (con retroceso) entre reintentos
-        // y marca del alta de socio en curso (el lector es entonces del enrolamiento y no se toca).
-        private int _ticsLectorSinCaptura;
-        private int _esperaReintentoLector = 2;
-        private int _ticsHastaReintentoLector;
-        private bool _altaSocioAbierto;
-        // Un hueco breve entre capturas es normal; a partir de este número de ticks se considera que el lector no está capturando.
-        private const int TicsLectorSinCapturaTolerados = 2;
-        private const int EsperaMaximaReintentoLector = 30;
+        // Recupera el lector si deja de leer. Mientras lo tenga un alta o la huella de un socio (FingerprintManager.Reservado) no lo toca.
+        private readonly VigilanteLector _vigilante;
 
         private sealed class RechazoSesion
         {
@@ -73,7 +66,6 @@ namespace Sistema_Gimnasio
         {
             public long Id { get; set; }
             public string Nombre { get; set; }
-            public string Iniciales { get; set; }
             public string Subtitulo { get; set; }
             public string Clave { get; set; }
             public bool Urgente { get; set; }
@@ -110,22 +102,104 @@ namespace Sistema_Gimnasio
             return DateTime.UtcNow.ToLocalTime();
         }
 
-        /// <summary>Modo "Bloquear · modo acceso": pantalla completa; salir exige la sesión de operador (ver MainWindow).</summary>
-        public SistemaAcceso(bool modoBloqueo)
+        /// <summary>Abre la vista ya bloqueada (pruebas); en la aplicación se bloquea con el botón «Bloquear pantalla».</summary>
+        public SistemaAcceso(bool bloqueada)
             : this()
         {
-            _modoBloqueo = modoBloqueo;
-            if (modoBloqueo)
+            if (bloqueada) ActivarPantallaBloqueada();
+        }
+
+        /// <summary>
+        /// Pantalla completa y sin botones de ventana, con el lector y la decisión en curso intactos. Salir exige la sesión de operador
+        /// (ver MainWindow.BloquearPantallaAcceso).
+        /// </summary>
+        internal void ActivarPantallaBloqueada()
+        {
+            if (_modoBloqueo) return;
+
+            _modoBloqueo = true;
+            // Una ventana ya maximizada conserva el hueco de la barra de tareas si solo se le quita el borde.
+            WindowState = WindowState.Normal;
+            WindowStyle = WindowStyle.None;
+            ResizeMode = ResizeMode.NoResize;
+            WindowState = WindowState.Maximized;
+            btnBloquearPantalla.Visibility = Visibility.Collapsed;
+            btnSalirModoAcceso.Visibility = Visibility.Visible;
+            if (_distribucionCompacta.HasValue)
             {
-                WindowStyle = WindowStyle.None;
-                ResizeMode = ResizeMode.NoResize;
-                WindowState = WindowState.Maximized;
-                btnSalirModoAcceso.Visibility = Visibility.Visible;
+                expPorCobrar.IsExpanded = expEntradasHoy.IsExpanded = !_distribucionCompacta.Value;
             }
+        }
+
+        // Por debajo de estas medidas la decisión, el lector y los formularios no caben a la vez (p. ej. 1280×720 al 150 %).
+        private const double AltoDistribucionCompleta = 720;
+        private const double AnchoDistribucionCompleta = 1000;
+        private bool? _distribucionCompacta;
+
+        private void vistaAcceso_SizeChanged(object sender, SizeChangedEventArgs e)
+        {
+            AjustarDistribucion();
+        }
+
+        /// <summary>
+        /// Distribución completa: los formularios van debajo del lector. Compacta: el lector y la decisión ocupan toda la altura
+        /// y «Más opciones» muestra los formularios en el lugar del lector, con la decisión siempre a la vista.
+        /// </summary>
+        private void AjustarDistribucion()
+        {
+            // Con el margen incluido: la medida no depende de la distribución que se elija.
+            double alto = vistaAcceso.ActualHeight + vistaAcceso.Margin.Top + vistaAcceso.Margin.Bottom;
+            double ancho = vistaAcceso.ActualWidth + vistaAcceso.Margin.Left + vistaAcceso.Margin.Right;
+            bool compacta = alto < AltoDistribucionCompleta || ancho < AnchoDistribucionCompleta;
+            if (_distribucionCompacta == compacta)
+            {
+                return;
+            }
+
+            _distribucionCompacta = compacta;
+            vistaAcceso.Margin = compacta ? new Thickness(12, 8, 12, 8) : new Thickness(22, 16, 22, 16);
+            txtTituloVista.Visibility = compacta ? Visibility.Collapsed : Visibility.Visible;
+            btnMasOpciones.Visibility = compacta ? Visibility.Visible : Visibility.Collapsed;
+            filaPrincipal.Height = compacta ? new GridLength(1, GridUnitType.Star) : new GridLength(420);
+            filaFormularios.Height = compacta ? new GridLength(0) : new GridLength(1, GridUnitType.Star);
+            Grid.SetRow(scrollFormularios, compacta ? 1 : 2);
+            Grid.SetColumnSpan(scrollFormularios, compacta ? 1 : 2);
+            scrollFormularios.Margin = compacta ? new Thickness(0) : new Thickness(0, 8, 0, 0);
+
+            Grid.SetColumnSpan(tarjetaPorCobrar, compacta ? 3 : 1);
+            Grid.SetRow(tarjetaEntradas, compacta ? 1 : 0);
+            Grid.SetColumn(tarjetaEntradas, compacta ? 0 : 2);
+            Grid.SetColumnSpan(tarjetaEntradas, compacta ? 3 : 1);
+            tarjetaEntradas.Margin = compacta ? new Thickness(0, 8, 0, 0) : new Thickness(0);
+            if (_modoBloqueo)
+            {
+                expPorCobrar.IsExpanded = expEntradasHoy.IsExpanded = !compacta;
+            }
+
+            MostrarOpciones(false);
+        }
+
+        // El control WinForms del lector no admite nada encima: mientras se ven los formularios, su tarjeta se oculta (sigue leyendo).
+        private void MostrarOpciones(bool abiertas)
+        {
+            bool compacta = _distribucionCompacta == true;
+            bool enLugarDelLector = compacta && abiertas;
+            tarjetaLector.Visibility = enLugarDelLector ? Visibility.Collapsed : Visibility.Visible;
+            scrollFormularios.Visibility = !compacta || abiertas ? Visibility.Visible : Visibility.Collapsed;
+            columnaLector.Width = enLugarDelLector ? new GridLength(1, GridUnitType.Star) : new GridLength(300);
+            btnMasOpciones.Content = abiertas ? "Ver lector" : "Más opciones";
+        }
+
+        private void MasOpciones_Click(object sender, RoutedEventArgs e)
+        {
+            MostrarOpciones(scrollFormularios.Visibility != Visibility.Visible);
         }
 
         private void InicializarPanelRecepcion()
         {
+            // En pantallas pequeñas la ventana no debe salirse del área de trabajo.
+            Width = Math.Min(Width, SystemParameters.WorkArea.Width);
+            Height = Math.Min(Height, SystemParameters.WorkArea.Height);
             ActualizarReloj();
             _relojTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
             _relojTimer.Tick += RelojTimer_Tick;
@@ -135,6 +209,7 @@ namespace Sistema_Gimnasio
 
         private void DetenerPanelRecepcion()
         {
+            _vigilante.Detener();
             if (_relojTimer != null)
             {
                 _relojTimer.Stop();
@@ -155,43 +230,13 @@ namespace Sistema_Gimnasio
             }
         }
 
-        // Si el lector está abierto pero no verifica (modo detenido tras un alta cancelada o captura fallida), reintenta
-        // IniciarVerificacion en cada tick con retroceso (2, 4, 8... hasta 30 s) para recuperarse sin reabrir la recepción.
+        // Si el lector está abierto pero no verifica (modo detenido tras un alta cancelada o captura fallida) o se cerró porque falló,
+        // el vigilante lo recupera con retroceso (2, 4, 8... hasta 30 s) sin reabrir la recepción.
         private void VigilarLector()
         {
-            bool parado;
             try
             {
-                FingerprintManager lector = FingerprintManager.Instance;
-                bool verificacion = lector.IsOpen && lector.ModoActual == FingerprintManager.Modo.Verificacion;
-                _ticsLectorSinCaptura = verificacion && !lector.EstaCapturando ? _ticsLectorSinCaptura + 1 : 0;
-                parado = lector.IsOpen && verificador != null && !_altaSocioAbierto
-                    && (lector.ModoActual == FingerprintManager.Modo.Ninguno
-                        || (verificacion && _ticsLectorSinCaptura >= TicsLectorSinCapturaTolerados));
-            }
-            catch (Exception)
-            {
-                return;
-            }
-
-            if (!parado)
-            {
-                _esperaReintentoLector = 2;
-                _ticsHastaReintentoLector = 0;
-                return;
-            }
-
-            _ticsHastaReintentoLector++;
-            if (_ticsHastaReintentoLector < _esperaReintentoLector)
-            {
-                return;
-            }
-
-            _ticsHastaReintentoLector = 0;
-            _esperaReintentoLector = Math.Min(_esperaReintentoLector * 2, EsperaMaximaReintentoLector);
-            try
-            {
-                FingerprintManager.Instance.IniciarVerificacion();
+                _vigilante.Tic(verificador != null);
             }
             catch (Exception ex)
             {
@@ -213,7 +258,7 @@ namespace Sistema_Gimnasio
                 // En modo verificación debe haber una captura activa (si CaptureAsync falló, p. ej. DP_DEVICE_BUSY, no la hay).
                 verificando = lectorAbierto
                     && FingerprintManager.Instance.ModoActual == FingerprintManager.Modo.Verificacion
-                    && (FingerprintManager.Instance.EstaCapturando || _ticsLectorSinCaptura < TicsLectorSinCapturaTolerados);
+                    && (FingerprintManager.Instance.EstaCapturando || !_vigilante.SinCaptura);
             }
             catch (Exception)
             {
@@ -222,6 +267,8 @@ namespace Sistema_Gimnasio
             }
 
             txtEstadoLector.Text = !lectorAbierto ? "Lector no detectado" : (verificando ? "Lector conectado" : "Lector en pausa");
+            // El texto junto a la huella puede quedar recortado: el motivo completo se ve al pasar el ratón sobre el indicador.
+            txtEstadoLector.ToolTip = verificando ? null : verificador?.UltimoFallo;
             dotLector.SetResourceReference(
                 System.Windows.Shapes.Shape.FillProperty,
                 !lectorAbierto ? "Bad" : (verificando ? "Ok" : "Warn"));
@@ -229,23 +276,14 @@ namespace Sistema_Gimnasio
 
         // ---- Tarjeta de última lectura -------------------------------------------------------------------
 
-        private static string Iniciales(string nombre)
-        {
-            if (string.IsNullOrWhiteSpace(nombre))
-            {
-                return string.Empty;
-            }
-
-            string[] palabras = nombre.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
-            return string.Concat(palabras.Take(2).Select(p => p.Substring(0, 1))).ToUpperInvariant();
-        }
-
         private void PintarCabeceraLectura(string titulo, string icono, string claveFondo, string claveTexto)
         {
             txtTituloLectura.Text = titulo;
             txtIconoLectura.Text = icono;
             txtHoraLectura.Text = AhoraLocal().ToString("HH:mm", Mexico);
-            bdCabeceraLectura.SetResourceReference(Border.BackgroundProperty, claveFondo);
+            cabeceraLectura.Visibility = titulo.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+            bdDecision.SetResourceReference(Border.BackgroundProperty, claveFondo);
+            bdDecision.SetResourceReference(Border.BorderBrushProperty, claveTexto == "Ink2" ? "Line" : claveTexto);
             txtTituloLectura.SetResourceReference(TextBlock.ForegroundProperty, claveTexto);
             txtIconoLectura.SetResourceReference(TextBlock.ForegroundProperty, claveTexto);
         }
@@ -263,9 +301,8 @@ namespace Sistema_Gimnasio
             _socioTarjeta = null;
             _origenTarjeta = null;
             bool esperando = mensaje != null && mensaje.StartsWith("Esperando", StringComparison.Ordinal);
-            PintarCabeceraLectura(esperando ? "Esperando lectura" : "Verificando…", "…", "Soft", "Ink2");
+            PintarCabeceraLectura(esperando ? string.Empty : "Verificando…", "…", "Soft", "Ink2");
             txtHoraLectura.Text = string.Empty;
-            txtIniciales.Text = string.Empty;
             OcultarAccionesTarjeta();
         }
 
@@ -275,7 +312,6 @@ namespace Sistema_Gimnasio
             DecisionAcceso decision = resultado.Decision;
             _socioTarjeta = decision.IdMiembro;
             _origenTarjeta = resultado.Origen;
-            txtIniciales.Text = Iniciales(decision.NombreSocio);
 
             if (decision.PuedeAdmitir)
             {
@@ -397,10 +433,14 @@ namespace Sistema_Gimnasio
         /// </summary>
         private void AbrirCobro(long idMiembro, bool dejarPasar, string origen)
         {
+            // La entrada es de quien pidió cobrar y dejar pasar. Un aviso del cobro puede seguir abierto tras un relevo, y entonces
+            // ShowDialog no vuelve hasta que lo responde quien entró (#122).
+            long sesion = SesionOperador.Generacion;
             PagoButWindow ventana;
             try
             {
-                ventana = new PagoButWindow(idMiembro, true) { Owner = this };
+                ventana = new PagoButWindow(idMiembro, true);
+                if (SesionOperador.EstaAutenticado) ventana.Owner = this;
             }
             catch (AutorizacionException ex)
             {
@@ -417,46 +457,58 @@ namespace Sistema_Gimnasio
                 return;
             }
 
-            ventana.ShowDialog();
+            // Si se bloqueó con un mensaje de la propia apertura a la vista, la ventana ya está cerrada y no se puede mostrar (#125).
+            if (SesionOperador.EstaAutenticado) ventana.ShowDialog();
             _catalogoSocios = null;
 
             if (dejarPasar && ventana.CobroConfirmado)
             {
-                if (SesionOperador.EstaAutenticado)
+                if (EsSesionActual(sesion))
                 {
-                    RegistrarEntradaTrasCobro(idMiembro, origen);
+                    RegistrarEntradaTrasCobro(idMiembro, origen, sesion);
                 }
                 else
                 {
-                    MostrarEntradaNoRegistradaTrasCobro();
+                    MostrarEntradaNoRegistradaTrasCobro(idMiembro);
                 }
 
                 return;
+            }
+
+            if (dejarPasar && ventana.CobroSinConfirmar && !EsSesionActual(sesion))
+            {
+                // El bloqueo cerró el cobro sin saber si quedó hecho: puede confirmarse después, pero ya nadie registrará la entrada.
+                MainWindow.RegistrarAvisoTrasLogin(
+                    PermisoOperacion.CobrarPlan,
+                    "El cobro del socio " + idMiembro + " estaba sin confirmar cuando terminó la sesión y su entrada NO quedó registrada. " +
+                    "Comprueba en su ficha si el cobro se hizo antes de registrar la entrada.");
             }
 
             RefrescarActividad();
         }
 
         // El cobro quedó confirmado pero la sesión se cerró antes de registrar la entrada: no se afirma que pasó.
-        private void MostrarEntradaNoRegistradaTrasCobro()
+        private void MostrarEntradaNoRegistradaTrasCobro(long idMiembro)
         {
-            // Esta ventana suele cerrarla ya el bloqueo de sesión: el aviso se repite tras volver a iniciar sesión.
-            MainWindow.RegistrarAvisoTrasLogin(
-                "Un cobro quedó confirmado, pero la sesión terminó antes de registrar la entrada del socio. " +
-                "Registra su entrada con la huella o con la entrada manual.");
-
             _socioTarjeta = null;
             _origenTarjeta = null;
             PintarCabeceraLectura("Entrada no registrada", "!", "WarnBg", "Warn");
             txtDecision.Text = "Cobro confirmado";
             txtDecision.SetResourceReference(TextBlock.ForegroundProperty, "Warn");
             txtMotivoDecision.Text = "El cobro quedó registrado, pero la sesión del operador se cerró y la entrada NO se registró.";
-            txtAccionDecision.Text = "Inicia sesión de nuevo y registra la entrada con su huella o la entrada manual.";
+            txtAccionDecision.Text = "Registra la entrada con su huella o la entrada manual.";
             OcultarAccionesTarjeta();
+
+            // Esta ventana suele cerrarla ya el bloqueo de sesión: el aviso se repite tras volver a iniciar sesión.
+            MainWindow.RegistrarAvisoTrasLogin(
+                PermisoOperacion.CobrarPlan,
+                "El cobro del socio " + idMiembro + " quedó confirmado, pero la sesión terminó antes de registrar su entrada, que NO quedó registrada. " +
+                "Registra su entrada con la huella o con la entrada manual.");
         }
 
-        private void RegistrarEntradaTrasCobro(long idMiembro, string origen)
+        private void RegistrarEntradaTrasCobro(long idMiembro, string origen, long sesion)
         {
+            string entrada = "El cobro del socio " + idMiembro + " quedó confirmado, pero su entrada";
             // La solicitud se registra aquí para vincular «Pagó y pasó» a ella (EjecutarAcceso crearía otra sin que la conozcamos).
             long solicitud = _coordinadorSolicitudes.Iniciar();
             _solicitudTrasCobro = solicitud;
@@ -466,12 +518,12 @@ namespace Sistema_Gimnasio
             if (origen == OrigenAsistencia.Huella)
             {
                 // Mismo flujo que una lectura de huella: evalúa con datos vigentes de SQL y registra si procede.
-                EjecutarAccesoConSolicitud(solicitud, () => ObtenerServicioAsistencia().RegistrarPorHuella(idMiembro), idMiembro, OrigenAsistencia.Huella, null);
+                EjecutarAccesoConSolicitud(solicitud, () => ObtenerServicioAsistencia().RegistrarPorHuella(idMiembro, null, sesion), idMiembro, OrigenAsistencia.Huella, null, sesion, entrada, PermisoOperacion.CobrarPlan);
             }
             else
             {
                 string motivo = MotivoEntradaTrasCobro;
-                EjecutarAccesoConSolicitud(solicitud, () => ObtenerServicioAsistencia().RegistrarManual(idMiembro, motivo), idMiembro, OrigenAsistencia.Manual, null);
+                EjecutarAccesoConSolicitud(solicitud, () => ObtenerServicioAsistencia().RegistrarManual(idMiembro, motivo, sesion), idMiembro, OrigenAsistencia.Manual, null, sesion, entrada, PermisoOperacion.CobrarPlan);
             }
         }
 
@@ -687,7 +739,6 @@ namespace Sistema_Gimnasio
                         {
                             Id = Convert.ToInt64(fila["id"], CultureInfo.InvariantCulture),
                             Nombre = nombre,
-                            Iniciales = Iniciales(nombre),
                             Subtitulo = plan + " · " + (fin.Date == hoy ? "vence hoy" : estado.Texto.ToLowerInvariant()),
                             Clave = fin.Date == hoy ? "warn" : "gray",
                             Urgente = false
@@ -741,7 +792,6 @@ namespace Sistema_Gimnasio
             {
                 Id = id,
                 Nombre = nombre,
-                Iniciales = Iniciales(nombre),
                 Subtitulo = estado.Clave == "gray" ? "sin membresía" : estado.Texto.ToLowerInvariant(),
                 Clave = "bad",
                 Urgente = true
@@ -960,7 +1010,6 @@ namespace Sistema_Gimnasio
                     EstadoVigencia estado = VigenciaVista.Evaluar(inicio, fin, ConsultaActividadAcceso.HoyDelGimnasio(), tienePlan);
 
                     txtNombre.Text = nombre;
-                    txtIniciales.Text = Iniciales(nombre);
                     txtMembresia.Text = "—";
                     txtFechaFin.Text = fin.HasValue ? fin.Value.ToString("dd/MM/yyyy", Mexico) : "—";
                     txtDecision.Text = estado.Etiqueta;
@@ -986,7 +1035,6 @@ namespace Sistema_Gimnasio
             _origenTarjeta = null;
             PintarCabeceraLectura("Consulta no disponible", "!", "WarnBg", "Warn");
             txtNombre.Text = "Socio no consultado";
-            txtIniciales.Text = "?";
             txtMembresia.Text = "—";
             txtFechaFin.Text = "—";
             txtDecision.Text = "Sin datos";
@@ -1007,12 +1055,7 @@ namespace Sistema_Gimnasio
                 MessageBoxImage.Warning);
         }
 
-        // ---- Botones fijos y menú secundario ------------------------------------------------------------------------
-
-        private void MasOpciones_Click(object sender, RoutedEventArgs e)
-        {
-            panelMasOpciones.Visibility = panelMasOpciones.Visibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible;
-        }
+        // ---- Accesos directos ------------------------------------------------------------------------
 
         private void PaseDia_Click(object sender, RoutedEventArgs e)
         {
@@ -1053,7 +1096,6 @@ namespace Sistema_Gimnasio
             try
             {
                 Autorizacion.Exigir(PermisoOperacion.AltaSocio, "Registrar nuevo socio");
-                _altaSocioAbierto = true;
                 try
                 {
                     using (FormAgregar formAgregar = new FormAgregar())
@@ -1064,9 +1106,8 @@ namespace Sistema_Gimnasio
                 }
                 finally
                 {
-                    // El alta toma el lector compartido (enrolamiento) y al cerrar lo deja detenido: tanto si se guardó, se canceló
-                    // o falló, la recepción vuelve a verificar huellas.
-                    _altaSocioAbierto = false;
+                    // El alta reserva el lector compartido y al cerrar lo deja detenido: tanto si se guardó, se canceló o falló, la
+                    // recepción vuelve a verificar huellas.
                     ReanudarVerificacionRecepcion();
                 }
 
@@ -1104,19 +1145,26 @@ namespace Sistema_Gimnasio
                 System.Diagnostics.Debug.WriteLine("No se pudo reanudar la verificación de huellas: " + ex.Message);
             }
 
-            _ticsLectorSinCaptura = 0;
-            _esperaReintentoLector = 2;
-            _ticsHastaReintentoLector = 0;
+            _vigilante.Reiniciar();
             ActualizarReloj();
         }
 
-        // Salir del modo acceso: MainWindow cierra la sesión y pide el inicio de sesión del operador (LoginWindow en modo desbloqueo).
+        private void BloquearPantalla_Click(object sender, RoutedEventArgs e)
+        {
+            MainWindow principal = Application.Current != null ? Application.Current.MainWindow as MainWindow : null;
+            if (principal != null)
+            {
+                principal.BloquearPantallaAcceso(this);
+            }
+        }
+
+        // Salir de la pantalla bloqueada: MainWindow cierra la sesión y pide el inicio de sesión del operador (LoginWindow en modo desbloqueo).
         private void SalirModoAcceso_Click(object sender, RoutedEventArgs e)
         {
             MainWindow principal = Application.Current != null ? Application.Current.MainWindow as MainWindow : null;
             if (principal != null)
             {
-                principal.SalirModoAcceso();
+                principal.SalirPantallaBloqueada();
             }
         }
     }

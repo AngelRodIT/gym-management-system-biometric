@@ -192,7 +192,7 @@ try {
     # --- scripts\ ---
     $scriptsDir = Join-Path $staging "scripts"
     New-Item -ItemType Directory -Path $scriptsDir -Force | Out-Null
-    foreach ($s in @("Install-Gym.ps1", "GymPackage.Common.psm1", "Backup-Database.ps1", "backup-database.sql", "restore-drill.sql", "Configure-SqlLeastPrivilege.sql", "Initialize-FirstAdmin.ps1")) {
+    foreach ($s in @("Install-Gym.ps1", "GymPackage.Common.psm1", "Backup-Database.ps1", "backup-database.sql", "restore-drill.sql", "Configure-SqlLeastPrivilege.sql", "Reparar-ProcedimientosSesion.sql", "Initialize-FirstAdmin.ps1")) {
         $src = Join-Path $RepoRoot ("scripts\" + $s)
         if (-not (Test-Path -LiteralPath $src)) { throw "Falta el script requerido para el paquete: scripts\$s" }
         Copy-Item -LiteralPath $src -Destination $scriptsDir
@@ -257,7 +257,7 @@ try {
     $arquitectura = [ordered]@{}
     $arquitectura["ensambladoPrincipal"] = $architecture
     $arquitectura["plataformaCompilacion"] = "Any CPU"
-    $arquitectura["nota"] = "AnyCPU se ejecuta como proceso de 64 bits en Windows x64 y requiere el RTE nativo del fabricante de la misma bitness; AnyCPU-32BitPreferred y x86 requieren el RTE de 32 bits."
+    $arquitectura["nota"] = "AnyCPU se ejecuta como proceso de 64 bits en Windows x64 y usa las bibliotecas nativas de 64 bits; AnyCPU-32BitPreferred y x86 usan las de 32 bits. En Windows x64, el RTE x64 del fabricante instala ambas."
     $arquitectura["ensamblados"] = $assemblyArray
 
     $dependencias = [ordered]@{}

@@ -131,6 +131,37 @@ namespace Sistema_Gimnasio
             return datos;
         }
 
+        /// <summary>Guía de captura a la izquierda y vista del lector a la derecha (alta y registro de huella de un socio existente).</summary>
+        internal static TableLayoutPanel Captura(Label socio, Panel lector, string accionFinal)
+        {
+            var captura = Grilla(55, 45);
+            var guia = Grilla(100);
+            guia.Padding = new Padding(18);
+            guia.Margin = new Padding(0, 0, 14, 0);
+            guia.BackColor = Suave;
+            guia.AutoScroll = true;
+            guia.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            guia.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            guia.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            guia.Controls.Add(Etiqueta("Huella digital", 10, true), 0, 0);
+            socio.ForeColor = Verde;
+            socio.AutoSize = false;
+            socio.Height = 40;
+            socio.AutoEllipsis = true;
+            guia.Controls.Add(socio, 0, 1);
+            var instrucciones = Etiqueta(
+                "1.  Apoya un dedo en el lector DigitalPersona.\r\n\r\n" +
+                "2.  Levántalo entre lecturas y usa el mismo dedo en las " +
+                BiometricApp.FingerprintManager.CAPTURAS_REQUERIDAS + " capturas.\r\n\r\n" +
+                "3.  Cuando el lector confirme la huella, pulsa " + accionFinal + ".");
+            instrucciones.TextAlign = ContentAlignment.TopLeft;
+            instrucciones.Margin = new Padding(0, 12, 0, 0);
+            guia.Controls.Add(instrucciones, 0, 2);
+            captura.Controls.Add(guia, 0, 0);
+            captura.Controls.Add(lector, 1, 0);
+            return captura;
+        }
+
         internal static void Campo(TableLayoutPanel datos, string nombre, TextBox entrada, Label error,
             int columna, int fila, int columnas = 1)
         {

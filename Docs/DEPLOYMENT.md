@@ -257,10 +257,9 @@ El lector **DigitalPersona U.are.U 4500** es un sensor óptico USB de alta preci
 ### 6.2. Instalación de Drivers en el Sistema Operativo
 1. Desconecte el lector USB del equipo antes de iniciar la instalación de los controladores.
 2. Ejecute el instalador oficial del fabricante (`Setup.exe` provisto por HID Global).
-3. Instale el paquete **RTE x86** (32 bits), tanto en Windows de 64 bits (x64) como en Windows de 32 bits (x86):
+3. Instale el paquete que corresponda a **Windows**: `RTE\x64` en Windows de 64 bits, `RTE\x86` en Windows de 32 bits. El `x86` de la versión 3.2.0 rechaza instalarse en Windows de 64 bits, y el `x64` incluye las bibliotecas nativas de 64 y de 32 bits:
    - Aunque el proyecto compila en plataforma `AnyCPU`, MSBuild genera `Sistema_Gimnasio.exe` como **`AnyCPU-32BitPreferred`**, por lo que la aplicación siempre se ejecuta como proceso de **32 bits** (incluso en Windows x64) y carga las bibliotecas nativas de 32 bits (`SysWOW64` en Windows x64; `System32` en Windows x86). Consulte la sección 10.1 y la salida de `Install-Gym.ps1 -DiagnoseOnly` (`bitsProcesoAplicacion`).
-   - Solo sería necesario el RTE x64 si en el futuro se recompilara explícitamente el ejecutable como proceso de 64 bits (`x64` o `AnyCPU` con `Prefer32Bit=false`).
-4. Complete el asistente de instalación y reinicie el equipo si el instalador lo solicita.
+4. Complete el asistente de instalación y reinicie el equipo. El instalador puede reiniciarlo por su cuenta: cierre antes los demás programas.
 5. Conecte el lector DigitalPersona U.are.U 4500 en un puerto USB directo del equipo (evite concentradores o *hubs* USB pasivos sin alimentación).
 
 ### 6.3. Verificación en el Administrador de Dispositivos
@@ -282,7 +281,7 @@ El repositorio incluye en la carpeta `libs/` los ensamblados administrados de in
 Las DLLs de `libs/` son wrappers administrados en C#/.NET. Estas librerías delegan la interacción física y el procesamiento matemático a los módulos nativos C++ instalados en el sistema por el RTE oficial (`dpfpapi.dll`, `dpfpenrl.dll`, `dpfpver.dll` en `%WINDIR%\System32` o `%WINDIR%\SysWOW64`).
 
 > [!NOTE]
-> Los proyectos del repositorio compilan en plataforma **AnyCPU** con preferencia de 32 bits (**`AnyCPU-32BitPreferred`**), por lo que en Windows x64 el proceso se ejecuta a **32 bits** y los wrappers de `libs/` cargan las bibliotecas nativas x86 del **RTE DigitalPersona x86** (ubicadas en `%WINDIR%\SysWOW64` en Windows x64 o `%WINDIR%\System32` en Windows x86). Ver sección 10.1.
+> Los proyectos del repositorio compilan en plataforma **AnyCPU** con preferencia de 32 bits (**`AnyCPU-32BitPreferred`**), por lo que en Windows x64 el proceso se ejecuta a **32 bits** y los wrappers de `libs/` cargan las bibliotecas nativas x86 del **RTE DigitalPersona** (ubicadas en `%WINDIR%\SysWOW64` en Windows x64 o `%WINDIR%\System32` en Windows x86). Ver sección 10.1.
 
 ### 6.5. Validación del Lector desde la Aplicación
 1. **Detección Automática:** Al abrir la ventana de control de acceso ([SistemaAcceso.xaml.cs](../Sistema_Gimnasio/SistemaAcceso.xaml.cs)), el componente `FingerprintManager` inicializa la colección de lectores mediante `ReaderCollection.GetReaders()`.
@@ -380,7 +379,7 @@ El script deja en `artifacts/` estos dos archivos (la carpeta está en `.gitigno
 - `SistemaGimnasio-<...>.zip.sha256`, con el hash del paquete para comprobarlo al copiarlo al puesto.
 
 > [!IMPORTANT]
-> **Arquitectura real del build:** la cabecera PE del `Sistema_Gimnasio.exe` compilado en CI es **`AnyCPU-32BitPreferred`**: MSBuild compila con `/platform:anycpu32bitpreferred` porque el proyecto no fija `Prefer32Bit=false`. Por eso la aplicación se ejecuta como **proceso de 32 bits también en Windows x64** y necesita el **RTE DigitalPersona x86**, con las bibliotecas nativas en `SysWOW64` (ver secciones 6.2 y 6.4). El nombre del paquete y el diagnóstico (`bitsProcesoAplicacion`) lo confirman.
+> **Arquitectura real del build:** la cabecera PE del `Sistema_Gimnasio.exe` compilado en CI es **`AnyCPU-32BitPreferred`**: MSBuild compila con `/platform:anycpu32bitpreferred` porque el proyecto no fija `Prefer32Bit=false`. Por eso la aplicación se ejecuta como **proceso de 32 bits también en Windows x64** y necesita las bibliotecas nativas x86 en `SysWOW64`, que en Windows de 64 bits instala el **RTE DigitalPersona x64** (ver secciones 6.2 y 6.4). El nombre del paquete y el diagnóstico (`bitsProcesoAplicacion`) lo confirman.
 
 `Build-Package.ps1` rechaza cualquier `.exe.config` o plantilla `.psd1` que contenga credenciales (`Password`, `Pwd`, `User ID`, `Uid`) o secciones cifradas, de modo que el paquete nunca incluye secretos. Las cadenas se leen con el analizador XML (atributos con comillas simples o dobles y entidades) y se analizan con `DbConnectionStringBuilder`, el mismo analizador de SqlClient (valores entrecomillados con `;` dentro); un `.config` que no sea XML válido o una cadena no analizable se rechazan. El diagnóstico enmascara la contraseña con el mismo analizador, nunca con expresiones regulares.
 
@@ -393,7 +392,7 @@ Contenido del paquete:
 | `manifest.json` | Versión, commit, origen de la versión, arquitectura de cada ensamblado (leída de la cabecera PE: `AnyCPU`, `AnyCPU-32BitPreferred`, `x86` o `x64`), dependencias (.NET Framework 4.8, SQL Server, paquetes NuGet, RTE del fabricante), SDK requerido y **SHA-256 y tamaño de cada archivo**. |
 | `app/` | Binarios Release sin `.pdb` ni documentación XML y **sin las DLL DigitalPersona**. |
 | `database/` | `SistemaGimnasio.sql` y `migrations/NNN_*.sql`, que se aplican en orden. |
-| `scripts/` | `Install-Gym.ps1`, módulo común, `Backup-Database.ps1`, `backup-database.sql`, `restore-drill.sql`, `Configure-SqlLeastPrivilege.sql` e `Initialize-FirstAdmin.ps1`. |
+| `scripts/` | `Install-Gym.ps1`, módulo común, `Backup-Database.ps1`, `backup-database.sql`, `restore-drill.sql`, `Configure-SqlLeastPrivilege.sql`, `Reparar-ProcedimientosSesion.sql` (solo si lo pide el aviso de migraciones; [TROUBLESHOOTING.md](TROUBLESHOOTING.md), sección 1.4) e `Initialize-FirstAdmin.ps1`. |
 | `config/` | Plantillas de entorno sin secretos (ver 10.3). |
 | `docs/` | Este manual, [TROUBLESHOOTING.md](TROUBLESHOOTING.md), [OPERATIONS.md](OPERATIONS.md) y [OPERADORES_SEGURIDAD.md](OPERADORES_SEGURIDAD.md). |
 | `vendor-sdk/LEEME.txt` | Procedencia, derechos y cómo obtener el SDK del fabricante ([deploy/vendor-sdk-LEEME.txt](../deploy/vendor-sdk-LEEME.txt)). |
@@ -420,6 +419,8 @@ Las plantillas **no admiten secretos**: el instalador y `Build-Package.ps1` rech
 En **modo red** (instancia SQL remota), `-BackupDirectory` **debe ser una ruta UNC compartida** (`\\servidor\recurso\...`) accesible en lectura y escritura tanto por la cuenta del servicio SQL Server como por el administrador que ejecuta `Install-Gym.ps1` en el puesto, con ACL NTFS y permisos de recurso compartido restringidos (indique `-BackupAllowedPrincipals` / `BackupAllowedPrincipals` con la cuenta autorizada del servicio SQL). El instalador rechaza rutas locales (p. ej. `D:\...`) en modo red y comprueba el directorio con una **sonda escrita por el propio servicio SQL Server**: `BACKUP DATABASE [model] TO DISK = '<directorio>\gym-shared-probe-<guid>.bak' WITH COPY_ONLY, CHECKSUM` (COPY_ONLY no altera la cadena de respaldos). El puesto debe ver ese archivo de nombre aleatorio; después lo borra y SQL Server deja de verlo. `BACKUP` y `RESTORE` acceden al disco con la **cuenta del servicio**, no con el login que conecta, por lo que la comprobación no depende de delegación Kerberos (no se usa `OPENROWSET(BULK)`, que lee con la identidad del login). Cada `.bak` se compara con el **SHA-256 completo** calculado por el puesto (frente al registrado) y SQL Server verifica su copia completa con `RESTORE VERIFYONLY ... WITH CHECKSUM` y `RESTORE HEADERONLY` (`BackupSetGUID` registrado).
 
 ### 10.4. Instalación nueva
+
+> **PC sin nada instalado:** `deploy/pc-nueva/INSTALAR.cmd` hace todo lo de esta sección y lo que necesita antes (SQL Server Express, `sqlcmd`, cuenta de recepción) y después (primer administrador y respaldo diario). Pasos para el usuario: [GUIA_INSTALACION.md](GUIA_INSTALACION.md). El kit se arma como en `.github/workflows/ensayo-pc-nueva.yml`, que lo ensaya en un Windows limpio.
 
 Ejecute desde una consola de administrador, con una cuenta que tenga permisos de instalación en SQL Server (sección 4.1):
 
@@ -457,7 +458,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Install-Gym.ps1 `
 
 1. Antes de tocar la base de datos: valida `.sha256` y manifiesto (`-Force`), asegura ACL de `InstallRoot`, prepara `app.nueva`, valida versión y SHA-256 exactos del SDK, conserva `connectionStrings` (incluida sección cifrada verbatim) y **verifica que la cadena `GymDbConnection` de la aplicación y `-ServerInstance` apunten exactamente a la misma instancia (`@@SERVERNAME`) y base (`SistemaGimnasio`)**. La comprobación se hace siempre, también con `-InitializeDatabase` cuando la base no existe en `-ServerInstance` (en ese caso la cadena de la aplicación se abre contra `master` para leer `@@SERVERNAME`, porque su base aún no existe): no se puede inicializar ni migrar una instancia distinta de la que usará la aplicación. No hay opción para cambiar la instancia de la app durante la actualización; para moverla, corrija antes `Sistema_Gimnasio.exe.config` y `BiometricApp.exe.config` (o reinstale) y repita. En modo red exige ruta UNC compartida y comprueba el directorio con la sonda del servicio SQL (10.3).
 2. Antes de migrar, toma un **respaldo verificado** invocando [scripts/Backup-Database.ps1](../scripts/Backup-Database.ps1) con `-RequireRestrictedAcl`, `-AllowedAclPrincipals` y `-SkipRetention` (para no borrar copias previas). Registra en `instalacion.json` el archivo, SHA-256, `@@SERVERNAME`, `DatabaseName` e identidad `RESTORE HEADERONLY` (`ServerName`, `DatabaseName`, `BindingID`, `FamilyGUID`) junto a `operacionEnCurso` **antes** de migrar.
-3. Aplica las migraciones y luego activa `app.nueva` (`app.anterior` → `app.anterior.prev-<fecha>`, `app` → `app.anterior`, `app.nueva` → `app`). **Si falla una migración o la activación (p. ej. archivo bloqueado)**, el instalador **compensa automáticamente**: deshace los renombrados en orden inverso, restaura la base desde el respaldo previo y deja `instalacion.json` coherente en la versión previa. Si la compensación tampoco se completa (p. ej. no puede devolver la carpeta original a `app`), no lo oculta: conserva `operacionEnCurso` con fase `compensacion_incompleta` y el detalle, termina con código `1` y se reintenta con `-RecoverOnly`. Solo se conserva **un nivel** de versión previa.
+3. Cierra la base a la aplicación (`RESTRICTED_USER`) mientras migra y la reabre al terminar. Si algo cambió entre el respaldo y el cierre, cancela sin cambios, porque ese cambio no estaría en el respaldo: **cierre la aplicación en todos los puestos antes de actualizar**. Un corte de luz en ese tramo deja la base cerrada; `-RecoverOnly` en ese puesto la reabre.
+   Aplica las migraciones y luego activa `app.nueva` (`app.anterior` → `app.anterior.prev-<fecha>`, `app` → `app.anterior`, `app.nueva` → `app`). **Si falla una migración o la activación (p. ej. archivo bloqueado)**, el instalador **compensa automáticamente**: deshace los renombrados en orden inverso, restaura la base desde el respaldo previo y deja `instalacion.json` coherente en la versión previa. Si la compensación tampoco se completa (p. ej. no puede devolver la carpeta original a `app`), no lo oculta: conserva `operacionEnCurso` con fase `compensacion_incompleta` y el detalle, termina con código `1` y se reintenta con `-RecoverOnly`. Solo se conserva **un nivel** de versión previa.
 
 #### Journal de fases y recuperación
 
@@ -476,8 +478,20 @@ Al recuperar (`-RecoverOnly` o al iniciar cualquier operación), el instalador d
 
 - Si la base ya está en destino, todos los renombrados están hechos y `app` es la versión de destino, **completa la operación hacia delante** (no restaura la base: evitaría dejar `app` v3 con la base en v2).
 - En otro caso, deshace los renombrados en orden inverso, comprueba que `app` es la versión de origen y restaura la base desde el respaldo registrado **solo si la operación llegó a tocarla** (fase `migrando`/`restaurando_base` o posterior). Si se interrumpió en `preparado`, la base no se modificó y **no se restaura**: se limpia solo la parte de la aplicación y se conservan los cobros que otros puestos registraran entretanto. En una instalación nueva, en lugar de restaurar se elimina la base creada por la operación (10.4, paso 5).
-- Con `-SkipDatabase`, una operación pendiente que haya tocado SQL **no se limpia**: el instalador falla y la conserva.
+- Antes de restaurar o eliminar la base, toma el bloqueo de migración y comprueba **en la propia base** que nadie la cambió desde el respaldo de la operación. Para eso, cada operación deja en ella una marca (propiedad extendida `GymOperacionInstalador`) con su identificador, el nivel de migraciones y, por tabla, el número de filas, la última identidad y una huella de todo su contenido (unos 11 s con medio millón de filas). La marca se renueva al terminar de migrar, con la base aún cerrada, para que los cambios de las propias migraciones no cuenten. **Se detiene sin restaurar ni eliminar** (código `1`, `compensacion_incompleta`) si:
+  - la marca no es la suya (otro puesto actualizó la base) o ya no está (se restauró de un respaldo anterior a la marca);
+  - la base se restauró de cualquier respaldo después de marcarla. Uno tomado después de la marca la trae de vuelta, así que se compara además el identificador que SQL Server cambia en cada `RESTORE` (`recovery_fork_guid`);
+  - el nivel de migraciones no es el que dejó la operación;
+  - alguna tabla tiene altas, bajas o filas modificadas. Iniciar sesión en la aplicación también cuenta, porque deja auditoría. En una base recién creada basta con que haya una fila de datos;
+  - `msdb` muestra un respaldo o una restauración posteriores. Que no muestre nada no prueba nada, porque ese historial se puede depurar;
+  - no puede comprobarlo: base no disponible, falta de permisos (también en `msdb`) u operación iniciada por un instalador anterior, que no dejaba marca.
+
+  La comprobación se repite con la base cerrada a la aplicación (`RESTRICTED_USER`) justo antes de restaurar o eliminar. Si se detiene en ese punto, por el motivo que sea, la reabre (`MULTI_USER`); si no puede, da el comando exacto para hacerlo, conserva la operación y lo reintenta en la siguiente recuperación. Una instalación nueva fallida, sin datos, se sigue eliminando sola. Si se detiene, siga «Si la recuperación se detiene para no perder datos» (10.6).
+- Con `-SkipDatabase`, una operación pendiente que haya tocado SQL **no se limpia**: el instalador falla y la conserva. La única excepción es cerrar una operación que ya se detuvo por alguno de los motivos anteriores o cuyo respaldo no se puede usar.
 - Si la operación tocó SQL, la recuperación solo se ejecuta contra la **misma instancia** registrada en el journal (`@@SERVERNAME`). Con otro `-ServerInstance` falla y conserva el journal: «la base no existe» en otra instancia no prueba nada. Si el journal no registra `serverName`, tampoco se recupera comparando solo el texto de `-ServerInstance`: falla con la instrucción de completarlo.
+- Lo mismo vale para `-RecoverOnly -SkipDatabase` si cerrar la operación puede exigir reabrir la base. Antes de cambiar el acceso de una base (`RESTRICTED_USER` o `MULTI_USER`), el instalador comprueba siempre que la instancia (`@@SERVERNAME`) y la identidad de la base (`family_guid`) son las registradas en la operación. Si no coinciden, no la toca, lo dice y conserva la operación.
+- Si la base no está `ONLINE` al reabrirla (p. ej. `OFFLINE`), no la da por reabierta: conserva la anotación en el journal y la operación sigue pendiente. Con la base `OFFLINE` no se puede leer su identidad, así que solo propone ponerla en línea y repetir `-RecoverOnly`, que la comprueba y la reabre. Si no encuentra la base (renombrada, separada o eliminada), tampoco la da por reabierta: conserva la operación y pide localizarla. Una instalación nueva compensada, cuya base eliminó la propia operación, se cierra con normalidad.
+- Tampoco completa hacia delante una operación que tocó SQL sin comprobar antes que su base está `ONLINE`, en `MULTI_USER` y es la registrada. Si no lo está, conserva la operación y dice el siguiente paso.
 - Un journal de formato anterior (sin registro de creación de base) con la base presente no se da por ajeno ni se borra: queda abierto con la instrucción de comprobar la base, eliminarla a mano si procede y repetir `-RecoverOnly`.
 
 Si la versión del paquete ya está activa, el instalador no hace cambios. Use `-Force` para reinstalarla.
@@ -490,8 +504,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Install-Gym.ps1 -Rol
 
 1. Exige que existan `app.anterior`, la versión previa registrada y (salvo `-SkipDatabase` explícito) un `respaldoPrevioMigracion` correspondiente exactamente a la versión activa. Si falta o pertenece a otra versión, **falla cerrada sin cambios**. También exige que la cadena `GymDbConnection` de la app activa (la que se conserva en la versión reactivada) apunte a la misma instancia y base que `-ServerInstance`, donde se va a restaurar.
 2. **Antes de tomar el respaldo de seguridad o tocar la base:** verifica que el `.bak` requerido existe, su SHA-256 coincide, SQL Server y el puesto ven el mismo archivo, `RESTORE HEADERONLY` coincide con la instancia (`@@SERVERNAME`), base (`SistemaGimnasio`) e identidad (`BindingID`/`FamilyGUID`) destino (rechaza restaurar en otra instancia o en otra base) y supera `RESTORE VERIFYONLY WITH CHECKSUM`. Además prepara `app.restaurando` con las `connectionStrings` vigentes (incluidas secciones cifradas).
+   Después compara la base con la marca que dejó la actualización (`GymActualizacionInstalador`). Si hay altas, bajas o ediciones, u otro puesto la actualizó, **se cancela sin cambios, dice qué se perdería y muestra un código**. Para revertir de todos modos, repita con `-ConfirmarPerdidaDatos <código>`. El código vale solo para lo que se mostró: ese contenido de la base, esa reversión, el respaldo que indica el mensaje y ese puesto. Si la base vuelve a cambiar, o se usa en otro puesto o con otro respaldo, se rechaza y se muestra el que corresponde: obténgalo en el mismo puesto donde va a revertir. Antes de seguir, lo comprueba otra vez con la base cerrada a la aplicación. Si no se puede leer el contenido, la reversión no continúa. Es lo normal si alguien ya usó la versión nueva, aunque solo iniciara sesión, y siempre que la actualización la hiciera un instalador anterior a este cambio.
 3. Toma un respaldo de seguridad del estado actual con `Backup-Database.ps1 -RequireRestrictedAcl -AllowedAclPrincipals ... -SkipRetention` (sin retención, para no borrar nunca el `.bak` requerido aunque tenga >14 días) y **persiste `ultimoRespaldoSeguridadReversion` y `operacionEnCurso` en `instalacion.json` ANTES de ejecutar `RESTORE`**.
-4. Restaura la base con `SINGLE_USER WITH ROLLBACK IMMEDIATE` → `RESTORE DATABASE ... WITH REPLACE, CHECKSUM, RECOVERY` → `MULTI_USER`, y activa `app.restaurando` como `app`. **Si falla la activación** (p. ej. archivo bloqueado), compensa automáticamente: re-restaura la base desde el respaldo de seguridad, mantiene `app` y `app.anterior` intactas y deja el estado coherente. **Cierre la aplicación en todos los puestos antes de revertir.**
+4. Restaura la base con `SINGLE_USER WITH ROLLBACK IMMEDIATE` → `RESTORE DATABASE ... WITH REPLACE, CHECKSUM, RECOVERY` → `MULTI_USER`, y activa `app.restaurando` como `app`. Si se registró algo después del respaldo de seguridad, cancela sin restaurar, aunque se diera el código: no estaría en ningún respaldo. **Si falla la activación** (p. ej. archivo bloqueado), compensa automáticamente: re-restaura la base desde el respaldo de seguridad, mantiene `app` y `app.anterior` intactas y deja el estado coherente. **Cierre la aplicación en todos los puestos antes de revertir.**
 5. **Recuperación ante interrupción (corte de red tras `SINGLE_USER`, durante `RESTORE` o entre renombrados):** `operacionEnCurso` queda persistida con su fase (10.5, «Journal de fases y recuperación»). En el siguiente arranque (`Install-Gym.ps1 -RecoverOnly`, `-Rollback` o actualización), el instalador completa la reversión si la base y `app` ya están en la versión previa, o vuelve a la versión activa **re-restaurando el respaldo de seguridad** (incluso si la base quedó en `SINGLE_USER` o `RESTORING`) y devolviéndola a `ONLINE` y `MULTI_USER`. La comparación de identidad (`FamilyGUID`) con la base destino solo se omite si la base **no** está `ONLINE`; si está `ONLINE` con otra identidad, la restauración se rechaza. `app.revertida-*` y `app.anterior` solo se borran después de confirmar. `-DiagnoseOnly` también señala como `ERROR` cualquier operación pendiente sin recuperar.
 
 ```powershell
@@ -499,8 +514,30 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Install-Gym.ps1 -Rol
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Install-Gym.ps1 -RecoverOnly -ServerInstance .\SQLEXPRESS01
 ```
 
+#### Si la recuperación se detiene para no perder datos
+
+El mensaje «la base no se restaura ni se elimina» indica el motivo: qué tablas cambiaron, que la marca es de otra operación o que no se puede comprobar. Un respaldo programado posterior al corte también detiene la recuperación, porque no se distingue del de un instalador.
+
+1. Compruebe qué versión usan los demás puestos (`-DiagnoseOnly` en cada uno).
+2. **Lo habitual, conservar la base:** cierre la operación sin tocarla y después instale en ese puesto un paquete igual o más reciente que el de los demás. Las migraciones son repetibles, así que esa instalación también completa una que hubiera quedado a medias.
+
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Install-Gym.ps1 -RecoverOnly -SkipDatabase -ServerInstance .\SQLEXPRESS01
+   ```
+
+   Indique la instancia de la operación. Si es otra, o la base no es la misma, el instalador no toca nada y dice cuál era.
+3. **Solo si hay que volver atrás:** cierre la aplicación en todos los puestos, respalde la base actual, restaure a mano el respaldo que indica el mensaje (o elimine la base, si la creó esa instalación) y ejecute el mismo comando para cerrar la operación.
+
+Si el mensaje avisa de que la base pudo quedar cerrada a la aplicación, ejecute el comando que muestra, que es este con su instancia, y repita la recuperación:
+
+```powershell
+sqlcmd -S ".\SQLEXPRESS01" -E -b -Q "ALTER DATABASE [SistemaGimnasio] SET MULTI_USER WITH ROLLBACK IMMEDIATE;"
+```
+
+Si la base está `OFFLINE`, compruebe primero que es la correcta: en ese estado el instalador no puede leer su identidad. Póngala en línea con el comando que muestra (`ALTER DATABASE [SistemaGimnasio] SET ONLINE;`) y repita `-RecoverOnly`, que la comprueba y la reabre. No la abra a mano. La operación no se cierra hasta que la base conste abierta.
+
 > [!WARNING]
-> Restaurar la base **descarta los cambios hechos después de la actualización**, como cobros, altas y visitas. Esos datos quedan solo en el respaldo de seguridad. Revierta cuanto antes o recupere esos movimientos a mano desde el respaldo de seguridad con un simulacro aislado ([scripts/restore-drill.sql](../scripts/restore-drill.sql), [OPERATIONS.md](OPERATIONS.md)).
+> Restaurar la base **descarta los cambios hechos después de la actualización**, como cobros, altas y visitas; por eso exige `-ConfirmarPerdidaDatos <código>`. Esos datos quedan solo en el respaldo de seguridad. Revierta cuanto antes o recupere esos movimientos a mano desde el respaldo de seguridad con un simulacro aislado ([scripts/restore-drill.sql](../scripts/restore-drill.sql), [OPERATIONS.md](OPERATIONS.md)).
 
 ### 10.7. Verificación inicial y diagnóstico (`-DiagnoseOnly`)
 
@@ -517,7 +554,7 @@ El resultado queda en `estado\registro-puesto-<fechaUTC>.json` con cada comproba
 - SDK DigitalPersona en `app\` (versión y hash frente al manifiesto).
 - **Lector** `USB\VID_05BA&PID_000A`: dispositivo, estado y **driver** (proveedor, versión, fecha y firma), RTE instalado y bibliotecas nativas (`dpfpdd.dll`, `dpfj.dll`) de la bitness requerida. A partir de esos datos se calcula la **compatibilidad lector/arquitectura**.
 - Cadena `GymDbConnection` con la contraseña oculta y paridad con `BiometricApp.exe.config`.
-- Conexión SQL **con la misma cadena que usa la aplicación**, tablas base, migraciones 001..005, presencia de `rl_GymAppRuntime` y aviso si la cuenta actual es `sysadmin`/`db_owner`.
+- Conexión SQL **con la misma cadena que usa la aplicación**, tablas base, migraciones 001..005, 010, 011, 013, 014 y 016 (la 015 se muestra como opcional), presencia de `rl_GymAppRuntime` y aviso si la cuenta actual es `sysadmin`/`db_owner`.
 
 Códigos de salida de `Install-Gym.ps1`: `0` correcto, `1` operación fallida o cancelada (falla cerrada), `2` operación completada con errores de diagnóstico. Si obtiene `2`, revise [TROUBLESHOOTING.md](TROUBLESHOOTING.md) (sección 6) antes de operar.
 
@@ -532,6 +569,9 @@ Códigos de salida de `Install-Gym.ps1`: `0` correcto, `1` operación fallida o 
 - **Reversión y recuperación de interrupción:** rechaza `-Rollback` sin registro válido, con `.bak` alterado (antes de respaldar), o contra otra instancia/base (`RESTORE HEADERONLY`); conserva `.bak` con >14 días de antigüedad gracias a `-SkipRetention`; prueba fallo inyectado al renombrar en `-Rollback` con compensación y **recuperación automática (`-RecoverOnly`) tras interrupción en `SINGLE_USER` y `RESTORING`**; confirma vuelta exacta a binarios v1 y huella de base v1.
 
 - **Journal y cortes simulados:** con el gancho `GYM_INSTALL_TEST_CRASH_AT=<punto>` el instalador termina (código 99) justo después de persistir una fase o un renombrado; el ensayo corta la actualización y la reversión en `preparado`, `base_migrada`/`base_restaurada`, tras el último renombrado sin registrar y en `app_activada`, y comprueba que `-RecoverOnly` deja app y base exactas (hacia delante o hacia atrás). Con `GYM_INSTALL_TEST_FAIL_MOVE` bloquea el último renombrado y la devolución de la carpeta original para comprobar que la compensación incompleta se conserva y se recupera. Tras el corte en `preparado` se registra un cobro y se comprueba que `-RecoverOnly` lo conserva (la base no se restaura). Con `GYM_INSTALL_TEST_HOLD_AT=<punto>` el instalador se pausa en una fase y el ensayo lanza un segundo `-RecoverOnly`, una segunda instalación y un bloqueo externo de `estado\.instalador.lock`, que deben fallar sin cambios; con `paquete_verificado` intenta sustituir el `.zip` tras verificarlo y comprueba que no puede y que se instala exactamente el paquete verificado. **Estos ganchos son solo para el ensayo; no los defina en un puesto real.**
+- **Dos puestos sobre la misma base (#83):** corta la sesión que tiene el bloqueo con la actualización y la reversión pausadas y comprueba que no siguen sin él; con otro puesto que actualiza la base entretanto, que ni la compensación ni `-RecoverOnly` restauran encima; lo mismo si un instalador antiguo restauró su respaldo; que `-RecoverOnly` no elimina una base nueva que otro puesto está migrando o que ya tiene datos (estos dos últimos, con `msdb` depurado); que una edición sin altas ni bajas también detiene la recuperación; que si el respaldo desaparece con la base cerrada, esta se reabre; que `-Rollback` con cambios posteriores exige el código mostrado y no descarta una visita registrada después de mostrarlo; que un corte durante un lote impide el siguiente; y que `-RecoverOnly -SkipDatabase` cierra esas operaciones sin tocar la base.
+- **Recuperación y reversión atadas a su operación (#111):** `-RecoverOnly -SkipDatabase` con otra `-ServerInstance` no cambia el acceso de esa base ni el journal; tampoco si la base es otra o su identidad no consta; con la base `OFFLINE` conserva la marca y, tras ejecutar tal cual el comando mostrado, la repetición la comprueba, la reabre y cierra la operación; un corte en `app_activada` con la base `OFFLINE` no se da por completado; y el código de `-ConfirmarPerdidaDatos` cambia con la operación, el respaldo y el puesto.
+- **Espera de conexión:** el ensayo amplía a 60 s la espera de `sqlcmd` para iniciar sesión (`SQLCMDLOGINTIMEOUT`, 8 s de serie), porque LocalDB puede tardar más en un runner cargado. No repite ningún script: agotada la espera, falla.
 - **Instalación nueva compensada:** con `-InitializeDatabase` en la instancia secundaria, un corte en `base_migrada` seguido de `-RecoverOnly` y un fallo inyectado al activar eliminan la base creada por la operación y cierran el journal; una actualización con `-InitializeDatabase` sobre la misma instancia de la aplicación sin base se acepta (comparación vía `master`).
 - **Instancias del ensayo:** el ensayo solo crea y borra instancias con nombre aleatorio propio; un `-SqlServerInstance` explícito debe existir y se usa sin crearlo ni borrarlo nunca (al final solo se eliminan las bases y el login que el ensayo creó en ella). Los nombres aleatorios son de 96 bits y cada uno se protege con un mutex con nombre antes de comprobar si existe; como `create` devuelve 0 aunque la instancia ya exista, tras `create` solo se adopta si su carpeta se creó después del instante previo a `create` y no tiene bases de usuario ni marcador previo y el token en `master` se añade con `sp_addextendedproperty`, que falla si ya existe otro marcador. Solo se borra una instancia que conserve el token de la corrida, y si la limpieza final falla cuenta como fallo.
 
@@ -542,7 +582,7 @@ Cualquier excepción no controlada cuenta como fallo. El resumen final informa d
 El runner de CI no sustituye al puesto del gimnasio. Para cerrar el criterio 1 del Issue #14 falta ensayar en el puesto real:
 
 - [ ] Instalar el paquete publicado por la CI en un **puesto Windows limpio** (sin Visual Studio ni SDK de desarrollo), con .NET Framework 4.8 y SQL Server Express.
-- [ ] Instalar el RTE DigitalPersona oficial de la bitness indicada por el diagnóstico y conectar el lector U.are.U 4500.
+- [ ] Instalar el RTE DigitalPersona oficial que corresponde a Windows (sección 6.2) y conectar el lector U.are.U 4500.
 - [ ] Ejecutar `Install-Gym.ps1` con `-VendorSdkPath` y `-AppSqlUser`, y archivar `estado\registro-puesto-*.json`.
 - [ ] Arrancar la aplicación con la **cuenta de operación** (sin privilegios de administrador) e iniciar sesión.
 - [ ] Enrolar una huella sintética de prueba y verificar el acceso (sección 8).
@@ -606,4 +646,65 @@ Para guardar los rechazos de acceso por huella (#59) aplique también [database/
 
 ```powershell
 sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/009_auditoria_rechazo_huella.sql"
+```
+
+Para cobrar y anular cobros pendientes hacen falta además la 007 y, después, [database/migrations/010_referencias_cobro_con_sesion.sql](../database/migrations/010_referencias_cobro_con_sesion.sql) (#69), que exige la sesión del operador en la emisión y la anulación de referencias. Aplíquela con la aplicación cerrada en todos los puestos y actualícelos a la vez: la versión anterior de la aplicación no puede cobrar contra una base con la 010, tampoco tras un `-Rollback -SkipDatabase` (el `-Rollback` normal restaura también la base).
+
+Para registrar o reemplazar huellas y para que un cambio hecho en un puesto llegue a los lectores de los demás (#81) aplique también [database/migrations/011_version_huellas.sql](../database/migrations/011_version_huellas.sql):
+
+```powershell
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/011_version_huellas.sql"
+```
+
+Actualice la aplicación de todos los puestos: una versión anterior no consulta `dbo.VersionHuellas` y seguiría aceptando una huella retirada hasta reiniciarse. La 011 añade un trigger a `dbo.Miembros`; un script propio que use `OUTPUT INSERTED...` sobre esa tabla debe usar `OUTPUT ... INTO` o `SCOPE_IDENTITY()`.
+
+Los `.sql` de `database/`, `Configure-SqlLeastPrivilege.sql` y `Reparar-ProcedimientosSesion.sql` están en UTF-8 **con BOM**; consérvelo al editarlos. Sin él, `sqlcmd.exe` los lee con la página de códigos de Windows e instala los mensajes con los acentos corruptos (`sesiÃ³n`). Una base que ya los tenga así se corrige al reaplicar las migraciones; los textos de auditoría ya escritos no se modifican.
+
+El instalador registra en la base la última migración aplicada (propiedad extendida `GymMigracionAplicada`) y **rechaza, antes de respaldar o migrar, un paquete cuyas migraciones sean anteriores**: reejecutarlas devolvería procedimientos antiguos, como los de referencias de cobro sin sesión. Una base migrada a mano no tiene ese registro, pero la 010 se reconoce por sus procedimientos. Para volver a una versión previa use `-Rollback`. La comparación usa solo el número más alto, sin exigir que sean consecutivos, y cada instalación reejecuta todas las migraciones del paquete. Por eso una base que recibió la 012 sin la 011 acepta después un paquete con ambas y aplica la 011; uno que llegue solo hasta la 011 se rechaza.
+
+La base se protege además a sí misma, sin depender del instalador: la 010 crea el trigger `TR_GymReferenciasCobro_ExigirSesion`, que rechaza (error 50110) cualquier versión de `usp_ReferenciaCobro_Emitir` o `usp_ReferenciaCobro_Anular` que no exija la sesión. La 007 de un paquete antiguo, ejecutada por su propio instalador o a mano, falla y se revierte entera. No lo deshabilite.
+
+**Varios puestos:** actualícelos de uno en uno. El instalador toma un bloqueo exclusivo por base en la instancia SQL (`sp_getapplock`) desde antes de comprobar la versión hasta terminar, también al revertir o recuperar. Si otro puesto está migrando, espera 30 segundos y cancela sin cambios; vuelva a intentarlo cuando el otro termine. Todo lo que modifica la base (creación, migraciones, permisos, restauración y eliminación) se ejecuta en la misma conexión que tiene el bloqueo: si se corta, SQL Server suelta el bloqueo y aborta el script a la vez, y el instalador no sigue sin él. Por eso las migraciones no pueden usar comandos propios de `sqlcmd` (`:r`, `:setvar`); `GO`, solo en su propia línea y fuera de comentarios y literales.
+
+**Paquetes antiguos:** el instalador que viaja en un paquete ya distribuido no se puede corregir. Lo que protege de él y lo que no:
+
+| Situación | Protección |
+| :--- | :--- |
+| Paquete antiguo cuya 007 es anterior a la 010, sobre una base con la 010 | El trigger de la base la rechaza (50110). El instalador antiguo restaura entonces el respaldo que hizo al empezar. |
+| Paquete antiguo **con** bloqueo (desde #69) mientras otro puesto migra | Espera y cancela sin cambios. |
+| Puesto actualizado con el instalador actual que falla o se recupera después de que un instalador antiguo migrara o restaurara la base | Lo detecta en la propia base (marca, nivel de migraciones y datos registrados) o en `msdb`, y no restaura ni elimina. Si el antiguo solo repitió las mismas migraciones, nadie registró nada y `msdb` se depuró, no se distingue, pero tampoco hay datos que perder. |
+| Paquete antiguo **sin** bloqueo (anterior a #69), o con él pero que perdió la conexión que lo mantenía, que respaldó antes de que otro puesto migrara y falla después | **Ninguna.** Restaura su respaldo y se pierden la migración y los cobros posteriores. SQL Server no permite impedir un `RESTORE` desde la propia base. |
+| `-RecoverOnly` o `-Rollback` lanzados con los scripts de un paquete antiguo | **Ninguna** de estas comprobaciones. Use siempre los scripts del paquete más reciente. Ante una operación pendiente de un instalador anterior, que no dejaba marca, se detienen y ofrecen la salida de 10.6. |
+
+Por tanto: retire los paquetes antiguos de los puestos y de las carpetas compartidas, no los ejecute sobre una base ya actualizada y no actualice dos puestos a la vez. Si un instalador antiguo falló mientras otro puesto actualizaba, no cobre: ejecute `-DiagnoseOnly` en el puesto actualizado. Si faltan migraciones, cierre la aplicación en todos los puestos y reinstale el paquete más reciente con `-Force`; los cobros perdidos solo se pueden recuperar de un respaldo posterior a ellos.
+
+```powershell
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/007_anulacion_titularidad.sql"
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/010_referencias_cobro_con_sesion.sql"
+```
+
+Por último aplique [database/migrations/012_importes_no_negativos.sql](../database/migrations/012_importes_no_negativos.sql) (#78), que rechaza importes negativos en planes, cobros y visitas (0 se admite como cortesía). No modifica datos; si muestra un `AVISO`, hay importes negativos anteriores que conviene revisar ([COMPROBANTES.md](COMPROBANTES.md), sección 2):
+
+```powershell
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/012_importes_no_negativos.sql"
+```
+
+Después aplique [database/migrations/013_configuracion_limpieza.sql](../database/migrations/013_configuracion_limpieza.sql): índices por fecha y procedimientos de la pantalla Configuración ([CONFIGURACION.md](CONFIGURACION.md)). No modifica datos.
+
+Para cobrar varios periodos de un plan en un solo pago (#60) aplique [database/migrations/014_periodos_por_pago.sql](../database/migrations/014_periodos_por_pago.sql) ([COMPROBANTES.md](COMPROBANTES.md), secciones 1 y 2). Añade `dbo.Pagos.Periodos`, con 1 en los pagos existentes, y dos restricciones; no cambia importes, folios ni vigencias. Aplíquela sin cobros en curso, porque bloquea `dbo.Pagos` mientras se ejecuta. Un puesto con la aplicación anterior sigue cobrando un periodo:
+
+```powershell
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/014_periodos_por_pago.sql"
+```
+
+Para que dos cambios de contraseña, restablecimientos o bajas de cuenta simultáneos no se interbloqueen (error `1205`, #108) aplique [database/migrations/015_indice_sesiones_operador.sql](../database/migrations/015_indice_sesiones_operador.sql). Solo añade un índice a `dbo.SesionesOperador`; la aplicación funciona igual sin él:
+
+```powershell
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/015_indice_sesiones_operador.sql"
+```
+
+Para vender productos del gimnasio aparte de las membresías aplique [database/migrations/016_ventas_productos.sql](../database/migrations/016_ventas_productos.sql) ([VENTAS.md](VENTAS.md)). Crea el catálogo, las ventas, la anulación de intentos de venta sin confirmar y la vista única de ingresos `dbo.vw_Ingresos`, con sus permisos. No modifica pagos, visitas ni socios, y no crea productos. Una aplicación actualizada sobre una base sin la 016 sigue cobrando membresías y visitas:
+
+```powershell
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/016_ventas_productos.sql"
 ```

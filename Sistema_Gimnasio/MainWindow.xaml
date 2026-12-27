@@ -10,8 +10,7 @@
         <BooleanToVisibilityConverter x:Key="BoolToVis"/>
     </Window.Resources>
     <!-- Design: C# WPF UI | How to Design Flat Data Table Dashboard in WPF (Customize Datagrid) -->
-    <Border Background="{DynamicResource WindowBg}" CornerRadius="18"
-            BorderBrush="{DynamicResource CardBorder}" BorderThickness="1"
+    <Border Background="{DynamicResource WindowBg}" CornerRadius="30"
             MouseDown="Border_MouseDown"
             MouseLeftButtonDown="Border_MouseLeftButtonDown" Margin="0,0,0,-6">
         <Grid>
@@ -26,25 +25,9 @@
                 <RowDefinition Height="*" />
             </Grid.RowDefinitions>
 
-            <!--Fondo del menú lateral: material más denso que el contenido; ocupa toda la altura-->
-            <Border Grid.RowSpan="2" Background="{DynamicResource SidebarBg}"
-                    BorderBrush="{DynamicResource Line}" BorderThickness="0,0,1,0">
-                <Border.Style>
-                    <Style TargetType="Border">
-                        <Setter Property="Width" Value="210"/>
-                        <Setter Property="CornerRadius" Value="17,0,0,17"/>
-                        <Style.Triggers>
-                            <DataTrigger Binding="{Binding IsChecked, ElementName=hamburguerMenu}" Value="False">
-                                <Setter Property="Width" Value="85"/>
-                            </DataTrigger>
-                        </Style.Triggers>
-                    </Style>
-                </Border.Style>
-            </Border>
-
             <!--Icono del menú-->
             <ToggleButton x:Name="hamburguerMenu" IsChecked="True" Width="40" Height="40"
-                          HorizontalAlignment="Left" Margin="22.5,20,0,33" Foreground="{DynamicResource Ink}"
+                          HorizontalAlignment="Left" Margin="22.5,20,0,33" Foreground="{DynamicResource Brand}"
                           AutomationProperties.Name="Menú lateral">
                 <ToggleButton.Style>
                     <Style TargetType="ToggleButton">
@@ -64,7 +47,7 @@
                                 <Setter Property="ToolTip" Value="Contraer menú"/>
                             </Trigger>
                             <Trigger Property="IsMouseOver" Value="True">
-                                <Setter Property="Background" Value="{DynamicResource Soft}"/>
+                                <Setter Property="Background" Value="{DynamicResource GrayBg}"/>
                             </Trigger>
                         </Style.Triggers>
                     </Style>
@@ -81,7 +64,7 @@
                 </Grid.ColumnDefinitions>
 
                 <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,14,0">
-                    <Border Background="{DynamicResource Soft}" BorderBrush="{DynamicResource Line}" BorderThickness="1" CornerRadius="12" Padding="10,4" Margin="0,0,8,0">
+                    <Border Background="{DynamicResource Soft}" BorderBrush="{DynamicResource Brand}" BorderThickness="1" CornerRadius="12" Padding="10,4" Margin="0,0,8,0">
                         <TextBlock x:Name="txtOperadorActual"
                                    Text="Operador"
                                    Foreground="{DynamicResource Ink}"
@@ -110,13 +93,13 @@
                     </Button>
                 </StackPanel>
 
-                <Button x:Name="minimizeButton" Grid.Column="1" Style="{DynamicResource topButton}" Click="minimizeButton_Click">
+                <Button x:Name="minimizeButton" AutomationProperties.Name="Minimizar" Grid.Column="1" Style="{DynamicResource topButton}" Click="minimizeButton_Click">
                     <Icon:PackIconMaterial Kind="WindowMinimize" Width="15" Height="15"/>
                 </Button>
-                <Button x:Name="maximizingButton" Grid.Column="2" Style="{DynamicResource topButton}" Click="maximizingButton_Click">
+                <Button x:Name="maximizingButton" AutomationProperties.Name="Maximizar o restaurar" Grid.Column="2" Style="{DynamicResource topButton}" Click="maximizingButton_Click">
                     <Icon:PackIconMaterial Kind="WindowMaximize" Width="15" Height="15"/>
                 </Button>
-                <Button x:Name="closeButton" Grid.Column="3" Style="{DynamicResource topButton}" Click="closeButton_Click_1">
+                <Button x:Name="closeButton" AutomationProperties.Name="Cerrar" Grid.Column="3" Style="{DynamicResource topButton}" Click="closeButton_Click_1">
                     <Icon:PackIconMaterial Kind="Close" Width="15" Height="15"/>
                 </Button>
             </Grid>
@@ -126,29 +109,24 @@
                      HorizontalAlignment="Left" VerticalAlignment="Top" Margin="22,11,0,0"
                      Tag="Buscar miembro  (Ctrl+K)" ToolTip="Buscar un miembro (Ctrl+K)" KeyDown="txtBusquedaGlobal_KeyDown"/>
 
-            <Border Grid.Row="1" Background="Transparent">
+            <Border Grid.Row="1" Background="{DynamicResource SidebarBg}">
                 <Border.Style>
                     <Style TargetType="Border">
                         <Setter Property="Width" Value="210"/>
-                        <Setter Property="CornerRadius" Value="0,0,0,17"/>
+                        <Setter Property="CornerRadius" Value="0,50,0,30"/>
                         <Style.Triggers>
                             <DataTrigger Binding="{Binding IsChecked, ElementName=hamburguerMenu}" Value="False">
                                 <!-- 15 px de margen + 20 px de espacio a cada lado del icono de 15 px. -->
                                 <Setter Property="Width" Value="85"/>
-                                <Setter Property="CornerRadius" Value="0,0,0,17"/>
+                                <Setter Property="CornerRadius" Value="0,24,0,30"/>
                             </DataTrigger>
                         </Style.Triggers>
                     </Style>
                 </Border.Style>
-                <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-                <DockPanel LastChildFill="False">
-                    <DockPanel.Resources>
-                        <Style TargetType="TextBlock">
-                            <Setter Property="Visibility" Value="{Binding IsChecked, ElementName=hamburguerMenu, Converter={StaticResource BoolToVis}}"/>
-                        </Style>
-                    </DockPanel.Resources>
+                <!--El logo sobresale por encima del menú: queda fuera del desplazamiento, que lo recortaría-->
+                <DockPanel>
                     <!--Menu logo-->
-                    <Border Padding="2" Background="{DynamicResource CardBg}" BorderBrush="{DynamicResource CardBorder}" BorderThickness="1" CornerRadius="100" DockPanel.Dock="Top"
+                    <Border Padding="3" Background="{DynamicResource CardBg}" CornerRadius="100" DockPanel.Dock="Top"
                             HorizontalAlignment="Center" ToolTip="Gimnasio Zona Fitness">
                         <Border.Style>
                             <Style TargetType="Border">
@@ -170,14 +148,27 @@
                             </Ellipse.Fill>
                         </Ellipse>
                     </Border>
-
+                    <!--Boton Configuracion (solo admin): fijo al pie del menu, fuera del desplazamiento-->
+                    <StackPanel DockPanel.Dock="Bottom" Margin="0,4,0,18">
+                        <Button x:Name="configuracionButton" ToolTip="Configuración" Style="{StaticResource menuButton}" Click="configuracionButton_Click">
+                            <StackPanel Orientation="Horizontal">
+                                <Icon:PackIconMaterial Kind="Cog" Style="{StaticResource menuButtonIcon}"/>
+                                <TextBlock x:Name="txtConfiguracion" Text="Configuración"
+                                           Visibility="{Binding IsChecked, ElementName=hamburguerMenu, Converter={StaticResource BoolToVis}}"/>
+                            </StackPanel>
+                        </Button>
+                    </StackPanel>
+                <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                <DockPanel LastChildFill="False" Margin="0,0,0,8">
+                    <DockPanel.Resources>
+                        <Style TargetType="TextBlock">
+                            <Setter Property="Visibility" Value="{Binding IsChecked, ElementName=hamburguerMenu, Converter={StaticResource BoolToVis}}"/>
+                        </Style>
+                    </DockPanel.Resources>
                     <!--Titulo del menú-->
                     <!-- Sin Style explícito: conserva el estilo implícito que oculta el texto en modo compacto -->
-                    <TextBlock Text="Zona Fitness" FontFamily="{StaticResource FuenteTitulo}" FontSize="22" Foreground="{DynamicResource Ink}"
-                               DockPanel.Dock="Top" TextAlignment="Center" />
-                    <!--Etiqueta de sección (se oculta con el menú compacto, igual que los textos)-->
-                    <TextBlock Text="SECCIONES" Foreground="{DynamicResource Muted}" FontSize="11" FontWeight="SemiBold"
-                               DockPanel.Dock="Top" Margin="26,22,0,6"/>
+                    <TextBlock Text="Gimnasio Zona Fitness" Foreground="{DynamicResource SidebarInk}" FontSize="18" FontWeight="SemiBold"
+                               DockPanel.Dock="Top" TextAlignment="Center" Margin="0,0,0,14"/>
                     <!--Botones del menú-->
                     <StackPanel DockPanel.Dock="Top">
                         <Button x:Name="InicioButton" ToolTip="Inicio" Style="{StaticResource menuButton}" Click="InicioButton_Click">
@@ -223,6 +214,15 @@
                             </StackPanel>
                         </Button>
                     </StackPanel>
+                    <!--Boton Ventas de productos-->
+                    <StackPanel DockPanel.Dock="Top">
+                        <Button x:Name="ventasButton" ToolTip="Ventas" Style="{StaticResource menuButton}" Click="ventasButton_Click">
+                            <StackPanel Orientation="Horizontal">
+                                <Icon:PackIconMaterial Kind="CartOutline" Style="{StaticResource menuButtonIcon}"/>
+                                <TextBlock Text="Ventas"/>
+                            </StackPanel>
+                        </Button>
+                    </StackPanel>
                     <!--Boton Sistema de acceso-->
                     <StackPanel DockPanel.Dock="Top">
                         <Button x:Name="accesoButton" ToolTip="Sistema de acceso" Style="{StaticResource menuButton}" Click="acessoButton_Click">
@@ -232,73 +232,36 @@
                             </StackPanel>
                         </Button>
                     </StackPanel>
-                    <!--Boton Bloquear · modo acceso (pantalla completa; salir pide la sesión de operador)-->
-                    <StackPanel DockPanel.Dock="Top">
-                        <Button x:Name="bloquearAccesoButton" ToolTip="Bloquear · modo acceso: pantalla completa de recepción; para salir se pide la sesión de operador"
-                                Style="{StaticResource menuButton}" Click="bloquearAccesoButton_Click">
-                            <StackPanel Orientation="Horizontal">
-                                <Icon:PackIconMaterial Kind="LockOutline" Style="{StaticResource menuButtonIcon}"/>
-                                <TextBlock Text="Bloquear · modo acceso" FontSize="12"/>
-                            </StackPanel>
-                        </Button>
-                    </StackPanel>
-                    <!--Boton Usuarios (solo admin)-->
-                    <StackPanel DockPanel.Dock="Top">
-                        <Button x:Name="usuariosButton" ToolTip="Usuarios" Style="{StaticResource menuButton}" Click="usuariosButton_Click">
-                            <StackPanel Orientation="Horizontal">
-                                <Icon:PackIconMaterial Kind="AccountMultiple" Style="{StaticResource menuButtonIcon}"/>
-                                <TextBlock Text="Usuarios"/>
-                            </StackPanel>
-                        </Button>
-                    </StackPanel>
-                    <!--Boton Auditoria (solo admin)-->
-                    <StackPanel DockPanel.Dock="Top">
-                        <Button x:Name="auditoriaButton" ToolTip="Auditoría" Style="{StaticResource menuButton}" Click="auditoriaButton_Click">
-                            <StackPanel Orientation="Horizontal">
-                                <Icon:PackIconMaterial Kind="FileDocument" Style="{StaticResource menuButtonIcon}"/>
-                                <TextBlock Text="Auditoría"/>
-                            </StackPanel>
-                        </Button>
-                    </StackPanel>
-
-                    <!--Atajos-->
-                    <TextBlock Text="ATAJOS" Foreground="{DynamicResource Muted}" FontSize="11" FontWeight="SemiBold"
-                               DockPanel.Dock="Top" Margin="26,22,0,6"/>
-                    <StackPanel DockPanel.Dock="Top">
-                        <Button x:Name="atajoPagoButton" Height="34" Margin="15,1" ToolTip="Registrar pago (Ctrl+P)" Style="{StaticResource menuButton}" Click="atajoPago_Click">
-                            <StackPanel Orientation="Horizontal">
-                                <Icon:PackIconMaterial Kind="CashPlus" Style="{StaticResource menuButtonIcon}"/>
-                                <TextBlock Text="Registrar pago"/>
-                            </StackPanel>
-                        </Button>
-                    </StackPanel>
-                    <StackPanel DockPanel.Dock="Top">
-                        <Button x:Name="atajoMiembroButton" Height="34" Margin="15,1" ToolTip="Nuevo miembro (Ctrl+N)" Style="{StaticResource menuButton}" Click="atajoMiembro_Click">
-                            <StackPanel Orientation="Horizontal">
-                                <Icon:PackIconMaterial Kind="AccountPlusOutline" Style="{StaticResource menuButtonIcon}"/>
-                                <TextBlock Text="Nuevo miembro"/>
-                            </StackPanel>
-                        </Button>
-                    </StackPanel>
-                    <StackPanel DockPanel.Dock="Top">
-                        <Button x:Name="atajoVisitaButton" Height="34" Margin="15,1" ToolTip="Pase de día (Ctrl+D)" Style="{StaticResource menuButton}" Click="atajoVisita_Click">
-                            <StackPanel Orientation="Horizontal">
-                                <Icon:PackIconMaterial Kind="TicketOutline" Style="{StaticResource menuButtonIcon}"/>
-                                <TextBlock Text="Pase de día"/>
-                            </StackPanel>
-                        </Button>
-                    </StackPanel>
-
                 </DockPanel>
                 </ScrollViewer>
+                </DockPanel>
 
             </Border>
-            <ContentControl x:Name="MainContent"
-                Grid.Column="1"
-                Grid.Row="1"
-                Margin="0,0,0,0"
-                HorizontalAlignment="Stretch"
-                VerticalAlignment="Stretch"/>
+            <DockPanel Grid.Column="1" Grid.Row="1">
+                <!--Aviso de migraciones pendientes: no bloquea nada y se puede ocultar hasta el próximo inicio de sesión-->
+                <Border x:Name="avisoMigraciones" DockPanel.Dock="Top" Visibility="Collapsed"
+                        Background="{DynamicResource WarnBg}" BorderBrush="{DynamicResource Warn}" BorderThickness="1"
+                        CornerRadius="8" Padding="14,10" Margin="20,0,20,12">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel>
+                            <TextBlock x:Name="txtMigracionesTitulo" Foreground="{DynamicResource Warn}" FontSize="14" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                            <ScrollViewer MaxHeight="150" VerticalScrollBarVisibility="Auto" Margin="0,4,0,0">
+                                <TextBlock x:Name="txtMigracionesDetalle" Foreground="{DynamicResource Ink}" FontSize="12" LineHeight="18" TextWrapping="Wrap"/>
+                            </ScrollViewer>
+                        </StackPanel>
+                        <Button x:Name="ocultarMigracionesButton" Grid.Column="1" Content="Ocultar" Width="80" Height="30" Margin="14,0,0,0"
+                                VerticalAlignment="Top" Background="{DynamicResource GrayBg}" Foreground="{DynamicResource Ink}"
+                                BorderThickness="0" Cursor="Hand" Click="ocultarMigracionesButton_Click"/>
+                    </Grid>
+                </Border>
+                <ContentControl x:Name="MainContent"
+                    HorizontalAlignment="Stretch"
+                    VerticalAlignment="Stretch"/>
+            </DockPanel>
         </Grid>
 
     </Border>

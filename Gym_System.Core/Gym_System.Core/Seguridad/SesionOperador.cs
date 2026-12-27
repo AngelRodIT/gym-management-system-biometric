@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Security.Cryptography;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace Gym_System.Core
@@ -12,7 +14,8 @@ namespace Gym_System.Core
     /// Iniciar sesión es internal para que únicamente ServicioOperadores tras verificar credenciales establezca sesión.
     /// Al cerrar sesión, bloquear o salir de la aplicación, revoca de forma síncrona (con tiempo límite corto) la sesión
     /// en SQL Server; si la revocación falla, persiste solo el SHA-256 del token pendiente y reintenta al siguiente inicio
-    /// o conexión. Al registrar actividad, renueva periódicamente la expiración deslizante de 10 minutos en el servidor.
+    /// o conexión. <see cref="CerrarSinRevocar"/> cierra igual pero deja la revocación al llamador, para no esperar a SQL en la
+    /// interfaz. Al registrar actividad, renueva periódicamente la expiración deslizante de 10 minutos en el servidor.
     /// </summary>
     public static class SesionOperador
     {
@@ -155,6 +158,31 @@ namespace Gym_System.Core
             }
         }
 
+        /// <summary>
+        /// Número de la sesión actual: cambia al iniciar o cerrar sesión, aunque vuelva a entrar el mismo operador, y se conserva
+        /// al cambiar su rol o su clave. Sirve para descartar el resultado de una consulta que pidió una sesión anterior.
+        /// </summary>
+        public static long Generacion
+        {
+            get
+            {
+                lock (_sync)
+                {
+                    return _generacionSesion;
+                }
+            }
+        }
+
+        /// <summary>Operador y número de la sesión actual, leídos a la vez.</summary>
+        internal static OperadorAutenticado ObtenerActual(out long generacion)
+        {
+            lock (_sync)
+            {
+                generacion = _generacionSesion;
+                return _actual;
+            }
+        }
+
         public static bool EstaAutenticado
         {
             get
@@ -208,13 +236,14 @@ namespace Gym_System.Core
             NotificarCambio(operador);
         }
 
-        internal static OperadorAutenticado ActualizarRolEnSesion(string nuevoRol)
+        /// <summary>Con <paramref name="generacionEsperada"/>, solo cambia esa sesión; devuelve null si ya no es la actual.</summary>
+        internal static OperadorAutenticado ActualizarRolEnSesion(string nuevoRol, long? generacionEsperada = null)
         {
             OperadorAutenticado actualizado = null;
             lock (_syncConfirmacion)
             lock (_sync)
             {
-                if (_actual == null)
+                if (_actual == null || (generacionEsperada.HasValue && _generacionSesion != generacionEsperada.Value))
                 {
                     return null;
                 }
@@ -302,6 +331,38 @@ namespace Gym_System.Core
         public static void Cerrar()
         {
             CerrarInterno(null, null, null);
+        }
+
+        /// <summary>
+        /// Cierra la sesión de este puesto sin esperar a SQL. Devuelve la revocación en el servidor, que nunca lanza, para ejecutarla en
+        /// segundo plano. El token queda anotado como pendiente desde antes de intentarlo: si falla o la aplicación termina a medias, se
+        /// reintenta como cualquier otra revocación pendiente (#125).
+        /// </summary>
+        internal static Action CerrarSinRevocar()
+        {
+            Action revocar = () => { };
+            CerrarInterno(null, null, null, (cerrador, token) =>
+            {
+                string pendiente = RegistrarPendienteRevocacion(token);
+                byte[] copia = (byte[])token.Clone();
+                revocar = () =>
+                {
+                    try
+                    {
+                        cerrador(copia);
+                        EliminarPendientes(new List<string> { pendiente }, ObtenerAhoraUtc());
+                    }
+                    catch
+                    {
+                        // Sigue pendiente: se reintenta en el siguiente inicio de sesión o arranque.
+                    }
+                    finally
+                    {
+                        Array.Clear(copia, 0, copia.Length);
+                    }
+                };
+            });
+            return revocar;
         }
 
         /// <summary>
@@ -425,7 +486,7 @@ namespace Gym_System.Core
             return CerrarInterno(generacionEsperada, esperado.Id, motivoFin);
         }
 
-        private static bool CerrarInterno(long? generacionEsperada, long? operadorIdEsperado, string motivoSiNoTiene)
+        private static bool CerrarInterno(long? generacionEsperada, long? operadorIdEsperado, string motivoSiNoTiene, Action<Action<byte[]>, byte[]> diferirRevocacion = null)
         {
             byte[] tokenServidor = null;
             TimeSpan timeout;
@@ -465,7 +526,11 @@ namespace Gym_System.Core
             }
 
             Action<byte[]> cerrador = CerradorSesionServidor;
-            if (tokenServidor != null && cerrador != null)
+            if (tokenServidor != null && cerrador != null && diferirRevocacion != null)
+            {
+                diferirRevocacion(cerrador, tokenServidor);
+            }
+            else if (tokenServidor != null && cerrador != null)
             {
                 bool revocado = IntentarEjecutarConTimeout(() => cerrador(tokenServidor), timeout);
                 if (!revocado)
@@ -575,6 +640,12 @@ namespace Gym_System.Core
         /// </summary>
         public static bool RegistrarActividad(DateTime? ahoraUtc = null, TimeSpan? limite = null)
         {
+            return RegistrarActividad(ahoraUtc, limite, null);
+        }
+
+        /// <summary>Con <paramref name="generacionEsperada"/>, solo cuenta para esa sesión; false si ya no es la actual.</summary>
+        internal static bool RegistrarActividad(DateTime? ahoraUtc, TimeSpan? limite, long? generacionEsperada)
+        {
             TimeSpan umbral = limite ?? TiempoInactividadPorDefecto;
             if (umbral <= TimeSpan.Zero)
             {
@@ -584,9 +655,11 @@ namespace Gym_System.Core
             DateTime marca = ahoraUtc ?? ObtenerAhoraUtc();
             byte[] tokenARenovar = null;
             TimeSpan timeout;
+            long generacion;
             lock (_sync)
             {
-                if (_actual == null)
+                generacion = _generacionSesion;
+                if (_actual == null || (generacionEsperada.HasValue && generacion != generacionEsperada.Value))
                 {
                     return false;
                 }
@@ -601,7 +674,7 @@ namespace Gym_System.Core
                 tokenARenovar = TokenARenovarSegunIntervalo(marca);
             }
 
-            return RenovarEnServidor(tokenARenovar, timeout);
+            return ConsultarServidorConToken(RenovadorSesionServidor, tokenARenovar, timeout, generacion);
         }
 
         /// <summary>
@@ -614,12 +687,20 @@ namespace Gym_System.Core
         /// </summary>
         public static bool VerificarVigenciaServidor(DateTime? ahoraUtc = null)
         {
+            return VerificarVigenciaServidor(ahoraUtc, null);
+        }
+
+        /// <summary>Con <paramref name="generacionEsperada"/>, solo consulta por esa sesión; false si ya no es la actual.</summary>
+        internal static bool VerificarVigenciaServidor(DateTime? ahoraUtc, long? generacionEsperada)
+        {
             DateTime marca = ahoraUtc ?? ObtenerAhoraUtc();
             byte[] tokenAVerificar = null;
             TimeSpan timeout;
+            long generacion;
             lock (_sync)
             {
-                if (_actual == null)
+                generacion = _generacionSesion;
+                if (_actual == null || (generacionEsperada.HasValue && generacion != generacionEsperada.Value))
                 {
                     return false;
                 }
@@ -633,7 +714,7 @@ namespace Gym_System.Core
                 tokenAVerificar = TokenAVerificarSegunIntervalo(marca);
             }
 
-            return ConsultarServidorConToken(VerificadorVigenciaSesionServidor, tokenAVerificar, timeout);
+            return ConsultarServidorConToken(VerificadorVigenciaSesionServidor, tokenAVerificar, timeout, generacion);
         }
 
         // Debe llamarse dentro de lock (_sync) con una sesión abierta: devuelve el token solo si toca renovar según el intervalo.
@@ -668,12 +749,8 @@ namespace Gym_System.Core
             return null;
         }
 
-        private static bool RenovarEnServidor(byte[] tokenARenovar, TimeSpan timeout)
-        {
-            return ConsultarServidorConToken(RenovadorSesionServidor, tokenARenovar, timeout);
-        }
-
-        private static bool ConsultarServidorConToken(Func<byte[], bool> accionServidor, byte[] token, TimeSpan timeout)
+        // generacion: la sesión a la que pertenece el token. Mientras responde el servidor puede haberse abierto otra, que no se toca.
+        private static bool ConsultarServidorConToken(Func<byte[], bool> accionServidor, byte[] token, TimeSpan timeout, long generacion)
         {
             if (token != null && accionServidor != null)
             {
@@ -694,7 +771,7 @@ namespace Gym_System.Core
                 {
                     lock (_sync)
                     {
-                        if (_actual != null && _motivoFinSesion == null)
+                        if (_actual != null && _generacionSesion == generacion && _motivoFinSesion == null)
                         {
                             _motivoFinSesion = MotivoFinServidor;
                         }
@@ -828,11 +905,12 @@ namespace Gym_System.Core
             }
         }
 
-        private static void RegistrarPendienteRevocacion(byte[] tokenServidor)
+        // Devuelve el SHA-256 anotado (null si el token no es válido).
+        private static string RegistrarPendienteRevocacion(byte[] tokenServidor)
         {
             if (tokenServidor == null || tokenServidor.Length != 32)
             {
-                return;
+                return null;
             }
 
             string hashHex;
@@ -843,10 +921,8 @@ namespace Gym_System.Core
             }
 
             DateTime ahoraUtc = ObtenerAhoraUtc();
-            lock (_syncPendientes)
+            ModificarPendientes(ahoraUtc, () =>
             {
-                CargarArchivoPendientesEnBloqueo(ahoraUtc);
-                PurgarPendientesExpiradosEnBloqueo(ahoraUtc);
                 if (_pendientesMemoria.Count >= MaxPendientesRevocacion && !_pendientesMemoria.ContainsKey(hashHex))
                 {
                     string masAntiguo = null;
@@ -867,7 +943,65 @@ namespace Gym_System.Core
                 }
 
                 _pendientesMemoria[hashHex] = ahoraUtc;
-                GuardarArchivoPendientesEnBloqueo();
+            });
+
+            return hashHex;
+        }
+
+        /// <summary>Lo que se espera a otra instancia de la aplicación que esté escribiendo los pendientes (seam de pruebas).</summary>
+        internal static TimeSpan EsperaOtraInstanciaPendientes { get; set; } = TimeSpan.FromMilliseconds(300);
+
+        /// <summary>Pone el archivo temporal (primer argumento) en el lugar del de pendientes (seam de pruebas).</summary>
+        internal static Action<string, string> PublicarPendientes { get; set; } = SustituirArchivo;
+
+        // Leer, cambiar y guardar con las demás instancias fuera: si no, la última en escribir borraría lo que otra anotó entretanto. Si no
+        // se consigue a tiempo, o no se pudo leer lo que hay, el cambio queda en memoria y se guarda con el siguiente (#125).
+        private static void ModificarPendientes(DateTime ahoraUtc, Action cambio)
+        {
+            lock (_syncPendientes)
+            {
+                using (FileStream exclusion = TomarExclusionPendientes(ObtenerRutaArchivoPendientes()))
+                {
+                    bool leido = CargarArchivoPendientesEnBloqueo(ahoraUtc);
+                    PurgarPendientesExpiradosEnBloqueo(ahoraUtc);
+                    cambio();
+                    if (exclusion != null && leido)
+                    {
+                        GuardarArchivoPendientesEnBloqueo();
+                    }
+                }
+            }
+        }
+
+        // Un archivo vacío que solo una instancia puede tener abierto; Windows lo suelta también si el proceso termina de golpe.
+        private static FileStream TomarExclusionPendientes(string ruta)
+        {
+            if (string.IsNullOrWhiteSpace(ruta))
+            {
+                return null;
+            }
+
+            Stopwatch espera = Stopwatch.StartNew();
+            while (true)
+            {
+                try
+                {
+                    string dir = Path.GetDirectoryName(ruta);
+                    if (!string.IsNullOrWhiteSpace(dir))
+                    {
+                        Directory.CreateDirectory(dir);
+                    }
+
+                    return new FileStream(ruta + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                }
+                catch (IOException) when (espera.Elapsed < EsperaOtraInstanciaPendientes)
+                {
+                    Thread.Sleep(20);
+                }
+                catch
+                {
+                    return null;
+                }
             }
         }
 
@@ -879,7 +1013,7 @@ namespace Gym_System.Core
                 CargarArchivoPendientesEnBloqueo(ahoraUtc);
                 if (PurgarPendientesExpiradosEnBloqueo(ahoraUtc))
                 {
-                    GuardarArchivoPendientesEnBloqueo();
+                    ModificarPendientes(ahoraUtc, () => { });
                 }
 
                 foreach (KeyValuePair<string, DateTime> kv in _pendientesMemoria)
@@ -897,17 +1031,13 @@ namespace Gym_System.Core
 
         private static void EliminarPendientes(List<string> hashesHex, DateTime ahoraUtc)
         {
-            lock (_syncPendientes)
+            ModificarPendientes(ahoraUtc, () =>
             {
-                CargarArchivoPendientesEnBloqueo(ahoraUtc);
                 for (int i = 0; i < hashesHex.Count; i++)
                 {
                     _pendientesMemoria.Remove(hashesHex[i]);
                 }
-
-                PurgarPendientesExpiradosEnBloqueo(ahoraUtc);
-                GuardarArchivoPendientesEnBloqueo();
-            }
+            });
         }
 
         private static string ObtenerRutaArchivoPendientes()
@@ -933,18 +1063,33 @@ namespace Gym_System.Core
             }
         }
 
-        private static void CargarArchivoPendientesEnBloqueo(DateTime ahoraUtc)
+        // Sin impedir que otra instancia lo sustituya mientras se lee.
+        private static string[] LeerLineasPendientes(string ruta)
+        {
+            using (StreamReader lector = new StreamReader(new FileStream(ruta, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)))
+            {
+                return lector.ReadToEnd().Split('\n');
+            }
+        }
+
+        // Devuelve false si hay algo que no se pudo leer: guardar entonces lo borraría.
+        private static bool CargarArchivoPendientesEnBloqueo(DateTime ahoraUtc)
         {
             string ruta = ObtenerRutaArchivoPendientes();
-            if (string.IsNullOrWhiteSpace(ruta) || !File.Exists(ruta))
+            if (string.IsNullOrWhiteSpace(ruta))
             {
-                return;
+                return true;
             }
 
             try
             {
-                string[] lineas = File.ReadAllLines(ruta);
-                for (int i = 0; i < lineas.Length; i++)
+                List<string> lineas = new List<string>();
+                if (File.Exists(ruta))
+                {
+                    lineas.AddRange(LeerLineasPendientes(ruta));
+                }
+
+                for (int i = 0; i < lineas.Count; i++)
                 {
                     string linea = (lineas[i] ?? string.Empty).Trim();
                     if (linea.Length == 0) continue;
@@ -977,10 +1122,13 @@ namespace Gym_System.Core
                         _pendientesMemoria[hex] = marca;
                     }
                 }
+
+                return true;
             }
             catch
             {
                 // Nunca interrumpir operación por errores de E/S en el almacén auxiliar.
+                return false;
             }
         }
 
@@ -1003,6 +1151,20 @@ namespace Gym_System.Core
             return expirados.Count > 0;
         }
 
+        // File.Replace conserva los permisos del que ya existe.
+        private static void SustituirArchivo(string temporal, string ruta)
+        {
+            if (File.Exists(ruta))
+            {
+                File.Replace(temporal, ruta, null);
+            }
+            else
+            {
+                File.Move(temporal, ruta);
+            }
+        }
+
+        // Solo desde ModificarPendientes, con la exclusión tomada y todo lo que había ya leído.
         private static void GuardarArchivoPendientesEnBloqueo()
         {
             string ruta = ObtenerRutaArchivoPendientes();
@@ -1011,6 +1173,9 @@ namespace Gym_System.Core
                 return;
             }
 
+            // Siempre el mismo nombre, así que no se acumulan: con la exclusión tomada nadie más lo usa. Uno que quedó sin publicar puede
+            // estar a medias: no se lee, el siguiente guardado lo pisa.
+            string temporal = ruta + ".tmp";
             try
             {
                 if (_pendientesMemoria.Count == 0)
@@ -1020,13 +1185,8 @@ namespace Gym_System.Core
                         File.Delete(ruta);
                     }
 
+                    File.Delete(temporal);
                     return;
-                }
-
-                string dir = Path.GetDirectoryName(ruta);
-                if (!string.IsNullOrWhiteSpace(dir) && !Directory.Exists(dir))
-                {
-                    Directory.CreateDirectory(dir);
                 }
 
                 List<string> lineas = new List<string>(_pendientesMemoria.Count);
@@ -1035,7 +1195,19 @@ namespace Gym_System.Core
                     lineas.Add(kv.Key + "|" + kv.Value.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
                 }
 
-                File.WriteAllLines(ruta, lineas.ToArray());
+                // En un archivo aparte de la misma carpeta y de una vez: si el proceso termina a mitad, queda completo el anterior o el nuevo.
+                // Si no se deja sustituir (antivirus, permisos), se escribe directamente (#125).
+                try
+                {
+                    File.WriteAllLines(temporal, lineas.ToArray());
+                    PublicarPendientes(temporal, ruta);
+                }
+                catch
+                {
+                    File.WriteAllLines(ruta, lineas.ToArray());
+                }
+
+                File.Delete(temporal);
             }
             catch
             {

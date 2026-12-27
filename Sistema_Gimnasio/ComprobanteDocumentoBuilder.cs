@@ -104,7 +104,16 @@ namespace Sistema_Gimnasio
             AgregarCampo(campos, "Concepto:", comprobante.Concepto);
             AgregarCampo(campos, "Vigencia:", comprobante.VigenciaVisible);
             AgregarCampo(campos, "Medio de pago:", comprobante.MedioPagoVisible, resaltarValor: true);
-            AgregarCampo(campos, "Monto:", comprobante.Monto.ToString("C", CultureInfo.CurrentCulture), resaltarValor: true);
+            if (comprobante.Periodos > 1)
+            {
+                AgregarCampo(campos, "Periodos pagados:", comprobante.Periodos.ToString(CultureInfo.CurrentCulture));
+                if (comprobante.PrecioPorPeriodo.HasValue)
+                {
+                    AgregarCampo(campos, "Precio por periodo:", comprobante.PrecioPorPeriodo.Value.ToString("C", CultureInfo.CurrentCulture));
+                }
+            }
+
+            AgregarCampo(campos, comprobante.Periodos > 1 ? "Total:" : "Monto:", comprobante.Monto.ToString("C", CultureInfo.CurrentCulture), resaltarValor: true);
             AgregarCampo(campos, "Operador:", comprobante.OperadorVisible);
             AgregarCampo(
                 campos,
@@ -129,6 +138,13 @@ namespace Sistema_Gimnasio
             return doc;
         }
 
+        /// <summary>Muestra el diálogo de impresión y devuelve si se aceptó (seam de pruebas).</summary>
+        internal static Func<PrintDialog, bool> ElegirImpresora { get; set; } = dialogo => dialogo.ShowDialog() == true;
+
+        /// <summary>Envía el comprobante a la impresora elegida (seam de pruebas).</summary>
+        internal static Action<PrintDialog, ComprobanteInterno, bool> Enviar { get; set; } = EnviarAImpresora;
+
+        /// <summary>Única vía de impresión de comprobantes: la usan el cobro, la ventana del comprobante y la reimpresión del historial.</summary>
         public static bool Imprimir(ComprobanteInterno comprobante, bool esReimpresion = false)
         {
             if (comprobante == null)
@@ -136,12 +152,26 @@ namespace Sistema_Gimnasio
                 throw new ArgumentNullException(nameof(comprobante));
             }
 
+            long sesion = SesionOperador.Generacion;
             PrintDialog printDialog = new PrintDialog();
-            if (printDialog.ShowDialog() != true)
+            if (!ElegirImpresora(printDialog))
             {
                 return false;
             }
 
+            // El diálogo es del sistema y sigue abierto tras un bloqueo: aceptarlo solo vale en la sesión que pidió imprimir (#125). A quien
+            // entró después no se le dice nada: no es su operación.
+            if (!SesionOperador.EstaAutenticado || SesionOperador.Generacion != sesion)
+            {
+                return false;
+            }
+
+            Enviar(printDialog, comprobante, esReimpresion);
+            return true;
+        }
+
+        private static void EnviarAImpresora(PrintDialog printDialog, ComprobanteInterno comprobante, bool esReimpresion)
+        {
             FlowDocument docImpresion = ConstruirFlowDocument(
                 comprobante,
                 esReimpresion,
@@ -151,8 +181,6 @@ namespace Sistema_Gimnasio
             printDialog.PrintDocument(
                 paginador.DocumentPaginator,
                 "Comprobante " + comprobante.Folio);
-
-            return true;
         }
 
         private static void AgregarCampo(

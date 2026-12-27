@@ -18,6 +18,8 @@ namespace Gym_System.Core
         public DateTime? FechaFin { get; set; }
         public long? IdMembresia { get; set; }
         public string TemplateHuella { get; set; }
+        /// <summary>Versión de las huellas contra la que se comprobó que TemplateHuella no está repetida (null = sin comprobar).</summary>
+        public long? VersionHuellasComparada { get; set; }
         public string NombreMembresia { get; set; }
 
         public Miembros_agregar() { }
@@ -35,6 +37,18 @@ namespace Gym_System.Core
             FechaFin = fechaFin;
             IdMembresia = idMembresia;
             TemplateHuella = templateHuella;
+        }
+    }
+
+    /// <summary>
+    /// Se registró, reemplazó o eliminó otra huella después de comprobar que la nueva no estaba repetida. No se escribió nada:
+    /// hay que volver a comprobar y guardar.
+    /// </summary>
+    public sealed class HuellasCambiaronException : InvalidOperationException
+    {
+        public HuellasCambiaronException()
+            : base("Las huellas registradas cambiaron mientras se guardaba. Vuelve a intentarlo.")
+        {
         }
     }
 
@@ -831,7 +845,8 @@ namespace Gym_System.Core
             string direccionTexto,
             string edadTexto,
             string templateHuellaXml = null,
-            string estadoInicial = MiembrosValidador.EstadoInicialPorDefecto)
+            string estadoInicial = MiembrosValidador.EstadoInicialPorDefecto,
+            long? versionHuellasComparada = null)
         {
             if (Interlocked.CompareExchange(ref _operacionEnCurso, 1, 0) != 0)
             {
@@ -876,7 +891,8 @@ namespace Gym_System.Core
                     FechaInicio = null,
                     FechaFin = null,
                     IdMembresia = null,
-                    TemplateHuella = huellaNormalizada
+                    TemplateHuella = huellaNormalizada,
+                    VersionHuellasComparada = versionHuellasComparada
                 };
 
                 try
@@ -885,6 +901,11 @@ namespace Gym_System.Core
                 }
                 catch (AutorizacionException)
                 {
+                    throw;
+                }
+                catch (HuellasCambiaronException)
+                {
+                    // Revertido sin escribir: quien llama vuelve a comprobar la huella y repite el alta.
                     throw;
                 }
                 catch (Exception ex)

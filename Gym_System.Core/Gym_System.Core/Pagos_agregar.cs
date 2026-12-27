@@ -73,6 +73,8 @@ namespace Gym_System.Core
     public class ActividadReciente
     {
         public bool EsVisita { get; set; }
+        /// <summary>Venta de productos o, con importe negativo, su cancelación (migración 016).</summary>
+        public bool EsProducto { get; set; }
         public string Titulo { get; set; }
         public string Detalle { get; set; }
         public decimal Monto { get; set; }

@@ -31,6 +31,22 @@ namespace Gym_System.Core
     }
 
     /// <summary>
+    /// La base de datos no tiene completo el esquema que exige la operación (por ejemplo, una actualización
+    /// parcial con la migración 005 aplicada pero sin la 007 de titularidad de referencias). La operación se
+    /// rechaza sin escribir nada en lugar de continuar sin la validación de titularidad.
+    /// </summary>
+    public sealed class EsquemaIncompletoException : InvalidOperationException
+    {
+        public string MigracionRequerida { get; }
+
+        public EsquemaIncompletoException(string migracionRequerida, string message)
+            : base(message)
+        {
+            MigracionRequerida = migracionRequerida;
+        }
+    }
+
+    /// <summary>
     /// Punto central de autorización en Core. Todas las operaciones restringidas deben invocar
     /// <see cref="Exigir(PermisoOperacion, string)"/> independientemente de la visibilidad de botones en UI.
     /// Verifica sesión activa, caducidad por inactividad (10 min) y estado/rol vigente en dbo.Operadores.
@@ -53,7 +69,9 @@ namespace Gym_System.Core
             PermisoOperacion.OperarAcceso,
             PermisoOperacion.RegistrarExcepcionAcceso,
             PermisoOperacion.RegistrarAsistenciaManual,
-            PermisoOperacion.VerPlanesActivos
+            PermisoOperacion.VerPlanesActivos,
+            PermisoOperacion.VenderProductos,
+            PermisoOperacion.VerVentas
         };
 
         private static readonly HashSet<PermisoOperacion> PermisosAdmin = ConstruirPermisosAdmin();
@@ -130,7 +148,8 @@ namespace Gym_System.Core
 
         public static OperadorAutenticado ExigirAutenticado(string contextoOperacion = null)
         {
-            return ValidarSesionVigenteYActiva(PermisoOperacion.OperarAcceso, contextoOperacion);
+            long generacion;
+            return ValidarSesionVigenteYActiva(PermisoOperacion.OperarAcceso, contextoOperacion, out generacion);
         }
 
         /// <summary>
@@ -144,10 +163,15 @@ namespace Gym_System.Core
         /// no la reconoce (restablecimiento de clave o cierre en otro puesto), se cierra la sesión y se lanza AutorizacionException
         /// con el motivo. Así la huella y los refrescos detectan la revocación dentro del intervalo de verificación sin renovar jamás.
         /// </para>
+        /// <para>
+        /// <paramref name="sesionEsperada"/> (<see cref="SesionOperador.Generacion"/> al pedir la consulta) la liga a esa sesión: si
+        /// al ejecutarse ya hay otra o ninguna, se rechaza sin validar a la actual ni auditar un intento denegado.
+        /// </para>
         /// </summary>
-        public static OperadorAutenticado ValidarSinRenovar(PermisoOperacion permiso, string contextoOperacion = null)
+        public static OperadorAutenticado ValidarSinRenovar(PermisoOperacion permiso, string contextoOperacion = null, long? sesionEsperada = null)
         {
-            OperadorAutenticado actual = ValidarSesionVigenteYActiva(permiso, contextoOperacion);
+            long generacion;
+            OperadorAutenticado actual = ValidarSesionVigenteYActiva(permiso, contextoOperacion, out generacion, sesionEsperada);
 
             if (!TienePermiso(actual.Rol, permiso))
             {
@@ -163,21 +187,24 @@ namespace Gym_System.Core
                     actual.Usuario);
             }
 
-            if (!SesionOperador.VerificarVigenciaServidor())
+            if (!SesionOperador.VerificarVigenciaServidor(null, generacion))
             {
-                CerrarSesionRevocadaEnServidor(actual, permiso);
+                CerrarSesionRevocadaEnServidor(actual, permiso, generacion);
             }
 
+            // También si el servidor respondió que sí (o no respondió): esa respuesta era para la sesión que preguntó.
+            ExigirMismaSesion(actual, generacion, permiso);
             return actual;
         }
 
         // Sesión que el servidor ya no reconoce (o que alcanzó el tope absoluto) detectada sin renovar: se audita, se cierra
         // y se informa con el motivo; la app muestra el inicio de sesión (SesionCambiada).
-        private static void CerrarSesionRevocadaEnServidor(OperadorAutenticado actual, PermisoOperacion permiso)
+        private static void CerrarSesionRevocadaEnServidor(OperadorAutenticado actual, PermisoOperacion permiso, long generacion)
         {
+            ExigirMismaSesion(actual, generacion, permiso);
             string motivo = SesionOperador.MotivoFinSesion;
             Auditoria.RegistrarBloqueoInactividadSeguro(actual, motivo);
-            SesionOperador.Cerrar();
+            SesionOperador.CerrarSiCoincideGeneracion(actual, generacion, null);
 
             throw new AutorizacionException(
                 motivo ?? "La sesión expiró tras 10 minutos de inactividad. Inicia sesión nuevamente.",
@@ -186,9 +213,14 @@ namespace Gym_System.Core
                 actual.Usuario);
         }
 
-        public static OperadorAutenticado Exigir(PermisoOperacion permiso, string contextoOperacion = null)
+        /// <param name="sesionEsperada">
+        /// <see cref="SesionOperador.Generacion"/> cuando el operador confirmó la operación, si se ejecuta en segundo plano: con otra
+        /// sesión o ninguna se rechaza, igual que en <see cref="ValidarSinRenovar"/> (#120).
+        /// </param>
+        public static OperadorAutenticado Exigir(PermisoOperacion permiso, string contextoOperacion = null, long? sesionEsperada = null)
         {
-            OperadorAutenticado actual = ValidarSesionVigenteYActiva(permiso, contextoOperacion);
+            long generacion;
+            OperadorAutenticado actual = ValidarSesionVigenteYActiva(permiso, contextoOperacion, out generacion, sesionEsperada);
 
             if (!TienePermiso(actual.Rol, permiso))
             {
@@ -207,19 +239,41 @@ namespace Gym_System.Core
             // La renovación puede descubrir que el servidor ya no reconoce la sesión (p. ej. restablecimiento de clave o
             // desactivación hechos en otro puesto). En ese caso la operación que la detecta NO se ejecuta: se bloquea la
             // sesión con el mismo flujo que la inactividad y se lanza la excepción antes de devolver el operador.
-            if (!SesionOperador.RegistrarActividad())
+            if (!SesionOperador.RegistrarActividad(null, null, generacion))
             {
-                BloquearSesionYLanzar(actual, permiso);
+                BloquearSesionYLanzar(actual, permiso, generacion);
             }
 
+            // También si el servidor respondió que sí (o no respondió): esa respuesta era para la sesión que preguntó.
+            ExigirMismaSesion(actual, generacion, permiso);
             return actual;
         }
 
-        private static void BloquearSesionYLanzar(OperadorAutenticado actual, PermisoOperacion permiso)
+        // La revalidación consulta SQL: mientras responde, el operador puede salir y entrar otro. Lo que diga de la sesión que la
+        // inició no se aplica a la nueva, y la operación pedida por la anterior no continúa.
+        private static void ExigirMismaSesion(OperadorAutenticado actual, long generacion, PermisoOperacion permiso)
         {
+            if (SesionOperador.ObtenerGeneracionSiCoincide(actual) != generacion)
+            {
+                throw SesionYaNoVigente(actual, permiso);
+            }
+        }
+
+        private static AutorizacionException SesionYaNoVigente(OperadorAutenticado operador, PermisoOperacion permiso)
+        {
+            return new AutorizacionException(
+                SesionOperador.UltimoMotivoCierre ?? "La sesión se cerró antes de completar la operación. Inicia sesión nuevamente.",
+                permiso,
+                operador != null ? operador.Rol : string.Empty,
+                operador != null ? operador.Usuario : string.Empty);
+        }
+
+        private static void BloquearSesionYLanzar(OperadorAutenticado actual, PermisoOperacion permiso, long generacion)
+        {
+            ExigirMismaSesion(actual, generacion, permiso);
             string motivoFin = SesionOperador.MotivoFinSesion;
             Auditoria.RegistrarBloqueoInactividadSeguro(actual, motivoFin);
-            SesionOperador.Cerrar();
+            SesionOperador.CerrarSiCoincideGeneracion(actual, generacion, null);
 
             throw new AutorizacionException(
                 motivoFin ?? MensajeInactividad,
@@ -298,8 +352,9 @@ namespace Gym_System.Core
         }
 
         /// <summary>
-        /// Mantiene el bloqueo local de sesión durante la comprobación final y la confirmación (<paramref name="confirmar"/>,
-        /// típicamente <c>tx.Commit()</c>) para eliminar la carrera entre <see cref="SesionOperador.Cerrar"/> y el COMMIT (#47/#68).
+        /// Ejecuta la comprobación final y la confirmación (<paramref name="confirmar"/>, típicamente <c>tx.Commit()</c>) sin que
+        /// <see cref="SesionOperador.Cerrar"/>, un inicio de sesión o un cambio de rol puedan colarse en medio (#47/#68): esos
+        /// cambios esperan al COMMIT, mientras que leer la sesión y registrar actividad no se bloquean.
         /// Si la sesión dejó de ser válida, ejecuta <paramref name="alRevertirAntesDeCerrar"/> antes de revocar en servidor para
         /// liberar los bloqueos SQL de la transacción y evitar bloqueos propios o interbloqueos.
         /// </summary>
@@ -365,6 +420,11 @@ namespace Gym_System.Core
         /// (bloqueando dbo.Operadores -> dbo.SesionesOperador con UPDLOCK, HOLDLOCK en el orden canónico).
         /// Debe invocarse al inicio de la transacción, ANTES de bloquear dbo.Miembros u otras tablas de negocio.
         /// Ante rechazo del servidor (50097/50078), revierte primero la transacción antes de cerrar la sesión local.
+        /// <para>
+        /// Falla cerrado (#69): si falta el procedimiento lanza <see cref="EsquemaIncompletoException"/>, y un operador sin sesión
+        /// de servidor se rechaza. Solo una base anterior a la migración 006, que no emite sesiones y por tanto no tiene nada que
+        /// revocar en el servidor, continúa con la comprobación local.
+        /// </para>
         /// </summary>
         internal static void VerificarSesionServidorEnTransaccion(
             SqlConnection conn,
@@ -377,13 +437,12 @@ namespace Gym_System.Core
             bool cerrarSesionSiRechazada = true,
             bool mensajeContingencia = false)
         {
-            if (operador == null || !operador.TieneSesionServidor)
+            if (operador == null)
             {
-                return;
+                throw new ArgumentNullException(nameof(operador));
             }
 
-            byte[] token = operador.TokenSesionServidor;
-            if (token == null || token.Length != 32)
+            if (!operador.TieneSesionServidor && !BaseEmiteSesiones(conn, tx))
             {
                 return;
             }
@@ -393,14 +452,56 @@ namespace Gym_System.Core
                 using (SqlCommand cmd = new SqlCommand("dbo.usp_SesionOperador_VerificarVigente", conn, tx))
                 {
                     cmd.CommandType = CommandType.StoredProcedure;
-                    cmd.Parameters.Add("@TokenSesion", SqlDbType.VarBinary, 32).Value = token;
                     cmd.Parameters.Add("@Renovar", SqlDbType.Bit).Value = renovarEnServidor;
-                    cmd.ExecuteNonQuery();
+                    EjecutarConTokenSesion(cmd, operador, permiso, generacionSesion, alRevertirAntesDeCerrar, cerrarSesionSiRechazada, mensajeContingencia);
                 }
             }
             catch (SqlException ex) when (ex.Number == 2812)
             {
-                // Base aún sin migración 008: la comprobación local ya verificó que la sesión sigue abierta.
+                if (alRevertirAntesDeCerrar != null)
+                {
+                    alRevertirAntesDeCerrar();
+                }
+
+                throw new EsquemaIncompletoException(
+                    "008_sesiones_autorizacion_transaccional.sql",
+                    "Esquema incompleto: la base de datos no puede comprobar si la sesión del operador sigue vigente " +
+                    "(falta dbo.usp_SesionOperador_VerificarVigente). Aplica las migraciones de database/migrations en orden, " +
+                    "desde la 008; no se guardó nada.");
+            }
+        }
+
+        private static bool BaseEmiteSesiones(SqlConnection conn, SqlTransaction tx)
+        {
+            using (SqlCommand cmd = new SqlCommand(
+                "SELECT CASE WHEN OBJECT_ID(N'dbo.usp_SesionOperador_Abrir', N'P') IS NOT NULL " +
+                "OR OBJECT_ID(N'dbo.usp_SesionOperador_VerificarVigente', N'P') IS NOT NULL THEN 1 ELSE 0 END;",
+                conn,
+                tx))
+            {
+                return Convert.ToInt32(cmd.ExecuteScalar()) == 1;
+            }
+        }
+
+        /// <summary>
+        /// Ejecuta un procedimiento que valida por sí mismo la sesión del operador (parámetro @TokenSesion) dentro de la
+        /// transacción de <paramref name="cmd"/>. Sin sesión de servidor envía NULL y el procedimiento la rechaza: la identidad
+        /// nunca se declara. Ante rechazo (50097/50078), revierte primero la transacción antes de cerrar la sesión local.
+        /// </summary>
+        internal static void EjecutarConTokenSesion(
+            SqlCommand cmd,
+            OperadorAutenticado operador,
+            PermisoOperacion permiso,
+            long generacionSesion,
+            Action alRevertirAntesDeCerrar = null,
+            bool cerrarSesionSiRechazada = true,
+            bool mensajeContingencia = false)
+        {
+            byte[] token = operador.TokenSesionServidor;
+            try
+            {
+                cmd.Parameters.Add("@TokenSesion", SqlDbType.VarBinary, 32).Value = (object)token ?? DBNull.Value;
+                cmd.ExecuteNonQuery();
             }
             catch (SqlException ex) when (ex.Number == 50097 || ex.Number == 50078)
             {
@@ -424,7 +525,10 @@ namespace Gym_System.Core
             }
             finally
             {
-                Array.Clear(token, 0, token.Length);
+                if (token != null)
+                {
+                    Array.Clear(token, 0, token.Length);
+                }
             }
         }
 
@@ -439,9 +543,14 @@ namespace Gym_System.Core
             }
         }
 
-        private static OperadorAutenticado ValidarSesionVigenteYActiva(PermisoOperacion permiso, string contextoOperacion)
+        private static OperadorAutenticado ValidarSesionVigenteYActiva(PermisoOperacion permiso, string contextoOperacion, out long generacion, long? sesionEsperada = null)
         {
-            OperadorAutenticado actual = SesionOperador.Actual;
+            OperadorAutenticado actual = SesionOperador.ObtenerActual(out generacion);
+            if (sesionEsperada.HasValue && (actual == null || generacion != sesionEsperada.Value))
+            {
+                throw SesionYaNoVigente(null, permiso);
+            }
+
             if (actual == null)
             {
                 Auditoria.RegistrarIntentoDenegadoSeguro(permiso, contextoOperacion, null);
@@ -462,7 +571,7 @@ namespace Gym_System.Core
             {
                 string motivoFin = SesionOperador.MotivoFinSesion;
                 Auditoria.RegistrarBloqueoInactividadSeguro(actual, motivoFin);
-                SesionOperador.Cerrar();
+                SesionOperador.CerrarSiCoincideGeneracion(actual, generacion, null);
 
                 throw new AutorizacionException(
                     motivoFin ?? MensajeInactividad,
@@ -478,8 +587,7 @@ namespace Gym_System.Core
                 if (!estadoVivo.Activo)
                 {
                     Auditoria.RegistrarIntentoDenegadoSeguro(permiso, "Cuenta desactivada", actual);
-                    SesionOperador.MarcarMotivoFin(SesionOperador.MotivoFinCuentaDesactivada);
-                    SesionOperador.Cerrar();
+                    SesionOperador.CerrarSiCoincideGeneracion(actual, generacion, SesionOperador.MotivoFinCuentaDesactivada);
 
                     throw new AutorizacionException(
                         SesionOperador.MotivoFinCuentaDesactivada,
@@ -490,10 +598,12 @@ namespace Gym_System.Core
 
                 if (!string.Equals(estadoVivo.Rol, actual.Rol, StringComparison.Ordinal))
                 {
-                    actual = SesionOperador.ActualizarRolEnSesion(estadoVivo.Rol);
+                    // null si la sesión ya no es la misma: lo rechaza la comprobación de abajo.
+                    actual = SesionOperador.ActualizarRolEnSesion(estadoVivo.Rol, generacion) ?? actual;
                 }
             }
 
+            ExigirMismaSesion(actual, generacion, permiso);
             return actual;
         }
 

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Configuration;
 using System.Data;
 using System.Data.SqlClient;
+using System.Diagnostics;
 using System.Globalization;
 using System.Threading;
 using System.Threading.Tasks;
@@ -170,7 +171,7 @@ namespace Gym_System.Core
             {
                 decision.Estado = EstadoDecisionAcceso.Vencido;
                 decision.Motivo = "El plan venció el " + Fecha(datos.FechaFin.Value) + ".";
-                decision.AccionSugerida = "No admitir. Cobrar la renovación en Pagos y volver a pasar la huella; si procede una excepción, registrarla con motivo.";
+                decision.AccionSugerida = "No admitir. Cobrar la renovación en Pagos y volver a pasar la huella.";
                 return decision;
             }
 
@@ -248,20 +249,59 @@ namespace Gym_System.Core
     /// y solo la última puede publicar su resultado en pantalla. Un resultado lento de una persona anterior
     /// se descarta para no pintar su decisión sobre la de la persona que está ahora en recepción.
     /// (El registro en servidor de la solicitud descartada se conserva; solo se evita mostrarlo.)
+    /// Una lectura del lector solo invalida solicitudes de su mismo turno o de uno anterior: si termina de procesarse después de abrir y
+    /// cerrar un alta, no sustituye una entrada decidida desde entonces. Si además no identificó a nadie, tampoco sustituye una del mismo
+    /// turno registrada en recepción (p. ej. la entrada manual) después de poner el dedo.
     /// </summary>
     public sealed class CoordinadorSolicitudesAcceso
     {
+        private readonly object _sync = new object();
+        private readonly Func<int> _turnoLector;
         private long _ultima;
+        private int _turnoUltima;
+        private long _instanteRecepcion; // Stopwatch.GetTimestamp() de la última solicitud que no vino del lector
+
+        /// <param name="turnoLector">Turno vigente del lector, para las solicitudes que no vienen de él (p. ej. la entrada manual).</param>
+        public CoordinadorSolicitudesAcceso(Func<int> turnoLector = null)
+        {
+            _turnoLector = turnoLector;
+        }
 
         /// <summary>Registra una solicitud nueva e invalida las anteriores.</summary>
         public long Iniciar()
         {
-            return Interlocked.Increment(ref _ultima);
+            int turno = _turnoLector != null ? _turnoLector() : 0;
+            lock (_sync)
+            {
+                _turnoUltima = Math.Max(_turnoUltima, turno);
+                _instanteRecepcion = Stopwatch.GetTimestamp();
+                return ++_ultima;
+            }
+        }
+
+        /// <summary>
+        /// Registra la solicitud de una lectura pedida en <paramref name="turnoLectura"/> e invalida las anteriores.
+        /// Devuelve null, sin invalidar nada, si ya hay una solicitud de un turno posterior.
+        /// </summary>
+        /// <param name="recibida">
+        /// Para una lectura que no identificó a nadie, el instante (Stopwatch.GetTimestamp) en que el lector entregó la muestra: también
+        /// devuelve null si desde entonces hubo una solicitud que no vino del lector. Una huella identificada no lo indica: registra su
+        /// propia entrada y se muestra siempre.
+        /// </param>
+        public long? Iniciar(int turnoLectura, long recibida = long.MaxValue)
+        {
+            lock (_sync)
+            {
+                if (turnoLectura < _turnoUltima || recibida < _instanteRecepcion) return null;
+
+                _turnoUltima = turnoLectura;
+                return ++_ultima;
+            }
         }
 
         public bool EsVigente(long solicitud)
         {
-            return Interlocked.Read(ref _ultima) == solicitud;
+            lock (_sync) { return _ultima == solicitud; }
         }
 
         /// <summary>
@@ -572,6 +612,9 @@ namespace Gym_System.Core
         /// <summary>Generación de la sesión que autorizó la solicitud, para revalidar antes de escribir/confirmar (#68).</summary>
         public long GeneracionSesion { get; set; }
         public bool VerificarSesionContinua { get; set; }
+
+        /// <summary>Solo huella: false si el lector dejó de ser de la recepción desde que se puso el dedo (se abrió un alta). Null = no se comprueba.</summary>
+        public Func<bool> LecturaVigente { get; set; }
     }
 
     internal interface IRepositorioAsistencia
@@ -745,6 +788,7 @@ namespace Gym_System.Core
 
                         if (solicitud.VerificarSesionContinua)
                         {
+                            bool interrumpida = false;
                             AntesDeValidacionFinal?.Invoke();
                             Autorizacion.ConfirmarConSesionContinuaVigente(
                                 solicitud.Operador,
@@ -753,9 +797,26 @@ namespace Gym_System.Core
                                 () =>
                                 {
                                     AntesDeConfirmarEnBloqueo?.Invoke();
+                                    // Último momento posible. No se retiene el lector durante el COMMIT: si SQL se cuelga, abrir un alta
+                                    // congelaría la interfaz. Una entrada que ya se está confirmando es anterior al alta.
+                                    if (solicitud.LecturaVigente != null && !solicitud.LecturaVigente())
+                                    {
+                                        interrumpida = true;
+                                        tx.Rollback();
+                                        return;
+                                    }
+
                                     tx.Commit();
                                 },
                                 revertirSeguro);
+                            if (interrumpida)
+                            {
+                                resultado = new ResultadoAcceso
+                                {
+                                    Decision = DecisionAcceso.CrearNoIdentificado("La lectura se interrumpió. Vuelva a colocar el dedo."),
+                                    Origen = solicitud.Origen
+                                };
+                            }
                         }
                         else
                         {
@@ -1492,15 +1553,19 @@ namespace Gym_System.Core
         /// <summary>
         /// Flujo con lector: la huella solo identifica al socio; la decisión se toma con datos vigentes de SQL.
         /// Lanza <see cref="AutorizacionException"/> si no hay sesión con permiso; cualquier fallo de datos devuelve DatosNoDisponibles.
+        /// Con <paramref name="lecturaVigente"/>, se consulta justo antes de confirmar: si devuelve false no se registra nada (ni la entrada
+        /// ni el rechazo) y la decisión es NoIdentificado.
+        /// Una lectura del lector queda a nombre de la sesión abierta en ese momento. <paramref name="sesionEsperada"/> es para la entrada que
+        /// pide un operador tras cobrar: con otra sesión o ninguna se rechaza sin escribir nada (#122).
         /// </summary>
-        public ResultadoAcceso RegistrarPorHuella(long idMiembro)
+        public ResultadoAcceso RegistrarPorHuella(long idMiembro, Func<bool> lecturaVigente = null, long? sesionEsperada = null)
         {
             ValidarIdMiembro(idMiembro);
 
             OperadorAutenticado operador;
             long generacionSesion;
             ResultadoAcceso noDisponible;
-            if (!TryExigir(PermisoOperacion.OperarAcceso, "Registrar acceso por huella", idMiembro, OrigenAsistencia.Huella, out operador, out generacionSesion, out noDisponible, false))
+            if (!TryExigir(PermisoOperacion.OperarAcceso, "Registrar acceso por huella", idMiembro, OrigenAsistencia.Huella, out operador, out generacionSesion, out noDisponible, sesionEsperada, false))
             {
                 return noDisponible;
             }
@@ -1509,6 +1574,7 @@ namespace Gym_System.Core
             {
                 IdMiembro = idMiembro,
                 Origen = OrigenAsistencia.Huella,
+                LecturaVigente = lecturaVigente,
                 Operador = operador,
                 Motivo = null,
                 VentanaSegundos = (int)_ventana.TotalSeconds,
@@ -1521,15 +1587,16 @@ namespace Gym_System.Core
         /// <summary>
         /// Flujo manual sin lector: requiere operador autenticado con permiso <see cref="PermisoOperacion.RegistrarAsistenciaManual"/>
         /// y motivo; usa la misma decisión que la huella y queda auditado en la misma transacción (también si no se admite).
+        /// Con <paramref name="sesionEsperada"/> solo la registra la sesión que la pidió (#122).
         /// </summary>
-        public ResultadoAcceso RegistrarManual(long idMiembro, string motivo)
+        public ResultadoAcceso RegistrarManual(long idMiembro, string motivo, long? sesionEsperada = null)
         {
             ValidarIdMiembro(idMiembro);
 
             OperadorAutenticado operador;
             long generacionSesion;
             ResultadoAcceso noDisponible;
-            if (!TryExigir(PermisoOperacion.RegistrarAsistenciaManual, "Registrar entrada manual", idMiembro, OrigenAsistencia.Manual, out operador, out generacionSesion, out noDisponible))
+            if (!TryExigir(PermisoOperacion.RegistrarAsistenciaManual, "Registrar entrada manual", idMiembro, OrigenAsistencia.Manual, out operador, out generacionSesion, out noDisponible, sesionEsperada))
             {
                 return noDisponible;
             }
@@ -1561,6 +1628,7 @@ namespace Gym_System.Core
         /// Los extremos de la caída se convierten a UTC con la ocurrencia indicada (por defecto la interpretación más amplia:
         /// primera vez para el inicio, segunda para el fin) y TODAS las comparaciones se hacen en UTC: una caída de la primera
         /// 01:50 a la segunda 01:10 del atraso del reloj es válida aunque 01:10 sea «anterior» en hora local.
+        /// Con <paramref name="sesionEsperada"/> solo la carga la sesión que la pidió (#122).
         /// </summary>
         public ResultadoAcceso RegistrarCargaContingencia(
             long idMiembro,
@@ -1570,14 +1638,15 @@ namespace Gym_System.Core
             string motivo,
             DesambiguacionHora desambiguacion = DesambiguacionHora.NoIndicada,
             DesambiguacionHora desambiguacionInicio = DesambiguacionHora.PrimeraOcurrencia,
-            DesambiguacionHora desambiguacionFin = DesambiguacionHora.SegundaOcurrencia)
+            DesambiguacionHora desambiguacionFin = DesambiguacionHora.SegundaOcurrencia,
+            long? sesionEsperada = null)
         {
             ValidarIdMiembro(idMiembro);
 
             OperadorAutenticado operador;
             long generacionSesion;
             ResultadoAcceso noDisponible;
-            if (!TryExigir(PermisoOperacion.CargarAsistenciaContingencia, "Cargar hoja de contingencia de asistencia", idMiembro, OrigenAsistencia.Contingencia, out operador, out generacionSesion, out noDisponible))
+            if (!TryExigir(PermisoOperacion.CargarAsistenciaContingencia, "Cargar hoja de contingencia de asistencia", idMiembro, OrigenAsistencia.Contingencia, out operador, out generacionSesion, out noDisponible, sesionEsperada))
             {
                 return noDisponible;
             }
@@ -1716,6 +1785,7 @@ namespace Gym_System.Core
             out OperadorAutenticado operador,
             out long generacionSesion,
             out ResultadoAcceso noDisponible,
+            long? sesionEsperada,
             bool renovarSesion = true)
         {
             operador = null;
@@ -1725,9 +1795,9 @@ namespace Gym_System.Core
             {
                 // La lectura del lector es automática: valida sesión y permiso sin contar como actividad del operador.
                 operador = renovarSesion
-                    ? Autorizacion.Exigir(permiso, contexto)
-                    : Autorizacion.ValidarSinRenovar(permiso, contexto);
-                generacionSesion = SesionOperador.ObtenerGeneracionSiCoincide(operador);
+                    ? Autorizacion.Exigir(permiso, contexto, sesionEsperada)
+                    : Autorizacion.ValidarSinRenovar(permiso, contexto, sesionEsperada);
+                generacionSesion = sesionEsperada ?? SesionOperador.ObtenerGeneracionSiCoincide(operador);
                 if (generacionSesion <= 0)
                 {
                     Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, permiso);

@@ -1,0 +1,206 @@
+name: Ensayo de PC nueva
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - deploy/pc-nueva/**
+      - scripts/Install-Gym.ps1
+      - scripts/Register-BackupTask.ps1
+      - scripts/Build-Package.ps1
+      - .github/workflows/ensayo-pc-nueva.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  instalar:
+    name: Instalar desde cero con el kit
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: powershell
+    env:
+      KIT: C:\kit
+    steps:
+      - uses: actions/checkout@v4
+      - uses: microsoft/setup-msbuild@v2
+
+      - name: Compilar y empaquetar
+        run: |
+          msbuild Sistema_Gimnasio.sln /t:restore /p:RestorePackagesConfig=true /nologo /v:m
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          msbuild Sistema_Gimnasio.sln /t:Build /p:Configuration=Release '/p:Platform=Any CPU' /m /nologo /v:m
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/Build-Package.ps1 -OutputDirectory artifacts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Descargar SQL Server 2025 Express y sqlcmd 15 (canal oficial)
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          New-Item -ItemType Directory -Force "$env:KIT\3-Herramientas", C:\medios | Out-Null
+          Invoke-WebRequest 'https://go.microsoft.com/fwlink/?linkid=2230791' -OutFile "$env:KIT\3-Herramientas\MsSqlCmdLnUtils.msi" -UseBasicParsing
+          Invoke-WebRequest 'https://go.microsoft.com/fwlink/p/?linkid=2216019&clcid=0x409&culture=en-us&country=us' -OutFile C:\medios\ssei.exe -UseBasicParsing
+          $p = Start-Process C:\medios\ssei.exe -ArgumentList '/ACTION=Download', '/MEDIAPATH=C:\medios', '/MEDIATYPE=Core', '/LANGUAGE=en-US', '/QUIET' -Wait -PassThru
+          $medio = Get-ChildItem C:\medios -Filter 'SQLEXPR*.exe' | Select-Object -First 1
+          if ($null -eq $medio) { throw "No se descargó SQL Server Express (código $($p.ExitCode))" }
+          $p = Start-Process $medio.FullName -ArgumentList '/q', "/x:$env:KIT\2-SQLServer" -Wait -PassThru
+          if (-not (Test-Path "$env:KIT\2-SQLServer\SETUP.EXE")) { throw "No se extrajo SQL Server Express (código $($p.ExitCode))" }
+
+          # Para comprobar que el SQL Server de un kit armado a mano es el oficial.
+          Push-Location "$env:KIT\2-SQLServer"
+          Get-ChildItem -Recurse -File -Force | ForEach-Object { '{0}  ./{1}' -f (Get-FileHash $_.FullName).Hash.ToLower(), (Resolve-Path -Relative $_.FullName).Substring(2).Replace('\', '/') } | Out-File C:\medios\sqlserver.sha256 -Encoding ascii
+          Pop-Location
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sqlserver-sha256
+          path: C:\medios\sqlserver.sha256
+
+      - name: Quitar el sqlcmd y el ODBC 17 del runner, que una PC limpia no trae
+        run: |
+          Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' |
+            Where-Object { $_.PSObject.Properties['DisplayName'] -and $_.DisplayName -like 'Microsoft Command Line Utilities*' } |
+            ForEach-Object { Write-Host "Desinstalando $($_.DisplayName)"; Start-Process msiexec.exe -ArgumentList '/x', $_.PSChildName, '/qn' -Wait }
+          Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' |
+            Where-Object { $_.PSObject.Properties['DisplayName'] -and $_.DisplayName -like 'Microsoft ODBC Driver 17*' } |
+            ForEach-Object { Write-Host "Desinstalando $($_.DisplayName)"; Start-Process msiexec.exe -ArgumentList '/x', $_.PSChildName, '/qn' -Wait }
+          if (Test-Path 'HKLM:\SOFTWARE\ODBC\ODBCINST.INI\ODBC Driver 17 for SQL Server') { throw 'El ODBC 17 del runner sigue instalado: el ensayo no probaría una PC limpia' }
+          exit 0
+
+      - name: Montar el kit
+        run: |
+          foreach ($d in '1-Paquete', '4-Lector\SDK-NET', '5-Scripts') { New-Item -ItemType Directory -Force "$env:KIT\$d" | Out-Null }
+          Copy-Item deploy\pc-nueva\Preparar-PC.ps1, deploy\pc-nueva\INSTALAR.cmd $env:KIT
+          Copy-Item artifacts\SistemaGimnasio-*.zip* "$env:KIT\1-Paquete"
+          Copy-Item libs\DP*.dll "$env:KIT\4-Lector\SDK-NET"
+          Copy-Item scripts\Register-BackupTask.ps1, scripts\Set-BackupDirectoryAcl.ps1, scripts\Send-BackupAlert.ps1, deploy\pc-nueva\Copiar-Respaldo.ps1, deploy\pc-nueva\COPIAR-RESPALDO.cmd "$env:KIT\5-Scripts"
+
+      - name: Instalar desde cero
+        run: |
+          # Un permiso previo de otra cuenta sobre el kit no debe sobrevivir. S-1-5-11: usuarios autenticados.
+          icacls $env:KIT /grant '*S-1-5-11:(OI)(CI)F' /Q | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $clave = [guid]::NewGuid().ToString() + 'aA1!'
+          "::add-mask::$clave"
+          "CLAVE_ENSAYO=$clave" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          $segura = ConvertTo-SecureString $clave -AsPlainText -Force
+          & "$env:KIT\Preparar-PC.ps1" -Desatendido -ClaveOperacion $segura
+          # 2 = instalado con avisos: aquí faltan siempre el lector, su software y el administrador (se crea a mano).
+          if ($LASTEXITCODE -ne 2) { throw "Preparar-PC.ps1 terminó con código $LASTEXITCODE" }
+          exit 0
+
+      - name: Comprobar el resultado
+        run: |
+          function Exigir($condicion, $texto) { if ($condicion) { "[PASS] $texto" } else { "[FAIL] $texto"; $script:fallos++ } }
+          $fallos = 0
+          Exigir (Test-Path 'C:\Program Files\SistemaGimnasio\app\Sistema_Gimnasio.exe') 'aplicación instalada'
+          Exigir (Test-Path 'C:\Users\Public\Desktop\Sistema Gimnasio.lnk') 'acceso directo para todos'
+          Exigir (@(Get-ChildItem C:\GymRespaldos -Filter *.bak).Count -eq 1) 'primer respaldo hecho por la tarea programada'
+          $copiar = 'C:\Program Files\SistemaGimnasio-instalador\scripts\Copiar-Respaldo.ps1'
+          & $copiar -Destino C:\copia-usb
+          Exigir ($LASTEXITCODE -eq 0 -and @(Get-ChildItem C:\copia-usb -Filter *.bak).Count -eq 1) 'copia del respaldo comprobada'
+          # Un respaldo fallido no se copia, aunque su .bak sea el más reciente.
+          $rutaEstado = 'C:\GymRespaldos\_estado\gym-backup-status.json'
+          $bueno = [IO.File]::ReadAllText($rutaEstado)
+          [IO.File]::WriteAllText($rutaEstado, ($bueno -replace '"status":\s*"OK"', '"status": "FAILED"'))
+          & $copiar -Destino C:\copia-usb2
+          Exigir ($LASTEXITCODE -eq 1 -and -not (Test-Path C:\copia-usb2)) 'un respaldo fallido no se copia'
+          [IO.File]::WriteAllText($rutaEstado, $bueno)
+          $sqlcmd = 'C:\Program Files\Microsoft SQL Server\Client SDK\ODBC\170\Tools\Binn\sqlcmd.exe'
+          $consulta = "SET NOCOUNT ON; SELECT CONCAT(IS_SRVROLEMEMBER('sysadmin', '$env:COMPUTERNAME\Recepcion'), '|', (SELECT COUNT(*) FROM sys.database_role_members m JOIN sys.database_principals r ON r.principal_id = m.role_principal_id JOIN sys.database_principals u ON u.principal_id = m.member_principal_id WHERE u.name = '$env:COMPUTERNAME\Recepcion' AND r.name = 'rl_GymAppRuntime'), '|', (SELECT COUNT(*) FROM sys.columns WHERE object_id = OBJECT_ID('dbo.Pagos') AND name = 'Periodos'))"
+          $r = (& $sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -h -1 -W -Q $consulta | Out-String).Trim()
+          Exigir ($r -eq '0|1|1') "recepción sin sysadmin, con el rol mínimo y con la 014: $r"
+
+          # La cuenta de recepción debe poder abrir la base con la cadena real de la aplicación, y no debe poder leer credenciales.
+          @'
+          $xml = [xml](Get-Content 'C:\Program Files\SistemaGimnasio\app\Sistema_Gimnasio.exe.config')
+          $cn = New-Object System.Data.SqlClient.SqlConnection($xml.configuration.connectionStrings.add.connectionString)
+          $cn.Open(); $c = $cn.CreateCommand(); $c.CommandText = 'SELECT COUNT(*) FROM dbo.Miembros'; $n = $c.ExecuteScalar()
+          $c.CommandText = 'SELECT COUNT(*) FROM dbo.Operadores'
+          try { [void]$c.ExecuteScalar(); $lee = 'SI' } catch { $lee = 'NO' }
+          try { [IO.File]::AppendAllText('C:\kit\Preparar-PC.ps1', ' '); $kit = 'SI' } catch { $kit = 'NO' }
+          "$([Environment]::UserName)|$n|$lee|$kit" | Out-File C:\Users\Public\recepcion.txt -Encoding ascii
+          '@ | Out-File C:\Users\Public\probar.ps1 -Encoding utf8
+          $cred = New-Object pscredential("$env:COMPUTERNAME\Recepcion", (ConvertTo-SecureString $env:CLAVE_ENSAYO -AsPlainText -Force))
+          Start-Process powershell.exe -Credential $cred -WorkingDirectory C:\Users\Public -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'C:\Users\Public\probar.ps1' -Wait
+          $t = if (Test-Path C:\Users\Public\recepcion.txt) { (Get-Content C:\Users\Public\recepcion.txt).Trim() } else { 'sin resultado' }
+          Exigir ($t -eq 'Recepcion|0|NO|NO') "recepción abre la base, no lee cuentas de operador y no puede cambiar el kit: $t"
+          if ($fallos -gt 0) { exit 1 }
+
+      - name: Repetir la instalación sin ODBC 17 (lo repone y no reinstala la aplicación)
+        run: |
+          # El motor instala por su cuenta ODBC 17: se quita con sqlcmd para probar que el asistente lo pone desde el kit.
+          foreach ($programa in 'Microsoft Command Line Utilities*', 'Microsoft ODBC Driver 17*') {
+            Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' |
+              Where-Object { $_.PSObject.Properties['DisplayName'] -and $_.DisplayName -like $programa } |
+              ForEach-Object { Start-Process msiexec.exe -ArgumentList '/x', $_.PSChildName, '/qn', '/norestart' -Wait }
+          }
+          if (Test-Path 'HKLM:\SOFTWARE\ODBC\ODBCINST.INI\ODBC Driver 17 for SQL Server') { throw 'No se pudo quitar ODBC 17: el ensayo no prueba nada' }
+          $antes = (Get-Item 'C:\Program Files\SistemaGimnasio\estado\instalacion.json').LastWriteTimeUtc
+          & "$env:KIT\Preparar-PC.ps1" -Desatendido
+          if ($LASTEXITCODE -ne 2) { throw "La repetición terminó con código $LASTEXITCODE" }
+          $registro = Get-ChildItem C:\ProgramData\GymInstalacion-*.log | Sort-Object LastWriteTime | Select-Object -Last 1 | Get-Content -Raw
+          if ($registro -notmatch '\[OK\] Controlador ODBC 17') { throw 'El asistente no instaló ODBC 17 desde el kit' }
+          if ((Get-Item 'C:\Program Files\SistemaGimnasio\estado\instalacion.json').LastWriteTimeUtc -ne $antes) { throw 'La repetición reinstaló la aplicación' }
+
+          # Con otra cuenta de recepción, la nueva también debe quedar con acceso.
+          & "$env:KIT\Preparar-PC.ps1" -Desatendido -CuentaOperacion Recepcion2 -ClaveOperacion (ConvertTo-SecureString $env:CLAVE_ENSAYO -AsPlainText -Force)
+          if ($LASTEXITCODE -ne 2) { throw "Con otra cuenta terminó con código $LASTEXITCODE" }
+          $sqlcmd = 'C:\Program Files\Microsoft SQL Server\Client SDK\ODBC\170\Tools\Binn\sqlcmd.exe'
+          $r = (& $sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -h -1 -W -Q "SET NOCOUNT ON; SELECT IS_ROLEMEMBER('rl_GymAppRuntime', '$env:COMPUTERNAME\Recepcion2')" | Out-String).Trim()
+          if ($r -ne '1') { throw "La segunda cuenta quedó sin acceso: $r" }
+          exit 0
+
+      - name: Repetir tras un corte de luz a mitad de la instalación
+        run: |
+          # Se deja la PC como si se apagara con la aplicación ya copiada y la operación sin confirmar.
+          $sqlcmd = 'C:\Program Files\Microsoft SQL Server\Client SDK\ODBC\170\Tools\Binn\sqlcmd.exe'
+          Remove-Item 'C:\Program Files\SistemaGimnasio' -Recurse -Force
+          & $sqlcmd -S .\SQLEXPRESS01 -E -b -Q "ALTER DATABASE SistemaGimnasio SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE SistemaGimnasio;"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $env:GYM_INSTALL_TEST_CRASH_AT = 'app_activada'
+          & "$env:KIT\Preparar-PC.ps1" -Desatendido
+          if ($LASTEXITCODE -ne 1) { throw "Se esperaba el corte y terminó con código $LASTEXITCODE" }
+          $env:GYM_INSTALL_TEST_CRASH_AT = $null
+          if (-not (Test-Path 'C:\Program Files\SistemaGimnasio\app\Sistema_Gimnasio.exe')) { throw 'El corte no dejó la aplicación copiada: el ensayo no prueba nada' }
+          $rutaJournal = 'C:\Program Files\SistemaGimnasio\estado\instalacion.json'
+          $fase = (Get-Content $rutaJournal -Raw | ConvertFrom-Json).operacionEnCurso.fase
+          if ($fase -ne 'app_activada') { throw "El corte no dejó la operación pendiente en app_activada: '$fase'" }
+          & "$env:KIT\Preparar-PC.ps1" -Desatendido
+          if ($LASTEXITCODE -ne 2) { throw "La recuperación terminó con código $LASTEXITCODE" }
+          $estado = Get-Content 'C:\Program Files\SistemaGimnasio\estado\instalacion.json' -Raw | ConvertFrom-Json
+          if ($null -ne $estado.operacionEnCurso -or $null -eq $estado.actual) { throw 'La instalación quedó pendiente' }
+          $r = (& $sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -h -1 -W -Q "SET NOCOUNT ON; SELECT CONCAT((SELECT COUNT(*) FROM dbo.Miembros), '|', IS_ROLEMEMBER('rl_GymAppRuntime', '$env:COMPUTERNAME\Recepcion'))" | Out-String).Trim()
+          if ($r -ne '0|1') { throw "La base recuperada no quedó utilizable: $r" }
+
+          # Con la aplicación conectada a otra instancia u otra base, el asistente se detiene antes de cambiar nada.
+          $cfg = 'C:\Program Files\SistemaGimnasio\app\Sistema_Gimnasio.exe.config'
+          $original = [IO.File]::ReadAllText($cfg)
+          foreach ($cambio in @('.\SQLEXPRESS01|.\OTRA', 'Initial Catalog=SistemaGimnasio|Initial Catalog=OtraBase')) {
+            $de, $a = $cambio.Split('|')
+            $otra = $original.Replace($de, $a)
+            if ($otra -eq $original) { throw 'La cadena de conexión no tiene el formato esperado: el ensayo no prueba nada' }
+            [IO.File]::WriteAllText($cfg, $otra)
+            & "$env:KIT\Preparar-PC.ps1" -Desatendido -CuentaOperacion NoDebeCrearse -ClaveOperacion (ConvertTo-SecureString $env:CLAVE_ENSAYO -AsPlainText -Force)
+            $codigo = $LASTEXITCODE
+            [IO.File]::WriteAllText($cfg, $original)
+            $registro = Get-ChildItem C:\ProgramData\GymInstalacion-*.log | Sort-Object LastWriteTime | Select-Object -Last 1 | Get-Content -Raw
+            if ($codigo -ne 1 -or $registro -notmatch 'usa otra base') { throw "Con otra base debía detenerse y terminó con código $codigo" }
+            if (Get-LocalUser NoDebeCrearse -ErrorAction SilentlyContinue) { throw 'Creó la cuenta antes de comprobar la base' }
+          }
+          exit 0
+
+      - name: Registros si falla
+        if: failure()
+        run: |
+          Get-Content C:\ProgramData\GymInstalacion-*.log -ErrorAction SilentlyContinue
+          Get-ChildItem 'C:\Program Files\Microsoft SQL Server\170\Setup Bootstrap\Log\Summary.txt' -ErrorAction SilentlyContinue | Get-Content
+          Get-Content C:\GymRespaldos\_estado\gym-backup.log -ErrorAction SilentlyContinue

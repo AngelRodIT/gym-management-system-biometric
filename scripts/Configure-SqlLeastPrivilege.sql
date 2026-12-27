@@ -1,4 +1,4 @@
-/*
+﻿/*
 ================================================================================
  Gym System - Endurecimiento de privilegios mínimos SQL para el login de la app
  Archivo: scripts/Configure-SqlLeastPrivilege.sql
@@ -23,6 +23,7 @@
    vía dbo.usp_SesionOperador_VerificarVigente y bloquean la sesión hasta el COMMIT; retirar el INSERT directo
    de rl_GymAppRuntime mediante procedimiento almacenado queda pendiente como evolución aparte).
  - dbo.Pagos (incluye medio de pago y comprobante interno de migración 005) es append-only: SELECT/INSERT y DENY UPDATE, DELETE.
+   El permiso es por tabla: cubre también la columna Periodos de la migración 014, sin permisos nuevos.
    (Deuda documentada #47: los cobros en Core revalidan la sesión en la misma transacción vía
    dbo.usp_SesionOperador_VerificarVigente y mantienen el bloqueo hasta el COMMIT; sustituir el INSERT directo
    de rl_GymAppRuntime por un procedimiento de cobro con token queda documentado como deuda aparte).
@@ -30,6 +31,12 @@
    las altas pasan únicamente por dbo.usp_ReferenciaCobro_Anular (WITH EXECUTE AS OWNER), acotadas también por FK_ReferenciaAnulada_Emision.
  - dbo.ReferenciasCobroEmitidas (migración 007): solo SELECT directo y DENY INSERT, UPDATE, DELETE;
    las altas pasan únicamente por dbo.usp_ReferenciaCobro_Emitir (WITH EXECUTE AS OWNER).
+   Ambos procedimientos (migración 010) exigen el token de una sesión vigente y obtienen de él el operador; el
+   EXECUTE no se concede sobre una versión anterior que no lo exija.
+ - dbo.VersionHuellas (migración 011): solo SELECT; la actualiza el trigger TR_Miembros_VersionHuellas.
+ - Ventas de productos (migración 016): dbo.CategoriasProducto, dbo.Productos, dbo.Ventas, dbo.VentasDetalle y
+   dbo.VentasCanceladas y dbo.VentasReferenciasAnuladas solo SELECT y DENY INSERT, UPDATE, DELETE; se escriben únicamente por sus procedimientos con token
+   (catálogo y cancelación exigen administrador). dbo.vw_Ingresos: SELECT.
  - dbo.SesionesOperador (migración 006): sin acceso directo; solo EXECUTE de los procedimientos de sesión y operadores.
    dbo.ConfiguracionGimnasio: solo SELECT (la zona horaria y la reparación de 004 son solo DBA).
  - dbo.AuditoriaLoginRechazado (migración 008): sin acceso directo (cuenta real de los logins rechazados, solo DBA);
@@ -136,14 +143,28 @@ BEGIN TRY
             DENY INSERT, UPDATE, DELETE ON dbo.ReferenciasCobroEmitidas TO [rl_GymAppRuntime];';
     END;
 
+    -- Emisión y anulación (migración 010): EXECUTE solo si el procedimiento exige el token de la sesión. La versión anterior
+    -- aceptaba el operador como parámetro; mientras siga instalada se retira el permiso (la 010 lo vuelve a conceder).
     IF OBJECT_ID(N'dbo.usp_ReferenciaCobro_Emitir', N'P') IS NOT NULL
     BEGIN
-        EXEC sp_executesql N'GRANT EXECUTE ON dbo.usp_ReferenciaCobro_Emitir TO [rl_GymAppRuntime];';
+        IF EXISTS (SELECT 1 FROM sys.parameters WHERE object_id = OBJECT_ID(N'dbo.usp_ReferenciaCobro_Emitir') AND name = N'@TokenSesion')
+            EXEC sp_executesql N'GRANT EXECUTE ON dbo.usp_ReferenciaCobro_Emitir TO [rl_GymAppRuntime];';
+        ELSE
+        BEGIN
+            EXEC sp_executesql N'REVOKE EXECUTE ON dbo.usp_ReferenciaCobro_Emitir FROM [rl_GymAppRuntime];';
+            PRINT N'AVISO: dbo.usp_ReferenciaCobro_Emitir no exige la sesión del operador; aplica database/migrations/010_referencias_cobro_con_sesion.sql.';
+        END;
     END;
 
     IF OBJECT_ID(N'dbo.usp_ReferenciaCobro_Anular', N'P') IS NOT NULL
     BEGIN
-        EXEC sp_executesql N'GRANT EXECUTE ON dbo.usp_ReferenciaCobro_Anular TO [rl_GymAppRuntime];';
+        IF EXISTS (SELECT 1 FROM sys.parameters WHERE object_id = OBJECT_ID(N'dbo.usp_ReferenciaCobro_Anular') AND name = N'@TokenSesion')
+            EXEC sp_executesql N'GRANT EXECUTE ON dbo.usp_ReferenciaCobro_Anular TO [rl_GymAppRuntime];';
+        ELSE
+        BEGIN
+            EXEC sp_executesql N'REVOKE EXECUTE ON dbo.usp_ReferenciaCobro_Anular FROM [rl_GymAppRuntime];';
+            PRINT N'AVISO: dbo.usp_ReferenciaCobro_Anular no exige la sesión del operador; aplica database/migrations/010_referencias_cobro_con_sesion.sql.';
+        END;
     END;
 
     GRANT SELECT, INSERT ON dbo.Visitas TO [rl_GymAppRuntime];
@@ -168,6 +189,13 @@ BEGIN TRY
     ELSE
     BEGIN
         PRINT N'AVISO: dbo.Asistencias no existe todavía; aplica database/migrations/004_asistencia.sql (concede los permisos del rol) o re-ejecuta este script después.';
+    END;
+
+    -- Migración 011: versión de las huellas; la mantiene un trigger, la aplicación solo la lee.
+    IF OBJECT_ID(N'dbo.VersionHuellas', N'U') IS NOT NULL
+    BEGIN
+        EXEC sp_executesql N'GRANT SELECT ON dbo.VersionHuellas TO [rl_GymAppRuntime];
+            DENY INSERT, UPDATE, DELETE ON dbo.VersionHuellas TO [rl_GymAppRuntime];';
     END;
 
     -- Migración 006: sesiones de operador y gestión de cuentas solo por procedimiento; configuración de solo lectura.
@@ -218,6 +246,50 @@ BEGIN TRY
     IF OBJECT_ID(N'dbo.usp_Pago_ObtenerNombreOperador', N'P') IS NOT NULL
     BEGIN
         EXEC sp_executesql N'GRANT EXECUTE ON dbo.usp_Pago_ObtenerNombreOperador TO [rl_GymAppRuntime];';
+    END;
+
+    -- Migración 013: plazo de limpieza y respaldo previo; ambos exigen el token de un administrador.
+    IF OBJECT_ID(N'dbo.usp_Configuracion_FijarMesesLimpieza', N'P') IS NOT NULL
+    BEGIN
+        EXEC sp_executesql N'GRANT EXECUTE ON dbo.usp_Configuracion_FijarMesesLimpieza TO [rl_GymAppRuntime];';
+    END;
+    IF OBJECT_ID(N'dbo.usp_Limpieza_Respaldar', N'P') IS NOT NULL
+    BEGIN
+        EXEC sp_executesql N'GRANT EXECUTE ON dbo.usp_Limpieza_Respaldar TO [rl_GymAppRuntime];';
+    END;
+
+    -- Migración 016: ventas de productos. Catálogo, ventas y cancelaciones solo se leen; se escriben por procedimiento con token.
+    IF OBJECT_ID(N'dbo.Ventas', N'U') IS NOT NULL
+    BEGIN
+        EXEC sp_executesql N'
+            GRANT SELECT ON dbo.CategoriasProducto TO [rl_GymAppRuntime];
+            DENY INSERT, UPDATE, DELETE ON dbo.CategoriasProducto TO [rl_GymAppRuntime];
+            GRANT SELECT ON dbo.Productos TO [rl_GymAppRuntime];
+            DENY INSERT, UPDATE, DELETE ON dbo.Productos TO [rl_GymAppRuntime];
+            GRANT SELECT ON dbo.Ventas TO [rl_GymAppRuntime];
+            DENY INSERT, UPDATE, DELETE ON dbo.Ventas TO [rl_GymAppRuntime];
+            GRANT SELECT ON dbo.VentasDetalle TO [rl_GymAppRuntime];
+            DENY INSERT, UPDATE, DELETE ON dbo.VentasDetalle TO [rl_GymAppRuntime];
+            GRANT SELECT ON dbo.VentasCanceladas TO [rl_GymAppRuntime];
+            DENY INSERT, UPDATE, DELETE ON dbo.VentasCanceladas TO [rl_GymAppRuntime];
+            GRANT SELECT ON dbo.vw_Ingresos TO [rl_GymAppRuntime];
+            GRANT EXECUTE ON dbo.usp_CategoriaProducto_Guardar TO [rl_GymAppRuntime];
+            GRANT EXECUTE ON dbo.usp_CategoriaProducto_CambiarEstado TO [rl_GymAppRuntime];
+            GRANT EXECUTE ON dbo.usp_Producto_Guardar TO [rl_GymAppRuntime];
+            GRANT EXECUTE ON dbo.usp_Producto_CambiarEstado TO [rl_GymAppRuntime];
+            GRANT EXECUTE ON dbo.usp_Venta_Registrar TO [rl_GymAppRuntime];
+            GRANT EXECUTE ON dbo.usp_Venta_Cancelar TO [rl_GymAppRuntime];
+        ';
+    END;
+
+    -- La 016 de pruebas anterior no tenía la anulación de intentos: volver a aplicar la 016 la añade.
+    IF OBJECT_ID(N'dbo.VentasReferenciasAnuladas', N'U') IS NOT NULL
+    BEGIN
+        EXEC sp_executesql N'
+            GRANT SELECT ON dbo.VentasReferenciasAnuladas TO [rl_GymAppRuntime];
+            DENY INSERT, UPDATE, DELETE ON dbo.VentasReferenciasAnuladas TO [rl_GymAppRuntime];
+            GRANT EXECUTE ON dbo.usp_Venta_AnularReferencia TO [rl_GymAppRuntime];
+        ';
     END;
 
     -- dbo.Operadores: prohibida toda lectura directa (usuarios, roles, estados y credenciales) y toda escritura directa.

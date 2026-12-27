@@ -1,4 +1,4 @@
-/*
+﻿/*
 ================================================================================
  Gym System - Migración 006: Asistencia endurecida y operadores por procedimiento
  Archivo: database/migrations/006_asistencia_endurecida.sql
@@ -433,6 +433,8 @@ BEGIN
     SET @RequiereCambioClave = @ReqCambio;
 END';
 
+    -- Si la 010 ya se aplicó, su versión (hora leída tras los bloqueos) se conserva: reejecutar esta migración no la degrada.
+    IF NOT EXISTS (SELECT 1 FROM sys.parameters WHERE object_id = OBJECT_ID(N'dbo.usp_ReferenciaCobro_Emitir', N'P') AND name = N'@TokenSesion')
     EXEC sp_executesql N'CREATE OR ALTER PROCEDURE dbo.usp_SesionOperador_Renovar
     @TokenSesion VARBINARY(32),
     @Vigente BIT OUTPUT,

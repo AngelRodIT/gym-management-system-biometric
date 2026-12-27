@@ -1076,6 +1076,417 @@ EXEC @proc N'SELECT CAST(rs.family_guid AS NVARCHAR(64)) AS FamilyGuid, CAST(rs.
     return Read-RecoveryIdentityRow -Command $cmd
 }
 
+function Get-GymPackageMigrationNumber {
+    <#
+    .SYNOPSIS
+        Número de la migración más alta de una carpeta database\migrations (NNN_nombre.sql). 0 si no hay ninguna.
+    #>
+    param([Parameter(Mandatory = $true)][string]$MigrationsDirectory)
+    $max = 0
+    foreach ($f in @(Get-ChildItem -LiteralPath $MigrationsDirectory -Filter "*.sql" -File)) {
+        if ($f.Name -match '^(\d{3})_') { $max = [Math]::Max($max, [int]$Matches[1]) }
+    }
+    return $max
+}
+
+function Get-GymDatabaseMigrationNumber {
+    <#
+    .SYNOPSIS
+        Número de la migración más alta que consta aplicada en la base (0 si no consta ninguna).
+    .DESCRIPTION
+        Usa la propiedad extendida GymMigracionAplicada, que registra el instalador al terminar de migrar. Una base migrada
+        a mano no la tiene: la 010 se reconoce además por sus objetos (procedimientos de referencias de cobro con @TokenSesion),
+        porque una 007 anterior los reemplazaría por los que aceptan un operador declarado (#69).
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$SqlcmdExe,
+        [Parameter(Mandatory = $true)][string]$ServerInstance,
+        [Parameter(Mandatory = $true)][string]$Database
+    )
+    $query = "DECLARE @n INT = ISNULL((SELECT TRY_CAST(CAST(value AS NVARCHAR(20)) AS INT) FROM sys.extended_properties WHERE class = 0 AND name = N'GymMigracionAplicada'), 0); " +
+        "IF @n < 10 AND EXISTS (SELECT 1 FROM sys.parameters WHERE name = N'@TokenSesion' AND object_id IN (OBJECT_ID(N'dbo.usp_ReferenciaCobro_Emitir', N'P'), OBJECT_ID(N'dbo.usp_ReferenciaCobro_Anular', N'P'))) SET @n = 10; " +
+        "SELECT N'GYM_MIGRACION=' + CAST(@n AS NVARCHAR(10));"
+    $value = Get-GymSqlScalar -SqlcmdExe $SqlcmdExe -ServerInstance $ServerInstance -Database $Database -Query $query
+    if ($value -notmatch '^GYM_MIGRACION=(\d+)$') { throw "No se pudo determinar la última migración aplicada en [$Database] (respuesta: '$value')." }
+    return [int]$Matches[1]
+}
+
+function Set-GymDatabaseMigrationNumber {
+    param(
+        [Parameter(Mandatory = $true)][string]$SqlcmdExe,
+        [Parameter(Mandatory = $true)][string]$ServerInstance,
+        [Parameter(Mandatory = $true)][string]$Database,
+        [Parameter(Mandatory = $true)][int]$Number,
+        [System.Data.SqlClient.SqlConnection]$LockConnection = $null
+    )
+    $query = "SET NOCOUNT ON; IF EXISTS (SELECT 1 FROM sys.extended_properties WHERE class = 0 AND name = N'GymMigracionAplicada') " +
+        "EXEC sys.sp_updateextendedproperty @name = N'GymMigracionAplicada', @value = N'$Number'; " +
+        "ELSE EXEC sys.sp_addextendedproperty @name = N'GymMigracionAplicada', @value = N'$Number';"
+    if ($null -ne $LockConnection) {
+        [void](Invoke-GymLockedScript -Connection $LockConnection -Database $Database -Query $query -Description "Registro de la última migración aplicada")
+    } else {
+        [void](Invoke-GymSqlcmd -SqlcmdExe $SqlcmdExe -ServerInstance $ServerInstance -Database $Database -Query $query -Description "Registro de la última migración aplicada")
+    }
+}
+
+function Enter-GymMigrationLock {
+    <#
+    .SYNOPSIS
+        Toma el bloqueo exclusivo de migración de una base y devuelve la conexión que lo mantiene (se libera al cerrarla).
+    .DESCRIPTION
+        El mutex del puesto no ve a otros equipos. sp_getapplock sí es común a todos los que usan la instancia. Se toma en
+        master, con el nombre de la base en el recurso, porque la base puede no existir aún (-InitializeDatabase) y porque una
+        compensación la pone en SINGLE_USER WITH ROLLBACK IMMEDIATE, que cortaría una conexión abierta en ella.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$ServerInstance,
+        [Parameter(Mandatory = $true)][string]$Database,
+        [int]$TimeoutSeconds = 30
+    )
+    $b = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
+    $b["Data Source"] = $ServerInstance
+    $b["Initial Catalog"] = "master"
+    $b["Integrated Security"] = $true
+    $b["Pooling"] = $false
+    $b["Connect Timeout"] = 15
+    $b["ConnectRetryCount"] = 0 # una reconexión automática seguiría trabajando sin el bloqueo
+    $conn = New-Object System.Data.SqlClient.SqlConnection($b.ConnectionString)
+    try {
+        $conn.Open()
+        $cmd = $conn.CreateCommand()
+        $cmd.CommandTimeout = $TimeoutSeconds + 15
+        $cmd.CommandText = "DECLARE @r INT; EXEC @r = sys.sp_getapplock @Resource = @Recurso, @LockMode = 'Exclusive', @LockOwner = 'Session', @LockTimeout = @Espera; SELECT @r;"
+        [void]$cmd.Parameters.AddWithValue("@Recurso", (Get-GymMigrationLockName -Database $Database))
+        [void]$cmd.Parameters.AddWithValue("@Espera", $TimeoutSeconds * 1000)
+        $result = [int]$cmd.ExecuteScalar()
+        if ($result -lt 0) {
+            throw "Otro puesto está instalando, actualizando o revirtiendo la base [$Database] en '$ServerInstance' (esperado: $TimeoutSeconds s; sp_getapplock=$result). Espere a que termine y vuelva a intentarlo. Operación cancelada sin cambios."
+        }
+        return $conn
+    } catch {
+        $conn.Dispose()
+        throw
+    }
+}
+
+function Get-GymMigrationLockName {
+    param([Parameter(Mandatory = $true)][string]$Database)
+    return "GymMigracion:" + $Database.ToLowerInvariant()
+}
+
+function Test-GymMigrationLock {
+    param($Connection, [Parameter(Mandatory = $true)][string]$Database)
+    if ($null -eq $Connection -or $Connection.State -ne [System.Data.ConnectionState]::Open) { return $false }
+    try {
+        $cmd = $Connection.CreateCommand()
+        $cmd.CommandTimeout = 15
+        $cmd.CommandText = "SELECT APPLOCK_MODE('public', @Recurso, 'Session');"
+        [void]$cmd.Parameters.AddWithValue("@Recurso", (Get-GymMigrationLockName -Database $Database))
+        return ([string]$cmd.ExecuteScalar() -eq "Exclusive")
+    } catch { return $false }
+}
+
+function Invoke-GymLockedScript {
+    <#
+    .SYNOPSIS
+        Ejecuta un script .sql (con separadores GO) en la MISMA conexión que mantiene el bloqueo de migración (#83).
+    .DESCRIPTION
+        El bloqueo es de la sesión. Con sqlcmd los scripts iban en otras conexiones y seguían aplicándose aunque el bloqueo se
+        hubiera perdido y otro puesto ya estuviera migrando. Aquí, si la conexión cae, SQL Server suelta el bloqueo y aborta el
+        lote a la vez, y los siguientes no llegan a ejecutarse: esta función nunca abre otra conexión.
+        Se detiene en el primer lote con error (como sqlcmd -b) y devuelve los mensajes (PRINT). Admite $(Variable), pero no los
+        comandos propios de sqlcmd (:r, :setvar).
+    #>
+    param(
+        $Connection,
+        [string]$Database = "master",
+        [string]$InputFile = "",
+        [string]$Query = "",
+        [hashtable]$Variables = @{},
+        [string]$Description = "script SQL"
+    )
+    if ($null -eq $Connection -or $Connection.State -ne [System.Data.ConnectionState]::Open) {
+        throw "$Description no se ejecutó: se perdió el bloqueo de migración (conexión con SQL Server interrumpida)."
+    }
+    $text = if (-not [string]::IsNullOrWhiteSpace($InputFile)) { [System.IO.File]::ReadAllText($InputFile) } else { $Query }
+    if ([string]::IsNullOrWhiteSpace($text)) { throw "Invoke-GymLockedScript requiere -InputFile o -Query con contenido." }
+    foreach ($k in $Variables.Keys) { $text = $text.Replace('$(' + $k + ')', [string]$Variables[$k]) }
+    # Cada script empieza con las opciones de una sesión nueva: las que fija el anterior no deben heredarse.
+    $batches = @("SET XACT_ABORT OFF; SET NOCOUNT OFF; SET LOCK_TIMEOUT -1;") + [regex]::Split($text, '(?im)^[ \t]*GO[ \t]*\r?$')
+    $lines = New-Object System.Collections.Generic.List[string]
+    $handler = [System.Data.SqlClient.SqlInfoMessageEventHandler]({
+        param($EventSource, $EventData)
+        foreach ($l in ($EventData.Message -split "`r?`n")) { $lines.Add($l) }
+    }.GetNewClosure())
+    $Connection.add_InfoMessage($handler)
+    try {
+        $Connection.ChangeDatabase($Database)
+        foreach ($batch in $batches) {
+            if ([string]::IsNullOrWhiteSpace($batch)) { continue }
+            $cmd = $Connection.CreateCommand()
+            $cmd.CommandTimeout = 0
+            $cmd.CommandText = $batch
+            [void]$cmd.ExecuteNonQuery()
+        }
+    } catch {
+        $sqlEx = $_.Exception
+        while ($null -ne $sqlEx -and $sqlEx -isnot [System.Data.SqlClient.SqlException]) { $sqlEx = $sqlEx.InnerException }
+        $detail = if ($null -eq $sqlEx) { $_.Exception.Message } else {
+            (@($sqlEx.Errors) | ForEach-Object { "Msg $($_.Number), Level $($_.Class), State $($_.State), Line $($_.LineNumber): $($_.Message)" }) -join [Environment]::NewLine
+        }
+        # sqlcmd cerraba su sesión al fallar; esta sigue viva y no debe conservar una transacción a medias.
+        $alive = $false
+        if ($Connection.State -eq [System.Data.ConnectionState]::Open) {
+            try {
+                $undo = $Connection.CreateCommand()
+                $undo.CommandText = "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;"
+                [void]$undo.ExecuteNonQuery()
+                $alive = $true
+            } catch { $detail += " | $($_.Exception.Message)" }
+        }
+        if (-not $alive) { $detail += " | Se perdió el bloqueo de migración (conexión con SQL Server interrumpida)." }
+        throw "$Description falló:$([Environment]::NewLine)$detail"
+    } finally {
+        $Connection.remove_InfoMessage($handler)
+        if ($Connection.State -eq [System.Data.ConnectionState]::Open) {
+            # Fuera de la base: una sesión abierta en ella estorba a SINGLE_USER, y APPLOCK_MODE se consulta desde master.
+            try { $Connection.ChangeDatabase("master") } catch { Write-Warning "No se pudo volver a master tras '$Description': $($_.Exception.Message)" }
+        }
+    }
+    return ,$lines
+}
+
+# Tablas que no son datos del gimnasio: las rellenan los propios scripts (una fila fija cada una).
+$script:GymSeedTables = @("dbo.SecretosServidor", "dbo.VersionHuellas")
+# Las que cambian solo por tener la aplicación abierta. Lo que se hace en ella consta en dbo.AuditoriaOperaciones.
+$script:GymVolatileTables = @("dbo.SesionesOperador", "dbo.IntentosLoginFallidos")
+
+function Get-GymDatabaseSnapshotSql {
+    <#
+    .SYNOPSIS
+        T-SQL que deja en @foto el contenido de la base (#83):
+        «nivel=N;fork=G|esquema.tabla=filas:última identidad:huella;...»
+    .DESCRIPTION
+        Se ejecuta dentro de la base. La huella resume todas las columnas de todas las filas: suma de los SHA-256 de cada fila en
+        JSON, así que no depende del orden y una edición la cambia. La última identidad delata altas aunque después se borraran.
+        fork (recovery_fork_guid) cambia con cada RESTORE. Si otra sesión tiene bloqueada una tabla más de un minuto, o una tabla
+        no se puede resumir, falla: no se da por bueno lo que no se pudo leer.
+    #>
+    return @'
+SET NOCOUNT ON;
+SET LOCK_TIMEOUT 60000;
+DECLARE @foto NVARCHAR(MAX) = N'nivel=' + ISNULL((SELECT CAST(value AS NVARCHAR(20)) FROM sys.extended_properties WHERE class = 0 AND name = N'GymMigracionAplicada'), N'')
+    + N';fork=' + ISNULL((SELECT CAST(recovery_fork_guid AS NVARCHAR(40)) FROM sys.database_recovery_status WHERE database_id = DB_ID()), N'') + N'|';
+DECLARE @fotoSql NVARCHAR(MAX) = N'';
+SELECT @fotoSql = @fotoSql + N'SELECT @f += N''' + REPLACE(s.name + N'.' + t.name, N'''', N'''''') + N'='' + CAST(COUNT_BIG(*) AS NVARCHAR(20)) + N'':'
+    + ISNULL(CONVERT(NVARCHAR(40), ic.last_value), N'') + N':'' + CONVERT(NVARCHAR(16), SUBSTRING(HASHBYTES(''SHA2_256'', CONCAT(SUM(x.a), N''|'', SUM(x.b))), 1, 8), 2) + N'';'' FROM (
+SELECT CAST(CAST(SUBSTRING(h.v, 1, 8) AS BIGINT) AS DECIMAL(38, 0)) AS a, CAST(CAST(SUBSTRING(h.v, 9, 8) AS BIGINT) AS DECIMAL(38, 0)) AS b
+FROM ' + QUOTENAME(s.name) + N'.' + QUOTENAME(t.name) + N' AS t CROSS APPLY (SELECT HASHBYTES(''SHA2_256'', (SELECT t.* FOR JSON PATH, INCLUDE_NULL_VALUES, WITHOUT_ARRAY_WRAPPER)) AS v) AS h) AS x;
+'
+FROM sys.tables AS t INNER JOIN sys.schemas AS s ON s.schema_id = t.schema_id
+LEFT JOIN sys.identity_columns AS ic ON ic.object_id = t.object_id
+WHERE t.is_ms_shipped = 0
+ORDER BY s.name, t.name;
+EXEC sys.sp_executesql @fotoSql, N'@f NVARCHAR(MAX) OUTPUT', @f = @foto OUTPUT;
+IF @foto IS NULL THROW 51022, N'No se pudo resumir el contenido de la base.', 1;
+'@
+}
+
+function Get-GymDatabaseMarkSql {
+    <#
+    .SYNOPSIS
+        T-SQL que anota en la base (propiedad extendida GymOperacionInstalador) qué operación la va a cambiar y qué contenía (#83).
+    .DESCRIPTION
+        La evidencia viaja en la propia base y no depende del historial de msdb, que se puede depurar: si otro instalador la
+        actualiza, cambia la marca; si alguien la restaura de otro respaldo, desaparece; si se registra algo, cambia el contenido.
+    #>
+    param([Parameter(Mandatory = $true)][Guid]$Marker)
+    return (Get-GymDatabaseSnapshotSql) + @"
+
+DECLARE @marca NVARCHAR(MAX) = N'$($Marker.ToString("D"))|' + @foto;
+IF LEN(@marca) > 3700 THROW 51020, N'El resumen del contenido de la base no cabe en su marca; no se modifica la base.', 1;
+DECLARE @valor NVARCHAR(3700) = @marca;
+IF EXISTS (SELECT 1 FROM sys.extended_properties WHERE class = 0 AND name = N'GymOperacionInstalador')
+    EXEC sys.sp_updateextendedproperty @name = N'GymOperacionInstalador', @value = @valor;
+ELSE
+    EXEC sys.sp_addextendedproperty @name = N'GymOperacionInstalador', @value = @valor;
+"@
+}
+
+function Set-GymDatabaseUpdateMark {
+    <#
+    .SYNOPSIS
+        Conserva la marca de una actualización ya migrada como referencia para -Rollback (propiedad GymActualizacionInstalador).
+    #>
+    param([Parameter(Mandatory = $true)]$Connection, [Parameter(Mandatory = $true)][string]$Database)
+    $sql = @'
+DECLARE @valor NVARCHAR(3700) = (SELECT CAST(value AS NVARCHAR(3700)) FROM sys.extended_properties WHERE class = 0 AND name = N'GymOperacionInstalador');
+IF EXISTS (SELECT 1 FROM sys.extended_properties WHERE class = 0 AND name = N'GymActualizacionInstalador')
+    EXEC sys.sp_updateextendedproperty @name = N'GymActualizacionInstalador', @value = @valor;
+ELSE
+    EXEC sys.sp_addextendedproperty @name = N'GymActualizacionInstalador', @value = @valor;
+'@
+    [void](Invoke-GymLockedScript -Connection $Connection -Database $Database -Query $sql -Description "Registro de la actualización en la base")
+}
+
+function Get-GymDatabaseChanges {
+    <#
+    .SYNOPSIS
+        Compara la base con la marca que dejó en ella una operación (#83). Devuelve los cambios encontrados; vacío si ninguno.
+    .DESCRIPTION
+        Comprueba que la marca es de la operación, que la base no se restauró después, que el nivel de migraciones es el de la marca
+        o el que deja la operación (-Level) y que ninguna tabla tiene altas, bajas ni filas modificadas. Las tablas nuevas las crean
+        las migraciones.
+          -RowsOnly     no compara el contenido de las filas: solo para una base que siguió cerrada a la aplicación mientras la propia
+                        operación la migraba (sus migraciones pueden modificar filas).
+          -NewDatabase  base creada por la operación: no puede haber filas en ninguna tabla, salvo las que rellenan los scripts.
+          -Photo        devuelve el contenido leído, para volver a compararlo más tarde.
+    #>
+    param(
+        [Parameter(Mandatory = $true)]$Connection,
+        [Parameter(Mandatory = $true)][string]$Database,
+        [string]$Marker = "",
+        [string]$Level = "",
+        [ValidateSet("GymOperacionInstalador", "GymActualizacionInstalador")][string]$Property = "GymOperacionInstalador",
+        [switch]$NewDatabase,
+        [switch]$RowsOnly,
+        $Photo = $null # [ref]
+    )
+    $changes = New-Object System.Collections.Generic.List[string]
+    $sql = (Get-GymDatabaseSnapshotSql) + @"
+
+DECLARE @marca NVARCHAR(3700) = (SELECT CAST(value AS NVARCHAR(3700)) FROM sys.extended_properties WHERE class = 0 AND name = N'$Property');
+PRINT N'GYM_MARCA=' + ISNULL(@marca, N'');
+IF LEN(@foto) > 3900 THROW 51021, N'El resumen del contenido de la base es demasiado largo para compararlo.', 1;
+PRINT N'GYM_FOTO=' + @foto;
+"@
+    $out = Invoke-GymLockedScript -Connection $Connection -Database $Database -Query $sql -Description "Comprobación del contenido de [$Database]"
+    $markLine = @($out | Where-Object { $_.StartsWith("GYM_MARCA=") }) | Select-Object -Last 1
+    $photoLine = @($out | Where-Object { $_.StartsWith("GYM_FOTO=") }) | Select-Object -Last 1
+    if ($null -eq $markLine -or $null -eq $photoLine) { throw "No se pudo leer el contenido de la base [$Database]." }
+    $photoText = $photoLine.Substring("GYM_FOTO=".Length)
+    if ($null -ne $Photo) { $Photo.Value = $photoText }
+    $now = ConvertFrom-GymDatabaseSnapshot $photoText
+    $markText = $markLine.Substring("GYM_MARCA=".Length)
+    $before = $null
+    if ([string]::IsNullOrWhiteSpace($Marker)) {
+        $changes.Add("la operación la registró una versión anterior del instalador, que no anotaba en la base qué contenía")
+    } elseif (-not $markText.StartsWith($Marker + "|", [System.StringComparison]::OrdinalIgnoreCase)) {
+        $changes.Add("la base ya no lleva la marca de esta operación: otro puesto la actualizó o se restauró de otro respaldo")
+    } else {
+        $before = ConvertFrom-GymDatabaseSnapshot $markText.Substring($Marker.Length + 1)
+        # Un respaldo tomado después de marcar trae la marca de vuelta al restaurarse. La referencia de -Rollback no lo mira: las
+        # compensaciones del propio instalador también restauran, y si el contenido es el mismo no se pierde nada.
+        if ($Property -eq "GymOperacionInstalador" -and $before.Fork -and $now.Fork -and $before.Fork -ne $now.Fork) { $changes.Add("la base se restauró de un respaldo después de empezar esta operación") }
+    }
+    $expectedLevels = @($Level); if ($null -ne $before) { $expectedLevels += $before.Level }
+    if (($null -ne $before -or $NewDatabase) -and $expectedLevels -notcontains $now.Level) {
+        $changes.Add("su última migración es '$($now.Level)' y no la que dejó esta operación ('$Level')")
+    }
+    if ($NewDatabase) {
+        foreach ($t in $now.Tables.Keys) {
+            if ($script:GymSeedTables -notcontains $t -and $now.Tables[$t].Rows -ne "0") { $changes.Add("$t tiene $($now.Tables[$t].Rows) fila(s)") }
+        }
+    } elseif ($null -ne $before) {
+        foreach ($c in (Compare-GymDatabaseSnapshot -Before $before -Now $now -RowsOnly:$RowsOnly)) { $changes.Add($c) }
+    }
+    return ,$changes
+}
+
+function Compare-GymDatabaseSnapshot {
+    param([Parameter(Mandatory = $true)]$Before, [Parameter(Mandatory = $true)]$Now, [switch]$RowsOnly)
+    foreach ($t in $Before.Tables.Keys) {
+        if ($script:GymVolatileTables -contains $t) { continue }
+        $old = $Before.Tables[$t]
+        if (-not $Now.Tables.Contains($t)) { "falta la tabla $t"; continue }
+        $new = $Now.Tables[$t]
+        if ($old.Rows -ne $new.Rows) { "$t pasó de $($old.Rows) a $($new.Rows) filas" }
+        elseif ($old.Last -ne $new.Last) { "$t tuvo altas que ya no están" }
+        elseif (-not $RowsOnly -and $old.Hash -ne $new.Hash) { "$t tiene filas modificadas" }
+    }
+}
+
+function ConvertFrom-GymDatabaseSnapshot([string]$Text) {
+    $m = [regex]::Match($Text, '^nivel=([^|;]*);fork=([^|]*)\|(.*)$')
+    if (-not $m.Success) { throw "El resumen del contenido de la base no tiene el formato esperado." }
+    $tables = [ordered]@{}
+    foreach ($e in [regex]::Matches($m.Groups[3].Value, '([^;]+)=(\d+):([^:;]*):([0-9A-F]*);')) {
+        $tables[$e.Groups[1].Value] = [PSCustomObject]@{ Rows = $e.Groups[2].Value; Last = $e.Groups[3].Value; Hash = $e.Groups[4].Value }
+    }
+    return [PSCustomObject]@{ Level = $m.Groups[1].Value; Fork = $m.Groups[2].Value; Tables = $tables }
+}
+
+function Get-GymDatabaseSnapshotCode {
+    <#
+    .SYNOPSIS
+        Código corto del contenido de la base: identifica lo que se mostró al operador antes de confirmar una pérdida (#83).
+        -Scope lo ata además a la operación, el respaldo y el puesto: sin eso, el obtenido en un puesto autorizaría en otro la
+        restauración de un respaldo distinto (#111).
+    #>
+    param([Parameter(Mandatory = $true)][string]$Photo, [Parameter(Mandatory = $true)][AllowEmptyString()][string[]]$Scope)
+    $p = ConvertFrom-GymDatabaseSnapshot $Photo
+    $text = (@($Scope | ForEach-Object { $_.Trim().ToLowerInvariant() }) -join "`n") + "`nnivel=" + $p.Level + "`n" + (@($p.Tables.Keys | Where-Object { $script:GymVolatileTables -notcontains $_ } | ForEach-Object { "$_=$($p.Tables[$_].Rows):$($p.Tables[$_].Last):$($p.Tables[$_].Hash)" }) -join "`n")
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { return ([BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($text))) -replace '-', '').Substring(0, 12) } finally { $sha.Dispose() }
+}
+
+function Get-GymLaterDatabaseActivity {
+    <#
+    .SYNOPSIS
+        Busca en el historial de la instancia (msdb) señales de que otro puesto actualizó o restauró la base después de una
+        operación (#83). Devuelve el motivo para no restaurar ni eliminar la base, o "" si no hay ninguno.
+    .DESCRIPTION
+        Todos los instaladores, también los de paquetes antiguos, respaldan la base antes de migrarla o revertirla, y SQL Server
+        anota cada respaldo y restauración en msdb. Un respaldo programado o de la aplicación cuenta igual: no se distingue de
+        uno del instalador, y en la duda no se restaura. Se ignoran las instantáneas (VSS), que ningún instalador hace.
+        El historial se puede depurar: encontrar algo obliga a detenerse, pero NO encontrar nada no prueba nada. La prueba la da la
+        propia base (Get-GymDatabaseChanges).
+          - Con -BackupSetGuid: respaldos o restauraciones posteriores a ese respaldo (se excluyen los de -OwnBackupSetGuid).
+          - Con -FamilyGuid (base creada por la operación, sin respaldo propio): cualquier respaldo de esa base.
+    #>
+    param(
+        [Parameter(Mandatory = $true)]$Connection,
+        [Parameter(Mandatory = $true)][string]$Database,
+        [string]$BackupSetGuid = "",
+        [string[]]$OwnBackupSetGuid = @(),
+        [string]$FamilyGuid = ""
+    )
+    $reference = if (-not [string]::IsNullOrWhiteSpace($FamilyGuid)) { $FamilyGuid } else { $BackupSetGuid }
+    $parsed = [Guid]::Empty
+    if (-not [Guid]::TryParse($reference, [ref]$parsed)) { return "La operación no registra la identidad de su respaldo o de su base, y no se puede comprobar si otro puesto la cambió" }
+    $cmd = $Connection.CreateCommand()
+    $cmd.CommandTimeout = 60
+    if (-not [string]::IsNullOrWhiteSpace($FamilyGuid)) {
+        $cmd.CommandText = @"
+SELECT TOP (1) N'La base se respaldó (' + CONVERT(NVARCHAR(19), backup_finish_date, 120) + N') después de que esta operación la creara'
+FROM msdb.dbo.backupset WHERE family_guid = @Ref AND is_snapshot = 0 ORDER BY backup_set_id DESC;
+"@
+    } else {
+        $own = @(@($OwnBackupSetGuid) + $BackupSetGuid | Where-Object { [Guid]::TryParse([string]$_, [ref]([Guid]::Empty)) } | ForEach-Object { "'" + ([Guid]$_).ToString("D") + "'" }) -join ", "
+        $cmd.CommandText = @"
+DECLARE @Id INT, @Fin DATETIME;
+SELECT TOP (1) @Id = backup_set_id, @Fin = backup_finish_date FROM msdb.dbo.backupset WHERE backup_set_uuid = @Ref ORDER BY backup_set_id;
+IF @Id IS NULL
+    SELECT N'El historial de la instancia (msdb) no contiene el respaldo de esta operación, y no se puede comprobar si otro puesto cambió la base';
+ELSE
+    SELECT TOP (1) Motivo FROM (
+        SELECT backup_finish_date AS Fecha, N'La base se volvió a respaldar (' + CONVERT(NVARCHAR(19), backup_finish_date, 120) + N') después del respaldo de esta operación' AS Motivo
+        FROM msdb.dbo.backupset
+        WHERE database_name = @Db AND type = 'D' AND is_snapshot = 0 AND backup_set_id > @Id AND backup_set_uuid NOT IN ($own)
+        UNION ALL
+        SELECT rh.restore_date, N'La base se restauró desde otro respaldo (' + CONVERT(NVARCHAR(19), rh.restore_date, 120) + N') después del respaldo de esta operación'
+        FROM msdb.dbo.restorehistory AS rh LEFT JOIN msdb.dbo.backupset AS bs ON bs.backup_set_id = rh.backup_set_id
+        WHERE rh.destination_database_name = @Db AND rh.restore_date >= @Fin AND (bs.backup_set_uuid IS NULL OR bs.backup_set_uuid NOT IN ($own))
+    ) AS x ORDER BY Fecha DESC;
+"@
+    }
+    [void]$cmd.Parameters.Add("@Ref", [System.Data.SqlDbType]::UniqueIdentifier)
+    $cmd.Parameters["@Ref"].Value = $parsed
+    [void]$cmd.Parameters.Add("@Db", [System.Data.SqlDbType]::NVarChar, 128)
+    $cmd.Parameters["@Db"].Value = $Database
+    return [string]$cmd.ExecuteScalar()
+}
+
 function Get-GymSqlInstanceInfo {
     <#
     .SYNOPSIS
@@ -2066,6 +2477,18 @@ SELECT DB_NAME() AS baseDatos,
        CASE WHEN COL_LENGTH(N'dbo.Pagos', N'ReferenciaOperacion') IS NOT NULL THEN 1 ELSE 0 END AS migracion003,
        CASE WHEN OBJECT_ID(N'dbo.Asistencias', N'U') IS NOT NULL AND OBJECT_ID(N'dbo.usp_Asistencia_RegistrarContingencia', N'P') IS NOT NULL THEN 1 ELSE 0 END AS migracion004,
        CASE WHEN COL_LENGTH(N'dbo.Pagos', N'MedioPago') IS NOT NULL AND COL_LENGTH(N'dbo.Pagos', N'FolioComprobante') IS NOT NULL AND OBJECT_ID(N'dbo.ReferenciasCobroAnuladas', N'U') IS NOT NULL THEN 1 ELSE 0 END AS migracion005,
+       CASE WHEN EXISTS (SELECT 1 FROM sys.parameters WHERE object_id = OBJECT_ID(N'dbo.usp_ReferenciaCobro_Emitir', N'P') AND name = N'@TokenSesion')
+             AND EXISTS (SELECT 1 FROM sys.parameters WHERE object_id = OBJECT_ID(N'dbo.usp_ReferenciaCobro_Anular', N'P') AND name = N'@TokenSesion') THEN 1 ELSE 0 END AS migracion010,
+       CASE WHEN OBJECT_ID(N'dbo.VersionHuellas', N'U') IS NOT NULL THEN 1 ELSE 0 END AS migracion011,
+       CASE WHEN OBJECT_ID(N'dbo.usp_Configuracion_FijarMesesLimpieza', N'P') IS NOT NULL AND OBJECT_ID(N'dbo.usp_Limpieza_Respaldar', N'P') IS NOT NULL THEN 1 ELSE 0 END AS migracion013,
+       CASE WHEN COL_LENGTH(N'dbo.Pagos', N'Periodos') IS NOT NULL
+             AND (SELECT COUNT(*) FROM sys.check_constraints WHERE parent_object_id = OBJECT_ID(N'dbo.Pagos', N'U') AND name IN (N'CK_Pagos_Periodos_Rango', N'CK_Pagos_Periodos_Coherente') AND is_disabled = 0 AND is_not_trusted = 0) = 2 THEN 1 ELSE 0 END AS migracion014,
+       CASE WHEN EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'dbo.SesionesOperador', N'U') AND name = N'IX_SesionesOperador_OperadorId') THEN 1 ELSE 0 END AS migracion015,
+       CASE WHEN OBJECT_ID(N'dbo.Ventas', N'U') IS NOT NULL AND OBJECT_ID(N'dbo.vw_Ingresos', N'V') IS NOT NULL
+             AND OBJECT_ID(N'dbo.usp_Venta_Registrar', N'P') IS NOT NULL AND OBJECT_ID(N'dbo.usp_Venta_Cancelar', N'P') IS NOT NULL AND OBJECT_ID(N'dbo.usp_Venta_AnularReferencia', N'P') IS NOT NULL
+             AND OBJECT_ID(N'dbo.usp_Producto_Guardar', N'P') IS NOT NULL AND OBJECT_ID(N'dbo.usp_CategoriaProducto_Guardar', N'P') IS NOT NULL THEN 1 ELSE 0 END AS migracion016,
+       CASE WHEN OBJECT_ID(N'dbo.SesionesOperador', N'U') IS NOT NULL THEN 1 ELSE 0 END AS sesionesVisible,
+       CASE WHEN EXISTS (SELECT 1 FROM sys.triggers WHERE name = N'TR_Miembros_VersionHuellas' AND parent_id = OBJECT_ID(N'dbo.Miembros') AND is_disabled = 0) THEN 1 ELSE 0 END AS triggerHuellas,
        CASE WHEN DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime') IS NOT NULL THEN 1 ELSE 0 END AS rolRuntime,
        CAST(IS_SRVROLEMEMBER(N'sysadmin') AS INT) AS esSysadmin,
        CAST(IS_ROLEMEMBER(N'db_owner') AS INT) AS esDbOwner;
@@ -2083,7 +2506,21 @@ SELECT DB_NAME() AS baseDatos,
             if ([int]$schema.migracion003 -eq 1) { $migrations += "003" }
             if ([int]$schema.migracion004 -eq 1) { $migrations += "004" }
             if ([int]$schema.migracion005 -eq 1) { $migrations += "005" }
-            Add-Diag "Migraciones detectadas" $(if ($migrations.Count -eq 5) { "OK" } else { "ERROR" }) ("Presentes: " + $(if ($migrations.Count -gt 0) { $migrations -join ", " } else { "ninguna" }))
+            if ([int]$schema.migracion010 -eq 1) { $migrations += "010" }
+            if ([int]$schema.migracion011 -eq 1) { $migrations += "011" }
+            if ([int]$schema.migracion013 -eq 1) { $migrations += "013" }
+            if ([int]$schema.migracion014 -eq 1) { $migrations += "014" }
+            if ([int]$schema.migracion016 -eq 1) { $migrations += "016" }
+            # La 015 es opcional: no decide si la base se acepta. La cuenta de la aplicación no ve los índices de esa tabla.
+            $opcional015 = if ([int]$schema.migracion015 -eq 1) { "presente" } elseif ([int]$schema.sesionesVisible -eq 1) { "falta" } else { "no comprobable (la cuenta no ve dbo.SesionesOperador o la tabla no existe)" }
+            Add-Diag "Migraciones detectadas" $(if ($migrations.Count -eq 10) { "OK" } else { "ERROR" }) ("Presentes: " + $(if ($migrations.Count -gt 0) { $migrations -join ", " } else { "ninguna" }) + ". Opcional 015: $opcional015")
+            if ($opcional015 -eq "falta") {
+                Add-Diag "Índice de sesiones por operador (015, opcional)" "AVISO" "Todo funciona sin él, pero dos cambios de contraseña o bajas de cuenta a la vez pueden fallar y hay que repetir uno. Aplique database/migrations/015_indice_sesiones_operador.sql"
+            }
+            # Con el trigger ausente o deshabilitado la versión no cambia y los demás puestos seguirían aceptando huellas retiradas.
+            if ([int]$schema.migracion011 -eq 1) {
+                Add-Diag "Aviso de cambios de huella entre puestos" $(if ([int]$schema.triggerHuellas -eq 1) { "OK" } else { "ERROR" }) $(if ([int]$schema.triggerHuellas -eq 1) { "Trigger TR_Miembros_VersionHuellas activo" } else { "El trigger TR_Miembros_VersionHuellas falta o está deshabilitado: otros puestos seguirían aceptando huellas retiradas. Reaplique database/migrations/011_version_huellas.sql y reinicie la aplicación en todos los puestos." })
+            }
             Add-Diag "Rol rl_GymAppRuntime" $(if ([int]$schema.rolRuntime -eq 1) { "OK" } else { "AVISO" }) $(if ([int]$schema.rolRuntime -eq 1) { "Rol de privilegios mínimos presente" } else { "Aplique scripts/Configure-SqlLeastPrivilege.sql (-AppSqlUser)" })
             $privileged = ([int]$schema.esSysadmin -eq 1) -or ([int]$schema.esDbOwner -eq 1)
             Add-Diag "Privilegios de la cuenta que ejecuta el diagnóstico" $(if ($privileged) { "AVISO" } else { "OK" }) $(if ($privileged) { "La cuenta actual es sysadmin/db_owner: correcto para instalar, NUNCA para operar la recepción." } else { "Cuenta sin sysadmin/db_owner" })

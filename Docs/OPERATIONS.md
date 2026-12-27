@@ -550,7 +550,7 @@ sequenceDiagram
 ```
 
 ### 5.1. Beneficios Operativos
-- **Cero recargas de plantillas por escaneo:** Tras la precarga inicial, el lector compara en memoria contra la lista de plantillas, sin volver a leer ni deserializar huellas de SQL Server durante el acceso continuo.
+- **Cero recargas de plantillas por escaneo:** Tras la precarga inicial, el lector compara en memoria contra la lista de plantillas. Cada lectura consulta solo la fila de `dbo.VersionHuellas`; las plantillas se vuelven a leer únicamente si cambió, por ejemplo porque otro puesto registró, reemplazó o eliminó una huella.
 - **La caché solo identifica:** desde la issue #9 el nombre, plan y vigencia guardados en la caché ya no deciden el acceso. Tras identificar al socio, `ServicioAsistencia` hace una consulta breve a SQL Server para tomar la decisión con datos vigentes y registrar la asistencia (ver [ASISTENCIA.md](ASISTENCIA.md)).
 - **Inmutabilidad Thread-Safe:** El matching opera sobre una instantánea inmutable copy-on-write, previniendo condiciones de carrera con la recepción.
 
@@ -578,6 +578,8 @@ La decisión de acceso se toma siempre con los datos vigentes de SQL Server ([AS
 1. Usar el bloque **«Entrada manual (sin lector)»** de la vista de acceso: ID de socio y motivo (p. ej. «lector sin respuesta»).
 2. El sistema aplica la misma regla que con la huella, registra la asistencia con origen `MANUAL` a nombre del operador y deja la auditoría `ASISTENCIA_MANUAL` en la misma transacción. Un intento no admitido también queda auditado como `DENEGADO`.
 
+Para un socio que no usa huella (no por una falla del lector), siga el procedimiento propuesto en [DATOS_BIOMETRICOS.md](DATOS_BIOMETRICOS.md#sin-huella), pendiente de aprobación. Ese documento explica también qué se guarda de cada huella, cómo quitarla y qué queda en los respaldos.
+
 ### 6.3. SQL Server caído: registro en papel
 
 1. **Avisar al responsable** del gimnasio y a soporte. Anotar la hora de inicio de la caída.
@@ -587,12 +589,20 @@ La decisión de acceso se toma siempre con los datos vigentes de SQL Server ([AS
    | Fecha y hora | ID de socio | Nombre | Evidencia revisada | Operador | Firma |
    | :--- | :--- | :--- | :--- | :--- | :--- |
 
-   La hoja contiene datos personales: se guarda bajo llave y se destruye una vez cargada y verificada.
+   La hoja contiene datos personales: se guarda bajo llave. Sus entradas **no se cargan al sistema** (ver §6.4): es la única constancia de ese día.
 4. **No** registrar pases de día ni cobros en papel como si fueran asistencia. Los cobros siguen su propio procedimiento.
 
-### 6.4. Carga posterior autorizada (con la hora real de la hoja)
+### 6.4. Cuando SQL Server vuelve
 
-Cuando SQL vuelva a estar disponible y la vista de acceso muestre decisiones normales, un **administrador** (permiso `CargarAsistenciaContingencia`) carga la hoja desde el bloque **«Carga de hoja de contingencia»** de la vista de acceso. Ese bloque solo es visible para administración.
+- Recepción comprueba que la vista de acceso muestra decisiones normales y vuelve a registrar las entradas con la huella o con **«Entrada manual (sin lector)»**.
+- **No** pasar la hoja al sistema con la entrada manual: guardaría la hora actual, no la anotada en papel.
+- Recepción entrega la hoja a la administración, que la conserva bajo llave. Hoy nadie puede cargarla desde la aplicación, tampoco un administrador.
+
+#### Referencia: carga posterior, retirada de la interfaz
+
+> Los bloques «Carga de hoja de contingencia» y «Excepción de acceso» se retiraron porque el gimnasio no los usa. Lo que sigue, incluida la conciliación, describe el servicio de Core, que se conserva, por si se recuperan. **No es un procedimiento vigente.**
+
+La carga era exclusiva de un **administrador** (permiso `CargarAsistenciaContingencia`).
 
 - **Requisito:** `ZonaHorariaGimnasio` debe estar configurada en el puesto y la misma zona fijada en el servidor por el DBA (§6.6). Sin ellas la carga se rechaza con un mensaje explícito.
 - **Sesión del servidor:** la carga se atribuye al administrador de la sesión que abrió el servidor al iniciar sesión, no al que declare el puesto. Si el sistema pide volver a iniciar sesión, cerrar sesión y entrar de nuevo con la cuenta de administración.

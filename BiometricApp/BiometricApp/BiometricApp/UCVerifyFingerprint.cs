@@ -25,12 +25,16 @@ namespace BiometricApp
             public string Membresia { get; set; }
             public DateTime FechaFin { get; set; }
 
-            public HuellaVerificadaEventArgs(long id, string nombre, string membresia, DateTime fechaFin)
+            /// <summary>Turno del lector en que se pidió la muestra: si ya no es el de la recepción, no se registra la entrada.</summary>
+            public int Turno { get; }
+
+            public HuellaVerificadaEventArgs(long id, string nombre, string membresia, DateTime fechaFin, int turno)
             {
                 IdMiembro = id;
                 Nombre = nombre;
                 Membresia = membresia;
                 FechaFin = fechaFin;
+                Turno = turno;
             }
         }
 
@@ -38,24 +42,24 @@ namespace BiometricApp
 
         /// <summary>
         /// La huella no pudo identificarse porque SQL Server no respondió al cargar las plantillas
-        /// (caché vacía o invalidada). El argumento es el detalle técnico. La vista de acceso lo muestra
+        /// (caché vacía o invalidada). El mensaje es el detalle técnico. La vista de acceso lo muestra
         /// como DatosNoDisponibles con la contingencia.
         /// </summary>
-        public event EventHandler<string> IdentificacionNoDisponible;
+        public event EventHandler<AvisoLectorEventArgs> IdentificacionNoDisponible;
 
         /// <summary>
         /// Lectura que no identificó a nadie: huella sin coincidencia o error del lector. Toda lectura debe avisar
         /// a la vista de acceso para que invalide resultados pendientes de una persona anterior y muestre
-        /// «no identificado». El argumento es el motivo legible.
+        /// «no identificado». El mensaje es el motivo legible; el turno y el instante, los de la lectura.
         /// </summary>
-        public event EventHandler<string> LecturaNoIdentificada;
+        public event EventHandler<AvisoLectorEventArgs> LecturaNoIdentificada;
 
-        private void NotificarLecturaNoIdentificada(string motivo)
+        private void NotificarLecturaNoIdentificada(string motivo, int turno, long recibida)
         {
             if (IsDisposed) return;
             try
             {
-                LecturaNoIdentificada?.Invoke(this, motivo);
+                LecturaNoIdentificada?.Invoke(this, new AvisoLectorEventArgs(motivo, turno, recibida));
             }
             catch (Exception ex)
             {
@@ -75,6 +79,8 @@ namespace BiometricApp
             // Suscribirse al manager — nunca al SDK directamente
             FingerprintManager.Instance.HuellaParaVerificar += OnHuellaParaVerificar;
             FingerprintManager.Instance.ErrorLector += OnErrorLectorDispositivo;
+            FingerprintManager.Instance.AvisoLector += OnAvisoLector;
+            FingerprintManager.Instance.VerificacionIniciada += OnVerificacionIniciada;
             FingerprintManager.Instance.ImagenCapturada += OnImagenCapturada;
             FingerprintManager.Instance.CapturaDescartada += OnCapturaDescartada;
 
@@ -91,23 +97,39 @@ namespace BiometricApp
                 }
             });
 
-            if (!FingerprintManager.Instance.Inicializar())
+            // Abrir el dispositivo puede tardar y la interfaz no lo espera. Si entretanto se cierra la recepción o empieza un alta, el turno
+            // cambia y no se verifica. Un fallo solo se muestra aquí: nadie ha tocado el lector, así que no invalida ninguna decisión.
+            FingerprintManager lector = FingerprintManager.Instance;
+            int turno = lector.Turno;
+            ActualizarTexto("Conectando con el lector…", lblPlaceFinger.ForeColor);
+            lector.AbrirAsync().ContinueWith(apertura =>
             {
-                if (!IsDisposed && IsHandleCreated)
+                if (apertura.Result != null)
                 {
-                    lblPlaceFinger.Text = "Lector no disponible.";
-                    lblPlaceFinger.ForeColor = Color.Red;
+                    UltimoFallo = apertura.Result;
+                    ActualizarTexto("Lector no disponible.", Color.Red);
                 }
-                return;
-            }
+                else if (!lector.IniciarVerificacion(turno) && lector.Reservado) ActualizarTexto("Lector en pausa.", lblPlaceFinger.ForeColor);
+            });
+        }
 
-            if (!IsDisposed && IsHandleCreated)
+        /// <summary>Motivo del último fallo del lector desde que empezó a verificar, o null. Se puede leer desde cualquier hilo.</summary>
+        public string UltimoFallo { get; private set; }
+
+        // Turno en que la recepción empezó a leer por última vez.
+        private volatile int _turnoIniciado;
+        // Un aviso y el principio de una lectura llegan por hilos distintos: el motivo no debe guardarse después de haberse quitado.
+        private readonly object _falloLock = new object();
+
+        // Quita el último aviso: el lector lee. Pedir el dedo solo es cierto durante ese turno, así que se comprueba al pintarlo.
+        private void OnVerificacionIniciada(object sender, int turno)
+        {
+            lock (_falloLock)
             {
-                lblPlaceFinger.Text = "Coloque su dedo en el lector.";
-                lblPlaceFinger.ForeColor = Color.Green;
+                _turnoIniciado = turno;
+                UltimoFallo = null;
             }
-
-            FingerprintManager.Instance.IniciarVerificacion();
+            ActualizarTexto("Coloque su dedo en el lector.", Color.Green, () => FingerprintManager.Instance.SigueEnRecepcion(turno));
         }
 
         #endregion
@@ -374,76 +396,117 @@ namespace BiometricApp
             }
         }
 
-        private void OnHuellaParaVerificar(object sender, Fmd fmd)
+        private void OnHuellaParaVerificar(object sender, HuellaLeidaEventArgs e)
         {
             if (!IsHandleCreated || IsDisposed) return;
-            VerificarEnBaseDeDatos(fmd);
+            VerificarEnBaseDeDatos(e.Huella, e.Turno, e.Recibida);
         }
 
-        private void OnCapturaDescartada(object sender, string motivo)
+        private void OnCapturaDescartada(object sender, AvisoLectorEventArgs e)
         {
             // Captura incompleta o sin características: no identifica a nadie, pero alguien está delante del lector.
             // Se avisa SIEMPRE a la vista de acceso para que invalide la decisión pendiente y limpie el panel.
             if (IsDisposed) return;
             if (IsHandleCreated)
             {
-                OnErrorLector(sender, motivo);
+                MostrarDescarte(e.Mensaje, e.Turno);
             }
-            NotificarLecturaNoIdentificada(motivo ?? "Captura incompleta. Vuelva a colocar el dedo.");
+            NotificarLecturaNoIdentificada(e.Mensaje ?? "Captura incompleta. Vuelva a colocar el dedo.", e.Turno, e.Recibida);
         }
 
-        private void OnErrorLectorDispositivo(object sender, string mensaje)
+        private void OnErrorLectorDispositivo(object sender, AvisoLectorEventArgs e)
         {
             // Error del lector (FingerprintManager): también es una lectura que no identificó a nadie.
-            OnErrorLector(sender, mensaje);
+            MostrarError(e.Mensaje);
             if (IsHandleCreated && !IsDisposed)
             {
-                NotificarLecturaNoIdentificada("Error del lector: " + mensaje);
+                NotificarLecturaNoIdentificada("Error del lector: " + e.Mensaje, e.Turno, e.Recibida);
             }
         }
 
-        private void OnErrorLector(object sender, string mensaje)
+        // Puede llegar, o pintarse, cuando la recepción ya volvió a leer: entonces el lector pide el dedo y el aviso no vale. No basta el
+        // turno del aviso: el fallo de un alta anterior sí se muestra si dejó a la recepción sin lector (#88).
+        private void OnAvisoLector(object sender, AvisoLectorEventArgs e)
+        {
+            FingerprintManager lector = FingerprintManager.Instance;
+            Func<bool> vigente = () => !lector.IsOpen || lector.ModoActual != FingerprintManager.Modo.Verificacion;
+            lock (_falloLock)
+            {
+                if (!vigente()) return;
+                UltimoFallo = e.Mensaje;
+            }
+            ActualizarTexto("Error: " + e.Mensaje, Color.Red, vigente);
+        }
+
+        // Si desde entonces la recepción empezó otro turno, el lector ya pide el dedo: el descarte de antes no lo tapa (#90).
+        private void MostrarDescarte(string mensaje, int turno)
+        {
+            if (turno >= _turnoIniciado) MostrarError(mensaje, () => turno >= _turnoIniciado);
+        }
+
+        private void MostrarError(string mensaje, Func<bool> vigente = null)
+        {
+            UltimoFallo = mensaje;
+            ActualizarTexto("Error: " + mensaje, Color.Red, vigente);
+        }
+
+        private void ActualizarTexto(string texto, Color color, Func<bool> vigente = null)
         {
             if (!IsHandleCreated || IsDisposed) return;
 
             Action actualizarTexto = () =>
             {
-                if (!IsDisposed && lblPlaceFinger != null)
+                if (!IsDisposed && lblPlaceFinger != null && (vigente == null || vigente()))
                 {
-                    lblPlaceFinger.Text = "Error: " + mensaje;
-                    lblPlaceFinger.ForeColor = Color.Red;
+                    lblPlaceFinger.Text = texto;
+                    lblPlaceFinger.ForeColor = color;
                 }
             };
 
-            if (lblPlaceFinger.InvokeRequired)
-                lblPlaceFinger.BeginInvoke(actualizarTexto);
-            else
-                actualizarTexto();
+            try
+            {
+                if (lblPlaceFinger.InvokeRequired)
+                    lblPlaceFinger.BeginInvoke(actualizarTexto);
+                else
+                    actualizarTexto();
+            }
+            catch (InvalidOperationException)
+            {
+                // La recepción se está cerrando.
+            }
         }
 
-        private void VerificarEnBaseDeDatos(Fmd fingerFmd)
+        private void VerificarEnBaseDeDatos(Fmd fingerFmd, int turno, long recibida)
         {
             if (IsDisposed || fingerFmd == null) return;
 
             try
             {
                 // Identificación 1:N optimizada utilizando la caché en memoria
+                FingerprintManager lector = FingerprintManager.Instance;
                 var match = BiometricCache.Identificar(fingerFmd);
 
-                if (match != null && match.Exitoso)
+                if (!lector.SigueEnRecepcion(turno))
+                {
+                    // Mientras se identificaba (puede esperar a SQL) empezó un alta o se detuvo la recepción: no se registra la entrada.
+                    const string motivo = "La lectura se interrumpió. Vuelva a colocar el dedo.";
+                    MostrarDescarte(motivo, turno);
+                    NotificarLecturaNoIdentificada(motivo, turno, recibida);
+                }
+                else if (match != null && match.Exitoso)
                 {
                     if (!IsDisposed)
                     {
                         HuellaVerificada?.Invoke(this,
-                            new HuellaVerificadaEventArgs(match.IdMiembro, match.Nombre, match.Membresia, match.FechaFin));
+                            new HuellaVerificadaEventArgs(match.IdMiembro, match.Nombre, match.Membresia, match.FechaFin, turno));
                     }
                 }
                 else if (match != null && match.DatosNoDisponibles)
                 {
-                    OnErrorLector(this, match.MensajeError ?? "Base de datos no disponible");
+                    MostrarError(match.MensajeError ?? "Base de datos no disponible");
                     if (!IsDisposed)
                     {
-                        IdentificacionNoDisponible?.Invoke(this, match.MensajeError ?? "Base de datos no disponible");
+                        IdentificacionNoDisponible?.Invoke(this, new AvisoLectorEventArgs(match.MensajeError ?? "Base de datos no disponible", turno, recibida));
                     }
                 }
                 else
@@ -454,15 +517,15 @@ namespace BiometricApp
                         : "La huella no coincide con ningún socio registrado.";
                     if (match != null && !string.IsNullOrEmpty(match.MensajeError))
                     {
-                        OnErrorLector(this, match.MensajeError);
+                        MostrarError(match.MensajeError);
                     }
-                    NotificarLecturaNoIdentificada(motivo);
+                    NotificarLecturaNoIdentificada(motivo, turno, recibida);
                 }
             }
             catch (Exception ex)
             {
                 System.Diagnostics.Debug.WriteLine("Error durante la verificación biométrica: " + ex.Message);
-                NotificarLecturaNoIdentificada("Error durante la identificación: " + ex.Message);
+                NotificarLecturaNoIdentificada("Error durante la identificación: " + ex.Message, turno, recibida);
             }
         }
 
@@ -475,9 +538,11 @@ namespace BiometricApp
             _inicializado = false;
             FingerprintManager.Instance.HuellaParaVerificar -= OnHuellaParaVerificar;
             FingerprintManager.Instance.ErrorLector -= OnErrorLectorDispositivo;
+            FingerprintManager.Instance.AvisoLector -= OnAvisoLector;
+            FingerprintManager.Instance.VerificacionIniciada -= OnVerificacionIniciada;
             FingerprintManager.Instance.ImagenCapturada -= OnImagenCapturada;
             FingerprintManager.Instance.CapturaDescartada -= OnCapturaDescartada;
-            FingerprintManager.Instance.Detener();
+            FingerprintManager.Instance.DetenerVerificacion();
         }
 
         protected override void Dispose(bool disposing)

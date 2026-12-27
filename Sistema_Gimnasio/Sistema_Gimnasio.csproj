@@ -196,6 +196,7 @@
     </Reference>
     <Reference Include="PresentationFramework.Aero2" />
     <Reference Include="System" />
+    <Reference Include="System.Configuration" />
     <Reference Include="System.Data" />
     <Reference Include="System.Drawing" />
     <Reference Include="System.Drawing.Common, Version=9.0.0.0, Culture=neutral, PublicKeyToken=cc7b13ffcd2ddd51, processorArchitecture=MSIL">
@@ -235,6 +236,10 @@
     <Compile Include="VisitasView.xaml.cs">
       <DependentUpon>VisitasView.xaml</DependentUpon>
     </Compile>
+    <Page Include="Temas\Clasico.xaml">
+      <Generator>MSBuild:Compile</Generator>
+      <SubType>Designer</SubType>
+    </Page>
     <Page Include="Temas\Oscuro.xaml">
       <Generator>MSBuild:Compile</Generator>
       <SubType>Designer</SubType>
@@ -255,8 +260,8 @@
       <Generator>MSBuild:Compile</Generator>
       <SubType>Designer</SubType>
     </Page>
-    <Compile Include="ConvertidorMayusculas.cs" />
     <Compile Include="VigenciaVista.cs" />
+    <Compile Include="ListaPorVencer.cs" />
     <Compile Include="DesglosePlan.cs" />
     <Compile Include="DisenoMiembro.cs" />
     <Compile Include="FiltroTabla.cs" />
@@ -269,6 +274,10 @@
     </Compile>
     <Compile Include="FormAgregar.Designer.cs">
       <DependentUpon>FormAgregar.cs</DependentUpon>
+    </Compile>
+    <Compile Include="GuardadoHuella.cs" />
+    <Compile Include="FormHuella.cs">
+      <SubType>Form</SubType>
     </Compile>
     <Compile Include="FormEditar.cs">
       <SubType>Form</SubType>
@@ -319,6 +328,14 @@
       <SubType>Designer</SubType>
       <Generator>MSBuild:Compile</Generator>
     </Page>
+    <Page Include="ConfiguracionView.xaml">
+      <SubType>Designer</SubType>
+      <Generator>MSBuild:Compile</Generator>
+    </Page>
+    <Page Include="LimpiezaWindow.xaml">
+      <SubType>Designer</SubType>
+      <Generator>MSBuild:Compile</Generator>
+    </Page>
     <Page Include="AuditoriaWindow.xaml">
       <SubType>Designer</SubType>
       <Generator>MSBuild:Compile</Generator>
@@ -331,15 +348,32 @@
       <SubType>Designer</SubType>
       <Generator>MSBuild:Compile</Generator>
     </Page>
+    <Page Include="VentasView.xaml">
+      <SubType>Designer</SubType>
+      <Generator>MSBuild:Compile</Generator>
+    </Page>
+    <Page Include="ComprobanteVentaWindow.xaml">
+      <SubType>Designer</SubType>
+      <Generator>MSBuild:Compile</Generator>
+    </Page>
   </ItemGroup>
   <ItemGroup>
     <Compile Include="ComprobanteDocumentoBuilder.cs" />
+    <Compile Include="ComprobanteVentaDocumento.cs" />
+    <Compile Include="CarritoVenta.cs" />
+    <Compile Include="VentasView.xaml.cs">
+      <DependentUpon>VentasView.xaml</DependentUpon>
+    </Compile>
+    <Compile Include="ComprobanteVentaWindow.xaml.cs">
+      <DependentUpon>ComprobanteVentaWindow.xaml</DependentUpon>
+    </Compile>
     <Compile Include="ComprobanteWindow.xaml.cs">
       <DependentUpon>ComprobanteWindow.xaml</DependentUpon>
     </Compile>
     <Compile Include="HistorialComprobantesWindow.xaml.cs">
       <DependentUpon>HistorialComprobantesWindow.xaml</DependentUpon>
     </Compile>
+    <Compile Include="Seguridad\CuadrosMensaje.cs" />
     <Compile Include="Seguridad\DespachadorLecturasAcceso.cs" />
     <Compile Include="Seguridad\MonitorInactividad.cs" />
     <Compile Include="Seguridad\RegistroFormulariosAbiertos.cs" />
@@ -351,6 +385,12 @@
     </Compile>
     <Compile Include="UsuariosWindow.xaml.cs">
       <DependentUpon>UsuariosWindow.xaml</DependentUpon>
+    </Compile>
+    <Compile Include="ConfiguracionView.xaml.cs">
+      <DependentUpon>ConfiguracionView.xaml</DependentUpon>
+    </Compile>
+    <Compile Include="LimpiezaWindow.xaml.cs">
+      <DependentUpon>LimpiezaWindow.xaml</DependentUpon>
     </Compile>
     <Compile Include="AuditoriaWindow.xaml.cs">
       <DependentUpon>AuditoriaWindow.xaml</DependentUpon>

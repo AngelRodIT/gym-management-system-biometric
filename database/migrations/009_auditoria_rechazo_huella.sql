@@ -1,4 +1,4 @@
-/*
+﻿/*
 ================================================================================
  Gym System - Migración 009: Índice de rechazos de acceso por huella (#59)
  Archivo: database/migrations/009_auditoria_rechazo_huella.sql

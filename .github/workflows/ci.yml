@@ -78,6 +78,56 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      - name: Ficha superpuesta de Miembros sobre la aplicación compilada (Issues #56 y #81, SQL LocalDB)
+        id: test_miembros_ficha
+        run: |
+          $sqllocaldb = Get-Command sqllocaldb.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1
+          if ($null -eq $sqllocaldb) {
+            $sqllocaldb = Get-ChildItem -Path "C:\Program Files\Microsoft SQL Server\*\Tools\Binn\SqlLocalDB.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -ExpandProperty FullName -First 1
+          }
+          if ($null -eq $sqllocaldb) { Write-Error "SqlLocalDB.exe no encontrado en windows-latest."; exit 1 }
+          & $sqllocaldb start MSSQLLocalDB
+          if ($LASTEXITCODE -ne 0) {
+            & $sqllocaldb create MSSQLLocalDB -s
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-miembros-ficha.ps1 -SqlServerInstance "(localdb)\MSSQLLocalDB" -RequireSql -OutputDirectory "$env:RUNNER_TEMP\ficha-miembros"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Configuración, limpieza de socios y exportación trimestral (migración 013, SQL LocalDB)
+        id: test_configuracion
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-configuracion.ps1 -SqlServerInstance "(localdb)\MSSQLLocalDB" -RequireSql
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Ventas de productos (migración 016, SQL LocalDB)
+        id: test_ventas
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-ventas.ps1 -SqlServerInstance "(localdb)\MSSQLLocalDB" -RequireSql
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Aviso de migraciones pendientes al iniciar sesión (Issue #92, SQL LocalDB)
+        id: test_migraciones
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-migraciones.ps1 -SqlServerInstance "(localdb)\MSSQLLocalDB" -RequireSql
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Publicar capturas de la ficha de Miembros
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ficha-miembros-capturas
+          path: ${{ runner.temp }}/ficha-miembros
+          if-no-files-found: warn
+
+      - name: Publicar capturas de las vistas (diseño clásico, datos ficticios)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: diseno-clasico-capturas
+          path: ${{ runner.temp }}/ficha-miembros/vistas
+          if-no-files-found: warn
+
       - name: Ensayo de instalación, actualización y reversión (SQL LocalDB)
         id: test_paquete
         run: |
@@ -101,6 +151,10 @@ jobs:
       - name: Registrar resumen del paquete
         if: always()
         env:
+          OUTCOME_MIEMBROS_FICHA: ${{ steps.test_miembros_ficha.outcome }}
+          OUTCOME_CONFIGURACION: ${{ steps.test_configuracion.outcome }}
+          OUTCOME_MIGRACIONES: ${{ steps.test_migraciones.outcome }}
+          OUTCOME_VENTAS: ${{ steps.test_ventas.outcome }}
           OUTCOME_PACKAGE: ${{ steps.build_package.outcome }}
           OUTCOME_TEST_PAQUETE: ${{ steps.test_paquete.outcome }}
           PACKAGE_NAME: ${{ steps.build_package.outputs.package_name }}
@@ -112,6 +166,10 @@ jobs:
             '| :--- | :--- |',
             ('| `scripts/Build-Package.ps1` ({0}) | {1} |' -f $env:PACKAGE_NAME, $env:OUTCOME_PACKAGE),
             ('| `scripts/test-paquete.ps1` (instalación, actualización y reversión sobre LocalDB) | {0} |' -f $env:OUTCOME_TEST_PAQUETE),
+            ('| `scripts/test-miembros-ficha.ps1` (ficha superpuesta de Miembros y registro de huella; capturas en el artefacto `ficha-miembros-capturas`) | {0} |' -f $env:OUTCOME_MIEMBROS_FICHA),
+            ('| `scripts/test-configuracion.ps1` | {0} |' -f $env:OUTCOME_CONFIGURACION),
+            ('| `scripts/test-migraciones.ps1` | {0} |' -f $env:OUTCOME_MIGRACIONES),
+            ('| `scripts/test-ventas.ps1` (ventas de productos, migración 016) | {0} |' -f $env:OUTCOME_VENTAS),
             '',
             '> Pendiente fuera del runner: instalación en el puesto Windows limpio real con lector físico (ver `Docs/DEPLOYMENT.md`, sección 10).'
           )
@@ -157,10 +215,26 @@ jobs:
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-phase4.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Ejecutar pruebas automatizadas de socios (Issue #4)
+      - name: Ejecutar pruebas automatizadas de socios (Issue #4 + SQL LocalDB)
         id: test_socios
         run: |
-          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-socios.ps1
+          $sqllocaldb = Get-Command sqllocaldb.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1
+          if ($null -eq $sqllocaldb) {
+            $sqllocaldb = Get-ChildItem -Path "C:\Program Files\Microsoft SQL Server\*\Tools\Binn\SqlLocalDB.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -ExpandProperty FullName -First 1
+          }
+          if ($null -eq $sqllocaldb) { Write-Error "SqlLocalDB.exe no encontrado en windows-latest; no se pudo ejecutar la fase SQL en vivo de socios."; exit 1 }
+          & $sqllocaldb start MSSQLLocalDB
+          if ($LASTEXITCODE -ne 0) {
+            & $sqllocaldb create MSSQLLocalDB -s
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-socios.ps1 -SqlServerInstance "(localdb)\MSSQLLocalDB" -RequireSql
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Ejecutar pruebas del simulador de carga inicial (Issue #18)
+        id: test_carga_inicial
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-carga-inicial.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Ejecutar pruebas automatizadas de retiro de planes (Issue #2)
@@ -257,6 +331,32 @@ jobs:
             exit 1
           }
 
+      - name: Ejecutar pruebas automatizadas de próximos vencimientos (Issue #17 + SQL LocalDB)
+        id: test_vencimientos
+        run: |
+          $sqllocaldb = $null
+          $cmdLocalDb = Get-Command sqllocaldb.exe -ErrorAction SilentlyContinue
+          if ($null -ne $cmdLocalDb) {
+            $sqllocaldb = $cmdLocalDb.Source
+          } else {
+            $foundLocalDb = Get-ChildItem -Path "C:\Program Files\Microsoft SQL Server\*\Tools\Binn\SqlLocalDB.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+            if ($null -ne $foundLocalDb) { $sqllocaldb = $foundLocalDb.FullName }
+          }
+
+          if ($null -ne $sqllocaldb) {
+            Write-Host "Iniciando instancia SQL Server LocalDB (MSSQLLocalDB) con $sqllocaldb..."
+            & $sqllocaldb start MSSQLLocalDB
+            if ($LASTEXITCODE -ne 0) {
+              & $sqllocaldb create MSSQLLocalDB -s
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-vencimientos.ps1 -SqlServerInstance "(localdb)\MSSQLLocalDB" -RequireSql
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Error "SqlLocalDB.exe no encontrado en windows-latest; no se pudo ejecutar la fase SQL en vivo."
+            exit 1
+          }
+
       - name: Ejecutar pruebas automatizadas de decisión de acceso y asistencia (Issue #9 + SQL LocalDB)
         id: test_asistencia
         run: |
@@ -335,12 +435,14 @@ jobs:
           OUTCOME_PHASE3: ${{ steps.test_phase3.outcome }}
           OUTCOME_PHASE4: ${{ steps.test_phase4.outcome }}
           OUTCOME_SOCIOS: ${{ steps.test_socios.outcome }}
+          OUTCOME_CARGA_INICIAL: ${{ steps.test_carga_inicial.outcome }}
           OUTCOME_RETIRO_PLANES: ${{ steps.test_retiro_planes.outcome }}
           OUTCOME_VISITAS: ${{ steps.test_visitas.outcome }}
           OUTCOME_INGRESOS: ${{ steps.test_ingresos.outcome }}
           OUTCOME_OPERADORES: ${{ steps.test_operadores_auditoria.outcome }}
           OUTCOME_BACKUP: ${{ steps.test_backup.outcome }}
           OUTCOME_COBRO_IDEMPOTENTE: ${{ steps.test_cobro_idempotente.outcome }}
+          OUTCOME_VENCIMIENTOS: ${{ steps.test_vencimientos.outcome }}
           OUTCOME_ASISTENCIA: ${{ steps.test_asistencia.outcome }}
           OUTCOME_COMPROBANTES: ${{ steps.test_comprobantes.outcome }}
           OUTCOME_BACKUP_DRILL_GUARD: ${{ steps.test_backup_drill_guard.outcome }}
@@ -357,12 +459,14 @@ jobs:
             ('| `scripts/test-phase3.ps1` | {0} |' -f $env:OUTCOME_PHASE3),
             ('| `scripts/test-phase4.ps1` | {0} |' -f $env:OUTCOME_PHASE4),
             ('| `scripts/test-socios.ps1` | {0} |' -f $env:OUTCOME_SOCIOS),
+            ('| `scripts/test-carga-inicial.ps1` | {0} |' -f $env:OUTCOME_CARGA_INICIAL),
             ('| `scripts/test-retiro-planes.ps1` | {0} |' -f $env:OUTCOME_RETIRO_PLANES),
             ('| `scripts/test-visitas.ps1` | {0} |' -f $env:OUTCOME_VISITAS),
             ('| `scripts/test-ingresos-reportes.ps1` | {0} |' -f $env:OUTCOME_INGRESOS),
             ('| `scripts/test-operadores-auditoria.ps1` | {0} |' -f $env:OUTCOME_OPERADORES),
             ('| `scripts/test-backup.ps1` | {0} |' -f $env:OUTCOME_BACKUP),
             ('| `scripts/test-cobro-idempotente.ps1` | {0} |' -f $env:OUTCOME_COBRO_IDEMPOTENTE),
+            ('| `scripts/test-vencimientos.ps1` | {0} |' -f $env:OUTCOME_VENCIMIENTOS),
             ('| `scripts/test-asistencia.ps1` | {0} |' -f $env:OUTCOME_ASISTENCIA),
             ('| `scripts/test-comprobantes.ps1` | {0} |' -f $env:OUTCOME_COMPROBANTES),
             ('| `scripts/test-backup-drill-guard.ps1` (el simulacro aborta en equipos con respaldo configurado) | {0} |' -f $env:OUTCOME_BACKUP_DRILL_GUARD),

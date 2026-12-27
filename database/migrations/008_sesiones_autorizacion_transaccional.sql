@@ -1,4 +1,4 @@
-/*
+﻿/*
 ================================================================================
  Gym System - Migración 008: Autorización de operador dentro de la transacción y login sin enumeración
  Archivo: database/migrations/008_sesiones_autorizacion_transaccional.sql
@@ -96,6 +96,8 @@ BEGIN TRY
     END;
 
     -- 2. Validación de sesión dentro de la transacción que escribe
+    -- Si la 010 ya se aplicó, su versión (hora leída tras los bloqueos) se conserva: reejecutar esta migración no la degrada.
+    IF NOT EXISTS (SELECT 1 FROM sys.parameters WHERE object_id = OBJECT_ID(N'dbo.usp_ReferenciaCobro_Emitir', N'P') AND name = N'@TokenSesion')
     EXEC sp_executesql N'CREATE OR ALTER PROCEDURE dbo.usp_SesionOperador_ValidarEnTransaccion
     @TokenSesion VARBINARY(32),
     @ExigirAdmin BIT,
@@ -183,6 +185,8 @@ END';
     -- 2b. Verificación de sesión vigente en la transacción de asistencia en vivo (#68):
     -- rl_GymAppRuntime tiene EXECUTE; no expone credenciales ni datos de cuenta, bloquea operador -> sesión
     -- (UPDLOCK, HOLDLOCK) y con @Renovar = 0 (huella) no desliza ExpiraUtc ni UltimaActividadUtc.
+    -- Si la 010 ya se aplicó, su versión (hora leída tras los bloqueos) se conserva: reejecutar esta migración no la degrada.
+    IF NOT EXISTS (SELECT 1 FROM sys.parameters WHERE object_id = OBJECT_ID(N'dbo.usp_ReferenciaCobro_Emitir', N'P') AND name = N'@TokenSesion')
     EXEC sp_executesql N'CREATE OR ALTER PROCEDURE dbo.usp_SesionOperador_VerificarVigente
     @TokenSesion VARBINARY(32),
     @Renovar BIT = 0

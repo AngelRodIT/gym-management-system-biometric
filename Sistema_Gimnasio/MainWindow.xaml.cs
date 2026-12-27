@@ -1,4 +1,7 @@
 ﻿using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Input;
 using System.Windows.Controls;
@@ -22,15 +25,18 @@ namespace Sistema_Gimnasio
         {
             Autorizacion.ExigirAutenticado("Abrir ventana principal");
             InitializeComponent();
+            // A 1366×768 con escala del 125 % el área de trabajo mide menos de 720: sin esto, la barra superior queda fuera.
+            Height = Math.Min(Height, SystemParameters.WorkArea.Height);
 
             _monitorInactividad = new MonitorInactividad(SesionOperador.TiempoInactividadPorDefecto);
             _monitorInactividad.InactividadDetectada += MonitorInactividad_InactividadDetectada;
             _monitorInactividad.Iniciar();
 
             // Cualquier cierre de sesión que no venga de la interfaz (caducidad detectada por una consulta automática del
-            // modo acceso, revocación en el servidor) debe acabar en el login: el monitor de inactividad no actúa sin sesión.
+            // sistema de acceso, revocación en el servidor) debe acabar en el login: el monitor de inactividad no actúa sin sesión.
             _ultimoUsuarioSesion = SesionOperador.Actual != null ? SesionOperador.Actual.Usuario : null;
             SesionOperador.SesionCambiada += SesionOperador_SesionCambiada;
+            NotificadorCambioMiembro.OnMiembroModificado += MiembroModificado;
 
             AplicarContextoOperador();
             CargarVistaInicial();
@@ -52,16 +58,16 @@ namespace Sistema_Gimnasio
 
             bool puedeVerReportes = Autorizacion.TienePermisoActual(PermisoOperacion.VerReportesIngresos);
             bool puedeGestionarPlanes = Autorizacion.TienePermisoActual(PermisoOperacion.VerCatalogoPlanes);
-            bool puedeGestionarUsuarios = Autorizacion.TienePermisoActual(PermisoOperacion.GestionarOperadores);
-            bool puedeVerAuditoria = Autorizacion.TienePermisoActual(PermisoOperacion.VerAuditoria);
 
             InicioButton.Visibility = puedeVerReportes ? Visibility.Visible : Visibility.Collapsed;
             pagosButton.Visibility = puedeVerReportes ? Visibility.Visible : Visibility.Collapsed;
             membresiasButton.Visibility = puedeGestionarPlanes ? Visibility.Visible : Visibility.Collapsed;
-            usuariosButton.Visibility = puedeGestionarUsuarios ? Visibility.Visible : Visibility.Collapsed;
-            auditoriaButton.Visibility = puedeVerAuditoria ? Visibility.Visible : Visibility.Collapsed;
+            ventasButton.Visibility = Autorizacion.TienePermisoActual(PermisoOperacion.VenderProductos) || Autorizacion.TienePermisoActual(PermisoOperacion.VerVentas)
+                ? Visibility.Visible : Visibility.Collapsed;
+            configuracionButton.Visibility = Autorizacion.TienePermisoActual(PermisoOperacion.ConfigurarSistema) ? Visibility.Visible : Visibility.Collapsed;
+            ActualizarAvisoLimpieza();
+            ActualizarAvisoMigraciones();
             accesoButton.Visibility = Autorizacion.TienePermisoActual(PermisoOperacion.OperarAcceso) ? Visibility.Visible : Visibility.Collapsed;
-            bloquearAccesoButton.Visibility = Autorizacion.TienePermisoActual(PermisoOperacion.OperarAcceso) ? Visibility.Visible : Visibility.Collapsed;
         }
 
         private void MostrarVista(Button boton, UserControl vista)
@@ -110,7 +116,7 @@ namespace Sistema_Gimnasio
             // se toma de UltimoMotivoCierre ahora, antes de que otra sesión lo reemplace.
             string motivoCierre = SesionOperador.UltimoMotivoCierre ?? SesionOperador.MotivoFinInactividad;
 
-            // Puede llegar desde un hilo de fondo (consultas del modo acceso): se pasa al hilo de la interfaz.
+            // Puede llegar desde un hilo de fondo (consultas del sistema de acceso): se pasa al hilo de la interfaz.
             Dispatcher.BeginInvoke(DispatcherPriority.Normal, new Action(() =>
             {
                 // Un solo bloqueo a la vez: el guard _bloqueoEnCurso también cubre el aviso del MonitorInactividad
@@ -137,11 +143,79 @@ namespace Sistema_Gimnasio
 
         // Aviso que debe verlo el operador al volver a iniciar sesión (p. ej. un cobro confirmado cuya entrada no se registró
         // porque la sesión terminó con el cobro abierto: el bloqueo cierra la pantalla de acceso antes de poder avisar en ella).
-        private static string _avisoPendienteTrasLogin;
+        // Cada uno se guarda, mientras la aplicación siga abierta, hasta que entre alguien con el permiso de la operación (#122).
+        private static readonly List<KeyValuePair<PermisoOperacion, string>> _avisosPendientes = new List<KeyValuePair<PermisoOperacion, string>>();
 
-        internal static void RegistrarAvisoTrasLogin(string aviso)
+        internal static void RegistrarAvisoTrasLogin(PermisoOperacion permiso, string aviso)
         {
-            _avisoPendienteTrasLogin = aviso;
+            _avisosPendientes.Add(new KeyValuePair<PermisoOperacion, string>(permiso, aviso));
+
+            // Si el resultado llega cuando ya se inició sesión, no habrá otro inicio de sesión que lo muestre.
+            MainWindow principal = Application.Current != null ? Application.Current.MainWindow as MainWindow : null;
+            if (principal != null && !principal._bloqueoEnCurso && SesionOperador.EstaAutenticado)
+            {
+                principal.MostrarAvisosPendientes();
+            }
+        }
+
+        // Sesión que tiene un aviso abierto: lo que llegue entretanto lo muestra ese mismo bucle.
+        private static long? _sesionConAviso;
+
+        private void MostrarAvisosPendientes()
+        {
+            int reservados = 0;
+            // Cerrado con la X: no cuenta como leído y espera al siguiente inicio de sesión (#125).
+            List<KeyValuePair<PermisoOperacion, string>> sinLeer = new List<KeyValuePair<PermisoOperacion, string>>();
+            long sesion = SesionOperador.Generacion;
+            if (_sesionConAviso == sesion) return;
+
+            _sesionConAviso = sesion;
+            while (SesionOperador.EstaAutenticado && SesionOperador.Generacion == sesion)
+            {
+                ILookup<bool, KeyValuePair<PermisoOperacion, string>> avisos = _avisosPendientes.ToLookup(a => Autorizacion.TienePermisoActual(a.Key));
+                List<KeyValuePair<PermisoOperacion, string>> visibles = avisos[true].Where(a => !sinLeer.Contains(a)).ToList();
+                List<string> textos = visibles.Select(a => a.Value).ToList();
+                if (avisos[false].Count() > reservados)
+                {
+                    textos.Add("Una entrada pedida en una sesión anterior quedó por revisar. Tu cuenta no puede ver el detalle: avisa a quien la pidió o a un administrador.");
+                }
+
+                reservados = avisos[false].Count();
+                if (textos.Count == 0) break;
+
+                // Si lo cerró un bloqueo o la X, nadie lo aceptó: se conserva para el siguiente inicio de sesión.
+                if (AbrirAviso(string.Join("\n\n", textos))) visibles.ForEach(a => _avisosPendientes.Remove(a));
+                else sinLeer.AddRange(visibles);
+            }
+
+            if (_sesionConAviso == sesion) _sesionConAviso = null;
+        }
+
+        // Una ventana y no un MessageBox: el bloqueo la oculta y la cierra como a las demás, y no deja los datos a la vista (#122).
+        // Devuelve si se pulsó «Aceptar».
+        private bool AbrirAviso(string texto)
+        {
+            bool aceptado = false;
+            Button aceptar = new Button { Content = "Aceptar", IsDefault = true, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 16, 0, 0) };
+            aceptar.SetResourceReference(StyleProperty, "PrimaryAction");
+            StackPanel contenido = new StackPanel { Margin = new Thickness(20) };
+            contenido.Children.Add(new TextBlock { Text = texto, TextWrapping = TextWrapping.Wrap, FontSize = 14 });
+            contenido.Children.Add(aceptar);
+            Window aviso = new Window
+            {
+                Title = "Entrada por revisar",
+                Owner = IsVisible ? (Window)this : _ventanaAcceso,
+                Width = 480,
+                SizeToContent = SizeToContent.Height,
+                ResizeMode = ResizeMode.NoResize,
+                WindowStartupLocation = WindowStartupLocation.CenterScreen,
+                Content = contenido
+            };
+            aviso.SetResourceReference(BackgroundProperty, "DialogBg");
+            aviso.SetResourceReference(ForegroundProperty, "Ink");
+            aceptar.Click += (s, e) => { aceptado = true; aviso.Close(); };
+            aviso.ShowDialog();
+            return aceptado;
         }
 
         private void BloquearPorInactividadOCambio(bool porInactividad, string mensajeBloqueo)
@@ -155,22 +229,32 @@ namespace Sistema_Gimnasio
             string usuarioPrevio = SesionOperador.Actual != null ? SesionOperador.Actual.Usuario : _ultimoUsuarioSesion;
 
             _monitorInactividad.Detener();
-            CerrarVentanasSecundariasAbiertas();
+            // Primero se oculta todo y se cierra la sesión; las ventanas se cierran después. Así no depende de SQL ni de lo que responda una
+            // ventana: con la sesión abierta, la de un cobro en curso no se deja cerrar y abre un mensaje. Ocultar una ventana modal hace además
+            // que su ShowDialog vuelva; si solo se cerrara su dueña, no volvería y no se avisaría de la entrada pendiente (#122).
+            // Los cuadros de mensaje van antes: se responden como «No» y lo que sigue a cada uno se ejecuta ya sin sesión (#125).
+            CuadrosMensaje.Cerrar();
+            OcultarVentanas();
 
             try
             {
-                new ServicioOperadores().CerrarSesion(porInactividad: porInactividad);
+                new ServicioOperadores().CerrarSesionSinEsperar(porInactividad: porInactividad);
             }
             catch
             {
                 SesionOperador.Cerrar();
             }
 
+            CerrarVentanasSecundariasAbiertas();
             MainContent.Content = null;
             // Lo que el operador anterior buscó no debe verse al volver a entrar (otro operador, otro contexto).
             txtBusquedaGlobal.Clear();
-            this.Hide();
 
+            DiferirLoginDesbloqueo(porInactividad, mensajeBloqueo, usuarioPrevio);
+        }
+
+        private void DiferirLoginDesbloqueo(bool porInactividad, string mensajeBloqueo, string usuarioPrevio)
+        {
             // Diferir LoginWindow.ShowDialog() para permitir que cualquier bucle modal activo
             // (FormAgregar/FormEditar en WinForms o diálogos WPF) termine antes de mostrar el login.
             Dispatcher.BeginInvoke(
@@ -180,6 +264,15 @@ namespace Sistema_Gimnasio
 
         private void MostrarLoginDesbloqueo(bool porInactividad, string mensajeBloqueo, string usuarioPrevio)
         {
+            // Un mensaje abierto después de bloquear: se cierra y se espera a que termine quien lo abrió. Si no, el inicio de sesión se
+            // abriría dentro de él y lo que lo sigue se ejecutaría con la sesión de quien entre (#125).
+            if (CuadrosMensaje.Cerrar() > 0)
+            {
+                DiferirLoginDesbloqueo(porInactividad, mensajeBloqueo, usuarioPrevio);
+                return;
+            }
+
+            bool entro = false;
             try
             {
                 if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
@@ -203,13 +296,7 @@ namespace Sistema_Gimnasio
                     this.Show();
                     this.Activate();
                     _monitorInactividad.ReanudarTrasDesbloqueo();
-
-                    string aviso = _avisoPendienteTrasLogin;
-                    _avisoPendienteTrasLogin = null;
-                    if (!string.IsNullOrEmpty(aviso))
-                    {
-                        MessageBox.Show(aviso, "Entrada pendiente de registrar", MessageBoxButton.OK, MessageBoxImage.Warning);
-                    }
+                    entro = true;
                 }
                 else if (Application.Current != null)
                 {
@@ -219,6 +306,31 @@ namespace Sistema_Gimnasio
             finally
             {
                 _bloqueoEnCurso = false;
+            }
+
+            // Ya fuera del bloqueo: con un aviso abierto, la sesión también debe poder bloquearse.
+            if (entro) MostrarAvisosPendientes();
+        }
+
+        private void OcultarVentanas()
+        {
+            RegistroFormulariosAbiertos.CerrarTodos();
+            this.Hide();
+            if (Application.Current == null)
+            {
+                return;
+            }
+
+            foreach (Window w in Application.Current.Windows.Cast<Window>().ToList())
+            {
+                try
+                {
+                    w.Hide();
+                }
+                catch (InvalidOperationException)
+                {
+                    // Ya se estaba cerrando.
+                }
             }
         }
 
@@ -276,6 +388,7 @@ namespace Sistema_Gimnasio
         {
             _cerrandoVentana = true;
             SesionOperador.SesionCambiada -= SesionOperador_SesionCambiada;
+            NotificadorCambioMiembro.OnMiembroModificado -= MiembroModificado;
             _monitorInactividad.InactividadDetectada -= MonitorInactividad_InactividadDetectada;
             _monitorInactividad.Dispose();
             CerrarVentanaAccesoSiAbierta();
@@ -300,7 +413,7 @@ namespace Sistema_Gimnasio
                 {
                     this.WindowState = WindowState.Normal;
                     this.Width = 1080;
-                    this.Height = 720;
+                    this.Height = Math.Min(720, SystemParameters.WorkArea.Height);
 
                     isMaximized = false;
                 }
@@ -357,7 +470,7 @@ namespace Sistema_Gimnasio
         }
 
         /// <summary>Abre Miembros (con permiso) y aplica búsqueda, filtro "vencen pronto" o prepara el cobro.</summary>
-        internal void AbrirMiembros(string busqueda, bool vencenPronto, bool prepararCobro, bool nuevoMiembro = false)
+        internal void AbrirMiembros(string busqueda, bool vencenPronto, bool prepararCobro)
         {
             EjecutarConPermiso(PermisoOperacion.VerSocios, "Ver socios", () =>
             {
@@ -366,27 +479,10 @@ namespace Sistema_Gimnasio
                 if (!string.IsNullOrWhiteSpace(busqueda)) vista.AplicarBusqueda(busqueda);
                 if (vencenPronto) vista.MostrarVencenPronto();
                 if (prepararCobro) vista.PrepararCobro();
-                if (nuevoMiembro) vista.IniciarAlta();
             });
         }
 
-        // Atajos del menú lateral: registrar pago, nuevo miembro (alta WinForms de siempre) y pase de día.
-        private void atajoPago_Click(object sender, RoutedEventArgs e)
-        {
-            AbrirMiembros(null, false, true);
-        }
-
-        private void atajoMiembro_Click(object sender, RoutedEventArgs e)
-        {
-            AbrirMiembros(null, false, false, true);
-        }
-
-        private void atajoVisita_Click(object sender, RoutedEventArgs e)
-        {
-            visitasButton_Click(sender, e);
-        }
-
-        // Ctrl+K enfoca la búsqueda global (expande el menú si estaba compacto); Ctrl+P, Ctrl+N y Ctrl+D lanzan los atajos.
+        // Ctrl+K enfoca la búsqueda global.
         private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
         {
             if (Keyboard.Modifiers != ModifierKeys.Control || MainContent == null)
@@ -400,15 +496,6 @@ namespace Sistema_Gimnasio
                     // La búsqueda vive en la barra superior: no hace falta expandir el menú lateral.
                     txtBusquedaGlobal.Focus();
                     txtBusquedaGlobal.SelectAll();
-                    break;
-                case Key.P:
-                    atajoPago_Click(this, new RoutedEventArgs());
-                    break;
-                case Key.N:
-                    atajoMiembro_Click(this, new RoutedEventArgs());
-                    break;
-                case Key.D:
-                    atajoVisita_Click(this, new RoutedEventArgs());
                     break;
                 default:
                     return;
@@ -469,16 +556,27 @@ namespace Sistema_Gimnasio
             });
         }
 
+        private void ventasButton_Click(object sender, RoutedEventArgs e)
+        {
+            PermisoOperacion permiso = Autorizacion.TienePermisoActual(PermisoOperacion.VenderProductos) ? PermisoOperacion.VenderProductos : PermisoOperacion.VerVentas;
+            EjecutarConPermiso(permiso, "Ventas de productos", () =>
+            {
+                MostrarVista(ventasButton, new VentasView());
+            });
+        }
+
         private void acessoButton_Click(object sender, RoutedEventArgs e)
         {
-            // SistemaAcceso comprueba el permiso (ServicioAsistencia.ComprobarAperturaVistaAcceso). Si SQL no responde
-            // al revalidar al operador, la vista se abre en modo contingencia (DatosNoDisponibles) en vez de lanzar.
+            // SistemaAcceso comprueba el permiso. Si SQL no responde al revalidar al operador, se abre sin admitir
+            // (DatosNoDisponibles) en vez de lanzar.
             try
             {
                 CerrarVentanaAccesoSiAbierta();
-                _ventanaAcceso = new SistemaAcceso();
-                _ventanaAcceso.Closed += (s, args) => _ventanaAcceso = null;
-                _ventanaAcceso.Show();
+                SistemaAcceso ventana = new SistemaAcceso();
+                if (!SesionOperador.EstaAutenticado) return; // El bloqueo ya la cerró (#125).
+                _ventanaAcceso = ventana;
+                ventana.Closed += (s, args) => AlCerrarAcceso(ventana);
+                ventana.Show();
             }
             catch (AutorizacionException ex)
             {
@@ -487,58 +585,46 @@ namespace Sistema_Gimnasio
             catch (Exception ex)
             {
                 MostrarDatosNoDisponibles("Abrir sistema de acceso", ex);
+            }
+        }
+
+        private void AlCerrarAcceso(SistemaAcceso ventana)
+        {
+            if (ReferenceEquals(_ventanaAcceso, ventana))
+            {
+                _ventanaAcceso = null;
+            }
+
+            // Con la pantalla bloqueada el panel está oculto: cerrarla de otra forma (Alt+F4, por ejemplo) equivale a pedir salir y
+            // exige iniciar sesión, también si el servidor ya revocó la sesión (EstaAutenticado falso). Solo se omite si ya hay un
+            // bloqueo o se está cerrando la aplicación.
+            bool cerrandoAplicacion = _cerrandoVentana || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished;
+            if (!_bloqueoEnCurso && !cerrandoAplicacion && !IsVisible)
+            {
+                SalirPantallaBloqueada();
             }
         }
 
         /// <summary>
-        /// "Bloquear · modo acceso": abre la pantalla de recepción a pantalla completa y oculta el panel. La sesión de operador
-        /// sigue activa (el acceso la necesita para registrar entradas). Para volver al panel se usa el mismo bloqueo de siempre:
-        /// se cierra la sesión y LoginWindow en modo desbloqueo pide las credenciales (ver SalirModoAcceso).
+        /// «Bloquear pantalla» del sistema de acceso: la deja a pantalla completa y oculta el panel. La sesión de operador sigue
+        /// activa (el acceso la necesita para registrar entradas). Para volver al panel se usa el mismo bloqueo de siempre:
+        /// se cierra la sesión y LoginWindow en modo desbloqueo pide las credenciales (ver SalirPantallaBloqueada).
         /// </summary>
-        private void bloquearAccesoButton_Click(object sender, RoutedEventArgs e)
+        internal void BloquearPantallaAcceso(SistemaAcceso ventana)
         {
-            try
-            {
-                CerrarVentanaAccesoSiAbierta();
-                SistemaAcceso ventana = new SistemaAcceso(true);
-                _ventanaAcceso = ventana;
-                ventana.Closed += (s, args) =>
-                {
-                    if (ReferenceEquals(_ventanaAcceso, ventana))
-                    {
-                        _ventanaAcceso = null;
-                    }
+            if (!ReferenceEquals(_ventanaAcceso, ventana) || _bloqueoEnCurso) return;
 
-                    // Cerrar la pantalla de otra forma (Alt+F4, por ejemplo) con el panel oculto no devuelve al panel:
-                    // equivale a pedir salir del modo acceso y exige iniciar sesión, también si el servidor ya revocó
-                    // la sesión (EstaAutenticado falso). Solo se omite si ya hay un bloqueo o se está cerrando la aplicación.
-                    bool cerrandoAplicacion = _cerrandoVentana || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished;
-                    if (!_bloqueoEnCurso && !cerrandoAplicacion && !IsVisible)
-                    {
-                        SalirModoAcceso();
-                    }
-                };
-                ventana.Show();
-                Hide();
-            }
-            catch (AutorizacionException ex)
-            {
-                if (SesionOperador.EstaAutenticado) { MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning); }
-            }
-            catch (Exception ex)
-            {
-                _ventanaAcceso = null;
-                Show();
-                MostrarDatosNoDisponibles("Abrir sistema de acceso", ex);
-            }
+            ventana.ActivarPantallaBloqueada();
+            Hide();
+            ventana.Activate();
         }
 
-        /// <summary>Salida del modo acceso: mismo flujo que "Bloquear" (cierra sesión y pide credenciales para volver).</summary>
-        internal void SalirModoAcceso()
+        /// <summary>Salida de la pantalla bloqueada: mismo flujo que «Bloquear» (cierra sesión y pide credenciales para volver).</summary>
+        internal void SalirPantallaBloqueada()
         {
             BloquearPorInactividadOCambio(
                 porInactividad: false,
-                mensajeBloqueo: "Modo acceso finalizado. Inicia sesión para volver al panel.");
+                mensajeBloqueo: "Pantalla bloqueada. Inicia sesión para volver al panel.");
         }
 
         private static void MostrarDatosNoDisponibles(string contexto, Exception ex)
@@ -552,22 +638,86 @@ namespace Sistema_Gimnasio
                 MessageBoxImage.Warning);
         }
 
-        private void usuariosButton_Click(object sender, RoutedEventArgs e)
+        private void configuracionButton_Click(object sender, RoutedEventArgs e)
         {
-            EjecutarConPermiso(PermisoOperacion.GestionarOperadores, "Administrar usuarios y roles", () =>
+            EjecutarConPermiso(PermisoOperacion.ConfigurarSistema, "Abrir configuración", () =>
             {
-                UsuariosWindow ventana = new UsuariosWindow { Owner = this };
-                ventana.ShowDialog();
+                ConfiguracionView vista = new ConfiguracionView();
+                vista.LimpiezaCambiada += (s, args) => ActualizarAvisoLimpieza();
+                MostrarVista(configuracionButton, vista);
             });
         }
 
-        private void auditoriaButton_Click(object sender, RoutedEventArgs e)
+        // Renovar, editar o borrar a un socio en este puesto puede cambiar cuántos hay por revisar. El aviso llega desde cualquier hilo.
+        private void MiembroModificado()
         {
-            EjecutarConPermiso(PermisoOperacion.VerAuditoria, "Consultar auditoría de operaciones", () =>
+            Dispatcher.BeginInvoke((Action)ActualizarAvisoLimpieza);
+        }
+
+        private int _consultaAvisoLimpieza;
+
+        // «Configuración (3)»: aviso, sin interrumpir, de que hay socios vencidos por revisar. Se consulta en segundo plano al iniciar
+        // sesión; si falla, el menú queda sin número y la propia vista mostrará el error al abrirla.
+        private void ActualizarAvisoLimpieza()
+        {
+            int consulta = ++_consultaAvisoLimpieza;
+            txtConfiguracion.Text = "Configuración";
+            configuracionButton.ToolTip = "Configuración";
+            if (!Autorizacion.TienePermisoActual(PermisoOperacion.ConfigurarSistema)) return;
+
+            OperadorAutenticado operador = SesionOperador.Actual;
+            long sesion = SesionOperador.Generacion;
+            Task.Run(() => new LimpiezaSocios().ContarPropuestos(sesion)).ContinueWith(t =>
             {
-                AuditoriaWindow ventana = new AuditoriaWindow { Owner = this };
-                ventana.ShowDialog();
+                // Leer la excepción la marca como observada.
+                int total = t.Exception == null ? t.Result : 0;
+                if (total == 0 || Dispatcher.HasShutdownStarted) return;
+                Dispatcher.BeginInvoke((Action)(() =>
+                {
+                    // Una consulta anterior puede terminar después: solo cuenta la última pedida.
+                    if (consulta != _consultaAvisoLimpieza || SesionOperador.Actual == null || SesionOperador.Actual.Id != operador.Id) return;
+                    txtConfiguracion.Text = "Configuración (" + total + ")";
+                    configuracionButton.ToolTip = "Configuración · socios vencidos por revisar: " + total;
+                }));
             });
+        }
+
+        private int _consultaAvisoMigraciones;
+
+        // Avisa si a la base le faltan migraciones. Se consulta en segundo plano al iniciar sesión, sin retrasarla; si la
+        // comprobación falla no se muestra nada: un fallo de conexión ya lo cuentan las propias vistas.
+        private void ActualizarAvisoMigraciones()
+        {
+            int consulta = ++_consultaAvisoMigraciones;
+            avisoMigraciones.Visibility = Visibility.Collapsed;
+
+            Task.Run(() => new ComprobacionMigraciones().Comprobar()).ContinueWith(t =>
+            {
+                if (t.Exception != null)
+                {
+                    // Leer la excepción la marca como observada.
+                    System.Diagnostics.Trace.TraceWarning("No se pudieron comprobar las migraciones de la base: " + t.Exception.GetBaseException().Message);
+                    return;
+                }
+
+                if (Dispatcher.HasShutdownStarted) return;
+                Dispatcher.BeginInvoke((Action)(() =>
+                {
+                    if (consulta == _consultaAvisoMigraciones) MostrarAvisoMigraciones(t.Result);
+                }));
+            });
+        }
+
+        private void MostrarAvisoMigraciones(ResultadoMigraciones resultado)
+        {
+            txtMigracionesTitulo.Text = resultado.Titulo;
+            txtMigracionesDetalle.Text = resultado.Detalle;
+            avisoMigraciones.Visibility = resultado.HayAviso ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        private void ocultarMigracionesButton_Click(object sender, RoutedEventArgs e)
+        {
+            avisoMigraciones.Visibility = Visibility.Collapsed;
         }
 
         private void cambiarClaveButton_Click(object sender, RoutedEventArgs e)

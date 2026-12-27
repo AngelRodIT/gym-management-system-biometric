@@ -9,7 +9,7 @@
         MaxHeight="740"
         WindowStartupLocation="CenterScreen"
         ResizeMode="CanMinimize"
-        Background="{DynamicResource WindowBg}" Foreground="{DynamicResource Ink}"
+        Background="{DynamicResource DialogBg}" Foreground="{DynamicResource Ink}"
         Closing="Window_Closing">
 
     <Grid>
@@ -22,7 +22,7 @@
             <ScrollViewer VerticalScrollBarVisibility="Auto">
                 <StackPanel Margin="16">
                     <!-- Encabezado del socio -->
-                    <Border Background="{DynamicResource CardBg}" BorderBrush="{DynamicResource CardBorder}" BorderThickness="1" CornerRadius="14" Padding="12" Margin="0,0,0,12">
+                    <Border Background="{DynamicResource CardBg}" BorderBrush="{DynamicResource CardBorder}" BorderThickness="1" CornerRadius="6" Padding="12" Margin="0,0,0,12">
                         <StackPanel>
                             <TextBlock Text="Cobro de Membresía" FontSize="17" FontWeight="Bold" Foreground="{DynamicResource Ink}"/>
                             <TextBlock x:Name="txtSocioEncabezado" Text="Socio: cargando..." FontSize="13" FontWeight="SemiBold" Foreground="{DynamicResource Ink2}" Margin="0,4,0,0"/>
@@ -31,16 +31,16 @@
                     </Border>
 
                     <!-- Barra de estado visible en todo momento -->
-                    <Border x:Name="bannerEstado" Background="{DynamicResource Soft}" BorderBrush="{DynamicResource CardBorder}" BorderThickness="1" CornerRadius="14" Padding="10" Margin="0,0,0,12">
+                    <Border x:Name="bannerEstado" Background="{DynamicResource InfoBg}" BorderBrush="{DynamicResource InfoLine}" BorderThickness="1" CornerRadius="6" Padding="10" Margin="0,0,0,12">
                         <StackPanel>
-                            <TextBlock x:Name="txtEstadoTitulo" Text="Paso 1: Selecciona plan, medio de pago y fecha" FontWeight="Bold" FontSize="13" Foreground="{DynamicResource Ink2}"/>
-                            <TextBlock x:Name="txtEstadoDetalle" Text="Antes de cobrar se mostrará el resumen completo con la nueva vigencia." TextWrapping="Wrap" FontSize="12" Foreground="{DynamicResource Ink2}" Margin="0,2,0,0"/>
+                            <TextBlock x:Name="txtEstadoTitulo" Text="Paso 1: Selecciona plan, medio de pago y fecha" FontWeight="Bold" FontSize="13" Foreground="{DynamicResource Info}"/>
+                            <TextBlock x:Name="txtEstadoDetalle" Text="Antes de cobrar se mostrará el resumen completo con la nueva vigencia." TextWrapping="Wrap" FontSize="12" Foreground="{DynamicResource Info}" Margin="0,2,0,0"/>
                             <ProgressBar x:Name="pbGuardando" IsIndeterminate="True" Height="8" Margin="0,8,0,0" Visibility="Collapsed"/>
                         </StackPanel>
                     </Border>
 
                     <!-- Aviso específico cuando el plan cambió entre resumen y confirmación -->
-                    <Border x:Name="bannerPlanModificado" Background="{DynamicResource WarnBg}" BorderBrush="{DynamicResource Warn}" BorderThickness="1" CornerRadius="14" Padding="10" Margin="0,0,0,12" Visibility="Collapsed">
+                    <Border x:Name="bannerPlanModificado" Background="{DynamicResource WarnBg}" BorderBrush="{DynamicResource Warn}" BorderThickness="1" CornerRadius="6" Padding="10" Margin="0,0,0,12" Visibility="Collapsed">
                         <StackPanel>
                             <TextBlock Text="El plan cambió antes de confirmar" FontWeight="Bold" Foreground="{DynamicResource Warn}" FontSize="13"/>
                             <TextBlock x:Name="txtPlanModificadoDetalle" TextWrapping="Wrap" Foreground="{DynamicResource Warn}" FontSize="12" Margin="0,3,0,0"/>
@@ -48,7 +48,7 @@
                     </Border>
 
                     <!-- Panel de captura de datos (Selección) -->
-                    <Border x:Name="panelSeleccion" Background="{DynamicResource CardBg}" BorderBrush="{DynamicResource CardBorder}" BorderThickness="1" CornerRadius="14" Padding="12" Margin="0,0,0,12">
+                    <Border x:Name="panelSeleccion" Background="{DynamicResource CardBg}" BorderBrush="{DynamicResource CardBorder}" BorderThickness="1" CornerRadius="6" Padding="12" Margin="0,0,0,12">
                         <StackPanel>
                             <TextBlock Text="Membresía (solo planes activos):" FontWeight="SemiBold" Foreground="{DynamicResource Ink}"/>
                             <ComboBox x:Name="cmbMembresias" SelectionChanged="cmbMembresias_SelectionChanged" Margin="0,4,0,10" Height="28"/>
@@ -71,6 +71,27 @@
                                 </StackPanel>
                             </Grid>
 
+                            <Grid Margin="0,0,0,10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="12"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+
+                                <StackPanel Grid.Column="0">
+                                    <TextBlock Text="Periodos a cobrar:" FontWeight="SemiBold" Foreground="{DynamicResource Ink}"/>
+                                    <ComboBox x:Name="cmbPeriodos" SelectionChanged="cmbPeriodos_SelectionChanged" Margin="0,4,0,0" Height="28"
+                                              ToolTip="Cobra varios periodos del plan en un solo pago y con un solo comprobante."
+                                              AutomationProperties.Name="Periodos a cobrar"/>
+                                </StackPanel>
+
+                                <StackPanel Grid.Column="2">
+                                    <TextBlock Text="Total a cobrar:" FontWeight="SemiBold" Foreground="{DynamicResource Ink}"/>
+                                    <TextBox x:Name="txtTotal" IsReadOnly="True" Background="{DynamicResource Soft}" FontWeight="Bold" Margin="0,4,0,0" Height="28" VerticalContentAlignment="Center" Padding="6,0"
+                                             AutomationProperties.Name="Total a cobrar"/>
+                                </StackPanel>
+                            </Grid>
+
                             <TextBlock Text="Medio de pago (obligatorio):" FontWeight="SemiBold" Foreground="{DynamicResource Ink}"/>
                             <ComboBox x:Name="cmbMedioPago" Margin="0,4,0,10" Height="28"/>
 
@@ -78,7 +99,7 @@
                                     Content="Revisar resumen de cobro"
                                     Click="btnRevisarResumen_Click"
                                     Height="34"
-                                    Background="{DynamicResource Brand}"
+                                    Background="{DynamicResource Accion}"
                                     Foreground="{DynamicResource OnBrand}"
                                     FontWeight="SemiBold"
                                     BorderThickness="0"/>
@@ -86,9 +107,9 @@
                     </Border>
 
                     <!-- Panel de resumen previo a confirmar -->
-                    <Border x:Name="panelResumen" Background="{DynamicResource CardBg}" BorderBrush="{DynamicResource Brand}" BorderThickness="1.5" CornerRadius="14" Padding="12" Margin="0,0,0,12" Visibility="Collapsed">
+                    <Border x:Name="panelResumen" Background="{DynamicResource CardBg}" BorderBrush="{DynamicResource Brand}" BorderThickness="1.5" CornerRadius="6" Padding="12" Margin="0,0,0,12" Visibility="Collapsed">
                         <StackPanel>
-                            <TextBlock Text="Resumen previo a confirmar" FontSize="15" FontWeight="Bold" Foreground="{DynamicResource Ink}" Margin="0,0,0,8"/>
+                            <TextBlock Text="Resumen previo a confirmar" FontSize="15" FontWeight="Bold" Foreground="{DynamicResource Brand}" Margin="0,0,0,8"/>
 
                             <Grid Margin="0,0,0,10">
                                 <Grid.ColumnDefinitions>
@@ -111,7 +132,7 @@
                                 <TextBlock x:Name="txtResumenPlan" Grid.Row="1" Grid.Column="1" Margin="0,3" TextWrapping="Wrap"/>
 
                                 <TextBlock Grid.Row="2" Grid.Column="0" Text="Monto:" FontWeight="SemiBold" Margin="0,3"/>
-                                <TextBlock x:Name="txtResumenMonto" Grid.Row="2" Grid.Column="1" Margin="0,3" FontWeight="Bold" FontSize="14" Foreground="{DynamicResource Ink}"/>
+                                <TextBlock x:Name="txtResumenMonto" Grid.Row="2" Grid.Column="1" Margin="0,3" FontWeight="Bold" FontSize="14" Foreground="{DynamicResource Ink}" TextWrapping="Wrap"/>
 
                                 <TextBlock Grid.Row="3" Grid.Column="0" Text="Medio de pago:" FontWeight="SemiBold" Margin="0,3"/>
                                 <TextBlock x:Name="txtResumenMedioPago" Grid.Row="3" Grid.Column="1" Margin="0,3" FontWeight="SemiBold"/>
@@ -125,8 +146,35 @@
                         </StackPanel>
                     </Border>
 
+                    <!-- Aviso de cobro reciente o intento sin terminar: hay que reconocerlo antes de cobrar (#107) -->
+                    <Border x:Name="panelCobroPrevio" Background="{DynamicResource WarnBg}" BorderBrush="{DynamicResource Warn}" BorderThickness="1.5" CornerRadius="6" Padding="12" Margin="0,0,0,12" Visibility="Collapsed">
+                        <StackPanel>
+                            <TextBlock x:Name="txtCobroPrevioTitulo" FontSize="15" FontWeight="Bold" TextWrapping="Wrap" Foreground="{DynamicResource Warn}"/>
+                            <TextBlock x:Name="txtCobroPrevioDetalle" TextWrapping="Wrap" Foreground="{DynamicResource Ink}" FontSize="13" Margin="0,8,0,12"/>
+                            <WrapPanel HorizontalAlignment="Right">
+                                <Button x:Name="btnCobroPrevioContinuar"
+                                        Content="Es otro cobro, continuar"
+                                        Click="btnCobroPrevioContinuar_Click"
+                                        Padding="14,7"
+                                        Margin="0,0,8,0"
+                                        Background="{DynamicResource CardBg}"
+                                        Foreground="{DynamicResource Bad}"
+                                        BorderBrush="{DynamicResource Bad}"
+                                        BorderThickness="1"/>
+                                <Button x:Name="btnCobroPrevioCerrar"
+                                        Content="No cobrar"
+                                        Click="btnCobroPrevioCerrar_Click"
+                                        Padding="16,7"
+                                        Background="{DynamicResource Accion}"
+                                        Foreground="{DynamicResource OnBrand}"
+                                        FontWeight="Bold"
+                                        BorderThickness="0"/>
+                            </WrapPanel>
+                        </StackPanel>
+                    </Border>
+
                     <!-- Panel de resultado incierto (no permite cobrar de nuevo; ofrece verificar) -->
-                    <Border x:Name="panelIncierto" Background="{DynamicResource WarnBg}" BorderBrush="{DynamicResource Warn}" BorderThickness="1.5" CornerRadius="14" Padding="12" Margin="0,0,0,12" Visibility="Collapsed">
+                    <Border x:Name="panelIncierto" Background="{DynamicResource WarnBg}" BorderBrush="{DynamicResource Warn}" BorderThickness="1.5" CornerRadius="6" Padding="12" Margin="0,0,0,12" Visibility="Collapsed">
                         <StackPanel>
                             <TextBlock Text="Resultado incierto — Verificación requerida" FontSize="15" FontWeight="Bold" Foreground="{DynamicResource Warn}"/>
                             <TextBlock x:Name="txtInciertoDetalle"
@@ -165,7 +213,7 @@
                                         Content="Verificar estado del cobro"
                                         Click="btnVerificarCobro_Click"
                                         Padding="16,7"
-                                        Background="{DynamicResource Brand}"
+                                        Background="{DynamicResource Accion}"
                                         Foreground="{DynamicResource OnBrand}"
                                         FontWeight="Bold"
                                         BorderThickness="0"/>
@@ -174,7 +222,7 @@
                     </Border>
 
                     <!-- Panel de confirmado con comprobante interno -->
-                    <Border x:Name="panelConfirmado" Background="{DynamicResource OkBg}" BorderBrush="{DynamicResource Ok}" BorderThickness="1.5" CornerRadius="14" Padding="12" Visibility="Collapsed">
+                    <Border x:Name="panelConfirmado" Background="{DynamicResource OkBg}" BorderBrush="{DynamicResource Ok}" BorderThickness="1.5" CornerRadius="6" Padding="12" Visibility="Collapsed">
                         <StackPanel>
                             <TextBlock x:Name="txtConfirmadoTitulo" Text="Cobro confirmado — Comprobante interno" FontSize="15" FontWeight="Bold" Foreground="{DynamicResource Ok}"/>
                             <TextBlock Text="Comprobante interno (no fiscal) — Sin validez tributaria" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource Warn}" Margin="0,2,0,8"/>
@@ -208,7 +256,7 @@
                                 <TextBlock x:Name="txtCompFecha" Grid.Row="3" Grid.Column="1" Margin="0,2"/>
 
                                 <TextBlock Grid.Row="4" Grid.Column="0" Text="Monto:" FontWeight="SemiBold" Margin="0,2"/>
-                                <TextBlock x:Name="txtCompMonto" Grid.Row="4" Grid.Column="1" FontWeight="Bold" Margin="0,2"/>
+                                <TextBlock x:Name="txtCompMonto" Grid.Row="4" Grid.Column="1" FontWeight="Bold" Margin="0,2" TextWrapping="Wrap"/>
 
                                 <TextBlock Grid.Row="5" Grid.Column="0" Text="Medio de pago:" FontWeight="SemiBold" Margin="0,2"/>
                                 <TextBlock x:Name="txtCompMedioPago" Grid.Row="5" Grid.Column="1" FontWeight="SemiBold" Margin="0,2"/>
@@ -226,7 +274,7 @@
                                         Click="btnVerComprobante_Click"
                                         Padding="12,7"
                                         Margin="0,0,8,0"
-                                        Background="{DynamicResource Brand}"
+                                        Background="{DynamicResource Accion}"
                                         Foreground="{DynamicResource OnBrand}"
                                         FontWeight="SemiBold"
                                         BorderThickness="0"/>
@@ -243,7 +291,7 @@
                                         Content="Cerrar"
                                         Click="btnCerrarConfirmado_Click"
                                         Padding="14,7"
-                                        Background="{DynamicResource Soft}"
+                                        Background="{DynamicResource GrayBg}"
                                         Foreground="{DynamicResource Ink}"
                                         BorderThickness="0"/>
                             </StackPanel>
@@ -259,7 +307,7 @@
                         Click="btnModificarResumen_Click"
                         Padding="14,7"
                         Margin="0,0,8,0"
-                        Background="{DynamicResource Soft}"
+                        Background="{DynamicResource GrayBg}"
                         Foreground="{DynamicResource Ink}"
                         BorderThickness="0"/>
                 <Button x:Name="btnConfirmarCobro"
@@ -276,10 +324,23 @@
         <!-- Modo táctil: solo cambia la presentación. Cada botón invoca los mismos manejadores y el mismo coordinador de la vista clásica. -->
         <Grid x:Name="panelTactil" Visibility="Collapsed" Background="{DynamicResource WindowBg}">
             <Grid.Resources>
+                <!-- Foco de teclado: doble contorno por dentro, para que se vea también en la tarjeta elegida y no lo recorte la lista -->
+                <Style x:Key="FocoTarjeta">
+                    <Setter Property="Control.Template">
+                        <Setter.Value>
+                            <ControlTemplate>
+                                <Grid>
+                                    <Rectangle RadiusX="10" RadiusY="10" Stroke="{DynamicResource Ink2}" StrokeThickness="2"/>
+                                    <Rectangle Margin="2" RadiusX="8" RadiusY="8" Stroke="{DynamicResource WindowBg}" StrokeThickness="2"/>
+                                </Grid>
+                            </ControlTemplate>
+                        </Setter.Value>
+                    </Setter>
+                </Style>
                 <Style x:Key="TarjetaTactil" TargetType="Button">
                     <Setter Property="Margin" Value="0,0,14,14"/>
                     <Setter Property="Cursor" Value="Hand"/>
-                    <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+                    <Setter Property="FocusVisualStyle" Value="{StaticResource FocoTarjeta}"/>
                     <Setter Property="Template">
                         <Setter.Value>
                             <ControlTemplate TargetType="Button">
@@ -357,6 +418,32 @@
                     </Grid.ColumnDefinitions>
                     <DockPanel>
                         <TextBlock DockPanel.Dock="Top" Text="1   Plan" FontSize="18" FontWeight="SemiBold" Margin="0,0,0,12"/>
+                        <StackPanel DockPanel.Dock="Bottom" Margin="0,12,0,0">
+                            <TextBlock Text="Periodos a cobrar" Style="{StaticResource MutedText}" FontWeight="SemiBold" Margin="0,0,0,6"/>
+                            <ItemsControl x:Name="icTactilPeriodos">
+                                <ItemsControl.ItemsPanel>
+                                    <ItemsPanelTemplate>
+                                        <UniformGrid Rows="1"/>
+                                    </ItemsPanelTemplate>
+                                </ItemsControl.ItemsPanel>
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Button Content="{Binding Texto}" Tag="{Binding Texto}" Click="TactilPeriodos_Click" Margin="0,0,6,0" Padding="8,0" FontSize="18">
+                                            <Button.Style>
+                                                <Style TargetType="Button" BasedOn="{StaticResource TactilSecondary}">
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding Seleccionada}" Value="True">
+                                                            <Setter Property="Background" Value="{DynamicResource Brand}"/>
+                                                            <Setter Property="Foreground" Value="{DynamicResource OnBrand}"/>
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </Button.Style>
+                                        </Button>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </StackPanel>
                         <ScrollViewer VerticalScrollBarVisibility="Auto">
                             <ItemsControl x:Name="icTactilPlanes">
                                 <ItemsControl.ItemsPanel>
@@ -502,17 +589,20 @@
                                 <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
                             </Grid.RowDefinitions>
                             <TextBlock Text="Plan" Foreground="{DynamicResource Muted}" Margin="0,5" FontSize="16"/>
                             <TextBlock x:Name="txtTactilResPlan" Grid.Column="1" Margin="0,5" FontSize="16" TextWrapping="Wrap"/>
                             <TextBlock Grid.Row="1" Text="Monto" Foreground="{DynamicResource Muted}" Margin="0,5" FontSize="16"/>
-                            <TextBlock x:Name="txtTactilResMonto" Grid.Row="1" Grid.Column="1" Margin="0,5" FontSize="26" FontWeight="Bold"/>
+                            <TextBlock x:Name="txtTactilResMonto" Grid.Row="1" Grid.Column="1" Margin="0,5" FontSize="26" FontWeight="Bold" TextWrapping="Wrap"/>
                             <TextBlock Grid.Row="2" Text="Método de pago" Foreground="{DynamicResource Muted}" Margin="0,5" FontSize="16"/>
                             <TextBlock x:Name="txtTactilResMedio" Grid.Row="2" Grid.Column="1" Margin="0,5" FontSize="16" FontWeight="SemiBold"/>
-                            <TextBlock Grid.Row="3" Text="Nueva vigencia" Foreground="{DynamicResource Muted}" Margin="0,5" FontSize="16"/>
-                            <TextBlock x:Name="txtTactilResVigencia" Grid.Row="3" Grid.Column="1" Margin="0,5" FontSize="16" FontWeight="SemiBold" Foreground="{DynamicResource Ok}" TextWrapping="Wrap"/>
-                            <TextBlock x:Name="txtTactilResEfectivoEtiqueta" Grid.Row="4" Text="Efectivo" Foreground="{DynamicResource Muted}" Margin="0,5" FontSize="16"/>
-                            <TextBlock x:Name="txtTactilResEfectivo" Grid.Row="4" Grid.Column="1" Margin="0,5" FontSize="16" FontWeight="SemiBold"/>
+                            <TextBlock Grid.Row="3" Text="Fecha de pago" Foreground="{DynamicResource Muted}" Margin="0,5" FontSize="16"/>
+                            <TextBlock x:Name="txtTactilResFecha" Grid.Row="3" Grid.Column="1" Margin="0,5" FontSize="16" FontWeight="SemiBold"/>
+                            <TextBlock Grid.Row="4" Text="Nueva vigencia" Foreground="{DynamicResource Muted}" Margin="0,5" FontSize="16"/>
+                            <TextBlock x:Name="txtTactilResVigencia" Grid.Row="4" Grid.Column="1" Margin="0,5" FontSize="16" FontWeight="SemiBold" Foreground="{DynamicResource Ok}" TextWrapping="Wrap"/>
+                            <TextBlock x:Name="txtTactilResEfectivoEtiqueta" Grid.Row="5" Text="Efectivo" Foreground="{DynamicResource Muted}" Margin="0,5" FontSize="16"/>
+                            <TextBlock x:Name="txtTactilResEfectivo" Grid.Row="5" Grid.Column="1" Margin="0,5" FontSize="16" FontWeight="SemiBold"/>
                         </Grid>
                         <ProgressBar x:Name="pbTactil" IsIndeterminate="True" Height="8" Margin="0,16,0,0" Visibility="Collapsed"/>
                         <TextBlock x:Name="txtTactilResEstado" Foreground="{DynamicResource Ink2}" TextWrapping="Wrap" Margin="0,10,0,0"/>
@@ -527,6 +617,21 @@
                                     Content="Confirmar cobro" Click="TactilConfirmar_Click"/>
                         </Grid>
                     </StackPanel>
+                </Border>
+
+                <!-- Aviso de cobro reciente o intento sin terminar: mismas acciones que la vista clásica (#107) -->
+                <Border x:Name="tactilCobroPrevio" Grid.Row="1" Style="{StaticResource FloatPanel}" Padding="30" Width="760" HorizontalAlignment="Center"
+                        VerticalAlignment="Center" Visibility="Collapsed" Background="{DynamicResource WarnBg}">
+                    <DockPanel>
+                        <TextBlock x:Name="txtTactilCobroPrevioTitulo" DockPanel.Dock="Top" FontSize="24" FontWeight="SemiBold" Foreground="{DynamicResource Warn}" TextWrapping="Wrap"/>
+                        <StackPanel DockPanel.Dock="Bottom">
+                            <Button x:Name="btnTactilPrevioCerrar" Style="{StaticResource TactilAction}" Content="No cobrar" Click="TactilVolver_Click" Margin="0,0,0,10"/>
+                            <Button x:Name="btnTactilPrevioContinuar" Style="{StaticResource TactilSecondary}" Content="Es otro cobro, continuar" Foreground="{DynamicResource Bad}" Click="TactilPrevioContinuar_Click"/>
+                        </StackPanel>
+                        <ScrollViewer VerticalScrollBarVisibility="Auto" PanningMode="VerticalOnly" Margin="0,10,0,18">
+                            <TextBlock x:Name="txtTactilCobroPrevioDetalle" TextWrapping="Wrap" FontSize="16" Foreground="{DynamicResource Ink}"/>
+                        </ScrollViewer>
+                    </DockPanel>
                 </Border>
 
                 <!-- Resultado incierto: mismas acciones que la vista clásica -->

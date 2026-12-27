@@ -5,7 +5,7 @@
         Height="640"
         Width="980"
         WindowStartupLocation="CenterOwner"
-        Background="{DynamicResource WindowBg}" Foreground="{DynamicResource Ink}">
+        Background="{DynamicResource DialogBg}" Foreground="{DynamicResource Ink}">
     <Grid Margin="16">
         <Grid.ColumnDefinitions>
             <ColumnDefinition Width="3*"/>
@@ -17,15 +17,15 @@
         </Grid.RowDefinitions>
 
         <!-- Encabezado -->
-        <Border Grid.Row="0" Grid.ColumnSpan="2" Background="{DynamicResource CardBg}" BorderBrush="{DynamicResource CardBorder}" BorderThickness="1" CornerRadius="14" Padding="16,12" Margin="0,0,0,12">
+        <Border Grid.Row="0" Grid.ColumnSpan="2" Background="{DynamicResource SidebarBg}" CornerRadius="10" Padding="16,12" Margin="0,0,0,12">
             <DockPanel>
                 <StackPanel DockPanel.Dock="Left">
                     <TextBlock Text="Administración de usuarios y roles"
-                               Foreground="{DynamicResource Ink}"
+                               Foreground="{DynamicResource SidebarInk}"
                                FontSize="19"
                                FontWeight="Bold"/>
                     <TextBlock Text="Rol 'admin': administración general (usuarios, reportes, planes, auditoría). Rol 'recepcion': cobros, socios y excepciones de acceso."
-                               Foreground="{DynamicResource Muted}"
+                               Foreground="{DynamicResource SidebarInk}" Opacity="0.88"
                                FontSize="12"
                                Margin="0,2,0,0"/>
                 </StackPanel>
@@ -43,7 +43,7 @@
         </Border>
 
         <!-- Lista de cuentas -->
-        <Border Grid.Row="1" Grid.Column="0" Background="{DynamicResource CardBg}" CornerRadius="14" BorderBrush="{DynamicResource CardBorder}" BorderThickness="1" Padding="12" Margin="0,0,12,0">
+        <Border Grid.Row="1" Grid.Column="0" Background="{DynamicResource CardBg}" CornerRadius="10" BorderBrush="{DynamicResource CardBorder}" BorderThickness="1" Padding="12" Margin="0,0,12,0">
             <Grid>
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto"/>
@@ -81,7 +81,7 @@
         <ScrollViewer Grid.Row="1" Grid.Column="1" VerticalScrollBarVisibility="Auto">
             <StackPanel>
                 <!-- Crear o editar cuenta -->
-                <Border Background="{DynamicResource CardBg}" CornerRadius="14" BorderBrush="{DynamicResource CardBorder}" BorderThickness="1" Padding="14" Margin="0,0,0,12">
+                <Border Background="{DynamicResource CardBg}" CornerRadius="10" BorderBrush="{DynamicResource CardBorder}" BorderThickness="1" Padding="14" Margin="0,0,0,12">
                     <StackPanel>
                         <DockPanel Margin="0,0,0,10">
                             <TextBlock x:Name="txtTituloFormulario"
@@ -95,7 +95,7 @@
                                     Content="Limpiar / Nuevo"
                                     Padding="8,3"
                                     FontSize="11"
-                                    Background="{DynamicResource Soft}"
+                                    Background="{DynamicResource GrayBg}"
                                     Foreground="{DynamicResource Ink}"
                                     BorderThickness="0"
                                     Cursor="Hand"
@@ -145,7 +145,7 @@
                 </Border>
 
                 <!-- Restablecer contraseña de cuenta seleccionada -->
-                <Border Background="{DynamicResource CardBg}" CornerRadius="14" BorderBrush="{DynamicResource CardBorder}" BorderThickness="1" Padding="14">
+                <Border Background="{DynamicResource CardBg}" CornerRadius="10" BorderBrush="{DynamicResource CardBorder}" BorderThickness="1" Padding="14">
                     <StackPanel>
                         <TextBlock Text="Restablecer contraseña"
                                    FontSize="15"
@@ -173,7 +173,7 @@
                         <Button x:Name="btnRestablecerClave"
                                 Content="Restablecer contraseña"
                                 Height="34"
-                                Background="{DynamicResource Brand}"
+                                Background="{DynamicResource Accion}"
                                 Foreground="{DynamicResource OnBrand}"
                                 FontWeight="SemiBold"
                                 BorderThickness="0"

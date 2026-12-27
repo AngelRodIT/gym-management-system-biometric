@@ -53,31 +53,7 @@ namespace Sistema_Gimnasio
             RegresarBut.Click += RegresarBut_Click;
             AceptarBut.Click += AceptarBut_Click;
             RecapturarHuellaBut.Click += RecapturarHuellaBut_Click;
-            var captura = DisenoMiembro.Grilla(55, 45);
-            var guia = DisenoMiembro.Grilla(100);
-            guia.Padding = new Padding(18);
-            guia.Margin = new Padding(0, 0, 14, 0);
-            guia.BackColor = DisenoMiembro.Suave;
-            guia.AutoScroll = true;
-            guia.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            guia.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            guia.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            guia.Controls.Add(DisenoMiembro.Etiqueta("Huella digital", 10, true), 0, 0);
-            socio.ForeColor = DisenoMiembro.Verde;
-            socio.AutoSize = false;
-            socio.Height = 40;
-            socio.AutoEllipsis = true;
-            guia.Controls.Add(socio, 0, 1);
-            var instrucciones = DisenoMiembro.Etiqueta(
-                "1.  Apoya un dedo en el lector DigitalPersona.\r\n\r\n" +
-                "2.  Levántalo entre lecturas y usa el mismo dedo en las " +
-                BiometricApp.FingerprintManager.CAPTURAS_REQUERIDAS + " capturas.\r\n\r\n" +
-                "3.  Cuando el lector confirme la huella, pulsa Registrar miembro.");
-            instrucciones.TextAlign = ContentAlignment.TopLeft;
-            instrucciones.Margin = new Padding(0, 12, 0, 0);
-            guia.Controls.Add(instrucciones, 0, 2);
-            captura.Controls.Add(guia, 0, 0);
-            captura.Controls.Add(panelContenedor, 1, 0);
+            var captura = DisenoMiembro.Captura(socio, panelContenedor, "Registrar miembro");
             panelBiometrico = DisenoMiembro.Pagina(captura, panelEstadoGuardado,
                 AceptarBut, RecapturarHuellaBut, RegresarBut);
             panelBiometrico.Visible = false;

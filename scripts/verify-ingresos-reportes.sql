@@ -23,6 +23,8 @@
       - Planes retirados sin socios activos NO ensucian ObtenerReporteMembresiasActivos.
       - Planes retirados con socios activos SÍ aparecen y cuadran con ObtenerTotalEsperadoPagado.
       - Pagos históricos de planes retirados SÍ cuentan en todos los ingresos históricos.
+   6) Ventas de productos (migración 016) en dbo.vw_Ingresos: suman el día de la venta y una
+      cancelación resta el día en que se cancela; cuadra con la suma directa.
  - Elimina la base temporal al finalizar.
 ================================================================================
 */
@@ -743,6 +745,71 @@ PRINT N'[PASS] Escenario 5: Planes retirados sin socios activos se excluyen del 
 GO
 
 /*==============================================================================
+  ESCENARIO 6: Ventas de productos (migración 016) en la fuente única dbo.vw_Ingresos
+  - Las ventas suman el día en que se hacen; una cancelación resta su total el día en que se cancela, no el de la venta.
+  - La suma por la vista coincide con la suma directa de Pagos + Visitas + Ventas - canceladas y conserva los centavos.
+  - Tablas reducidas a las columnas que lee la vista; la vista es la de database/SistemaGimnasio.sql.
+==============================================================================*/
+PRINT N'--- Escenario 6: Ventas de productos y cancelaciones ---';
+
+CREATE TABLE dbo.Ventas
+(
+    id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+    FechaHora DATETIME NOT NULL,
+    Total DECIMAL(10,2) NOT NULL
+);
+
+CREATE TABLE dbo.VentasCanceladas
+(
+    id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+    VentaId BIGINT NOT NULL REFERENCES dbo.Ventas (id),
+    FechaHora DATETIME NOT NULL
+);
+GO
+
+CREATE OR ALTER VIEW dbo.vw_Ingresos
+AS
+    SELECT N'MEMBRESIA' AS Origen, p.id AS OrigenId, p.Fecha AS Fecha, p.Monto AS Importe
+    FROM dbo.Pagos AS p
+    UNION ALL
+    SELECT N'VISITA', v.id, v.fecha, v.precio
+    FROM dbo.Visitas AS v
+    UNION ALL
+    SELECT N'PRODUCTO', s.id, s.FechaHora, s.Total
+    FROM dbo.Ventas AS s
+    UNION ALL
+    SELECT N'PRODUCTO_CANCELADO', c.VentaId, c.FechaHora, -s.Total
+    FROM dbo.VentasCanceladas AS c
+    INNER JOIN dbo.Ventas AS s ON s.id = c.VentaId;
+GO
+
+-- Martes 3 y miércoles 4 de marzo de 2026: una venta del martes se cancela el miércoles; otra del miércoles, el mismo día.
+INSERT INTO dbo.Pagos (IdMembresia, Fecha, Monto) SELECT MIN(id), '2026-03-03T10:00:00', 450.00 FROM dbo.Membresias;
+INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visita marzo', '2026-03-04T09:00:00', 60.00);
+INSERT INTO dbo.Ventas (FechaHora, Total) VALUES ('2026-03-03T23:59:59.997', 85.57), ('2026-03-04T08:00:00', 20.01), ('2026-03-04T12:00:00', 30.00);
+INSERT INTO dbo.VentasCanceladas (VentaId, FechaHora) VALUES (1, '2026-03-04T10:00:00'), (3, '2026-03-04T12:30:00');
+
+DECLARE @Martes DECIMAL(18,2), @Miercoles DECIMAL(18,2), @Semana DECIMAL(18,2), @General DECIMAL(18,2), @Directa DECIMAL(18,2), @Escala INT;
+
+SELECT @Martes = CAST(ISNULL(SUM(CAST(i.Importe AS DECIMAL(18, 2))), 0) AS DECIMAL(18, 2)) FROM dbo.vw_Ingresos AS i WHERE i.Fecha >= '2026-03-03' AND i.Fecha < '2026-03-04';
+SELECT @Miercoles = CAST(ISNULL(SUM(CAST(i.Importe AS DECIMAL(18, 2))), 0) AS DECIMAL(18, 2)) FROM dbo.vw_Ingresos AS i WHERE i.Fecha >= '2026-03-04' AND i.Fecha < '2026-03-05';
+SELECT @Semana = CAST(ISNULL(SUM(CAST(i.Importe AS DECIMAL(18, 2))), 0) AS DECIMAL(18, 2)) FROM dbo.vw_Ingresos AS i WHERE i.Fecha >= '2026-03-02' AND i.Fecha < '2026-03-09';
+SELECT @General = CAST(ISNULL(SUM(CAST(i.Importe AS DECIMAL(18, 2))), 0) AS DECIMAL(18, 2)) FROM dbo.vw_Ingresos AS i;
+SELECT @Directa = CAST(
+    ISNULL((SELECT SUM(Monto) FROM dbo.Pagos), 0) + ISNULL((SELECT SUM(precio) FROM dbo.Visitas), 0) + ISNULL((SELECT SUM(Total) FROM dbo.Ventas), 0)
+    - ISNULL((SELECT SUM(s.Total) FROM dbo.VentasCanceladas AS c INNER JOIN dbo.Ventas AS s ON s.id = c.VentaId), 0) AS DECIMAL(18, 2));
+SELECT @Escala = CAST(SQL_VARIANT_PROPERTY(CAST(@Martes AS SQL_VARIANT), 'Scale') AS INT);
+
+-- Martes: 450.00 + 85.57 (la venta, aunque luego se cancele). Miércoles: 60.00 + 20.01 + 30.00 - 85.57 - 30.00 = -5.56.
+IF @Martes <> 535.57 OR @Miercoles <> -5.56 OR @Semana <> 530.01 OR @General <> @Directa OR @Escala <> 2
+BEGIN
+    THROW 51006, N'FALLO Escenario 6: Las ventas de productos o sus cancelaciones no cuadran en dbo.vw_Ingresos.', 1;
+END;
+
+PRINT N'[PASS] Escenario 6: Ventas en el día de la venta (martes 535.57) y cancelaciones en el día en que se cancelan (miércoles -5.56); la vista cuadra con la suma directa (' + CAST(@General AS NVARCHAR(30)) + N').';
+GO
+
+/*==============================================================================
   LIMPIEZA FINAL DE BASE TEMPORAL
 ==============================================================================*/
 USE master;
@@ -756,6 +823,6 @@ END;
 GO
 
 PRINT N'========================================================================';
-PRINT N' [Issue #3] VERIFICACIÓN SQL SERVER COMPLETADA: 5/5 ESCENARIOS PASS';
+PRINT N' [Issue #3] VERIFICACIÓN SQL SERVER COMPLETADA: 6/6 ESCENARIOS PASS';
 PRINT N'========================================================================';
 GO

@@ -17,7 +17,8 @@ namespace Gym_System.Core
     public static class CobroReferencia
     {
         public const int LongitudMaxima = 64;
-        public const decimal MontoMinimo = -99999999.99m;
+        /// <summary>0.00 es válido: es el cobro de un plan de cortesía. Un importe negativo no es un cobro (#78).</summary>
+        public const decimal MontoMinimo = 0m;
         public const decimal MontoMaximo = 99999999.99m;
 
         public static string GenerarNueva()
@@ -66,12 +67,29 @@ namespace Gym_System.Core
             return limpia;
         }
 
+        /// <summary>Importe de un cargo NUEVO: dentro de DECIMAL(10,2) y no negativo (#78).</summary>
         public static void ValidarMonto(decimal monto)
         {
-            if (monto < MontoMinimo || monto > MontoMaximo)
+            ValidarFormatoMonto(monto);
+
+            if (monto < MontoMinimo)
             {
                 throw new ArgumentException(
-                    "El importe del cobro está fuera del rango permitido para DECIMAL(10,2) (-99999999.99 a 99999999.99).",
+                    "El importe del cobro no puede ser negativo. Usa 0.00 para una cortesía.",
+                    nameof(monto));
+            }
+        }
+
+        /// <summary>
+        /// Solo el formato DECIMAL(10,2). Una solicitud puede ser el reintento de un pago negativo anterior a la migración 012, que
+        /// debe recuperarse por su referencia; el signo se comprueba con <see cref="ValidarMonto"/> al crear un cargo nuevo.
+        /// </summary>
+        internal static void ValidarFormatoMonto(decimal monto)
+        {
+            if (monto < -MontoMaximo || monto > MontoMaximo)
+            {
+                throw new ArgumentException(
+                    "El importe del cobro está fuera del rango permitido para DECIMAL(10,2) (máximo 99999999.99).",
                     nameof(monto));
             }
 
@@ -190,22 +208,6 @@ namespace Gym_System.Core
             : base(message)
         {
             ReferenciaOperacion = referenciaOperacion;
-        }
-    }
-
-    /// <summary>
-    /// La base de datos no tiene completo el esquema que exige la operación (por ejemplo, una actualización
-    /// parcial con la migración 005 aplicada pero sin la 007 de titularidad de referencias). La operación se
-    /// rechaza sin escribir nada en lugar de continuar sin la validación de titularidad.
-    /// </summary>
-    public sealed class EsquemaIncompletoException : InvalidOperationException
-    {
-        public string MigracionRequerida { get; }
-
-        public EsquemaIncompletoException(string migracionRequerida, string message)
-            : base(message)
-        {
-            MigracionRequerida = migracionRequerida;
         }
     }
 
@@ -529,20 +531,32 @@ namespace Gym_System.Core
         public DateTime? NuevaVigenciaInicio { get; }
         public DateTime? NuevaVigenciaFin { get; }
 
+        /// <summary>Periodos que se cobran juntos. Es la única fuente del número de periodos de una solicitud de cobro.</summary>
+        public int Periodos { get; }
+
+        /// <summary>Importe de la operación completa: precio × periodos.</summary>
+        public decimal Total
+        {
+            get { return PrecioPlan * Periodos; }
+        }
+
         public InstantaneaPlanMostrado(
             string nombrePlan,
             decimal precioPlan,
             int duracionPlan,
             string unidadDuracion,
             DateTime? nuevaVigenciaInicio = null,
-            DateTime? nuevaVigenciaFin = null)
+            DateTime? nuevaVigenciaFin = null,
+            int periodos = PeriodosCobro.PorDefecto)
         {
             if (string.IsNullOrWhiteSpace(nombrePlan))
             {
                 throw new ArgumentException("El nombre del plan mostrado es obligatorio.", nameof(nombrePlan));
             }
 
-            CobroReferencia.ValidarMonto(precioPlan);
+            PeriodosCobro.Validar(periodos);
+            CobroReferencia.ValidarFormatoMonto(precioPlan);
+            CobroReferencia.ValidarFormatoMonto(precioPlan * periodos);
 
             if (duracionPlan <= 0)
             {
@@ -560,6 +574,7 @@ namespace Gym_System.Core
             UnidadDuracion = unidadDuracion.Trim();
             NuevaVigenciaInicio = nuevaVigenciaInicio;
             NuevaVigenciaFin = nuevaVigenciaFin;
+            Periodos = periodos;
         }
     }
 
@@ -582,22 +597,19 @@ namespace Gym_System.Core
         public DateTime NuevaVigenciaInicio { get; }
         public DateTime NuevaVigenciaFin { get; }
         public bool EsRenovacionAnticipada { get; }
+        public int Periodos { get; }
 
+        /// <summary>Importe de la operación completa: precio × periodos.</summary>
         public decimal Monto
         {
-            get { return PrecioPlan; }
+            get { return PrecioPlan * Periodos; }
         }
 
         public string Concepto
         {
             get
             {
-                return string.Format(
-                    CultureInfo.InvariantCulture,
-                    "Membresía {0} ({1} {2})",
-                    NombrePlan,
-                    DuracionPlan,
-                    UnidadDuracion);
+                return ComprobanteInterno.ConstruirConcepto(NombrePlan, DuracionPlan, UnidadDuracion, Periodos);
             }
         }
 
@@ -613,7 +625,8 @@ namespace Gym_System.Core
             DateTime? vigenciaInicioActual,
             DateTime? vigenciaFinActual,
             DateTime nuevaVigenciaInicio,
-            DateTime nuevaVigenciaFin)
+            DateTime nuevaVigenciaFin,
+            int periodos = PeriodosCobro.PorDefecto)
         {
             if (idMiembro <= 0)
             {
@@ -630,7 +643,9 @@ namespace Gym_System.Core
                 throw new ArgumentOutOfRangeException(nameof(duracionPlan), "La duración del plan debe ser mayor a cero.");
             }
 
+            PeriodosCobro.Validar(periodos);
             CobroReferencia.ValidarMonto(precioPlan);
+            CobroReferencia.ValidarMonto(precioPlan * periodos);
 
             IdMiembro = idMiembro;
             NombreSocio = string.IsNullOrWhiteSpace(nombreSocio) ? "Socio #" + idMiembro : nombreSocio.Trim();
@@ -645,6 +660,7 @@ namespace Gym_System.Core
             NuevaVigenciaInicio = nuevaVigenciaInicio;
             NuevaVigenciaFin = nuevaVigenciaFin;
             EsRenovacionAnticipada = vigenciaFinActual.HasValue && vigenciaFinActual.Value > fechaPago;
+            Periodos = periodos;
         }
 
         public InstantaneaPlanMostrado CrearInstantaneaPlan()
@@ -655,7 +671,8 @@ namespace Gym_System.Core
                 DuracionPlan,
                 UnidadDuracion,
                 NuevaVigenciaInicio,
-                NuevaVigenciaFin);
+                NuevaVigenciaFin,
+                Periodos);
         }
     }
 
@@ -704,6 +721,9 @@ namespace Gym_System.Core
         public string Concepto { get; set; }
         public DateTime Fecha { get; set; }
         public decimal Monto { get; set; }
+        /// <summary>Periodos cobrados en la operación; <see cref="Monto"/> es el total de todos ellos.</summary>
+        public int Periodos { get; set; } = PeriodosCobro.PorDefecto;
+        public decimal? PrecioPorPeriodo { get; set; }
         public string MedioPago { get; set; }
         public long? OperadorId { get; set; }
         public string OperadorUsuario { get; set; }
@@ -768,8 +788,9 @@ namespace Gym_System.Core
             }
         }
 
-        public static string ConstruirConcepto(string nombrePlan, int? duracion, string unidadDuracion)
+        public static string ConstruirConcepto(string nombrePlan, int? duracion, string unidadDuracion, int periodos = PeriodosCobro.PorDefecto)
         {
+            string sufijoPeriodos = periodos > 1 ? string.Format(CultureInfo.InvariantCulture, " × {0} periodos", periodos) : string.Empty;
             string planLimpio = string.IsNullOrWhiteSpace(nombrePlan) ? "Sin Membresía" : nombrePlan.Trim();
             if (duracion.HasValue && duracion.Value > 0 && !string.IsNullOrWhiteSpace(unidadDuracion))
             {
@@ -778,10 +799,10 @@ namespace Gym_System.Core
                     "Membresía {0} ({1} {2})",
                     planLimpio,
                     duracion.Value,
-                    unidadDuracion.Trim());
+                    unidadDuracion.Trim()) + sufijoPeriodos;
             }
 
-            return "Membresía " + planLimpio;
+            return "Membresía " + planLimpio + sufijoPeriodos;
         }
 
         public static ComprobanteInterno DesdePagoRegistrado(
@@ -827,9 +848,11 @@ namespace Gym_System.Core
                 NombrePlan = nombrePlan,
                 DuracionPlan = pago.DuracionPlanHistorico,
                 UnidadDuracion = pago.UnidadDuracionHistorico,
-                Concepto = ConstruirConcepto(nombrePlan, pago.DuracionPlanHistorico, pago.UnidadDuracionHistorico),
+                Concepto = ConstruirConcepto(nombrePlan, pago.DuracionPlanHistorico, pago.UnidadDuracionHistorico, pago.Periodos),
                 Fecha = pago.Fecha,
                 Monto = pago.Monto,
+                Periodos = pago.Periodos,
+                PrecioPorPeriodo = pago.PrecioPlanHistorico,
                 MedioPago = pago.MedioPago,
                 OperadorId = pago.OperadorId,
                 OperadorUsuario = pago.OperadorUsuario,
@@ -853,6 +876,130 @@ namespace Gym_System.Core
     }
 
     /// <summary>
+    /// Referencia de cobro emitida para un socio que no terminó en pago ni en anulación (#107). El servidor solo guarda
+    /// quién la emitió y cuándo, no el plan, los periodos, el importe ni el medio: desde otro proceso no se puede retomar, solo anular.
+    /// </summary>
+    public sealed class ReferenciaSinResolver
+    {
+        public string ReferenciaOperacion { get; set; }
+        public DateTime EmitidaUtc { get; set; }
+        public string OperadorUsuario { get; set; }
+
+        /// <summary>Se emitió hace menos de <see cref="AvisoCobroPrevio.MinutosEsperaReferencia"/>: otro puesto puede estar cobrando con ella.</summary>
+        public bool PuedeEstarEnCurso { get; set; }
+    }
+
+    /// <summary>
+    /// Lo que ya consta en el servidor y podría ser el mismo cobro que se va a registrar (#107): por ejemplo, SQL Server lo
+    /// confirmó y la aplicación se cerró antes de recibir la respuesta. Solo avisa: el operador decide si es otro cobro.
+    /// </summary>
+    public sealed class AvisoCobroPrevio
+    {
+        /// <summary>
+        /// Horas hacia atrás que se consideran sospechosas, contadas desde que se hizo el cobro y no desde su fecha de pago.
+        /// Cubre el resto del turno y la noche (cierre a las 22:00 y apertura a las 6:00) y queda por debajo de la renovación
+        /// corriente más frecuente posible, la de un plan de un día, que se repite cada 24 horas.
+        /// </summary>
+        public const int HorasVentana = 12;
+
+        /// <summary>
+        /// Minutos que se protege de la anulación una referencia que no es de este programa. Se emite al confirmar, con el dinero ya
+        /// recibido: cubre los tiempos de espera de la conexión y del cobro (15 y 30 s por paso) y que ese puesto verifique y reintente.
+        /// </summary>
+        public const int MinutosEsperaReferencia = 5;
+
+        public IReadOnlyList<PagoRegistrado> Cobros { get; }
+        public IReadOnlyList<ReferenciaSinResolver> Referencias { get; }
+
+        /// <summary>
+        /// Qué quedó anulado y qué no cuando la revisión se cortó a medias; null si el aviso es el que devolvió el servidor. Mientras no
+        /// sea null los datos pueden no estar al día: solo se puede volver a comprobar (#120).
+        /// </summary>
+        public string RevisionIncompleta { get; }
+
+        public AvisoCobroPrevio(IEnumerable<PagoRegistrado> cobros, IEnumerable<ReferenciaSinResolver> referencias, string revisionIncompleta = null)
+        {
+            RevisionIncompleta = revisionIncompleta;
+            Cobros = new List<PagoRegistrado>(cobros ?? new PagoRegistrado[0]);
+            Referencias = new List<ReferenciaSinResolver>(referencias ?? new ReferenciaSinResolver[0]);
+        }
+
+        public bool HayCobroEnCurso
+        {
+            get
+            {
+                foreach (ReferenciaSinResolver referencia in Referencias)
+                {
+                    if (referencia.PuedeEstarEnCurso)
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            }
+        }
+
+        /// <summary>Continuar no anula ni reconoce nada: solo vuelve a preguntar al servidor.</summary>
+        public bool SoloComprobar
+        {
+            get { return HayCobroEnCurso || RevisionIncompleta != null; }
+        }
+
+        /// <summary>
+        /// Quita los cobros que el operador ya reconoció y las referencias que este proceso descartó porque el servidor rechazó el
+        /// intento (p. ej. cambió el plan). Devuelve null si no queda nada de lo que avisar.
+        /// </summary>
+        public AvisoCobroPrevio Sin(ICollection<long> cobrosReconocidos, Func<string, bool> referenciaDescartada)
+        {
+            List<PagoRegistrado> cobros = new List<PagoRegistrado>();
+            foreach (PagoRegistrado cobro in Cobros)
+            {
+                if (!cobrosReconocidos.Contains(cobro.Id))
+                {
+                    cobros.Add(cobro);
+                }
+            }
+
+            List<ReferenciaSinResolver> referencias = new List<ReferenciaSinResolver>();
+            foreach (ReferenciaSinResolver referencia in Referencias)
+            {
+                if (!referenciaDescartada(referencia.ReferenciaOperacion))
+                {
+                    referencias.Add(referencia);
+                }
+            }
+
+            return cobros.Count + referencias.Count > 0 ? new AvisoCobroPrevio(cobros, referencias) : null;
+        }
+    }
+
+    /// <summary>
+    /// Con el socio ya bloqueado apareció un cobro reciente que el operador no había visto (#107): no se registró nada.
+    /// </summary>
+    public sealed class CobroPrevioSinReconocerException : InvalidOperationException
+    {
+        public AvisoCobroPrevio Aviso { get; }
+
+        public CobroPrevioSinReconocerException(AvisoCobroPrevio aviso)
+            : base("Otro cobro reciente de este socio se registró antes que este. No se hizo ningún cargo nuevo.")
+        {
+            Aviso = aviso;
+        }
+    }
+
+    /// <summary>
+    /// La referencia es de otro intento y se acaba de emitir: otro puesto puede estar cobrando con ella (#107). No se anuló nada.
+    /// </summary>
+    public sealed class ReferenciaRecienEmitidaException : InvalidOperationException
+    {
+        public ReferenciaRecienEmitidaException()
+            : base("Otro puesto puede estar cobrando a este socio ahora mismo. No se anuló nada: espera a que termine o pregunta.")
+        {
+        }
+    }
+
+    /// <summary>
     /// Máquina de estados pura y testeable en memoria para la interfaz de cobro (PagoButWindow).
     /// Distingue Selección, Resumen, En curso (controles bloqueados), Confirmado (muestra comprobante)
     /// y Resultado incierto (impide cobrar de nuevo; ofrece verificar por referencia).
@@ -870,19 +1017,22 @@ namespace Gym_System.Core
         public string MensajeEstado { get; private set; }
         public string AvisoPlanModificado { get; private set; }
 
+        /// <summary>Cobro o intento anterior pendiente de que el operador lo reconozca (#107). Mientras exista no se puede cobrar.</summary>
+        public AvisoCobroPrevio AvisoCobroPrevio { get; private set; }
+
         public bool ControlesEdicionHabilitados
         {
-            get { return EstadoActual == EstadoInterfazCobro.Seleccion; }
+            get { return EstadoActual == EstadoInterfazCobro.Seleccion && AvisoCobroPrevio == null; }
         }
 
         public bool PuedeConfirmarResumen
         {
-            get { return EstadoActual == EstadoInterfazCobro.Resumen && UltimoResumen != null && !string.IsNullOrWhiteSpace(MedioPagoSeleccionado); }
+            get { return EstadoActual == EstadoInterfazCobro.Resumen && AvisoCobroPrevio == null && UltimoResumen != null && !string.IsNullOrWhiteSpace(MedioPagoSeleccionado); }
         }
 
         public bool PuedeIniciarNuevoCobro
         {
-            get { return string.IsNullOrWhiteSpace(ReferenciaIncierta) && (EstadoActual == EstadoInterfazCobro.Seleccion || EstadoActual == EstadoInterfazCobro.Resumen); }
+            get { return AvisoCobroPrevio == null && string.IsNullOrWhiteSpace(ReferenciaIncierta) && (EstadoActual == EstadoInterfazCobro.Seleccion || EstadoActual == EstadoInterfazCobro.Resumen); }
         }
 
         public bool PuedeVerificarPendiente
@@ -892,12 +1042,49 @@ namespace Gym_System.Core
 
         public bool PuedeReintentarMismaReferencia
         {
-            get { return EstadoActual == EstadoInterfazCobro.ResultadoIncierto && VerificadoNoExisteEnServidor && !string.IsNullOrWhiteSpace(ReferenciaIncierta); }
+            get { return EstadoActual == EstadoInterfazCobro.ResultadoIncierto && AvisoCobroPrevio == null && VerificadoNoExisteEnServidor && !string.IsNullOrWhiteSpace(ReferenciaIncierta); }
         }
 
         public bool PuedeAnularPendiente
         {
             get { return EstadoActual == EstadoInterfazCobro.ResultadoIncierto && !string.IsNullOrWhiteSpace(ReferenciaIncierta); }
+        }
+
+        /// <summary>
+        /// Detiene el cobro hasta que el operador reconozca lo que ya consta en el servidor (#107). Desde un cobro en curso, aún sin
+        /// enviar, vuelve al paso del que venía: el resumen o el reintento ya verificado de una referencia pendiente.
+        /// </summary>
+        public void MostrarCobroPrevio(AvisoCobroPrevio aviso)
+        {
+            if (aviso == null)
+            {
+                throw new ArgumentNullException(nameof(aviso));
+            }
+
+            if (EstadoActual == EstadoInterfazCobro.Confirmado)
+            {
+                throw new InvalidOperationException("El cobro ya quedó confirmado.");
+            }
+
+            if (EstadoActual == EstadoInterfazCobro.EnCurso)
+            {
+                if (string.IsNullOrWhiteSpace(ReferenciaIncierta))
+                {
+                    MensajeEstado = "Revisa el resumen antes de confirmar el cobro.";
+                    EstadoActual = EstadoInterfazCobro.Resumen;
+                }
+                else
+                {
+                    RegistrarVerificacionNoEncontrado();
+                }
+            }
+
+            AvisoCobroPrevio = aviso;
+        }
+
+        public void AceptarCobroPrevio()
+        {
+            AvisoCobroPrevio = null;
         }
 
         /// <summary>
@@ -1091,6 +1278,12 @@ namespace Gym_System.Core
         public string MedioPago { get; }
         public InstantaneaPlanMostrado PlanMostrado { get; }
 
+        /// <summary>Periodos confirmados en el resumen. Sin resumen (asientos y llamadas anteriores a #60) es un solo periodo.</summary>
+        public int Periodos
+        {
+            get { return PlanMostrado != null ? PlanMostrado.Periodos : PeriodosCobro.PorDefecto; }
+        }
+
         public SolicitudCobro(
             long idMiembro,
             long idMembresia,
@@ -1114,7 +1307,7 @@ namespace Gym_System.Core
 
             if (monto.HasValue)
             {
-                CobroReferencia.ValidarMonto(monto.Value);
+                CobroReferencia.ValidarFormatoMonto(monto.Value);
             }
 
             string medioPagoNormalizado = null;
@@ -1123,10 +1316,10 @@ namespace Gym_System.Core
                 medioPagoNormalizado = MedioPagoCatalogo.NormalizarYValidar(medioPago);
             }
 
-            if (planMostrado != null && monto.HasValue && monto.Value != planMostrado.PrecioPlan)
+            if (planMostrado != null && monto.HasValue && monto.Value != planMostrado.Total)
             {
                 throw new ArgumentException(
-                    "El importe de la solicitud debe coincidir con el precio del plan mostrado en el resumen.",
+                    "El importe de la solicitud debe coincidir con el total mostrado en el resumen (precio del plan × periodos).",
                     nameof(monto));
             }
 
@@ -1158,7 +1351,7 @@ namespace Gym_System.Core
                 resumen.IdMembresia,
                 referenciaOperacion,
                 resumen.FechaPago,
-                resumen.PrecioPlan,
+                resumen.Monto,
                 medioNormalizado,
                 resumen.CrearInstantaneaPlan());
         }
@@ -1188,6 +1381,11 @@ namespace Gym_System.Core
         public DateTime? VigenciaInicioHistorico { get; set; }
         public DateTime? VigenciaFinHistorico { get; set; }
         public string FolioComprobante { get; set; }
+        /// <summary>Periodos cobrados en el pago (migración 014); 1 en los pagos anteriores.</summary>
+        public int Periodos { get; set; } = PeriodosCobro.PorDefecto;
+
+        /// <summary>Cuándo se cobró de verdad. Solo lo informa ConsultarCobrosPrevios; Fecha es la que eligió el operador.</summary>
+        public DateTime? RegistradoUtc { get; set; }
 
         public bool VinculacionDesconocida
         {
@@ -1346,8 +1544,8 @@ namespace Gym_System.Core
     /// <summary>
     /// Registro thread-safe a nivel de aplicación para referencias GUID de cobros pendientes.
     /// Sobrevive al cierre y reapertura de PagoButWindow (por ejemplo tras bloqueo por inactividad).
-    /// Riesgo residual documentado: vive en la memoria del proceso local; reiniciar la aplicación
-    /// limpia las referencias pendientes no confirmadas.
+    /// Vive en la memoria del proceso local: reiniciar la aplicación limpia las referencias pendientes no confirmadas. Lo que
+    /// quedó en el servidor lo encuentra después Miembro_Conexion.ConsultarCobrosPrevios (#107).
     /// </summary>
     public sealed class RegistroReferenciasCobroPendientes
     {
@@ -1358,6 +1556,10 @@ namespace Gym_System.Core
         private readonly Dictionary<ClaveOperacionCobro, string> _pendientes = new Dictionary<ClaveOperacionCobro, string>();
         private readonly Dictionary<ClaveOperacionCobro, string> _mediosPagoPendientes = new Dictionary<ClaveOperacionCobro, string>();
         private readonly Dictionary<ClaveOperacionCobro, InstantaneaPlanMostrado> _planesMostradosPendientes = new Dictionary<ClaveOperacionCobro, InstantaneaPlanMostrado>();
+        // Emitidas en el servidor pero descartadas aquí tras un rechazo sin cargo: nadie las reintentará, así que no son un cobro dudoso (#107).
+        private readonly HashSet<string> _descartadas = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        // Cobros que el operador ya había reconocido al confirmar cada pendiente: al reintentarla no se vuelve a preguntar por ellos (#107).
+        private readonly Dictionary<string, long[]> _cobrosReconocidos = new Dictionary<string, long[]>(StringComparer.OrdinalIgnoreCase);
 
         public static RegistroReferenciasCobroPendientes Aplicacion
         {
@@ -1569,6 +1771,25 @@ namespace Gym_System.Core
             }
         }
 
+        public void GuardarCobrosReconocidos(string referencia, ICollection<long> cobros)
+        {
+            long[] copia = new long[cobros.Count];
+            cobros.CopyTo(copia, 0);
+            lock (_sync)
+            {
+                _cobrosReconocidos[referencia] = copia;
+            }
+        }
+
+        public IReadOnlyList<long> ObtenerCobrosReconocidos(string referencia)
+        {
+            lock (_sync)
+            {
+                long[] cobros;
+                return _cobrosReconocidos.TryGetValue(referencia, out cobros) ? cobros : new long[0];
+            }
+        }
+
         public bool Confirmar(ClaveOperacionCobro clave)
         {
             if (clave == null)
@@ -1578,9 +1799,23 @@ namespace Gym_System.Core
 
             lock (_sync)
             {
+                string referencia;
+                if (_pendientes.TryGetValue(clave, out referencia))
+                {
+                    _cobrosReconocidos.Remove(referencia);
+                }
+
                 _mediosPagoPendientes.Remove(clave);
                 _planesMostradosPendientes.Remove(clave);
                 return _pendientes.Remove(clave);
+            }
+        }
+
+        public bool FueDescartada(string referencia)
+        {
+            lock (_sync)
+            {
+                return _descartadas.Contains(referencia);
             }
         }
 
@@ -1593,6 +1828,13 @@ namespace Gym_System.Core
 
             lock (_sync)
             {
+                string referencia;
+                if (_pendientes.TryGetValue(clave, out referencia))
+                {
+                    _descartadas.Add(referencia);
+                    _cobrosReconocidos.Remove(referencia);
+                }
+
                 _mediosPagoPendientes.Remove(clave);
                 _planesMostradosPendientes.Remove(clave);
                 return _pendientes.Remove(clave);
@@ -1604,6 +1846,8 @@ namespace Gym_System.Core
             lock (_sync)
             {
                 _pendientes.Clear();
+                _descartadas.Clear();
+                _cobrosReconocidos.Clear();
                 _mediosPagoPendientes.Clear();
                 _planesMostradosPendientes.Clear();
             }
@@ -1655,6 +1899,21 @@ namespace Gym_System.Core
         public bool TryObtenerPendientePorSocio(long idMiembro, out ClaveOperacionCobro clave, out string referencia)
         {
             return _registro.TryObtenerPendientePorSocio(idMiembro, out clave, out referencia);
+        }
+
+        public bool FueDescartada(string referencia)
+        {
+            return _registro.FueDescartada(referencia);
+        }
+
+        public void GuardarCobrosReconocidos(string referencia, ICollection<long> cobros)
+        {
+            _registro.GuardarCobrosReconocidos(referencia, cobros);
+        }
+
+        public IReadOnlyList<long> ObtenerCobrosReconocidos(string referencia)
+        {
+            return _registro.ObtenerCobrosReconocidos(referencia);
         }
 
         public void GuardarMedioPagoPendiente(long idMiembro, long idMembresia, DateTime fechaPago, decimal monto, string medioPago)
@@ -1799,9 +2058,26 @@ namespace Gym_System.Core
 
     public class Miembro_Conexion : IRepositorioMiembros
     {
+        private const string MigracionReferenciasConSesion = "010_referencias_cobro_con_sesion.sql";
+        private const string MigracionPeriodos = "014_periodos_por_pago.sql";
+
         private readonly string connectionString;
 
+        // Última referencia que ESTA instancia dejó emitida y confirmada. dbo.ReferenciasCobroEmitidas es append-only y la
+        // transacción del cobro revalida la sesión, así que repetir la emisión justo antes de cobrar no aporta nada (#75).
+        private volatile Tuple<long, string> _ultimaReferenciaEmitida;
+
+        // 1 si la referencia r se emitió hace tan poco que otro puesto puede estar cobrando con ella (hora del servidor).
+        private static readonly string CondicionRecienEmitida =
+            "CASE WHEN r.FechaEmisionUtc > DATEADD(MINUTE, -" + AvisoCobroPrevio.MinutosEsperaReferencia.ToString(CultureInfo.InvariantCulture) + ", SYSUTCDATETIME()) THEN 1 ELSE 0 END";
+
         public ResultadoRegistroPago UltimoResultadoPago { get; private set; }
+
+        /// <summary>
+        /// <see cref="SesionOperador.Generacion"/> de quien confirmó el cobro. Todas las operaciones de cobro de esta instancia la
+        /// exigen: si al ejecutarse ya hay otra sesión o ninguna, se rechazan sin escribir nada (#120). Con null usan la actual.
+        /// </summary>
+        public long? SesionEsperada { get; set; }
 
         public Miembro_Conexion()
         {
@@ -1895,6 +2171,11 @@ namespace Gym_System.Core
                                 }
                             }
 
+                            if (!string.IsNullOrEmpty(miembro.TemplateHuella) && miembro.VersionHuellasComparada.HasValue)
+                            {
+                                ExigirVersionHuellas(connection, transaccion, miembro.VersionHuellasComparada.Value);
+                            }
+
                             // Auditoría atómica sin plantilla biométrica ni datos innecesarios
                             EventoAuditoria evento = Auditoria.ConstruirEvento(
                                 CategoriaAuditoria.Socio,
@@ -1929,9 +2210,30 @@ namespace Gym_System.Core
                 {
                     throw;
                 }
+                catch (HuellasCambiaronException)
+                {
+                    throw;
+                }
                 catch (Exception ex)
                 {
                     throw new Exception("Error al insertar miembro: " + ex.Message, ex);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Tras escribir UNA huella en esta transacción, exige que nadie haya cambiado otra desde la versión contra la que se
+        /// comprobó que no estaba repetida. El trigger de dbo.Miembros (migración 011) ya bloqueó la fila de la versión, así que
+        /// dos huellas nuevas no pueden confirmarse a la vez sin que la segunda se compare contra la primera.
+        /// </summary>
+        internal static void ExigirVersionHuellas(SqlConnection connection, SqlTransaction transaccion, long versionComparada)
+        {
+            using (SqlCommand cmd = new SqlCommand("SELECT Version FROM dbo.VersionHuellas WHERE id = 1;", connection, transaccion))
+            {
+                object actual = cmd.ExecuteScalar();
+                if (actual == null || actual == DBNull.Value || Convert.ToInt64(actual) != versionComparada + 1)
+                {
+                    throw new HuellasCambiaronException();
                 }
             }
         }
@@ -2203,7 +2505,7 @@ namespace Gym_System.Core
         /// Socios cuyo vencimiento cae entre (hoy - diasPasados) y (hoy + diasFuturos), ambos inclusivos.
         /// Solo lectura y parametrizada; la usa el tablero de inicio ("Vencen esta semana").
         /// </summary>
-        public DataTable ObtenerSociosPorVencer(DateTime hoy, int diasPasados, int diasFuturos, bool renovarSesion = true)
+        public DataTable ObtenerSociosPorVencer(DateTime hoy, int diasPasados, int diasFuturos, bool renovarSesion = true, long? sesionEsperada = null)
         {
             // Los refrescos automáticos (renovarSesion = false) validan sesión y permiso sin contar como actividad del operador.
             if (renovarSesion)
@@ -2212,7 +2514,7 @@ namespace Gym_System.Core
             }
             else
             {
-                Autorizacion.ValidarSinRenovar(PermisoOperacion.VerSocios, "Consultar socios por vencer");
+                Autorizacion.ValidarSinRenovar(PermisoOperacion.VerSocios, "Consultar socios por vencer", sesionEsperada);
             }
 
             DataTable dt = new DataTable();
@@ -2322,6 +2624,10 @@ namespace Gym_System.Core
             }
         }
 
+        /// <summary>
+        /// Borra al socio. Devuelve false si ya no existe y lanza <see cref="SocioNoEliminableException"/>, sin borrar nada, si tiene un
+        /// cobro sin resolver o registros que quedarían sin titular: la misma regla que <see cref="LimpiezaSocios"/>.
+        /// </summary>
         public bool EliminarUsuario(long idUsuario)
         {
             OperadorAutenticado operador = Autorizacion.Exigir(
@@ -2335,6 +2641,13 @@ namespace Gym_System.Core
                 {
                     try
                     {
+                        // Espera a cualquier cobro en curso; con el socio bloqueado, ninguno puede empezar hasta terminar aquí.
+                        ImpedimentoLimpieza? impedimento = LimpiezaSocios.BloquearYObtenerImpedimento(connection, transaccion, idUsuario);
+                        if (impedimento.HasValue && impedimento.Value != ImpedimentoLimpieza.Ninguno)
+                        {
+                            throw new SocioNoEliminableException(impedimento.Value);
+                        }
+
                         string query = "DELETE FROM Miembros WHERE id = @id";
                         int rowsAffected;
                         using (SqlCommand cmd = new SqlCommand(query, connection, transaccion))
@@ -2361,15 +2674,17 @@ namespace Gym_System.Core
 
                         Auditoria.RegistrarEnTransaccion(connection, transaccion, evento);
                         transaccion.Commit();
-
-                        NotificadorCambioMiembro.Notificar();
-                        return true;
                     }
-                    catch
+                    catch (Exception ex)
                     {
                         try { transaccion.Rollback(); } catch { }
+                        if (LimpiezaSocios.EsInterbloqueo(ex)) throw LimpiezaSocios.ErrorOtraOperacion(ex);
                         throw;
                     }
+
+                    // Fuera del try: el socio ya está borrado y un fallo al avisar no puede presentarse como «No se borró a nadie».
+                    NotificadorCambioMiembro.Notificar();
+                    return true;
                 }
             }
         }
@@ -2379,11 +2694,12 @@ namespace Gym_System.Core
         /// calculando la nueva vigencia con la misma lógica del servidor (VigenciaCalculador).
         /// Operación de solo lectura (no modifica tablas ni genera pagos).
         /// </summary>
-        public ResumenCobro PrepararResumenCobro(long idMiembro, long idMembresia, DateTime fechaPago)
+        public ResumenCobro PrepararResumenCobro(long idMiembro, long idMembresia, DateTime fechaPago, int periodos = PeriodosCobro.PorDefecto)
         {
             Autorizacion.Exigir(
                 PermisoOperacion.CobrarPlan,
-                "Preparar resumen de cobro");
+                "Preparar resumen de cobro",
+                SesionEsperada);
 
             if (idMiembro <= 0)
             {
@@ -2395,9 +2711,12 @@ namespace Gym_System.Core
                 throw new ArgumentOutOfRangeException(nameof(idMembresia), "El plan de membresía debe ser un identificador válido mayor a cero.");
             }
 
+            PeriodosCobro.Validar(periodos);
+
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
                 conn.Open();
+                ExigirEsquemaPeriodos(conn, null, periodos);
 
                 DateTime? fechaInicioActual = null;
                 DateTime? fechaFinActual = null;
@@ -2464,12 +2783,13 @@ namespace Gym_System.Core
                 }
 
                 string unidadNormalizada = string.IsNullOrWhiteSpace(unidadDuracion) ? "Meses" : unidadDuracion.Trim();
-                var (nuevaInicio, nuevaFin) = VigenciaCalculador.CalcularVigencia(
+                var (nuevaInicio, nuevaFin) = VigenciaCalculador.CalcularVigenciaPeriodos(
                     fechaInicioActual,
                     fechaFinActual,
                     fechaPago,
                     duracion,
-                    unidadNormalizada);
+                    unidadNormalizada,
+                    periodos);
 
                 return new ResumenCobro(
                     idMiembro,
@@ -2483,7 +2803,8 @@ namespace Gym_System.Core
                     fechaInicioActual,
                     fechaFinActual,
                     nuevaInicio,
-                    nuevaFin);
+                    nuevaFin,
+                    periodos);
             }
         }
 
@@ -2496,6 +2817,10 @@ namespace Gym_System.Core
         /// Si se suministra planMostrado y el plan cambió en el servidor, revierte y lanza PlanModificadoDuranteCobroException.
         /// Ante reintento con la misma referencia de operación (o violación del índice UNIQUE SQL),
         /// devuelve el pago existente sin duplicar el cobro ni volver a extender la vigencia.
+        /// Los periodos que se cobran juntos van en planMostrado; monto es el total (precio × periodos). Un solo pago cubre todos (#60).
+        /// Un cobro reciente del socio cuyo id no esté en cobrosReconocidos (los que el operador ya vio) revierte y lanza
+        /// CobroPrevioSinReconocerException: cierra el hueco entre la comprobación de la ventana y el registro (#107). La comprobación no
+        /// se puede desactivar: omitir el argumento equivale a no haber reconocido ninguno.
         /// </summary>
         public bool RegistrarPago(
             long idMiembro,
@@ -2504,12 +2829,14 @@ namespace Gym_System.Core
             decimal? monto = null,
             string referenciaOperacion = null,
             string medioPago = null,
-            InstantaneaPlanMostrado planMostrado = null)
+            InstantaneaPlanMostrado planMostrado = null,
+            ICollection<long> cobrosReconocidos = null)
         {
             OperadorAutenticado operador = Autorizacion.Exigir(
                 PermisoOperacion.CobrarPlan,
-                "Cobrar plan de membresía");
-            long generacionSesion = SesionOperador.ObtenerGeneracionSiCoincide(operador);
+                "Cobrar plan de membresía",
+                SesionEsperada);
+            long generacionSesion = SesionEsperada ?? SesionOperador.ObtenerGeneracionSiCoincide(operador);
             if (generacionSesion <= 0)
             {
                 Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, PermisoOperacion.CobrarPlan);
@@ -2528,20 +2855,22 @@ namespace Gym_System.Core
                 medioPago,
                 planMostrado);
 
-            ResultadoRegistroPago resultado = RegistrarPagoIdempotenteInterno(solicitud, operador, generacionSesion);
+            ResultadoRegistroPago resultado = RegistrarPagoIdempotenteInterno(solicitud, operador, generacionSesion, cobrosReconocidos ?? new long[0]);
             UltimoResultadoPago = resultado;
             return resultado.Exitoso;
         }
 
         /// <summary>
-        /// Ejecuta el cobro idempotente completo devolviendo el detalle del pago nuevo o recuperado.
+        /// Ejecuta el cobro idempotente completo devolviendo el detalle del pago nuevo o recuperado. Solo para pruebas: no comprueba los
+        /// cobros recientes del socio (#107). La aplicación cobra con <see cref="RegistrarPago"/>.
         /// </summary>
-        public ResultadoRegistroPago RegistrarPagoIdempotente(SolicitudCobro solicitud)
+        internal ResultadoRegistroPago RegistrarPagoIdempotente(SolicitudCobro solicitud)
         {
             OperadorAutenticado operador = Autorizacion.Exigir(
                 PermisoOperacion.CobrarPlan,
-                "Cobrar plan de membresía");
-            long generacionSesion = SesionOperador.ObtenerGeneracionSiCoincide(operador);
+                "Cobrar plan de membresía",
+                SesionEsperada);
+            long generacionSesion = SesionEsperada ?? SesionOperador.ObtenerGeneracionSiCoincide(operador);
             if (generacionSesion <= 0)
             {
                 Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, PermisoOperacion.CobrarPlan);
@@ -2552,17 +2881,21 @@ namespace Gym_System.Core
                 throw new ArgumentNullException(nameof(solicitud));
             }
 
-            ResultadoRegistroPago resultado = RegistrarPagoIdempotenteInterno(solicitud, operador, generacionSesion);
+            ResultadoRegistroPago resultado = RegistrarPagoIdempotenteInterno(solicitud, operador, generacionSesion, null);
             UltimoResultadoPago = resultado;
             return resultado;
         }
 
-        private ResultadoRegistroPago RegistrarPagoIdempotenteInterno(SolicitudCobro solicitud, OperadorAutenticado operador, long generacionSesion)
+        private ResultadoRegistroPago RegistrarPagoIdempotenteInterno(SolicitudCobro solicitud, OperadorAutenticado operador, long generacionSesion, ICollection<long> cobrosReconocidos)
         {
             // Vincular la referencia al socio fuera de la transacción de pago (migración 007) para
             // que sobreviva a cualquier reversión/timeout e impida anulaciones cruzadas por otro socio.
             // La emisión valida la sesión en su propia transacción antes de insertar (#47).
-            AsegurarReferenciaEmitidaInterno(solicitud.IdMiembro, solicitud.ReferenciaOperacion, operador, generacionSesion, exigirSocioExistente: false);
+            // Si la ventana ya la emitió con esta misma instancia, no se repite la transacción (#75).
+            if (!YaEmitidaPorEstaInstancia(solicitud.IdMiembro, solicitud.ReferenciaOperacion))
+            {
+                AsegurarReferenciaEmitidaInterno(solicitud.IdMiembro, solicitud.ReferenciaOperacion, operador, generacionSesion, exigirSocioExistente: false);
+            }
 
             bool violacionUnicidad = false;
             SqlException excepcionUnicidad = null;
@@ -2638,6 +2971,24 @@ namespace Gym_System.Core
                             transaccion.Rollback();
                             return ResultadoRegistroPago.CrearRechazado("No se encontró el socio indicado.");
                         }
+
+                        // Con el socio bloqueado ya no puede entrar otro cobro suyo: es la comprobación definitiva. Va después del
+                        // reintento idempotente, que devuelve su pago sin pasar por aquí.
+                        if (cobrosReconocidos != null)
+                        {
+                            bool tieneEmisiones = TieneTablaReferenciasEmitidas(conn, transaccion);
+                            DateTime desde = LeerInicioVentanaCobros(conn, transaccion, solicitud.IdMiembro, solicitud.ReferenciaOperacion, tieneEmisiones);
+                            AvisoCobroPrevio sinReconocer = new AvisoCobroPrevio(
+                                LeerCobrosRecientes(conn, transaccion, solicitud.IdMiembro, solicitud.ReferenciaOperacion, desde, tieneEmisiones, tieneEsquema005),
+                                null).Sin(cobrosReconocidos, referencia => false);
+                            if (sinReconocer != null)
+                            {
+                                transaccion.Rollback();
+                                throw new CobroPrevioSinReconocerException(sinReconocer);
+                            }
+                        }
+
+                        ExigirEsquemaPeriodos(conn, transaccion, solicitud.Periodos);
 
                         string medioPagoFinal = null;
                         if (tieneEsquema005)
@@ -2722,18 +3073,20 @@ namespace Gym_System.Core
                         string nombreSocioHistorico = string.IsNullOrWhiteSpace(nombreSocio) ? "Socio #" + solicitud.IdMiembro : nombreSocio.Trim();
                         string nombrePlanHistorico = string.IsNullOrWhiteSpace(nombreMembresia) ? "Plan #" + solicitud.IdMembresia : nombreMembresia.Trim();
                         string unidadDuracionHistorico = string.IsNullOrWhiteSpace(unidadDuracion) ? "Meses" : unidadDuracion.Trim();
-                        decimal montoFinal = solicitud.Monto ?? precioMembresia;
+                        int periodos = solicitud.Periodos;
+                        // Con resumen, el importe de la solicitud ya es precio mostrado × periodos y 4b exige que ese precio siga vigente.
+                        decimal montoFinal = solicitud.Monto ?? precioMembresia * periodos;
                         CobroReferencia.ValidarMonto(montoFinal);
                         CobroReferencia.ValidarMonto(precioMembresia);
 
-                        // 4. Calcular vigencia atómicamente dentro de la transacción
-                        var (nuevaFechaInicio, nuevaFechaFin) = VigenciaCalculador.CalcularVigencia(
+                        // 4. Calcular vigencia atómicamente dentro de la transacción (un encadenamiento por periodo)
+                        var (nuevaFechaInicio, nuevaFechaFin) = VigenciaCalculador.CalcularVigenciaPeriodos(
                             fechaInicioActual,
                             fechaFinActual,
                             fechaOperacion,
                             duracion,
-                            unidadDuracionHistorico
-                        );
+                            unidadDuracionHistorico,
+                            periodos);
 
                         // 4b. Si se mostró un resumen previo, comprobar que el plan y la vigencia no hayan cambiado
                         //     en el servidor antes de persistir el cobro. Si cambiaron, revertir y exigir reconfirmación.
@@ -2762,7 +3115,8 @@ namespace Gym_System.Core
                                     fechaInicioActual,
                                     fechaFinActual,
                                     nuevaFechaInicio,
-                                    nuevaFechaFin);
+                                    nuevaFechaFin,
+                                    periodos);
 
                                 transaccion.Rollback();
                                 throw new PlanModificadoDuranteCobroException(
@@ -2784,6 +3138,10 @@ namespace Gym_System.Core
 
                         bool tieneAplicaVigencia = TieneColumnaAplicaVigencia(conn, transaccion);
 
+                        // Un solo periodo usa el mismo INSERT de siempre (valor por defecto 1), también en una base sin la 014.
+                        string columnaPeriodos = periodos > 1 ? ", Periodos" : string.Empty;
+                        string valorPeriodos = periodos > 1 ? ", @Periodos" : string.Empty;
+
                         if (tieneEsquema005)
                         {
                             string insertPago005 = tieneAplicaVigencia
@@ -2792,25 +3150,25 @@ namespace Gym_System.Core
                                     (IdMembresia, IdMiembro, Fecha, Monto, ReferenciaOperacion, NombreSocioHistorico,
                                      NombrePlanHistorico, PrecioPlanHistorico, DuracionPlanHistorico, UnidadDuracionHistorico,
                                      MedioPago, OperadorId, OperadorUsuario, OperadorNombreHistorico,
-                                     VigenciaInicioHistorico, VigenciaFinHistorico, AplicaVigencia)
+                                     VigenciaInicioHistorico, VigenciaFinHistorico, AplicaVigencia" + columnaPeriodos + @")
                                 OUTPUT INSERTED.id, INSERTED.FolioComprobante
                                 VALUES
                                     (@IdMembresia, @IdMiembro, @Fecha, @Monto, @ReferenciaOperacion, @NombreSocioHistorico,
                                      @NombrePlanHistorico, @PrecioPlanHistorico, @DuracionPlanHistorico, @UnidadDuracionHistorico,
                                      @MedioPago, @OperadorId, @OperadorUsuario, @OperadorNombreHistorico,
-                                     @VigenciaInicioHistorico, @VigenciaFinHistorico, 1)"
+                                     @VigenciaInicioHistorico, @VigenciaFinHistorico, 1" + valorPeriodos + ")"
                                 : @"
                                 INSERT INTO dbo.Pagos
                                     (IdMembresia, IdMiembro, Fecha, Monto, ReferenciaOperacion, NombreSocioHistorico,
                                      NombrePlanHistorico, PrecioPlanHistorico, DuracionPlanHistorico, UnidadDuracionHistorico,
                                      MedioPago, OperadorId, OperadorUsuario, OperadorNombreHistorico,
-                                     VigenciaInicioHistorico, VigenciaFinHistorico)
+                                     VigenciaInicioHistorico, VigenciaFinHistorico" + columnaPeriodos + @")
                                 OUTPUT INSERTED.id, INSERTED.FolioComprobante
                                 VALUES
                                     (@IdMembresia, @IdMiembro, @Fecha, @Monto, @ReferenciaOperacion, @NombreSocioHistorico,
                                      @NombrePlanHistorico, @PrecioPlanHistorico, @DuracionPlanHistorico, @UnidadDuracionHistorico,
                                      @MedioPago, @OperadorId, @OperadorUsuario, @OperadorNombreHistorico,
-                                     @VigenciaInicioHistorico, @VigenciaFinHistorico)";
+                                     @VigenciaInicioHistorico, @VigenciaFinHistorico" + valorPeriodos + ")";
 
                             using (SqlCommand cmdPago = new SqlCommand(insertPago005, conn, transaccion))
                             {
@@ -2840,6 +3198,10 @@ namespace Gym_System.Core
                                 cmdPago.Parameters.Add("@OperadorNombreHistorico", SqlDbType.NVarChar, 120).Value = !string.IsNullOrWhiteSpace(operadorNombreFinal) ? (object)operadorNombreFinal : DBNull.Value;
                                 cmdPago.Parameters.Add("@VigenciaInicioHistorico", SqlDbType.DateTime).Value = nuevaFechaInicio;
                                 cmdPago.Parameters.Add("@VigenciaFinHistorico", SqlDbType.DateTime).Value = nuevaFechaFin;
+                                if (periodos > 1)
+                                {
+                                    cmdPago.Parameters.Add("@Periodos", SqlDbType.Int).Value = periodos;
+                                }
 
                                 using (SqlDataReader reader = cmdPago.ExecuteReader())
                                 {
@@ -2936,6 +3298,10 @@ namespace Gym_System.Core
                         string sufijoComprobante = tieneEsquema005
                             ? string.Format(CultureInfo.InvariantCulture, "; MedioPago={0}; Folio={1}", medioPagoFinal, folioComprobante)
                             : string.Empty;
+                        if (periodos > 1)
+                        {
+                            sufijoComprobante += string.Format(CultureInfo.InvariantCulture, "; Periodos={0}; PrecioPorPeriodo={1:0.00}", periodos, precioMembresia);
+                        }
 
                         string detalleCobro = string.Format(
                             CultureInfo.InvariantCulture,
@@ -2956,6 +3322,7 @@ namespace Gym_System.Core
                             motivo: null,
                             detalle: detalleCobro,
                             resultado: ResultadoAuditoria.Exitoso,
+                            fechaUtc: LeerHoraServidorUtc(conn, transaccion),
                             operadorExplicito: operador);
 
                         Auditoria.RegistrarEnTransaccion(conn, transaccion, evento);
@@ -2986,7 +3353,8 @@ namespace Gym_System.Core
                             OperadorNombreHistorico = tieneEsquema005 ? operadorNombreFinal : null,
                             VigenciaInicioHistorico = tieneEsquema005 ? (DateTime?)nuevaFechaInicio : null,
                             VigenciaFinHistorico = tieneEsquema005 ? (DateTime?)nuevaFechaFin : null,
-                            FolioComprobante = folioComprobante
+                            FolioComprobante = folioComprobante,
+                            Periodos = periodos
                         };
 
                         NotificadorCambioMiembro.Notificar();
@@ -3091,8 +3459,9 @@ namespace Gym_System.Core
         {
             OperadorAutenticado operador = Autorizacion.Exigir(
                 PermisoOperacion.CobrarPlan,
-                "Registrar referencia pendiente de cobro");
-            long generacionSesion = SesionOperador.ObtenerGeneracionSiCoincide(operador);
+                "Registrar referencia pendiente de cobro",
+                SesionEsperada);
+            long generacionSesion = SesionEsperada ?? SesionOperador.ObtenerGeneracionSiCoincide(operador);
             if (generacionSesion <= 0)
             {
                 Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, PermisoOperacion.CobrarPlan);
@@ -3114,9 +3483,10 @@ namespace Gym_System.Core
         }
 
         /// <summary>
-        /// Emite la referencia en una transacción propia (independiente de la del cobro) que revalida la sesión en el servidor
-        /// antes de insertar y confirma con la misma comprobación final que los cobros: una sesión revocada o cerrada no deja
-        /// filas en dbo.ReferenciasCobroEmitidas (#47). Si la referencia ya estaba emitida para el socio, no escribe nada.
+        /// Emite la referencia en una transacción propia (independiente de la del cobro). El procedimiento valida el token de la
+        /// sesión antes de insertar y obtiene de él el operador (#69), y se confirma con la misma comprobación final que los
+        /// cobros: una sesión revocada o cerrada no deja filas en dbo.ReferenciasCobroEmitidas (#47). Si la referencia ya
+        /// estaba emitida para el socio, no escribe nada.
         /// </summary>
         private void AsegurarReferenciaEmitidaInterno(
             long idMiembro,
@@ -3133,10 +3503,12 @@ namespace Gym_System.Core
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
                 conn.Open();
-                if (!TieneEsquemaTitularidadReferencias(conn, null))
+                if (!TieneTablaReferenciasEmitidas(conn, null))
                 {
                     return;
                 }
+
+                ExigirProcedimientosReferenciaConSesion(conn, null, "no se registró la referencia ni ningún cobro");
 
                 if (operador == null || operador.Id <= 0 || string.IsNullOrWhiteSpace(operador.Usuario))
                 {
@@ -3152,26 +3524,18 @@ namespace Gym_System.Core
                     try
                     {
                         Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, PermisoOperacion.CobrarPlan, revertirSeguro);
-                        Autorizacion.VerificarSesionServidorEnTransaccion(
-                            conn,
-                            transaccion,
-                            operador,
-                            PermisoOperacion.CobrarPlan,
-                            generacionSesion,
-                            renovarEnServidor: true,
-                            alRevertirAntesDeCerrar: revertirSeguro);
 
+                        string estado = null;
                         using (SqlCommand cmdProc = new SqlCommand("dbo.usp_ReferenciaCobro_Emitir", conn, transaccion))
                         {
                             cmdProc.CommandType = CommandType.StoredProcedure;
                             cmdProc.Parameters.Add("@ReferenciaOperacion", SqlDbType.NVarChar, 64).Value = referencia;
                             cmdProc.Parameters.Add("@IdMiembro", SqlDbType.BigInt).Value = idMiembro;
-                            cmdProc.Parameters.Add("@OperadorId", SqlDbType.BigInt).Value = operador.Id;
-                            cmdProc.Parameters.Add("@OperadorUsuario", SqlDbType.NVarChar, 50).Value = operador.Usuario;
                             cmdProc.Parameters.Add("@ExigirSocioExistente", SqlDbType.Bit).Value = exigirSocioExistente;
                             SqlParameter pEstado = cmdProc.Parameters.Add("@Estado", SqlDbType.NVarChar, 30);
                             pEstado.Direction = ParameterDirection.Output;
-                            cmdProc.ExecuteNonQuery();
+                            Autorizacion.EjecutarConTokenSesion(cmdProc, operador, PermisoOperacion.CobrarPlan, generacionSesion, revertirSeguro);
+                            estado = pEstado.Value as string;
                         }
 
                         Autorizacion.ConfirmarConSesionContinuaVigente(
@@ -3180,6 +3544,11 @@ namespace Gym_System.Core
                             PermisoOperacion.CobrarPlan,
                             () => transaccion.Commit(),
                             revertirSeguro);
+
+                        if (string.Equals(estado, "EMITIDA", StringComparison.Ordinal) || string.Equals(estado, "YA_EMITIDA", StringComparison.Ordinal))
+                        {
+                            _ultimaReferenciaEmitida = Tuple.Create(idMiembro, referencia);
+                        }
                     }
                     catch (SqlException ex) when (ex.Number == 50075 || ex.Number == 50076)
                     {
@@ -3216,18 +3585,46 @@ namespace Gym_System.Core
             }
         }
 
-        private static bool TieneEsquemaTitularidadReferencias(SqlConnection conn, SqlTransaction transaccion)
+        private bool YaEmitidaPorEstaInstancia(long idMiembro, string referencia)
+        {
+            Tuple<long, string> emitida = _ultimaReferenciaEmitida;
+            return emitida != null && emitida.Item1 == idMiembro && string.Equals(emitida.Item2, referencia, StringComparison.Ordinal);
+        }
+
+        private static bool TieneTablaReferenciasEmitidas(SqlConnection conn, SqlTransaction transaccion)
         {
             using (SqlCommand cmd = new SqlCommand(
-                "SELECT CASE WHEN OBJECT_ID(N'dbo.ReferenciasCobroEmitidas', N'U') IS NOT NULL " +
-                "AND OBJECT_ID(N'dbo.usp_ReferenciaCobro_Emitir', N'P') IS NOT NULL " +
-                "AND OBJECT_ID(N'dbo.usp_ReferenciaCobro_Anular', N'P') IS NOT NULL " +
-                "THEN 1 ELSE 0 END;",
+                "SELECT CASE WHEN OBJECT_ID(N'dbo.ReferenciasCobroEmitidas', N'U') IS NOT NULL THEN 1 ELSE 0 END;",
                 conn,
                 transaccion))
             {
                 return Convert.ToInt32(cmd.ExecuteScalar(), CultureInfo.InvariantCulture) == 1;
             }
+        }
+
+        /// <summary>
+        /// Con la titularidad (007) en la base, los procedimientos deben ser los de la migración 010, que exigen el token de la
+        /// sesión. Si faltan, son los anteriores o el rol no puede ejecutarlos, se falla cerrado: nunca se cobra sin vincular la
+        /// referencia ni se llama a una versión que confíe en el operador declarado (#69).
+        /// </summary>
+        private static void ExigirProcedimientosReferenciaConSesion(SqlConnection conn, SqlTransaction transaccion, string consecuencia)
+        {
+            using (SqlCommand cmd = new SqlCommand(
+                "SELECT COUNT(*) FROM sys.parameters WHERE name = N'@TokenSesion' AND object_id IN (" +
+                "OBJECT_ID(N'dbo.usp_ReferenciaCobro_Emitir', N'P'), OBJECT_ID(N'dbo.usp_ReferenciaCobro_Anular', N'P'));",
+                conn,
+                transaccion))
+            {
+                if (Convert.ToInt32(cmd.ExecuteScalar(), CultureInfo.InvariantCulture) == 2)
+                {
+                    return;
+                }
+            }
+
+            throw new EsquemaIncompletoException(
+                MigracionReferenciasConSesion,
+                "Esquema incompleto: los procedimientos de emisión y anulación de referencias de cobro no exigen la sesión del operador. " +
+                "Aplica database/migrations/" + MigracionReferenciasConSesion + "; " + consecuencia + ".");
         }
 
         private static long? LeerSocioReferenciaEmitida(
@@ -3258,13 +3655,16 @@ namespace Gym_System.Core
         /// al socio inserta la fila en dbo.ReferenciasCobroAnuladas y la auditoría COBRO_ANULAR_REFERENCIA.
         /// Si el pago ya existe, no anula y devuelve el pago para mostrar su comprobante.
         /// Como los cobros, solo confirma si la misma sesión sigue abierta y vigente al hacer COMMIT (#47).
+        /// Con deOtroIntento (la referencia no es la pendiente de este programa) no anula una recién emitida y lanza
+        /// ReferenciaRecienEmitidaException: otro puesto puede estar cobrando con ella (#107).
         /// </summary>
-        public ResultadoAnulacionReferencia AnularReferenciaPendiente(long idMiembro, string referenciaOperacion, string motivo)
+        public ResultadoAnulacionReferencia AnularReferenciaPendiente(long idMiembro, string referenciaOperacion, string motivo, bool deOtroIntento = false)
         {
             OperadorAutenticado operador = Autorizacion.Exigir(
                 PermisoOperacion.CobrarPlan,
-                "Anular cobro pendiente");
-            long generacionSesion = SesionOperador.ObtenerGeneracionSiCoincide(operador);
+                "Anular cobro pendiente",
+                SesionEsperada);
+            long generacionSesion = SesionEsperada ?? SesionOperador.ObtenerGeneracionSiCoincide(operador);
             if (generacionSesion <= 0)
             {
                 Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, PermisoOperacion.CobrarPlan);
@@ -3350,20 +3750,38 @@ namespace Gym_System.Core
                             return ResultadoAnulacionReferencia.Crear(EstadoAnulacionReferencia.YaRegistrado, referencia, null, pago);
                         }
 
-                        // 3. Sin el esquema completo de titularidad (migración 007: tabla y procedimientos) no hay forma
+                        // 3. Sin el esquema completo de titularidad (tabla de la 007 y procedimientos de la 010) no hay forma
                         //    de comprobar en el servidor que la referencia pertenece a este socio: fallar cerrado en lugar
-                        //    de permitir anulaciones cruzadas en una actualización parcial (005 aplicada sin 007).
-                        if (!TieneEsquemaTitularidadReferencias(conn, transaccion))
+                        //    de permitir anulaciones cruzadas en una actualización parcial (005 aplicada sin 007 o sin 010).
+                        if (!TieneTablaReferenciasEmitidas(conn, transaccion))
                         {
                             transaccion.Rollback();
                             throw new EsquemaIncompletoException(
                                 "007_anulacion_titularidad.sql",
-                                "Esquema incompleto: la base de datos no tiene completa la migración 007 (dbo.ReferenciasCobroEmitidas y procedimientos de emisión/anulación). " +
-                                "Aplica database/migrations/007_anulacion_titularidad.sql antes de anular cobros pendientes; no se anuló nada.");
+                                "Esquema incompleto: la base de datos no tiene la migración 007 (dbo.ReferenciasCobroEmitidas). " +
+                                "Aplica database/migrations/007_anulacion_titularidad.sql y las posteriores antes de anular cobros pendientes; no se anuló nada.");
+                        }
+
+                        ExigirProcedimientosReferenciaConSesion(conn, transaccion, "no se anuló nada");
+
+                        if (deOtroIntento)
+                        {
+                            using (SqlCommand cmdReciente = new SqlCommand(
+                                "SELECT " + CondicionRecienEmitida + " FROM dbo.ReferenciasCobroEmitidas AS r WHERE r.ReferenciaOperacion = @Ref;",
+                                conn,
+                                transaccion))
+                            {
+                                cmdReciente.Parameters.Add("@Ref", SqlDbType.NVarChar, 64).Value = referencia;
+                                if (Convert.ToInt32(cmdReciente.ExecuteScalar(), CultureInfo.InvariantCulture) == 1)
+                                {
+                                    throw new ReferenciaRecienEmitidaException();
+                                }
+                            }
                         }
 
                         // 4. Registrar la anulación y su auditoría COBRO_ANULAR_REFERENCIA en servidor mediante el
-                        //    procedimiento validado (WITH EXECUTE AS OWNER), que también refuerza titularidad y bloqueos.
+                        //    procedimiento validado (WITH EXECUTE AS OWNER), que obtiene el operador del token de la sesión y
+                        //    también refuerza titularidad y bloqueos.
                         long? idAnulacion = null;
                         string estadoProc = null;
                         try
@@ -3374,14 +3792,12 @@ namespace Gym_System.Core
                                 cmdProc.Parameters.Add("@ReferenciaOperacion", SqlDbType.NVarChar, 64).Value = referencia;
                                 cmdProc.Parameters.Add("@IdMiembro", SqlDbType.BigInt).Value = idMiembro;
                                 cmdProc.Parameters.Add("@Motivo", SqlDbType.NVarChar, 250).Value = motivoLimpio;
-                                cmdProc.Parameters.Add("@OperadorId", SqlDbType.BigInt).Value = operador.Id;
-                                cmdProc.Parameters.Add("@OperadorUsuario", SqlDbType.NVarChar, 50).Value = operador.Usuario;
                                 SqlParameter pIdAnul = cmdProc.Parameters.Add("@IdAnulacion", SqlDbType.BigInt);
                                 pIdAnul.Direction = ParameterDirection.Output;
                                 SqlParameter pEstado = cmdProc.Parameters.Add("@Estado", SqlDbType.NVarChar, 30);
                                 pEstado.Direction = ParameterDirection.Output;
 
-                                cmdProc.ExecuteNonQuery();
+                                Autorizacion.EjecutarConTokenSesion(cmdProc, operador, PermisoOperacion.CobrarPlan, generacionSesion, revertirSeguro);
 
                                 if (pIdAnul.Value != null && pIdAnul.Value != DBNull.Value)
                                 {
@@ -3488,6 +3904,32 @@ namespace Gym_System.Core
             }
         }
 
+        private static bool TieneColumnaPeriodos(SqlConnection conn, SqlTransaction transaccion)
+        {
+            using (SqlCommand cmd = new SqlCommand("SELECT CASE WHEN COL_LENGTH(N'dbo.Pagos', N'Periodos') IS NOT NULL THEN 1 ELSE 0 END;", conn, transaccion))
+            {
+                return Convert.ToInt32(cmd.ExecuteScalar(), CultureInfo.InvariantCulture) == 1;
+            }
+        }
+
+        /// <summary>Columna de lectura de los periodos: antes de la migración 014 todo pago es de un periodo.</summary>
+        private static string ColumnaPeriodos(SqlConnection conn, SqlTransaction transaccion)
+        {
+            return TieneColumnaPeriodos(conn, transaccion) ? "p.Periodos" : "1 AS Periodos";
+        }
+
+        /// <summary>Sin la migración 014 se sigue cobrando un periodo; varios fallan cerrados, sin escribir nada.</summary>
+        private static void ExigirEsquemaPeriodos(SqlConnection conn, SqlTransaction transaccion, int periodos)
+        {
+            if (periodos > 1 && !TieneColumnaPeriodos(conn, transaccion))
+            {
+                throw new EsquemaIncompletoException(
+                    MigracionPeriodos,
+                    "Para cobrar varios periodos juntos falta aplicar database/migrations/" + MigracionPeriodos +
+                    " en la base de datos. No se registró ningún cobro; mientras tanto puedes cobrar un solo periodo.");
+            }
+        }
+
         private static bool TieneColumnaAplicaVigencia(SqlConnection conn, SqlTransaction transaccion)
         {
             const string sql = "SELECT CASE WHEN COL_LENGTH(N'dbo.Pagos', N'AplicaVigencia') IS NOT NULL THEN 1 ELSE 0 END;";
@@ -3507,7 +3949,8 @@ namespace Gym_System.Core
         {
             Autorizacion.Exigir(
                 PermisoOperacion.CobrarPlan,
-                "Consultar cobro por referencia de operación");
+                "Consultar cobro por referencia de operación",
+                SesionEsperada);
 
             string referenciaNormalizada = CobroReferencia.Normalizar(referenciaOperacion);
 
@@ -3532,7 +3975,8 @@ namespace Gym_System.Core
         {
             Autorizacion.Exigir(
                 PermisoOperacion.CobrarPlan,
-                "Verificar cobro pendiente con lectura confirmada");
+                "Verificar cobro pendiente con lectura confirmada",
+                SesionEsperada);
 
             if (idMiembro <= 0)
             {
@@ -3582,6 +4026,163 @@ namespace Gym_System.Core
         }
 
         /// <summary>
+        /// Cobros recién registrados del socio y referencias emitidas sin pago ni anulación, desde cualquier puesto o proceso (#107).
+        /// Es de solo lectura y no usa la memoria del programa, así que también encuentra lo que quedó de antes de un cierre inesperado.
+        /// Con <paramref name="referenciaPropia"/> (reintento de una pendiente) la excluye y cuenta las horas desde su emisión.
+        /// </summary>
+        public AvisoCobroPrevio ConsultarCobrosPrevios(long idMiembro, string referenciaPropia = null)
+        {
+            Autorizacion.Exigir(
+                PermisoOperacion.CobrarPlan,
+                "Comprobar cobros recientes del socio",
+                SesionEsperada);
+
+            if (idMiembro <= 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(idMiembro), "El identificador del socio debe ser mayor a cero.");
+            }
+
+            string propia = referenciaPropia == null ? string.Empty : CobroReferencia.Normalizar(referenciaPropia);
+
+            using (SqlConnection conn = new SqlConnection(connectionString))
+            {
+                conn.Open();
+                bool tieneEsquema005 = TieneEsquemaComprobantes(conn, null);
+                bool tieneEmisiones = TieneTablaReferenciasEmitidas(conn, null);
+
+                // Espera a un cobro del socio que aún no confirma (mismo UPDLOCK que el cobro, también bajo RCSI) y lo suelta enseguida.
+                using (SqlCommand cmdEspera = new SqlCommand("SELECT id FROM dbo.Miembros WITH (UPDLOCK, ROWLOCK) WHERE id = @IdMiembro;", conn))
+                {
+                    cmdEspera.Parameters.Add("@IdMiembro", SqlDbType.BigInt).Value = idMiembro;
+                    cmdEspera.ExecuteScalar();
+                }
+
+                DateTime desde = LeerInicioVentanaCobros(conn, null, idMiembro, propia, tieneEmisiones);
+
+                // Primero las referencias y después los pagos: una que se cobre entre las dos lecturas sale repetida, nunca se pierde.
+                List<ReferenciaSinResolver> referencias = new List<ReferenciaSinResolver>();
+                if (tieneEmisiones)
+                {
+                    string sqlReferencias = @"
+                        SELECT r.ReferenciaOperacion, r.FechaEmisionUtc, r.OperadorUsuario, " + CondicionRecienEmitida + @"
+                        FROM dbo.ReferenciasCobroEmitidas AS r
+                        WHERE r.IdMiembro = @IdMiembro
+                          AND r.FechaEmisionUtc >= @Desde
+                          AND r.ReferenciaOperacion <> @Propia
+                          AND NOT EXISTS (SELECT 1 FROM dbo.Pagos AS p WHERE p.ReferenciaOperacion = r.ReferenciaOperacion)
+                          AND NOT EXISTS (SELECT 1 FROM dbo.ReferenciasCobroAnuladas AS a WHERE a.ReferenciaOperacion = r.ReferenciaOperacion)
+                        ORDER BY r.FechaEmisionUtc DESC, r.id DESC;";
+                    using (SqlCommand cmd = CrearConsultaCobrosPrevios(sqlReferencias, conn, null, idMiembro, desde, propia))
+                    using (SqlDataReader reader = cmd.ExecuteReader())
+                    {
+                        while (reader.Read())
+                        {
+                            referencias.Add(new ReferenciaSinResolver
+                            {
+                                ReferenciaOperacion = reader.GetString(0),
+                                EmitidaUtc = reader.GetDateTime(1),
+                                OperadorUsuario = reader.GetString(2),
+                                PuedeEstarEnCurso = reader.GetInt32(3) == 1
+                            });
+                        }
+                    }
+                }
+
+                List<PagoRegistrado> cobros = LeerCobrosRecientes(conn, null, idMiembro, propia, desde, tieneEmisiones, tieneEsquema005);
+                return new AvisoCobroPrevio(cobros, referencias);
+            }
+        }
+
+        /// <summary>
+        /// Desde cuándo un cobro es reciente, siempre con la hora del servidor. Con una referencia ya emitida se cuenta desde su
+        /// emisión, para que un reintento tardío también vea lo que otro puesto cobró mientras estaba pendiente.
+        /// </summary>
+        private static DateTime LeerInicioVentanaCobros(SqlConnection conn, SqlTransaction transaccion, long idMiembro, string referenciaPropia, bool tieneEmisiones)
+        {
+            string referenciaTiempo = tieneEmisiones
+                ? "COALESCE((SELECT FechaEmisionUtc FROM dbo.ReferenciasCobroEmitidas WHERE ReferenciaOperacion = @Propia AND IdMiembro = @IdMiembro), SYSUTCDATETIME())"
+                : "SYSUTCDATETIME()";
+            string sql = "SELECT CONVERT(DATETIME2(0), DATEADD(HOUR, -" + AvisoCobroPrevio.HorasVentana.ToString(CultureInfo.InvariantCulture) + ", " + referenciaTiempo + "));";
+            using (SqlCommand cmd = new SqlCommand(sql, conn, transaccion))
+            {
+                cmd.Parameters.Add("@Propia", SqlDbType.NVarChar, CobroReferencia.LongitudMaxima).Value = referenciaPropia;
+                cmd.Parameters.Add("@IdMiembro", SqlDbType.BigInt).Value = idMiembro;
+                return (DateTime)cmd.ExecuteScalar();
+            }
+        }
+
+        private static DateTime LeerHoraServidorUtc(SqlConnection conn, SqlTransaction transaccion)
+        {
+            using (SqlCommand cmd = new SqlCommand("SELECT SYSUTCDATETIME();", conn, transaccion))
+            {
+                return (DateTime)cmd.ExecuteScalar();
+            }
+        }
+
+        private static List<PagoRegistrado> LeerCobrosRecientes(
+            SqlConnection conn,
+            SqlTransaction transaccion,
+            long idMiembro,
+            string referenciaPropia,
+            DateTime desde,
+            bool tieneEmisiones,
+            bool tieneEsquema005)
+        {
+            // dbo.Pagos.Fecha es la fecha que elige el operador (sin hora). El momento real lo dan la emisión de la referencia, justo
+            // antes de cobrar, y la auditoría COBRO_PLAN, que además descubre un reintento cobrado mucho después de emitirse. Basta con
+            // que una de las dos sea reciente. Las auditorías de versiones anteriores llevan el reloj del puesto: una hora futura es un
+            // reloj adelantado y cuenta como reciente, pero se muestra la de emisión.
+            string emisiones = tieneEmisiones
+                ? "LEFT JOIN dbo.ReferenciasCobroEmitidas AS e ON e.ReferenciaOperacion = p.ReferenciaOperacion"
+                : "CROSS JOIN (SELECT CONVERT(DATETIME2(0), NULL) AS FechaEmisionUtc) AS e";
+            string sql = @"
+                SELECT p.ReferenciaOperacion,
+                       CASE WHEN e.FechaEmisionUtc IS NULL OR (a.FechaUtc >= e.FechaEmisionUtc AND a.FechaUtc <= CONVERT(DATETIME2(0), SYSUTCDATETIME()))
+                            THEN a.FechaUtc ELSE e.FechaEmisionUtc END AS RegistradoUtc
+                FROM dbo.Pagos AS p
+                " + emisiones + @"
+                LEFT JOIN (SELECT entidadId, MIN(fechaUtc) AS FechaUtc
+                           FROM dbo.AuditoriaOperaciones
+                           WHERE fechaUtc >= @Desde AND operacion = N'COBRO_PLAN' AND entidad = N'Pago'
+                           GROUP BY entidadId) AS a ON a.entidadId = p.id
+                WHERE p.IdMiembro = @IdMiembro
+                  AND p.ReferenciaOperacion <> @Propia
+                  AND (e.FechaEmisionUtc >= @Desde OR a.FechaUtc IS NOT NULL)
+                ORDER BY p.id DESC;";
+            List<KeyValuePair<string, DateTime>> encontrados = new List<KeyValuePair<string, DateTime>>();
+            using (SqlCommand cmd = CrearConsultaCobrosPrevios(sql, conn, transaccion, idMiembro, desde, referenciaPropia))
+            using (SqlDataReader reader = cmd.ExecuteReader())
+            {
+                while (reader.Read())
+                {
+                    encontrados.Add(new KeyValuePair<string, DateTime>(reader.GetString(0), reader.GetDateTime(1)));
+                }
+            }
+
+            List<PagoRegistrado> cobros = new List<PagoRegistrado>();
+            foreach (KeyValuePair<string, DateTime> encontrado in encontrados)
+            {
+                PagoRegistrado pago = LeerPagoPorReferenciaInterno(conn, transaccion, encontrado.Key, tieneEsquema005);
+                if (pago != null)
+                {
+                    pago.RegistradoUtc = encontrado.Value;
+                    cobros.Add(pago);
+                }
+            }
+
+            return cobros;
+        }
+
+        private static SqlCommand CrearConsultaCobrosPrevios(string sql, SqlConnection conn, SqlTransaction transaccion, long idMiembro, DateTime desde, string referenciaPropia)
+        {
+            SqlCommand cmd = new SqlCommand(sql, conn, transaccion);
+            cmd.Parameters.Add("@IdMiembro", SqlDbType.BigInt).Value = idMiembro;
+            cmd.Parameters.Add("@Desde", SqlDbType.DateTime2).Value = desde;
+            cmd.Parameters.Add("@Propia", SqlDbType.NVarChar, CobroReferencia.LongitudMaxima).Value = referenciaPropia;
+            return cmd;
+        }
+
+        /// <summary>
         /// Consulta el historial de pagos vinculados a un socio ordenados del más reciente al más antiguo.
         /// Reservado a administración (PermisoOperacion.VerReportesIngresos, igual que los reportes de #24).
         /// </summary>
@@ -3622,7 +4223,8 @@ namespace Gym_System.Core
                         p.OperadorNombreHistorico,
                         p.VigenciaInicioHistorico,
                         p.VigenciaFinHistorico,
-                        p.FolioComprobante
+                        p.FolioComprobante,
+                        " + ColumnaPeriodos(conn, null) + @"
                     FROM dbo.Pagos AS p
                     LEFT JOIN dbo.Membresias AS m ON p.IdMembresia = m.id
                     WHERE p.IdMiembro = @IdMiembro
@@ -3670,7 +4272,8 @@ namespace Gym_System.Core
         {
             Autorizacion.Exigir(
                 PermisoOperacion.CobrarPlan,
-                "Consultar comprobantes internos del socio");
+                "Consultar comprobantes internos del socio",
+                SesionEsperada);
 
             if (idMiembro <= 0)
             {
@@ -3687,7 +4290,7 @@ namespace Gym_System.Core
                     return lista;
                 }
 
-                string query = ConstruirSelectComprobante(true)
+                string query = ConstruirSelectComprobante(true, ColumnaPeriodos(conn, null))
                     + " WHERE p.IdMiembro = @IdMiembro AND p.MedioPago IS NOT NULL AND p.FolioComprobante IS NOT NULL ORDER BY p.Fecha DESC, p.id DESC";
 
                 using (SqlCommand cmd = new SqlCommand(query, conn))
@@ -3719,7 +4322,8 @@ namespace Gym_System.Core
         {
             Autorizacion.Exigir(
                 PermisoOperacion.CobrarPlan,
-                "Consultar comprobante interno por identificador de pago");
+                "Consultar comprobante interno por identificador de pago",
+                SesionEsperada);
 
             if (idPago <= 0)
             {
@@ -3735,7 +4339,7 @@ namespace Gym_System.Core
                     return null;
                 }
 
-                string query = ConstruirSelectComprobante(true)
+                string query = ConstruirSelectComprobante(true, ColumnaPeriodos(conn, null))
                     + " WHERE p.id = @IdPago AND p.MedioPago IS NOT NULL AND p.FolioComprobante IS NOT NULL";
 
                 ComprobanteInterno comprobante = null;
@@ -3764,7 +4368,8 @@ namespace Gym_System.Core
         {
             Autorizacion.Exigir(
                 PermisoOperacion.CobrarPlan,
-                "Consultar comprobante interno por referencia de operación");
+                "Consultar comprobante interno por referencia de operación",
+                SesionEsperada);
 
             string referenciaNormalizada = CobroReferencia.Normalizar(referenciaOperacion);
 
@@ -3777,7 +4382,7 @@ namespace Gym_System.Core
                     return null;
                 }
 
-                string query = ConstruirSelectComprobante(true)
+                string query = ConstruirSelectComprobante(true, ColumnaPeriodos(conn, null))
                     + " WHERE p.ReferenciaOperacion = @ReferenciaOperacion AND p.MedioPago IS NOT NULL AND p.FolioComprobante IS NOT NULL";
 
                 ComprobanteInterno comprobante = null;
@@ -3805,7 +4410,8 @@ namespace Gym_System.Core
         {
             Autorizacion.Exigir(
                 PermisoOperacion.CobrarPlan,
-                "Consultar comprobante interno por folio");
+                "Consultar comprobante interno por folio",
+                SesionEsperada);
 
             if (string.IsNullOrWhiteSpace(folio))
             {
@@ -3823,7 +4429,7 @@ namespace Gym_System.Core
                     return null;
                 }
 
-                string query = ConstruirSelectComprobante(true)
+                string query = ConstruirSelectComprobante(true, ColumnaPeriodos(conn, null))
                     + " WHERE p.FolioComprobante = @Folio AND p.MedioPago IS NOT NULL";
                 ComprobanteInterno comprobante = null;
                 using (SqlCommand cmd = new SqlCommand(query, conn))
@@ -3892,7 +4498,7 @@ namespace Gym_System.Core
             }
         }
 
-        private static string ConstruirSelectComprobante(bool tieneEsquema005)
+        private static string ConstruirSelectComprobante(bool tieneEsquema005, string columnaPeriodos)
         {
             if (tieneEsquema005)
             {
@@ -3914,7 +4520,9 @@ namespace Gym_System.Core
                         p.OperadorNombreHistorico AS OperadorNombre,
                         p.VigenciaInicioHistorico,
                         p.VigenciaFinHistorico,
-                        p.FolioComprobante
+                        p.FolioComprobante,
+                        p.PrecioPlanHistorico,
+                        " + columnaPeriodos + @"
                     FROM dbo.Pagos AS p
                     LEFT JOIN dbo.Miembros AS mi ON p.IdMiembro = mi.id
                     LEFT JOIN dbo.Membresias AS me ON p.IdMembresia = me.id";
@@ -3959,6 +4567,8 @@ namespace Gym_System.Core
             DateTime? vigInicio = null;
             DateTime? vigFin = null;
             string folio = null;
+            decimal? precioPorPeriodo = null;
+            int periodos = PeriodosCobro.PorDefecto;
 
             if (tieneEsquema005)
             {
@@ -3969,6 +4579,8 @@ namespace Gym_System.Core
                 vigInicio = reader.IsDBNull(14) ? (DateTime?)null : reader.GetDateTime(14);
                 vigFin = reader.IsDBNull(15) ? (DateTime?)null : reader.GetDateTime(15);
                 folio = reader.IsDBNull(16) ? null : reader.GetString(16);
+                precioPorPeriodo = reader.IsDBNull(17) ? (decimal?)null : reader.GetDecimal(17);
+                periodos = reader.GetInt32(18);
             }
 
             return new ComprobanteInterno
@@ -3982,9 +4594,11 @@ namespace Gym_System.Core
                 NombrePlan = nombrePlan,
                 DuracionPlan = duracion,
                 UnidadDuracion = unidad,
-                Concepto = ComprobanteInterno.ConstruirConcepto(nombrePlan, duracion, unidad),
+                Concepto = ComprobanteInterno.ConstruirConcepto(nombrePlan, duracion, unidad, periodos),
                 Fecha = fecha,
                 Monto = monto,
+                Periodos = periodos,
+                PrecioPorPeriodo = precioPorPeriodo,
                 MedioPago = medioPago,
                 OperadorId = operadorId,
                 OperadorUsuario = operadorUsuario,
@@ -4063,7 +4677,8 @@ namespace Gym_System.Core
                     p.OperadorNombreHistorico,
                     p.VigenciaInicioHistorico,
                     p.VigenciaFinHistorico,
-                    p.FolioComprobante
+                    p.FolioComprobante,
+                    " + ColumnaPeriodos(conn, transaccion) + @"
                 FROM dbo.Pagos AS p WITH (READCOMMITTEDLOCK)
                 WHERE p.ReferenciaOperacion = @ReferenciaOperacion"
                 : @"
@@ -4125,6 +4740,7 @@ namespace Gym_System.Core
                 pago.VigenciaInicioHistorico = reader.IsDBNull(15) ? (DateTime?)null : reader.GetDateTime(15);
                 pago.VigenciaFinHistorico = reader.IsDBNull(16) ? (DateTime?)null : reader.GetDateTime(16);
                 pago.FolioComprobante = reader.IsDBNull(17) ? null : reader.GetString(17);
+                pago.Periodos = reader.GetInt32(18);
             }
 
             return pago;
@@ -4165,18 +4781,22 @@ namespace Gym_System.Core
                 || string.IsNullOrWhiteSpace(pagoExistente.MedioPago)
                 || string.Equals(pagoExistente.MedioPago, solicitud.MedioPago, StringComparison.OrdinalIgnoreCase);
 
-            if (!socioCoincide || !planCoincide || !montoCoincide || !medioPagoCoincide)
+            // Con un plan de cortesía el importe no distingue el número de periodos: se compara siempre.
+            bool periodosCoinciden = pagoExistente.Periodos == solicitud.Periodos;
+
+            if (!socioCoincide || !planCoincide || !montoCoincide || !medioPagoCoincide || !periodosCoinciden)
             {
                 throw new ConflictoReferenciaOperacionException(
                     solicitud.ReferenciaOperacion,
                     string.Format(
                         CultureInfo.InvariantCulture,
-                        "La referencia de operación '{0}' ya pertenece a otro cobro registrado (PagoId={1}, SocioId={2}, PlanId={3}, Monto={4:0.00}).",
+                        "La referencia de operación '{0}' ya pertenece a otro cobro registrado (PagoId={1}, SocioId={2}, PlanId={3}, Monto={4:0.00}, Periodos={5}).",
                         solicitud.ReferenciaOperacion,
                         pagoExistente.Id,
                         pagoExistente.IdMiembro.HasValue ? pagoExistente.IdMiembro.Value.ToString(CultureInfo.InvariantCulture) : "Desconocido",
                         pagoExistente.IdMembresia,
-                        pagoExistente.Monto));
+                        pagoExistente.Monto,
+                        pagoExistente.Periodos));
             }
         }
 
@@ -4350,7 +4970,7 @@ namespace Gym_System.Core
         /// medio de pago y operador (cuando migración 005 está aplicada), con idempotencia por
         /// ReferenciaOperacion y auditoría atómica COBRO_PLAN.
         /// </summary>
-        public bool RegistrarPagoHistorial(
+        internal bool RegistrarPagoHistorial(
             long idMembresia,
             DateTime fechaPago,
             decimal monto,
@@ -4360,8 +4980,9 @@ namespace Gym_System.Core
         {
             OperadorAutenticado operador = Autorizacion.Exigir(
                 PermisoOperacion.CobrarPlan,
-                "Registrar historial de cobro de plan");
-            long generacionSesion = SesionOperador.ObtenerGeneracionSiCoincide(operador);
+                "Registrar historial de cobro de plan",
+                SesionEsperada);
+            long generacionSesion = SesionEsperada ?? SesionOperador.ObtenerGeneracionSiCoincide(operador);
             if (generacionSesion <= 0)
             {
                 Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, PermisoOperacion.CobrarPlan);
@@ -4389,7 +5010,11 @@ namespace Gym_System.Core
             // Vincular la referencia al socio fuera de la transacción de pago (migración 007) para
             // que sobreviva a cualquier reversión/timeout e impida anulaciones cruzadas por otro socio.
             // La emisión valida la sesión en su propia transacción antes de insertar (#47).
-            AsegurarReferenciaEmitidaInterno(solicitud.IdMiembro, solicitud.ReferenciaOperacion, operador, generacionSesion, exigirSocioExistente: false);
+            // Si la ventana ya la emitió con esta misma instancia, no se repite la transacción (#75).
+            if (!YaEmitidaPorEstaInstancia(solicitud.IdMiembro, solicitud.ReferenciaOperacion))
+            {
+                AsegurarReferenciaEmitidaInterno(solicitud.IdMiembro, solicitud.ReferenciaOperacion, operador, generacionSesion, exigirSocioExistente: false);
+            }
 
             bool violacionUnicidad = false;
             SqlException excepcionUnicidad = null;
@@ -4522,6 +5147,8 @@ namespace Gym_System.Core
                         string nombrePlanHistorico = string.IsNullOrWhiteSpace(nombreMembresia) ? "Plan #" + solicitud.IdMembresia : nombreMembresia.Trim();
                         string unidadDuracionHistorico = string.IsNullOrWhiteSpace(unidadDuracion) ? "Meses" : unidadDuracion.Trim();
                         decimal montoFinal = solicitud.Monto.Value;
+                        CobroReferencia.ValidarMonto(montoFinal);
+                        CobroReferencia.ValidarMonto(precioMembresia);
 
                         long idPago = 0L;
                         string folioComprobante = null;
@@ -4674,6 +5301,7 @@ namespace Gym_System.Core
                             motivo: null,
                             detalle: detalle,
                             resultado: ResultadoAuditoria.Exitoso,
+                            fechaUtc: LeerHoraServidorUtc(connection, transaccion),
                             operadorExplicito: operador);
 
                         Auditoria.RegistrarEnTransaccion(connection, transaccion, evento);

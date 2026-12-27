@@ -5,8 +5,8 @@
     <Application.Resources>
         <ResourceDictionary>
             <ResourceDictionary.MergedDictionaries>
-                <!-- Tema activo (App.AplicarTema reemplaza esta entrada por Claro.xaml) -->
-                <ResourceDictionary Source="Temas/Oscuro.xaml"/>
+                <!-- Tema activo (App.AplicarTema reemplaza esta entrada por Oscuro.xaml o Claro.xaml) -->
+                <ResourceDictionary Source="Temas/Clasico.xaml"/>
                 <!-- Estilos compartidos: usan los pinceles del tema con DynamicResource -->
                 <ResourceDictionary Source="Temas/Estilos.xaml"/>
             </ResourceDictionary.MergedDictionaries>

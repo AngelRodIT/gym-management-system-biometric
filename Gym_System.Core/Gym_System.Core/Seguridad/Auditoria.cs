@@ -17,6 +17,9 @@ namespace Gym_System.Core
         public const string Sesion = "SESION";
         public const string Socio = "SOCIO";
         public const string Autorizacion = "AUTORIZACION";
+        public const string Configuracion = "CONFIGURACION";
+        /// <summary>Ventas de productos y su catálogo (migración 016). Lo registran los procedimientos de la 016.</summary>
+        public const string Venta = "VENTA";
     }
 
     public static class OperacionAuditoria
@@ -44,7 +47,32 @@ namespace Gym_System.Core
         public const string SocioCrear = "SOCIO_CREAR";
         public const string SocioEditar = "SOCIO_EDITAR";
         public const string SocioEliminar = "SOCIO_ELIMINAR";
+        /// <summary>Resumen de una limpieza de socios vencidos; cada socio borrado tiene además su SOCIO_ELIMINAR.</summary>
+        public const string SocioLimpieza = "SOCIO_LIMPIEZA";
+        /// <summary>Lo registra dbo.usp_Configuracion_FijarMesesLimpieza (migración 013).</summary>
+        public const string ConfiguracionEditar = "CONFIGURACION_EDITAR";
+        /// <summary>Exportación autorizada y confirmada antes de publicar los archivos; no afirma que se publicaran (#101).</summary>
+        public const string ExportarCsvAutorizar = "EXPORTAR_CSV_AUTORIZAR";
+        /// <summary>Resultado de una exportación autorizada: EXITOSO si se publicaron los tres archivos, ERROR si no.</summary>
+        public const string ExportarCsv = "EXPORTAR_CSV";
+        /// <summary>Primera huella de un socio que ya existía (#81). El detalle nunca incluye la plantilla.</summary>
+        public const string SocioRegistrarHuella = "SOCIO_REGISTRAR_HUELLA";
+        public const string SocioReemplazarHuella = "SOCIO_REEMPLAZAR_HUELLA";
+        /// <summary>Se quitó solo la huella; el socio y su historial se conservan (#11).</summary>
+        public const string SocioQuitarHuella = "SOCIO_QUITAR_HUELLA";
         public const string SocioActualizarEstadosMasivo = "SOCIO_ACTUALIZAR_ESTADOS_MASIVO";
+        // Ventas de productos (migración 016): los registra el servidor en la misma transacción que el cambio.
+        public const string VentaRegistrar = "VENTA_REGISTRAR";
+        public const string VentaCancelar = "VENTA_CANCELAR";
+        public const string VentaAnularReferencia = "VENTA_ANULAR_REFERENCIA";
+        public const string CategoriaCrear = "CATEGORIA_CREAR";
+        public const string CategoriaEditar = "CATEGORIA_EDITAR";
+        public const string CategoriaRetirar = "CATEGORIA_RETIRAR";
+        public const string CategoriaReactivar = "CATEGORIA_REACTIVAR";
+        public const string ProductoCrear = "PRODUCTO_CREAR";
+        public const string ProductoEditar = "PRODUCTO_EDITAR";
+        public const string ProductoRetirar = "PRODUCTO_RETIRAR";
+        public const string ProductoReactivar = "PRODUCTO_REACTIVAR";
     }
 
     public static class ResultadoAuditoria

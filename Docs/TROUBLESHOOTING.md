@@ -11,8 +11,10 @@
 | :--- | :--- | :--- | :--- |
 | **Base de Datos** | Error 26 / 40 al iniciar la app | Servicio SQL detenido o protocolo TCP inactivo | Iniciar servicio `MSSQL$SQLEXPRESS01` y habilitar TCP/IP. |
 | **Base de Datos** | Error 18456 (*Login failed*) | Cuenta de operación sin login o sin permisos en `SistemaGimnasio` | Asignar **solo** el rol `[rl_GymAppRuntime]` con `scripts/Configure-SqlLeastPrivilege.sql` (nunca `db_datawriter`). |
+| **Base de Datos** | «A la base de datos le faltan migraciones» al iniciar sesión | Se actualizó la aplicación sin actualizar la base | Aplicar las migraciones indicadas; ver sección 1.4. |
 | **Instalación** | `Install-Gym.ps1` termina con código 1 o 2 | Paquete alterado, SDK ausente, migración fallida o diagnóstico con errores | Ver sección 6 y `estado\registro-puesto-*.json`. |
 | **Hardware** | Lector no enciende luz roja | Falta driver RTE del fabricante o cable USB suelto | Instalar DigitalPersona RTE y conectar a puerto USB directo. |
+| **Cobro** | «Este socio ya tiene un cobro reciente» o «Quedó un cobro sin terminar» al cobrar (o «Otro puesto puede estar cobrando a este socio», durante los 5 primeros minutos) | Se cobró a ese socio en las últimas 12 horas, o un intento se cortó (p. ej. la aplicación se cerró durante el cobro) | Comparar folio, hora, plan e importe. Si es el mismo cobro, «No cobrar». Si es otro, continuar. Si puede haber otro puesto cobrando, esperar o preguntar y «Volver a comprobar» ([COMPROBANTES.md](COMPROBANTES.md), punto 6). |
 | **Hardware** | Error `DP_DEVICE_FAILURE` | Fluctuación de voltaje USB o desconexión en caliente | Desconectar y reconectar lector; el software recupera sin reiniciar. |
 | **Biometría** | Huella no reconocida | Prisma sucio, dedo muy reseco o enrolamiento deficiente | Limpiar prisma con microfibra; re-enrolar con 4 tomas consistentes. |
 | **Biometría** | Socio reconocido pero no ingresa | Membresía vencida o estado `Inactivo` | Registrar pago en módulo de cobranza para renovar vigencia. |
@@ -86,6 +88,80 @@ powershell -ExecutionPolicy Bypass -File scripts/verify-reproducibility.ps1
 ```
 *El Check A del script validará de forma inmediata si ambas cadenas son idénticas caracter por caracter.*
 
+### 1.4. Aviso «A la base de datos le faltan migraciones»
+
+Al iniciar sesión la aplicación compara la base con las migraciones que necesita y, si falta alguna, muestra un aviso con sus números y lo que no funcionará sin ellas. El aviso no impide trabajar con lo demás y se puede ocultar hasta el próximo inicio de sesión. Suele aparecer al actualizar el código o la aplicación sin usar `Install-Gym.ps1`, que aplica las migraciones por sí mismo.
+
+Todos los pasos los hace el DBA, en PowerShell y **desde la carpeta del paquete instalado** (la que contiene `database` y `scripts`).
+
+1. **Cierre la aplicación en todos los puestos y haga un respaldo comprobado.** Use la carpeta habitual de respaldos:
+
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Backup-Database.ps1 -ServerInstance .\SQLEXPRESS01 -BackupDirectory "D:\Backups\Gym" -SkipRetention -RequireRestrictedAcl
+   ```
+
+   Siga solo si muestra `BACKUP_VERIFIED=OK` y `[VERIFICADO]`, y anote el archivo. Si falla, no toque la base ([OPERATIONS.md](OPERATIONS.md), sección 1). Si dice que la carpeta concede permisos a otros usuarios, protéjala antes: la copia contiene las huellas de los socios.
+2. **Solo si el aviso pide la reparación**, ejecútela. No toca datos y puede repetirse:
+
+   ```powershell
+   sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "scripts/Reparar-ProcedimientosSesion.sql"
+   ```
+
+   Termina con una línea `SIGUIENTE PASO`. Inicie sesión y mire si el aviso sigue:
+   - **El aviso desaparece y el script no pide migraciones:** ha terminado. No haga el paso 3.
+   - **El aviso sigue, o el script pide migraciones,** y no mostró ningún `AVISO`: haga el paso 3 con los números que indicaba el aviso.
+   - **El aviso sigue, o el script pide migraciones,** y mostró `AVISO` por una definición que no conoce: **pare y consulte a soporte.** Puede ser una corrección hecha para este gimnasio, y el paso 3 la reemplazaría.
+   - **Responde que la base no tiene las migraciones 001 a 008:** haga el paso 3.
+3. **Aplique las migraciones.** Antes, tenga en cuenta lo que cambian aunque ya estuvieran aplicadas:
+   - **Procedimientos:** vuelven a la definición oficial. Se pierde cualquier cambio hecho a mano en ellos; si este gimnasio tiene alguno, consulte antes a soporte.
+   - **Datos:** la 003 completa el nombre del socio en pagos que no lo tengan; la 006 marca qué pagos antiguos dieron vigencia (`AplicaVigencia`) y, solo si el DBA fijó su marca, corrige la fecha de registro de entradas antiguas; la 007 añade las emisiones que falten a cobros anulados y elimina las que contradicen un pago. No borran socios, pagos, visitas ni entradas. Para deshacerlo hace falta el respaldo del paso 1.
+
+   Copie el bloque entero, ponga en `$desde` y `$hasta` el primer y el último número que indica el aviso, y péguelo:
+
+   ```powershell
+   & {
+     $desde = 6
+     $hasta = 15
+     $servidor = '.\SQLEXPRESS01'
+     $base = 'SistemaGimnasio'
+     $carpeta = Join-Path (Get-Location).ProviderPath 'database\migrations'
+     if (-not (Test-Path -LiteralPath $carpeta -PathType Container)) { throw "No se hizo nada: no existe $carpeta. Entre con cd en la carpeta del paquete y repita." }
+     if ($desde -gt $hasta) { throw "No se hizo nada: revise los valores de desde y hasta." }
+     $archivos = @(Get-ChildItem -LiteralPath $carpeta -Filter *.sql -File | Where-Object { $_.Name -match '^\d{3}_' -and [int]$_.Name.Substring(0, 3) -ge $desde } | Sort-Object Name)
+     $faltan = @($desde..$hasta | ForEach-Object { '{0:000}' -f $_ } | Where-Object { $n = $_; @($archivos | Where-Object { $_.Name.StartsWith($n) }).Count -ne 1 })
+     if ($faltan.Count -gt 0) { throw "No se hizo nada: faltan o sobran archivos de las migraciones $($faltan -join ', '). Use el paquete completo." }
+     if (-not (Get-Command sqlcmd -CommandType Application -ErrorAction SilentlyContinue)) { throw "No se hizo nada: no se encuentra sqlcmd en este equipo." }
+     foreach ($vuelta in 1..3) {
+       $fallos = @()
+       foreach ($f in $archivos) {
+         $global:LASTEXITCODE = -1
+         sqlcmd -S $servidor -E -d $base -b -i $f.FullName
+         if ($LASTEXITCODE -ne 0) { $fallos += $f.Name }
+       }
+       if ($fallos.Count -eq 0) { Write-Host "Migraciones completas: $($archivos.Count) aplicadas."; return }
+       Write-Warning "Vuelta $vuelta de 3: fallaron $($fallos -join ', ')"
+     }
+     throw "Las migraciones NO se completaron. No abra la aplicación y siga la guía."
+   }
+   ```
+
+   **Es normal que las dos primeras vueltas muestren errores** (por ejemplo, `15151`): si se borró un procedimiento, una migración puede depender de otra posterior que lo repone. Cada una se aplica entera o no cambia nada. Solo cuenta el final:
+   - **«Migraciones completas»:** siga con el paso 4.
+   - **«No se hizo nada»:** corrija lo que dice el mensaje y repita.
+   - **«NO se completaron»:** no abra la aplicación. Si el error es de conexión o el `50141` (ver abajo), corrija la causa y repita este paso. Con cualquier otro, restaure el respaldo del paso 1 ([OPERATIONS.md](OPERATIONS.md), sección 2.2) o consulte a soporte.
+4. Inicie sesión: el aviso debe desaparecer.
+
+> [!IMPORTANT]
+> Si el paso 3 se interrumpe, **repítalo con los mismos números hasta ver «Migraciones completas», aunque el aviso ya no aparezca**. En una base incompleta, la 006 instala procedimientos que la 008 y la 010 sustituyen después. La aplicación comprueba que los objetos existen, no su versión, así que puede no avisar de un proceso a medias.
+
+Si el aviso dice «incompleta», la migración está aplicada pero una de sus protecciones falta o no está activa: en la 011, el trigger `TR_Miembros_VersionHuellas`; en la 014, las restricciones `CK_Pagos_Periodos_Rango` y `CK_Pagos_Periodos_Coherente`, que también cuentan como inactivas si se reactivaron sin validar los pagos existentes. Aplíquelas de nuevo desde la indicada; si es la 011, reinicie además la aplicación en todos los puestos. Si la 014 falla con el error `50141`, hay pagos incoherentes guardados mientras faltaba esa protección: el mensaje dice cuántos y el id del primero, y no se cambia nada hasta que se corrijan. Si dice «sin permiso», los objetos existen pero la cuenta de la aplicación no puede usarlos: haga lo mismo desde la primera indicada y ejecute después `scripts/Configure-SqlLeastPrivilege.sql`. Si la comprobación no puede hacerse (por ejemplo, por un corte de red), no se muestra ningún aviso y el inicio de sesión continúa.
+
+**Qué hace la reparación.** Las migraciones deducen qué versión hay instalada a partir de `usp_SesionOperador_ValidarEnTransaccion`, `usp_SesionOperador_Abrir` y `usp_Asistencia_RegistrarContingencia`. Si se borra uno en una base que ya tiene la 008, fallan sin reponerlo. `scripts/Reparar-ProcedimientosSesion.sql` crea los que faltan, con sus permisos. Uno que ya existe solo lo sustituye si es exactamente la versión anterior de una migración; si no lo reconoce, muestra `AVISO` y no lo toca. Además comprueba si un intento anterior dejó otros procedimientos en la versión de la 006: el aviso no lo detecta, así que en ese caso pide hacer el paso 3 aunque el aviso desaparezca.
+
+**Lo que el aviso no detecta:**
+- La versión de un procedimiento. La cuenta de la aplicación (`rl_GymAppRuntime`) solo puede saber si existe, no si es una definición anterior. Es una limitación aceptada: por eso, si empieza a aplicar migraciones, hay que completarlas.
+- La falta de la 015, porque esa cuenta tampoco ve los índices de `dbo.SesionesOperador`. Todo funciona sin ella, pero dos cambios de contraseña, restablecimientos o bajas de cuenta a la vez pueden interbloquearse (error `1205`): uno se revierte entero y hay que repetirlo.
+
 ---
 
 ## 2. Detección y Fallos del Lector DigitalPersona U.are.U 4500
@@ -94,6 +170,7 @@ powershell -ExecutionPolicy Bypass -File scripts/verify-reproducibility.ps1
 ```text
 Mensaje en UI: "Lector no conectado" o "No se encontraron lectores de huella compatibles."
 ```
+En la recepción, pase el ratón sobre «Lector no detectado» en la cabecera para ver el motivo completo (por ejemplo, `Unable to load DLL`).
 
 #### Árbol de Diagnóstico
 ```mermaid
@@ -124,7 +201,7 @@ En la Fase 3 se incorporó tolerancia a desconexión en [FingerprintManager.cs](
 - La aplicación **no se bloquea ni se cierra**.
 - Se atrapa la excepción de hardware de forma segura.
 - Se cancela la captura en curso y se liberan los bitmaps GDI+ pendientes sin fugas de memoria.
-- Para restablecer el lector: simplemente desconecte y vuelva a conectar el cable USB; el sistema reanudará la captura al reabrir la ventana o presionar el botón de inicio del lector.
+- Para restablecer el lector: simplemente desconecte y vuelva a conectar el cable USB; la recepción lo vuelve a buscar sola (a los 2, 4, 8… y después cada 30 segundos) y reanuda la lectura. En un alta o en la huella de un socio, pulse el botón de repetir la captura. Si el lector no estaba conectado al abrir la recepción, ciérrela y vuelva a abrirla.
 
 ---
 
@@ -143,7 +220,7 @@ En la Fase 3 se incorporó tolerancia a desconexión en [FingerprintManager.cs](
 #### Causas de Software y Datos
 1. **Mala Calidad del Enrolamiento Original:**
    - Si durante el alta del socio en [frmDBEnrollment.cs](../BiometricApp/BiometricApp/BiometricApp/frmDBEnrollment.cs) el operador aceptó lecturas descentradas o apresuradas, la plantilla FMD consolidada tendrá pocas minucias.
-   - *Solución:* Ingrese a **Miembros** > Seleccione al socio > **Editar Miembro** ([FormEditar.cs](../Sistema_Gimnasio/FormEditar.cs)) y vuelva a enrolar la huella ejecutando con calma las 4 lecturas de confirmación requeridas.
+   - *Solución:* Ingrese a **Miembros** > Seleccione al socio > en la fila **Huella** de su ficha pulse **Reemplazar** ([FormHuella.cs](../Sistema_Gimnasio/FormHuella.cs)), confirme y ejecute con calma las 4 lecturas requeridas. La huella anterior sigue funcionando hasta que se guarda la nueva.
 2. **Socio Identificado pero Acceso Denegado:**
    - La pantalla muestra el nombre del socio pero indica "Acceso Denegado / Membresía Vencida".
    - *Explicación:* El reconocimiento biométrico 1:N fue **100% exitoso**, pero la regla de negocio evaluó que `estado != 'Activo'` o `fechaFin < DateTime.Now`.
@@ -162,6 +239,37 @@ Cuando se registra un pago en `PagoButWindow.xaml.cs` o se edita un miembro en `
 2. [App.xaml.cs](../Sistema_Gimnasio/App.xaml.cs) dispara `BiometricCache.Invalidar()`.
 3. La caché incrementa su contador interno de versión (`_version++`) y marca `_necesitaRecarga = true`.
 4. En el siguiente escaneo físico en la puerta, la caché detecta el cambio de versión y recarga el registro desde la base de datos de manera atómica.
+
+Los cambios de huella hechos en **otro puesto** llegan por la base: cada lectura compara `dbo.VersionHuellas` (migración 011) y recarga si cambió. Si no puede consultarla en unos 3 segundos, no identifica a nadie y muestra «datos no disponibles». Cuando toca recargar las plantillas, se suman hasta 3 segundos para conectar, 3 para la versión y 10 para la consulta de plantillas: con la base muy lenta el aviso puede tardar unos 16 segundos. Los 10 segundos no son un tope del total; tarda más si hay que repetir la carga porque las huellas cambian mientras se leen o si espera a otra recarga en curso.
+
+#### Al registrar una huella aparece «ya está registrada con otro socio»
+El dedo coincide con la huella de otro socio. Use otro dedo. Si el socio tiene un registro duplicado, administración debe revisar y eliminar el sobrante; la pantalla no indica de quién es.
+
+#### Al registrar una huella aparece «No se puede leer la huella guardada de: miembro #…»
+La huella guardada de ese socio está dañada. Sin compararla no se puede descartar que la nueva sea la misma, así que no se guarda ninguna otra. Reemplace la huella de ese socio desde su ficha y repita el registro.
+
+#### Al registrar una huella aparece «No se pudo completar la comparación con la huella de: miembro #…» o «Repite la captura»
+Las huellas guardadas se leen bien, pero falló la comparación con la recién capturada. No significa que el registro del socio esté dañado: repita la captura. Si vuelve a pasar con varias capturas, avise a administración con el número de socio que muestra el aviso.
+
+#### Al registrar una huella aparece «El lector sigue ocupado»
+El lector rechazó varios intentos seguidos de pedir la captura.
+
+1. **Si la captura se queda siempre en 1/4** con el lector U.are.U 4500, la causa puede ser la propia aplicación: en las versiones anteriores al arreglo de la issue #91, tras el primer toque trataba su propia captura como si fuera de otro programa. Desconectar el lector o cerrar programas no lo resuelve; actualice la aplicación.
+2. En una versión con ese arreglo, el aviso indica que el lector está ocupado de verdad: otro programa lo usa o el dispositivo no quedó libre. Cierre otros programas que lo usen o desconéctelo y vuelva a conectarlo, y repita la captura.
+
+Al repetir la captura, o al volver a la recepción después de un alta, espere un par de segundos antes de poner el dedo: la aplicación cierra la captura anterior y vuelve a abrir el lector, y un toque en ese intervalo no cuenta.
+
+Si en cambio aparece «El lector no terminó de cerrarse» o «El lector no terminó de abrirse», el dispositivo o su controlador no responden: desconéctelo y vuelva a conectarlo.
+
+- **En la recepción** no hay que hacer nada más: en cuanto el controlador responde, vuelve a leer sola (puede tardar hasta unos 30 segundos).
+- **En un alta o en la huella de un socio**, si aparece «El lector está tardando en abrirse», no hace falta pulsar nada: la captura empieza sola cuando el lector se abre y el aviso cambia a «Coloque su dedo (1/4)». Con cualquier otro aviso del lector, pulse «Repetir captura».
+- **Si un minuto después de reconectarlo sigue igual**, el controlador se quedó bloqueado y la aplicación no puede recuperarlo sin riesgo: ciérrela y vuelva a abrirla. Si tampoco basta, reinicie el equipo. Mientras tanto puede registrar las entradas a mano.
+
+#### Al registrar una huella aparece «No se pueden leer las huellas guardadas de: miembro #…, #…»
+Hay varias huellas guardadas que no se pueden leer. Ni repetir la captura ni reemplazarlas una a una desde la ficha funciona: cada reemplazo se detiene en las demás. Administración debe:
+1. Probar el registro en otro puesto. Si allí funciona, falta o está dañado el runtime de DigitalPersona en este equipo: reinstálelo (sección 2).
+2. Si falla en todos los puestos, los registros están dañados en la base. Haga un respaldo y recupere esas huellas de uno anterior; si no es posible, quien administra SQL Server deja en `NULL` la columna `huella` de los socios que indica el aviso (y solo de esos). El aviso muestra cinco como máximo: si dice «y otros», repita hasta que desaparezca.
+3. Registre de nuevo la huella de esos socios desde su ficha.
 
 #### Diagnóstico ante Retrasos
 - **¿Ocurrió un error transitorio de red SQL?**
@@ -257,6 +365,13 @@ El estado de la instalación (versión activa, versión previa, respaldo previo 
 | `Compensación incompleta ... ejecute Install-Gym.ps1 -RecoverOnly` | Falló una operación y también su compensación (p. ej. no se pudo devolver una carpeta a `app`). `operacionEnCurso` se conserva con fase `compensacion_incompleta` y el detalle. | Corrija la causa (cierre procesos, libere archivos, revise permisos) y ejecute `-RecoverOnly`. |
 | `La cuenta del servicio SQL Server no pudo escribir la sonda de respaldo` / `no ven el mismo directorio de respaldos` | La cuenta del **servicio** SQL Server no puede escribir en `-BackupDirectory`, o el servicio y el puesto no ven la misma carpeta. | Conceda escritura a la cuenta del servicio en la carpeta (y en el recurso compartido en modo red) y use la misma ruta UNC en ambos lados. |
 | `afecta a la base ... con -SkipDatabase no se puede recuperar` | Se pidió `-RecoverOnly -SkipDatabase` con una operación pendiente que modifica SQL. | Ejecute `-RecoverOnly` sin `-SkipDatabase`. |
+| `Compensación incompleta ... la base ... no se restaura ni se elimina` | La base cambió después de empezar la operación pendiente, o no se puede comprobar (permisos, base no disponible, operación de un instalador anterior). El mensaje dice qué encontró. | Lo habitual es conservar la base: `-RecoverOnly -SkipDatabase` y después instale un paquete igual o más reciente que el de los demás puestos ([DEPLOYMENT.md](DEPLOYMENT.md), sección 10.6). |
+| `revertir a ... descartaría esos cambios` | Se pidió `-Rollback` y la base cambió después de la actualización. No se cambió nada. | Siga con la versión actual o instale una corregida. Para perder esos datos a sabiendas, cierre la aplicación en todos los puestos y repita con `-ConfirmarPerdidaDatos` y el código que muestra el mensaje; quedan en el respaldo de seguridad. |
+| `cambió mientras se respaldaba` / `cambió después de comprobar qué se perdería` | Alguien trabajó en la aplicación durante la operación. Se canceló sin cambios. | Cierre la aplicación en todos los puestos y repita. |
+| `la base pudo quedar cerrada a la aplicación (RESTRICTED_USER)` | El instalador se detuvo y no pudo reabrir la base. | Compruebe que es la base de esa operación, ejecute el comando `ALTER DATABASE ... SET MULTI_USER` que muestra el mensaje y después `-RecoverOnly`. |
+| `La base ... está OFFLINE y no se da por reabierta` | Al cerrar o completar una operación pendiente, la base no estaba en línea y no se pudo comprobar su identidad. La operación se conserva. | Compruebe que es la base correcta, ejecute el comando `SET ONLINE` que muestra el mensaje y repita `-RecoverOnly`: el instalador la comprueba y la reabre. |
+| `No se encuentra la base ... y no se da por reabierta` | Alguien renombró, separó o eliminó la base con una operación pendiente. La operación se conserva. | Localice la base, devuélvale su nombre y repita `-RecoverOnly`. Solo si ya no existe, siga lo que indica el mensaje. |
+| `Se perdió el bloqueo de migración` | Se cortó la conexión con SQL Server durante la operación; el instalador no sigue migrando sin el bloqueo. | Compruebe la red y el servicio SQL. Si quedó una operación pendiente, ejecute `-RecoverOnly`; después repita la instalación. |
 
 ### 6.3. Diagnóstico del puesto (`-DiagnoseOnly`)
 
@@ -270,9 +385,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Install-Gym.ps1 -Dia
 | `SDK fabricante ... Versión de ensamblado distinta` | Las DLL no corresponden a la versión del SDK con la que se compiló. Use las indicadas en `manifest.json`. |
 | `Lector U.are.U 4500` en `AVISO` | El lector no está conectado o no se reconoce; ver sección 2.1 (`USB\VID_05BA&PID_000A`). |
 | `RTE/driver DigitalPersona` en `AVISO` | Falta el RTE del fabricante; ver [DEPLOYMENT.md](DEPLOYMENT.md), sección 6. |
-| `Compatibilidad lector/arquitectura` en `AVISO` | No hay bibliotecas nativas (`dpfpdd.dll`, `dpfj.dll`) para los bits del proceso. `AnyCPU` en Windows x64 se ejecuta a 64 bits y necesita el RTE x64; `AnyCPU-32BitPreferred` o `x86` necesitan el RTE x86. |
+| `Compatibilidad lector/arquitectura` en `AVISO` | No hay bibliotecas nativas (`dpfpdd.dll`, `dpfj.dll`) para los bits del proceso. `AnyCPU-32BitPreferred` o `x86` usan las de 32 bits (`SysWOW64` en Windows x64). En Windows x64 instale el RTE x64, que trae las de 64 y las de 32 bits. |
 | `Conexión SQL con la cadena de la aplicación` | Ver secciones 1.1 y 1.2. La prueba usa exactamente la cadena de `Sistema_Gimnasio.exe.config`. |
-| `Migraciones detectadas` | La base no tiene 001..004. Reinstale con el paquete o aplique `database/migrations` en orden. |
+| `El paquete es anterior a la base` | La base ya tiene migraciones más recientes que las del paquete. Instale un paquete igual o más reciente, o use `-Rollback`. No se cambió nada. |
+| `Otro puesto está instalando, actualizando o revirtiendo la base` | Hay otra operación del instalador en curso sobre la misma base. Espere a que termine y vuelva a intentarlo. No se cambió nada. |
+| Error SQL `50110` | Un paquete o script anterior intentó reinstalar los procedimientos de cobro sin sesión y la base lo rechazó. Use un paquete igual o más reciente. |
+| `Migraciones detectadas` | La base no tiene 001..005, la 010 (sin ella no se puede cobrar ni anular), la 011 (sin ella no se pueden registrar huellas), la 013 (Configuración y limpieza), la 014 (sin ella solo se puede cobrar un periodo por pago) o la 016 (sin ella no se pueden vender productos). La 014 tampoco cuenta si `CK_Pagos_Periodos_Rango` o `CK_Pagos_Periodos_Coherente` falta, está deshabilitada o se reactivó sin validar. Reinstale con el paquete o aplique `database/migrations` como indica la sección 1.4. La 015 es opcional: se muestra si está, si falta (`AVISO`) o si la cuenta no puede comprobarla, y no cambia este resultado. |
+| `Aviso de cambios de huella entre puestos` | El trigger `TR_Miembros_VersionHuellas` falta o está deshabilitado y otros puestos seguirían aceptando huellas retiradas. Reaplique `database/migrations/011_version_huellas.sql` y reinicie la aplicación en todos los puestos. |
 | `Privilegios de la cuenta que ejecuta el diagnóstico` en `AVISO` | Es lo esperado al instalar como DBA. La recepción **nunca** debe operar con esa cuenta. |
 
 ### 6.4. Reversión (`-Rollback`) y recuperación tras interrupción (`-RecoverOnly`)
@@ -281,5 +400,5 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Install-Gym.ps1 -Dia
 - Antes de ejecutar `RESTORE`, `Install-Gym.ps1` persiste el respaldo de seguridad (`ultimoRespaldoSeguridadReversion`, creado con `-SkipRetention`) y `operacionEnCurso` en `estado\instalacion.json`.
 - Si falla la activación de carpetas (p. ej. archivo bloqueado), el script compensa automáticamente re-restaurando el respaldo de seguridad y conservando `app` y `app.anterior` en la versión previa.
 - Si el proceso o la red se interrumpen en cualquier punto, `operacionEnCurso` conserva la última fase registrada (`preparado`, `migrando`/`restaurando_base`, `base_migrada`/`base_restaurada`, `activando_app` con cada renombrado, `app_activada`). Al ejecutar `Install-Gym.ps1 -RecoverOnly` (o al repetir `-Rollback`/actualización), el instalador decide por esa fase y por la **versión real de `app`** (sus binarios comparados con el manifiesto): si la base y `app` ya están en la versión de destino, **completa** la operación; si no, deshace los renombrados, comprueba que `app` es la versión de origen y **re-restaura el respaldo registrado** (aunque la base haya quedado en `SINGLE_USER` o `RESTORING`), devolviéndola a `ONLINE` y `MULTI_USER`.
-- `-RecoverOnly -SkipDatabase` no limpia una operación pendiente que afecte a SQL: falla y la conserva.
+- `-RecoverOnly -SkipDatabase` no limpia una operación pendiente que afecte a SQL: falla y la conserva, salvo que una recuperación previa se detuviera para no perder datos o porque el respaldo no se podía usar.
 - Los movimientos registrados después de la actualización solo quedan en el respaldo de seguridad (`ultimoRespaldoSeguridadReversion` en `instalacion.json`). Para recuperarlos, use un simulacro aislado ([scripts/restore-drill.sql](../scripts/restore-drill.sql)) y no restaure sobre producción.

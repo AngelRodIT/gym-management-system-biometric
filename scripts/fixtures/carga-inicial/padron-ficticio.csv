@@ -1,0 +1,18 @@
+IdOrigen,Nombre,Telefono,Direccion,Edad,Plan,FechaInicio,FechaFin
+F-001,Socio Ficticio Uno,555-000-0001,"Calle Inventada 1, Interior A",30,Plan Mensual Ficticio,2026-01-01,2026-02-01
+F-002,Socia Ficticia Dós,555-000-0002,Calle Inventada 2,25,plan semanal ficticio,2026-01-08,2026-01-15
+F-003,Socio Ficticio Tres,555-000-0003,Calle Inventada 3,41,Plan Mensual Ficticio,2025-12-14,2026-01-14
+F-004,Socio Ficticio Cuatro,555-000-0004,Calle Inventada 4,19,Plan Mensual Ficticio,2026-01-20,2026-02-20
+F-005,Socio Ficticio Cinco,555-000-0005,Calle Inventada 5,52,,,
+F-006,Socio Ficticio Seis,555-000-0006,Calle Inventada 6,33,Plan Mensual Ficticio,2025-11-10,2026-05-10
+F-007,,555-000-0007,Calle Inventada 7,28,Plan Mensual Ficticio,2026-01-01,2026-02-01
+F-008,Socio Ficticio Ocho,555-000-0008,Calle Inventada 8,9,Plan Mensual Ficticio,2026-01-01,2026-02-01
+F-009,Socio Ficticio Nueve,555-000-0009,Calle Inventada 9,28,Plan Retirado Ficticio,2026-01-01,2026-02-01
+F-010,Socio Ficticio Diez,555-000-0010,Calle Inventada 10,28,Plan Mensual Ficticio,2026-02-01,2026-01-01
+F-011,Socio Ficticio Once,555-000-0011,Calle Inventada 11,28,Plan Mensual Ficticio,01/01/2026,2026-02-01
+F-012,Socio Ficticio Doce,555-000-0012,Calle Inventada 12,28,Plan Mensual Ficticio,2026-01-05,2026-02-05
+F-012,Socio Ficticio Doce,555-000-0012,Calle Inventada 12,28,Plan Mensual Ficticio,2026-01-05,2026-02-05
+F-013,Socio Ficticio Trece,555-000-0013,Calle Inventada 13,28,Plan Mensual Ficticio,2026-01-05,2026-02-05
+F-013,Socio Ficticio Trece,555-000-0013,Calle Inventada 13,28,Plan Mensual Ficticio,2026-01-05,2026-03-05
+F-014,SOCIO  FICTICIO UNÓ,+52 (555) 000 0001,Calle Inventada 14,30,,,
+F-015,Socio Ficticio Tres,555-000-0015,Calle Inventada 15,22,,,

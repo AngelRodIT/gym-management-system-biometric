@@ -115,7 +115,8 @@ namespace Gym_System.Core
                             (
                                 @FechaUtc,
                                 @MiembroId,
-                                @SocioReferencia,
+                                -- Sin texto se guarda el nombre: el registro sigue identificado si después se borra al socio.
+                                COALESCE(@SocioReferencia, (SELECT m.nombre FROM dbo.Miembros m WHERE m.id = @MiembroId)),
                                 @Decision,
                                 @Motivo,
                                 @OperadorId,

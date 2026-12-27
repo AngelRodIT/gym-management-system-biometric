@@ -33,6 +33,12 @@ namespace Sistema_Gimnasio
             get { return _coordinador.EstadoActual == EstadoInterfazCobro.Confirmado && _coordinador.ComprobanteConfirmado != null; }
         }
 
+        /// <summary>Se envió un cobro y aún no se sabe si quedó: está en curso o su resultado es incierto.</summary>
+        public bool CobroSinConfirmar
+        {
+            get { return _cobroEnCurso || _coordinador.EstadoActual == EstadoInterfazCobro.ResultadoIncierto; }
+        }
+
         /// <summary>Nombre del socio tal como lo devolvió el servidor al abrir el cobro.</summary>
         public string NombreSocio
         {
@@ -98,7 +104,7 @@ namespace Sistema_Gimnasio
             string estado = string.Empty;
             try
             {
-                DataTable dt = new Miembro_Conexion().ObtenerUsuarioPorId(_idMiembro);
+                DataTable dt = _crearMiembroConexion().ObtenerUsuarioPorId(_idMiembro);
                 if (dt != null && dt.Rows.Count > 0)
                 {
                     DataRow fila = dt.Rows[0];
@@ -165,10 +171,20 @@ namespace Sistema_Gimnasio
 
             // Verificar, reintentar o anular desde ResultadoIncierto: sigue el panel de incierto con su progreso, aunque el
             // coordinador conserve el último resumen (si no, la pantalla saltaría al resumen mientras se verifica).
-            bool mostrarIncierto = estado == EstadoInterfazCobro.ResultadoIncierto || (enCurso && _vieneDeIncierto);
-            bool mostrarResumen = estado == EstadoInterfazCobro.Resumen
-                || (enCurso && !mostrarIncierto && _coordinador.UltimoResumen != null && !_coordinador.VerificadoNoExisteEnServidor);
-            tactilSeleccion.Visibility = (estado == EstadoInterfazCobro.Seleccion || (enCurso && !mostrarResumen && !mostrarIncierto)) ? Visibility.Visible : Visibility.Collapsed;
+            AvisoCobroPrevio cobroPrevio = _coordinador.AvisoCobroPrevio;
+            bool mostrarIncierto = cobroPrevio == null && (estado == EstadoInterfazCobro.ResultadoIncierto || (enCurso && _vieneDeIncierto));
+            bool mostrarResumen = cobroPrevio == null && (estado == EstadoInterfazCobro.Resumen
+                || (enCurso && !mostrarIncierto && _coordinador.UltimoResumen != null && !_coordinador.VerificadoNoExisteEnServidor));
+            tactilCobroPrevio.Visibility = cobroPrevio != null ? Visibility.Visible : Visibility.Collapsed;
+            if (cobroPrevio != null)
+            {
+                txtTactilCobroPrevioTitulo.Text = TituloCobroPrevio(cobroPrevio);
+                txtTactilCobroPrevioDetalle.Text = TextoCobroPrevio(cobroPrevio);
+                btnTactilPrevioContinuar.Content = TextoContinuarCobroPrevio(cobroPrevio);
+                btnTactilPrevioCerrar.IsEnabled = btnTactilPrevioContinuar.IsEnabled = !_cobroEnCurso;
+            }
+
+            tactilSeleccion.Visibility = cobroPrevio == null && (estado == EstadoInterfazCobro.Seleccion || (enCurso && !mostrarResumen && !mostrarIncierto)) ? Visibility.Visible : Visibility.Collapsed;
             tactilResumen.Visibility = mostrarResumen ? Visibility.Visible : Visibility.Collapsed;
             tactilIncierto.Visibility = mostrarIncierto ? Visibility.Visible : Visibility.Collapsed;
             pbTactilIncierto.Visibility = mostrarIncierto && enCurso ? Visibility.Visible : Visibility.Collapsed;
@@ -248,7 +264,14 @@ namespace Sistema_Gimnasio
                 }).ToList();
             }
 
-            decimal total = elegido != null ? elegido.Precio : 0m;
+            int periodos = PeriodosSeleccionados;
+            icTactilPeriodos.ItemsSource = PeriodosCobro.Opciones.Select(n => new OpcionTactil
+            {
+                Texto = n.ToString(CultureInfo.InvariantCulture),
+                Seleccionada = n == periodos
+            }).ToList();
+
+            decimal total = TotalSeleccionado(elegido);
             bool efectivo = EsEfectivo(medioElegido);
             decimal recibido = LeerRecibido();
             txtTactilTotal.Text = Dinero(total);
@@ -269,6 +292,10 @@ namespace Sistema_Gimnasio
             {
                 texto = "Elige un plan";
             }
+            else if (TienePrecioInvalido(elegido))
+            {
+                texto = "Precio del plan inválido";
+            }
             else if (string.IsNullOrWhiteSpace(medioElegido))
             {
                 texto = "Elige el método de pago";
@@ -287,13 +314,19 @@ namespace Sistema_Gimnasio
             btnTactilCobrar.IsEnabled = habilitado && _coordinador.EstadoActual == EstadoInterfazCobro.Seleccion && !_cobroEnCurso;
         }
 
+        private decimal TotalSeleccionado(Membresias_agregar plan)
+        {
+            return plan != null ? plan.Precio * PeriodosSeleccionados : 0m;
+        }
+
         private void ActualizarResumenTactil(ResumenCobro resumen, bool enCurso)
         {
             if (resumen != null)
             {
                 txtTactilResPlan.Text = resumen.Concepto;
-                txtTactilResMonto.Text = resumen.Monto.ToString("C", CultureInfo.CurrentCulture);
+                txtTactilResMonto.Text = TextoImporte(resumen.Monto, resumen.Periodos, resumen.PrecioPlan);
                 txtTactilResMedio.Text = _coordinador.MedioPagoSeleccionado ?? string.Empty;
+                txtTactilResFecha.Text = txtResumenFecha.Text;
                 txtTactilResVigencia.Text = txtResumenVigencia.Text;
 
                 bool efectivo = EsEfectivo(_coordinador.MedioPagoSeleccionado);
@@ -431,6 +464,19 @@ namespace Sistema_Gimnasio
             ActualizarSeleccionTactil();
         }
 
+        private void TactilPeriodos_Click(object sender, RoutedEventArgs e)
+        {
+            int periodos;
+            if (!int.TryParse((sender as FrameworkElement)?.Tag as string, NumberStyles.None, CultureInfo.InvariantCulture, out periodos) ||
+                _cobroEnCurso || !_coordinador.ControlesEdicionHabilitados)
+            {
+                return;
+            }
+
+            cmbPeriodos.SelectedItem = periodos;
+            ActualizarSeleccionTactil();
+        }
+
         private void TactilMedio_Click(object sender, RoutedEventArgs e)
         {
             string medio = (sender as FrameworkElement)?.Tag as string;
@@ -481,7 +527,7 @@ namespace Sistema_Gimnasio
             {
                 if (plan != null)
                 {
-                    GuardarRecibido(plan.Precio);
+                    GuardarRecibido(TotalSeleccionado(plan));
                 }
             }
             else
@@ -532,6 +578,11 @@ namespace Sistema_Gimnasio
         private void TactilAnular_Click(object sender, RoutedEventArgs e)
         {
             btnAnularPendiente_Click(sender, e);
+        }
+
+        private void TactilPrevioContinuar_Click(object sender, RoutedEventArgs e)
+        {
+            btnCobroPrevioContinuar_Click(sender, e);
         }
     }
 }

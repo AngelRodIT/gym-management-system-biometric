@@ -237,14 +237,15 @@ try {
     $tactilCsText = Get-Content -LiteralPath (Join-Path $RepoRoot "Sistema_Gimnasio\PagoButWindow.Tactil.cs") -Raw -Encoding UTF8
     $pagoButXamlText = Get-Content -LiteralPath (Join-Path $RepoRoot "Sistema_Gimnasio\PagoButWindow.xaml") -Raw -Encoding UTF8
     Assert-Check "Cobro táctil: Exacto usa el importe exacto, hay tecla de punto decimal y el efectivo se lee como decimal" (
-        ($tactilCsText -match 'GuardarRecibido\s*\(\s*plan\.Precio\s*\)') -and
+        ($tactilCsText -match 'GuardarRecibido\s*\(\s*TotalSeleccionado\s*\(\s*plan\s*\)\s*\)') -and
+        ($tactilCsText -match 'plan\.Precio\s*\*\s*PeriodosSeleccionados') -and
         (-not ($tactilCsText -match 'Math\.Ceiling')) -and
         ($tactilCsText -match 'NumberStyles\.AllowDecimalPoint') -and
         ($tactilCsText -match 'AplicarTecla') -and
         ($pagoButXamlText -match 'Tag="\."') -and
         ($tactilCsText -match 'TextoRecibidoTecleado\s*\(\s*recibido\s*\)') -and
         ($tactilCsText -match 'QuitarUltimaTecla')
-    ) "Un plan de 349.50 se cobra exacto, sin subir a 350"
+    ) "Un plan de 349.50 se cobra exacto por el número de periodos, sin subir a 350"
 
     Assert-Check "PagoButWindow reutiliza referencia pendiente de app, consulta VerificarPagoPendiente y permite descarte explícito" (
         ($pagoButText -match 'ControlReintentoCobro') -and
@@ -378,6 +379,18 @@ namespace Gym_System.Tests
                     AssertLanza<ArgumentException>(() => new SolicitudCobro(1, 1, CobroReferencia.GenerarNueva(), reloj, 499.995m));
                     AssertLanza<ArgumentException>(() => new SolicitudCobro(1, 1, CobroReferencia.GenerarNueva(), reloj, 100000000.00m));
                     AssertLanza<ArgumentException>(() => new SolicitudCobro(1, 1, CobroReferencia.GenerarNueva(), reloj, -100000000.00m));
+
+                    // #78: ningún importe negativo es un cobro nuevo; 0.00 (cortesía) sí. La solicitud admite el negativo solo para poder
+                    // recuperar por su referencia un pago anterior (el rechazo al insertar se prueba contra SQL en test-comprobantes.ps1).
+                    foreach (decimal negativo in new[] { -0.01m, -500.00m, -99999999.99m })
+                    {
+                        AssertLanza<ArgumentException>(() => CobroReferencia.ValidarMonto(negativo));
+                        if (new SolicitudCobro(1, 1, "REF-NEG", reloj, negativo, null, new InstantaneaPlanMostrado("Plan", negativo, 1, "Meses")).Monto != negativo)
+                            throw new Exception("SolicitudCobro no conservó el importe del reintento.");
+                        AssertLanza<ArgumentException>(() => new ResumenCobro(1, "Socio", 1, "Plan", negativo, 1, "Meses", reloj, null, null, reloj, reloj.AddMonths(1)));
+                    }
+                    if (new SolicitudCobro(1, 1, CobroReferencia.GenerarNueva(), reloj, 0m).Monto != 0m || new InstantaneaPlanMostrado("Cortesía", 0m, 1, "Meses").PrecioPlan != 0m)
+                        throw new Exception("El importe 0.00 (cortesía) debía aceptarse.");
 
                     SolicitudCobro valida = new SolicitudCobro(10, 2, "OP-VALIDA-1", reloj, 500.00m);
                     if (valida.IdMiembro != 10 || valida.IdMembresia != 2 || valida.ReferenciaOperacion != "OP-VALIDA-1" || valida.Monto != 500.00m)
@@ -965,10 +978,18 @@ namespace Gym_System.Tests
                         if (!pagoArchivo.Exitoso || !miembrosRuntime.EliminarUsuario(idSocioArchivo))
                             throw new Exception("No se pudo preparar el pago huérfano de la prueba de archivo.");
 
+                        // La auditoría del cobro lleva la hora del servidor, no el reloj fijo de esta prueba.
+                        string trimestrePago;
+                        using (SqlConnection conn = new SqlConnection(adminConnectionString))
+                        {
+                            conn.Open();
+                            trimestrePago = Convert.ToString(EjecutarEscalarObj(conn, "SELECT trimestre FROM dbo.AuditoriaOperaciones WHERE operacion = N'COBRO_PLAN' AND entidadId = @Id;", new SqlParameter("@Id", pagoArchivo.IdPago)), CultureInfo.InvariantCulture);
+                        }
+
                         Auditoria.ConfigurarRepositorio(new Auditoria_conexion(runtimeConnectionString));
                         try
                         {
-                            if (Auditoria.ArchivarTrimestre("2026-Q3", relojUtc) <= 0)
+                            if (Auditoria.ArchivarTrimestre(trimestrePago, relojUtc) <= 0)
                                 throw new Exception("ArchivarTrimestre no archivó eventos.");
                         }
                         finally
@@ -1378,7 +1399,8 @@ namespace Gym_System.Tests
                             throw new Exception("No se pudo retirar Plan Mensual Base.");
 
                         // Cobro NUEVO sobre plan retirado debe rechazarse (false)
-                        bool cobroNuevoRetirado = miembrosRuntime.RegistrarPago(idSocioAnticipado, idPlanMensual, new DateTime(2026, 7, 6), 799.00m, CobroReferencia.GenerarNueva());
+                        bool cobroNuevoRetirado = miembrosRuntime.RegistrarPago(idSocioAnticipado, idPlanMensual, new DateTime(2026, 7, 6), 799.00m, CobroReferencia.GenerarNueva(),
+                            cobrosReconocidos: miembrosRuntime.ConsultarCobrosPrevios(idSocioAnticipado).Cobros.Select(c => c.Id).ToList());
                         if (cobroNuevoRetirado)
                             throw new Exception("Se permitió un cobro nuevo sobre un plan retirado.");
 
@@ -1533,6 +1555,7 @@ namespace Gym_System.Tests
             (Join-Path $coreDir "Visitas_conexion.cs"),
             (Join-Path $coreDir "Miembros_agregar.cs"),
             (Join-Path $coreDir "Miembros_Conexion.cs"),
+            (Join-Path $coreDir "LimpiezaSocios.cs"),
             (Join-Path $coreDir "Pagos_agregar.cs"),
             (Join-Path $coreDir "Pagos_conexion.cs"),
             (Join-Path $coreDir "VigenciaCalculador.cs"),
