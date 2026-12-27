@@ -57,4 +57,5 @@
     <SolidColorBrush x:Key="InfoLine" Color="#14000000"/>
     <SolidColorBrush x:Key="Grafico" Color="#BD0B0B0C"/>
     <SolidColorBrush x:Key="Visitas" Color="#800B0B0C"/>
+    <SolidColorBrush x:Key="Productos" Color="#420B0B0C"/>
 </ResourceDictionary>

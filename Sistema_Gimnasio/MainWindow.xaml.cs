@@ -64,6 +64,8 @@ namespace Sistema_Gimnasio
             pagosButton.Visibility = puedeVerReportes ? Visibility.Visible : Visibility.Collapsed;
             membresiasButton.Visibility = puedeGestionarPlanes ? Visibility.Visible : Visibility.Collapsed;
             usuariosButton.Visibility = puedeGestionarUsuarios ? Visibility.Visible : Visibility.Collapsed;
+            ventasButton.Visibility = Autorizacion.TienePermisoActual(PermisoOperacion.VenderProductos) || Autorizacion.TienePermisoActual(PermisoOperacion.VerVentas)
+                ? Visibility.Visible : Visibility.Collapsed;
             configuracionButton.Visibility = Autorizacion.TienePermisoActual(PermisoOperacion.ConfigurarSistema) ? Visibility.Visible : Visibility.Collapsed;
             ActualizarAvisoLimpieza();
             ActualizarAvisoMigraciones();
@@ -554,6 +556,15 @@ namespace Sistema_Gimnasio
             EjecutarConPermiso(PermisoOperacion.VerVisitas, "Ver y cobrar visitas", () =>
             {
                 MostrarVista(visitasButton, new VisitasView());
+            });
+        }
+
+        private void ventasButton_Click(object sender, RoutedEventArgs e)
+        {
+            PermisoOperacion permiso = Autorizacion.TienePermisoActual(PermisoOperacion.VenderProductos) ? PermisoOperacion.VenderProductos : PermisoOperacion.VerVentas;
+            EjecutarConPermiso(permiso, "Ventas de productos", () =>
+            {
+                MostrarVista(ventasButton, new VentasView());
             });
         }
 

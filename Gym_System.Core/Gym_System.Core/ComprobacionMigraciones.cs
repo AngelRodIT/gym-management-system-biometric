@@ -241,7 +241,13 @@ namespace Gym_System.Core
             // El rol de la aplicación no ve los índices de esta tabla: con él no se avisa. Solo se detecta con una cuenta administradora.
             new Migracion("015_indice_sesiones_operador.sql",
                 "Operadores: todo funciona, pero dos cambios de contraseña o bajas de cuenta a la vez pueden fallar y hay que repetir uno.",
-                new Marca { Tipo = TipoMarca.Indice, Objeto = "SesionesOperador", Elemento = "IX_SesionesOperador_OperadorId" })
+                new Marca { Tipo = TipoMarca.Indice, Objeto = "SesionesOperador", Elemento = "IX_SesionesOperador_OperadorId" }),
+            new Migracion("016_ventas_productos.sql",
+                "Ventas: no se pueden vender productos ni administrar su catálogo.",
+                Tabla("Ventas"), Tabla("VentasDetalle"), Tabla("VentasCanceladas"), Tabla("Productos"), Tabla("CategoriasProducto"),
+                Procedimiento("usp_Venta_Registrar"), Procedimiento("usp_Venta_Cancelar"),
+                Procedimiento("usp_Producto_Guardar"), Procedimiento("usp_Producto_CambiarEstado"),
+                Procedimiento("usp_CategoriaProducto_Guardar"), Procedimiento("usp_CategoriaProducto_CambiarEstado"))
         };
 
         /// <summary>

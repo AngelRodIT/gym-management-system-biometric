@@ -41,9 +41,10 @@
     <SolidColorBrush x:Key="InfoBg" Color="#FFEFF6FF"/>
     <SolidColorBrush x:Key="InfoLine" Color="#FF93C5FD"/>
 
-    <!-- Reportes: columnas de los gráficos y visitas en la distribución -->
+    <!-- Reportes: columnas de los gráficos; visitas y productos en la distribución -->
     <SolidColorBrush x:Key="Grafico" Color="#FF6F8F59"/>
     <SolidColorBrush x:Key="Visitas" Color="#FFC29349"/>
+    <SolidColorBrush x:Key="Productos" Color="#FF5B7DB1"/>
 
     <!-- Estado -->
     <SolidColorBrush x:Key="Ok" Color="#FF166534"/>

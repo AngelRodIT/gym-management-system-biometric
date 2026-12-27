@@ -35,6 +35,7 @@
                 <ComboBox x:Name="cmbCategoria" Width="140" Height="28" Margin="0,0,14,0" SelectedIndex="0">
                     <ComboBoxItem Content="TODAS"/>
                     <ComboBoxItem Content="COBRO"/>
+                    <ComboBoxItem Content="VENTA"/>
                     <ComboBoxItem Content="PLAN"/>
                     <ComboBoxItem Content="ACCESO"/>
                     <ComboBoxItem Content="SOCIO"/>

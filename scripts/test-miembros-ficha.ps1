@@ -615,6 +615,8 @@ public sealed class PruebaFicha : MarshalByRefObject
             Campo<TextBox>(visitas, "txtPrecio").Text == "80.00" && Campo<TextBlock>(visitas, "txtTotalHoy").Text == "$160.00",
             "precio=" + Campo<TextBox>(visitas, "txtPrecio").Text + ", hoy=" + Campo<TextBlock>(visitas, "txtTotalHoy").Text + ", mes=" + Campo<TextBlock>(visitas, "txtTotalMes").Text);
 
+        RecorrerVentas(ventana, contenido);
+
         ToggleButton hamburguesa = Campo<ToggleButton>(ventana, "hamburguerMenu");
         hamburguesa.IsChecked = false;
         Bombear();
@@ -1487,6 +1489,74 @@ public sealed class PruebaFicha : MarshalByRefObject
         png.Frames.Add(BitmapFrame.Create(imagen));
         using (FileStream archivo = File.Create(Path.Combine(_salida, "vistas", nombre + ".png"))) png.Save(archivo);
         Anotar("Captura " + nombre);
+    }
+
+    // Ventas de productos (migración 016): catálogo y ventas ficticias creados con Core, y capturas de Vender, Historial, Catálogo
+    // y el comprobante para la revisión visual.
+    private static void RecorrerVentas(MainWindow ventana, ContentControl contenido)
+    {
+        Ventas_conexion core = new Ventas_conexion();
+        long bebidas = core.GuardarCategoria(null, "Bebidas");
+        long suplementos = core.GuardarCategoria(null, "Suplementos");
+        long accesorios = core.GuardarCategoria(null, "Accesorios");
+        core.GuardarProducto(null, bebidas, "Agua natural 1 L", 20m);
+        core.GuardarProducto(null, bebidas, "Bebida isotónica 600 ml", 32m);
+        core.GuardarProducto(null, suplementos, "Proteína en polvo (sobre)", 45.50m);
+        core.GuardarProducto(null, suplementos, "Barra de proteína", 38m);
+        core.GuardarProducto(null, accesorios, "Toalla de microfibra", 150m);
+        core.GuardarProducto(null, accesorios, "Candado para casillero", 95m);
+        List<Producto> catalogo = core.ListarProductos(false);
+        Func<string, int, RenglonSolicitud> r = (n, c) => { Producto p = catalogo.Single(x => x.Nombre == n); return new RenglonSolicitud { ProductoId = p.Id, Cantidad = c, PrecioVisto = p.Precio }; };
+        Venta primera = core.RegistrarVenta(new SolicitudVenta { ReferenciaOperacion = CobroReferencia.GenerarNueva(), MedioPago = "Efectivo", Renglones = { r("Agua natural 1 L", 2), r("Barra de proteína", 1) } });
+        core.RegistrarVenta(new SolicitudVenta { ReferenciaOperacion = CobroReferencia.GenerarNueva(), MedioPago = "Tarjeta", Renglones = { r("Toalla de microfibra", 1) } });
+        Venta cancelada = core.RegistrarVenta(new SolicitudVenta { ReferenciaOperacion = CobroReferencia.GenerarNueva(), MedioPago = "Transferencia", Renglones = { r("Proteína en polvo (sobre)", 3) } });
+        core.CancelarVenta(cancelada.Id, "Se cobró por error");
+
+        Navegar(ventana, "ventasButton_Click");
+        VentasView vista = (VentasView)contenido.Content;
+        DataGrid productos = Campo<DataGrid>(vista, "gridProductos");
+        MethodInfo agregar = typeof(VentasView).GetMethod("Agregar", Todo);
+        foreach (string n in new[] { "Bebida isotónica 600 ml", "Bebida isotónica 600 ml", "Proteína en polvo (sobre)", "Candado para casillero" })
+            agregar.Invoke(vista, new object[] { catalogo.Single(x => x.Nombre == n) });
+        Campo<ComboBox>(vista, "cmbMedioPago").SelectedIndex = 0;
+        Bombear();
+        CapturarVentana(ventana, "30-ventas-vender");
+        Comprobar("Ventas muestra los productos a la venta, la venta en curso y su total",
+            productos.Items.Count == 6 && Campo<ItemsControl>(vista, "listaCarrito").Items.Count == 3 && Campo<TextBlock>(vista, "txtTotalVenta").Text == "$204.50"
+                && Campo<WrapPanel>(vista, "chipsCategorias").Children.Count == 4,
+            "productos=" + productos.Items.Count + ", total=" + Campo<TextBlock>(vista, "txtTotalVenta").Text);
+
+        Campo<RadioButton>(vista, "apartadoHistorial").IsChecked = true;
+        Bombear();
+        DataGrid historial = Campo<DataGrid>(vista, "gridVentas");
+        historial.SelectedItem = historial.Items.Cast<Venta>().FirstOrDefault(v => v.Id == primera.Id);
+        Bombear();
+        CapturarVentana(ventana, "31-ventas-historial");
+        Comprobar("El historial lista las ventas del día con su estado", historial.Items.Count == 3 && historial.Items.Cast<Venta>().Count(v => v.Cancelada) == 1,
+            Campo<TextBlock>(vista, "txtResumenHistorial").Text);
+
+        Campo<RadioButton>(vista, "apartadoCatalogo").IsChecked = true;
+        Bombear();
+        Campo<DataGrid>(vista, "gridCatalogo").SelectedIndex = 0;
+        Bombear();
+        CapturarVentana(ventana, "32-ventas-catalogo");
+        Comprobar("El catálogo muestra categorías y productos para el administrador",
+            Campo<ListBox>(vista, "listaCategorias").Items.Count == 3 && Campo<DataGrid>(vista, "gridCatalogo").Items.Count == 6 && Campo<TextBox>(vista, "txtNombreProducto").Text.Length > 0, "categorías=" + Campo<ListBox>(vista, "listaCategorias").Items.Count);
+
+        foreach (Venta v in new[] { core.ObtenerVenta(primera.Id), core.ObtenerVenta(cancelada.Id) })
+        {
+            ComprobanteVentaWindow comprobante = new ComprobanteVentaWindow(v) { WindowStartupLocation = WindowStartupLocation.CenterScreen };
+            comprobante.Show();
+            Bombear();
+            CapturarVentana(comprobante, v.Cancelada ? "34-ventas-comprobante-cancelada" : "33-ventas-comprobante");
+            comprobante.Close();
+        }
+
+        Navegar(ventana, "pagosButton_Click");
+        Bombear();
+        CapturarVentana(ventana, "35-pagos-con-productos");
+        Comprobar("Pagos muestra el neto de productos como ingreso aparte", Campo<ContentControl>(contenido.Content, "TotalProductos").Content as string == "$228.00",
+            Campo<ContentControl>(contenido.Content, "TotalProductos").Content as string);
     }
 
     // Datos ficticios para que las vistas no salgan vacías: planes, socios, cobros y visitas de este mes y del anterior.

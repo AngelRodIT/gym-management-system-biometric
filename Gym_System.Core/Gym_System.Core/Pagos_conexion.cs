@@ -184,6 +184,61 @@ namespace Gym_System.Core
             }
         }
 
+        // Ingresos de Inicio y Pagos: dbo.vw_Ingresos (migración 016: membresías, visitas, productos y ventas canceladas, que
+        // restan el día en que se cancelan). En una base sin la 016, pagos y visitas como hasta ahora. Se decide en el servidor
+        // en cada consulta: actualizar la base no exige reiniciar los puestos.
+        private const string IngresosSinVentas =
+            "(SELECT N'MEMBRESIA' AS Origen, p.id AS OrigenId, p.Fecha AS Fecha, p.Monto AS Importe FROM dbo.Pagos AS p " +
+            "UNION ALL SELECT N'VISITA', v.id, v.fecha, v.precio FROM dbo.Visitas AS v)";
+
+        internal static string ConIngresos(string consulta)
+        {
+            return "IF OBJECT_ID(N'dbo.vw_Ingresos', N'V') IS NOT NULL\nBEGIN\n" + consulta.Replace("{Ingresos}", "dbo.vw_Ingresos") +
+                "\nEND\nELSE\nBEGIN\n" + consulta.Replace("{Ingresos}", IngresosSinVentas) + "\nEND";
+        }
+
+        /// <summary>
+        /// Con la 016, <paramref name="marca"/> se sustituye por <paramref name="conVentas"/>; sin ella, por nada. Para consultas
+        /// que no pasan por dbo.vw_Ingresos porque necesitan los nombres (movimientos recientes).
+        /// </summary>
+        internal static string ConVentas(string consulta, string marca, string conVentas)
+        {
+            return "IF OBJECT_ID(N'dbo.vw_Ingresos', N'V') IS NOT NULL\nBEGIN\n" + consulta.Replace(marca, conVentas) +
+                "\nEND\nELSE\nBEGIN\n" + consulta.Replace(marca, string.Empty) + "\nEND";
+        }
+
+        // Ventas de productos y cancelaciones para los movimientos recientes: la cancelación aparece aparte, en negativo, cuando se hace.
+        private const string MovimientosProductos = @"
+                        UNION ALL
+                        SELECT
+                            CAST(0 AS BIT),
+                            CAST(1 AS BIT),
+                            (SELECT TOP (1) d.NombreHistorico + CASE WHEN d.Cantidad > 1 THEN N' ×' + CAST(d.Cantidad AS NVARCHAR(10)) ELSE N'' END
+                             FROM dbo.VentasDetalle d WHERE d.VentaId = s.id ORDER BY d.Renglon)
+                              + CASE WHEN (SELECT COUNT(*) FROM dbo.VentasDetalle d WHERE d.VentaId = s.id) > 1
+                                     THEN N' y ' + CAST((SELECT COUNT(*) FROM dbo.VentasDetalle d WHERE d.VentaId = s.id) - 1 AS NVARCHAR(10)) + N' más'
+                                     ELSE N'' END,
+                            N'Productos · ' + s.Folio,
+                            s.Total,
+                            s.FechaHora,
+                            s.id
+                        FROM dbo.Ventas s
+                        UNION ALL
+                        SELECT
+                            CAST(0 AS BIT),
+                            CAST(1 AS BIT),
+                            N'Venta cancelada',
+                            N'Productos · ' + s.Folio,
+                            -s.Total,
+                            c.FechaHora,
+                            c.VentaId
+                        FROM dbo.VentasCanceladas c
+                        INNER JOIN dbo.Ventas s ON s.id = c.VentaId";
+
+        private const string SumaIngresos = @"
+                    SELECT CAST(ISNULL(SUM(CAST(i.Importe AS DECIMAL(18, 2))), 0) AS DECIMAL(18, 2)) AS Total
+                    FROM {Ingresos} AS i";
+
         // 1. Reporte de membresías con socios activos.
         // Criterio contable: los planes activos siempre aparecen (incluso con 0 usuarios);
         // los planes retirados (activa = 0) solo aparecen si aún conservan socios activos
@@ -359,7 +414,43 @@ namespace Gym_System.Core
             return (totalVisitas, totalIds);
         }
 
-        // 5. Reporte de ingresos por semana del mes actual (Pagos + Visitas, anclado a Lunes, cuadra con ObtenerTotalMes)
+        // 4b. Ventas de productos en rango de fechas inclusivo: total neto (ventas menos las canceladas en el periodo), número de
+        //     ventas y de cancelaciones. Sin la migración 016, todo en cero.
+        public (decimal TotalProductos, int Ventas, int Canceladas) ObtenerTotalesProductosPorFecha(DateTime fechaInicio, DateTime fechaFin)
+        {
+            ExigirReportes("Consultar ventas de productos por fecha");
+
+            var rango = ReportesPeriodoCalculador.CalcularRangoFechaInclusivo(fechaInicio, fechaFin);
+
+            using (SqlConnection conn = new SqlConnection(connectionString))
+            {
+                conn.Open();
+                using (SqlCommand cmd = new SqlCommand(ConIngresos(@"
+                    SELECT
+                        CAST(ISNULL(SUM(CAST(i.Importe AS DECIMAL(18, 2))), 0) AS DECIMAL(18, 2)) AS Total,
+                        COUNT(CASE WHEN i.Origen = N'PRODUCTO' THEN 1 END) AS Ventas,
+                        COUNT(CASE WHEN i.Origen = N'PRODUCTO_CANCELADO' THEN 1 END) AS Canceladas
+                    FROM {Ingresos} AS i
+                    WHERE i.Origen IN (N'PRODUCTO', N'PRODUCTO_CANCELADO')
+                      AND i.Fecha >= @FechaInicio AND i.Fecha < @FinExclusivo;"), conn))
+                {
+                    cmd.Parameters.Add("@FechaInicio", SqlDbType.DateTime).Value = rango.Inicio;
+                    cmd.Parameters.Add("@FinExclusivo", SqlDbType.DateTime).Value = rango.FinExclusivo;
+
+                    using (SqlDataReader reader = cmd.ExecuteReader())
+                    {
+                        if (reader.Read())
+                        {
+                            return (reader.GetDecimal(0), reader.GetInt32(1), reader.GetInt32(2));
+                        }
+                    }
+                }
+            }
+
+            return (0m, 0, 0);
+        }
+
+        // 5. Reporte de ingresos por semana del mes actual (dbo.vw_Ingresos, anclado a Lunes, cuadra con ObtenerTotalMes)
         public ObservableCollection<(string Semana, decimal Total)> ObtenerPagosPorSemanaDelMesActual()
         {
             return ObtenerPagosPorSemanaDelMesActual(DateTime.Today);
@@ -377,29 +468,20 @@ namespace Gym_System.Core
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
                 conn.Open();
-                using (SqlCommand cmd = new SqlCommand(@"
-                    WITH Movimientos AS (
-                        SELECT
-                            DATEADD(DAY, -((DATEDIFF(DAY, '19000101', CONVERT(date, p.Fecha)) % 7 + 7) % 7), CONVERT(date, p.Fecha)) AS LunesSemana,
-                            p.Monto AS Importe
-                        FROM Pagos p
-                        WHERE p.Fecha >= @FechaInicio AND p.Fecha < @FechaFinExclusivo
-
-                        UNION ALL
-
-                        SELECT
-                            DATEADD(DAY, -((DATEDIFF(DAY, '19000101', CONVERT(date, v.Fecha)) % 7 + 7) % 7), CONVERT(date, v.Fecha)) AS LunesSemana,
-                            v.Precio AS Importe
-                        FROM Visitas v
-                        WHERE v.Fecha >= @FechaInicio AND v.Fecha < @FechaFinExclusivo
-                    )
+                using (SqlCommand cmd = new SqlCommand(ConIngresos(@"
                     SELECT
                         LunesSemana,
                         ISNULL(SUM(Importe), 0) AS TotalMonto
-                    FROM Movimientos
+                    FROM (
+                        SELECT
+                            DATEADD(DAY, -((DATEDIFF(DAY, '19000101', CONVERT(date, i.Fecha)) % 7 + 7) % 7), CONVERT(date, i.Fecha)) AS LunesSemana,
+                            i.Importe
+                        FROM {Ingresos} AS i
+                        WHERE i.Fecha >= @FechaInicio AND i.Fecha < @FechaFinExclusivo
+                    ) AS Movimientos
                     GROUP BY LunesSemana
                     ORDER BY LunesSemana;
-                ", conn))
+                "), conn))
                 {
                     cmd.Parameters.Add("@FechaInicio", SqlDbType.DateTime).Value = rangoMes.InicioMes;
                     cmd.Parameters.Add("@FechaFinExclusivo", SqlDbType.DateTime).Value = rangoMes.FinExclusivo;
@@ -425,7 +507,7 @@ namespace Gym_System.Core
             return lista;
         }
 
-        // 6. Reporte diario de la semana actual (Lunes-Domingo, Pagos + Visitas, cuadra con ObtenerTotalSemana)
+        // 6. Reporte diario de la semana actual (Lunes-Domingo, dbo.vw_Ingresos, cuadra con ObtenerTotalSemana)
         public ObservableCollection<(string Dia, decimal Total)> ObtenerPagosSemanaActual()
         {
             return ObtenerPagosSemanaActual(DateTime.Today);
@@ -442,29 +524,15 @@ namespace Gym_System.Core
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
                 conn.Open();
-                using (SqlCommand cmd = new SqlCommand(@"
-                    WITH Movimientos AS (
-                        SELECT
-                            CONVERT(date, Fecha) AS FechaDia,
-                            Monto AS Importe
-                        FROM Pagos
-                        WHERE Fecha >= @Lunes AND Fecha < @FinExclusivo
-
-                        UNION ALL
-
-                        SELECT
-                            CONVERT(date, Fecha) AS FechaDia,
-                            Precio AS Importe
-                        FROM Visitas
-                        WHERE Fecha >= @Lunes AND Fecha < @FinExclusivo
-                    )
+                using (SqlCommand cmd = new SqlCommand(ConIngresos(@"
                     SELECT
-                        FechaDia,
-                        ISNULL(SUM(Importe), 0) AS TotalMonto
-                    FROM Movimientos
-                    GROUP BY FechaDia
+                        CONVERT(date, i.Fecha) AS FechaDia,
+                        ISNULL(SUM(i.Importe), 0) AS TotalMonto
+                    FROM {Ingresos} AS i
+                    WHERE i.Fecha >= @Lunes AND i.Fecha < @FinExclusivo
+                    GROUP BY CONVERT(date, i.Fecha)
                     ORDER BY FechaDia;
-                ", conn))
+                "), conn))
                 {
                     cmd.Parameters.Add("@Lunes", SqlDbType.DateTime).Value = rangoSemana.Lunes;
                     cmd.Parameters.Add("@FinExclusivo", SqlDbType.DateTime).Value = rangoSemana.FinExclusivo;
@@ -492,7 +560,7 @@ namespace Gym_System.Core
             return lista;
         }
 
-        // 7. Obtener ingresos mensuales acumulados por año (Pagos + Visitas, cuadra con ObtenerTotal)
+        // 7. Obtener ingresos mensuales acumulados por año (dbo.vw_Ingresos, cuadra con ObtenerTotal)
         public ObservableCollection<(int Anio, int Mes, decimal Total)> ObtenerPagosPorMesDeCadaAnio()
         {
             ExigirReportes("Consultar ingresos mensuales por año");
@@ -502,30 +570,15 @@ namespace Gym_System.Core
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
                 conn.Open();
-                using (SqlCommand cmd = new SqlCommand(@"
-                    WITH Movimientos AS (
-                        SELECT
-                            YEAR(Fecha) AS Anio,
-                            MONTH(Fecha) AS Mes,
-                            Monto AS Importe
-                        FROM Pagos
-
-                        UNION ALL
-
-                        SELECT
-                            YEAR(Fecha) AS Anio,
-                            MONTH(Fecha) AS Mes,
-                            Precio AS Importe
-                        FROM Visitas
-                    )
+                using (SqlCommand cmd = new SqlCommand(ConIngresos(@"
                     SELECT
-                        Anio,
-                        Mes,
-                        ISNULL(SUM(Importe), 0) AS TotalGeneral
-                    FROM Movimientos
-                    GROUP BY Anio, Mes
+                        YEAR(i.Fecha) AS Anio,
+                        MONTH(i.Fecha) AS Mes,
+                        ISNULL(SUM(i.Importe), 0) AS TotalGeneral
+                    FROM {Ingresos} AS i
+                    GROUP BY YEAR(i.Fecha), MONTH(i.Fecha)
                     ORDER BY Anio, Mes;
-                ", conn))
+                "), conn))
                 using (SqlDataReader reader = cmd.ExecuteReader())
                 {
                     while (reader.Read())
@@ -541,7 +594,7 @@ namespace Gym_System.Core
             return lista;
         }
 
-        // 8. Total histórico acumulado (Pagos + Visitas, seguro ante tablas vacías y preserva escala DECIMAL(18, 2))
+        // 8. Total histórico acumulado (dbo.vw_Ingresos, seguro ante tablas vacías y preserva escala DECIMAL(18, 2))
         public decimal ObtenerTotal()
         {
             ExigirReportes("Consultar total histórico de ingresos");
@@ -551,13 +604,7 @@ namespace Gym_System.Core
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
                 conn.Open();
-                using (SqlCommand cmd = new SqlCommand(@"
-                    SELECT
-                        CAST(
-                            CAST(ISNULL((SELECT SUM(Monto) FROM Pagos), 0) AS DECIMAL(18, 2)) +
-                            CAST(ISNULL((SELECT SUM(Precio) FROM Visitas), 0) AS DECIMAL(18, 2))
-                        AS DECIMAL(18, 2)) AS Total;
-                ", conn))
+                using (SqlCommand cmd = new SqlCommand(ConIngresos(SumaIngresos + ";"), conn))
                 {
                     object result = cmd.ExecuteScalar();
                     if (result != null && result != DBNull.Value)
@@ -570,7 +617,7 @@ namespace Gym_System.Core
             return total;
         }
 
-        // 9. Total de ingresos del día (Pagos + Visitas, rango semiabierto [Inicio, FinExclusivo), preserva escala DECIMAL(18, 2))
+        // 9. Total de ingresos del día (dbo.vw_Ingresos, rango semiabierto [Inicio, FinExclusivo), preserva escala DECIMAL(18, 2))
         public decimal ObtenerTotalDias()
         {
             return ObtenerTotalDias(DateTime.Today);
@@ -586,13 +633,7 @@ namespace Gym_System.Core
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
                 conn.Open();
-                using (SqlCommand cmd = new SqlCommand(@"
-                    SELECT
-                        CAST(
-                            CAST(ISNULL((SELECT SUM(Monto) FROM Pagos WHERE Fecha >= @FechaInicio AND Fecha < @FinExclusivo), 0) AS DECIMAL(18, 2)) +
-                            CAST(ISNULL((SELECT SUM(Precio) FROM Visitas WHERE Fecha >= @FechaInicio AND Fecha < @FinExclusivo), 0) AS DECIMAL(18, 2))
-                        AS DECIMAL(18, 2)) AS Total;
-                ", conn))
+                using (SqlCommand cmd = new SqlCommand(ConIngresos(SumaIngresos + " WHERE i.Fecha >= @FechaInicio AND i.Fecha < @FinExclusivo;"), conn))
                 {
                     cmd.Parameters.Add("@FechaInicio", SqlDbType.DateTime).Value = rangoDia.Inicio;
                     cmd.Parameters.Add("@FinExclusivo", SqlDbType.DateTime).Value = rangoDia.FinExclusivo;
@@ -624,13 +665,7 @@ namespace Gym_System.Core
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
                 conn.Open();
-                using (SqlCommand cmd = new SqlCommand(@"
-                    SELECT
-                        CAST(
-                            CAST(ISNULL((SELECT SUM(Monto) FROM Pagos WHERE Fecha >= @Lunes AND Fecha < @FinExclusivo), 0) AS DECIMAL(18, 2)) +
-                            CAST(ISNULL((SELECT SUM(Precio) FROM Visitas WHERE Fecha >= @Lunes AND Fecha < @FinExclusivo), 0) AS DECIMAL(18, 2))
-                        AS DECIMAL(18, 2)) AS Total;
-                ", conn))
+                using (SqlCommand cmd = new SqlCommand(ConIngresos(SumaIngresos + " WHERE i.Fecha >= @Lunes AND i.Fecha < @FinExclusivo;"), conn))
                 {
                     cmd.Parameters.Add("@Lunes", SqlDbType.DateTime).Value = rangoSemana.Lunes;
                     cmd.Parameters.Add("@FinExclusivo", SqlDbType.DateTime).Value = rangoSemana.FinExclusivo;
@@ -646,7 +681,7 @@ namespace Gym_System.Core
             return total;
         }
 
-        // 11. Total de ingresos del mes actual (Pagos + Visitas, mismo rango que ObtenerPagosPorSemanaDelMesActual, preserva escala DECIMAL(18, 2))
+        // 11. Total de ingresos del mes actual (dbo.vw_Ingresos, mismo rango que ObtenerPagosPorSemanaDelMesActual, preserva escala DECIMAL(18, 2))
         public decimal ObtenerTotalMes()
         {
             return ObtenerTotalMes(DateTime.Today);
@@ -662,13 +697,7 @@ namespace Gym_System.Core
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
                 conn.Open();
-                using (SqlCommand cmd = new SqlCommand(@"
-                    SELECT
-                        CAST(
-                            CAST(ISNULL((SELECT SUM(Monto) FROM Pagos WHERE Fecha >= @FechaInicio AND Fecha < @FechaFinExclusivo), 0) AS DECIMAL(18, 2)) +
-                            CAST(ISNULL((SELECT SUM(Precio) FROM Visitas WHERE Fecha >= @FechaInicio AND Fecha < @FechaFinExclusivo), 0) AS DECIMAL(18, 2))
-                        AS DECIMAL(18, 2)) AS Total;
-                ", conn))
+                using (SqlCommand cmd = new SqlCommand(ConIngresos(SumaIngresos + " WHERE i.Fecha >= @FechaInicio AND i.Fecha < @FechaFinExclusivo;"), conn))
                 {
                     cmd.Parameters.Add("@FechaInicio", SqlDbType.DateTime).Value = rangoMes.InicioMes;
                     cmd.Parameters.Add("@FechaFinExclusivo", SqlDbType.DateTime).Value = rangoMes.FinExclusivo;
@@ -737,7 +766,7 @@ namespace Gym_System.Core
             return lista;
         }
 
-        // 13. Total de ingresos (pagos + visitas) en el rango de fechas inclusivo; sirve para comparar periodos.
+        // 13. Total de ingresos (dbo.vw_Ingresos) en el rango de fechas inclusivo; sirve para comparar periodos.
         public decimal ObtenerTotalIngresosRango(DateTime fechaInicio, DateTime fechaFin)
         {
             ExigirReportes("Consultar ingresos de un rango de fechas");
@@ -748,13 +777,7 @@ namespace Gym_System.Core
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
                 conn.Open();
-                using (SqlCommand cmd = new SqlCommand(@"
-                    SELECT
-                        CAST(
-                            CAST(ISNULL((SELECT SUM(Monto) FROM Pagos WHERE Fecha >= @FechaInicio AND Fecha < @FinExclusivo), 0) AS DECIMAL(18, 2)) +
-                            CAST(ISNULL((SELECT SUM(Precio) FROM Visitas WHERE Fecha >= @FechaInicio AND Fecha < @FinExclusivo), 0) AS DECIMAL(18, 2))
-                        AS DECIMAL(18, 2)) AS Total;
-                ", conn))
+                using (SqlCommand cmd = new SqlCommand(ConIngresos(SumaIngresos + " WHERE i.Fecha >= @FechaInicio AND i.Fecha < @FinExclusivo;"), conn))
                 {
                     cmd.Parameters.Add("@FechaInicio", SqlDbType.DateTime).Value = rango.Inicio;
                     cmd.Parameters.Add("@FinExclusivo", SqlDbType.DateTime).Value = rango.FinExclusivo;
@@ -820,7 +843,7 @@ namespace Gym_System.Core
             return lista;
         }
 
-        // 15. Movimientos recientes: pagos de membresía y visitas mezclados, del más reciente al más antiguo
+        // 15. Movimientos recientes: pagos de membresía, visitas, ventas de productos y cancelaciones, del más reciente al más antiguo
         public List<ActividadReciente> ObtenerActividadReciente(int maximo)
         {
             ExigirReportes("Consultar movimientos recientes");
@@ -830,11 +853,12 @@ namespace Gym_System.Core
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
                 conn.Open();
-                using (SqlCommand cmd = new SqlCommand(@"
-                    SELECT TOP (@Maximo) EsVisita, Titulo, Detalle, Monto, Fecha
+                using (SqlCommand cmd = new SqlCommand(ConVentas(@"
+                    SELECT TOP (@Maximo) EsVisita, EsProducto, Titulo, Detalle, Monto, Fecha
                     FROM (
                         SELECT
                             CAST(0 AS BIT) AS EsVisita,
+                            CAST(0 AS BIT) AS EsProducto,
                             COALESCE(NULLIF(LTRIM(RTRIM(p.NombreSocioHistorico)), N''), NULLIF(LTRIM(RTRIM(mi.nombre)), N''), N'Socio desconocido') AS Titulo,
                             COALESCE(p.NombrePlanHistorico, me.nombre, N'Sin Membresía') AS Detalle,
                             p.Monto AS Monto,
@@ -846,15 +870,17 @@ namespace Gym_System.Core
                         UNION ALL
                         SELECT
                             CAST(1 AS BIT),
+                            CAST(0 AS BIT),
                             v.nombre,
                             N'Pase de día',
                             v.precio,
                             v.fecha,
                             v.id
                         FROM Visitas v
+                        {Productos}
                     ) AS Movimientos
                     ORDER BY Fecha DESC, Orden DESC
-                ", conn))
+                ", "{Productos}", MovimientosProductos), conn))
                 {
                     cmd.Parameters.Add("@Maximo", SqlDbType.Int).Value = Math.Max(1, maximo);
 
@@ -865,6 +891,7 @@ namespace Gym_System.Core
                             lista.Add(new ActividadReciente
                             {
                                 EsVisita = Convert.ToBoolean(reader["EsVisita"]),
+                                EsProducto = Convert.ToBoolean(reader["EsProducto"]),
                                 Titulo = reader["Titulo"].ToString(),
                                 Detalle = reader["Detalle"].ToString(),
                                 Monto = Convert.ToDecimal(reader["Monto"]),

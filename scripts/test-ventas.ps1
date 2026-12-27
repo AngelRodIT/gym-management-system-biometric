@@ -1,0 +1,608 @@
+﻿[CmdletBinding()]
+param(
+    [string]$RepoRoot,
+    [string]$SqlServerInstance = "",
+    [switch]$RequireSql
+)
+
+# Ventas de productos (migración 016) contra una base aislada que llega a la 015 real.
+# Usa Gym_System.Core.dll compilado en Release y un login restringido a rl_GymAppRuntime, como en producción.
+# Cubre los criterios de aceptación de la fase 1: permisos, total y folio, precios históricos, precio cambiado durante la
+# venta, reintento sin duplicar, productos retirados, cancelación (resta el día en que se cancela), reportes que cuadran con
+# la suma directa en SQL y membresías y visitas sin cambios.
+
+if ([string]::IsNullOrWhiteSpace($RepoRoot)) { $RepoRoot = Split-Path -Parent $PSScriptRoot }
+$RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path
+$ErrorActionPreference = "Stop"
+$passedChecks = 0
+$failedChecks = 0
+
+function Assert-Check {
+    param([string]$Name, [bool]$Success, [string]$Message = "")
+    if ($Success) { $script:passedChecks++; Write-Host "[PASS] $($Name): $Message" -ForegroundColor Green }
+    else { $script:failedChecks++; Write-Host "[FAIL] $($Name): $Message" -ForegroundColor Red }
+}
+
+function Invoke-LotesSql {
+    param([string]$ConnectionString, [string]$SqlScript)
+    $conn = New-Object System.Data.SqlClient.SqlConnection($ConnectionString)
+    $conn.Open()
+    try {
+        foreach ($lote in [regex]::Split($SqlScript, '(?im)^\s*GO\s*$')) {
+            if ([string]::IsNullOrWhiteSpace($lote)) { continue }
+            $cmd = $conn.CreateCommand(); $cmd.CommandTimeout = 120; $cmd.CommandText = $lote
+            [void]$cmd.ExecuteNonQuery()
+        }
+    } finally { $conn.Dispose() }
+}
+
+function Get-Escalar {
+    param([string]$ConnectionString, [string]$Sql)
+    $conn = New-Object System.Data.SqlClient.SqlConnection($ConnectionString)
+    $conn.Open()
+    try { $cmd = $conn.CreateCommand(); $cmd.CommandText = $Sql; return $cmd.ExecuteScalar() } finally { $conn.Dispose() }
+}
+
+Write-Host "=== Ventas de productos (migración 016) ===" -ForegroundColor Cyan
+
+$migPath = Join-Path $RepoRoot "database\migrations\016_ventas_productos.sql"
+$esquemaPath = Join-Path $RepoRoot "database\SistemaGimnasio.sql"
+$mig = Get-Content -LiteralPath $migPath -Raw -Encoding UTF8
+$esquema = Get-Content -LiteralPath $esquemaPath -Raw -Encoding UTF8
+$privilegios = Get-Content -LiteralPath (Join-Path $RepoRoot "scripts\Configure-SqlLeastPrivilege.sql") -Raw -Encoding UTF8
+
+# El cuerpo de cada procedimiento y de la vista es el mismo en la migración (texto dinámico, comillas dobladas) y en el esquema inicial.
+$procedimientos = @("usp_CategoriaProducto_Guardar", "usp_CategoriaProducto_CambiarEstado", "usp_Producto_Guardar", "usp_Producto_CambiarEstado", "usp_Venta_Registrar", "usp_Venta_Cancelar")
+foreach ($proc in $procedimientos) {
+    $enMig = [regex]::Match($mig, "(?s)N'(CREATE OR ALTER PROCEDURE dbo\.$proc\b.*?\nEND)';").Groups[1].Value.Replace("''", "'").Replace("`r", "")
+    $enBase = [regex]::Match($esquema, "(?s)(CREATE OR ALTER PROCEDURE dbo\.$proc\b.*?\nEND)\r?\nGO").Groups[1].Value.Replace("`r", "")
+    Assert-Check "Paridad de $proc entre migración y esquema" (($enMig.Length -gt 500) -and ($enMig -ceq $enBase)) "$($enMig.Length) caracteres"
+    $admin = if ($proc -eq "usp_Venta_Registrar") { $enMig -match '@ExigirAdmin = 0' -and $enMig -match "NOT IN \(N'admin', N'recepcion'\)" } else { $enMig -match '@ExigirAdmin = 1' }
+    Assert-Check "$proc valida el token y el rol, y tiene permiso de ejecución" ($admin -and ($enMig -match 'usp_SesionOperador_ValidarEnTransaccion') -and
+        ($privilegios -match "GRANT EXECUTE ON dbo\.$proc TO \[rl_GymAppRuntime\]") -and ($mig -match "GRANT EXECUTE ON dbo\.$proc TO \[rl_GymAppRuntime\]"))
+}
+$vistaMig = [regex]::Match($mig, "(?s)N'(CREATE OR ALTER VIEW dbo\.vw_Ingresos.*?);';").Groups[1].Value.Replace("''", "'").Replace("`r", "")
+$vistaBase = [regex]::Match($esquema, "(?s)(CREATE OR ALTER VIEW dbo\.vw_Ingresos.*?);\r?\nGO").Groups[1].Value.Replace("`r", "")
+Assert-Check "Paridad de dbo.vw_Ingresos entre migración y esquema" (($vistaMig.Length -gt 200) -and ($vistaMig -ceq $vistaBase)) "$($vistaMig.Length) caracteres"
+foreach ($tabla in @("CategoriasProducto", "Productos", "Ventas", "VentasDetalle", "VentasCanceladas")) {
+    Assert-Check "dbo.$($tabla): la aplicación solo lee (privilegios y migración)" (
+        ($privilegios -match "DENY INSERT, UPDATE, DELETE ON dbo\.$tabla TO \[rl_GymAppRuntime\]") -and ($mig -match "DENY INSERT, UPDATE, DELETE ON dbo\.$tabla TO \[rl_GymAppRuntime\]"))
+}
+
+if ([string]::IsNullOrWhiteSpace($SqlServerInstance)) {
+    if ($RequireSql) { Assert-Check "SQL Server" $false "Falta -SqlServerInstance" }
+    else { Write-Host "[SKIP] Indica -SqlServerInstance para la fase SQL." -ForegroundColor DarkYellow }
+    Write-Host "Ventas: $passedChecks pasaron, $failedChecks fallaron." -ForegroundColor Cyan
+    if ($failedChecks -gt 0) { exit 1 }; exit 0
+}
+
+$coreDll = Join-Path $RepoRoot "Sistema_Gimnasio\bin\Release\Gym_System.Core.dll"
+if (-not (Test-Path -LiteralPath $coreDll)) { Write-Host "[FAIL] Compila antes la solución en Release." -ForegroundColor Red; exit 1 }
+$cscExe = $env:ROSLYN_CSC_PATH
+$vsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+if ([string]::IsNullOrWhiteSpace($cscExe) -and (Test-Path -LiteralPath $vsWhere)) {
+    $cscExe = & $vsWhere -all -products * -requires Microsoft.Component.MSBuild -property installationPath 2>$null |
+        ForEach-Object { Join-Path $_ "MSBuild\Current\Bin\Roslyn\csc.exe" } | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+}
+if ([string]::IsNullOrWhiteSpace($cscExe)) { Write-Host "[FAIL] No se encontró csc.exe de Roslyn." -ForegroundColor Red; exit 1 }
+
+$codigo = @'
+using System;
+using System.Collections.Generic;
+using System.Data;
+using System.Data.SqlClient;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Text;
+using Gym_System.Core;
+
+public static class Prueba
+{
+    private const BindingFlags Todo = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+    private static string _cs, _login;
+
+    private static void Comprobar(string nombre, bool ok, string detalle = "")
+    {
+        Console.WriteLine((ok ? "PASS" : "FAIL") + "\t" + nombre + "\t" + (detalle ?? "").Replace("\r", " ").Replace("\n", " "));
+    }
+
+    private static T Sql<T>(string sql)
+    {
+        using (var c = new SqlConnection(_cs)) { c.Open(); using (var k = new SqlCommand(sql, c)) { object v = k.ExecuteScalar(); return v == null || v == DBNull.Value ? default(T) : (T)Convert.ChangeType(v, typeof(T), CultureInfo.InvariantCulture); } }
+    }
+
+    private static void Restringir(SqlConnection c)
+    {
+        using (var k = new SqlCommand("EXECUTE AS LOGIN = N'" + _login + "';", c)) k.ExecuteNonQuery();
+    }
+
+    private static Exception Error(Action a)
+    {
+        try { a(); return null; } catch (Exception ex) { return ex; }
+    }
+
+    private static string Texto(Exception ex) { return ex == null ? "sin error" : ex.GetType().Name + ": " + ex.Message; }
+
+    private static IDisposable Sesion(string usuario, string rol)
+    {
+        Assembly core = typeof(Autorizacion).Assembly;
+        long id = Sql<long>("SELECT id FROM dbo.Operadores WHERE usuario = N'" + usuario + "'");
+        object repo = Activator.CreateInstance(core.GetType("Gym_System.Core.Operadores_conexion"), Todo, null, new object[] { _cs }, null);
+        byte[] token = (byte[])repo.GetType().GetMethod("AbrirSesionServidor", Todo).Invoke(repo, new object[] { usuario, "HASH_" + usuario });
+        ConstructorInfo ctor = typeof(OperadorAutenticado).GetConstructors(Todo).OrderByDescending(c => c.GetParameters().Length).First();
+        object[] args = ctor.GetParameters().Select(p =>
+            p.ParameterType == typeof(byte[]) ? token :
+            p.ParameterType == typeof(long) ? (object)id :
+            p.ParameterType == typeof(DateTime) ? DateTime.UtcNow :
+            p.ParameterType == typeof(string) ? (p.Name == "rol" ? rol : p.Name == "usuario" ? usuario : "Prueba " + usuario) :
+            p.HasDefaultValue ? p.DefaultValue : Activator.CreateInstance(p.ParameterType)).ToArray();
+        MethodInfo usar = typeof(SesionOperador).GetMethod("UsarContextoTemporal", Todo);
+        object[] a2 = usar.GetParameters().Select(p => p.ParameterType == typeof(OperadorAutenticado) ? ctor.Invoke(args) : p.HasDefaultValue ? p.DefaultValue : null).ToArray();
+        return (IDisposable)usar.Invoke(null, a2);
+    }
+
+    private static byte[] Token()
+    {
+        return (byte[])((byte[])typeof(OperadorAutenticado).GetProperty("TokenSesionServidor", Todo).GetValue(SesionOperador.Actual, null)).Clone();
+    }
+
+    private static void ConfigurarAuditoria()
+    {
+        object auditoria = Activator.CreateInstance(typeof(Autorizacion).Assembly.GetType("Gym_System.Core.Auditoria_conexion"), Todo, null, new object[] { _cs }, null);
+        typeof(Auditoria).GetMethod("ConfigurarRepositorio", Todo).Invoke(null, new[] { auditoria });
+    }
+
+    // Como la aplicación: login restringido a rl_GymAppRuntime.
+    private static Ventas_conexion Ventas()
+    {
+        return (Ventas_conexion)Activator.CreateInstance(typeof(Ventas_conexion), Todo, null,
+            new object[] { _cs + ";Pooling=False", (Action<SqlConnection>)Restringir }, null);
+    }
+
+    // SQL directo con el login de la aplicación, saltándose Core.
+    private static Exception ComoAplicacion(string sql, Action<SqlCommand> parametros = null, CommandType tipo = CommandType.Text)
+    {
+        return Error(() =>
+        {
+            using (var c = new SqlConnection(_cs + ";Pooling=False"))
+            {
+                c.Open(); Restringir(c);
+                using (var k = new SqlCommand(sql, c) { CommandType = tipo })
+                {
+                    if (parametros != null) parametros(k);
+                    k.ExecuteNonQuery();
+                }
+            }
+        });
+    }
+
+    private static bool Numero(Exception ex, int numero) { return ex is SqlException && ((SqlException)ex).Number == numero; }
+    private static bool SinPermiso(Exception ex) { return ex is SqlException && (((SqlException)ex).Number == 229 || ((SqlException)ex).Number == 230); }
+
+    private static Producto P(string nombre) { return Ventas().ListarProductos(Autorizacion.TienePermisoActual(PermisoOperacion.GestionarProductos)).Single(p => p.Nombre == nombre); }
+
+    private static SolicitudVenta Pedido(string referencia, string medio, params object[] pares)
+    {
+        SolicitudVenta s = new SolicitudVenta { ReferenciaOperacion = referencia, MedioPago = medio };
+        for (int i = 0; i < pares.Length; i += 2)
+        {
+            Producto p = (Producto)pares[i];
+            s.Renglones.Add(new RenglonSolicitud { ProductoId = p.Id, Cantidad = (int)pares[i + 1], PrecioVisto = p.Precio });
+        }
+        return s;
+    }
+
+    private static int Ventas_() { return Sql<int>("SELECT COUNT(*) FROM dbo.Ventas"); }
+    private static string D(decimal d) { return d.ToString("0.00", CultureInfo.InvariantCulture); }
+
+    // Suma directa en SQL, sin la vista: pagos + visitas + ventas - ventas canceladas en el rango [desde, hasta).
+    private static decimal Directa(DateTime? desde = null, DateTime? hasta = null, bool conVentas = true)
+    {
+        string f = desde.HasValue
+            ? " >= '" + desde.Value.ToString("yyyyMMdd", CultureInfo.InvariantCulture) + "' AND {0} < '" + hasta.Value.ToString("yyyyMMdd", CultureInfo.InvariantCulture) + "'"
+            : null;
+        Func<string, string> donde = col => f == null ? "" : " WHERE " + col + string.Format(f, col);
+        return Sql<decimal>("SELECT CAST(ISNULL((SELECT SUM(Monto) FROM dbo.Pagos" + donde("Fecha") + "), 0) + ISNULL((SELECT SUM(precio) FROM dbo.Visitas" + donde("fecha") +
+            "), 0)" + (conVentas ? " + ISNULL((SELECT SUM(Total) FROM dbo.Ventas" + donde("FechaHora") + "), 0) - ISNULL((SELECT SUM(v.Total) FROM dbo.VentasCanceladas c JOIN dbo.Ventas v ON v.id = c.VentaId" +
+            donde("c.FechaHora") + "), 0)" : "") + " AS DECIMAL(18, 2))");
+    }
+
+    // Todo lo que muestran Inicio y Pagos, en una línea comparable.
+    private static string Reportes(DateTime hoy, out Dictionary<string, decimal> valores)
+    {
+        Pagos_conexion p = new Pagos_conexion(_cs);
+        var semana = ReportesPeriodoCalculador.CalcularSemanaLunesADomingo(hoy);
+        var mes = ReportesPeriodoCalculador.CalcularRangoMes(hoy);
+        valores = new Dictionary<string, decimal>
+        {
+            { "total", p.ObtenerTotal() },
+            { "dia", p.ObtenerTotalDias(hoy) },
+            { "ayer", p.ObtenerTotalIngresosRango(hoy.AddDays(-1), hoy.AddDays(-1)) },
+            { "semana", p.ObtenerTotalSemana(hoy) },
+            { "mes", p.ObtenerTotalMes(hoy) },
+            { "rangoMes", p.ObtenerTotalIngresosRango(mes.InicioMes, mes.UltimoDiaMes) },
+            { "graficaSemana", p.ObtenerPagosSemanaActual(hoy).Sum(x => x.Total) },
+            { "graficaMes", p.ObtenerPagosPorSemanaDelMesActual(hoy).Sum(x => x.Total) },
+            { "graficaAnios", p.ObtenerPagosPorMesDeCadaAnio().Sum(x => x.Total) },
+            { "rangoSemana", p.ObtenerTotalIngresosRango(semana.Lunes, semana.Domingo) }
+        };
+        return string.Join(";", valores.Select(kv => kv.Key + "=" + D(kv.Value)));
+    }
+
+    // Lo propio de membresías y visitas, que no debe cambiar con las ventas.
+    private static string MembresiasYVisitas(DateTime hoy)
+    {
+        Pagos_conexion p = new Pagos_conexion(_cs);
+        DateTime desde = hoy.AddYears(-3);
+        var visitas = p.ObtenerTotalesVisitasPorFecha(desde, hoy);
+        return string.Join("|", p.ReportePagosConNombreMembresia(desde, hoy).Select(x => x.NombreMembresia + "=" + D(x.Monto))) +
+            "|visitas=" + D(visitas.TotalVisitas) + "/" + visitas.TotalIds +
+            "|pagosPeriodo=" + p.ObtenerPagosDelPeriodo(desde, hoy).Count +
+            "|esperado=" + D(p.ObtenerTotalEsperadoPagado()) +
+            "|recientes=" + string.Join(",", p.ObtenerActividadReciente(50).Where(a => !a.EsProducto).Select(a => a.Titulo + ":" + D(a.Monto)));
+    }
+
+    public static int Main(string[] args)
+    {
+        Console.OutputEncoding = new UTF8Encoding(false);
+        _cs = args[0]; _login = args[1];
+        string archivoBase = args[3];
+        try
+        {
+            ConfigurarAuditoria();
+            if (args[2] == "base") { Base(archivoBase); return 0; }
+            Correr(archivoBase);
+        }
+        catch (Exception ex) { Comprobar("La prueba terminó", false, ex.ToString()); }
+        return 0;
+    }
+
+    // Antes de la 016: los reportes, con el código nuevo, sobre una base que aún no tiene ventas.
+    private static void Base(string archivo)
+    {
+        using (Sesion("jefa", RolOperador.Admin))
+        {
+            Dictionary<string, decimal> v;
+            string reportes = Reportes(DateTime.Today, out v);
+            File.WriteAllText(archivo, reportes + "\n" + MembresiasYVisitas(DateTime.Today) + "\n" + D(Directa(conVentas: false)), Encoding.UTF8);
+            Comprobar("Sin la migración 016, Inicio y Pagos funcionan y cuadran con pagos + visitas", v["total"] == Directa(conVentas: false) && v["total"] > 0 &&
+                v["dia"] == Directa(DateTime.Today, DateTime.Today.AddDays(1), false), reportes);
+            ResultadoMigraciones r = new ComprobacionMigraciones_(_cs).Comprobar();
+            Comprobar("Sin la 016, el aviso de migraciones la indica", r.Faltan.Contains("016") && r.Detalle.Contains("Ventas:"), string.Join(",", r.Faltan));
+            Exception sinEsquema = Error(() => Ventas().ListarProductos(false));
+            Comprobar("Sin la 016, Ventas avisa que falta la migración y no falla de otra forma", sinEsquema is EsquemaIncompletoException && sinEsquema.Message.Contains("016"), Texto(sinEsquema));
+        }
+    }
+
+    private static void Correr(string archivoBase)
+    {
+        string[] linea = File.ReadAllLines(archivoBase, Encoding.UTF8);
+        DateTime hoy = DateTime.Today;
+        Dictionary<string, decimal> antes = null, valores = null;
+
+        using (Sesion("jefa", RolOperador.Admin))
+        {
+            Comprobar("Con la 016 y sin ventas, Inicio y Pagos dan exactamente lo mismo que antes", Reportes(hoy, out antes) == linea[0] && MembresiasYVisitas(hoy) == linea[1],
+                Reportes(hoy, out antes) + " / " + linea[0]);
+            ResultadoMigraciones r = new ComprobacionMigraciones_(_cs).Comprobar();
+            Comprobar("Con la 016 el aviso de migraciones no la reclama", !r.Faltan.Contains("016") && !r.SinAcceso.Contains("016") && !r.Incompletas.Contains("016"), r.Detalle);
+        }
+
+        Ventas_conexion ventas = Ventas();
+
+        // ----- Catálogo: solo administración, también saltándose Core -----
+        using (Sesion("recep", RolOperador.Recepcion))
+        {
+            Comprobar("Recepción no puede crear, editar ni retirar categorías o productos desde Core",
+                Error(() => ventas.GuardarCategoria(null, "Bebidas")) is AutorizacionException && Error(() => ventas.GuardarProducto(null, 1, "Agua", 10)) is AutorizacionException &&
+                Error(() => ventas.CambiarEstadoProducto(1, false)) is AutorizacionException && Error(() => ventas.CambiarEstadoCategoria(1, false)) is AutorizacionException &&
+                Error(() => ventas.ListarProductos(true)) is AutorizacionException && Error(() => ventas.CancelarVenta(1, null)) is AutorizacionException);
+
+            byte[] token = Token();
+            Exception porProcedimiento = ComoAplicacion("dbo.usp_CategoriaProducto_Guardar", k => { k.Parameters.AddWithValue("@TokenSesion", token); k.Parameters.AddWithValue("@Nombre", "Atajo"); }, CommandType.StoredProcedure);
+            Exception directo = ComoAplicacion("INSERT INTO dbo.CategoriasProducto (Nombre) VALUES (N'Atajo');");
+            Comprobar("El servidor tampoco deja a recepción cambiar el catálogo: ni con su token ni con SQL directo",
+                Numero(porProcedimiento, 50097) && SinPermiso(directo) && Sql<int>("SELECT COUNT(*) FROM dbo.CategoriasProducto") == 0, Texto(porProcedimiento) + " / " + Texto(directo));
+        }
+
+        long bebidas, suplementos;
+        Producto agua, proteina, barra;
+        using (Sesion("jefa", RolOperador.Admin))
+        {
+            bebidas = ventas.GuardarCategoria(null, "  Bebidas ");
+            suplementos = ventas.GuardarCategoria(null, "Suplementos");
+            Exception doble = Error(() => ventas.GuardarCategoria(null, "bebidas"));
+            Comprobar("Un administrador crea categorías; dos activas no se llaman igual", bebidas > 0 && suplementos > 0 && doble is VentasException && ((VentasException)doble).Numero == 50155 &&
+                Sql<string>("SELECT Nombre FROM dbo.CategoriasProducto WHERE id = " + bebidas) == "Bebidas", Texto(doble));
+
+            ventas.GuardarProducto(null, bebidas, "Agua 1 L", 20m);
+            ventas.GuardarProducto(null, suplementos, "Proteína en polvo", 45.50m);
+            ventas.GuardarProducto(null, suplementos, "Barra de proteína", 30m);
+            Exception negativo = Error(() => ventas.GuardarProducto(null, bebidas, "Gratis", -1m));
+            Exception tresDecimales = Error(() => ventas.GuardarProducto(null, bebidas, "Raro", 1.005m));
+            Comprobar("Crea productos con precio; rechaza precios negativos o con más de dos decimales", ventas.ListarProductos(false).Count == 3 && negativo is ArgumentException && tresDecimales is ArgumentException,
+                Texto(negativo));
+
+            Exception conProductos = Error(() => ventas.CambiarEstadoCategoria(bebidas, false));
+            Comprobar("No se retira una categoría con productos activos", conProductos is VentasException && ((VentasException)conProductos).Numero == 50154 &&
+                ventas.ListarCategorias(false).Count == 2, Texto(conProductos));
+            Comprobar("Las altas del catálogo quedan auditadas a nombre del administrador",
+                Sql<int>("SELECT COUNT(*) FROM dbo.AuditoriaOperaciones WHERE categoria = N'VENTA' AND operadorUsuario = N'jefa' AND operacion IN (N'CATEGORIA_CREAR', N'PRODUCTO_CREAR')") == 5);
+            agua = P("Agua 1 L");
+            proteina = P("Proteína en polvo");
+            barra = P("Barra de proteína");
+        }
+
+
+        Venta primera, segunda;
+        string referencia = CobroReferencia.GenerarNueva();
+
+        // ----- Venta en recepción -----
+        using (Sesion("recep", RolOperador.Recepcion))
+        {
+            Comprobar("Recepción ve solo lo que se vende, sin poder ver el catálogo completo", ventas.ListarProductos(false).Count == 3 && ventas.ListarCategorias(false).Count == 2 &&
+                Error(() => ventas.ListarCategorias(true)) is AutorizacionException);
+
+            DateTime antesDeVender = DateTime.Now.AddSeconds(-5);
+            primera = ventas.RegistrarVenta(Pedido(referencia, "Efectivo", agua, 2, proteina, 1));
+            Comprobar("Una venta con varios productos y cantidades guarda el total correcto y un solo folio",
+                primera.Total == 85.50m && primera.Folio == "VTA-000001" && primera.Renglones.Count == 2 && Ventas_() == 1 &&
+                Sql<int>("SELECT COUNT(*) FROM dbo.VentasDetalle WHERE VentaId = " + primera.Id) == 2 &&
+                Sql<decimal>("SELECT SUM(Importe) FROM dbo.VentasDetalle WHERE VentaId = " + primera.Id) == 85.50m && !primera.EraExistente,
+                primera.Folio + " " + D(primera.Total));
+            Comprobar("El servidor pone la hora y el operador; queda auditada en la misma operación",
+                primera.FechaHora >= antesDeVender && primera.FechaHora <= DateTime.Now.AddSeconds(5) && primera.OperadorUsuario == "recep" && primera.MedioPago == "Efectivo" &&
+                Sql<int>("SELECT COUNT(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'VENTA_REGISTRAR' AND entidadId = " + primera.Id + " AND operadorUsuario = N'recep' AND detalle LIKE N'Folio=VTA-000001; Total=85.50 MXN%'") == 1,
+                primera.FechaHora.ToString("s"));
+
+            Venta repetida = ventas.RegistrarVenta(Pedido(referencia, "Efectivo", agua, 2, proteina, 1));
+            Comprobar("Repetir la confirmación tras una falla no duplica la venta", repetida.EraExistente && repetida.Id == primera.Id && Ventas_() == 1 &&
+                Sql<int>("SELECT COUNT(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'VENTA_REGISTRAR'") == 1);
+
+            Exception otroContenido = Error(() => ventas.RegistrarVenta(Pedido(referencia, "Efectivo", agua, 3)));
+            Exception otroMedio = Error(() => ventas.RegistrarVenta(Pedido(referencia, "Tarjeta", agua, 2, proteina, 1)));
+            Comprobar("La misma referencia con otro contenido o medio de pago se rechaza", otroContenido is VentasException && ((VentasException)otroContenido).Numero == 50153 &&
+                otroMedio is VentasException && Ventas_() == 1, Texto(otroContenido));
+
+            Exception sinMedio = Error(() => ventas.RegistrarVenta(Pedido(CobroReferencia.GenerarNueva(), "", agua, 1)));
+            Exception vacia = Error(() => ventas.RegistrarVenta(Pedido(CobroReferencia.GenerarNueva(), "Efectivo")));
+            Exception cero = Error(() => ventas.RegistrarVenta(new SolicitudVenta { ReferenciaOperacion = CobroReferencia.GenerarNueva(), MedioPago = "Efectivo",
+                Renglones = { new RenglonSolicitud { ProductoId = agua.Id, Cantidad = 0, PrecioVisto = agua.Precio } } }));
+            Comprobar("Sin medio de pago, sin productos o con cantidad 0 no se vende", sinMedio is ArgumentException && vacia is ArgumentException && cero is ArgumentException && Ventas_() == 1);
+
+            byte[] token = Token();
+            Exception precioInventado = ComoAplicacion("dbo.usp_Venta_Registrar", k =>
+            {
+                k.Parameters.AddWithValue("@TokenSesion", token); k.Parameters.AddWithValue("@ReferenciaOperacion", CobroReferencia.GenerarNueva());
+                k.Parameters.AddWithValue("@MedioPago", "Efectivo"); k.Parameters.Add("@Renglones", SqlDbType.Xml).Value = "<r n=\"1\" p=\"" + agua.Id + "\" c=\"5\" precio=\"1.00\"/>";
+                k.Parameters.AddWithValue("@TotalEsperado", 5m);
+            }, CommandType.StoredProcedure);
+            Exception insertDirecto = ComoAplicacion("INSERT INTO dbo.Ventas (FechaHora, Total, MedioPago, OperadorId, OperadorUsuario, OperadorNombreHistorico, ReferenciaOperacion) SELECT GETDATE(), 1, N'Efectivo', id, usuario, usuario, N'x' FROM dbo.Operadores WHERE usuario = N'recep';");
+            Exception tocar = ComoAplicacion("UPDATE dbo.Ventas SET Total = 0;");
+            Exception borrar = ComoAplicacion("DELETE FROM dbo.VentasDetalle;");
+            Comprobar("Saltándose Core no se cobra a otro precio ni se escriben, cambian o borran ventas", Numero(precioInventado, 50152) && SinPermiso(insertDirecto) && SinPermiso(tocar) && SinPermiso(borrar) &&
+                Ventas_() == 1 && Sql<decimal>("SELECT Total FROM dbo.Ventas WHERE id = " + primera.Id) == 85.50m, Texto(precioInventado) + " / " + Texto(tocar));
+
+            segunda = ventas.RegistrarVenta(Pedido(CobroReferencia.GenerarNueva(), "Tarjeta", barra, 1));
+        }
+
+        // ----- Precio cambiado y producto retirado -----
+        using (Sesion("jefa", RolOperador.Admin))
+        {
+            ventas.GuardarProducto(agua.Id, bebidas, "Agua 1 L", 22m);
+            Venta guardada = ventas.ObtenerVenta(primera.Id);
+            Comprobar("Cambiar el precio después no altera la venta ni su comprobante",
+                guardada.Total == 85.50m && guardada.Renglones.First(r => r.ProductoId == agua.Id).PrecioUnitario == 20m && guardada.Renglones.First(r => r.ProductoId == agua.Id).Importe == 40m &&
+                P("Agua 1 L").Precio == 22m && Sql<int>("SELECT COUNT(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'PRODUCTO_EDITAR' AND detalle LIKE N'%Precio: 20.00 -> 22.00%'") == 1);
+
+            ventas.CambiarEstadoProducto(barra.Id, false);
+        }
+
+        using (Sesion("recep", RolOperador.Recepcion))
+        {
+            string otra = CobroReferencia.GenerarNueva();
+            Exception viejo = Error(() => ventas.RegistrarVenta(Pedido(otra, "Efectivo", agua, 1)));
+            Comprobar("Si el precio cambia mientras se vende, el sistema avisa y no cobra el importe anterior", viejo is CatalogoCambiadoException && Ventas_() == 2, Texto(viejo));
+
+            Venta actualizada = ventas.RegistrarVenta(Pedido(otra, "Efectivo", P("Agua 1 L"), 1));
+            Comprobar("Con el precio vigente la misma venta se cobra", actualizada.Total == 22m && Ventas_() == 3);
+
+            Exception retirado = Error(() => ventas.RegistrarVenta(Pedido(CobroReferencia.GenerarNueva(), "Efectivo", barra, 1)));
+            Venta anterior = ventas.ObtenerVenta(segunda.Id);
+            Comprobar("Un producto retirado no se puede vender y sigue visible en ventas anteriores",
+                retirado is CatalogoCambiadoException && !ventas.ListarProductos(false).Any(p => p.Id == barra.Id) && anterior.Renglones.Single().Nombre == "Barra de proteína" &&
+                ventas.ListarVentas(hoy, hoy).Any(v => v.Id == segunda.Id && v.ProductosTexto == "Barra de proteína"), Texto(retirado));
+        }
+
+        // Una sesión confirmó la venta y, al ejecutarse, ya entró otra: no se cobra a su nombre (#120).
+        using (Sesion("recep", RolOperador.Recepcion))
+        {
+            long deRecep = SesionOperador.Generacion;
+            using (Sesion("jefa", RolOperador.Admin))
+            {
+                Exception cruzada = Error(() => ventas.RegistrarVenta(Pedido(CobroReferencia.GenerarNueva(), "Efectivo", P("Agua 1 L"), 1), deRecep));
+                Comprobar("Una venta confirmada en otra sesión no se registra en la actual", cruzada is AutorizacionException && Ventas_() == 3, Texto(cruzada));
+            }
+        }
+
+        // ----- Reportes con ventas -----
+        Func<string> cuadre = () =>
+        {
+            Reportes(hoy, out valores);
+            var semana = ReportesPeriodoCalculador.CalcularSemanaLunesADomingo(hoy);
+            var mes = ReportesPeriodoCalculador.CalcularRangoMes(hoy);
+            var esperado = new Dictionary<string, decimal>
+            {
+                { "total", Directa() }, { "graficaAnios", Directa() },
+                { "dia", Directa(hoy, hoy.AddDays(1)) }, { "ayer", Directa(hoy.AddDays(-1), hoy) },
+                { "semana", Directa(semana.Lunes, semana.FinExclusivo) }, { "graficaSemana", Directa(semana.Lunes, semana.FinExclusivo) }, { "rangoSemana", Directa(semana.Lunes, semana.FinExclusivo) },
+                { "mes", Directa(mes.InicioMes, mes.FinExclusivo) }, { "rangoMes", Directa(mes.InicioMes, mes.FinExclusivo) }, { "graficaMes", Directa(mes.InicioMes, mes.FinExclusivo) }
+            };
+            return string.Join(";", esperado.Where(kv => valores[kv.Key] != kv.Value).Select(kv => kv.Key + "=" + D(valores[kv.Key]) + " (SQL " + D(kv.Value) + ")"));
+        };
+
+        using (Sesion("jefa", RolOperador.Admin))
+        {
+            Pagos_conexion pagos = new Pagos_conexion(_cs);
+            string diferencias = cuadre();
+            var productos = pagos.ObtenerTotalesProductosPorFecha(hoy, hoy);
+            Comprobar("Inicio, Pagos y la suma directa en SQL coinciden con ventas", diferencias.Length == 0 && valores["total"] == antes["total"] + 85.50m + 30m + 22m, diferencias);
+            Comprobar("Pagos muestra los productos aparte", productos.TotalProductos == 137.50m && productos.Ventas == 3 && productos.Canceladas == 0, D(productos.TotalProductos) + "/" + productos.Ventas);
+            Comprobar("Los cobros de membresías y visitas dan los mismos resultados que antes", MembresiasYVisitas(hoy) == linea[1], MembresiasYVisitas(hoy));
+            List<ActividadReciente> recientes = pagos.ObtenerActividadReciente(50);
+            Comprobar("Los movimientos recientes incluyen las ventas", recientes.Count(a => a.EsProducto) == 3 && recientes.Any(a => a.EsProducto && a.Titulo == "Agua 1 L ×2 y 1 más" && a.Monto == 85.50m),
+                string.Join(", ", recientes.Where(a => a.EsProducto).Select(a => a.Titulo + "=" + D(a.Monto))));
+
+            // El rol de la aplicación puede leer la vista de ingresos.
+            Comprobar("La aplicación lee dbo.vw_Ingresos con sus permisos", ComoAplicacion("SELECT COUNT(*) FROM dbo.vw_Ingresos;") == null);
+        }
+
+        // ----- Cancelación -----
+        // Venta de ayer (la escribe el DBA en la prueba): cancelarla hoy no cambia el día de ayer.
+        long deAyer = Sql<long>(@"DECLARE @op BIGINT = (SELECT id FROM dbo.Operadores WHERE usuario = N'recep'), @id BIGINT;
+            INSERT INTO dbo.Ventas (FechaHora, Total, MedioPago, OperadorId, OperadorUsuario, OperadorNombreHistorico, ReferenciaOperacion)
+            VALUES (DATEADD(DAY, -1, CONVERT(DATETIME, CONVERT(DATE, GETDATE()))) + '12:00', 40, N'Efectivo', @op, N'recep', N'Recepción', N'venta-de-ayer');
+            SET @id = SCOPE_IDENTITY();
+            INSERT INTO dbo.VentasDetalle (VentaId, Renglon, ProductoId, NombreHistorico, CategoriaHistorica, PrecioUnitario, Cantidad, Importe)
+            VALUES (@id, 1, " + agua.Id + @", N'Agua 1 L', N'Bebidas', 20, 2, 40);
+            SELECT @id;");
+
+        using (Sesion("recep", RolOperador.Recepcion))
+        {
+            byte[] token = Token();
+            Exception directo = ComoAplicacion("dbo.usp_Venta_Cancelar", k => { k.Parameters.AddWithValue("@TokenSesion", token); k.Parameters.AddWithValue("@VentaId", primera.Id); }, CommandType.StoredProcedure);
+            Exception insert = ComoAplicacion("INSERT INTO dbo.VentasCanceladas (VentaId, FechaHora, OperadorId, OperadorUsuario, OperadorNombreHistorico) SELECT " + primera.Id + ", GETDATE(), id, usuario, usuario FROM dbo.Operadores WHERE usuario = N'recep';");
+            Comprobar("Recepción no puede cancelar ventas: ni desde Core ni con su token ni con SQL directo", Error(() => ventas.CancelarVenta(primera.Id, "x")) is AutorizacionException &&
+                Numero(directo, 50097) && SinPermiso(insert) && Sql<int>("SELECT COUNT(*) FROM dbo.VentasCanceladas") == 0, Texto(directo));
+        }
+
+        using (Sesion("jefa", RolOperador.Admin))
+        {
+            Dictionary<string, decimal> conVentas;
+            Reportes(hoy, out conVentas);
+            bool cancelada = ventas.CancelarVenta(primera.Id, "   ");
+            bool otraVez = ventas.CancelarVenta(primera.Id, "de nuevo");
+            bool deAyerCancelada = ventas.CancelarVenta(deAyer, "  Cliente devolvió\n el producto ");
+            Venta v = ventas.ObtenerVenta(primera.Id);
+            Comprobar("Un administrador cancela la venta completa, con motivo opcional; la venta se conserva",
+                cancelada && !otraVez && deAyerCancelada && v.Cancelada && v.MotivoCancelacion == null && v.Renglones.Count == 2 && v.Total == 85.50m && Ventas_() == 4 &&
+                Sql<int>("SELECT COUNT(*) FROM dbo.VentasCanceladas") == 2 &&
+                Sql<string>("SELECT Motivo FROM dbo.VentasCanceladas WHERE VentaId = " + deAyer) == "Cliente devolvió el producto" &&
+                Sql<int>("SELECT COUNT(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'VENTA_CANCELAR' AND operadorUsuario = N'jefa'") == 2);
+
+            string diferencias = cuadre();
+            Comprobar("Inicio, Pagos y la suma directa en SQL coinciden con ventas canceladas", diferencias.Length == 0, diferencias);
+            Comprobar("La cancelación resta el día en que se hace; los días anteriores no cambian",
+                valores["dia"] == conVentas["dia"] - 85.50m - 40m && valores["ayer"] == conVentas["ayer"] && valores["total"] == conVentas["total"] - 85.50m - 40m,
+                "hoy " + D(conVentas["dia"]) + " -> " + D(valores["dia"]) + ", ayer " + D(conVentas["ayer"]) + " -> " + D(valores["ayer"]));
+            var productos = new Pagos_conexion(_cs).ObtenerTotalesProductosPorFecha(hoy, hoy);
+            Comprobar("Pagos muestra el neto de productos del periodo", productos.TotalProductos == 137.50m - 85.50m - 40m && productos.Ventas == 3 && productos.Canceladas == 2,
+                D(productos.TotalProductos));
+            Comprobar("El historial marca la venta cancelada", ventas.ListarVentas(hoy, hoy).Single(x => x.Id == primera.Id).Cancelada &&
+                new Pagos_conexion(_cs).ObtenerActividadReciente(50).Any(a => a.EsProducto && a.Titulo == "Venta cancelada" && a.Monto == -85.50m));
+        }
+    }
+
+    // Comprobación de migraciones con el login de la aplicación.
+    private sealed class ComprobacionMigraciones_
+    {
+        private readonly ComprobacionMigraciones _c;
+        public ComprobacionMigraciones_(string cs)
+        {
+            _c = (ComprobacionMigraciones)Activator.CreateInstance(typeof(ComprobacionMigraciones), Todo, null, new object[] { cs + ";Pooling=False", (Action<SqlConnection>)Restringir }, null);
+        }
+        public ResultadoMigraciones Comprobar() { return _c.Comprobar(); }
+    }
+}
+'@
+
+$dbName = "SistemaGimnasio_TestVentas_" + [guid]::NewGuid().ToString("N").Substring(0, 8)
+$login = "gymtest_" + $dbName.Substring($dbName.Length - 8)
+$tempDir = Join-Path ([IO.Path]::GetTempPath()) $dbName
+$masterCs = "Data Source=$SqlServerInstance;Initial Catalog=master;Integrated Security=True;Connect Timeout=30"
+$testCs = "Data Source=$SqlServerInstance;Initial Catalog=$dbName;Integrated Security=True;Connect Timeout=30"
+try {
+    New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
+    Copy-Item -LiteralPath $coreDll -Destination $tempDir
+    $fuente = Join-Path $tempDir "Prueba.cs"; $exe = Join-Path $tempDir "Prueba.exe"
+    [IO.File]::WriteAllText($fuente, $codigo, (New-Object System.Text.UTF8Encoding($true)))
+    $salida = & $cscExe /nologo /target:exe "/out:$exe" /r:System.dll /r:System.Core.dll /r:System.Data.dll "/r:$(Join-Path $tempDir 'Gym_System.Core.dll')" $fuente 2>&1
+    if (-not (Test-Path -LiteralPath $exe)) { throw "No compiló la prueba: $($salida -join '; ')" }
+
+    # Base que llega hasta la 015 real: el esquema histórico v1 y las migraciones 001 a 015 en orden, con sus privilegios.
+    Invoke-LotesSql $masterCs "CREATE DATABASE [$dbName];"
+    $ddl = Get-Content -LiteralPath (Join-Path $RepoRoot "scripts\fixtures\SistemaGimnasio_v1_inicial.sql") -Raw -Encoding UTF8
+    $ddl = [regex]::Replace($ddl, '(?im)^\s*USE\s+master\s*;.*$', '')
+    $ddl = [regex]::Replace($ddl, "(?is)IF\s+DB_ID\('SistemaGimnasio'\).*?END\s*;?", '')
+    $ddl = [regex]::Replace($ddl, '(?im)^\s*USE\s+\[?SistemaGimnasio\]?\s*;.*$', '')
+    Invoke-LotesSql $testCs $ddl
+    $anteriores = @(Get-ChildItem -LiteralPath (Join-Path $RepoRoot "database\migrations") -Filter "*.sql" | Where-Object { $_.Name -lt "016" } | Sort-Object Name)
+    foreach ($archivo in $anteriores) { Invoke-LotesSql $testCs (Get-Content -LiteralPath $archivo.FullName -Raw -Encoding UTF8) }
+
+    Invoke-LotesSql $testCs "IF DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime') IS NULL CREATE ROLE rl_GymAppRuntime; CREATE LOGIN [$login] WITH PASSWORD = N'$([guid]::NewGuid().ToString())aA1!', CHECK_POLICY = OFF; CREATE USER [$login] FOR LOGIN [$login]; ALTER ROLE rl_GymAppRuntime ADD MEMBER [$login];"
+    $sqlPriv = $privilegios -replace '\$\(AppSqlUser\)', $login
+    $sqlPriv = [regex]::Replace($sqlPriv, '(?im)^\s*:.*$', '')
+    $sqlPriv = [regex]::Replace($sqlPriv, '(?im)^\s*USE\s+\[?SistemaGimnasio\]?\s*;?\s*$', '')
+    Invoke-LotesSql $testCs $sqlPriv
+
+    # Datos reales de membresías y visitas: hoy, ayer, este mes y el año pasado.
+    Invoke-LotesSql $testCs @"
+INSERT INTO dbo.Operadores (usuario, nombreCompleto, rol, claveHash, claveSal, claveIteraciones, claveAlgoritmo, activo, requiereCambioClave) VALUES
+ (N'jefa', N'Jefa de Prueba', N'admin', N'HASH_jefa', N'SAL', 600000, N'PBKDF2-SHA256', 1, 0),
+ (N'recep', N'Recepción de Prueba', N'recepcion', N'HASH_recep', N'SAL', 600000, N'PBKDF2-SHA256', 1, 0);
+INSERT INTO dbo.Membresias (nombre, duracion, precio, unidadDuracion) VALUES (N'Mensual', 1, 450, N'Meses'), (N'Semanal', 1, 150, N'Semanas');
+DECLARE @h DATETIME = CONVERT(DATE, GETDATE()), @m BIGINT = (SELECT MIN(id) FROM dbo.Membresias), @s BIGINT = (SELECT MAX(id) FROM dbo.Membresias), @op BIGINT = (SELECT id FROM dbo.Operadores WHERE usuario = N'recep');
+INSERT INTO dbo.Miembros (nombre, telefono, estado, fechaRegistro, fechaInicio, fechaFin, idMembresia) VALUES
+ (N'Ana Activa', N'5550001111', N'Activo', @h, @h, DATEADD(MONTH, 1, @h), @m), (N'Beto Semanal', NULL, N'Activo', @h, @h, DATEADD(DAY, 7, @h), @s);
+INSERT INTO dbo.Pagos (IdMembresia, IdMiembro, Fecha, Monto, NombreSocioHistorico, NombrePlanHistorico, MedioPago, OperadorId, OperadorUsuario)
+SELECT f.Plan_, (SELECT MIN(id) FROM dbo.Miembros), f.Fecha, f.Monto, N'Ana Activa', N'Mensual', N'Efectivo', @op, N'recep'
+FROM (VALUES (@m, DATEADD(HOUR, 9, @h), 450.00), (@s, DATEADD(HOUR, 10, DATEADD(DAY, -1, @h)), 150.00), (@m, DATEADD(YEAR, -1, @h), 400.00), (@m, DATEADD(DAY, -20, @h), 450.00)) f(Plan_, Fecha, Monto);
+INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visita hoy', DATEADD(HOUR, 8, @h), 60), (N'Visita ayer', DATEADD(DAY, -1, @h), 50), (N'Visita antigua', DATEADD(MONTH, -14, @h), 80);
+"@
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo($exe, "`"$testCs`" `"$login`" base `"$(Join-Path $tempDir 'base.txt')`"")
+    $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $lineasBase = $proc.StandardOutput.ReadToEnd() -split "`r?`n"; $proc.WaitForExit()
+
+    # Actualización a la 016, dos veces: añade sus objetos y permisos sin tocar los datos.
+    $resumenDatos = "SELECT CONCAT((SELECT CHECKSUM_AGG(CHECKSUM(*)) FROM dbo.Miembros), '|', (SELECT CHECKSUM_AGG(CHECKSUM(*)) FROM dbo.Pagos), '|', (SELECT CHECKSUM_AGG(CHECKSUM(*)) FROM dbo.Visitas), '|', (SELECT COUNT(*) FROM dbo.Pagos), '|', (SELECT COUNT(*) FROM dbo.AuditoriaOperaciones));"
+    $contarObjetos = "SELECT (SELECT COUNT(*) FROM sys.tables WHERE name IN (N'CategoriasProducto', N'Productos', N'Ventas', N'VentasDetalle', N'VentasCanceladas')) + (SELECT COUNT(*) FROM sys.views WHERE name = N'vw_Ingresos') + (SELECT COUNT(*) FROM sys.procedures p WHERE p.name IN (N'usp_CategoriaProducto_Guardar', N'usp_CategoriaProducto_CambiarEstado', N'usp_Producto_Guardar', N'usp_Producto_CambiarEstado', N'usp_Venta_Registrar', N'usp_Venta_Cancelar') AND EXISTS (SELECT 1 FROM sys.database_permissions d WHERE d.major_id = p.object_id AND d.permission_name = N'EXECUTE' AND d.state = 'G' AND d.grantee_principal_id = DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime')));"
+    $datosAntes = Get-Escalar $testCs $resumenDatos; $objetosAntes = [int](Get-Escalar $testCs $contarObjetos)
+    Invoke-LotesSql $testCs $mig
+    Invoke-LotesSql $testCs $mig
+    $datosDespues = Get-Escalar $testCs $resumenDatos; $objetos = [int](Get-Escalar $testCs $contarObjetos)
+    Assert-Check "Una base en la 015 real se actualiza a la 016 (dos veces) sin cambiar datos" (($anteriores.Count -eq 15) -and ($objetosAntes -eq 0) -and ($objetos -eq 12) -and ($datosAntes -eq $datosDespues)) "objetos: $objetosAntes -> $objetos; datos: $datosAntes -> $datosDespues"
+    Invoke-LotesSql $testCs $sqlPriv
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo($exe, "`"$testCs`" `"$login`" ventas `"$(Join-Path $tempDir 'base.txt')`"")
+    $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $lineas = $lineasBase + ($proc.StandardOutput.ReadToEnd() -split "`r?`n"); $proc.WaitForExit()
+    foreach ($linea in $lineas) {
+        $partes = $linea -split "`t", 3
+        if ($partes.Count -eq 3) { Assert-Check $partes[1] ($partes[0] -eq "PASS") $partes[2] }
+    }
+
+    # Reejecutar la 016 con ventas ya registradas no cambia nada.
+    $ventasAntes = Get-Escalar $testCs "SELECT CONCAT((SELECT CHECKSUM_AGG(CHECKSUM(*)) FROM dbo.Ventas), '|', (SELECT CHECKSUM_AGG(CHECKSUM(*)) FROM dbo.VentasDetalle), '|', (SELECT CHECKSUM_AGG(CHECKSUM(*)) FROM dbo.VentasCanceladas), '|', (SELECT CHECKSUM_AGG(CHECKSUM(*)) FROM dbo.Productos), '|', (SELECT COUNT(*) FROM dbo.Ventas));"
+    Invoke-LotesSql $testCs $mig
+    $ventasDespues = Get-Escalar $testCs "SELECT CONCAT((SELECT CHECKSUM_AGG(CHECKSUM(*)) FROM dbo.Ventas), '|', (SELECT CHECKSUM_AGG(CHECKSUM(*)) FROM dbo.VentasDetalle), '|', (SELECT CHECKSUM_AGG(CHECKSUM(*)) FROM dbo.VentasCanceladas), '|', (SELECT CHECKSUM_AGG(CHECKSUM(*)) FROM dbo.Productos), '|', (SELECT COUNT(*) FROM dbo.Ventas));"
+    Assert-Check "Reejecutar la 016 conserva el catálogo y las ventas" ($ventasAntes -eq $ventasDespues) "$ventasAntes -> $ventasDespues"
+
+    Assert-Check "Se ejecutaron todas las comprobaciones" ($passedChecks + $failedChecks -ge 54) "$($passedChecks + $failedChecks)"
+} catch {
+    Assert-Check "Prueba de ventas" $false $_.Exception.Message
+} finally {
+    [System.Data.SqlClient.SqlConnection]::ClearAllPools()
+    try {
+        Invoke-LotesSql $masterCs "IF DB_ID(N'$dbName') IS NOT NULL BEGIN ALTER DATABASE [$dbName] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$dbName]; END; IF SUSER_ID(N'$login') IS NOT NULL DROP LOGIN [$login];"
+    } catch { Write-Host "[WARN] Limpieza de la base temporal: $($_.Exception.Message)" -ForegroundColor Yellow }
+    Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+Write-Host "Ventas: $passedChecks pasaron, $failedChecks fallaron." -ForegroundColor Cyan
+if ($failedChecks -gt 0) { exit 1 }
+exit 0

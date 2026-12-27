@@ -214,6 +214,15 @@
                             </StackPanel>
                         </Button>
                     </StackPanel>
+                    <!--Boton Ventas de productos-->
+                    <StackPanel DockPanel.Dock="Top">
+                        <Button x:Name="ventasButton" ToolTip="Ventas" Style="{StaticResource menuButton}" Click="ventasButton_Click">
+                            <StackPanel Orientation="Horizontal">
+                                <Icon:PackIconMaterial Kind="CartOutline" Style="{StaticResource menuButtonIcon}"/>
+                                <TextBlock Text="Ventas"/>
+                            </StackPanel>
+                        </Button>
+                    </StackPanel>
                     <!--Boton Sistema de acceso-->
                     <StackPanel DockPanel.Dock="Top">
                         <Button x:Name="accesoButton" ToolTip="Sistema de acceso" Style="{StaticResource menuButton}" Click="acessoButton_Click">

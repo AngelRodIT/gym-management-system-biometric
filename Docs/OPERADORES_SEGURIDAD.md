@@ -21,6 +21,8 @@ Las restricciones se aplican directamente en `Gym_System.Core` mediante `Autoriz
 | Administrar usuarios, roles y restablecer contraseñas | `GestionarOperadores` | No | Sí |
 | Consultar auditoría y archivar trimestres | `VerAuditoria`, `ArchivarAuditoria` | No | Sí |
 | Abrir Configuración, cambiar el plazo de limpieza y exportar CSV ([CONFIGURACION.md](CONFIGURACION.md)) | `ConfigurarSistema`, `ExportarDatos` | No | Sí |
+| Vender productos y consultar el historial de ventas y sus comprobantes ([VENTAS.md](VENTAS.md)) | `VenderProductos`, `VerVentas` | Sí | Sí |
+| Crear, editar, retirar y reactivar categorías y productos; cancelar ventas ([VENTAS.md](VENTAS.md)) | `GestionarProductos`, `CancelarVenta` | No | Sí |
 
 ---
 
