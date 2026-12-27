@@ -303,6 +303,7 @@ namespace Sistema_Gimnasio
                 return;
             }
 
+            long sesion = SesionOperador.Generacion;
             _guardandoEnCurso = true;
             ContinuarBut.Enabled = false;
             ReintentarBut.Enabled = false;
@@ -316,7 +317,8 @@ namespace Sistema_Gimnasio
                     TelefonoText.Text,
                     DireccionText.Text,
                     EdadText.Text,
-                    _datosOriginales);
+                    _datosOriginales,
+                    sesion);
 
                 if (!resultado.Exito)
                 {
@@ -350,6 +352,14 @@ namespace Sistema_Gimnasio
 
                 this.DialogResult = DialogResult.OK;
                 this.Close();
+            }
+            catch (AutorizacionException ex)
+            {
+                MostrarBannerEstado(MiembrosRegistroServicio.MensajeNoGuardado(ex, sesion), true, false);
+            }
+            catch (EsquemaIncompletoException ex)
+            {
+                MostrarBannerEstado(ex.Message, true, false);
             }
             catch (Exception ex)
             {

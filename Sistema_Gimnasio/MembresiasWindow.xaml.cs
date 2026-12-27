@@ -78,7 +78,7 @@ namespace Sistema_Gimnasio.Views
                 Autorizacion.Exigir(PermisoOperacion.RetirarPlan, "Retirar plan de membresía");
                 long sesion = SesionOperador.Generacion;
 
-                Membresias_conexion conexion = new Membresias_conexion();
+                Membresias_conexion conexion = new Membresias_conexion { SesionEsperada = sesion };
                 int sociosVigentes = conexion.ContarSociosVigentesPorMembresia(idMembresia);
                 string mensajeConfirmacion = Membresias_conexion.ConstruirMensajeConfirmacionRetiro(nombrePlan, sociosVigentes);
 
@@ -229,6 +229,7 @@ namespace Sistema_Gimnasio.Views
         // Botón de agregar o guardar edición de membresía
         private void addButton_Click(object sender, RoutedEventArgs e)
         {
+            long sesion = SesionOperador.Generacion;
             try
             {
                 Membresias_agregar membresia = new Membresias_agregar();
@@ -258,7 +259,7 @@ namespace Sistema_Gimnasio.Views
                 ComboBoxItem unidadSeleccionada = cbUnidadTiempo.SelectedItem as ComboBoxItem;
                 membresia.UnidadDuracion = unidadSeleccionada != null ? unidadSeleccionada.Content.ToString() : "Días";
 
-                Membresias_conexion conexion = new Membresias_conexion();
+                Membresias_conexion conexion = new Membresias_conexion { SesionEsperada = sesion };
                 if (_idPlanEnEdicion.HasValue)
                 {
                     membresia.id = _idPlanEnEdicion.Value;

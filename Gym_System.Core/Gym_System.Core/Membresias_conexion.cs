@@ -17,6 +17,13 @@ namespace Gym_System.Data
         public const decimal PrecioMaximo = 99999999.99m;
 
         private readonly string connectionString;
+        private readonly Action<SqlConnection> alAbrirConexion;
+
+        /// <summary>
+        /// <see cref="SesionOperador.Generacion"/> de quien pidió el alta, la edición o el retiro de un plan: si al ejecutarse ya hay
+        /// otra sesión o ninguna, se rechaza sin escribir nada. Con null usa la actual.
+        /// </summary>
+        public long? SesionEsperada { get; set; }
 
         public Membresias_conexion()
             : this(ConfigurationManager.ConnectionStrings["GymDbConnection"].ConnectionString)
@@ -32,6 +39,16 @@ namespace Gym_System.Data
 
             ValidadorConexionSql.ExigirCifradoSiEsRed(connectionString);
             this.connectionString = connectionString;
+        }
+
+        /// <summary>
+        /// Seam de pruebas: <paramref name="alAbrir"/> se ejecuta tras abrir la conexión de cada escritura de planes, ya autorizada y antes
+        /// de su transacción (p. ej. EXECUTE AS USER para validar el rol de mínimos privilegios en LocalDB).
+        /// </summary>
+        internal Membresias_conexion(string connectionString, Action<SqlConnection> alAbrir)
+            : this(connectionString)
+        {
+            alAbrirConexion = alAbrir;
         }
 
         /// <summary>
@@ -137,17 +154,26 @@ namespace Gym_System.Data
         {
             OperadorAutenticado operador = Autorizacion.Exigir(
                 PermisoOperacion.CrearPlan,
-                "Crear plan de membresía");
+                "Crear plan de membresía",
+                SesionEsperada,
+                out long generacionSesion);
 
             ValidarMembresiaParaAlta(membresia);
 
             using (SqlConnection con = new SqlConnection(connectionString))
             {
                 con.Open();
+                alAbrirConexion?.Invoke(con);
                 using (SqlTransaction transaccion = con.BeginTransaction())
                 {
+                    Action revertirSeguro = () => { try { transaccion.Rollback(); } catch { } };
                     try
                     {
+                        // La sesión se revalida antes de bloquear dbo.Membresias (orden canónico de bloqueos).
+                        Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, PermisoOperacion.CrearPlan, revertirSeguro);
+                        Autorizacion.VerificarSesionServidorEnTransaccion(
+                            con, transaccion, operador, PermisoOperacion.CrearPlan, generacionSesion, renovarEnServidor: true, alRevertirAntesDeCerrar: revertirSeguro);
+
                         const string query = @"
                             INSERT INTO dbo.Membresias (Nombre, Duracion, Precio, UnidadDuracion, activa, fechaRetiro)
                             OUTPUT INSERTED.id
@@ -193,14 +219,15 @@ namespace Gym_System.Data
                             operadorExplicito: operador);
 
                         Auditoria.RegistrarEnTransaccion(con, transaccion, evento);
-                        transaccion.Commit();
+                        Autorizacion.ConfirmarConSesionContinuaVigente(
+                            operador, generacionSesion, PermisoOperacion.CrearPlan, () => transaccion.Commit(), revertirSeguro);
 
                         membresia.id = nuevoId;
                         return true;
                     }
                     catch
                     {
-                        try { transaccion.Rollback(); } catch { }
+                        revertirSeguro();
                         throw;
                     }
                 }
@@ -214,7 +241,9 @@ namespace Gym_System.Data
         {
             OperadorAutenticado operador = Autorizacion.Exigir(
                 PermisoOperacion.EditarPlan,
-                "Editar plan de membresía");
+                "Editar plan de membresía",
+                SesionEsperada,
+                out long generacionSesion);
 
             ValidarMembresiaParaAlta(membresia);
             if (membresia.id <= 0)
@@ -225,10 +254,17 @@ namespace Gym_System.Data
             using (SqlConnection con = new SqlConnection(connectionString))
             {
                 con.Open();
+                alAbrirConexion?.Invoke(con);
                 using (SqlTransaction transaccion = con.BeginTransaction())
                 {
+                    Action revertirSeguro = () => { try { transaccion.Rollback(); } catch { } };
                     try
                     {
+                        // La sesión se revalida antes de bloquear dbo.Membresias (orden canónico de bloqueos).
+                        Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, PermisoOperacion.EditarPlan, revertirSeguro);
+                        Autorizacion.VerificarSesionServidorEnTransaccion(
+                            con, transaccion, operador, PermisoOperacion.EditarPlan, generacionSesion, renovarEnServidor: true, alRevertirAntesDeCerrar: revertirSeguro);
+
                         const string query = @"
                             UPDATE dbo.Membresias
                             SET Nombre = @Nombre,
@@ -277,12 +313,13 @@ namespace Gym_System.Data
                             operadorExplicito: operador);
 
                         Auditoria.RegistrarEnTransaccion(con, transaccion, evento);
-                        transaccion.Commit();
+                        Autorizacion.ConfirmarConSesionContinuaVigente(
+                            operador, generacionSesion, PermisoOperacion.EditarPlan, () => transaccion.Commit(), revertirSeguro);
                         return true;
                     }
                     catch
                     {
-                        try { transaccion.Rollback(); } catch { }
+                        revertirSeguro();
                         throw;
                     }
                 }
@@ -406,7 +443,9 @@ namespace Gym_System.Data
         {
             OperadorAutenticado operador = Autorizacion.Exigir(
                 PermisoOperacion.RetirarPlan,
-                "Retirar plan de membresía");
+                "Retirar plan de membresía",
+                SesionEsperada,
+                out long generacionSesion);
 
             if (idMembresia <= 0)
             {
@@ -416,10 +455,17 @@ namespace Gym_System.Data
             using (SqlConnection connection = new SqlConnection(connectionString))
             {
                 connection.Open();
+                alAbrirConexion?.Invoke(connection);
                 using (SqlTransaction transaccion = connection.BeginTransaction())
                 {
+                    Action revertirSeguro = () => { try { transaccion.Rollback(); } catch { } };
                     try
                     {
+                        // La sesión se revalida antes de bloquear dbo.Membresias (orden canónico de bloqueos).
+                        Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, PermisoOperacion.RetirarPlan, revertirSeguro);
+                        Autorizacion.VerificarSesionServidorEnTransaccion(
+                            connection, transaccion, operador, PermisoOperacion.RetirarPlan, generacionSesion, renovarEnServidor: true, alRevertirAntesDeCerrar: revertirSeguro);
+
                         const string queryVerificar = @"
                             SELECT activa, Nombre
                             FROM dbo.Membresias WITH (UPDLOCK, ROWLOCK)
@@ -476,12 +522,13 @@ namespace Gym_System.Data
                             operadorExplicito: operador);
 
                         Auditoria.RegistrarEnTransaccion(connection, transaccion, evento);
-                        transaccion.Commit();
+                        Autorizacion.ConfirmarConSesionContinuaVigente(
+                            operador, generacionSesion, PermisoOperacion.RetirarPlan, () => transaccion.Commit(), revertirSeguro);
                         return true;
                     }
                     catch
                     {
-                        try { transaccion.Rollback(); } catch { }
+                        revertirSeguro();
                         throw;
                     }
                 }

@@ -318,6 +318,7 @@ namespace Sistema_Gimnasio
                 return;
             }
 
+            long sesion = SesionOperador.Generacion;
             _guardandoEnCurso = true;
             AceptarBut.Enabled = false;
             RecapturarHuellaBut.Enabled = false;
@@ -335,7 +336,8 @@ namespace Sistema_Gimnasio
                     DireccionText.Text,
                     EdadText.Text,
                     templateHuellaXml,
-                    versionHuellasComparada: versionHuellas);
+                    versionHuellasComparada: versionHuellas,
+                    sesionEsperada: sesion);
                 MiembroGuardadoResultado resultado = plantilla != null
                     ? GuardadoHuella.Guardar(plantilla, null, version => registrar(version))
                     : registrar(null);
@@ -377,6 +379,10 @@ namespace Sistema_Gimnasio
 
                 this.DialogResult = DialogResult.OK;
                 this.Close();
+            }
+            catch (AutorizacionException ex)
+            {
+                MostrarBannerEstado(MiembrosRegistroServicio.MensajeNoGuardado(ex, sesion), true, false);
             }
             catch (Exception ex) when (ex is HuellaDuplicadaException || ex is EsquemaIncompletoException)
             {

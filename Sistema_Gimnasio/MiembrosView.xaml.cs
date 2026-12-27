@@ -354,7 +354,7 @@ namespace Sistema_Gimnasio.Views
 
                     try
                     {
-                        Miembro_Conexion conexion = new Miembro_Conexion();
+                        Miembro_Conexion conexion = new Miembro_Conexion { SesionEsperada = sesion };
                         bool eliminado = conexion.EliminarUsuario(idUsuario);
 
                         if (eliminado)
