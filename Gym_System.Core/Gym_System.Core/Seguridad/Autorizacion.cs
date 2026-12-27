@@ -224,8 +224,8 @@ namespace Gym_System.Core
         }
 
         /// <summary>
-        /// Igual, y devuelve la generación de la sesión autorizada, leída junto con el operador. Consultarla después no sirve: si la
-        /// misma cuenta abre otra sesión entretanto, se tomaría la nueva por la que se autorizó (#111).
+        /// Igual, y devuelve la generación de la sesión autorizada, leída junto con el operador. No sirve leer después
+        /// <see cref="SesionOperador.Generacion"/>: si la misma cuenta abre otra sesión entretanto, se tomaría la nueva por la que se autorizó (#111).
         /// </summary>
         internal static OperadorAutenticado Exigir(PermisoOperacion permiso, string contextoOperacion, long? sesionEsperada, out long generacion)
         {
@@ -613,7 +613,7 @@ namespace Gym_System.Core
             }
 
             ExigirMismaSesion(actual, generacion, permiso);
-            return actual;
+            return actual.AutorizadoEn(generacion);
         }
 
         private static OperadorResumen ConsultarEstadoOperadorVivo(long operadorId)

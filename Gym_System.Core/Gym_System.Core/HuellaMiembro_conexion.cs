@@ -94,9 +94,10 @@ namespace Gym_System.Core
         /// si no, <see cref="HuellaCambioException"/>) y si ninguna otra cambió desde <paramref name="versionComparada"/>, la versión
         /// contra la que se comprobó que no está repetida (si no, <see cref="HuellasCambiaronException"/>).
         /// </summary>
-        public bool Guardar(long idMiembro, string plantillaXml, string marcaConfirmada, long versionComparada)
+        /// <param name="sesionEsperada">Sesión en la que el operador pidió guardarla: si ya es otra, no se guarda (#132).</param>
+        public bool Guardar(long idMiembro, string plantillaXml, string marcaConfirmada, long versionComparada, long? sesionEsperada = null)
         {
-            OperadorAutenticado operador = Autorizacion.Exigir(Permiso, "Registrar huella de socio");
+            OperadorAutenticado operador = Autorizacion.Exigir(Permiso, "Registrar huella de socio", sesionEsperada);
 
             if (string.IsNullOrWhiteSpace(plantillaXml))
             {
@@ -111,9 +112,10 @@ namespace Gym_System.Core
         /// huella sigue siendo la de <paramref name="marcaConfirmada"/> (si no, <see cref="HuellaCambioException"/>) y la audita en la
         /// misma transacción. Exige además que cambie dbo.VersionHuellas: es lo que hace que los demás puestos dejen de admitirla.
         /// </summary>
-        public void Quitar(long idMiembro, string marcaConfirmada)
+        /// <param name="sesionEsperada">Sesión en la que el operador confirmó quitarla: si ya es otra, no se quita (#132).</param>
+        public void Quitar(long idMiembro, string marcaConfirmada, long? sesionEsperada = null)
         {
-            OperadorAutenticado operador = Autorizacion.Exigir(Permiso, "Quitar huella de socio");
+            OperadorAutenticado operador = Autorizacion.Exigir(Permiso, "Quitar huella de socio", sesionEsperada);
 
             if (string.IsNullOrWhiteSpace(marcaConfirmada))
             {

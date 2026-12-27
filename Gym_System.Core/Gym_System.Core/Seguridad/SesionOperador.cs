@@ -366,7 +366,8 @@ namespace Gym_System.Core
         }
 
         /// <summary>
-        /// Devuelve la generación de la sesión actual si sigue correspondiendo al operador indicado; 0 si ya cerró o cambió.
+        /// Devuelve la generación de la sesión actual si sigue correspondiendo al operador indicado; 0 si ya cerró o cambió. Con el
+        /// operador que devolvió <see cref="Autorizacion"/>, tiene que ser la misma sesión que autorizó: otra de la misma cuenta da 0 (#132).
         /// </summary>
         internal static long ObtenerGeneracionSiCoincide(OperadorAutenticado esperado)
         {
@@ -377,7 +378,8 @@ namespace Gym_System.Core
 
             lock (_sync)
             {
-                if (_actual == null || _actual.Id != esperado.Id)
+                if (_actual == null || _actual.Id != esperado.Id
+                    || (esperado.GeneracionAutorizada.HasValue && esperado.GeneracionAutorizada.Value != _generacionSesion))
                 {
                     return 0;
                 }

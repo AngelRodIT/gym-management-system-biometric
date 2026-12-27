@@ -1679,6 +1679,77 @@ namespace Gym_System.Tests
                     ExigirQuitada(adminCs, baja, PlantillaB + "_11", 1);
                 });
 
+                // ---------- Cada operación es de la sesión exacta que la autorizó (#132) ----------
+                Probar(resultados, "si la misma cuenta abre otra sesión después de autorizar, no se guarda ni se quita la huella y la sesión nueva sigue abierta", () =>
+                {
+                    MethodInfo escribir = typeof(HuellaMiembro_conexion).GetMethod("Escribir", BindingFlags.Instance | BindingFlags.NonPublic);
+                    foreach (bool quitar in new[] { false, true })
+                    foreach (bool revocada in new[] { false, true })
+                    {
+                        string caso = (quitar ? "quitar" : "guardar") + (revocada ? " con la anterior revocada" : " con la anterior sin revocar");
+                        long otro = NuevoSocio(adminCs, "Socio Relevo 132");
+                        if (quitar) NoQuery(adminCs, "UPDATE dbo.Miembros SET huella = N'" + PlantillaA + "_R" + Num(otro) + "' WHERE id = " + Num(otro) + ";");
+                        using (SesionOperador.UsarContextoTemporal(Abrir(operadores, idOp, Usuario)))
+                        {
+                            string marca = huellas.ObtenerMarca(otro);
+                            // Lo mismo que hacen Guardar y Quitar, con el relevo justo entre sus dos pasos.
+                            OperadorAutenticado autorizado = Autorizacion.Exigir(PermisoOperacion.EditarSocio, "Huella");
+                            OperadorAutenticado entra = Abrir(operadores, idOp, Usuario);
+                            SesionOperador.Iniciar(entra);
+                            if (revocada) operadores.CerrarSesionServidor(autorizado.TokenSesionServidor);
+                            object[] datos = { autorizado, otro, quitar ? null : PlantillaB + "_R", marca, quitar ? (long?)null : Version(adminCs) };
+                            Exception ex = null;
+                            try { escribir.Invoke(huellas, datos); }
+                            catch (TargetInvocationException envuelta) { ex = envuelta.InnerException; }
+                            if (!(ex is AutorizacionException)) throw new Exception(caso + ": " + (ex == null ? "escribió." : ex.Message));
+                            if (!ReferenceEquals(SesionOperador.Actual, entra) || !operadores.RenovarSesionServidor(entra.TokenSesionServidor)) throw new Exception(caso + ": cerró la sesión nueva.");
+                        }
+                        if (Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.Miembros WHERE id = " + Num(otro) + " AND huella " + (quitar ? "IS NOT NULL" : "IS NULL") + ";") != 1 ||
+                            Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones WHERE operacion LIKE N'SOCIO[_]%HUELLA' AND entidadId = " + Num(otro) + ";") != 0) throw new Exception(caso + ": escribió o auditó.");
+                    }
+                });
+
+                Probar(resultados, "una huella pedida en una sesión no se guarda ni se quita en otra de la misma cuenta", () =>
+                {
+                    long otro = NuevoSocio(adminCs, "Socio Pedido 132");
+                    using (SesionOperador.UsarContextoTemporal(Abrir(operadores, idOp, Usuario)))
+                    {
+                        long pedida = SesionOperador.Generacion;
+                        if (huellas.Guardar(otro, PlantillaA + "_P", null, Version(adminCs), pedida)) throw new Exception("informó un reemplazo.");
+                        string marca = huellas.ObtenerMarca(otro);
+                        SesionOperador.Iniciar(Abrir(operadores, idOp, Usuario));
+                        Exigir<AutorizacionException>(() => huellas.Guardar(otro, PlantillaB + "_P", marca, Version(adminCs), pedida));
+                        Exigir<AutorizacionException>(() => huellas.Quitar(otro, marca, pedida));
+                        if (SesionOperador.Actual == null) throw new Exception("cerró la sesión nueva.");
+                    }
+                    ExigirEstado(adminCs, otro, PlantillaA + "_P", 1, 0);
+                    ExigirQuitada(adminCs, otro, PlantillaA + "_P", 0);
+                });
+
+                Probar(resultados, "la autorización vale solo en su sesión: ni en otra de la misma cuenta ni tras cerrarla; un cambio de rol o de clave no la invalida", () =>
+                {
+                    foreach (Func<OperadorAutenticado> autorizar in new Func<OperadorAutenticado>[]
+                    {
+                        () => Autorizacion.Exigir(PermisoOperacion.EditarSocio, "Prueba"),
+                        () => Autorizacion.ValidarSinRenovar(PermisoOperacion.EditarSocio, "Prueba"),
+                        () => Autorizacion.ExigirAutenticado("Prueba")
+                    })
+                    {
+                        using (SesionOperador.UsarContextoTemporal(Abrir(operadores, idOp, Usuario)))
+                        {
+                            OperadorAutenticado autorizado = autorizar();
+                            long generacion = SesionOperador.Generacion;
+                            SesionOperador.ActualizarRolEnSesion(RolOperador.Admin);
+                            SesionOperador.Iniciar(Abrir(operadores, idOp, Usuario), conservarInicioSesion: true);
+                            if (SesionOperador.ObtenerGeneracionSiCoincide(autorizado) != generacion) throw new Exception("un cambio de rol o de clave la invalidó.");
+                            SesionOperador.Iniciar(Abrir(operadores, idOp, Usuario));
+                            if (SesionOperador.ObtenerGeneracionSiCoincide(autorizado) != 0) throw new Exception("valió en otra sesión de la misma cuenta.");
+                            SesionOperador.Cerrar();
+                            if (SesionOperador.ObtenerGeneracionSiCoincide(autorizado) != 0) throw new Exception("valió sin sesión.");
+                        }
+                    }
+                });
+
                 Probar(resultados, "la auditoría nunca contiene la plantilla ni su marca", () =>
                 {
                     if (Escalar(adminCs, "SELECT COUNT_BIG(*) FROM dbo.AuditoriaOperaciones a WHERE CONCAT(a.entidad, N'|', a.motivo, N'|', a.detalle) LIKE N'%PLANTILLA[_]SINTETICA%' OR EXISTS (SELECT 1 FROM dbo.Miembros m WHERE m.huella IS NOT NULL AND CHARINDEX(CONVERT(CHAR(64), HASHBYTES('SHA2_256', m.huella), 2), a.detalle) > 0);") != 0)
@@ -2917,7 +2988,7 @@ if (-not [string]::IsNullOrWhiteSpace($SqlServerInstance) -and $null -ne $compil
         foreach ($r in $resultados81) {
             Assert-Check "SQL huella (#81) - $($r.Key)" ($null -eq $r.Value) $(if ($null -eq $r.Value) { "OK" } else { $r.Value })
         }
-        Assert-Check "SQL huella (#81) - se ejecutaron los 18 escenarios" ($resultados81.Count -eq 18) "$($resultados81.Count) escenarios"
+        Assert-Check "SQL huella (#81) - se ejecutaron los 21 escenarios" ($resultados81.Count -eq 21) "$($resultados81.Count) escenarios"
 
         # Mismo esquema y mismo rol para las demás escrituras de socios y planes (#111).
         $resultados111 = $compiledAssembly.GetType("Gym_System.Tests.SociosPlanesSesionSqlTest").GetMethod("Ejecutar").Invoke($null, @(

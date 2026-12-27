@@ -188,6 +188,12 @@ Assert-Check "MembresiasWindow replaces TrashCan with explicit Retirar action" (
 Assert-Check "MembresiasWindow informs about active members before retiring" (($membresiasCs -match 'ContarSociosVigentesPorMembresia') -and ($membresiasCs -match 'ConstruirMensajeConfirmacionRetiro') -and ($membresiasCs -match 'RetirarMembresia')) `
     "MembresiasWindow consulta socios vigentes e informa antes de retirar"
 
+# La sesion se lee antes de autorizar: leida despues podria ser ya otra de la misma cuenta (#132).
+$miembrosCs = Get-Content -LiteralPath (Join-Path $RepoRoot "Sistema_Gimnasio\MiembrosView.xaml.cs") -Raw
+$leerYExigir = 'long sesion = SesionOperador\.Generacion;\s+(try\s*\{\s*)?Autorizacion\.Exigir\(PermisoOperacion\.{0}, "{1}[^"]*", sesion\);'
+Assert-Check "Retire plan, delete member and remove fingerprint read the session before authorizing (#132)" (($membresiasCs -match ($leerYExigir.Replace('{0}', 'RetirarPlan').Replace('{1}', 'Retirar plan'))) -and ($miembrosCs -match ($leerYExigir.Replace('{0}', 'EliminarSocio').Replace('{1}', 'Eliminar socio'))) -and ($miembrosCs -match ($leerYExigir.Replace('{0}', 'EditarSocio').Replace('{1}', 'Quitar huella')))) `
+    "La generacion se toma antes de Exigir y se le pasa como sesion esperada"
+
 Assert-Check "PagoButWindow loads active plans only" ($pagoButCs -match 'ObtenerMembresiasActivas\s*\(') `
     "PagoButWindow usa ObtenerMembresiasActivas() para nuevos cobros"
 
@@ -502,7 +508,7 @@ if (-not [string]::IsNullOrWhiteSpace($SqlServerInstance)) {
     Assert-Check "Unhandled exception guard in test-retiro-planes.ps1" $false "Excepcion no controlada: $($_.Exception.Message) $errPos"
 }
 
-$minimumExpectedChecks = if ($cscExe) { 37 } else { 28 }
+$minimumExpectedChecks = if ($cscExe) { 38 } else { 29 }
 if ($totalChecks -lt $minimumExpectedChecks) {
     Assert-Check "Minimum executed check count ($minimumExpectedChecks)" $false "Solo se ejecutaron $totalChecks comprobaciones (posible terminacion prematura)."
 }
