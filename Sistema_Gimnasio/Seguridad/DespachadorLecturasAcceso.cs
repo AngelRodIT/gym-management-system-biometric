@@ -107,9 +107,10 @@ namespace Sistema_Gimnasio.Seguridad
             {
                 if (!_estaCargada()) return;
                 _coordinadorSolicitudes.PublicarSiVigente(solicitud.Value, () =>
-                    _alPublicarDecision(
-                        solicitud.Value,
-                        new ResultadoAcceso { Decision = DecisionAcceso.CrearNoIdentificado(e.Mensaje), Origen = OrigenAsistencia.Huella }));
+                {
+                    DecisionAcceso decision = e.FalloLector ? DecisionAcceso.CrearFalloLector(e.Mensaje) : DecisionAcceso.CrearNoIdentificado(e.Mensaje);
+                    _alPublicarDecision(solicitud.Value, new ResultadoAcceso { Decision = decision, Origen = OrigenAsistencia.Huella });
+                });
             }));
         }
     }

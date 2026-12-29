@@ -48,18 +48,18 @@ namespace BiometricApp
         public event EventHandler<AvisoLectorEventArgs> IdentificacionNoDisponible;
 
         /// <summary>
-        /// Lectura que no identificó a nadie: huella sin coincidencia o error del lector. Toda lectura debe avisar
-        /// a la vista de acceso para que invalide resultados pendientes de una persona anterior y muestre
-        /// «no identificado». El mensaje es el motivo legible; el turno y el instante, los de la lectura.
+        /// Lectura que no identificó a nadie: huella sin coincidencia, captura descartada o fallo del lector
+        /// (<see cref="AvisoLectorEventArgs.FalloLector"/>). Toda lectura debe avisar a la vista de acceso para
+        /// que invalide resultados pendientes de una persona anterior y muestre «no identificado».
         /// </summary>
         public event EventHandler<AvisoLectorEventArgs> LecturaNoIdentificada;
 
-        private void NotificarLecturaNoIdentificada(string motivo, int turno, long recibida)
+        private void NotificarLecturaNoIdentificada(string motivo, int turno, long recibida, bool falloLector = false)
         {
             if (IsDisposed) return;
             try
             {
-                LecturaNoIdentificada?.Invoke(this, new AvisoLectorEventArgs(motivo, turno, recibida));
+                LecturaNoIdentificada?.Invoke(this, new AvisoLectorEventArgs(motivo, turno, recibida, falloLector));
             }
             catch (Exception ex)
             {
@@ -416,11 +416,11 @@ namespace BiometricApp
 
         private void OnErrorLectorDispositivo(object sender, AvisoLectorEventArgs e)
         {
-            // Error del lector (FingerprintManager): también es una lectura que no identificó a nadie.
+            // Error del lector (FingerprintManager): también es una lectura que no identificó a nadie, marcada como fallo del lector.
             MostrarError(e.Mensaje);
             if (IsHandleCreated && !IsDisposed)
             {
-                NotificarLecturaNoIdentificada("Error del lector: " + e.Mensaje, e.Turno, e.Recibida);
+                NotificarLecturaNoIdentificada(e.Mensaje, e.Turno, e.Recibida, falloLector: true);
             }
         }
 

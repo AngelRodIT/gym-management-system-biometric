@@ -265,7 +265,7 @@ flowchart TD
     B -->|Exitoso| C["2. RESTORE FILELISTONLY\n(Inspecciona nombres lógicos)"]
     C --> D["3. RESTORE DATABASE SistemaGimnasio_Drill\nWITH MOVE (Reubica MDF y LDF de prueba)"]
     D --> E["4. DBCC CHECKDB\n(Comprueba integridad estructural)"]
-    E --> F["5. SELECT COUNT(*) en tablas\n(Membresias, Miembros, Pagos, Visitas)"]
+    E --> F["5. Validación agregada en tablas\n(Membresias, Miembros, Pagos, Visitas,\nCategoriasProducto, Productos, Ventas y VentasCanceladas)"]
     F --> G["6. Limpieza preventiva:\nDROP DATABASE SistemaGimnasio_Drill"]
 ```
 
@@ -278,7 +278,7 @@ sqlcmd -S .\SQLEXPRESS01 -E -b -v BackupFile="D:\Backups\Gym\SistemaGimnasio_Ful
 sqlcmd -S .\SQLEXPRESS01 -E -b -v BackupFile="D:\Backups\Gym\SistemaGimnasio_Full_20260917_230000_00000000.bak" -v ConfirmOverwriteExistingDrillDb="YES" -i "scripts/restore-drill.sql"
 ```
 
-El script valida `RESTORE VERIFYONLY` antes de tocar una base `SistemaGimnasio_Drill` previa, ejecuta la restauración y `DBCC CHECKDB` dentro de `TRY/CATCH` con `THROW`, y reporta únicamente métricas agregadas (conteos, sumas de `Pagos`/`Visitas`, últimas fechas registradas y tiempo transcurrido `DRILL_ELAPSED_SEC`) sin exponer datos personales ni plantillas biométricas.
+El script valida `RESTORE VERIFYONLY` antes de tocar una base `SistemaGimnasio_Drill` previa, ejecuta la restauración y `DBCC CHECKDB` dentro de `TRY/CATCH` con `THROW`, y reporta únicamente métricas agregadas de `Membresias`, `Miembros`, `Pagos`, `Visitas` (con intentos emitidos en `VisitasReferencias` si existe la migración 018) y, cuando el respaldo incluye la migración 016, `CategoriasProducto`, `Productos`, `Ventas` (con suma de `Total`, renglones de `VentasDetalle`, intentos anulados y referencias emitidas) y `VentasCanceladas` (con total cancelado), junto con últimas fechas registradas y tiempo transcurrido `DRILL_ELAPSED_SEC`, sin exponer datos personales ni plantillas biométricas.
 
 #### 2.1.1. Verificación Reproducible en Otra Instancia con Datos Sintéticos (RTO / RPO)
 
@@ -295,11 +295,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-backup-drill.ps
 > [!IMPORTANT]
 > Antes de crear nada, el simulacro comprueba si el equipo ya tiene respaldo configurado: `%ProgramData%\GymSystem`, `%ProgramFiles%\GymSystem\Backup` (también la carpeta de 64 bits si se usa PowerShell de 32 bits), cualquier tarea en `\GymSystem\`, que ejecute `Backup-Database.ps1` o que se dispare con los eventos de `GymSystemBackup` (o con cualquier evento de `Application` sin filtrar por origen, porque recibiría los sintéticos), o la variable `GYM_BACKUP_ALERT_CONFIG` (proceso, usuario o equipo). Si encuentra algo, sale con código `3` y `DRILL_ABORTED=HOST_BACKUP_CONFIGURED`; si no puede comprobarlo (p. ej. sin elevación), con `DRILL_ABORTED=ISOLATION_NOT_VERIFIABLE`. En ambos casos no modifica nada. No borre el respaldo real para poder ejecutarlo: en un puesto ya configurado use el procedimiento manual de esta sección. Si el aviso cita una tarea `\GymSystemCI\GymDrill…`, es el resto de un simulacro interrumpido y puede eliminarse. El simulacro sí deja eventos sintéticos `1000`/`1001` de origen `GymSystemBackup` en el Visor de eventos.
 
-1. Crea dos instancias LocalDB privadas (origen y destino), aplica `database/SistemaGimnasio.sql` y carga datos sintéticos (planes, socios sin huella, pagos y visitas).
-2. Toma la huella de todas las tablas (`COUNT_BIG` + `CHECKSUM_AGG(BINARY_CHECKSUM(*))` y suma de `Pagos.Monto`); ese instante es el **punto de recuperación**.
+1. Crea dos instancias LocalDB privadas (origen y destino), aplica `database/SistemaGimnasio.sql` y carga datos sintéticos (planes, socios sin huella, pagos, visitas, categorías, productos, ventas y ventas canceladas).
+2. Toma la huella de todas las tablas (`COUNT_BIG` + `CHECKSUM_AGG(BINARY_CHECKSUM(*))`, suma de `Pagos.Monto`, suma de `Ventas.Total` y total de `VentasCanceladas`); ese instante es el **punto de recuperación**.
 3. Aplica la ACL de lista blanca y ejecuta `Backup-Database.ps1` real (`sqlcmd -b`, `CHECKSUM`, `RESTORE VERIFYONLY`, `-RequireRestrictedAcl -AllowedAclPrincipals`), comprobando que la retención solo borra la copia vencida tras verificar la nueva.
-4. Inserta pagos y visitas **después** del respaldo y declara el incidente.
-5. Restaura en la **otra instancia** con `scripts/restore-drill.sql` (`VERIFYONLY` + `RESTORE ... WITH MOVE` + `DBCC CHECKDB`) y compara la huella de todas las tablas con la del punto de recuperación.
+4. Inserta pagos, visitas y ventas **después** del respaldo y declara el incidente.
+5. Restaura en la **otra instancia** con `scripts/restore-drill.sql` (`VERIFYONLY` + `RESTORE ... WITH MOVE` + `DBCC CHECKDB`), comprueba que el resumen del simulacro coincide con las categorías, productos, ventas y ventas canceladas esperadas y compara la huella de todas las tablas con la del punto de recuperación.
 6. Mide **RTO** = tiempo desde el incidente hasta la base restaurada y verificada (restauración, `DBCC CHECKDB`, huella y comparación), y **RPO** = incidente − punto de recuperación, más las filas perdidas (las escritas tras el respaldo).
 7. Fuerza un error SQL real (base inexistente), un `.bak` creado pero corrompido antes de `RESTORE VERIFYONLY` y un fallo de la tarea programada, y comprueba alerta, estado `FAILED`, evento `1001` y conservación de copias anteriores.
 
