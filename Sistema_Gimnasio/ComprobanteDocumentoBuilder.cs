@@ -69,7 +69,25 @@ namespace Sistema_Gimnasio
             };
             doc.Blocks.Add(avisoNoFiscal);
 
-            if (esReimpresion)
+            if (comprobante.Devuelto)
+            {
+                string cuando = comprobante.DevueltoEl.HasValue
+                    ? " EL " + comprobante.DevueltoEl.Value.ToString("dd/MM/yyyy HH:mm", CultureInfo.CurrentCulture)
+                    : string.Empty;
+                string folioDev = !string.IsNullOrWhiteSpace(comprobante.FolioDevolucion) ? " (" + comprobante.FolioDevolucion + ")" : string.Empty;
+                Paragraph bannerDevuelto = new Paragraph(new Run("COBRO DEVUELTO" + folioDev + cuando))
+                {
+                    FontSize = 10,
+                    FontWeight = FontWeights.Bold,
+                    Foreground = new SolidColorBrush(Color.FromRgb(153, 27, 27)),
+                    Background = new SolidColorBrush(Color.FromRgb(254, 226, 226)),
+                    TextAlignment = TextAlignment.Center,
+                    Padding = new Thickness(6, 4, 6, 4),
+                    Margin = new Thickness(0, 0, 0, 10)
+                };
+                doc.Blocks.Add(bannerDevuelto);
+            }
+            else if (esReimpresion)
             {
                 Paragraph bannerReimpresion = new Paragraph(new Run("REIMPRESIÓN / CONSULTA DE COMPROBANTE (SIN CARGO ADICIONAL)"))
                 {
@@ -115,6 +133,11 @@ namespace Sistema_Gimnasio
 
             AgregarCampo(campos, comprobante.Periodos > 1 ? "Total:" : "Monto:", comprobante.Monto.ToString("C", CultureInfo.CurrentCulture), resaltarValor: true);
             AgregarCampo(campos, "Operador:", comprobante.OperadorVisible);
+            if (comprobante.Devuelto)
+            {
+                AgregarCampo(campos, "Devuelto por:", comprobante.DevueltoPor ?? "N/D");
+                AgregarCampo(campos, "Motivo devolución:", string.IsNullOrWhiteSpace(comprobante.MotivoDevolucion) ? "Sin motivo" : comprobante.MotivoDevolucion);
+            }
             AgregarCampo(
                 campos,
                 "Referencia:",

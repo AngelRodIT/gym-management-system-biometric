@@ -49,6 +49,9 @@ namespace Gym_System.Core
         VenderProductos = 70,
         VerVentas = 71,
         GestionarProductos = 72,
-        CancelarVenta = 73
+        CancelarVenta = 73,
+
+        // Devoluciones de membresías y ventas desde Configuración (migración 020, solo administración)
+        DevolverCobros = 74
     }
 }

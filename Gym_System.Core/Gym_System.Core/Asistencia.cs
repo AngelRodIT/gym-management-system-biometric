@@ -1158,12 +1158,14 @@ namespace Gym_System.Core
         {
             bool tieneAplicaVigencia = false;
             bool tieneColumnas005 = false;
+            bool tieneDevoluciones = false;
             const string queryCols = @"
                 SELECT
                     CASE WHEN COL_LENGTH(N'dbo.Pagos', N'AplicaVigencia') IS NOT NULL THEN 1 ELSE 0 END,
                     CASE WHEN COL_LENGTH(N'dbo.Pagos', N'VigenciaInicioHistorico') IS NOT NULL
                           AND COL_LENGTH(N'dbo.Pagos', N'VigenciaFinHistorico') IS NOT NULL
-                          AND COL_LENGTH(N'dbo.Pagos', N'MedioPago') IS NOT NULL THEN 1 ELSE 0 END;";
+                          AND COL_LENGTH(N'dbo.Pagos', N'MedioPago') IS NOT NULL THEN 1 ELSE 0 END,
+                    CASE WHEN OBJECT_ID(N'dbo.PagosDevoluciones', N'U') IS NOT NULL THEN 1 ELSE 0 END;";
             using (SqlCommand cmdCols = new SqlCommand(queryCols, conn, tx))
             using (SqlDataReader rdCols = cmdCols.ExecuteReader())
             {
@@ -1171,6 +1173,7 @@ namespace Gym_System.Core
                 {
                     tieneAplicaVigencia = rdCols.GetInt32(0) == 1;
                     tieneColumnas005 = rdCols.GetInt32(1) == 1;
+                    tieneDevoluciones = rdCols.GetInt32(2) == 1;
                 }
             }
 
@@ -1180,12 +1183,16 @@ namespace Gym_System.Core
                     ? ", VigenciaInicioHistorico, VigenciaFinHistorico, MedioPago"
                     : ", CAST(NULL AS DATETIME) AS VigenciaInicioHistorico, CAST(NULL AS DATETIME) AS VigenciaFinHistorico, CAST(NULL AS NVARCHAR(40)) AS MedioPago");
 
+            string filtroDevoluciones = tieneDevoluciones
+                ? "\n                  AND NOT EXISTS (SELECT 1 FROM dbo.PagosDevoluciones AS d WHERE d.PagoId = dbo.Pagos.id)"
+                : string.Empty;
+
             string query = @"
                 SELECT id, Fecha, DuracionPlanHistorico, UnidadDuracionHistorico" + selectExtra + @"
                 FROM dbo.Pagos
                 WHERE IdMiembro = @IdMiembro
                   AND DuracionPlanHistorico IS NOT NULL
-                  AND UnidadDuracionHistorico IS NOT NULL
+                  AND UnidadDuracionHistorico IS NOT NULL" + filtroDevoluciones + @"
                 ORDER BY id ASC;";
 
             List<PagoVigenciaHistorico> pagos = new List<PagoVigenciaHistorico>();

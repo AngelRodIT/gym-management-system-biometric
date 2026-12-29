@@ -46,6 +46,17 @@
                 </StackPanel>
             </Border>
 
+            <!-- Devoluciones -->
+            <Border x:Name="panelDevoluciones" Style="{StaticResource GlassCard}" Padding="18" Margin="0,14,0,0">
+                <StackPanel>
+                    <TextBlock Text="Devoluciones de membresías y ventas" FontSize="16" FontWeight="SemiBold"/>
+                    <TextBlock Style="{StaticResource MutedText}" TextWrapping="Wrap" Margin="0,4,0,12"
+                               Text="Devuelve el total de un cobro de membresía o una venta de productos hasta 7 días después, por el mismo medio de pago. La membresía vuelve a su vigencia anterior y el cobro original se conserva auditado."/>
+                    <Button x:Name="btnDevoluciones" HorizontalAlignment="Left" Style="{StaticResource PrimaryAction}"
+                            Content="Gestionar devoluciones…" Click="btnDevoluciones_Click"/>
+                </StackPanel>
+            </Border>
+
             <!-- Usuarios y auditoría, lado a lado para que la vista quepa sin desplazarse -->
             <Grid Margin="0,14,0,0">
                 <Grid.ColumnDefinitions>

@@ -75,6 +75,8 @@ namespace Gym_System.Core
         public const string ProductoEditar = "PRODUCTO_EDITAR";
         public const string ProductoRetirar = "PRODUCTO_RETIRAR";
         public const string ProductoReactivar = "PRODUCTO_REACTIVAR";
+        /// <summary>Lo registra dbo.usp_Pago_Devolver (migración 020, solo administración).</summary>
+        public const string PagoDevolver = "PAGO_DEVOLVER";
     }
 
     public static class ResultadoAuditoria

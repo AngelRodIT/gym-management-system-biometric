@@ -336,6 +336,10 @@
       <SubType>Designer</SubType>
       <Generator>MSBuild:Compile</Generator>
     </Page>
+    <Page Include="DevolucionesWindow.xaml">
+      <SubType>Designer</SubType>
+      <Generator>MSBuild:Compile</Generator>
+    </Page>
     <Page Include="AuditoriaWindow.xaml">
       <SubType>Designer</SubType>
       <Generator>MSBuild:Compile</Generator>
@@ -391,6 +395,9 @@
     </Compile>
     <Compile Include="LimpiezaWindow.xaml.cs">
       <DependentUpon>LimpiezaWindow.xaml</DependentUpon>
+    </Compile>
+    <Compile Include="DevolucionesWindow.xaml.cs">
+      <DependentUpon>DevolucionesWindow.xaml</DependentUpon>
     </Compile>
     <Compile Include="AuditoriaWindow.xaml.cs">
       <DependentUpon>AuditoriaWindow.xaml</DependentUpon>

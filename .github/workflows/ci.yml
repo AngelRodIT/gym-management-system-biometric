@@ -106,6 +106,12 @@ jobs:
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-ventas.ps1 -SqlServerInstance "(localdb)\MSSQLLocalDB" -RequireSql
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Devoluciones de membresías y ventas (migración 020, SQL LocalDB)
+        id: test_devoluciones
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-devoluciones.ps1 -SqlServerInstance "(localdb)\MSSQLLocalDB" -RequireSql
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Aviso de migraciones pendientes al iniciar sesión (Issue #92, SQL LocalDB)
         id: test_migraciones
         run: |
@@ -155,6 +161,7 @@ jobs:
           OUTCOME_CONFIGURACION: ${{ steps.test_configuracion.outcome }}
           OUTCOME_MIGRACIONES: ${{ steps.test_migraciones.outcome }}
           OUTCOME_VENTAS: ${{ steps.test_ventas.outcome }}
+          OUTCOME_DEVOLUCIONES: ${{ steps.test_devoluciones.outcome }}
           OUTCOME_PACKAGE: ${{ steps.build_package.outcome }}
           OUTCOME_TEST_PAQUETE: ${{ steps.test_paquete.outcome }}
           PACKAGE_NAME: ${{ steps.build_package.outputs.package_name }}
@@ -170,6 +177,7 @@ jobs:
             ('| `scripts/test-configuracion.ps1` | {0} |' -f $env:OUTCOME_CONFIGURACION),
             ('| `scripts/test-migraciones.ps1` | {0} |' -f $env:OUTCOME_MIGRACIONES),
             ('| `scripts/test-ventas.ps1` (ventas de productos, migraciones 016 y 017) | {0} |' -f $env:OUTCOME_VENTAS),
+            ('| `scripts/test-devoluciones.ps1` (devoluciones de membresías y ventas, migración 020) | {0} |' -f $env:OUTCOME_DEVOLUCIONES),
             '',
             '> Pendiente fuera del runner: instalación en el puesto Windows limpio real con lector físico (ver `Docs/DEPLOYMENT.md`, sección 10).'
           )

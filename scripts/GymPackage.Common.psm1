@@ -2492,6 +2492,9 @@ SELECT DB_NAME() AS baseDatos,
        CASE WHEN COL_LENGTH(N'dbo.Pagos', N'VigenciaPreviaGuardada') IS NOT NULL AND COL_LENGTH(N'dbo.Miembros', N'VigenciaPagoId') IS NOT NULL AND COL_LENGTH(N'dbo.Visitas', N'MedioPago') IS NOT NULL
              AND OBJECT_ID(N'dbo.VisitasReferencias', N'U') IS NOT NULL AND OBJECT_ID(N'dbo.usp_Visita_EmitirReferencia', N'P') IS NOT NULL
              AND OBJECT_ID(N'dbo.usp_Visita_Registrar', N'P') IS NOT NULL AND OBJECT_ID(N'dbo.usp_Visita_AnularReferencia', N'P') IS NOT NULL THEN 1 ELSE 0 END AS migracion018,
+       CASE WHEN OBJECT_ID(N'dbo.PagosDevoluciones', N'U') IS NOT NULL AND OBJECT_ID(N'dbo.usp_Pago_Devolver', N'P') IS NOT NULL
+             AND COL_LENGTH(N'dbo.VentasCanceladas', N'ReferenciaOperacion') IS NOT NULL
+             AND EXISTS (SELECT 1 FROM sys.parameters WHERE object_id = OBJECT_ID(N'dbo.usp_Venta_Cancelar', N'P') AND name = N'@ReferenciaOperacion') THEN 1 ELSE 0 END AS migracion020,
        CASE WHEN OBJECT_ID(N'dbo.SesionesOperador', N'U') IS NOT NULL THEN 1 ELSE 0 END AS sesionesVisible,
        CASE WHEN EXISTS (SELECT 1 FROM sys.triggers WHERE name = N'TR_Miembros_VersionHuellas' AND parent_id = OBJECT_ID(N'dbo.Miembros') AND is_disabled = 0) THEN 1 ELSE 0 END AS triggerHuellas,
        CASE WHEN DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime') IS NOT NULL THEN 1 ELSE 0 END AS rolRuntime,
@@ -2518,9 +2521,10 @@ SELECT DB_NAME() AS baseDatos,
             if ([int]$schema.migracion016 -eq 1) { $migrations += "016" }
             if ([int]$schema.migracion017 -eq 1) { $migrations += "017" }
             if ([int]$schema.migracion018 -eq 1) { $migrations += "018" }
+            if ([int]$schema.migracion020 -eq 1) { $migrations += "020" }
             # La 015 es opcional: no decide si la base se acepta. La cuenta de la aplicación no ve los índices de esa tabla.
             $opcional015 = if ([int]$schema.migracion015 -eq 1) { "presente" } elseif ([int]$schema.sesionesVisible -eq 1) { "falta" } else { "no comprobable (la cuenta no ve dbo.SesionesOperador o la tabla no existe)" }
-            Add-Diag "Migraciones detectadas" $(if ($migrations.Count -eq 12) { "OK" } else { "ERROR" }) ("Presentes: " + $(if ($migrations.Count -gt 0) { $migrations -join ", " } else { "ninguna" }) + ". Opcional 015: $opcional015")
+            Add-Diag "Migraciones detectadas" $(if ($migrations.Count -eq 13) { "OK" } else { "ERROR" }) ("Presentes: " + $(if ($migrations.Count -gt 0) { $migrations -join ", " } else { "ninguna" }) + ". Opcional 015: $opcional015")
             if ($opcional015 -eq "falta") {
                 Add-Diag "Índice de sesiones por operador (015, opcional)" "AVISO" "Todo funciona sin él, pero dos cambios de contraseña o bajas de cuenta a la vez pueden fallar y hay que repetir uno. Aplique database/migrations/015_indice_sesiones_operador.sql"
             }

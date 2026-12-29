@@ -259,7 +259,11 @@ namespace Gym_System.Core
                 new Marca { Tipo = TipoMarca.Trigger, Objeto = "Miembros", Elemento = "TR_Miembros_VigenciaPago", EsProteccion = true })
             {
                 ConsecuenciaIncompleta = "Cobros: todo funciona, pero la base no garantiza qué pago dio la vigencia de cada socio."
-            }
+            },
+            new Migracion("020_devoluciones_membresias_ventas.sql",
+                "Devoluciones: no se pueden devolver cobros de membresía desde Configuración ni aplicar el plazo de 7 días y reintento idempotente a las devoluciones de ventas.",
+                Tabla("PagosDevoluciones"), Procedimiento("usp_Pago_Devolver"),
+                Columna("VentasCanceladas", "ReferenciaOperacion"), Parametro("usp_Venta_Cancelar", "@ReferenciaOperacion"))
         };
 
         /// <summary>

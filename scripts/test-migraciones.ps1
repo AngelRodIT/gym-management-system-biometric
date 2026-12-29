@@ -636,7 +636,20 @@ INSERT INTO dbo.AuditoriaOperaciones (operadorId, operadorUsuario, operadorRol, 
             pasoParar.Contains("SIGUIENTE PASO: para y consulta a soporte") && conservada && Diferencias(esperadas, Definiciones(referencia)) == "", pasoParar);
 
         // El bloque publicado en Docs/TROUBLESHOOTING.md, 1.4, tal cual, con la base de la prueba.
+        // Si hay un número reservado por una rama paralela aún no integrada (p. ej. 019 de #135 antes de unirla con 020),
+        // la carpeta temporal añade un marcador inocuo para ese hueco mientras siga ausente; al integrarse se usa _raiz directo.
         int ultima = int.Parse(numeros.Last());
+        string carpetaGuia = _raiz;
+        var presentesGuia = new HashSet<int>(numeros.Select(int.Parse));
+        if (Enumerable.Range(1, ultima).Any(i => !presentesGuia.Contains(i)))
+        {
+            carpetaGuia = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "paquete_guia");
+            string migGuia = Path.Combine(carpetaGuia, "database", "migrations");
+            Directory.CreateDirectory(migGuia);
+            foreach (string archivo in archivos) File.Copy(Path.Combine(_raiz, "database", "migrations", archivo), Path.Combine(migGuia, archivo));
+            foreach (int hueco in Enumerable.Range(1, ultima).Where(i => !presentesGuia.Contains(i)))
+                File.WriteAllText(Path.Combine(migGuia, hueco.ToString("000") + "_reservada_guia.sql"), "SET NOCOUNT ON;\r\nGO\r\n", new UTF8Encoding(true));
+        }
         foreach (string[] borrados in new[]
         {
             new[] { "usp_SesionOperador_Cerrar" },
@@ -649,7 +662,7 @@ INSERT INTO dbo.AuditoriaOperaciones (operadorId, operadorUsuario, operadorRol, 
             ResultadoMigraciones sinVarios = Resultado(referencia, app);
             if (sinVarios.RequiereReparacion) Lotes(referencia, reparar);
             string desde = sinVarios.Faltan.First();
-            KeyValuePair<int, string> guia = Guia(referencia, int.Parse(desde), ultima, _raiz);
+            KeyValuePair<int, string> guia = Guia(referencia, int.Parse(desde), ultima, carpetaGuia);
             string quedan = Diferencias(esperadas, Definiciones(referencia)) + Diferencias(permisos, Permisos(referencia)) + Diferencias(filasReferencia, Filas(referencia));
             Comprobar("Con " + (borrados.Length > 4 ? "todos los procedimientos borrados" : string.Join(" y ", borrados) + " borrado(s)") + ", el bloque de la guía los repone con sus permisos sin cambiar filas",
                 guia.Key == 0 && guia.Value.Contains("Migracionescompletas:" + (ultima - int.Parse(desde) + 1) + "aplicadas.") && quedan == "" && !Resultado(referencia, app).HayAviso && sinVarios.RequiereReparacion == (borrados.Length == 4),
@@ -659,7 +672,8 @@ INSERT INTO dbo.AuditoriaOperaciones (operadorId, operadorUsuario, operadorRol, 
         string temporal = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "paquete"), vacia = Path.Combine(temporal, "vacia"), incompleto = Path.Combine(temporal, "incompleto");
         Directory.CreateDirectory(vacia);
         Directory.CreateDirectory(Path.Combine(incompleto, "database", "migrations"));
-        foreach (string archivo in archivos.Where(a => !a.StartsWith("010_", StringComparison.Ordinal))) File.Copy(Path.Combine(_raiz, "database", "migrations", archivo), Path.Combine(incompleto, "database", "migrations", archivo));
+        foreach (string archivo in Directory.GetFiles(Path.Combine(carpetaGuia, "database", "migrations"), "*.sql").Select(Path.GetFileName).Where(a => !a.StartsWith("010_", StringComparison.Ordinal)))
+            File.Copy(Path.Combine(carpetaGuia, "database", "migrations", archivo), Path.Combine(incompleto, "database", "migrations", archivo));
         // Una carpeta con el nombre de la que falta no cuenta como archivo.
         Directory.CreateDirectory(Path.Combine(incompleto, "database", "migrations", archivos.First(a => a.StartsWith("010_", StringComparison.Ordinal))));
         Lotes(referencia, "DROP PROCEDURE dbo.usp_SesionOperador_Cerrar;");
@@ -668,9 +682,9 @@ INSERT INTO dbo.AuditoriaOperaciones (operadorId, operadorUsuario, operadorRol, 
         {
             { "desde otra carpeta", new KeyValuePair<KeyValuePair<int, string>, string>(Guia(referencia, 6, ultima, vacia), "Nosehizonada:noexiste") },
             { "si falta un archivo", new KeyValuePair<KeyValuePair<int, string>, string>(Guia(referencia, 6, ultima, incompleto), "Nosehizonada:faltanosobranarchivosdelasmigraciones010.") },
-            { "si falta la última", new KeyValuePair<KeyValuePair<int, string>, string>(Guia(referencia, 6, ultima + 1, _raiz), "Nosehizonada:faltanosobranarchivosdelasmigraciones" + (ultima + 1).ToString("000") + ".") },
-            { "sin sqlcmd", new KeyValuePair<KeyValuePair<int, string>, string>(Guia(referencia, 6, ultima, _raiz, vacia), "Nosehizonada:noseencuentrasqlcmd") },
-            { "si todas fallan", new KeyValuePair<KeyValuePair<int, string>, string>(Guia("NoExiste" + _sufijo, ultima, ultima, _raiz), "LasmigracionesNOsecompletaron") }
+            { "si falta la última", new KeyValuePair<KeyValuePair<int, string>, string>(Guia(referencia, 6, ultima + 1, carpetaGuia), "Nosehizonada:faltanosobranarchivosdelasmigraciones" + (ultima + 1).ToString("000") + ".") },
+            { "sin sqlcmd", new KeyValuePair<KeyValuePair<int, string>, string>(Guia(referencia, 6, ultima, carpetaGuia, vacia), "Nosehizonada:noseencuentrasqlcmd") },
+            { "si todas fallan", new KeyValuePair<KeyValuePair<int, string>, string>(Guia("NoExiste" + _sufijo, ultima, ultima, carpetaGuia), "LasmigracionesNOsecompletaron") }
         };
         foreach (var parada in paradas)
             Comprobar("El bloque de la guía, " + parada.Key + ", se detiene con un mensaje claro y no anuncia éxito",

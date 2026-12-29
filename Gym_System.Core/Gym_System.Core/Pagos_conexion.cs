@@ -207,6 +207,31 @@ namespace Gym_System.Core
                 "\nEND\nELSE\nBEGIN\n" + consulta.Replace(marca, string.Empty) + "\nEND";
         }
 
+        /// <summary>
+        /// Con la 020 (dbo.PagosDevoluciones), <paramref name="marca"/> se sustituye por <paramref name="conDevoluciones"/>; sin ella, por nada.
+        /// </summary>
+        internal static string ConDevoluciones(string consulta, string marca, string conDevoluciones)
+        {
+            return "IF OBJECT_ID(N'dbo.PagosDevoluciones', N'U') IS NOT NULL\nBEGIN\n" + consulta.Replace(marca, conDevoluciones) +
+                "\nEND\nELSE\nBEGIN\n" + consulta.Replace(marca, string.Empty) + "\nEND";
+        }
+
+        private const string MovimientosDevolucionesMembresia = @"
+                        UNION ALL
+                        SELECT
+                            CAST(0 AS BIT),
+                            CAST(0 AS BIT),
+                            N'Membresía devuelta',
+                            COALESCE(NULLIF(LTRIM(RTRIM(p.NombreSocioHistorico)), N''), NULLIF(LTRIM(RTRIM(mi.nombre)), N''), N'Socio desconocido')
+                                + N' · ' + COALESCE(p.NombrePlanHistorico, me.nombre, N'Sin Membresía'),
+                            -d.Importe,
+                            d.FechaHora,
+                            d.id
+                        FROM dbo.PagosDevoluciones d
+                        INNER JOIN dbo.Pagos p ON p.id = d.PagoId
+                        LEFT JOIN dbo.Miembros mi ON p.IdMiembro = mi.id
+                        LEFT JOIN dbo.Membresias me ON p.IdMembresia = me.id";
+
         // Ventas de productos y cancelaciones para los movimientos recientes: la cancelación aparece aparte, en negativo, cuando se hace.
         private const string MovimientosProductos = @"
                         UNION ALL
@@ -317,7 +342,7 @@ namespace Gym_System.Core
             return total;
         }
 
-        // 3. Reporte histórico de pagos por membresía en rango de fechas inclusivo (incluye planes retirados)
+        // 3. Reporte histórico de pagos por membresía en rango de fechas inclusivo (incluye planes retirados y descuenta devoluciones de la 020)
         public ObservableCollection<Pagos_agregar> ReportePagosConNombreMembresia(DateTime fechaInicio, DateTime fechaFin)
         {
             ExigirReportes("Consultar reporte histórico de pagos");
@@ -325,30 +350,41 @@ namespace Gym_System.Core
             var lista = new ObservableCollection<Pagos_agregar>();
             var rango = ReportesPeriodoCalculador.CalcularRangoFechaInclusivo(fechaInicio, fechaFin);
 
+            const string devolucionesReporte = @"
+                        UNION ALL
+                        SELECT p.IdMembresia, -d.Importe AS Monto, d.FechaHora AS Fecha, p.id, p.NombrePlanHistorico
+                        FROM dbo.PagosDevoluciones d
+                        INNER JOIN dbo.Pagos p ON p.id = d.PagoId
+                        WHERE d.FechaHora >= @FechaInicio AND d.FechaHora < @FinExclusivo";
+
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
                 conn.Open();
-                using (SqlCommand cmd = new SqlCommand(@"
-                    WITH UltimoNombreHistorico AS (
+                using (SqlCommand cmd = new SqlCommand(ConDevoluciones(@"
+                    WITH MovimientosPlan AS (
+                        SELECT p.IdMembresia, p.Monto, p.Fecha, p.id, p.NombrePlanHistorico
+                        FROM Pagos p
+                        WHERE p.Fecha >= @FechaInicio AND p.Fecha < @FinExclusivo
+                        {Devoluciones}
+                    ),
+                    UltimoNombreHistorico AS (
                         SELECT
                             p2.IdMembresia,
                             p2.NombrePlanHistorico,
                             ROW_NUMBER() OVER (PARTITION BY p2.IdMembresia ORDER BY p2.Fecha DESC, p2.id DESC) AS rn
-                        FROM Pagos p2
-                        WHERE p2.Fecha >= @FechaInicio AND p2.Fecha < @FinExclusivo
-                          AND p2.NombrePlanHistorico IS NOT NULL
+                        FROM MovimientosPlan p2
+                        WHERE p2.NombrePlanHistorico IS NOT NULL
                     )
                     SELECT
                         p.IdMembresia,
                         COALESCE(m.Nombre, u.NombrePlanHistorico, N'Sin Membresía') AS NombreMembresia,
                         ISNULL(SUM(p.Monto), 0) AS TotalMonto
-                    FROM Pagos p
+                    FROM MovimientosPlan p
                     LEFT JOIN Membresias m ON p.IdMembresia = m.Id
                     LEFT JOIN UltimoNombreHistorico u ON u.IdMembresia = p.IdMembresia AND u.rn = 1
-                    WHERE p.Fecha >= @FechaInicio AND p.Fecha < @FinExclusivo
                     GROUP BY p.IdMembresia, m.Nombre, u.NombrePlanHistorico
                     ORDER BY COALESCE(m.Nombre, u.NombrePlanHistorico, N'Sin Membresía') ASC, p.IdMembresia ASC
-                ", conn))
+                ", "{Devoluciones}", devolucionesReporte), conn))
                 {
                     cmd.Parameters.Add("@FechaInicio", SqlDbType.DateTime).Value = rango.Inicio;
                     cmd.Parameters.Add("@FinExclusivo", SqlDbType.DateTime).Value = rango.FinExclusivo;
@@ -793,7 +829,7 @@ namespace Gym_System.Core
             return total;
         }
 
-        // 14. Pagos de membresía del periodo con el nombre del socio (conserva planes retirados y socios eliminados)
+        // 14. Pagos de membresía del periodo con el nombre del socio (conserva planes retirados, socios eliminados y muestra devoluciones en negativo)
         public List<PagoPeriodo> ObtenerPagosDelPeriodo(DateTime fechaInicio, DateTime fechaFin)
         {
             ExigirReportes("Consultar pagos del periodo");
@@ -801,23 +837,42 @@ namespace Gym_System.Core
             List<PagoPeriodo> lista = new List<PagoPeriodo>();
             var rango = ReportesPeriodoCalculador.CalcularRangoFechaInclusivo(fechaInicio, fechaFin);
 
-            using (SqlConnection conn = new SqlConnection(connectionString))
-            {
-                conn.Open();
-                using (SqlCommand cmd = new SqlCommand(@"
+            const string devolucionesPeriodo = @"
+                    UNION ALL
                     SELECT
                         p.id AS IdPago,
                         p.IdMembresia,
                         COALESCE(NULLIF(LTRIM(RTRIM(p.NombreSocioHistorico)), N''), NULLIF(LTRIM(RTRIM(mi.nombre)), N''), N'Socio desconocido') AS NombreSocio,
-                        COALESCE(p.NombrePlanHistorico, me.nombre, N'Sin Membresía') AS NombreMembresia,
-                        p.Monto,
-                        p.Fecha
-                    FROM Pagos p
+                        N'Devolución · ' + COALESCE(p.NombrePlanHistorico, me.nombre, N'Sin Membresía') AS NombreMembresia,
+                        -d.Importe AS Monto,
+                        d.FechaHora AS Fecha
+                    FROM dbo.PagosDevoluciones d
+                    INNER JOIN Pagos p ON p.id = d.PagoId
                     LEFT JOIN Miembros mi ON p.IdMiembro = mi.id
                     LEFT JOIN Membresias me ON p.IdMembresia = me.id
-                    WHERE p.Fecha >= @FechaInicio AND p.Fecha < @FinExclusivo
-                    ORDER BY p.Fecha DESC, p.id DESC
-                ", conn))
+                    WHERE d.FechaHora >= @FechaInicio AND d.FechaHora < @FinExclusivo";
+
+            using (SqlConnection conn = new SqlConnection(connectionString))
+            {
+                conn.Open();
+                using (SqlCommand cmd = new SqlCommand(ConDevoluciones(@"
+                    SELECT IdPago, IdMembresia, NombreSocio, NombreMembresia, Monto, Fecha
+                    FROM (
+                        SELECT
+                            p.id AS IdPago,
+                            p.IdMembresia,
+                            COALESCE(NULLIF(LTRIM(RTRIM(p.NombreSocioHistorico)), N''), NULLIF(LTRIM(RTRIM(mi.nombre)), N''), N'Socio desconocido') AS NombreSocio,
+                            COALESCE(p.NombrePlanHistorico, me.nombre, N'Sin Membresía') AS NombreMembresia,
+                            p.Monto,
+                            p.Fecha
+                        FROM Pagos p
+                        LEFT JOIN Miembros mi ON p.IdMiembro = mi.id
+                        LEFT JOIN Membresias me ON p.IdMembresia = me.id
+                        WHERE p.Fecha >= @FechaInicio AND p.Fecha < @FinExclusivo
+                        {Devoluciones}
+                    ) AS Periodo
+                    ORDER BY Fecha DESC, IdPago DESC
+                ", "{Devoluciones}", devolucionesPeriodo), conn))
                 {
                     cmd.Parameters.Add("@FechaInicio", SqlDbType.DateTime).Value = rango.Inicio;
                     cmd.Parameters.Add("@FinExclusivo", SqlDbType.DateTime).Value = rango.FinExclusivo;
@@ -853,7 +908,7 @@ namespace Gym_System.Core
             using (SqlConnection conn = new SqlConnection(connectionString))
             {
                 conn.Open();
-                using (SqlCommand cmd = new SqlCommand(ConVentas(@"
+                using (SqlCommand cmd = new SqlCommand(ConDevoluciones(ConVentas(@"
                     SELECT TOP (@Maximo) EsVisita, EsProducto, Titulo, Detalle, Monto, Fecha
                     FROM (
                         SELECT
@@ -867,6 +922,7 @@ namespace Gym_System.Core
                         FROM Pagos p
                         LEFT JOIN Miembros mi ON p.IdMiembro = mi.id
                         LEFT JOIN Membresias me ON p.IdMembresia = me.id
+                        {Devoluciones}
                         UNION ALL
                         SELECT
                             CAST(1 AS BIT),
@@ -880,7 +936,7 @@ namespace Gym_System.Core
                         {Productos}
                     ) AS Movimientos
                     ORDER BY Fecha DESC, Orden DESC
-                ", "{Productos}", MovimientosProductos), conn))
+                ", "{Productos}", MovimientosProductos), "{Devoluciones}", MovimientosDevolucionesMembresia), conn))
                 {
                     cmd.Parameters.Add("@Maximo", SqlDbType.Int).Value = Math.Max(1, maximo);
 
