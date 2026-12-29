@@ -297,12 +297,31 @@ BEGIN TRY
     EXEC sp_executesql @SqlDevolucionesPago, N'@pCount INT OUTPUT, @pTotal DECIMAL(18,2) OUTPUT', @pCount = @CountDevolucionesPago OUTPUT, @pTotal = @TotalDevolucionesPago OUTPUT;
 
     -- Ventas de productos (migración 016): solo si el respaldo ya las tiene; uno anterior se sigue validando igual.
-    DECLARE @CountVentas INT = NULL, @CountCanceladas INT = NULL, @CountAnuladas INT = NULL, @CountEmitidas INT = NULL, @TotalVentas DECIMAL(18,2) = NULL, @UltVenta DATETIME = NULL;
+    DECLARE @CountCategorias    INT = NULL,
+            @CountProductos     INT = NULL,
+            @CountVentas        INT = NULL,
+            @CountVentasDetalle INT = NULL,
+            @CountCanceladas    INT = NULL,
+            @CountAnuladas      INT = NULL,
+            @CountEmitidas      INT = NULL,
+            @TotalVentas        DECIMAL(18,2) = NULL,
+            @TotalCanceladas    DECIMAL(18,2) = NULL,
+            @UltVenta           DATETIME = NULL,
+            @UltCancelada       DATETIME = NULL;
     DECLARE @SqlVentas NVARCHAR(MAX) = N'
     IF OBJECT_ID(N''' + REPLACE(QUOTENAME(@TargetDatabase), N'''', N'''''') + N'.dbo.Ventas'', N''U'') IS NOT NULL
     BEGIN
+        IF OBJECT_ID(N''' + REPLACE(QUOTENAME(@TargetDatabase), N'''', N'''''') + N'.dbo.CategoriasProducto'', N''U'') IS NOT NULL
+            SELECT @pCountCategorias = COUNT(*) FROM ' + QUOTENAME(@TargetDatabase) + N'.dbo.CategoriasProducto;
+        IF OBJECT_ID(N''' + REPLACE(QUOTENAME(@TargetDatabase), N'''', N'''''') + N'.dbo.Productos'', N''U'') IS NOT NULL
+            SELECT @pCountProductos = COUNT(*) FROM ' + QUOTENAME(@TargetDatabase) + N'.dbo.Productos;
         SELECT @pCountVentas = COUNT(*), @pTotalVentas = ISNULL(SUM(Total), 0), @pUltVenta = MAX(FechaHora) FROM ' + QUOTENAME(@TargetDatabase) + N'.dbo.Ventas;
-        SELECT @pCountCanceladas = COUNT(*) FROM ' + QUOTENAME(@TargetDatabase) + N'.dbo.VentasCanceladas;
+        IF OBJECT_ID(N''' + REPLACE(QUOTENAME(@TargetDatabase), N'''', N'''''') + N'.dbo.VentasDetalle'', N''U'') IS NOT NULL
+            SELECT @pCountVentasDetalle = COUNT(*) FROM ' + QUOTENAME(@TargetDatabase) + N'.dbo.VentasDetalle;
+        IF OBJECT_ID(N''' + REPLACE(QUOTENAME(@TargetDatabase), N'''', N'''''') + N'.dbo.VentasCanceladas'', N''U'') IS NOT NULL
+            SELECT @pCountCanceladas = COUNT(*), @pTotalCanceladas = ISNULL(SUM(v.Total), 0), @pUltCancelada = MAX(vc.FechaHora)
+            FROM ' + QUOTENAME(@TargetDatabase) + N'.dbo.VentasCanceladas AS vc
+            LEFT JOIN ' + QUOTENAME(@TargetDatabase) + N'.dbo.Ventas AS v ON v.id = vc.VentaId;
         IF OBJECT_ID(N''' + REPLACE(QUOTENAME(@TargetDatabase), N'''', N'''''') + N'.dbo.VentasReferenciasAnuladas'', N''U'') IS NOT NULL
             SELECT @pCountAnuladas = COUNT(*) FROM ' + QUOTENAME(@TargetDatabase) + N'.dbo.VentasReferenciasAnuladas;
         IF OBJECT_ID(N''' + REPLACE(QUOTENAME(@TargetDatabase), N'''', N'''''') + N'.dbo.VentasReferenciasEmitidas'', N''U'') IS NOT NULL
@@ -311,13 +330,18 @@ BEGIN TRY
 
     EXEC sp_executesql
         @SqlVentas,
-        N'@pCountVentas INT OUTPUT, @pCountCanceladas INT OUTPUT, @pCountAnuladas INT OUTPUT, @pCountEmitidas INT OUTPUT, @pTotalVentas DECIMAL(18,2) OUTPUT, @pUltVenta DATETIME OUTPUT',
-        @pCountVentas     = @CountVentas OUTPUT,
-        @pCountCanceladas = @CountCanceladas OUTPUT,
-        @pCountAnuladas   = @CountAnuladas OUTPUT,
-        @pCountEmitidas   = @CountEmitidas OUTPUT,
-        @pTotalVentas     = @TotalVentas OUTPUT,
-        @pUltVenta        = @UltVenta OUTPUT;
+        N'@pCountCategorias INT OUTPUT, @pCountProductos INT OUTPUT, @pCountVentas INT OUTPUT, @pCountVentasDetalle INT OUTPUT, @pCountCanceladas INT OUTPUT, @pCountAnuladas INT OUTPUT, @pCountEmitidas INT OUTPUT, @pTotalVentas DECIMAL(18,2) OUTPUT, @pTotalCanceladas DECIMAL(18,2) OUTPUT, @pUltVenta DATETIME OUTPUT, @pUltCancelada DATETIME OUTPUT',
+        @pCountCategorias    = @CountCategorias OUTPUT,
+        @pCountProductos     = @CountProductos OUTPUT,
+        @pCountVentas        = @CountVentas OUTPUT,
+        @pCountVentasDetalle = @CountVentasDetalle OUTPUT,
+        @pCountCanceladas    = @CountCanceladas OUTPUT,
+        @pCountAnuladas      = @CountAnuladas OUTPUT,
+        @pCountEmitidas      = @CountEmitidas OUTPUT,
+        @pTotalVentas        = @TotalVentas OUTPUT,
+        @pTotalCanceladas    = @TotalCanceladas OUTPUT,
+        @pUltVenta           = @UltVenta OUTPUT,
+        @pUltCancelada       = @UltCancelada OUTPUT;
 
     -- Consultar fecha de finalización del respaldo en msdb (mejor esfuerzo si hay permisos)
     BEGIN TRY
@@ -344,7 +368,12 @@ BEGIN TRY
     IF @CountVentas IS NULL
         PRINT N'  - Ventas de productos:     sin la migración 016 en este respaldo';
     ELSE
-        PRINT N'  - Ventas de productos:     ' + CAST(@CountVentas AS NVARCHAR(20)) + N' (Suma Total: ' + CAST(@TotalVentas AS NVARCHAR(30)) + N', Canceladas: ' + CAST(@CountCanceladas AS NVARCHAR(20)) + N', Intentos anulados: ' + ISNULL(CAST(@CountAnuladas AS NVARCHAR(20)), N'N/A') + N', Referencias emitidas: ' + ISNULL(CAST(@CountEmitidas AS NVARCHAR(20)), N'sin la migración 017') + N', Última venta: ' + ISNULL(CONVERT(NVARCHAR(30), @UltVenta, 120), N'N/A') + N')';
+    BEGIN
+        PRINT N'  - Registros en CategoriasProducto: ' + ISNULL(CAST(@CountCategorias AS NVARCHAR(20)), N'N/A');
+        PRINT N'  - Registros en Productos:          ' + ISNULL(CAST(@CountProductos AS NVARCHAR(20)), N'N/A');
+        PRINT N'  - Registros en Ventas:             ' + CAST(@CountVentas AS NVARCHAR(20)) + N' (Suma Total: ' + CAST(@TotalVentas AS NVARCHAR(30)) + N', Renglones: ' + ISNULL(CAST(@CountVentasDetalle AS NVARCHAR(20)), N'N/A') + N', Intentos anulados: ' + ISNULL(CAST(@CountAnuladas AS NVARCHAR(20)), N'N/A') + N', Referencias emitidas: ' + ISNULL(CAST(@CountEmitidas AS NVARCHAR(20)), N'sin la migración 017') + N', Última venta: ' + ISNULL(CONVERT(NVARCHAR(30), @UltVenta, 120), N'N/A') + N')';
+        PRINT N'  - Registros en VentasCanceladas:   ' + ISNULL(CAST(@CountCanceladas AS NVARCHAR(20)), N'N/A') + N' (Suma Total cancelado: ' + ISNULL(CAST(@TotalCanceladas AS NVARCHAR(30)), N'N/A') + N', Última cancelación: ' + ISNULL(CONVERT(NVARCHAR(30), @UltCancelada, 120), N'N/A') + N')';
+    END;
     PRINT N'Métricas para evaluación RTO / RPO:';
     PRINT N'  - Fin del respaldo restaurado (msdb): ' + ISNULL(CONVERT(NVARCHAR(30), @BackupFinish, 120), N'No disponible');
     PRINT N'  - Tiempo total de simulacro (RTO):    ' + CAST(@TotalElapsedSec AS NVARCHAR(20)) + N' s (' + CAST(@TotalElapsedMs AS NVARCHAR(20)) + N' ms)';
