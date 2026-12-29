@@ -289,6 +289,13 @@ BEGIN TRY
         SELECT @pCount = COUNT(*) FROM ' + QUOTENAME(@TargetDatabase) + N'.dbo.VisitasReferencias;';
     EXEC sp_executesql @SqlReferenciasVisita, N'@pCount INT OUTPUT', @pCount = @CountReferenciasVisita OUTPUT;
 
+    -- Devoluciones de membresías (migración 020): solo si el respaldo ya las tiene.
+    DECLARE @CountDevolucionesPago INT = NULL, @TotalDevolucionesPago DECIMAL(18,2) = NULL;
+    DECLARE @SqlDevolucionesPago NVARCHAR(MAX) = N'
+    IF OBJECT_ID(N''' + REPLACE(QUOTENAME(@TargetDatabase), N'''', N'''''') + N'.dbo.PagosDevoluciones'', N''U'') IS NOT NULL
+        SELECT @pCount = COUNT(*), @pTotal = ISNULL(SUM(Importe), 0) FROM ' + QUOTENAME(@TargetDatabase) + N'.dbo.PagosDevoluciones;';
+    EXEC sp_executesql @SqlDevolucionesPago, N'@pCount INT OUTPUT, @pTotal DECIMAL(18,2) OUTPUT', @pCount = @CountDevolucionesPago OUTPUT, @pTotal = @TotalDevolucionesPago OUTPUT;
+
     -- Ventas de productos (migración 016): solo si el respaldo ya las tiene; uno anterior se sigue validando igual.
     DECLARE @CountCategorias    INT = NULL,
             @CountProductos     INT = NULL,
@@ -356,7 +363,7 @@ BEGIN TRY
     PRINT N'Resultados agregados en la base restaurada (sin datos personales):';
     PRINT N'  - Registros en Membresias: ' + CAST(@CountMembresias AS NVARCHAR(20));
     PRINT N'  - Registros en Miembros:   ' + CAST(@CountMiembros AS NVARCHAR(20)) + N' (Último registro: ' + ISNULL(CONVERT(NVARCHAR(30), @UltMiembro, 120), N'N/A') + N')';
-    PRINT N'  - Registros en Pagos:      ' + CAST(@CountPagos AS NVARCHAR(20)) + N' (Suma Monto: ' + CAST(@TotalPagos AS NVARCHAR(30)) + N', Último pago: ' + ISNULL(CONVERT(NVARCHAR(30), @UltPago, 120), N'N/A') + N')';
+    PRINT N'  - Registros en Pagos:      ' + CAST(@CountPagos AS NVARCHAR(20)) + N' (Suma Monto: ' + CAST(@TotalPagos AS NVARCHAR(30)) + N', Último pago: ' + ISNULL(CONVERT(NVARCHAR(30), @UltPago, 120), N'N/A') + N', Devoluciones: ' + CASE WHEN @CountDevolucionesPago IS NULL THEN N'sin la migración 020' ELSE CAST(@CountDevolucionesPago AS NVARCHAR(20)) + N' / ' + CAST(@TotalDevolucionesPago AS NVARCHAR(30)) END + N')';
     PRINT N'  - Registros en Visitas:    ' + CAST(@CountVisitas AS NVARCHAR(20)) + N' (Suma Precio: ' + CAST(@TotalVisitas AS NVARCHAR(30)) + N', Última visita: ' + ISNULL(CONVERT(NVARCHAR(30), @UltVisita, 120), N'N/A') + N', Intentos emitidos: ' + ISNULL(CAST(@CountReferenciasVisita AS NVARCHAR(20)), N'sin la migración 018') + N')';
     IF @CountVentas IS NULL
         PRINT N'  - Ventas de productos:     sin la migración 016 en este respaldo';

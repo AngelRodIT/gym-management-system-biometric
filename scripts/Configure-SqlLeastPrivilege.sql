@@ -39,6 +39,8 @@
    se escriben únicamente por sus procedimientos con token (catálogo y cancelación exigen administrador). dbo.vw_Ingresos: SELECT.
  - Visitas (migraciones 018 y 019): dbo.VisitasReferencias solo SELECT y DENY INSERT, UPDATE, DELETE; la escriben sus tres procedimientos con
    token (019 actualiza dbo.usp_Visita_Registrar con la hora real del gimnasio). dbo.fn_DiaGimnasio: EXECUTE, porque da el día de registro de cada fila nueva de dbo.Pagos y dbo.Visitas.
+ - Devoluciones (migración 020): dbo.PagosDevoluciones solo SELECT y DENY INSERT, UPDATE, DELETE; la escribe dbo.usp_Pago_Devolver
+   (solo administración, con token) y las ventas se devuelven por dbo.usp_Venta_Cancelar.
  - dbo.SesionesOperador (migración 006): sin acceso directo; solo EXECUTE de los procedimientos de sesión y operadores.
    dbo.ConfiguracionGimnasio: solo SELECT (la zona horaria y la reparación de 004 son solo DBA).
  - dbo.AuditoriaLoginRechazado (migración 008): sin acceso directo (cuenta real de los logins rechazados, solo DBA);
@@ -314,6 +316,16 @@ BEGIN TRY
             GRANT EXECUTE ON dbo.usp_Visita_EmitirReferencia TO [rl_GymAppRuntime];
             GRANT EXECUTE ON dbo.usp_Visita_Registrar TO [rl_GymAppRuntime];
             GRANT EXECUTE ON dbo.usp_Visita_AnularReferencia TO [rl_GymAppRuntime];
+        ';
+    END;
+
+    -- Migración 020: devoluciones de membresías y ventas.
+    IF OBJECT_ID(N'dbo.PagosDevoluciones', N'U') IS NOT NULL
+    BEGIN
+        EXEC sp_executesql N'
+            GRANT SELECT ON dbo.PagosDevoluciones TO [rl_GymAppRuntime];
+            DENY INSERT, UPDATE, DELETE ON dbo.PagosDevoluciones TO [rl_GymAppRuntime];
+            GRANT EXECUTE ON dbo.usp_Pago_Devolver TO [rl_GymAppRuntime];
         ';
     END;
 

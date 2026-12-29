@@ -47,6 +47,7 @@ namespace Gym_System.Core
             public decimal Monto;
             public string Medio;
             public string Folio;
+            public bool EsDevolucion;
         }
 
         private readonly string connectionString;
@@ -159,16 +160,32 @@ namespace Gym_System.Core
             {
                 conn.Open();
                 alAbrirConexion?.Invoke(conn);
-                using (SqlCommand cmd = new SqlCommand(@"
+                const string devolucionesExport = @"
+                    UNION ALL
                     SELECT p.IdMiembro,
-                           COALESCE(NULLIF(LTRIM(RTRIM(mi.nombre)), N''), NULLIF(LTRIM(RTRIM(p.NombreSocioHistorico)), N''), N'Socio desconocido'),
-                           COALESCE(p.NombrePlanHistorico, me.nombre, N'Sin membresía'),
-                           p.Fecha, p.Monto, ISNULL(p.MedioPago, N''), ISNULL(p.FolioComprobante, N'')
-                    FROM dbo.Pagos p
+                           COALESCE(NULLIF(LTRIM(RTRIM(mi.nombre)), N''), NULLIF(LTRIM(RTRIM(p.NombreSocioHistorico)), N''), N'Socio desconocido') AS Miembro,
+                           N'Devolución · ' + COALESCE(p.NombrePlanHistorico, me.nombre, N'Sin membresía') AS NombrePlan,
+                           d.FechaHora AS Fecha, -d.Importe AS Monto, d.MedioPago AS Medio, d.Folio AS Folio, CAST(1 AS BIT) AS EsDevolucion, d.id AS OrdenId
+                    FROM dbo.PagosDevoluciones d
+                    INNER JOIN dbo.Pagos p ON p.id = d.PagoId
                     LEFT JOIN dbo.Miembros mi ON mi.id = p.IdMiembro
                     LEFT JOIN dbo.Membresias me ON me.id = p.IdMembresia
-                    WHERE p.Fecha >= @Inicio AND p.Fecha < @Fin
-                    ORDER BY 2, p.IdMiembro, p.Fecha, p.id;", conn))
+                    WHERE d.FechaHora >= @Inicio AND d.FechaHora < @Fin";
+
+                using (SqlCommand cmd = new SqlCommand(Pagos_conexion.ConDevoluciones(@"
+                    SELECT IdMiembro, Miembro, NombrePlan, Fecha, Monto, Medio, Folio, EsDevolucion
+                    FROM (
+                        SELECT p.IdMiembro,
+                               COALESCE(NULLIF(LTRIM(RTRIM(mi.nombre)), N''), NULLIF(LTRIM(RTRIM(p.NombreSocioHistorico)), N''), N'Socio desconocido') AS Miembro,
+                               COALESCE(p.NombrePlanHistorico, me.nombre, N'Sin membresía') AS NombrePlan,
+                               p.Fecha, p.Monto, ISNULL(p.MedioPago, N'') AS Medio, ISNULL(p.FolioComprobante, N'') AS Folio, CAST(0 AS BIT) AS EsDevolucion, p.id AS OrdenId
+                        FROM dbo.Pagos p
+                        LEFT JOIN dbo.Miembros mi ON mi.id = p.IdMiembro
+                        LEFT JOIN dbo.Membresias me ON me.id = p.IdMembresia
+                        WHERE p.Fecha >= @Inicio AND p.Fecha < @Fin
+                        {Devoluciones}
+                    ) AS Movs
+                    ORDER BY Miembro, IdMiembro, Fecha, EsDevolucion, OrdenId;", "{Devoluciones}", devolucionesExport), conn))
                 {
                     Rango(cmd, inicio, fin);
                     using (SqlDataReader r = cmd.ExecuteReader())
@@ -183,7 +200,8 @@ namespace Gym_System.Core
                                 Fecha = r.GetDateTime(3),
                                 Monto = r.GetDecimal(4),
                                 Medio = r.GetString(5),
-                                Folio = r.GetString(6)
+                                Folio = r.GetString(6),
+                                EsDevolucion = r.GetBoolean(7)
                             });
                         }
                     }
@@ -215,8 +233,10 @@ namespace Gym_System.Core
             foreach (var g in pagos.GroupBy(p => p.IdMiembro.HasValue ? "#" + p.IdMiembro.Value : "=" + p.Miembro.ToUpperInvariant()))
             {
                 Pago primero = g.First();
-                Fila(resumen, Numero(primero.IdMiembro), Texto(primero.Miembro), g.Count().ToString(CultureInfo.InvariantCulture),
-                    Importe(g.Sum(p => p.Monto)), Fecha(g.Max(p => p.Fecha)));
+                int cantidadPagos = g.Count(p => !p.EsDevolucion);
+                DateTime ultimoPago = g.Any(p => !p.EsDevolucion) ? g.Where(p => !p.EsDevolucion).Max(p => p.Fecha) : g.Max(p => p.Fecha);
+                Fila(resumen, Numero(primero.IdMiembro), Texto(primero.Miembro), cantidadPagos.ToString(CultureInfo.InvariantCulture),
+                    Importe(g.Sum(p => p.Monto)), Fecha(ultimoPago));
             }
 
             resultado.Pagos = pagos.Count;

@@ -50,20 +50,22 @@ $migPath = Join-Path $RepoRoot "database\migrations\016_ventas_productos.sql"
 $esquemaPath = Join-Path $RepoRoot "database\SistemaGimnasio.sql"
 $mig = Get-Content -LiteralPath $migPath -Raw -Encoding UTF8
 $mig17 = Get-Content -LiteralPath (Join-Path $RepoRoot "database\migrations\017_ventas_referencias_emitidas.sql") -Raw -Encoding UTF8
+$mig20 = Get-Content -LiteralPath (Join-Path $RepoRoot "database\migrations\020_devoluciones_membresias_ventas.sql") -Raw -Encoding UTF8
 $esquema = Get-Content -LiteralPath $esquemaPath -Raw -Encoding UTF8
 $privilegios = Get-Content -LiteralPath (Join-Path $RepoRoot "scripts\Configure-SqlLeastPrivilege.sql") -Raw -Encoding UTF8
 
 # El cuerpo de cada procedimiento y de la vista es el mismo en la migración (texto dinámico, comillas dobladas) y en el esquema inicial.
-# La 017 sustituye los de la venta: cuenta la última migración que lo define.
+# La 017 sustituye los de la venta y la 020 actualiza usp_Venta_Cancelar y dbo.vw_Ingresos: cuenta la última migración que los define.
 $procedimientos = @("usp_CategoriaProducto_Guardar", "usp_CategoriaProducto_CambiarEstado", "usp_Producto_Guardar", "usp_Producto_CambiarEstado", "usp_Venta_EmitirReferencia", "usp_Venta_Registrar", "usp_Venta_AnularReferencia", "usp_Venta_Cancelar")
 foreach ($proc in $procedimientos) {
     $deVenta = $proc -like "usp_Venta_*"
-    $enMig = [regex]::Match($(if ($deVenta) { $mig17 } else { $mig }), "(?s)N'(CREATE OR ALTER PROCEDURE dbo\.$proc\b.*?\nEND)';").Groups[1].Value.Replace("''", "'").Replace("`r", "")
+    $fuenteProc = if ($proc -eq "usp_Venta_Cancelar") { $mig20 } elseif ($deVenta) { $mig17 } else { $mig }
+    $enMig = [regex]::Match($fuenteProc, "(?s)N'(CREATE OR ALTER PROCEDURE dbo\.$proc\b.*?\nEND)';").Groups[1].Value.Replace("''", "'").Replace("`r", "")
     $enBase = [regex]::Match($esquema, "(?s)(CREATE OR ALTER PROCEDURE dbo\.$proc\b.*?\nEND)\r?\nGO").Groups[1].Value.Replace("`r", "")
     Assert-Check "Paridad de $proc entre migración y esquema" (($enMig.Length -gt 500) -and ($enMig -ceq $enBase)) "$($enMig.Length) caracteres"
     $admin = if ($proc -in "usp_Venta_EmitirReferencia", "usp_Venta_Registrar", "usp_Venta_AnularReferencia") { $enMig -match '@ExigirAdmin = 0' -and $enMig -match "NOT IN \(N'admin', N'recepcion'\)" } else { $enMig -match '@ExigirAdmin = 1' }
     Assert-Check "$proc valida el token y el rol, y tiene permiso de ejecución" ($admin -and ($enMig -match 'usp_SesionOperador_ValidarEnTransaccion') -and
-        ($privilegios -match "GRANT EXECUTE ON dbo\.$proc TO \[rl_GymAppRuntime\]") -and (($mig + $mig17) -match "GRANT EXECUTE ON dbo\.$proc TO \[rl_GymAppRuntime\]"))
+        ($privilegios -match "GRANT EXECUTE ON dbo\.$proc TO \[rl_GymAppRuntime\]") -and (($mig + $mig17 + $mig20) -match "GRANT EXECUTE ON dbo\.$proc TO \[rl_GymAppRuntime\]"))
     if ($deVenta) {
         Assert-Check "$proc espera cada bloqueo 10 s como máximo y lo dice con un error propio (50160)" (($enMig.IndexOf("SET LOCK_TIMEOUT 10000;") -gt 0) -and
             ($enMig.IndexOf("SET LOCK_TIMEOUT 10000;") -lt $enMig.IndexOf("BEGIN TRANSACTION")) -and ($enMig -match "IF ERROR_NUMBER\(\) = 1222\s+THROW 50160, "))
@@ -72,7 +74,7 @@ foreach ($proc in $procedimientos) {
 $constantes = Get-Content -LiteralPath (Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core\Miembros_Conexion.cs") -Raw -Encoding UTF8
 $margen = [regex]::Match($constantes, 'MinutosEsperaReferencia = (\d+);').Groups[1].Value; $horas = [regex]::Match($constantes, 'HorasVentana = (\d+);').Groups[1].Value
 Assert-Check "El servidor usa el mismo margen y el mismo límite que la aplicación" (($mig17 -match "DATEADD\(MINUTE, -$margen, SYSUTCDATETIME\(\)\)") -and ($mig17 -match "DATEADD\(HOUR, -$horas, SYSUTCDATETIME\(\)\)")) "$margen min, $horas h"
-$vistaMig = [regex]::Match($mig, "(?s)N'(CREATE OR ALTER VIEW dbo\.vw_Ingresos.*?);';").Groups[1].Value.Replace("''", "'").Replace("`r", "")
+$vistaMig = [regex]::Match($mig20, "(?s)N'(CREATE OR ALTER VIEW dbo\.vw_Ingresos.*?);';").Groups[1].Value.Replace("''", "'").Replace("`r", "")
 $vistaBase = [regex]::Match($esquema, "(?s)(CREATE OR ALTER VIEW dbo\.vw_Ingresos.*?);\r?\nGO").Groups[1].Value.Replace("`r", "")
 Assert-Check "Paridad de dbo.vw_Ingresos entre migración y esquema" (($vistaMig.Length -gt 200) -and ($vistaMig -ceq $vistaBase)) "$($vistaMig.Length) caracteres"
 foreach ($tabla in @("CategoriasProducto", "Productos", "Ventas", "VentasDetalle", "VentasCanceladas", "VentasReferenciasAnuladas", "VentasReferenciasEmitidas")) {

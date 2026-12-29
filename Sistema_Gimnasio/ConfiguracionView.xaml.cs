@@ -42,6 +42,7 @@ namespace Sistema_Gimnasio
             // Lo habitual es exportar el último trimestre completo.
             cmbAnio.SelectedItem = trimestreAnterior.Year;
             cmbTrimestre.SelectedIndex = (trimestreAnterior.Month - 1) / 3;
+            panelDevoluciones.Visibility = Autorizacion.TienePermisoActual(PermisoOperacion.DevolverCobros) ? Visibility.Visible : Visibility.Collapsed;
             panelUsuarios.Visibility = Autorizacion.TienePermisoActual(PermisoOperacion.GestionarOperadores) ? Visibility.Visible : Visibility.Collapsed;
             panelAuditoria.Visibility = Autorizacion.TienePermisoActual(PermisoOperacion.VerAuditoria) ? Visibility.Visible : Visibility.Collapsed;
             _cargando = false;
@@ -146,6 +147,18 @@ namespace Sistema_Gimnasio
             {
                 btnExportar.IsEnabled = true;
             }
+        }
+
+        private void btnDevoluciones_Click(object sender, RoutedEventArgs e)
+        {
+            Ejecutar("No se pudieron abrir las devoluciones", () =>
+            {
+                Autorizacion.Exigir(PermisoOperacion.DevolverCobros, "Gestionar devoluciones de membresías y ventas");
+                DevolucionesWindow ventana = new DevolucionesWindow();
+                if (!SesionOperador.EstaAutenticado) return;
+                ventana.Owner = Window.GetWindow(this);
+                ventana.ShowDialog();
+            });
         }
 
         private void usuariosButton_Click(object sender, RoutedEventArgs e)

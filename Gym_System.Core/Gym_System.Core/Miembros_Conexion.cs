@@ -731,6 +731,11 @@ namespace Gym_System.Core
         public string OperadorNombre { get; set; }
         public DateTime? VigenciaInicio { get; set; }
         public DateTime? VigenciaFin { get; set; }
+        public bool Devuelto { get; set; }
+        public DateTime? DevueltoEl { get; set; }
+        public string FolioDevolucion { get; set; }
+        public string MotivoDevolucion { get; set; }
+        public string DevueltoPor { get; set; }
 
         public bool EsComprobanteFiscal
         {
@@ -4287,6 +4292,9 @@ namespace Gym_System.Core
             string emisiones = tieneEmisiones
                 ? "LEFT JOIN dbo.ReferenciasCobroEmitidas AS e ON e.ReferenciaOperacion = p.ReferenciaOperacion"
                 : "CROSS JOIN (SELECT CONVERT(DATETIME2(0), NULL) AS FechaEmisionUtc) AS e";
+            string filtroDevoluciones = TieneTablaDevoluciones(conn, transaccion)
+                ? "\n                  AND NOT EXISTS (SELECT 1 FROM dbo.PagosDevoluciones AS d WHERE d.PagoId = p.id)"
+                : string.Empty;
             string sql = @"
                 SELECT p.ReferenciaOperacion,
                        CASE WHEN e.FechaEmisionUtc IS NULL OR (a.FechaUtc >= e.FechaEmisionUtc AND a.FechaUtc <= CONVERT(DATETIME2(0), SYSUTCDATETIME()))
@@ -4299,7 +4307,7 @@ namespace Gym_System.Core
                            GROUP BY entidadId) AS a ON a.entidadId = p.id
                 WHERE p.IdMiembro = @IdMiembro
                   AND p.ReferenciaOperacion <> @Propia
-                  AND (e.FechaEmisionUtc >= @Desde OR a.FechaUtc IS NOT NULL)
+                  AND (e.FechaEmisionUtc >= @Desde OR a.FechaUtc IS NOT NULL)" + filtroDevoluciones + @"
                 ORDER BY p.id DESC;";
             List<KeyValuePair<string, DateTime>> encontrados = new List<KeyValuePair<string, DateTime>>();
             using (SqlCommand cmd = CrearConsultaCobrosPrevios(sql, conn, transaccion, idMiembro, desde, referenciaPropia))
@@ -4442,7 +4450,8 @@ namespace Gym_System.Core
                     return lista;
                 }
 
-                string query = ConstruirSelectComprobante(true, ColumnaPeriodos(conn, null))
+                bool tieneDevoluciones = TieneTablaDevoluciones(conn, null);
+                string query = ConstruirSelectComprobante(true, ColumnaPeriodos(conn, null), tieneDevoluciones)
                     + " WHERE p.IdMiembro = @IdMiembro AND p.MedioPago IS NOT NULL AND p.FolioComprobante IS NOT NULL ORDER BY p.Fecha DESC, p.id DESC";
 
                 using (SqlCommand cmd = new SqlCommand(query, conn))
@@ -4452,7 +4461,7 @@ namespace Gym_System.Core
                     {
                         while (reader.Read())
                         {
-                            lista.Add(MapearComprobanteInterno(reader, true));
+                            lista.Add(MapearComprobanteInterno(reader, true, tieneDevoluciones));
                         }
                     }
                 }
@@ -4491,7 +4500,8 @@ namespace Gym_System.Core
                     return null;
                 }
 
-                string query = ConstruirSelectComprobante(true, ColumnaPeriodos(conn, null))
+                bool tieneDevoluciones = TieneTablaDevoluciones(conn, null);
+                string query = ConstruirSelectComprobante(true, ColumnaPeriodos(conn, null), tieneDevoluciones)
                     + " WHERE p.id = @IdPago AND p.MedioPago IS NOT NULL AND p.FolioComprobante IS NOT NULL";
 
                 ComprobanteInterno comprobante = null;
@@ -4502,7 +4512,7 @@ namespace Gym_System.Core
                     {
                         if (reader.Read())
                         {
-                            comprobante = MapearComprobanteInterno(reader, true);
+                            comprobante = MapearComprobanteInterno(reader, true, tieneDevoluciones);
                         }
                     }
                 }
@@ -4534,7 +4544,8 @@ namespace Gym_System.Core
                     return null;
                 }
 
-                string query = ConstruirSelectComprobante(true, ColumnaPeriodos(conn, null))
+                bool tieneDevoluciones = TieneTablaDevoluciones(conn, null);
+                string query = ConstruirSelectComprobante(true, ColumnaPeriodos(conn, null), tieneDevoluciones)
                     + " WHERE p.ReferenciaOperacion = @ReferenciaOperacion AND p.MedioPago IS NOT NULL AND p.FolioComprobante IS NOT NULL";
 
                 ComprobanteInterno comprobante = null;
@@ -4545,7 +4556,7 @@ namespace Gym_System.Core
                     {
                         if (reader.Read())
                         {
-                            comprobante = MapearComprobanteInterno(reader, true);
+                            comprobante = MapearComprobanteInterno(reader, true, tieneDevoluciones);
                         }
                     }
                 }
@@ -4581,7 +4592,8 @@ namespace Gym_System.Core
                     return null;
                 }
 
-                string query = ConstruirSelectComprobante(true, ColumnaPeriodos(conn, null))
+                bool tieneDevoluciones = TieneTablaDevoluciones(conn, null);
+                string query = ConstruirSelectComprobante(true, ColumnaPeriodos(conn, null), tieneDevoluciones)
                     + " WHERE p.FolioComprobante = @Folio AND p.MedioPago IS NOT NULL";
                 ComprobanteInterno comprobante = null;
                 using (SqlCommand cmd = new SqlCommand(query, conn))
@@ -4591,7 +4603,7 @@ namespace Gym_System.Core
                     {
                         if (reader.Read())
                         {
-                            comprobante = MapearComprobanteInterno(reader, true);
+                            comprobante = MapearComprobanteInterno(reader, true, tieneDevoluciones);
                         }
                     }
                 }
@@ -4650,10 +4662,25 @@ namespace Gym_System.Core
             }
         }
 
-        private static string ConstruirSelectComprobante(bool tieneEsquema005, string columnaPeriodos)
+        private static bool TieneTablaDevoluciones(SqlConnection conn, SqlTransaction transaccion)
+        {
+            using (SqlCommand cmd = new SqlCommand("SELECT CASE WHEN OBJECT_ID(N'dbo.PagosDevoluciones', N'U') IS NOT NULL THEN 1 ELSE 0 END;", conn, transaccion))
+            {
+                return Convert.ToInt32(cmd.ExecuteScalar(), CultureInfo.InvariantCulture) == 1;
+            }
+        }
+
+        private static string ConstruirSelectComprobante(bool tieneEsquema005, string columnaPeriodos, bool tieneDevoluciones = false)
         {
             if (tieneEsquema005)
             {
+                string columnasDevolucion = tieneDevoluciones
+                    ? ",\n                        d.FechaHora AS DevueltoEl,\n                        d.Folio AS FolioDevolucion,\n                        d.Motivo AS MotivoDevolucion,\n                        d.OperadorNombreHistorico AS DevueltoPor"
+                    : string.Empty;
+                string joinDevolucion = tieneDevoluciones
+                    ? "\n                    LEFT JOIN dbo.PagosDevoluciones AS d ON d.PagoId = p.id"
+                    : string.Empty;
+
                 return @"
                     SELECT
                         p.id,
@@ -4674,10 +4701,10 @@ namespace Gym_System.Core
                         p.VigenciaFinHistorico,
                         p.FolioComprobante,
                         p.PrecioPlanHistorico,
-                        " + columnaPeriodos + @"
+                        " + columnaPeriodos + columnasDevolucion + @"
                     FROM dbo.Pagos AS p
                     LEFT JOIN dbo.Miembros AS mi ON p.IdMiembro = mi.id
-                    LEFT JOIN dbo.Membresias AS me ON p.IdMembresia = me.id";
+                    LEFT JOIN dbo.Membresias AS me ON p.IdMembresia = me.id" + joinDevolucion;
                 // Sin JOIN a dbo.Operadores: el rol de la app no puede leer cuentas (#39); si OperadorNombreHistorico es NULL,
                 // CompletarNombreOperadorComprobante resuelve el nombre vía dbo.usp_Pago_ObtenerNombreOperador (migración 008).
             }
@@ -4699,7 +4726,7 @@ namespace Gym_System.Core
                 LEFT JOIN dbo.Membresias AS me ON p.IdMembresia = me.id";
         }
 
-        private static ComprobanteInterno MapearComprobanteInterno(SqlDataReader reader, bool tieneEsquema005)
+        private static ComprobanteInterno MapearComprobanteInterno(SqlDataReader reader, bool tieneEsquema005, bool tieneDevoluciones = false)
         {
             long idPago = reader.GetInt64(0);
             long? idMiembro = reader.IsDBNull(1) ? (long?)null : reader.GetInt64(1);
@@ -4721,6 +4748,11 @@ namespace Gym_System.Core
             string folio = null;
             decimal? precioPorPeriodo = null;
             int periodos = PeriodosCobro.PorDefecto;
+            bool devuelto = false;
+            DateTime? devueltoEl = null;
+            string folioDevolucion = null;
+            string motivoDevolucion = null;
+            string devueltoPor = null;
 
             if (tieneEsquema005)
             {
@@ -4733,6 +4765,15 @@ namespace Gym_System.Core
                 folio = reader.IsDBNull(16) ? null : reader.GetString(16);
                 precioPorPeriodo = reader.IsDBNull(17) ? (decimal?)null : reader.GetDecimal(17);
                 periodos = reader.GetInt32(18);
+
+                if (tieneDevoluciones && !reader.IsDBNull(19))
+                {
+                    devuelto = true;
+                    devueltoEl = reader.GetDateTime(19);
+                    folioDevolucion = reader.IsDBNull(20) ? null : reader.GetString(20);
+                    motivoDevolucion = reader.IsDBNull(21) ? null : reader.GetString(21);
+                    devueltoPor = reader.IsDBNull(22) ? null : reader.GetString(22);
+                }
             }
 
             return new ComprobanteInterno
@@ -4756,7 +4797,12 @@ namespace Gym_System.Core
                 OperadorUsuario = operadorUsuario,
                 OperadorNombre = operadorNombre,
                 VigenciaInicio = vigInicio,
-                VigenciaFin = vigFin
+                VigenciaFin = vigFin,
+                Devuelto = devuelto,
+                DevueltoEl = devueltoEl,
+                FolioDevolucion = folioDevolucion,
+                MotivoDevolucion = motivoDevolucion,
+                DevueltoPor = devueltoPor
             };
         }
 

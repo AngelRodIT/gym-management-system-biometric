@@ -1014,7 +1014,8 @@ namespace Gym_System.Core
             {
                 throw new CatalogoCambiadoException(ex.Message);
             }
-            catch (SqlException ex) when ((ex.Number >= 50150 && ex.Number <= 50159) || ex.Number == 50161)
+            // 50160 (el servidor dejó de esperar un bloqueo) queda fuera: no es un rechazo y la venta sigue pendiente de verificar.
+            catch (SqlException ex) when (ex.Number >= 50150 && ex.Number <= 50169 && ex.Number != 50160)
             {
                 throw new VentasException(ex.Number, ex.Message);
             }

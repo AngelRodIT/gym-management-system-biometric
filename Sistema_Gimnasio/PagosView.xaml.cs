@@ -10,20 +10,23 @@ namespace Sistema_Gimnasio
 {
     public partial class PagosView : UserControl
     {
-        // Reparto del total entre membresías, visitas y productos. Un neto de productos negativo (más cancelado que vendido en el
+        // Reparto del total entre membresías, visitas y productos. Un neto negativo (más devuelto/cancelado que cobrado en el
         // periodo) no ocupa barra: se muestra en su leyenda y ya está restado del total cobrado.
         private void MostrarDistribucion(decimal planes, decimal visitas, decimal productos)
         {
             decimal p = Math.Max(0m, planes), v = Math.Max(0m, visitas), r = Math.Max(0m, productos);
             decimal suma = p + v + r;
             bool hay = suma > 0;
-            Distribucion.Visibility = PuntoPlanes.Visibility = hay ? Visibility.Visible : Visibility.Collapsed;
+            Distribucion.Visibility = hay ? Visibility.Visible : Visibility.Collapsed;
+            PuntoPlanes.Visibility = hay || planes != 0 ? Visibility.Visible : Visibility.Collapsed;
             PuntoVisitas.Visibility = hay ? Visibility.Visible : Visibility.Collapsed;
             PuntoProductos.Visibility = hay || productos != 0 ? Visibility.Visible : Visibility.Collapsed;
             ParteMembresias.Width = new GridLength(hay ? (double)p : 1, GridUnitType.Star);
             ParteVisitas.Width = new GridLength(hay ? (double)v : 0, GridUnitType.Star);
             ParteProductos.Width = new GridLength(hay ? (double)r : 0, GridUnitType.Star);
-            LeyendaPlanes.Text = hay ? "Membresías " + (p / suma).ToString("P1", Mexico) : (productos != 0 ? string.Empty : "Sin cobros en el periodo seleccionado.");
+            LeyendaPlanes.Text = planes < 0
+                ? "Membresías: " + planes.ToString("C2", Mexico) + " (devoluciones de cobros anteriores)"
+                : hay ? "Membresías " + (p / suma).ToString("P1", Mexico) : (productos != 0 ? string.Empty : "Sin cobros en el periodo seleccionado.");
             LeyendaVisitas.Text = hay ? "Visitas " + (v / suma).ToString("P1", Mexico) : string.Empty;
             LeyendaProductos.Text = productos < 0
                 ? "Productos: " + productos.ToString("C2", Mexico) + " (cancelaciones de ventas anteriores)"

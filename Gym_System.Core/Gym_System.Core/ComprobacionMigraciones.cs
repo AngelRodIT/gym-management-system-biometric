@@ -263,7 +263,11 @@ namespace Gym_System.Core
             new Migracion("019_hora_cobro.sql",
                 "Visitas: se cobran igual, pero los pases de día de hoy se guardan sin hora (00:00).",
                 // Volver a ejecutar la 018 sin la 019 después devuelve la versión anterior de usp_Visita_Registrar, sin @FechaGuardada.
-                Parametro("usp_Visita_Registrar", "@FechaGuardada"))
+                Parametro("usp_Visita_Registrar", "@FechaGuardada")),
+            new Migracion("020_devoluciones_membresias_ventas.sql",
+                "Devoluciones: no se pueden devolver cobros de membresía desde Configuración ni aplicar el plazo de 7 días y reintento idempotente a las devoluciones de ventas.",
+                Tabla("PagosDevoluciones"), Procedimiento("usp_Pago_Devolver"),
+                Columna("VentasCanceladas", "ReferenciaOperacion"), Parametro("usp_Venta_Cancelar", "@ReferenciaOperacion"))
         };
 
         /// <summary>

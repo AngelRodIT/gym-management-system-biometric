@@ -29,7 +29,7 @@ namespace Sistema_Gimnasio
                         Socios = grupo.Sum(p => p.TotalUsuarios),
                         Esperado = grupo.Sum(p => p.TotalEsperado),
                         Cobrado = importe,
-                        Participacion = totalPlanes > 0 ? importe / totalPlanes : (decimal?)null
+                        Participacion = totalPlanes > 0 && importe >= 0 ? importe / totalPlanes : (decimal?)null
                     };
                 })
                 .OrderBy(p => p.Nombre)
