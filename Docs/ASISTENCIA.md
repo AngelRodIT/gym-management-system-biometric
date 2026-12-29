@@ -21,7 +21,7 @@ La vigencia se compara por **día calendario del gimnasio** (ver §8): la zona `
 | `SinPlan` | Sin plan asignado (`idMembresia` NULL, aunque quede una `fechaFin`) o sin `fechaFin` | No tiene plan asignado / sin vigencia registrada | No admitir. Ofrecer un plan o cobrar un pase de día |
 | `PendienteInicio` | `fechaInicio` > hoy | El plan inicia el dd/MM/aaaa | No admitir hasta esa fecha; si procede, pase de día |
 | `NoEncontrado` | El socio ya no existe (baja o eliminación) | Dado de baja o eliminado | No admitir. Verificar identidad; alta o pase de día |
-| `NoIdentificado` | La huella no coincide con ningún socio o falló el lector | Huella no reconocida | No admitir. Repetir la lectura o usar la entrada manual tras verificar la identidad |
+| `NoIdentificado` | La huella no coincide con ningún socio, o desconexión/fallo del lector | Huella no reconocida / Fallo del lector de huellas | No admitir. Si no coincidió, repetir la lectura; si falló el lector, reconectarlo; en ambos casos, usar la entrada manual tras verificar la identidad |
 | `DatosNoDisponibles` | SQL no responde, tiempo de espera, permisos o cualquier fallo de lectura | No se pudo consultar la base de datos | No admitir automáticamente. Contingencia en papel ([OPERATIONS.md §6](OPERATIONS.md)) |
 
 Solo `Admitir` permite el paso. La interfaz ya no ofrece registrar **excepciones de acceso**: las anteriores se conservan en `dbo.ExcepcionesAcceso`, y `ServicioExcepcionesAcceso` sigue en Core.

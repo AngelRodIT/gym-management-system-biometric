@@ -36,12 +36,22 @@ namespace BiometricApp
         /// abandonó. Se anota antes de procesar nada: una entrada manual registrada desde entonces es posterior, aunque sea del mismo turno.
         /// </summary>
         public long Recibida { get; }
+        /// <summary>
+        /// True cuando el aviso proviene de una desconexión o fallo del lector (no de una huella sin coincidencia ni de una captura incompleta).
+        /// </summary>
+        public bool FalloLector { get; }
 
         public AvisoLectorEventArgs(string mensaje, int turno, long recibida)
+            : this(mensaje, turno, recibida, false)
+        {
+        }
+
+        public AvisoLectorEventArgs(string mensaje, int turno, long recibida, bool falloLector)
         {
             Mensaje = mensaje;
             Turno = turno;
             Recibida = recibida;
+            FalloLector = falloLector;
         }
     }
 
@@ -1110,11 +1120,11 @@ namespace BiometricApp
             Emitir(CapturaDescartada, motivo, turno, recibida);
         }
 
-        private void Emitir(EventHandler<AvisoLectorEventArgs> handlers, string mensaje, int turno, long recibida)
+        private void Emitir(EventHandler<AvisoLectorEventArgs> handlers, string mensaje, int turno, long recibida, bool falloLector = false)
         {
             if (handlers == null) return;
 
-            AvisoLectorEventArgs aviso = new AvisoLectorEventArgs(mensaje, turno, recibida);
+            AvisoLectorEventArgs aviso = new AvisoLectorEventArgs(mensaje, turno, recibida, falloLector);
             foreach (EventHandler<AvisoLectorEventArgs> handler in handlers.GetInvocationList())
             {
                 try
@@ -1142,7 +1152,7 @@ namespace BiometricApp
         /// </summary>
         public void NotificarErrorLector(string mensaje, int turno, long recibida)
         {
-            Emitir(ErrorLector, mensaje, turno, recibida);
+            Emitir(ErrorLector, mensaje, turno, recibida, falloLector: true);
         }
 
         internal void ProcesarVerificacion(Fmd fmd, int turno, long recibida)
