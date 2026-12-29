@@ -37,6 +37,8 @@
  - Ventas de productos (migraciones 016 y 017): dbo.CategoriasProducto, dbo.Productos, dbo.Ventas, dbo.VentasDetalle,
    dbo.VentasCanceladas, dbo.VentasReferenciasAnuladas y dbo.VentasReferenciasEmitidas solo SELECT y DENY INSERT, UPDATE, DELETE;
    se escriben únicamente por sus procedimientos con token (catálogo y cancelación exigen administrador). dbo.vw_Ingresos: SELECT.
+ - Visitas (migración 018): dbo.VisitasReferencias solo SELECT y DENY INSERT, UPDATE, DELETE; la escriben sus tres procedimientos con
+   token. dbo.fn_DiaGimnasio: EXECUTE, porque da el día de registro de cada fila nueva de dbo.Pagos y dbo.Visitas.
  - dbo.SesionesOperador (migración 006): sin acceso directo; solo EXECUTE de los procedimientos de sesión y operadores.
    dbo.ConfiguracionGimnasio: solo SELECT (la zona horaria y la reparación de 004 son solo DBA).
  - dbo.AuditoriaLoginRechazado (migración 008): sin acceso directo (cuenta real de los logins rechazados, solo DBA);
@@ -299,6 +301,19 @@ BEGIN TRY
             GRANT SELECT ON dbo.VentasReferenciasEmitidas TO [rl_GymAppRuntime];
             DENY INSERT, UPDATE, DELETE ON dbo.VentasReferenciasEmitidas TO [rl_GymAppRuntime];
             GRANT EXECUTE ON dbo.usp_Venta_EmitirReferencia TO [rl_GymAppRuntime];
+        ';
+    END;
+
+    -- Migración 018: intentos de visita. Sin EXECUTE en la función, el rol no podría insertar en dbo.Pagos ni en dbo.Visitas.
+    IF OBJECT_ID(N'dbo.VisitasReferencias', N'U') IS NOT NULL
+    BEGIN
+        EXEC sp_executesql N'
+            GRANT EXECUTE ON dbo.fn_DiaGimnasio TO [rl_GymAppRuntime];
+            GRANT SELECT ON dbo.VisitasReferencias TO [rl_GymAppRuntime];
+            DENY INSERT, UPDATE, DELETE ON dbo.VisitasReferencias TO [rl_GymAppRuntime];
+            GRANT EXECUTE ON dbo.usp_Visita_EmitirReferencia TO [rl_GymAppRuntime];
+            GRANT EXECUTE ON dbo.usp_Visita_Registrar TO [rl_GymAppRuntime];
+            GRANT EXECUTE ON dbo.usp_Visita_AnularReferencia TO [rl_GymAppRuntime];
         ';
     END;
 

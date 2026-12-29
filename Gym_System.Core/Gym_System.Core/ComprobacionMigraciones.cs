@@ -251,7 +251,15 @@ namespace Gym_System.Core
             new Migracion("017_ventas_referencias_emitidas.sql",
                 "Ventas: no se pueden cobrar productos o falta parte de la protección contra cobros dobles; el historial y el catálogo siguen disponibles.",
                 // Volver a ejecutar la 016 sin la 017 después devuelve la versión anterior de la anulación, sin @PuestoId, y la del registro.
-                Tabla("VentasReferenciasEmitidas"), Parametro("usp_Venta_EmitirReferencia", "@PuestoId"), Parametro("usp_Venta_AnularReferencia", "@PuestoId"))
+                Tabla("VentasReferenciasEmitidas"), Parametro("usp_Venta_EmitirReferencia", "@PuestoId"), Parametro("usp_Venta_AnularReferencia", "@PuestoId")),
+            new Migracion("018_datos_cobro_caja.sql",
+                "Visitas y cobros: se cobra igual, pero las visitas sin medio de pago, operador ni protección contra cobros dobles, y las membresías sin lo necesario para deshacer un cobro.",
+                Columna("Pagos", "VigenciaPreviaGuardada"), Columna("Miembros", "VigenciaPagoId"), Columna("Visitas", "MedioPago"), Tabla("VisitasReferencias"),
+                Procedimiento("usp_Visita_EmitirReferencia"), Procedimiento("usp_Visita_Registrar"), Procedimiento("usp_Visita_AnularReferencia"),
+                new Marca { Tipo = TipoMarca.Trigger, Objeto = "Miembros", Elemento = "TR_Miembros_VigenciaPago", EsProteccion = true })
+            {
+                ConsecuenciaIncompleta = "Cobros: todo funciona, pero la base no garantiza qué pago dio la vigencia de cada socio."
+            }
         };
 
         /// <summary>

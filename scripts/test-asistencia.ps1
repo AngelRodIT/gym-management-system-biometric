@@ -893,6 +893,31 @@ namespace Gym_System.Tests
                         throw new Exception("La decisión «no identificado» no es de no admisión.");
                 });
 
+                Ejecutar(resultados, "UI (#136): fallo o desconexión del lector indica reconectarlo y ofrece entrada manual sin pedir volver a colocar el dedo", () =>
+                {
+                    foreach (string motivo in new[] { "El lector biométrico fue desconectado o presentó una falla de hardware.", "Código interno 0x1F", null })
+                    {
+                        DecisionAcceso fallo = DecisionAcceso.CrearFalloLector(motivo);
+                        if (fallo.PuedeAdmitir || fallo.IdMiembro.HasValue || fallo.Estado != EstadoDecisionAcceso.NoIdentificado || fallo.EtiquetaEstado != "NO ADMITIR: no identificado")
+                            throw new Exception("Estado inesperado para fallo del lector: " + fallo.Estado + " / " + fallo.EtiquetaEstado);
+                        string accion = fallo.AccionSugerida ?? string.Empty;
+                        if (!accion.StartsWith("No admitir.", StringComparison.Ordinal) ||
+                            accion.IndexOf("reconectar", StringComparison.OrdinalIgnoreCase) < 0 ||
+                            accion.IndexOf("entrada manual", StringComparison.OrdinalIgnoreCase) < 0 ||
+                            accion.IndexOf("dedo", StringComparison.OrdinalIgnoreCase) >= 0)
+                            throw new Exception("Siguiente paso incorrecto para fallo del lector: " + accion);
+                        if (fallo.Motivo.IndexOf("Huella no reconocida", StringComparison.OrdinalIgnoreCase) >= 0)
+                            throw new Exception("El motivo atribuyó un fallo de hardware a huella no reconocida: " + fallo.Motivo);
+                    }
+
+                    DecisionAcceso huellaNoReconocida = DecisionAcceso.CrearNoIdentificado("El lector no devolvió la captura.");
+                    if (huellaNoReconocida.PuedeAdmitir ||
+                        huellaNoReconocida.AccionSugerida.IndexOf("dedo", StringComparison.OrdinalIgnoreCase) < 0 ||
+                        huellaNoReconocida.AccionSugerida.IndexOf("entrada manual", StringComparison.OrdinalIgnoreCase) < 0 ||
+                        huellaNoReconocida.AccionSugerida.IndexOf("reconectar", StringComparison.OrdinalIgnoreCase) >= 0)
+                        throw new Exception("Una lectura no reconocida cambió de acción sugerida por contener texto del lector: " + huellaNoReconocida.AccionSugerida);
+                });
+
                 Ejecutar(resultados, "UI: la carga histórica se describe en neutro (registrada / a revisar / ya registrada / no registrada), nunca ADMITIR", () =>
                 {
                     DateTime h = new DateTime(2026, 7, 4, 9, 0, 0);
@@ -4872,6 +4897,137 @@ namespace Gym_System.Tests
             if (error != null) throw error;
         }
     }
+
+    // Issue #136: del callback del SDK a DecisionAcceso a través de UCVerifyFingerprint y DespachadorLecturasAcceso.
+    // Distingue fallo/desconexión del lector de una huella no reconocida o captura descartada mediante AvisoLectorEventArgs.FalloLector.
+    public static class FalloLectorAccesoTest
+    {
+        public static string Ejecutar()
+        {
+            List<string> hechos = new List<string>();
+            try
+            {
+                Probar("desconexion", true);
+                hechos.Add("desconexion (DP_DEVICE_FAILURE)");
+                Probar("error generico", true);
+                hechos.Add("error generico sin palabras clave");
+                Probar("sin coincidencia", false);
+                hechos.Add("huella sin coincidencia");
+                Probar("captura descartada", false);
+                hechos.Add("captura descartada con texto de lector");
+            }
+            finally
+            {
+                BiometricCache.SeamVersionHuellas = null;
+                BiometricCache.SeamCargadorDatos = null;
+                BiometricCache.SeamComparador = null;
+                BiometricCache.Limpiar();
+                FingerprintManager.ResetearParaPruebas();
+            }
+
+            return "Distinguió fallo de hardware de huella no reconocida sin registrar entrada: " + string.Join(", ", hechos);
+        }
+
+        private static void Probar(string caso, bool esperaFalloLector)
+        {
+            FingerprintManager.ResetearParaPruebas();
+            FingerprintManager lector = FingerprintManager.Instance;
+            CoordinadorSolicitudesAcceso coord = new CoordinadorSolicitudesAcceso(() => lector.Turno);
+            Dispatcher dispatcher = Dispatcher.CurrentDispatcher;
+            int verificaciones = 0;
+            ResultadoAcceso publicado = null;
+            AvisoLectorEventArgs ultimoAviso = null;
+
+            Fmd huella = BiometricCache.CrearFmdMock(new byte[] { 9, 0, 0 });
+            BiometricCache.Limpiar();
+            BiometricCache.SeamVersionHuellas = () => 1;
+            BiometricCache.SeamCargadorDatos = () => new[] { new BiometricRecord(1, "Socio 1", "Plan", DateTime.Today, huella) };
+            BiometricCache.SeamComparador = (a, b) => new CompareResult(Constants.ResultCode.DP_SUCCESS, int.MaxValue);
+
+            Reader pendiente = null;
+            lector.SeamDetectarLector = () => new Reader { Description = (Reader.ReaderDescription)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(Reader.ReaderDescription)) };
+            lector.SeamAbrirLector = l => Constants.ResultCode.DP_SUCCESS;
+            lector.SeamCerrarLector = l => { };
+            lector.SeamCancelarMuestra = () => { };
+            lector.SeamPedirMuestra = l => { pendiente = l; return Constants.ResultCode.DP_SUCCESS; };
+            lector.SeamExtraerCaracteristicas = f => huella;
+
+            using (UCVerifyFingerprint uc = new UCVerifyFingerprint())
+            {
+                DespachadorLecturasAcceso despachador = new DespachadorLecturasAcceso(
+                    coord,
+                    () => dispatcher,
+                    () => true,
+                    (solicitud, idMiembro, turno) => verificaciones++,
+                    (solicitud, resultado) => publicado = resultado);
+                uc.HuellaVerificada += despachador.Verificador_HuellaVerificada;
+                uc.IdentificacionNoDisponible += despachador.Verificador_IdentificacionNoDisponible;
+                uc.LecturaNoIdentificada += (s, e) => ultimoAviso = e;
+                uc.LecturaNoIdentificada += despachador.Verificador_LecturaNoIdentificada;
+
+                if (uc.Handle == IntPtr.Zero) throw new Exception("Sin ventana.");
+                typeof(UCVerifyFingerprint).GetMethod("UCVerifyFingerprint_Load", BindingFlags.NonPublic | BindingFlags.Instance).Invoke(uc, new object[] { uc, EventArgs.Empty });
+                if (!SpinWait.SpinUntil(() => pendiente != null && BiometricCache.EstaCargada, 10000))
+                    throw new Exception(caso + ": la recepción no empezó a leer.");
+
+                Delegate callback = (Delegate)typeof(Reader).GetField("On_Captured", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(pendiente);
+                if (caso == "desconexion")
+                {
+                    CaptureResult respuesta = new CaptureResult(Constants.ResultCode.DP_DEVICE_FAILURE, Constants.CaptureQuality.DP_QUALITY_GOOD, 0, null);
+                    callback.DynamicInvoke(new object[] { respuesta });
+                }
+                else if (caso == "error generico")
+                {
+                    lector.SimularErrorLector("Falla interna 0x1F");
+                }
+                else if (caso == "captura descartada")
+                {
+                    callback.DynamicInvoke(new object[] { null });
+                }
+                else
+                {
+                    CaptureResult respuesta = new CaptureResult(
+                        Constants.ResultCode.DP_SUCCESS,
+                        Constants.CaptureQuality.DP_QUALITY_GOOD,
+                        0,
+                        (Fid)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(Fid)));
+                    callback.DynamicInvoke(new object[] { respuesta });
+                }
+
+                dispatcher.Invoke(new Action(() => { }), DispatcherPriority.Background);
+            }
+
+            if (verificaciones != 0)
+                throw new Exception(caso + ": intentó verificar/registrar entrada (" + verificaciones + ").");
+            if (ultimoAviso == null || ultimoAviso.FalloLector != esperaFalloLector)
+                throw new Exception(caso + ": AvisoLectorEventArgs.FalloLector=" + (ultimoAviso != null ? ultimoAviso.FalloLector.ToString() : "null") + " (esperado " + esperaFalloLector + ").");
+            if (publicado == null || publicado.Decision == null)
+                throw new Exception(caso + ": no se publicó ninguna decisión.");
+            if (publicado.AsistenciaRegistrada || publicado.YaRegistradaEnVentana || publicado.AsistenciaId.HasValue)
+                throw new Exception(caso + ": registró asistencia indebidamente.");
+
+            DecisionAcceso d = publicado.Decision;
+            if (d.PuedeAdmitir || d.Estado != EstadoDecisionAcceso.NoIdentificado)
+                throw new Exception(caso + ": decisión inesperada " + d.Estado);
+
+            string accion = d.AccionSugerida ?? string.Empty;
+            if (accion.IndexOf("entrada manual", StringComparison.OrdinalIgnoreCase) < 0)
+                throw new Exception(caso + ": no ofrece entrada manual: " + accion);
+
+            if (esperaFalloLector)
+            {
+                if (accion.IndexOf("reconectar", StringComparison.OrdinalIgnoreCase) < 0 || accion.IndexOf("dedo", StringComparison.OrdinalIgnoreCase) >= 0)
+                    throw new Exception(caso + ": siguiente paso incorrecto ante fallo del lector: " + accion);
+                if (d.Motivo.IndexOf("Huella no reconocida", StringComparison.OrdinalIgnoreCase) >= 0)
+                    throw new Exception(caso + ": motivo engañoso ante fallo del lector: " + d.Motivo);
+            }
+            else
+            {
+                if (accion.IndexOf("dedo", StringComparison.OrdinalIgnoreCase) < 0 || accion.IndexOf("reconectar", StringComparison.OrdinalIgnoreCase) >= 0)
+                    throw new Exception(caso + ": siguiente paso incorrecto ante lectura no reconocida: " + accion);
+            }
+        }
+    }
 }
 '@
             [System.IO.File]::WriteAllText($dispHarnessPath, $dispHarnessCode, (New-Object System.Text.UTF8Encoding($false)))
@@ -4893,6 +5049,8 @@ namespace Gym_System.Tests
                 Assert-Check "UI (#39 R1 + #47 menor): con Dispatcher real y manejador de producción (DespachadorLecturasAcceso), el resultado de Ana encolado antes que la captura descartada se descarta porque la secuencia incrementa atómicamente en el hilo de captura antes de encolar" $true $raceDetail
                 $tardiaDetail = try { [string]$bioUiAsm.GetType("Gym_System.Tests.LecturaTardiaTest").GetMethod("Ejecutar").Invoke($null, $null) } catch { "FALLO: " + $_.Exception.GetBaseException().Message }
                 Assert-Check "UI (#88, #90): una huella, un descarte o un fallo que termina tarde invalida la decisión anterior, pero nunca una entrada manual posterior a un alta; un descarte o un fallo, tampoco la del mismo turno" (-not $tardiaDetail.StartsWith("FALLO")) $tardiaDetail
+                $falloLectorDetail = try { [string]$bioUiAsm.GetType("Gym_System.Tests.FalloLectorAccesoTest").GetMethod("Ejecutar").Invoke($null, $null) } catch { "FALLO: " + $_.Exception.GetBaseException().Message }
+                Assert-Check "UI (#136): desconexión o fallo del lector distingue estructuralmente el hardware de una huella no reconocida, indica reconectar y ofrece entrada manual sin registrar entrada" (-not $falloLectorDetail.StartsWith("FALLO")) $falloLectorDetail
             }
         } finally {
             Remove-Item -LiteralPath $bioUiTemp -Recurse -Force -ErrorAction SilentlyContinue

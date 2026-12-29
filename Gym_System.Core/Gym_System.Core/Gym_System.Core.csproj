@@ -54,6 +54,7 @@
     <Compile Include="Properties\AssemblyInfo.cs" />
     <Compile Include="Visitas_agregar.cs" />
     <Compile Include="Visitas_conexion.cs" />
+    <Compile Include="Visitas_intentos.cs" />
     <Compile Include="Ventas.cs" />
     <Compile Include="VigenciaCalculador.cs" />
     <Compile Include="NotificadorCambioMiembro.cs" />

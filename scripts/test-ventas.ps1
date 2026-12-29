@@ -395,7 +395,7 @@ public static class Prueba
                 new[] { alAbrir, alCobrar }.All(e => e is EsquemaIncompletoException && e.Message.Contains("017") && e.Message.Contains("no se puede cobrar")) && Ventas_() == 0, Texto(alAbrir) + " / " + Texto(alCobrar));
             Exception resto = Error(() => { ventas.ListarProductos(true); ventas.ListarCategorias(true); ventas.ListarVentas(DateTime.Today, DateTime.Today); Dictionary<string, decimal> v; Reportes(DateTime.Today, out v); });
             ResultadoMigraciones r = new ComprobacionMigraciones_(_cs).Comprobar();
-            Comprobar("Sin la 017 el catálogo, el historial y los reportes siguen igual, y el aviso de migraciones indica solo esa", resto == null && r.Faltan.SequenceEqual(new[] { "017" }) && r.Detalle.Contains("Ventas:"),
+            Comprobar("Sin la 017 el catálogo, el historial y los reportes siguen igual, y el aviso de migraciones la indica", resto == null && r.Faltan.TakeWhile(m => m != "018").SequenceEqual(new[] { "017" }) && r.Detalle.Contains("Ventas:"),
                 Texto(resto) + " / " + r.Detalle);
         }
     }
@@ -411,7 +411,7 @@ public static class Prueba
             Comprobar("Si se reejecuta la 016 después de la 017, una aplicación anterior sigue sin poder registrar una venta sin emitir", Numero(anterior, 547) && Ventas_() == antes, Texto(anterior));
             ResultadoMigraciones r = new ComprobacionMigraciones_(_cs).Comprobar();
             Exception alAnular = Error(() => Ventas().AnularReferencia(CobroReferencia.GenerarNueva()));
-            Comprobar("Si se reejecuta la 016 sin la 017 después, el aviso de migraciones pide la 017 y anular lo dice", r.Faltan.SequenceEqual(new[] { "017" }) && alAnular is EsquemaIncompletoException && alAnular.Message.Contains("017"),
+            Comprobar("Si se reejecuta la 016 sin la 017 después, el aviso de migraciones pide la 017 y anular lo dice", r.Faltan.TakeWhile(m => m != "018").SequenceEqual(new[] { "017" }) && alAnular is EsquemaIncompletoException && alAnular.Message.Contains("017"),
                 string.Join(",", r.Faltan) + " / " + Texto(alAnular));
         }
     }

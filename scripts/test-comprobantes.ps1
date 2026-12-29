@@ -4849,6 +4849,133 @@ namespace Gym_System.Tests
                             }
                         });
                     });
+
+                    // ---- #16 (migración 018): vigencia que encontró cada cobro y pago que dio la actual ----
+                    Func<string, string> valor = consulta =>
+                    {
+                        using (SqlConnection conn = new SqlConnection(adminConnectionString))
+                        {
+                            conn.Open();
+                            return Convert.ToString(EjecutarEscalarObj(conn, consulta), CultureInfo.InvariantCulture);
+                        }
+                    };
+                    Action<string> ejecutar = lote => valor(lote + " SELECT 0;");
+                    Func<long, string> ficha = socio => valor("SELECT CONCAT(CONVERT(NVARCHAR(30), fechaInicio, 126), N'|', CONVERT(NVARCHAR(30), fechaFin, 126), N'|', idMembresia, N'|', VigenciaPagoId) FROM dbo.Miembros WHERE id = " + socio + ";");
+                    Func<long, string> previa = pago => valor("SELECT CONCAT(CONVERT(NVARCHAR(30), VigenciaInicioPrevia, 126), N'|', CONVERT(NVARCHAR(30), VigenciaFinPrevia, 126), N'|', IdMembresiaPrevia, N'|', VigenciaPagoIdPrevio, N'|', VigenciaPreviaGuardada) FROM dbo.Pagos WHERE id = " + pago + ";");
+                    Func<long, string> vinculo = socio => valor("SELECT ISNULL(CONVERT(NVARCHAR(20), VigenciaPagoId), N'NULL') FROM dbo.Miembros WHERE id = " + socio + ";");
+                    // Cobra y devuelve el id del pago; comprueba que guardó la ficha tal como estaba y que la nueva vigencia es suya.
+                    Func<long, long, int, long> cobrarYComprobar = (socio, plan, periodos) =>
+                    {
+                        string antes = ficha(socio);
+                        ResumenCobro r = miembrosRuntime.PrepararResumenCobro(socio, plan, DateTime.Today, periodos);
+                        if (!miembrosRuntime.RegistrarPago(socio, plan, DateTime.Today, r.Monto, CobroReferencia.GenerarNueva(), "Efectivo", r.CrearInstantaneaPlan(), Reconocidos(miembrosRuntime, socio)))
+                            throw new Exception("No se registró el cobro.");
+                        long pago = miembrosRuntime.UltimoResultadoPago.Pago.Id;
+                        if (previa(pago) != antes + "|1") throw new Exception("La ficha era " + antes + " y el pago guardó " + previa(pago) + ".");
+                        if (vinculo(socio) != pago.ToString(CultureInfo.InvariantCulture)) throw new Exception("La ficha no señala el pago " + pago + ": " + ficha(socio));
+                        if (contar("Pagos", "id = " + pago + " AND DiaRegistro = dbo.fn_DiaGimnasio() AND RegistradoUtc > DATEADD(MINUTE, -5, SYSUTCDATETIME())") != 1) throw new Exception("Falta la hora o el día de registro.");
+                        return pago;
+                    };
+                    // Lo que hará cancelar un cobro: devolver los cuatro valores.
+                    Action<long, long> restaurar = (socio, pago) => ejecutar("UPDATE m SET fechaInicio = p.VigenciaInicioPrevia, fechaFin = p.VigenciaFinPrevia, idMembresia = p.IdMembresiaPrevia, VigenciaPagoId = p.VigenciaPagoIdPrevio FROM dbo.Miembros m JOIN dbo.Pagos p ON p.id = " + pago + " WHERE m.id = " + socio + ";");
+
+                    Ejecutar(resultados, "SQL (#16): alta, renovación, cambio de plan, varios periodos y vencida guardan la vigencia anterior; deshacer dos seguidos devuelve cada una con su pago, y la copia sobrevive a la baja", () =>
+                    {
+                        long socio = crearSocio("Socio Previa 16");
+                        string sinVigencia = ficha(socio);
+                        if (sinVigencia != "|||") throw new Exception("El socio nuevo ya tenía vigencia: " + sinVigencia);
+                        long alta = cobrarYComprobar(socio, idPlanMes60, 1);
+                        string trasAlta = ficha(socio);
+                        long renovacion = cobrarYComprobar(socio, idPlanMes60, 1);
+                        string trasRenovacion = ficha(socio);
+                        long cambio = cobrarYComprobar(socio, idPlanDias60, 1);
+                        long varios = cobrarYComprobar(socio, idPlanMes60, 3);
+                        restaurar(socio, varios);
+                        restaurar(socio, cambio);
+                        if (ficha(socio) != trasRenovacion) throw new Exception("Tras deshacer dos: " + ficha(socio) + " y era " + trasRenovacion);
+                        restaurar(socio, renovacion);
+                        if (ficha(socio) != trasAlta) throw new Exception("Tras deshacer tres: " + ficha(socio) + " y era " + trasAlta);
+                        restaurar(socio, alta);
+                        if (ficha(socio) != sinVigencia) throw new Exception("Deshacer el alta no lo dejó sin vigencia: " + ficha(socio));
+
+                        long vencido = crearSocio("Socio Vencido 16");
+                        cobrarYComprobar(vencido, idPlanMes60, 1);
+                        ejecutar("UPDATE dbo.Miembros SET fechaInicio = '20240101', fechaFin = '20240201', estado = N'Inactivo' WHERE id = " + vencido + ";");
+                        long trasVencer = cobrarYComprobar(vencido, idPlanMes60, 1);
+                        string copia = previa(trasVencer);
+                        if (!copia.StartsWith("2024-01-01T00:00:00|2024-02-01T00:00:00|" + idPlanMes60 + "||", StringComparison.Ordinal)) throw new Exception("La vencida guardó " + copia);
+                        ejecutar("DELETE FROM dbo.Miembros WHERE id = " + vencido + ";"); // el mismo borrado que la baja y la limpieza
+                        if (previa(trasVencer) != copia || contar("Pagos", "id = " + trasVencer + " AND IdMiembro IS NULL") != 1) throw new Exception("La baja del socio cambió la copia: " + previa(trasVencer));
+                    });
+
+                    Ejecutar(resultados, "SQL (#16): un pago que no aplica vigencia no guarda nada ni cambia la ficha, y un cobro revertido la deja como estaba", () =>
+                    {
+                        long socio = crearSocio("Socio Sin Aplicar 16");
+                        cobrarYComprobar(socio, idPlanMes60, 1);
+                        string antes = ficha(socio);
+                        string referencia = CobroReferencia.GenerarNueva();
+                        if (!miembrosRuntime.RegistrarPagoHistorial(idPlanMes60, DateTime.Today, 349.50m, socio, referencia, "Efectivo")) throw new Exception("No se registró el pago histórico.");
+                        long historico = contar("Pagos", "ReferenciaOperacion = N'" + referencia + "' AND AplicaVigencia = 0 AND VigenciaPreviaGuardada = 0 AND COALESCE(VigenciaInicioPrevia, VigenciaFinPrevia) IS NULL AND IdMembresiaPrevia IS NULL AND VigenciaPagoIdPrevio IS NULL");
+                        if (historico != 1 || ficha(socio) != antes) throw new Exception("histórico=" + historico + ", ficha " + antes + " -> " + ficha(socio));
+
+                        long pagos = contar("Pagos", "IdMiembro = " + socio);
+                        ejecutar("EXEC(N'CREATE TRIGGER dbo.TR_Prueba16 ON dbo.AuditoriaOperaciones AFTER INSERT AS THROW 50099, N''Falla simulada'', 1;');");
+                        try { AssertLanza<SqlException>(() => cobrarYComprobar(socio, idPlanMes60, 1)); }
+                        finally { ejecutar("DROP TRIGGER dbo.TR_Prueba16;"); }
+                        if (contar("Pagos", "IdMiembro = " + socio) != pagos || ficha(socio) != antes) throw new Exception("El cobro revertido cambió la ficha: " + antes + " -> " + ficha(socio));
+                    });
+
+                    Ejecutar(resultados, "SQL (#16): el vínculo con el pago sobrevive a editar la ficha y al cambio de estado masivo, y se pierde si la vigencia cambia por otra vía", () =>
+                    {
+                        long socio = crearSocio("Socio Vinculo 16"), otro = crearSocio("Socio Otro 16");
+                        long pago = cobrarYComprobar(socio, idPlanMes60, 1), ajeno = cobrarYComprobar(otro, idPlanMes60, 1);
+                        string intacta = ficha(socio), suyo = pago.ToString(CultureInfo.InvariantCulture);
+                        string donde = " WHERE id = " + socio + ";";
+                        // Vuelve a la vigencia del pago con su vínculo, asignado en el mismo UPDATE.
+                        string reponer = "UPDATE dbo.Miembros SET VigenciaPagoId = NULL" + donde + " UPDATE m SET fechaInicio = p.VigenciaInicioHistorico, fechaFin = p.VigenciaFinHistorico, idMembresia = p.IdMembresia, VigenciaPagoId = p.id FROM dbo.Miembros m JOIN dbo.Pagos p ON p.id = " + pago + " WHERE m.id = " + socio + ";";
+
+                        ejecutar("UPDATE dbo.Miembros SET nombre = N'Socio Vinculo Editado', telefono = N'5550001616', estado = N'Inactivo'" + donde);
+                        if (miembrosRuntime.ActualizarEstadosMasivo() < 2) throw new Exception("El cambio masivo no alcanzó a los socios.");
+                        if (ficha(socio) != intacta || vinculo(otro) != ajeno.ToString(CultureInfo.InvariantCulture)) throw new Exception("Editar la ficha o el cambio masivo quitó el vínculo.");
+
+                        string[] pierden =
+                        {
+                            "UPDATE dbo.Miembros SET fechaFin = DATEADD(DAY, 1, fechaFin)" + donde,
+                            "UPDATE dbo.Miembros SET fechaInicio = NULL" + donde,
+                            "UPDATE dbo.Miembros SET idMembresia = NULL" + donde,
+                            "UPDATE dbo.Miembros SET idMembresia = " + idPlanDias60 + donde,
+                            // Lo que hace al cobrar una versión anterior de la aplicación.
+                            "UPDATE dbo.Miembros SET FechaInicio = GETDATE(), FechaFin = DATEADD(MONTH, 2, GETDATE()), IdMembresia = " + idPlanMes60 + ", Estado = 'Activo'" + donde,
+                            "UPDATE dbo.Miembros SET fechaFin = DATEADD(DAY, 1, fechaFin), VigenciaPagoId = VigenciaPagoId" + donde,
+                            "UPDATE dbo.Miembros SET fechaFin = DATEADD(DAY, 1, fechaFin)" + donde + " UPDATE dbo.Miembros SET fechaFin = DATEADD(DAY, -1, fechaFin)" + donde,
+                            "UPDATE dbo.Miembros SET VigenciaPagoId = " + ajeno + donde,
+                            "UPDATE dbo.Miembros SET VigenciaPagoId = 987654321" + donde,
+                            "UPDATE dbo.Miembros SET VigenciaPagoId = NULL" + donde + " UPDATE dbo.Miembros SET fechaFin = DATEADD(DAY, 1, fechaFin), VigenciaPagoId = " + pago + donde
+                        };
+                        foreach (string via in pierden)
+                        {
+                            ejecutar(reponer);
+                            if (ficha(socio) != intacta) throw new Exception("Asignar el pago correcto no repuso el vínculo: " + ficha(socio));
+                            ejecutar(via);
+                            if (vinculo(socio) != "NULL") throw new Exception("Conservó el vínculo " + vinculo(socio) + " tras: " + via);
+                        }
+
+                        // Un pago del socio que no aplicó vigencia tampoco vale, aunque coincidan las fechas.
+                        ejecutar(reponer + " UPDATE dbo.Miembros SET VigenciaPagoId = NULL" + donde + " UPDATE dbo.Pagos SET AplicaVigencia = 0 WHERE id = " + pago + "; UPDATE dbo.Miembros SET VigenciaPagoId = " + pago + donde);
+                        string noAplicado = vinculo(socio);
+                        ejecutar("UPDATE dbo.Pagos SET AplicaVigencia = 1 WHERE id = " + pago + "; " + reponer);
+                        if (noAplicado != "NULL" || vinculo(socio) != suyo) throw new Exception("Vínculo con AplicaVigencia = 0: " + noAplicado + "; repuesto: " + vinculo(socio));
+
+                        // Varias filas en un UPDATE: cada una por separado. Con triggers recursivos tampoco falla.
+                        string basePrueba = valor("SELECT QUOTENAME(DB_NAME());");
+                        ejecutar("ALTER DATABASE " + basePrueba + " SET RECURSIVE_TRIGGERS ON;");
+                        try
+                        {
+                            ejecutar("UPDATE dbo.Miembros SET telefono = N'5550001617', fechaFin = CASE WHEN id = " + otro + " THEN DATEADD(DAY, 1, fechaFin) ELSE fechaFin END WHERE id IN (" + socio + ", " + otro + ");");
+                        }
+                        finally { ejecutar("ALTER DATABASE " + basePrueba + " SET RECURSIVE_TRIGGERS OFF;"); }
+                        if (vinculo(socio) != suyo || vinculo(otro) != "NULL") throw new Exception("Varias filas: " + vinculo(socio) + " y " + vinculo(otro));
+                    });
                 }
                 finally
                 {
@@ -6588,7 +6715,7 @@ DELETE FROM dbo.Pagos WHERE id IN ($idPagoHuerfanoRefMal, $idPagoHuerfanoOk) OR 
 
                 $effectiveRuntimeCs = if ($isIntegratedOnly) { $adminDbBuilder.ConnectionString } else { $runtimeDbBuilder.ConnectionString }
                 $effectiveRcsiRuntimeCs = if ($isIntegratedOnly) { $rcsiDbBuilder.ConnectionString } else { $rcsiRuntimeDbBuilder.ConnectionString }
-                $minSqlCases = 44
+                $minSqlCases = 47
 
                 # #60: la aplicación nueva sobre la base sin la 014; después se aplica dos veces y los pagos anteriores quedan con un periodo.
                 if ($null -ne $compiledAssembly) {
@@ -6612,6 +6739,12 @@ DELETE FROM dbo.Pagos WHERE id IN ($idPagoHuerfanoRefMal, $idPagoHuerfanoOk) OR 
                     Assert-Check "SQL (#60): la migración 014 (dos veces) deja los pagos existentes intactos y con un periodo" (
                         ($antes014 -eq $despues014) -and ($distintos014 -eq 0) -and ($antes014 -notlike '0|*')
                     ) "pagos|importe|resumen: $antes014 -> $despues014; con otro número de periodos: $distintos014"
+                    # La suite en vivo corre con la 018 (sin la 011: el arnés da de alta socios con OUTPUT); la de cobro idempotente, sin ella.
+                    foreach ($mig in @(Get-ChildItem -LiteralPath (Join-Path $RepoRoot "database\migrations") -Filter "*.sql" -File | Where-Object { $_.Name -match '^(013|01[5-9]|0[2-9]\d)_' } | Sort-Object Name)) {
+                        Invoke-SqlBatches -Connection $conn014 -SqlScript (Get-Content -LiteralPath $mig.FullName -Raw -Encoding UTF8)
+                    }
+                    $previas018 = [string](Invoke-SqlScalar -Connection $conn014 -Sql "SELECT CONCAT(COUNT(*), N'|', COUNT(RegistradoUtc) + COUNT(DiaRegistro) + COUNT(VigenciaFinPrevia) + SUM(CAST(VigenciaPreviaGuardada AS INT))) FROM dbo.Pagos;")
+                    Assert-Check "SQL (#16): la migración 018 conserva los pagos existentes y no completa ninguno" (($previas018 -match '^[1-9]\d*\|0$') -and ($despues014 -eq [string](Invoke-SqlScalar -Connection $conn014 -Sql $resumen014))) "pagos|completados: $previas018"
                 } finally { $conn014.Dispose() }
                 if ($null -ne $compiledAssembly) {
                     $runnerType = $compiledAssembly.GetType("Gym_System.Tests.ComprobantesSuiteRunner")
@@ -6674,7 +6807,7 @@ DELETE FROM dbo.Pagos WHERE id IN ($idPagoHuerfanoRefMal, $idPagoHuerfanoOk) OR 
 
 Write-Host "`n======================================================================" -ForegroundColor Cyan
 Write-Host " Comprobaciones ejecutadas: $($script:totalChecks) (Pasaron: $($script:passedChecks), Fallaron: $($script:failedChecks))" -ForegroundColor Cyan
-$minTotalChecks = if ($RequireSql) { 194 } else { 53 }
+$minTotalChecks = if ($RequireSql) { 198 } else { 53 }
 if ($script:totalChecks -lt $minTotalChecks) {
     Write-Host " Validación Issue #13: FALLO (se esperaban al menos $minTotalChecks comprobaciones, ejecutadas: $($script:totalChecks))" -ForegroundColor Red
     Write-Host "======================================================================" -ForegroundColor Cyan

@@ -2919,15 +2919,12 @@ namespace Gym_System.Core
             InstantaneaPlanMostrado planMostrado = null,
             ICollection<long> cobrosReconocidos = null)
         {
+            long generacionSesion;
             OperadorAutenticado operador = Autorizacion.Exigir(
                 PermisoOperacion.CobrarPlan,
                 "Cobrar plan de membresía",
-                SesionEsperada);
-            long generacionSesion = SesionEsperada ?? SesionOperador.ObtenerGeneracionSiCoincide(operador);
-            if (generacionSesion <= 0)
-            {
-                Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, PermisoOperacion.CobrarPlan);
-            }
+                SesionEsperada,
+                out generacionSesion);
 
             string referenciaEfectiva = referenciaOperacion == null
                 ? CobroReferencia.GenerarNueva()
@@ -2953,15 +2950,12 @@ namespace Gym_System.Core
         /// </summary>
         internal ResultadoRegistroPago RegistrarPagoIdempotente(SolicitudCobro solicitud)
         {
+            long generacionSesion;
             OperadorAutenticado operador = Autorizacion.Exigir(
                 PermisoOperacion.CobrarPlan,
                 "Cobrar plan de membresía",
-                SesionEsperada);
-            long generacionSesion = SesionEsperada ?? SesionOperador.ObtenerGeneracionSiCoincide(operador);
-            if (generacionSesion <= 0)
-            {
-                Autorizacion.ExigirSesionContinuaVigente(operador, generacionSesion, PermisoOperacion.CobrarPlan);
-            }
+                SesionEsperada,
+                out generacionSesion);
 
             if (solicitud == null)
             {
@@ -3017,10 +3011,14 @@ namespace Gym_System.Core
                         // 1. Consultar miembro bajo bloqueo transaccional (UPDLOCK) para serializar cobros sobre el mismo socio
                         DateTime? fechaInicioActual = null;
                         DateTime? fechaFinActual = null;
+                        long? idMembresiaActual = null;
+                        long? vigenciaPagoIdActual = null;
                         string nombreSocio = string.Empty;
                         bool miembroExiste = false;
+                        bool guardaVigenciaPrevia = TieneVigenciaPrevia(conn, transaccion);
 
-                        const string queryMiembro = "SELECT FechaInicio, FechaFin, nombre FROM Miembros WITH (UPDLOCK, ROWLOCK) WHERE Id = @IdMiembro";
+                        string queryMiembro = "SELECT FechaInicio, FechaFin, nombre, idMembresia, " + (guardaVigenciaPrevia ? "VigenciaPagoId" : "CAST(NULL AS BIGINT)") +
+                            " FROM Miembros WITH (UPDLOCK, ROWLOCK) WHERE Id = @IdMiembro";
                         using (SqlCommand cmdMiembro = new SqlCommand(queryMiembro, conn, transaccion))
                         {
                             cmdMiembro.Parameters.Add("@IdMiembro", SqlDbType.BigInt).Value = solicitud.IdMiembro;
@@ -3035,6 +3033,10 @@ namespace Gym_System.Core
                                         fechaFinActual = reader.GetDateTime(1);
                                     if (!reader.IsDBNull(2))
                                         nombreSocio = reader.GetString(2);
+                                    if (!reader.IsDBNull(3))
+                                        idMembresiaActual = reader.GetInt64(3);
+                                    if (!reader.IsDBNull(4))
+                                        vigenciaPagoIdActual = reader.GetInt64(4);
                                 }
                             }
                         }
@@ -3240,6 +3242,12 @@ namespace Gym_System.Core
                         string columnaPeriodos = periodos > 1 ? ", Periodos" : string.Empty;
                         string valorPeriodos = periodos > 1 ? ", @Periodos" : string.Empty;
 
+                        // La vigencia que encontró este cobro, para poder deshacerlo (migración 018). La 018 exige las anteriores: basta añadirla al
+                        // INSERT con AplicaVigencia.
+                        string columnasPrevias = guardaVigenciaPrevia
+                            ? ", VigenciaInicioPrevia, VigenciaFinPrevia, IdMembresiaPrevia, VigenciaPagoIdPrevio, VigenciaPreviaGuardada" : string.Empty;
+                        string valoresPrevios = guardaVigenciaPrevia ? ", @InicioPrevio, @FinPrevio, @MembresiaPrevia, @PagoPrevio, 1" : string.Empty;
+
                         if (tieneEsquema005)
                         {
                             string insertPago005 = tieneAplicaVigencia
@@ -3248,13 +3256,13 @@ namespace Gym_System.Core
                                     (IdMembresia, IdMiembro, Fecha, Monto, ReferenciaOperacion, NombreSocioHistorico,
                                      NombrePlanHistorico, PrecioPlanHistorico, DuracionPlanHistorico, UnidadDuracionHistorico,
                                      MedioPago, OperadorId, OperadorUsuario, OperadorNombreHistorico,
-                                     VigenciaInicioHistorico, VigenciaFinHistorico, AplicaVigencia" + columnaPeriodos + @")
+                                     VigenciaInicioHistorico, VigenciaFinHistorico, AplicaVigencia" + columnaPeriodos + columnasPrevias + @")
                                 OUTPUT INSERTED.id, INSERTED.FolioComprobante
                                 VALUES
                                     (@IdMembresia, @IdMiembro, @Fecha, @Monto, @ReferenciaOperacion, @NombreSocioHistorico,
                                      @NombrePlanHistorico, @PrecioPlanHistorico, @DuracionPlanHistorico, @UnidadDuracionHistorico,
                                      @MedioPago, @OperadorId, @OperadorUsuario, @OperadorNombreHistorico,
-                                     @VigenciaInicioHistorico, @VigenciaFinHistorico, 1" + valorPeriodos + ")"
+                                     @VigenciaInicioHistorico, @VigenciaFinHistorico, 1" + valorPeriodos + valoresPrevios + ")"
                                 : @"
                                 INSERT INTO dbo.Pagos
                                     (IdMembresia, IdMiembro, Fecha, Monto, ReferenciaOperacion, NombreSocioHistorico,
@@ -3299,6 +3307,14 @@ namespace Gym_System.Core
                                 if (periodos > 1)
                                 {
                                     cmdPago.Parameters.Add("@Periodos", SqlDbType.Int).Value = periodos;
+                                }
+
+                                if (guardaVigenciaPrevia)
+                                {
+                                    cmdPago.Parameters.Add("@InicioPrevio", SqlDbType.DateTime).Value = (object)fechaInicioActual ?? DBNull.Value;
+                                    cmdPago.Parameters.Add("@FinPrevio", SqlDbType.DateTime).Value = (object)fechaFinActual ?? DBNull.Value;
+                                    cmdPago.Parameters.Add("@MembresiaPrevia", SqlDbType.BigInt).Value = (object)idMembresiaActual ?? DBNull.Value;
+                                    cmdPago.Parameters.Add("@PagoPrevio", SqlDbType.BigInt).Value = (object)vigenciaPagoIdActual ?? DBNull.Value;
                                 }
 
                                 using (SqlDataReader reader = cmdPago.ExecuteReader())
@@ -3368,13 +3384,13 @@ namespace Gym_System.Core
                             return ResultadoRegistroPago.CrearRechazado("No se obtuvo un identificador válido para el pago insertado.");
                         }
 
-                        // 6. Actualizar fechas, membresía y estado 'Activo' del miembro
-                        const string updateMiembro = @"
+                        // 6. Actualizar fechas, membresía, estado 'Activo' y, con la 018, qué pago dio esta vigencia
+                        string updateMiembro = @"
                             UPDATE Miembros
                             SET FechaInicio = @Inicio,
                                 FechaFin = @Fin,
                                 IdMembresia = @IdMembresia,
-                                Estado = 'Activo'
+                                Estado = 'Activo'" + (guardaVigenciaPrevia ? ", VigenciaPagoId = @IdPago" : string.Empty) + @"
                             WHERE Id = @IdMiembro";
 
                         using (SqlCommand cmdUpdate = new SqlCommand(updateMiembro, conn, transaccion))
@@ -3383,6 +3399,10 @@ namespace Gym_System.Core
                             cmdUpdate.Parameters.Add("@Fin", SqlDbType.DateTime).Value = nuevaFechaFin;
                             cmdUpdate.Parameters.Add("@IdMembresia", SqlDbType.BigInt).Value = solicitud.IdMembresia;
                             cmdUpdate.Parameters.Add("@IdMiembro", SqlDbType.BigInt).Value = solicitud.IdMiembro;
+                            if (guardaVigenciaPrevia)
+                            {
+                                cmdUpdate.Parameters.Add("@IdPago", SqlDbType.BigInt).Value = idPagoInsertado;
+                            }
 
                             int rowsUpdated = cmdUpdate.ExecuteNonQuery();
                             if (rowsUpdated <= 0)
@@ -4022,6 +4042,14 @@ namespace Gym_System.Core
         private static bool TieneColumnaPeriodos(SqlConnection conn, SqlTransaction transaccion)
         {
             using (SqlCommand cmd = new SqlCommand("SELECT CASE WHEN COL_LENGTH(N'dbo.Pagos', N'Periodos') IS NOT NULL THEN 1 ELSE 0 END;", conn, transaccion))
+            {
+                return Convert.ToInt32(cmd.ExecuteScalar(), CultureInfo.InvariantCulture) == 1;
+            }
+        }
+
+        private static bool TieneVigenciaPrevia(SqlConnection conn, SqlTransaction transaccion)
+        {
+            using (SqlCommand cmd = new SqlCommand("SELECT CASE WHEN COL_LENGTH(N'dbo.Miembros', N'VigenciaPagoId') IS NOT NULL THEN 1 ELSE 0 END;", conn, transaccion))
             {
                 return Convert.ToInt32(cmd.ExecuteScalar(), CultureInfo.InvariantCulture) == 1;
             }
