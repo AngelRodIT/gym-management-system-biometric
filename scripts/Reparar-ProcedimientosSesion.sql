@@ -4,8 +4,8 @@
  Archivo: scripts/Reparar-ProcedimientosSesion.sql
  Motor: Microsoft SQL Server 2019+ / 2022 / SQL Server Express
 
- USO VÍA SQLCMD (como DBA, con la aplicación cerrada y tras respaldar la base):
-   sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i scripts/Reparar-ProcedimientosSesion.sql
+ USO VÍA SQLCMD (como DBA, con la aplicación cerrada y tras respaldar la base; -C solo en instancia local con ODBC 18):
+   sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -C -i scripts/Reparar-ProcedimientosSesion.sql
 
  CUÁNDO: el aviso de la aplicación lo pide porque falta alguno de estos procedimientos en una base que ya tiene la 008:
    dbo.usp_SesionOperador_ValidarEnTransaccion, dbo.usp_SesionOperador_Abrir, dbo.usp_Asistencia_RegistrarContingencia.

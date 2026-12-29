@@ -58,9 +58,9 @@ Error: 26 - Error al localizar el servidor/instancia especificado.
    ```
 3. **Probar conectividad directa con `sqlcmd`:**
    ```powershell
-   sqlcmd -S .\SQLEXPRESS01 -E -Q "SELECT @@SERVERNAME, DB_NAME(DB_ID('SistemaGimnasio'));"
+   sqlcmd -S .\SQLEXPRESS01 -E -C -Q "SELECT @@SERVERNAME, DB_NAME(DB_ID('SistemaGimnasio'));"
    ```
-   Si este comando tiene éxito, la base de datos está en línea y accesible.
+   Si este comando tiene éxito, la base de datos está en línea y accesible. *(Con ODBC Driver 18 contra una instancia local con certificado autofirmado, `-C` evita el error `SSL Provider: The certificate chain was issued by an authority that is not trusted`; úselo solo en instancias locales y omítalo si un `sqlcmd` antiguo no lo admite. Detalle de compatibilidad y paso de rutas mediante `$env:...` en PowerShell 5.1 en [OPERATIONS.md](OPERATIONS.md), sección 2.1).*
 
 ---
 
@@ -75,7 +75,7 @@ El usuario de Windows que inició sesión en el equipo no cuenta con un Login en
 #### Solución
 No conceda `db_datareader` ni `db_datawriter`: con esos roles la cuenta podría alterar `dbo.AuditoriaOperaciones`, `dbo.Operadores` o `dbo.Pagos` desde SSMS. Con una cuenta administradora, cree el login (Windows o SQL) si no existe y asígnele **solo** el rol granular `[rl_GymAppRuntime]`:
 ```powershell
-sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -v AppSqlUser="DOMINIO\usuario" -i "scripts/Configure-SqlLeastPrivilege.sql"
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -C -v AppSqlUser="DOMINIO\usuario" -i "scripts/Configure-SqlLeastPrivilege.sql"
 ```
 También puede hacerlo `Install-Gym.ps1 -AppSqlUser "DOMINIO\usuario"` (ver [DEPLOYMENT.md](DEPLOYMENT.md), secciones 4.3 y 10.4). El diagnóstico `Install-Gym.ps1 -DiagnoseOnly` avisa si falta el rol.
 
@@ -104,7 +104,7 @@ Todos los pasos los hace el DBA, en PowerShell y **desde la carpeta del paquete 
 2. **Solo si el aviso pide la reparación**, ejecútela. No toca datos y puede repetirse:
 
    ```powershell
-   sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "scripts/Reparar-ProcedimientosSesion.sql"
+   sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -C -i "scripts/Reparar-ProcedimientosSesion.sql"
    ```
 
    Termina con una línea `SIGUIENTE PASO`. Inicie sesión y mire si el aviso sigue:
@@ -135,7 +135,7 @@ Todos los pasos los hace el DBA, en PowerShell y **desde la carpeta del paquete 
        $fallos = @()
        foreach ($f in $archivos) {
          $global:LASTEXITCODE = -1
-         sqlcmd -S $servidor -E -d $base -b -i $f.FullName
+         sqlcmd -S $servidor -E -d $base -b -C -i $f.FullName
          if ($LASTEXITCODE -ne 0) { $fallos += $f.Name }
        }
        if ($fallos.Count -eq 0) { Write-Host "Migraciones completas: $($archivos.Count) aplicadas."; return }

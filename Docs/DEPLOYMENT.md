@@ -103,9 +103,9 @@ El esquema formal de la base de datos se encuentra en el repositorio en:
 #### Opción A: Mediante SQLCMD (Línea de comandos / PowerShell)
 Abra PowerShell o CMD como Administrador y ejecute:
 ```powershell
-sqlcmd -S .\SQLEXPRESS01 -E -i "database/SistemaGimnasio.sql"
+sqlcmd -S .\SQLEXPRESS01 -E -b -C -i "database/SistemaGimnasio.sql"
 ```
-*(El modificador `-E` utiliza autenticación integrada de Windows con el usuario administrador actual).*
+*(El modificador `-E` utiliza autenticación integrada de Windows con el usuario administrador actual; `-C` confía en el certificado autofirmado de la instancia local cuando `sqlcmd` usa ODBC Driver 18 — úselo solo en conexiones locales, nunca en red, y omítalo si su versión de `sqlcmd` no lo admite; ver [OPERATIONS.md](OPERATIONS.md), sección 2.1).*
 
 #### Opción B: Mediante SQL Server Management Studio (SSMS) o Azure Data Studio
 1. Inicie SSMS y conéctese a la instancia `.\SQLEXPRESS01`.
@@ -192,7 +192,7 @@ GO
 A continuación ejecute desde PowerShell (como DBA, tras aplicar `database/migrations/002_operadores_auditoria.sql`):
 
 ```powershell
-sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b `
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -C `
     -v AppSqlUser="GymAppRuntimeUser" `
     -i "scripts/Configure-SqlLeastPrivilege.sql"
 ```
@@ -534,6 +534,8 @@ Si el mensaje avisa de que la base pudo quedar cerrada a la aplicación, ejecute
 sqlcmd -S ".\SQLEXPRESS01" -E -b -Q "ALTER DATABASE [SistemaGimnasio] SET MULTI_USER WITH ROLLBACK IMMEDIATE;"
 ```
 
+*(Si `sqlcmd` usa ODBC Driver 18 contra la instancia local con certificado autofirmado, añada `-C` al comando anterior).*
+
 Si la base está `OFFLINE`, compruebe primero que es la correcta: en ese estado el instalador no puede leer su identidad. Póngala en línea con el comando que muestra (`ALTER DATABASE [SistemaGimnasio] SET ONLINE;`) y repita `-RecoverOnly`, que la comprueba y la reabre. No la abra a mano. La operación no se cierra hasta que la base conste abierta.
 
 > [!WARNING]
@@ -627,7 +629,7 @@ Incidencias y acciones:           ____________________
 En una base existente, tras las migraciones `001`, `002` y `003`, aplique la migración idempotente y atómica [database/migrations/004_asistencia.sql](../database/migrations/004_asistencia.sql):
 
 ```powershell
-sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/004_asistencia.sql"
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -C -i "database/migrations/004_asistencia.sql"
 ```
 
 Crea `dbo.Asistencias`, separada de `dbo.Visitas`. Si `[rl_GymAppRuntime]` ya existe, concede `SELECT, INSERT` y deniega `UPDATE, DELETE`; re-ejecutar [scripts/Configure-SqlLeastPrivilege.sql](../scripts/Configure-SqlLeastPrivilege.sql) es idempotente. La ventana anti-duplicado se ajusta con `AsistenciaVentanaMinutos` en `Sistema_Gimnasio/App.config` (5 minutos por defecto). El día del gimnasio lo define `ZonaHorariaGimnasio`, con un identificador de zona de Windows; si se deja vacío, se usa la hora local del servidor SQL. Configure la misma zona horaria y NTP en el servidor SQL y en todos los puestos, o fije el mismo `ZonaHorariaGimnasio` en cada puesto ([Docs/OPERATIONS.md §6.6](OPERATIONS.md)). Regla de acceso, ventana y flujo manual: [Docs/ASISTENCIA.md](ASISTENCIA.md). Contingencia ante SQL caído: [Docs/OPERATIONS.md §6](OPERATIONS.md).
@@ -635,9 +637,9 @@ Crea `dbo.Asistencias`, separada de `dbo.Visitas`. Si `[rl_GymAppRuntime]` ya ex
 Después aplique [database/migrations/006_asistencia_endurecida.sql](../database/migrations/006_asistencia_endurecida.sql) (sesiones de operador en el servidor y carga de contingencia con transacción propia) y, una vez, fije como DBA la zona del gimnasio en el servidor con el mismo valor que `ZonaHorariaGimnasio`:
 
 ```powershell
-sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/006_asistencia_endurecida.sql"
-sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/008_sesiones_autorizacion_transaccional.sql"
-sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -Q "EXEC dbo.usp_Configuracion_FijarZonaHoraria @Zona = N'Central Standard Time (Mexico)';"
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -C -i "database/migrations/006_asistencia_endurecida.sql"
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -C -i "database/migrations/008_sesiones_autorizacion_transaccional.sql"
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -C -Q "EXEC dbo.usp_Configuracion_FijarZonaHoraria @Zona = N'Central Standard Time (Mexico)';"
 ```
 
 La 008 valida la sesión del operador dentro de la transacción de cada operación privilegiada (y permite comprobar la vigencia de la sesión dentro de la transacción de asistencia en vivo) y audita los inicios de sesión rechazados sin revelar si la cuenta existe; no depende de la 007. Detalle en [Docs/ASISTENCIA.md §7](ASISTENCIA.md).
@@ -645,7 +647,7 @@ La 008 valida la sesión del operador dentro de la transacción de cada operaci�
 Para guardar los rechazos de acceso por huella (#59) aplique también [database/migrations/009_auditoria_rechazo_huella.sql](../database/migrations/009_auditoria_rechazo_huella.sql), que solo crea un índice filtrado sobre `dbo.AuditoriaOperaciones` (idempotente, sin permisos nuevos):
 
 ```powershell
-sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/009_auditoria_rechazo_huella.sql"
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -C -i "database/migrations/009_auditoria_rechazo_huella.sql"
 ```
 
 Para cobrar y anular cobros pendientes hacen falta además la 007 y, después, [database/migrations/010_referencias_cobro_con_sesion.sql](../database/migrations/010_referencias_cobro_con_sesion.sql) (#69), que exige la sesión del operador en la emisión y la anulación de referencias. Aplíquela con la aplicación cerrada en todos los puestos y actualícelos a la vez: la versión anterior de la aplicación no puede cobrar contra una base con la 010, tampoco tras un `-Rollback -SkipDatabase` (el `-Rollback` normal restaura también la base).
@@ -653,7 +655,7 @@ Para cobrar y anular cobros pendientes hacen falta además la 007 y, después, [
 Para registrar o reemplazar huellas y para que un cambio hecho en un puesto llegue a los lectores de los demás (#81) aplique también [database/migrations/011_version_huellas.sql](../database/migrations/011_version_huellas.sql):
 
 ```powershell
-sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/011_version_huellas.sql"
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -C -i "database/migrations/011_version_huellas.sql"
 ```
 
 Actualice la aplicación de todos los puestos: una versión anterior no consulta `dbo.VersionHuellas` y seguiría aceptando una huella retirada hasta reiniciarse. La 011 añade un trigger a `dbo.Miembros`; un script propio que use `OUTPUT INSERTED...` sobre esa tabla debe usar `OUTPUT ... INTO` o `SCOPE_IDENTITY()`.
@@ -679,14 +681,14 @@ La base se protege además a sí misma, sin depender del instalador: la 010 crea
 Por tanto: retire los paquetes antiguos de los puestos y de las carpetas compartidas, no los ejecute sobre una base ya actualizada y no actualice dos puestos a la vez. Si un instalador antiguo falló mientras otro puesto actualizaba, no cobre: ejecute `-DiagnoseOnly` en el puesto actualizado. Si faltan migraciones, cierre la aplicación en todos los puestos y reinstale el paquete más reciente con `-Force`; los cobros perdidos solo se pueden recuperar de un respaldo posterior a ellos.
 
 ```powershell
-sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/007_anulacion_titularidad.sql"
-sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/010_referencias_cobro_con_sesion.sql"
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -C -i "database/migrations/007_anulacion_titularidad.sql"
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -C -i "database/migrations/010_referencias_cobro_con_sesion.sql"
 ```
 
 Por último aplique [database/migrations/012_importes_no_negativos.sql](../database/migrations/012_importes_no_negativos.sql) (#78), que rechaza importes negativos en planes, cobros y visitas (0 se admite como cortesía). No modifica datos; si muestra un `AVISO`, hay importes negativos anteriores que conviene revisar ([COMPROBANTES.md](COMPROBANTES.md), sección 2):
 
 ```powershell
-sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/012_importes_no_negativos.sql"
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -C -i "database/migrations/012_importes_no_negativos.sql"
 ```
 
 Después aplique [database/migrations/013_configuracion_limpieza.sql](../database/migrations/013_configuracion_limpieza.sql): índices por fecha y procedimientos de la pantalla Configuración ([CONFIGURACION.md](CONFIGURACION.md)). No modifica datos.
@@ -694,23 +696,23 @@ Después aplique [database/migrations/013_configuracion_limpieza.sql](../databas
 Para cobrar varios periodos de un plan en un solo pago (#60) aplique [database/migrations/014_periodos_por_pago.sql](../database/migrations/014_periodos_por_pago.sql) ([COMPROBANTES.md](COMPROBANTES.md), secciones 1 y 2). Añade `dbo.Pagos.Periodos`, con 1 en los pagos existentes, y dos restricciones; no cambia importes, folios ni vigencias. Aplíquela sin cobros en curso, porque bloquea `dbo.Pagos` mientras se ejecuta. Un puesto con la aplicación anterior sigue cobrando un periodo:
 
 ```powershell
-sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/014_periodos_por_pago.sql"
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -C -i "database/migrations/014_periodos_por_pago.sql"
 ```
 
 Para que dos cambios de contraseña, restablecimientos o bajas de cuenta simultáneos no se interbloqueen (error `1205`, #108) aplique [database/migrations/015_indice_sesiones_operador.sql](../database/migrations/015_indice_sesiones_operador.sql). Solo añade un índice a `dbo.SesionesOperador`; la aplicación funciona igual sin él:
 
 ```powershell
-sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/015_indice_sesiones_operador.sql"
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -C -i "database/migrations/015_indice_sesiones_operador.sql"
 ```
 
 Para vender productos del gimnasio aparte de las membresías aplique [database/migrations/016_ventas_productos.sql](../database/migrations/016_ventas_productos.sql) ([VENTAS.md](VENTAS.md)). Crea el catálogo, las ventas, la anulación de intentos de venta sin confirmar y la vista única de ingresos `dbo.vw_Ingresos`, con sus permisos. No modifica pagos, visitas ni socios, y no crea productos. Una aplicación actualizada sobre una base sin la 016 sigue cobrando membresías y visitas:
 
 ```powershell
-sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/016_ventas_productos.sql"
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -C -i "database/migrations/016_ventas_productos.sql"
 ```
 
 Después aplique [database/migrations/017_ventas_referencias_emitidas.sql](../database/migrations/017_ventas_referencias_emitidas.sql) (#129), necesaria para cobrar ventas: cada una se anuncia en el servidor antes de cobrarla, para reconocerla si la aplicación se cierra a medias. Aplíquela a la vez que actualiza la aplicación de **todos** los puestos: una versión anterior no puede vender productos contra una base con la 017, y la actual no cobra ventas sin ella. Lo demás no cambia. Las migraciones se repiten siempre en orden y completas: si se ejecuta la 016 sin esta después, la aplicación y el diagnóstico avisan de que falta la 017:
 
 ```powershell
-sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/017_ventas_referencias_emitidas.sql"
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -C -i "database/migrations/017_ventas_referencias_emitidas.sql"
 ```

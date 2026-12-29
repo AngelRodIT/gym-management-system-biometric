@@ -166,9 +166,11 @@ Errores del servidor:
 ## 4. Instalación
 
 ```powershell
-sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/016_ventas_productos.sql"
-sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/017_ventas_referencias_emitidas.sql"
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -C -i "database/migrations/016_ventas_productos.sql"
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -C -i "database/migrations/017_ventas_referencias_emitidas.sql"
 ```
+
+*(Use `-C` solo en instancia local con ODBC Driver 18 y certificado autofirmado; ver [OPERATIONS.md](OPERATIONS.md), sección 2.1).*
 
 **Actualiza la base y la aplicación de todos los puestos a la vez, con la aplicación cerrada:**
 

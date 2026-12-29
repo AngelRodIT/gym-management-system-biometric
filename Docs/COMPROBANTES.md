@@ -76,8 +76,10 @@ Este documento recoge las decisiones por defecto, el diseño de esquema, las reg
 - **Actualización de base existente (tras 001–004):** ejecutar la migración atómica e idempotente [database/migrations/005_comprobantes.sql](../database/migrations/005_comprobantes.sql):
 
 ```powershell
-sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/005_comprobantes.sql"
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -C -i "database/migrations/005_comprobantes.sql"
 ```
+
+*(Use `-C` solo en instancia local con ODBC Driver 18 y certificado autofirmado; ver [OPERATIONS.md](OPERATIONS.md), sección 2.1).*
 
 Columnas añadidas a `dbo.Pagos`:
 
@@ -97,7 +99,7 @@ La migración crea además `dbo.ReferenciasCobroAnuladas` (append-only, `UX_Refe
 - **Emisión y anulación con la sesión del operador (migración 010, #69):** ejecutar [database/migrations/010_referencias_cobro_con_sesion.sql](../database/migrations/010_referencias_cobro_con_sesion.sql) tras la 007 y la 008. Es la única que crea `dbo.usp_ReferenciaCobro_Emitir` y `dbo.usp_ReferenciaCobro_Anular` (`WITH EXECUTE AS OWNER`): exigen el token de una sesión vigente, obtienen de él el operador que registran y auditan, y validan socio, pago previo, titularidad y auditoría atómica `COBRO_ANULAR_REFERENCIA`. No aceptan un id ni un usuario de operador, así que el login de la aplicación sin sesión no puede emitir ni anular a nombre de nadie (50097; 50078 si hay un cambio de clave pendiente). Reejecutar la 007 no los modifica. También corrige la validación de la sesión (`usp_SesionOperador_ValidarEnTransaccion`, `usp_SesionOperador_VerificarVigente` y `usp_SesionOperador_Renovar`): la caducidad se comprueba después de esperar los bloqueos, y reejecutar la 006 o la 008 no lo revierte. Con la 007 y sin la 010, cobrar y anular fallan con `EsquemaIncompletoException` sin escribir nada. **Cambia la firma de los procedimientos:** actualice la base y la aplicación de todos los puestos a la vez; una versión anterior de la aplicación no puede cobrar ni anular contra una base con la 010.
 
 ```powershell
-sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/010_referencias_cobro_con_sesion.sql"
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -C -i "database/migrations/010_referencias_cobro_con_sesion.sql"
 ```
 
 - **Importes no negativos (migración 012, #78):** ejecutar [database/migrations/012_importes_no_negativos.sql](../database/migrations/012_importes_no_negativos.sql) tras la 010. Ningún plan, cobro ni visita admite un importe negativo:
@@ -108,7 +110,7 @@ sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/010_re
   - **Datos existentes:** la migración no modifica filas. Si una columna ya tiene negativos, crea su restricción `WITH NOCHECK`, los conserva y muestra un `AVISO` con cuántos son. Un plan así debe corregirse o retirarse en Membresías.
 
 ```powershell
-sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/012_importes_no_negativos.sql"
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -C -i "database/migrations/012_importes_no_negativos.sql"
 ```
 
 - **Periodos por pago (migración 014, #60):** ejecutar [database/migrations/014_periodos_por_pago.sql](../database/migrations/014_periodos_por_pago.sql) tras la 013. Añade `dbo.Pagos.Periodos` (`INT NOT NULL`, valor por defecto 1), `CK_Pagos_Periodos_Rango` (de 1 a 12) y `CK_Pagos_Periodos_Coherente` (con más de un periodo, `Monto = PrecioPlanHistorico × Periodos`, referencia y vigencia completa). Los pagos existentes quedan con un periodo; no cambia importes, folios ni vigencias, ni hacen falta permisos nuevos. `DuracionPlanHistorico` sigue siendo la duración de **un** periodo.
@@ -116,7 +118,7 @@ sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/012_im
   - **Aplicación anterior, base con la 014:** sigue cobrando un periodo, que se guarda con `Periodos = 1`. Si reimprime un pago de varios periodos, el total y la vigencia son correctos, pero el concepto muestra solo la duración del plan, sin el desglose. Actualice todos los puestos.
 
 ```powershell
-sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/014_periodos_por_pago.sql"
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -C -i "database/migrations/014_periodos_por_pago.sql"
 ```
 
 ---

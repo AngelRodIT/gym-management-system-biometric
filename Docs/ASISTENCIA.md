@@ -99,16 +99,18 @@ El procedimiento operativo y la conciliación están en [OPERATIONS.md §6.4](OP
 Orden de despliegue en una base existente:
 
 ```powershell
-sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/004_asistencia.sql"
-sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/006_asistencia_endurecida.sql"
-sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/008_sesiones_autorizacion_transaccional.sql"
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -C -i "database/migrations/004_asistencia.sql"
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -C -i "database/migrations/006_asistencia_endurecida.sql"
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -C -i "database/migrations/008_sesiones_autorizacion_transaccional.sql"
 # Índice de rechazos por huella (#59); la 007 está reservada para #45 y no es requisito.
-sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/009_auditoria_rechazo_huella.sql"
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -C -i "database/migrations/009_auditoria_rechazo_huella.sql"
 # Una vez, como DBA: la misma zona que ZonaHorariaGimnasio en App.config.
-sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -Q "EXEC dbo.usp_Configuracion_FijarZonaHoraria @Zona = N'Central Standard Time (Mexico)';"
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -C -Q "EXEC dbo.usp_Configuracion_FijarZonaHoraria @Zona = N'Central Standard Time (Mexico)';"
 # Si el rol se configuró antes, 004 y 006 ya conceden los permisos; re-ejecutar el script de privilegios es idempotente:
-sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -v AppSqlUser="GymAppRuntimeUser" -i "scripts/Configure-SqlLeastPrivilege.sql"
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -C -v AppSqlUser="GymAppRuntimeUser" -i "scripts/Configure-SqlLeastPrivilege.sql"
 ```
+
+*(Use `-C` solo contra la instancia local cuando `sqlcmd` utilice ODBC Driver 18 con certificado autofirmado; ver [OPERATIONS.md](OPERATIONS.md), sección 2.1).*
 
 Reejecutar la 004 después de la 006, o la 006 después de la 008, no devuelve los procedimientos a la versión anterior. La 008 no depende de la 007 (reservada para #45); el instalador aplica todas las migraciones por orden de nombre.
 

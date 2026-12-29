@@ -5,8 +5,10 @@ El botón **Configuración**, al pie del menú lateral, solo aparece para admini
 Requiere la migración [013_configuracion_limpieza.sql](../database/migrations/013_configuracion_limpieza.sql), que se aplica después de la 012. Es idempotente y no modifica socios, pagos ni visitas:
 
 ```powershell
-sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/013_configuracion_limpieza.sql"
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -C -i "database/migrations/013_configuracion_limpieza.sql"
 ```
+
+*(Use `-C` solo en instancia local con ODBC Driver 18 y certificado autofirmado; ver [OPERATIONS.md](OPERATIONS.md), sección 2.1).*
 
 ## 1. Limpieza de socios vencidos
 
