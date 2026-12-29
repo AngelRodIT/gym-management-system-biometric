@@ -4743,6 +4743,9 @@ namespace Gym_System.Tests
                             finally
                             {
                                 fijarZona(zonaPrevia);
+                                Autorizacion.ConfigurarValidadorOperador(id => id == recepcionOperadorId
+                                    ? new OperadorResumen(id, "recep.sql.comp", "Recepcion SQL Comprobantes", RolOperador.Recepcion, true, false, relojUtc)
+                                    : new OperadorResumen(id, "admin.sql.comp", "Admin SQL Comprobantes", RolOperador.Admin, true, false, relojUtc));
                             }
                         });
                     });
@@ -4846,6 +4849,9 @@ namespace Gym_System.Tests
                             finally
                             {
                                 fijarZona(zonaPrevia);
+                                Autorizacion.ConfigurarValidadorOperador(id => id == recepcionOperadorId
+                                    ? new OperadorResumen(id, "recep.sql.comp", "Recepcion SQL Comprobantes", RolOperador.Recepcion, true, false, relojUtc)
+                                    : new OperadorResumen(id, "admin.sql.comp", "Admin SQL Comprobantes", RolOperador.Admin, true, false, relojUtc));
                             }
                         });
                     });
