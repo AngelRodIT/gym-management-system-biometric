@@ -142,7 +142,7 @@
                                             ElementStyle="{StaticResource TableText}" SortDirection="Descending"/>
                         <DataGridTextColumn Header="Nombre" Binding="{Binding nombre}" Width="*" MinWidth="145"
                                             ElementStyle="{StaticResource NameText}"/>
-                        <DataGridTextColumn Header="Fecha" Binding="{Binding fecha, StringFormat=dd/MM/yyyy, ConverterCulture=es-MX}"
+                        <DataGridTextColumn Header="Fecha" Binding="{Binding fechaTexto}" SortMemberPath="fecha"
                                             Width="160" ElementStyle="{StaticResource TableText}"/>
                         <DataGridTextColumn x:Name="colMedioPago" Header="Medio" Binding="{Binding medioPago}" Width="Auto" MinWidth="110"
                                             ElementStyle="{StaticResource TableText}" Visibility="Collapsed"/>

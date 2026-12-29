@@ -124,6 +124,8 @@ namespace Gym_System.Core
                             throw FechaCobro.Denegar(fechaRechazada, "Cobrar visita", operador);
                         }
 
+                        DateTime fechaGuardar = FechaCobro.CompletarHoraSiEsHoy(conn, transaccion, visitaValidada.Fecha.Value);
+
                         // OUTPUT INSERTED.id INTO @Insertado devuelve el identificador tanto con SET NOCOUNT ON
                         // como con triggers AFTER INSERT habilitados (evitando SQL Error 334 y duplicados al reintentar).
                         const string query =
@@ -137,7 +139,7 @@ namespace Gym_System.Core
                         using (SqlCommand cmd = new SqlCommand(query, conn, transaccion))
                         {
                             cmd.Parameters.Add("@Nombre", SqlDbType.NVarChar, VisitasValidador.NombreLongitudMaxima).Value = visitaValidada.Nombre;
-                            cmd.Parameters.Add("@Fecha", SqlDbType.DateTime).Value = visitaValidada.Fecha.Value;
+                            cmd.Parameters.Add("@Fecha", SqlDbType.DateTime).Value = fechaGuardar;
 
                             SqlParameter precioParam = cmd.Parameters.Add("@Precio", SqlDbType.Decimal);
                             precioParam.Precision = 10;
@@ -158,7 +160,7 @@ namespace Gym_System.Core
                             CultureInfo.InvariantCulture,
                             "Monto={0:0.00} MXN; Fecha={1:yyyy-MM-dd}",
                             visitaValidada.Precio,
-                            visitaValidada.Fecha.Value);
+                            fechaGuardar);
 
                         EventoAuditoria evento = Auditoria.ConstruirEvento(
                             CategoriaAuditoria.Cobro,
@@ -179,6 +181,7 @@ namespace Gym_System.Core
                             revertirSeguro);
 
                         visita.id = idInsertado;
+                        visita.Fecha = fechaGuardar;
                     }
                     catch
                     {

@@ -737,6 +737,12 @@ namespace Gym_System.Core
             get { return false; }
         }
 
+        /// <summary>Fecha del cobro con hora real (dd/MM/yyyy HH:mm) o solo fecha si no tiene hora (#135).</summary>
+        public string FechaVisible
+        {
+            get { return FechaCobro.FormatearFechaOHora(Fecha, CultureInfo.CurrentCulture); }
+        }
+
         public string MedioPagoVisible
         {
             get { return string.IsNullOrWhiteSpace(MedioPago) ? MedioPagoNoEspecificado : MedioPago; }
@@ -3228,6 +3234,9 @@ namespace Gym_System.Core
 
                         // 5. Insertar registro en dbo.Pagos con socio, referencia única y snapshots históricos (socio, plan, medio, operador, vigencia)
                         //    El índice UNIQUE UX_Pagos_ReferenciaOperacion en SQL Server es la garantía final contra duplicados.
+                        //    Hora real (#135): si la fecha del cobro es hoy sin hora (00:00:00), guarda la hora actual del gimnasio sin alterar
+                        //    la vigencia ya calculada ni inventar hora para fechas distintas de hoy.
+                        DateTime fechaPagoGuardada = FechaCobro.CompletarHoraSiEsHoy(conn, transaccion, fechaOperacion);
                         long idPagoInsertado = 0L;
                         string folioComprobante = null;
                         long? operadorIdFinal = operador != null ? (long?)operador.Id : null;
@@ -3280,7 +3289,7 @@ namespace Gym_System.Core
                             {
                                 cmdPago.Parameters.Add("@IdMembresia", SqlDbType.BigInt).Value = solicitud.IdMembresia;
                                 cmdPago.Parameters.Add("@IdMiembro", SqlDbType.BigInt).Value = solicitud.IdMiembro;
-                                cmdPago.Parameters.Add("@Fecha", SqlDbType.DateTime).Value = fechaOperacion;
+                                cmdPago.Parameters.Add("@Fecha", SqlDbType.DateTime).Value = fechaPagoGuardada;
 
                                 SqlParameter pMonto = cmdPago.Parameters.Add("@Monto", SqlDbType.Decimal);
                                 pMonto.Precision = 10;
@@ -3353,7 +3362,7 @@ namespace Gym_System.Core
                             {
                                 cmdPago.Parameters.Add("@IdMembresia", SqlDbType.BigInt).Value = solicitud.IdMembresia;
                                 cmdPago.Parameters.Add("@IdMiembro", SqlDbType.BigInt).Value = solicitud.IdMiembro;
-                                cmdPago.Parameters.Add("@Fecha", SqlDbType.DateTime).Value = fechaOperacion;
+                                cmdPago.Parameters.Add("@Fecha", SqlDbType.DateTime).Value = fechaPagoGuardada;
 
                                 SqlParameter pMonto = cmdPago.Parameters.Add("@Monto", SqlDbType.Decimal);
                                 pMonto.Precision = 10;
@@ -3428,7 +3437,7 @@ namespace Gym_System.Core
                             solicitud.IdMembresia,
                             nombrePlanHistorico,
                             montoFinal,
-                            fechaOperacion,
+                            fechaPagoGuardada,
                             solicitud.ReferenciaOperacion,
                             sufijoComprobante);
 
@@ -3457,7 +3466,7 @@ namespace Gym_System.Core
                             Id = idPagoInsertado,
                             IdMiembro = solicitud.IdMiembro,
                             IdMembresia = solicitud.IdMembresia,
-                            Fecha = fechaOperacion,
+                            Fecha = fechaPagoGuardada,
                             Monto = montoFinal,
                             ReferenciaOperacion = solicitud.ReferenciaOperacion,
                             NombreSocioHistorico = nombreSocioHistorico,
@@ -4271,7 +4280,7 @@ namespace Gym_System.Core
             bool tieneEmisiones,
             bool tieneEsquema005)
         {
-            // dbo.Pagos.Fecha es la fecha que elige el operador (sin hora). El momento real lo dan la emisión de la referencia, justo
+            // dbo.Pagos.Fecha es la fecha que elige el operador; solo lleva hora si el cobro es del mismo día (#135). El momento real lo dan la emisión de la referencia, justo
             // antes de cobrar, y la auditoría COBRO_PLAN, que además descubre un reintento cobrado mucho después de emitirse. Basta con
             // que una de las dos sea reciente. Las auditorías de versiones anteriores llevan el reloj del puesto: una hora futura es un
             // reloj adelantado y cuenta como reciente, pero se muestra la de emisión.
@@ -5335,6 +5344,7 @@ namespace Gym_System.Core
                         CobroReferencia.ValidarMonto(montoFinal);
                         CobroReferencia.ValidarMonto(precioMembresia);
 
+                        DateTime fechaPagoGuardada = FechaCobro.CompletarHoraSiEsHoy(connection, transaccion, solicitud.FechaPago);
                         long idPago = 0L;
                         string folioComprobante = null;
                         long? operadorIdFinal = operador != null ? (long?)operador.Id : null;
@@ -5373,7 +5383,7 @@ namespace Gym_System.Core
                             {
                                 cmd.Parameters.Add("@IdMembresia", SqlDbType.BigInt).Value = solicitud.IdMembresia;
                                 cmd.Parameters.Add("@IdMiembro", SqlDbType.BigInt).Value = solicitud.IdMiembro;
-                                cmd.Parameters.Add("@Fecha", SqlDbType.DateTime).Value = solicitud.FechaPago;
+                                cmd.Parameters.Add("@Fecha", SqlDbType.DateTime).Value = fechaPagoGuardada;
 
                                 SqlParameter pMonto = cmd.Parameters.Add("@Monto", SqlDbType.Decimal);
                                 pMonto.Precision = 10;
@@ -5432,7 +5442,7 @@ namespace Gym_System.Core
                             {
                                 cmd.Parameters.Add("@IdMembresia", SqlDbType.BigInt).Value = solicitud.IdMembresia;
                                 cmd.Parameters.Add("@IdMiembro", SqlDbType.BigInt).Value = solicitud.IdMiembro;
-                                cmd.Parameters.Add("@Fecha", SqlDbType.DateTime).Value = solicitud.FechaPago;
+                                cmd.Parameters.Add("@Fecha", SqlDbType.DateTime).Value = fechaPagoGuardada;
 
                                 SqlParameter pMonto = cmd.Parameters.Add("@Monto", SqlDbType.Decimal);
                                 pMonto.Precision = 10;
@@ -5474,7 +5484,7 @@ namespace Gym_System.Core
                             solicitud.IdMembresia,
                             nombrePlanHistorico,
                             montoFinal,
-                            solicitud.FechaPago,
+                            fechaPagoGuardada,
                             solicitud.ReferenciaOperacion,
                             sufijoComp);
 
@@ -5503,7 +5513,7 @@ namespace Gym_System.Core
                                 Id = idPago,
                                 IdMiembro = solicitud.IdMiembro,
                                 IdMembresia = solicitud.IdMembresia,
-                                Fecha = solicitud.FechaPago,
+                                Fecha = fechaPagoGuardada,
                                 Monto = montoFinal,
                                 ReferenciaOperacion = solicitud.ReferenciaOperacion,
                                 NombreSocioHistorico = nombreSocioHistorico,
