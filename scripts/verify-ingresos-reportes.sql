@@ -4,8 +4,8 @@
  Archivo: scripts/verify-ingresos-reportes.sql
  Motor: Microsoft SQL Server 2019+ / 2022 / SQL Server Express (modo sqlcmd)
 
- USO VÍA SQLCMD (desde la raíz del repositorio):
-   sqlcmd -S .\SQLEXPRESS01 -E -b -i scripts/verify-ingresos-reportes.sql
+ USO VÍA SQLCMD (desde la raíz del repositorio; -C solo en instancia local):
+   sqlcmd -S .\SQLEXPRESS01 -E -b -C -i scripts/verify-ingresos-reportes.sql
    (con autenticación SQL en instancia aislada):
    sqlcmd -S localhost,1433 -U sa -P "<clave>" -C -b -i scripts/verify-ingresos-reportes.sql
 

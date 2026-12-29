@@ -5,7 +5,7 @@
  Motor: Microsoft SQL Server 2019+ / 2022 / SQL Server Express
 
  USO VÍA SQLCMD (tras 001 a 017):
-   sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i database/migrations/018_datos_cobro_caja.sql
+   sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -C -i database/migrations/018_datos_cobro_caja.sql
 
  PROPÓSITO (#16, Docs/CIERRE_CAJA.md, 10.1):
  - dbo.Pagos y dbo.Visitas: RegistradoUtc y DiaRegistro, que pone el servidor (dbo.fn_DiaGimnasio, con ZonaHorariaGimnasio).

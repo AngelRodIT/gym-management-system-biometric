@@ -42,13 +42,14 @@ El repositorio incluye el script seguro de respaldo en:
 - **No sobreescritura accidental:** Emplea `NOFORMAT, NOINIT` y genera nombres de archivo únicos con marca de tiempo ISO y sufijo GUID para evitar sobrescribir respaldos existentes.
 - **Integridad verificada con propagación estricta de errores:** Ejecuta `BACKUP DATABASE ... WITH CHECKSUM` y a continuación `RESTORE VERIFYONLY ... WITH CHECKSUM` dentro de `TRY/CATCH` con `THROW`, emitiendo los marcadores `BACKUP_FILE=...` y `BACKUP_VERIFIED=OK` únicamente si ambas operaciones concluyen sin error.
 
-**Ejecución Segura vía SQLCMD (Requiere `-b` y Carpeta Explícita):**
+**Ejecución Segura vía SQLCMD (Windows PowerShell; requiere `-b` y carpeta explícita):**
 ```powershell
-sqlcmd -S .\SQLEXPRESS01 -E -b -v BackupFolder="D:\Backups\Gym" -i "scripts/backup-database.sql"
+$env:BackupFolder = "D:\Backups\Gym"
+sqlcmd -S .\SQLEXPRESS01 -E -b -C -f 65001 -i "scripts/backup-database.sql"
 ```
 
 > [!WARNING]
-> Use siempre el modificador `-b` en `sqlcmd` para que cualquier error SQL o variable faltante aborte la ejecución con código de salida distinto de cero (`ERRORLEVEL = 1`). La ejecución sin suministrar `-v BackupFolder="..."` fallará de manera cerrada con un error crítico para evitar la creación de archivos en ubicaciones no deseadas.
+> Use siempre el modificador `-b` en `sqlcmd` para que cualquier error SQL o variable faltante aborte la ejecución con código de salida distinto de cero (`ERRORLEVEL = 1`). La ejecución sin definir `BackupFolder` (como variable de entorno `$env:BackupFolder` o mediante `-v`) fallará de manera cerrada con un error crítico para evitar la creación de archivos en ubicaciones no deseadas. En Windows PowerShell 5.1 se recomienda pasar la ruta por `$env:BackupFolder` en lugar de `-v BackupFolder="D:\..."`, porque las rutas con letra de unidad (`:`) en `-v` fallan con `Invalid argument`. Consulte la nota de compatibilidad de `-C` y `-f 65001` en la sección 2.1 si utiliza otra versión de `sqlcmd`.
 
 ### 1.4. Automatización con PowerShell, Verificación Previa y Gestión de Retención
 
@@ -256,7 +257,7 @@ El repositorio provee el script:
 **Guardrails del Simulacro:**
 - **Aislamiento Total:** Restaura únicamente en `[SistemaGimnasio_Drill]` con reubicación física de archivos (`WITH MOVE`), garantizando que la base de producción permanezca intacta.
 - **Prohibición de Producción:** Valida activamente que la base objetivo jamás sea `SistemaGimnasio`.
-- **Falla Cerrada ante Base Previa:** Si `[SistemaGimnasio_Drill]` ya existe de una prueba previa, el script se rehúsa a borrarla o sobrescribirla a menos que se pase explícitamente el flag `-v ConfirmOverwriteExistingDrillDb="YES"`.
+- **Falla Cerrada ante Base Previa:** Si `[SistemaGimnasio_Drill]` ya existe de una prueba previa, el script se rehúsa a borrarla o sobrescribirla a menos que se pase explícitamente la variable `ConfirmOverwriteExistingDrillDb="YES"` (por ejemplo, `$env:ConfirmOverwriteExistingDrillDb = "YES"`).
 
 **Flujo Operativo del Simulacro:**
 ```mermaid
@@ -269,14 +270,28 @@ flowchart TD
     F --> G["6. Limpieza preventiva:\nDROP DATABASE SistemaGimnasio_Drill"]
 ```
 
-**Comando de Ejecución del Simulacro (siempre con `-b`):**
+**Comando de Ejecución del Simulacro en Windows PowerShell (siempre con `-b`):**
 ```powershell
 # Caso 1: Primera ejecución (base drill no existe; con -b se declara ConfirmOverwriteExistingDrillDb="NO"):
-sqlcmd -S .\SQLEXPRESS01 -E -b -v BackupFile="D:\Backups\Gym\SistemaGimnasio_Full_20260917_230000_00000000.bak" -v ConfirmOverwriteExistingDrillDb="NO" -i "scripts/restore-drill.sql"
+$env:BackupFile = "C:\GymRespaldos\<archivo>.bak"
+$env:ConfirmOverwriteExistingDrillDb = "NO"
+sqlcmd -S .\SQLEXPRESS01 -E -b -C -f 65001 -i "scripts/restore-drill.sql"
 
 # Caso 2: Re-ejecución con confirmación explícita para recrear base drill previa:
-sqlcmd -S .\SQLEXPRESS01 -E -b -v BackupFile="D:\Backups\Gym\SistemaGimnasio_Full_20260917_230000_00000000.bak" -v ConfirmOverwriteExistingDrillDb="YES" -i "scripts/restore-drill.sql"
+$env:BackupFile = "C:\GymRespaldos\<archivo>.bak"
+$env:ConfirmOverwriteExistingDrillDb = "YES"
+sqlcmd -S .\SQLEXPRESS01 -E -b -C -f 65001 -i "scripts/restore-drill.sql"
+# Al terminar el Caso 2, limpie o devuelva a "NO" la variable si sigue usando la misma sesión:
+$env:ConfirmOverwriteExistingDrillDb = "NO"
 ```
+
+*(Si ejecuta el comando fuera de la carpeta del repositorio o del paquete instalado, indique la ruta completa del script en `-i`, por ejemplo `-i "C:\Program Files\SistemaGimnasio-instalador\scripts\restore-drill.sql"`).*
+
+> [!NOTE]
+> **Windows PowerShell 5.1, ODBC Driver 18 y compatibilidad de `sqlcmd`:**
+> - **Variables de entorno (`$env:...`):** en Windows PowerShell 5.1, pasar una ruta Windows con `:` en `-v BackupFile="C:\..."` produce `Sqlcmd: ':\...': Invalid argument`. Según la documentación oficial de Microsoft para `sqlcmd`, las variables de entorno del proceso se sustituyen directamente en `$(BackupFile)` y `$(ConfirmOverwriteExistingDrillDb)` (con menor precedencia que `-v` y `:setvar`). Esta forma con `$env:...`, `-C` y `-f 65001` está comprobada en Windows 11 con SQL Server Express y ODBC Driver 18 desde Windows PowerShell.
+> - **Certificado local (`-C`):** equivale a `TrustServerCertificate=true`. Con **ODBC Driver 18** (cifrado obligatorio por defecto), una instancia local con certificado autofirmado falla sin `-C` (`SSL Provider: The certificate chain was issued by an authority that is not trusted`). Úselo **únicamente contra instancias locales** (`.\SQLEXPRESS01`); en conexiones por red exija validación de certificado ([DEPLOYMENT.md §5](DEPLOYMENT.md)). En `sqlcmd` con ODBC Driver 17 (como `sqlcmd 15`, donde el cifrado es opcional por defecto) `-C` no es obligatorio sin `-N`, aunque está documentado como opción compatible; si usa un `sqlcmd` muy antiguo que no reconozca `-C`, omítalo.
+> - **Codificación UTF-8 (`-f 65001`):** en **`sqlcmd` (ODBC)** fija la página de códigos UTF-8 para leer scripts UTF-8 sin BOM (como `backup-database.sql`; `restore-drill.sql` sí lleva BOM) sin corromper acentos. Según la documentación oficial de Microsoft, **`sqlcmd` (Go)** no incluye el modificador `-f`: si utiliza `sqlcmd` (Go), omita `-f 65001`. Puede comprobar qué variante y opciones acepta su instalación con `sqlcmd -?`.
 
 El script valida `RESTORE VERIFYONLY` antes de tocar una base `SistemaGimnasio_Drill` previa, ejecuta la restauración y `DBCC CHECKDB` dentro de `TRY/CATCH` con `THROW`, y reporta únicamente métricas agregadas de `Membresias`, `Miembros`, `Pagos`, `Visitas` (con intentos emitidos en `VisitasReferencias` si existe la migración 018) y, cuando el respaldo incluye la migración 016, `CategoriasProducto`, `Productos`, `Ventas` (con suma de `Total`, renglones de `VentasDetalle`, intentos anulados y referencias emitidas) y `VentasCanceladas` (con total cancelado), junto con últimas fechas registradas y tiempo transcurrido `DRILL_ELAPSED_SEC`, sin exponer datos personales ni plantillas biométricas.
 
@@ -347,10 +362,9 @@ El resultado queda en `backup-drill-result.json` y `backup-drill-summary.md` (ar
    Anotar la hora exacta de término del respaldo y comprobar que el `.bak` antiguo (> 14 días) se depura únicamente cuando el nuevo `.bak` queda verificado.
 5. **Restaurar en una segunda instancia (p. ej. `.\SQLEXPRESS_DEST`):**
    ```powershell
-   sqlcmd -S .\SQLEXPRESS_DEST -E -b `
-       -v BackupFile="D:\Backups\GymDrill\<ARCHIVO_GENERADO.bak>" `
-       -v ConfirmOverwriteExistingDrillDb="NO" `
-       -i "scripts/restore-drill.sql"
+   $env:BackupFile = "D:\Backups\GymDrill\<ARCHIVO_GENERADO.bak>"
+   $env:ConfirmOverwriteExistingDrillDb = "NO"
+   sqlcmd -S .\SQLEXPRESS_DEST -E -b -C -f 65001 -i "scripts/restore-drill.sql"
    ```
    Confirmar `DRILL_STATUS=OK`, comparar conteos/sumas con la instancia origen, registrar `DRILL_ELAPSED_SEC` (RTO medido) y calcular la diferencia entre el último registro restaurado (`Último pago` / `Última visita` / `Fin del respaldo`) y la hora del corte simulado (RPO medido).
 6. **Limpiar entorno de prueba:** ejecutar `DROP DATABASE [SistemaGimnasio_Drill];` en la instancia destino y eliminar la carpeta temporal de prueba.
@@ -651,8 +665,10 @@ El «día» que decide si un plan está vigente lo define `ZonaHorariaGimnasio` 
 - El servidor también necesita la zona, para derivar la hora local de cada entrada de contingencia a partir de su UTC. Tras aplicar la migración 006, el DBA la fija una vez con el **mismo** identificador que `ZonaHorariaGimnasio`:
 
   ```powershell
-  sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -Q "EXEC dbo.usp_Configuracion_FijarZonaHoraria @Zona = N'Central Standard Time (Mexico)';"
+  sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -C -Q "EXEC dbo.usp_Configuracion_FijarZonaHoraria @Zona = N'Central Standard Time (Mexico)';"
   ```
+
+  *(Use `-C` solo en instancia local cuando `sqlcmd` utilice ODBC Driver 18 con certificado autofirmado; ver nota de compatibilidad en la sección 2.1).*
 
   Si la zona del puesto y la del servidor no coinciden, la carga se rechaza con un mensaje explícito. El login de la aplicación no puede cambiarla.
 

@@ -33,8 +33,10 @@ Las restricciones se aplican directamente en `Gym_System.Core` mediante `Autoriz
 - **Actualización de base existente:** Aplicar la migración idempotente y atómica [database/migrations/002_operadores_auditoria.sql](../database/migrations/002_operadores_auditoria.sql) después de [database/migrations/001_retiro_planes.sql](../database/migrations/001_retiro_planes.sql):
 
 ```powershell
-sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i "database/migrations/002_operadores_auditoria.sql"
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -C -i "database/migrations/002_operadores_auditoria.sql"
 ```
+
+*(Use `-C` solo en instancia local con ODBC Driver 18 y certificado autofirmado; ver [OPERATIONS.md](OPERATIONS.md), sección 2.1).*
 
 Si la aplicación intenta iniciar sesión contra una base sin la migración 002, muestra un aviso explícito indicando la aplicación de `database/migrations/002_operadores_auditoria.sql` y `scripts/Initialize-FirstAdmin.ps1`.
 
@@ -79,7 +81,7 @@ Para impedir que la cuenta Windows del operador de recepción acceda directament
 2. Crear un **login SQL dedicado exclusivamente a la aplicación** (p. ej. `GymAppRuntimeUser`, con contraseña robusta generada fuera de Git) y aplicar [scripts/Configure-SqlLeastPrivilege.sql](../scripts/Configure-SqlLeastPrivilege.sql):
 
 ```powershell
-sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b `
+sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -C `
     -v AppSqlUser="GymAppRuntimeUser" `
     -i "scripts/Configure-SqlLeastPrivilege.sql"
 ```

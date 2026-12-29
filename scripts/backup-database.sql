@@ -5,12 +5,14 @@
  Motor: Microsoft SQL Server 2019+ / SQL Server Express
  Base de Datos: SistemaGimnasio
 
- USO VÍA SQLCMD (siempre con -b para devolver código de salida != 0 ante error):
-   sqlcmd -S .\SQLEXPRESS01 -E -b -v BackupFolder="<Ruta_Directorio_Backups>" -i scripts/backup-database.sql
+ USO VÍA SQLCMD (Windows PowerShell; siempre con -b para devolver código de salida != 0 ante error):
+   $env:BackupFolder = "<Ruta_Directorio_Backups>"
+   sqlcmd -S .\SQLEXPRESS01 -E -b -C -f 65001 -i "scripts/backup-database.sql"
 
  SEGURIDAD Y REGLAS OPERATIVAS:
  - ESTE SCRIPT NO SE EJECUTA POR DEFECTO NI TIENE RUTAS HARDCODEADAS.
- - Requiere explícitamente el parámetro $(BackupFolder) vía sqlcmd (-v BackupFolder="...").
+ - Requiere explícitamente la variable $(BackupFolder) vía sqlcmd (p. ej. $env:BackupFolder en PowerShell
+   para evitar el fallo de rutas con ':' en -v; ver notas de compatibilidad de -C y -f 65001 en Docs/OPERATIONS.md §2.1).
  - Si no se especifica $(BackupFolder), el script falla cerrado inmediatamente sin realizar ninguna acción.
  - Emplea NOFORMAT, NOINIT con nombres únicos basados en fecha/hora/GUID para evitar cualquier riesgo de sobreescritura accidental de medios existentes.
  - Ejecuta RESTORE VERIFYONLY WITH CHECKSUM inmediatamente después del respaldo dentro de TRY/CATCH y propaga cualquier error con THROW para que sqlcmd -b aborte con error.

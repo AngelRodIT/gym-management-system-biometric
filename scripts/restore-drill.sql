@@ -15,12 +15,26 @@
  - No contiene rutas fijas ni hardcodeadas.
  - Ejecutar siempre con sqlcmd -b para que cualquier error devuelva código de salida != 0.
 
- USO VÍA SQLCMD:
+ USO VÍA SQLCMD (Windows PowerShell):
    # Caso 1: Primera ejecución o base drill no existente (con -b exige definir ambas variables):
-   sqlcmd -S .\SQLEXPRESS01 -E -b -v BackupFile="<Ruta_Al_Archivo_Respaldo.bak>" -v ConfirmOverwriteExistingDrillDb="NO" -i scripts/restore-drill.sql
+   $env:BackupFile = "C:\GymRespaldos\<archivo>.bak"
+   $env:ConfirmOverwriteExistingDrillDb = "NO"
+   sqlcmd -S .\SQLEXPRESS01 -E -b -C -f 65001 -i "scripts/restore-drill.sql"
 
    # Caso 2: Re-ejecución con confirmación explícita para sobreescribir drill anterior:
-   sqlcmd -S .\SQLEXPRESS01 -E -b -v BackupFile="<Ruta_Al_Archivo_Respaldo.bak>" -v ConfirmOverwriteExistingDrillDb="YES" -i scripts/restore-drill.sql
+   $env:BackupFile = "C:\GymRespaldos\<archivo>.bak"
+   $env:ConfirmOverwriteExistingDrillDb = "YES"
+   sqlcmd -S .\SQLEXPRESS01 -E -b -C -f 65001 -i "scripts/restore-drill.sql"
+   $env:ConfirmOverwriteExistingDrillDb = "NO"  # retira la confirmación para la siguiente ejecución
+
+ NOTAS DE COMPATIBILIDAD (ver Docs/OPERATIONS.md, sección 2.1):
+ - Se usan variables de entorno ($env:...) porque en Windows PowerShell 5.1 pasar rutas con
+   ':' mediante -v produce "Invalid argument".
+ - -C (TrustServerCertificate) es necesario en instancias locales con ODBC Driver 18 y
+   certificado autofirmado; no lo use en conexiones por red. Omítalo si un sqlcmd antiguo
+   no reconoce -C.
+ - -f 65001 aplica a sqlcmd (ODBC) para fijar la lectura en UTF-8; sqlcmd (Go) no
+   admite -f (omítalo en esa variante).
 ================================================================================
 */
 

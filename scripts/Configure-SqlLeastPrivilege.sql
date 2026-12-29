@@ -4,8 +4,8 @@
  Archivo: scripts/Configure-SqlLeastPrivilege.sql
  NO SE EJECUTA POR DEFECTO — Requiere $(AppSqlUser) explícito y falla cerrado.
 
- USO VÍA SQLCMD (ejecutar como DBA tras crear el LOGIN SQL dedicado de la app):
-   sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -v AppSqlUser="GymAppRuntimeUser" -i scripts/Configure-SqlLeastPrivilege.sql
+ USO VÍA SQLCMD (ejecutar como DBA tras crear el LOGIN SQL dedicado de la app; -C solo en instancia local con ODBC 18):
+   sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -C -v AppSqlUser="GymAppRuntimeUser" -i scripts/Configure-SqlLeastPrivilege.sql
 
  PROPÓSITO:
  - Configura un rol de base de datos dedicado [rl_GymAppRuntime] con privilegios
