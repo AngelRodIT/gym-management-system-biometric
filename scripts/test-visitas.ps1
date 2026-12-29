@@ -199,6 +199,7 @@ if (-not $cscExe) {
     New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
     $harnessPath = Join-Path $tempDir "VisitasTestHarness.cs"
     $sesionHarnessPath = Join-Path $tempDir "VisitasSesionSqlHarness.cs"
+    $intentosHarnessPath = Join-Path $tempDir "VisitasIntentosSqlHarness.cs"
     $tempDll = Join-Path $tempDir "VisitasTests.dll"
 
     $harnessCode = @'
@@ -230,6 +231,17 @@ namespace Sistema_Gimnasio
         internal Border borderEstadoFormulario;
         internal TextBlock txtEstadoFormulario;
         internal DataGrid visitasDataGrid;
+        internal StackPanel panelCaptura;
+        internal StackPanel panelMedioPago;
+        internal ComboBox cmbMedioPago;
+        internal TextBlock txtErrorMedioPago;
+        internal Border panelVisitaPendiente;
+        internal TextBlock txtPendienteDetalle;
+        internal Button btnVerificarVisita;
+        internal Button btnReintentarVisita;
+        internal Button btnAnularVisita;
+        internal DataGridTextColumn colMedioPago;
+        internal DataGridTextColumn colOperador;
 
         private void InitializeComponent()
         {
@@ -261,17 +273,42 @@ namespace Sistema_Gimnasio
                 Visibility = Visibility.Collapsed
             };
 
-            visitasDataGrid = new DataGrid();
+            cmbMedioPago = new ComboBox();
+            cmbMedioPago.SelectionChanged += cmbMedioPago_SelectionChanged;
+            txtErrorMedioPago = new TextBlock { Visibility = Visibility.Collapsed };
+            panelMedioPago = new StackPanel { Visibility = Visibility.Collapsed };
+            panelMedioPago.Children.Add(cmbMedioPago);
+            panelMedioPago.Children.Add(txtErrorMedioPago);
+
+            txtPendienteDetalle = new TextBlock();
+            btnVerificarVisita = new Button();
+            btnVerificarVisita.Click += btnVerificarVisita_Click;
+            btnReintentarVisita = new Button();
+            btnReintentarVisita.Click += btnReintentarVisita_Click;
+            btnAnularVisita = new Button();
+            btnAnularVisita.Click += btnAnularVisita_Click;
+            panelVisitaPendiente = new Border { Child = txtPendienteDetalle, Visibility = Visibility.Collapsed };
+
+            visitasDataGrid = new DataGrid { AutoGenerateColumns = false };
+            colMedioPago = new DataGridTextColumn { Visibility = Visibility.Collapsed };
+            colOperador = new DataGridTextColumn { Visibility = Visibility.Collapsed };
+            visitasDataGrid.Columns.Add(colMedioPago);
+            visitasDataGrid.Columns.Add(colOperador);
             visitasDataGrid.SelectionChanged += visitasDataGrid_SelectionChanged;
 
+            panelCaptura = new StackPanel();
+            panelCaptura.Children.Add(txtNombre);
+            panelCaptura.Children.Add(txtErrorNombre);
+            panelCaptura.Children.Add(txtPrecio);
+            panelCaptura.Children.Add(txtErrorPrecio);
+            panelCaptura.Children.Add(datePickerPago);
+            panelCaptura.Children.Add(txtErrorFecha);
+            panelCaptura.Children.Add(panelMedioPago);
+            panelCaptura.Children.Add(regPagoButton);
+
             StackPanel panel = new StackPanel();
-            panel.Children.Add(txtNombre);
-            panel.Children.Add(txtErrorNombre);
-            panel.Children.Add(txtPrecio);
-            panel.Children.Add(txtErrorPrecio);
-            panel.Children.Add(datePickerPago);
-            panel.Children.Add(txtErrorFecha);
-            panel.Children.Add(regPagoButton);
+            panel.Children.Add(panelCaptura);
+            panel.Children.Add(panelVisitaPendiente);
             panel.Children.Add(borderEstadoFormulario);
             panel.Children.Add(visitasDataGrid);
 
@@ -1396,7 +1433,7 @@ namespace Gym_System.Tests
 
         private static string Num(long valor) { return valor.ToString(CultureInfo.InvariantCulture); }
 
-        private static long Escalar(string cs, string sql)
+        internal static long Escalar(string cs, string sql)
         {
             using (SqlConnection conn = new SqlConnection(cs))
             using (SqlCommand cmd = new SqlCommand(sql, conn))
@@ -1406,7 +1443,7 @@ namespace Gym_System.Tests
             }
         }
 
-        private static void NoQuery(string cs, string sql)
+        internal static void NoQuery(string cs, string sql)
         {
             using (SqlConnection conn = new SqlConnection(cs))
             using (SqlCommand cmd = new SqlCommand(sql, conn))
@@ -1415,6 +1452,579 @@ namespace Gym_System.Tests
                 cmd.ExecuteNonQuery();
             }
         }
+    }
+}
+'@
+
+    # Cobro con referencia (#16, migración 018): Core, pantalla y procedimientos contra SQL real.
+    $intentosHarnessCode = @'
+using System;
+using System.Collections.Generic;
+using System.Data;
+using System.Data.SqlClient;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Threading;
+using Gym_System.Core;
+using Sistema_Gimnasio;
+
+namespace Gym_System.Tests
+{
+    /// <summary>Cobro de visitas con referencia (#16, migración 018) contra SQL real, con el rol de la aplicación.</summary>
+    public static class VisitasIntentosSqlTest
+    {
+        // La versión anterior de la aplicación: este INSERT, con el rol de mínimos privilegios.
+        private const string InsertAnterior = "DECLARE @Insertado TABLE (id BIGINT NOT NULL); INSERT INTO dbo.Visitas (nombre, fecha, precio) OUTPUT INSERTED.id INTO @Insertado (id) " +
+            "VALUES (N'{0}', CONVERT(DATE, GETDATE()), 50); SELECT id FROM @Insertado;";
+
+        private static readonly Guid Puesto = Guid.NewGuid(), OtroPuesto = Guid.NewGuid();
+        private static string _admin, _runtime, _rol;
+        private static Operadores_conexion _operadores;
+        private static readonly Dictionary<string, OperadorResumen> _cuentas = new Dictionary<string, OperadorResumen>();
+
+        private static void Preparar(string adminCs, string runtimeCs, string usuarioRuntime)
+        {
+            _admin = adminCs; _runtime = runtimeCs; _rol = usuarioRuntime;
+            _operadores = new Operadores_conexion(adminCs);
+            foreach (string[] c in new[] { new[] { "visitas.a", "recepcion" }, new[] { "visitas.b", "recepcion" }, new[] { "visitas.admin", "admin" } })
+            {
+                Sql("IF NOT EXISTS (SELECT 1 FROM dbo.Operadores WHERE usuario = N'" + c[0] + "') INSERT INTO dbo.Operadores (usuario, nombreCompleto, rol, claveHash, claveSal) VALUES (N'" + c[0] + "', N'" + c[0] + "', N'" + c[1] + "', N'HASH', N'SAL');");
+                _cuentas[c[0]] = new OperadorResumen(Escalar("SELECT id FROM dbo.Operadores WHERE usuario = N'" + c[0] + "';"), c[0], c[0], c[1], true, false, DateTime.UtcNow);
+            }
+        }
+
+        /// <summary>Base en la 017: la aplicación nueva y la anterior cobran como siempre.</summary>
+        public static List<KeyValuePair<string, string>> Sin018(string adminCs, string runtimeCs, string usuarioRuntime)
+        {
+            return Correr(adminCs, runtimeCs, usuarioRuntime, resultados =>
+            {
+                Probar(resultados, "sin la 018, la aplicación nueva cobra como antes, sin pedir medio", () => EnSesion("visitas.a", () =>
+                {
+                    VisitasView vista = Abrir();
+                    Exigir(vista.panelMedioPago.Visibility == Visibility.Collapsed && vista.colMedioPago.Visibility == Visibility.Collapsed, "pide o muestra el medio.");
+                    Capturar(vista, "Sin 018 nueva", "50", null);
+                    Pulsar(vista.regPagoButton);
+                    Exigir(Filas("Sin 018 nueva") == 1 && vista.txtEstadoFormulario.Text.StartsWith("Visita registrada correctamente", StringComparison.Ordinal), vista.txtEstadoFormulario.Text);
+                }));
+                Probar(resultados, "sin la 018, la aplicación anterior cobra", () =>
+                {
+                    ComoRol(string.Format(InsertAnterior, "Sin 018 anterior"));
+                    Exigir(Filas("Sin 018 anterior") == 1, "no guardó la visita.");
+                });
+            });
+        }
+
+        public static List<KeyValuePair<string, string>> Con018(string adminCs, string runtimeCs, string usuarioRuntime)
+        {
+            return Correr(adminCs, runtimeCs, usuarioRuntime, resultados =>
+            {
+                Sql("DELETE FROM dbo.Visitas; DELETE FROM dbo.VisitasReferencias;");
+                Probar(resultados, "con la 018, la aplicación anterior cobra y su visita se muestra sin medio registrado", () => EnSesion("visitas.a", () =>
+                {
+                    ComoRol(string.Format(InsertAnterior, "Con 018 anterior"));
+                    Exigir(Escalar("SELECT COUNT(*) FROM dbo.Visitas WHERE nombre = N'Con 018 anterior' AND MedioPago IS NULL AND OperadorId IS NULL AND ReferenciaOperacion IS NULL " +
+                        "AND DiaRegistro = dbo.fn_DiaGimnasio() AND RegistradoUtc > DATEADD(MINUTE, -5, SYSUTCDATETIME());") == 1, "faltan la hora o el día de registro, o tiene otros datos.");
+                    DataRow fila = Core().ObtenerVisitasDelMesActual().Select("nombre = 'Con 018 anterior'").Single();
+                    Exigir((string)fila["medioPago"] == "Sin medio registrado" && (string)fila["operador"] == "", "la lista muestra " + fila["medioPago"]);
+                }));
+
+                Probar(resultados, "la pantalla exige el medio, sin preselección, y guarda medio, operador y referencia", () => EnSesion("visitas.a", () =>
+                {
+                    VisitasView vista = Abrir();
+                    Exigir(vista.panelMedioPago.Visibility == Visibility.Visible && vista.cmbMedioPago.SelectedIndex == -1, "no pide el medio o lo preselecciona.");
+                    Capturar(vista, "Visita completa", "80", null);
+                    Pulsar(vista.regPagoButton);
+                    Exigir(vista.txtErrorMedioPago.Visibility == Visibility.Visible && Emitidas("Visita completa") == 0, "sin medio, anunció la visita o no avisó.");
+                    vista.cmbMedioPago.SelectedItem = "Tarjeta";
+                    Exigir(vista.txtErrorMedioPago.Visibility == Visibility.Collapsed, "elegir el medio no quitó el aviso.");
+                    Pulsar(vista.regPagoButton);
+                    Exigir(Escalar("SELECT COUNT(*) FROM dbo.Visitas v JOIN dbo.VisitasReferencias r ON r.ReferenciaOperacion = v.ReferenciaOperacion WHERE v.nombre = N'Visita completa' AND v.precio = 80 " +
+                        "AND v.MedioPago = N'Tarjeta' AND v.OperadorUsuario = N'visitas.a' AND v.OperadorId = " + _cuentas["visitas.a"].Id + " AND v.DiaRegistro = dbo.fn_DiaGimnasio() AND r.InstalacionId = '" + Puesto + "';") == 1 &&
+                        Auditadas("COBRO_VISITA", "Visita completa", "visitas.a") == 1, "faltan datos o auditoría: " + vista.txtEstadoFormulario.Text);
+                    Exigir(vista.txtNombre.Text == "" && vista.cmbMedioPago.SelectedIndex == -1 && vista.panelVisitaPendiente.Visibility == Visibility.Collapsed && vista.colMedioPago.Visibility == Visibility.Visible &&
+                        vista.txtEstadoFormulario.Text.StartsWith("Visita registrada correctamente", StringComparison.Ordinal), "no confirmó o no limpió: " + vista.txtEstadoFormulario.Text);
+                }));
+
+                Probar(resultados, "respuesta perdida tras el COMMIT: resultado incierto, sin otra captura, y reintentar no cobra dos veces", () => EnSesion("visitas.a", () =>
+                {
+                    VisitasView vista = Abrir();
+                    Capturar(vista, "Respuesta perdida", "80", "Efectivo");
+                    ConFallo("usp_Visita_Registrar", true, () => Pulsar(vista.regPagoButton));
+                    Exigir(EstaPendiente(vista) && !vista.panelCaptura.IsEnabled && Filas("Respuesta perdida") == 1, "no quedó en resultado incierto: " + vista.txtEstadoFormulario.Text);
+                    Pulsar(vista.btnReintentarVisita);
+                    Exigir(!EstaPendiente(vista) && vista.panelCaptura.IsEnabled && vista.txtNombre.Text == "" && vista.txtEstadoFormulario.Text.StartsWith("Esta visita ya estaba registrada", StringComparison.Ordinal) &&
+                        Filas("Respuesta perdida") == 1 && Auditadas("COBRO_VISITA", "Respuesta perdida", "visitas.a") == 1, vista.txtEstadoFormulario.Text);
+                }));
+
+                Probar(resultados, "respuesta perdida tras el COMMIT y reinicio: al abrir dice cuál quedó registrada, y repetirla pregunta antes", () => EnSesion("visitas.a", () =>
+                {
+                    VisitasView vista = Abrir();
+                    Capturar(vista, "Reinicio registrada", "80", "Efectivo");
+                    ConFallo("usp_Visita_Registrar", true, () => Pulsar(vista.regPagoButton));
+                    vista = Abrir();
+                    string aviso = vista.txtEstadoFormulario.Text;
+                    Exigir(!EstaPendiente(vista) && aviso.Contains("Reinicio registrada") && aviso.Contains("$80.00") && aviso.Contains("visitas.a") && aviso.Contains(":"), "no avisó: " + aviso);
+                    string pregunta = null;
+                    vista.ConfirmarVisitaIgual = t => { pregunta = t; return false; };
+                    Capturar(vista, "Reinicio registrada", "80", "Tarjeta");
+                    Pulsar(vista.regPagoButton);
+                    Exigir(pregunta != null && pregunta.Contains("Efectivo") && Emitidas("Reinicio registrada") == 1 && vista.txtNombre.Text == "Reinicio registrada", "no preguntó, o anunció otra al responder «No».");
+                    vista.ConfirmarVisitaIgual = t => true;
+                    Pulsar(vista.regPagoButton);
+                    Exigir(Filas("Reinicio registrada") == 2, "al responder «Sí» no la cobró: " + vista.txtEstadoFormulario.Text);
+                }));
+
+                Probar(resultados, "cierre antes de registrar: al abrir queda por resolver, otro operador la completa y conserva el operador original", () =>
+                {
+                    EnSesion("visitas.a", () =>
+                    {
+                        VisitasView vista = Abrir();
+                        Capturar(vista, "Otro operador", "80", "Efectivo");
+                        ConFallo("usp_Visita_Registrar", false, () => Pulsar(vista.regPagoButton));
+                        Exigir(EstaPendiente(vista) && Filas("Otro operador") == 0, "no quedó pendiente.");
+                    });
+                    EnSesion("visitas.b", () =>
+                    {
+                        VisitasView vista = Abrir();
+                        Exigir(EstaPendiente(vista) && vista.txtPendienteDetalle.Text.Contains("Otro operador") && vista.txtPendienteDetalle.Text.Contains("visitas.a"), "no la mostró al abrir.");
+                        Pulsar(vista.btnVerificarVisita);
+                        Exigir(EstaPendiente(vista) && vista.txtPendienteDetalle.Text.Contains("aún no la tiene"), "verificar no dijo que no está registrada.");
+                        Pulsar(vista.btnReintentarVisita);
+                        Exigir(!EstaPendiente(vista) && Escalar("SELECT COUNT(*) FROM dbo.Visitas WHERE nombre = N'Otro operador' AND OperadorUsuario = N'visitas.a' AND OperadorId = " + _cuentas["visitas.a"].Id + ";") == 1 &&
+                            Auditadas("COBRO_VISITA", "Otro operador", "visitas.b") == 1, "no conservó el operador o no auditó a quien la completó.");
+                    });
+                });
+
+                Probar(resultados, "anular un intento sin registrar libera la captura; si ya estaba registrado, no lo anula", () => EnSesion("visitas.a", () =>
+                {
+                    VisitasView vista = Abrir();
+                    Capturar(vista, "Anulada", "80", "Efectivo");
+                    ConFallo("usp_Visita_Registrar", false, () => Pulsar(vista.regPagoButton));
+                    Pulsar(vista.btnAnularVisita);
+                    Exigir(!EstaPendiente(vista) && Filas("Anulada") == 0 && vista.txtNombre.Text == "Anulada" && Escalar("SELECT COUNT(*) FROM dbo.VisitasReferencias WHERE Nombre = N'Anulada' AND AnuladaUtc IS NOT NULL AND AnuladaPorId = " + _cuentas["visitas.a"].Id + ";") == 1 &&
+                        Escalar("SELECT COUNT(*) FROM dbo.AuditoriaOperaciones WHERE operacion = N'VISITA_ANULAR_REFERENCIA' AND operadorUsuario = N'visitas.a';") >= 1, "no quedó anulada, no se auditó o perdió la captura.");
+                    Capturar(vista, "No anulable", "80", "Efectivo");
+                    ConFallo("usp_Visita_Registrar", true, () => Pulsar(vista.regPagoButton));
+                    Pulsar(vista.btnAnularVisita);
+                    Exigir(!EstaPendiente(vista) && Filas("No anulable") == 1 && Escalar("SELECT COUNT(*) FROM dbo.VisitasReferencias WHERE Nombre = N'No anulable' AND AnuladaUtc IS NULL;") == 1 &&
+                        vista.txtEstadoFormulario.Text.StartsWith("Esta visita ya estaba registrada", StringComparison.Ordinal), vista.txtEstadoFormulario.Text);
+                }));
+
+                Probar(resultados, "dos ventanas de la misma instalación: la segunda no cobra, muestra el intento de la primera y conserva su captura", () => EnSesion("visitas.a", () =>
+                {
+                    VisitasView primera = Abrir(), segunda = Abrir();
+                    Capturar(primera, "Ventana uno", "80", "Efectivo");
+                    ConFallo("usp_Visita_Registrar", false, () => Pulsar(primera.regPagoButton));
+                    Capturar(segunda, "Ventana dos", "50", "Tarjeta");
+                    Pulsar(segunda.regPagoButton);
+                    Exigir(EstaPendiente(segunda) && segunda.txtPendienteDetalle.Text.Contains("Ventana uno") && segunda.txtPendienteDetalle.Text.Contains("capturando no se cobró") && Emitidas("Ventana dos") == 0, "la segunda cobró o no mostró el intento.");
+                    Pulsar(segunda.btnReintentarVisita);
+                    Exigir(Filas("Ventana uno") == 1 && segunda.txtNombre.Text == "Ventana dos", "no la registró o perdió la segunda captura.");
+                    Pulsar(primera.btnVerificarVisita);
+                    Exigir(!EstaPendiente(primera) && Filas("Ventana uno") == 1, "la primera no vio que ya estaba registrada.");
+                    Pulsar(segunda.regPagoButton);
+                    Exigir(Filas("Ventana dos") == 1, "resuelto el primero, no cobró la segunda: " + segunda.txtEstadoFormulario.Text);
+                }));
+
+                Probar(resultados, "si se pierde la respuesta al anunciarla, el siguiente intento muestra el anterior en vez de cobrar otra", () => EnSesion("visitas.a", () =>
+                {
+                    VisitasView vista = Abrir();
+                    Capturar(vista, "Emision perdida", "80", "Efectivo");
+                    ConFallo("usp_Visita_EmitirReferencia", true, () => Pulsar(vista.regPagoButton));
+                    Exigir(!EstaPendiente(vista) && vista.txtEstadoFormulario.Text.StartsWith("No se cobró nada", StringComparison.Ordinal), vista.txtEstadoFormulario.Text);
+                    Pulsar(vista.regPagoButton);
+                    Exigir(EstaPendiente(vista) && Emitidas("Emision perdida") == 1, "anunció otra.");
+                    Pulsar(vista.btnReintentarVisita);
+                    Exigir(Filas("Emision perdida") == 1 && vista.txtNombre.Text == "", "no la registró o dejó la captura lista para repetirla.");
+                }));
+
+                Probar(resultados, "fecha: recepción no usa otra distinta a la del gimnasio y administración sí; reintentar tras medianoche conserva la autorizada", () =>
+                {
+                    try
+                    {
+                        FijarZona("Dateline Standard Time");
+                        DateTime ayer = Dia();
+                        string referencia = CobroReferencia.GenerarNueva();
+                        EnSesion("visitas.a", () =>
+                        {
+                            foreach (DateTime fecha in new[] { ayer.AddDays(-1), ayer.AddDays(1) })
+                            {
+                                FechaCobroNoPermitidaException rechazo = Error(() => Core().EmitirReferencia(Visita("Otra fecha", fecha), "Efectivo", 0)) as FechaCobroNoPermitidaException;
+                                Exigir(rechazo != null && rechazo.FechaDelDia == ayer && rechazo.FechaSolicitada == fecha, "recepción anunció una visita con otra fecha.");
+                            }
+
+                            Exigir(Emitidas("Otra fecha") == 0, "el rechazo dejó un intento.");
+                            Core().EmitirReferencia(Visita("Medianoche", ayer), "Efectivo", 0, null, referencia);
+                            FijarZona("Line Islands Standard Time");
+                            Exigir(Dia() > ayer, "no cambió el día.");
+                            Core().EmitirReferencia(Visita("Medianoche", ayer), "Efectivo", 0, null, referencia);
+                            bool ya;
+                            Core().RegistrarVisita(referencia, null, out ya);
+                            Exigir(!ya && Escalar("SELECT COUNT(*) FROM dbo.Visitas WHERE nombre = N'Medianoche' AND fecha = '" + ayer.ToString("yyyyMMdd") + "' AND DiaRegistro = dbo.fn_DiaGimnasio();") == 1, "no conservó la fecha autorizada.");
+                            VisitasView vista = Abrir();
+                            vista.datePickerPago.SelectedDate = ayer;
+                            Capturar(vista, "Vista de ayer", "80", "Efectivo");
+                            Pulsar(vista.regPagoButton);
+                            Exigir(vista.datePickerPago.SelectedDate == Dia() && Emitidas("Vista de ayer") == 0 && vista.txtNombre.Text == "Vista de ayer", "la pantalla no pidió confirmar con la fecha nueva.");
+                        });
+                        EnSesion("visitas.admin", () =>
+                        {
+                            bool ya;
+                            Core().RegistrarVisita(Core().EmitirReferencia(Visita("Otra fecha", ayer.AddDays(-5)), "Efectivo", 0).ReferenciaOperacion, null, out ya);
+                            Exigir(Filas("Otra fecha") == 1, "administración no pudo cobrar con otra fecha.");
+                        });
+                    }
+                    finally
+                    {
+                        FijarZona(null);
+                    }
+                });
+
+                Probar(resultados, "contenido distinto, referencia sin emitir y otra igual después de la vista: se rechazan sin guardar nada", () => EnSesion("visitas.a", () =>
+                {
+                    string referencia = CobroReferencia.GenerarNueva();
+                    bool ya;
+                    Exigir(Numero(Error(() => Core().RegistrarVisita(referencia, null, out ya)), 50172) && Numero(Error(() => Core().AnularReferencia(referencia)), 50172), "admitió una referencia sin emitir.");
+                    Core().EmitirReferencia(Visita("Contenido", Dia()), "Efectivo", 0, null, referencia);
+                    Exigir(Numero(Error(() => Core().EmitirReferencia(Visita("Contenido", Dia()), "Tarjeta", 0, null, referencia)), 50171), "admitió otro medio con la misma referencia.");
+                    Core().RegistrarVisita(referencia, null, out ya);
+                    Exigir(Numero(Error(() => Core().EmitirReferencia(Visita("Contenido", Dia()), "Efectivo", 0)), VisitasException.OtraIgual) && Emitidas("Contenido") == 1, "anunció una igual que el operador no vio.");
+                    long vista = Core().ListarVisitasIguales(Visita("Contenido", Dia())).First().Id;
+                    Core().AnularReferencia(Core().EmitirReferencia(Visita("Contenido", Dia()), "Efectivo", vista).ReferenciaOperacion);
+                    Exigir(Filas("Contenido") == 1, "hay más de una visita.");
+                }));
+
+                Probar(resultados, "plazos del servidor: otra instalación espera 5 minutos; a las 12 horas ya no se registra, pero la registrada se sigue reconociendo", () => EnSesion("visitas.a", () =>
+                {
+                    bool ya;
+                    string registrada = Core().EmitirReferencia(Visita("Plazo registrada", Dia()), "Efectivo", 0).ReferenciaOperacion;
+                    Exigir(Numero(Error(() => Core(OtroPuesto).RegistrarVisita(registrada, null, out ya)), 50177) && Numero(Error(() => Core(OtroPuesto).AnularReferencia(registrada)), 50177), "otra instalación la resolvió en sus primeros 5 minutos.");
+                    Envejecer(registrada, 6);
+                    Core(OtroPuesto).RegistrarVisita(registrada, null, out ya);
+                    Exigir(!ya && Filas("Plazo registrada") == 1, "pasados 5 minutos, otra instalación no pudo registrarla.");
+                    Envejecer(registrada, 13 * 60);
+                    Core().RegistrarVisita(registrada, null, out ya);
+                    Exigir(ya && Filas("Plazo registrada") == 1, "pasadas 12 horas no reconoció la registrada.");
+
+                    Guid sola = Guid.NewGuid();
+                    string vencida = Core(sola).EmitirReferencia(Visita("Plazo vencida", Dia()), "Efectivo", 0).ReferenciaOperacion;
+                    Envejecer(vencida, 12 * 60 + 1);
+                    Exigir(Numero(Error(() => Core(sola).RegistrarVisita(vencida, null, out ya)), VisitasException.YaNoRegistrable) && Filas("Plazo vencida") == 0, "registró un intento de más de 12 horas.");
+                    VisitasView vista = Abrir(sola);
+                    Exigir(!EstaPendiente(vista) && vista.panelCaptura.IsEnabled && vista.txtEstadoFormulario.Text.Contains("Plazo vencida") && vista.txtEstadoFormulario.Text.Contains("captúrala de nuevo"), "no avisó: " + vista.txtEstadoFormulario.Text);
+                    Capturar(vista, "Plazo vencida", "50", "Efectivo");
+                    Pulsar(vista.regPagoButton);
+                    Exigir(Filas("Plazo vencida") == 1, "no permitió capturarla de nuevo: " + vista.txtEstadoFormulario.Text);
+                }));
+
+                // Las carreras van con dos operadores y por SQL directo: con el mismo, la fila de su cuenta ya las pondría en fila.
+                byte[] a = Token("visitas.a"), b = Token("visitas.b");
+                const string bloquearAuditoria = "SELECT COUNT(*) FROM dbo.AuditoriaOperaciones WITH (TABLOCKX, HOLDLOCK);";
+
+                Probar(resultados, "doble envío a la vez: una sola visita, un solo evento, y el segundo la reconoce", () =>
+                {
+                    string r = EmitirSql(a, "Carrera doble", Puesto);
+                    string[] s = ALaVez(bloquearAuditoria, () => EjecutarSql("usp_Visita_Registrar", a, r, Puesto), () => EjecutarSql("usp_Visita_Registrar", b, r, Puesto));
+                    Exigir(s[0] == "REGISTRADA" && s[1] == "YA_REGISTRADA" && Filas("Carrera doble") == 1 && Auditadas("COBRO_VISITA", "Carrera doble", null) == 1, string.Join(" / ", s));
+                });
+
+                Probar(resultados, "anular mientras se registra: espera y no anula", () =>
+                {
+                    string r = EmitirSql(a, "Carrera anular", Puesto);
+                    string[] s = ALaVez(bloquearAuditoria, () => EjecutarSql("usp_Visita_Registrar", a, r, Puesto), () => EjecutarSql("usp_Visita_AnularReferencia", b, r, Puesto));
+                    Exigir(s[0] == "REGISTRADA" && s[1] == "YA_REGISTRADA" && Escalar("SELECT COUNT(*) FROM dbo.VisitasReferencias WHERE ReferenciaOperacion = N'" + r + "' AND AnuladaUtc IS NULL;") == 1, string.Join(" / ", s));
+                });
+
+                Probar(resultados, "registrar mientras se anula: espera y no cobra", () =>
+                {
+                    string r = EmitirSql(a, "Carrera registrar", Puesto);
+                    string[] s = ALaVez(bloquearAuditoria, () => EjecutarSql("usp_Visita_AnularReferencia", a, r, Puesto), () => EjecutarSql("usp_Visita_Registrar", b, r, Puesto));
+                    Exigir(s[0] == "ANULADA" && s[1] == "50173" && Filas("Carrera registrar") == 0, string.Join(" / ", s));
+                });
+
+                Probar(resultados, "verificar mientras se registra: espera a su resultado", () =>
+                {
+                    string r = EmitirSql(a, "Carrera verificar", Puesto);
+                    string[] s = null;
+                    EnSesion("visitas.b", () => s = ALaVez(bloquearAuditoria, () => EjecutarSql("usp_Visita_Registrar", a, r, Puesto), () => Core().VerificarIntento(r).Estado.ToString()));
+                    Exigir(s[1] == "Registrada", string.Join(" / ", s));
+                });
+
+                Probar(resultados, "dos ventanas que anuncian a la vez: solo una sigue", () =>
+                {
+                    string[] s = ALaVez("SELECT COUNT(*) FROM dbo.VisitasReferencias WITH (TABLOCKX, HOLDLOCK);",
+                        () => { EmitirSql(a, "Carrera ventana uno", Puesto); return "OK"; }, () => { EmitirSql(b, "Carrera ventana dos", Puesto); return "OK"; });
+                    Exigir(s[0] == "OK" && s[1] == "50174" && Emitidas("Carrera ventana uno") == 1 && Emitidas("Carrera ventana dos") == 0, string.Join(" / ", s));
+                    Sql("UPDATE dbo.VisitasReferencias SET AnuladaUtc = SYSUTCDATETIME() WHERE Nombre = N'Carrera ventana uno';");
+                });
+
+                Probar(resultados, "otro puesto anuncia una igual mientras se registra la primera: espera, la ve y se rechaza", () =>
+                {
+                    string r = EmitirSql(a, "Carrera igual", Puesto);
+                    string[] s = ALaVez(bloquearAuditoria, () => EjecutarSql("usp_Visita_Registrar", a, r, Puesto), () => { EmitirSql(b, "Carrera igual", OtroPuesto); return "OK"; });
+                    Exigir(s[0] == "REGISTRADA" && s[1] == "50175" && Emitidas("Carrera igual") == 1, string.Join(" / ", s));
+                });
+
+                Probar(resultados, "el rol no escribe los intentos directamente, y sin sesión o sin ser quien confirmó no se cobra", () =>
+                {
+                    string r = EmitirSql(a, "Permisos", Puesto);
+                    foreach (string sql in new[] { "INSERT INTO dbo.VisitasReferencias (Nombre) VALUES (N'x');", "UPDATE dbo.VisitasReferencias SET Precio = 1;", "DELETE FROM dbo.VisitasReferencias;", "UPDATE dbo.Visitas SET MedioPago = N'x';" })
+                        Exigir(Numero(Error(() => ComoRol(sql)), 229), "el rol pudo: " + sql);
+                    Exigir(EjecutarSql("usp_Visita_Registrar", null, r, Puesto) == "50097" && EjecutarSql("usp_Visita_Registrar", new byte[32], r, Puesto) == "50097", "registró sin sesión.");
+                    bool ya;
+                    EnSesion("visitas.a", () => Exigir(Error(() => Core().RegistrarVisita(r, SesionOperador.Generacion - 1, out ya)) is AutorizacionException, "la misma cuenta, en otra sesión, terminó un cobro que no confirmó."));
+                    EnSesion("visitas.a", () =>
+                    {
+                        _operadores.CerrarSesionServidor(SesionOperador.Actual.TokenSesionServidor);
+                        AutorizacionException ex = Error(() => Core().RegistrarVisita(r, null, out ya)) as AutorizacionException;
+                        Exigir(ex != null && ex.Message == SesionOperador.MotivoFinServidor && SesionOperador.Actual == null, "no cerró la sesión revocada.");
+                    });
+                    Exigir(Filas("Permisos") == 0, "se registró la visita.");
+                    Exigir(EjecutarSql("usp_Visita_AnularReferencia", a, r, Puesto) == "ANULADA", "no se pudo anular al final.");
+                });
+            });
+        }
+
+        // ---------- Apoyo ----------
+
+        private static List<KeyValuePair<string, string>> Correr(string adminCs, string runtimeCs, string usuarioRuntime, Action<List<KeyValuePair<string, string>>> pruebas)
+        {
+            List<KeyValuePair<string, string>> resultados = new List<KeyValuePair<string, string>>();
+            Preparar(adminCs, runtimeCs, usuarioRuntime);
+            Func<byte[], bool> renovadorPrev = SesionOperador.RenovadorSesionServidor;
+            SesionOperador.RenovadorSesionServidor = t => _operadores.RenovarSesionServidor(t);
+            Autorizacion.ConfigurarValidadorOperador(id => _cuentas.Values.Single(c => c.Id == id));
+            Auditoria.ConfigurarRepositorio(new Auditoria_conexion(adminCs));
+            Thread hilo = new Thread(() =>
+            {
+                try { pruebas(resultados); }
+                catch (Exception ex) { resultados.Add(new KeyValuePair<string, string>("la prueba terminó", ex.ToString())); }
+                finally { Dispatcher.CurrentDispatcher.InvokeShutdown(); }
+            });
+            hilo.SetApartmentState(ApartmentState.STA);
+            try
+            {
+                hilo.Start();
+                hilo.Join();
+            }
+            finally
+            {
+                SesionOperador.RenovadorSesionServidor = renovadorPrev;
+                Autorizacion.RestablecerValidadorPorDefecto();
+                Auditoria.RestablecerRepositorioPorDefecto();
+            }
+
+            return resultados;
+        }
+
+        private static void Probar(List<KeyValuePair<string, string>> resultados, string nombre, Action prueba)
+        {
+            string fallo = null;
+            try { prueba(); }
+            catch (Exception ex) { fallo = ex.GetBaseException().GetType().Name + ": " + ex.GetBaseException().Message; }
+            resultados.Add(new KeyValuePair<string, string>(nombre, fallo));
+            // Un fallo no debe dejar un intento que rechace los de las pruebas siguientes.
+            Sql("IF OBJECT_ID(N'dbo.VisitasReferencias') IS NOT NULL EXEC(N'UPDATE r SET AnuladaUtc = SYSUTCDATETIME() FROM dbo.VisitasReferencias r WHERE AnuladaUtc IS NULL AND NOT EXISTS (SELECT 1 FROM dbo.Visitas v WHERE v.ReferenciaOperacion = r.ReferenciaOperacion)');");
+        }
+
+        private static void Exigir(bool condicion, string motivo) { if (!condicion) throw new Exception(motivo); }
+
+        private static byte[] Token(string usuario) { return _operadores.AbrirSesionServidor(usuario, "HASH"); }
+
+        private static void EnSesion(string usuario, Action accion)
+        {
+            OperadorResumen c = _cuentas[usuario];
+            using (SesionOperador.UsarContextoTemporal(new OperadorAutenticado(c.Id, c.Usuario, c.NombreCompleto, c.Rol, DateTime.UtcNow, false, Token(usuario)))) accion();
+        }
+
+        private static Visitas_conexion Core(Guid? puesto = null)
+        {
+            return new Visitas_conexion(_runtime, conn =>
+            {
+                using (SqlCommand cmd = new SqlCommand("EXECUTE AS USER = N'" + _rol + "';", conn)) cmd.ExecuteNonQuery();
+            }) { Instalacion = puesto ?? Puesto };
+        }
+
+        // Cada vista nueva equivale a reiniciar la aplicación: no comparte nada en memoria con las anteriores.
+        private static VisitasView Abrir(Guid? puesto = null)
+        {
+            Visitas_conexion core = Core(puesto);
+            VisitasView vista = new VisitasView(core, core.ObtenerVisitasDelMesActual);
+            vista.ConfirmarVisitaIgual = t => { throw new Exception("preguntó por una visita igual: " + t); };
+            return vista;
+        }
+
+        private static void Capturar(VisitasView vista, string nombre, string precio, string medio)
+        {
+            vista.txtNombre.Text = nombre;
+            vista.txtPrecio.Text = precio;
+            vista.cmbMedioPago.SelectedItem = medio;
+        }
+
+        private static void Pulsar(Button boton) { boton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent)); }
+
+        private static bool EstaPendiente(VisitasView vista) { return vista.panelVisitaPendiente.Visibility == Visibility.Visible; }
+
+        private static Visitas_agregar Visita(string nombre, DateTime fecha) { return new Visitas_agregar { Nombre = nombre, Precio = 50m, Fecha = fecha }; }
+
+        // El procedimiento confirma (o ni siquiera se ejecuta) y la aplicación recibe un error, como si se cortara la conexión.
+        private static void ConFallo(string procedimiento, bool trasConfirmar, Action accion)
+        {
+            bool emitir = procedimiento == "usp_Visita_EmitirReferencia";
+            string declarar = emitir ? "@Nombre NVARCHAR(100), @Precio DECIMAL(10,2), @Fecha DATETIME, @MedioPago NVARCHAR(40), @UltimaIgualVista BIGINT" : "@VisitaId BIGINT = NULL OUTPUT, @Estado NVARCHAR(30) = NULL OUTPUT";
+            string pasar = emitir ? "@Nombre = @Nombre, @Precio = @Precio, @Fecha = @Fecha, @MedioPago = @MedioPago, @UltimaIgualVista = @UltimaIgualVista" : "@VisitaId = @VisitaId OUTPUT, @Estado = @Estado OUTPUT";
+            Sql("EXEC sp_rename N'dbo." + procedimiento + "', N'" + procedimiento + "_real';");
+            try
+            {
+                Sql("CREATE PROCEDURE dbo." + procedimiento + " @TokenSesion VARBINARY(32), @ReferenciaOperacion NVARCHAR(64), @InstalacionId UNIQUEIDENTIFIER, " + declarar + " AS BEGIN " +
+                    (trasConfirmar ? "EXEC dbo." + procedimiento + "_real @TokenSesion = @TokenSesion, @ReferenciaOperacion = @ReferenciaOperacion, @InstalacionId = @InstalacionId, " + pasar + "; " : string.Empty) +
+                    "THROW 59999, N'Se perdió la respuesta (prueba)', 1; END;");
+                Sql("GRANT EXECUTE ON dbo." + procedimiento + " TO rl_GymAppRuntime;");
+                accion();
+            }
+            finally
+            {
+                Sql("DROP PROCEDURE IF EXISTS dbo." + procedimiento + "; EXEC sp_rename N'dbo." + procedimiento + "_real', N'" + procedimiento + "';");
+            }
+        }
+
+        private static string EmitirSql(byte[] token, string nombre, Guid puesto)
+        {
+            string referencia = CobroReferencia.GenerarNueva();
+            using (SqlConnection conn = Rol())
+            using (SqlCommand cmd = new SqlCommand("dbo.usp_Visita_EmitirReferencia", conn) { CommandType = CommandType.StoredProcedure })
+            {
+                cmd.Parameters.Add("@TokenSesion", SqlDbType.VarBinary, 32).Value = token;
+                cmd.Parameters.AddWithValue("@ReferenciaOperacion", referencia);
+                cmd.Parameters.AddWithValue("@Nombre", nombre);
+                cmd.Parameters.AddWithValue("@Precio", 50m);
+                cmd.Parameters.AddWithValue("@Fecha", Dia());
+                cmd.Parameters.AddWithValue("@MedioPago", "Efectivo");
+                cmd.Parameters.AddWithValue("@InstalacionId", puesto);
+                cmd.Parameters.AddWithValue("@UltimaIgualVista", 0L);
+                cmd.ExecuteNonQuery();
+            }
+
+            return referencia;
+        }
+
+        // Estado que devuelve el procedimiento o número del error.
+        private static string EjecutarSql(string procedimiento, byte[] token, string referencia, Guid puesto)
+        {
+            using (SqlConnection conn = Rol())
+            using (SqlCommand cmd = new SqlCommand("dbo." + procedimiento, conn) { CommandType = CommandType.StoredProcedure })
+            {
+                cmd.Parameters.Add("@TokenSesion", SqlDbType.VarBinary, 32).Value = (object)token ?? DBNull.Value;
+                cmd.Parameters.AddWithValue("@ReferenciaOperacion", referencia);
+                cmd.Parameters.AddWithValue("@InstalacionId", puesto);
+                SqlParameter estado = cmd.Parameters.Add("@Estado", SqlDbType.NVarChar, 30);
+                estado.Direction = ParameterDirection.Output;
+                try { cmd.ExecuteNonQuery(); }
+                catch (SqlException ex) { return ex.Number.ToString(); }
+                return estado.Value as string;
+            }
+        }
+
+        // Retiene un bloqueo, lanza la primera hasta que espera y luego la segunda hasta que también espera; después lo suelta.
+        private static string[] ALaVez(string bloqueo, Func<string> primera, Func<string> segunda)
+        {
+            Func<Func<string>, Task<string>> lanzar = f => Task.Run(() =>
+            {
+                try { return f(); }
+                catch (SqlException ex) { return ex.Number.ToString(); }
+            });
+            using (SqlConnection conn = new SqlConnection(_admin))
+            {
+                conn.Open();
+                using (SqlTransaction tx = conn.BeginTransaction())
+                {
+                    using (SqlCommand cmd = new SqlCommand(bloqueo, conn, tx)) cmd.ExecuteScalar();
+                    Task<string> una = lanzar(primera);
+                    EsperarBloqueadas(1, una);
+                    Task<string> otra = lanzar(segunda);
+                    EsperarBloqueadas(2, otra);
+                    tx.Rollback();
+                    if (!Task.WaitAll(new Task[] { una, otra }, 30000)) throw new Exception("no terminaron tras soltar el bloqueo.");
+                    return new[] { una.Result, otra.Result };
+                }
+            }
+        }
+
+        private static void EsperarBloqueadas(int cuantas, Task<string> tarea)
+        {
+            DateTime limite = DateTime.UtcNow.AddSeconds(8);
+            while (Escalar("SELECT COUNT(*) FROM sys.dm_exec_requests WHERE database_id = DB_ID() AND blocking_session_id <> 0;") < cuantas)
+            {
+                if (tarea.IsCompleted) throw new Exception("terminó sin esperar: " + tarea.Result);
+                if (DateTime.UtcNow > limite) throw new Exception("no se vio la espera número " + cuantas + ".");
+                Thread.Sleep(20);
+            }
+        }
+
+        private static Exception Error(Action accion)
+        {
+            try { accion(); return null; }
+            catch (Exception ex) { return ex; }
+        }
+
+        private static bool Numero(Exception ex, int numero)
+        {
+            VisitasException negocio = ex as VisitasException;
+            SqlException sql = ex as SqlException;
+            return negocio != null ? negocio.Numero == numero : sql != null && sql.Number == numero;
+        }
+
+        private static long Filas(string nombre) { return Escalar("SELECT COUNT(*) FROM dbo.Visitas WHERE nombre = N'" + nombre + "';"); }
+
+        private static long Emitidas(string nombre) { return Escalar("SELECT COUNT(*) FROM dbo.VisitasReferencias WHERE Nombre = N'" + nombre + "';"); }
+
+        private static long Auditadas(string operacion, string nombre, string usuario)
+        {
+            return Escalar("SELECT COUNT(*) FROM dbo.AuditoriaOperaciones a JOIN dbo.Visitas v ON v.id = a.entidadId WHERE a.operacion = N'" + operacion + "' AND v.nombre = N'" + nombre + "'" +
+                (usuario == null ? string.Empty : " AND a.operadorUsuario = N'" + usuario + "'") + ";");
+        }
+
+        private static void Envejecer(string referencia, int minutos)
+        {
+            Sql("UPDATE dbo.VisitasReferencias SET EmitidaUtc = DATEADD(MINUTE, -" + minutos + ", SYSUTCDATETIME()) WHERE ReferenciaOperacion = N'" + referencia + "';");
+        }
+
+        private static void FijarZona(string zona)
+        {
+            Sql("DELETE FROM dbo.ConfiguracionGimnasio WHERE Clave = N'ZonaHorariaGimnasio';" + (zona == null ? string.Empty : " INSERT INTO dbo.ConfiguracionGimnasio (Clave, Valor) VALUES (N'ZonaHorariaGimnasio', N'" + zona + "');"));
+        }
+
+        private static DateTime Dia()
+        {
+            using (SqlConnection conn = new SqlConnection(_admin))
+            using (SqlCommand cmd = new SqlCommand("SELECT dbo.fn_DiaGimnasio();", conn))
+            {
+                conn.Open();
+                return (DateTime)cmd.ExecuteScalar();
+            }
+        }
+
+        private static SqlConnection Rol()
+        {
+            SqlConnection conn = new SqlConnection(_runtime);
+            conn.Open();
+            using (SqlCommand cmd = new SqlCommand("EXECUTE AS USER = N'" + _rol + "';", conn)) cmd.ExecuteNonQuery();
+            return conn;
+        }
+
+        private static void ComoRol(string sql)
+        {
+            using (SqlConnection conn = Rol())
+            using (SqlCommand cmd = new SqlCommand(sql, conn)) cmd.ExecuteNonQuery();
+        }
+
+        private static long Escalar(string sql) { return VisitasSesionSqlTest.Escalar(_admin, sql); }
+
+        private static void Sql(string sql) { VisitasSesionSqlTest.NoQuery(_admin, sql); }
     }
 }
 '@
@@ -1430,13 +2040,12 @@ namespace Gym_System.Tests
 
         [System.IO.File]::WriteAllText($harnessPath, $harnessCode, (New-Object System.Text.UTF8Encoding($false)))
         [System.IO.File]::WriteAllText($sesionHarnessPath, $sesionHarnessCode, (New-Object System.Text.UTF8Encoding($false)))
-        $seguridadDir = Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core\Seguridad"
-        $segFiles = @()
-        if (Test-Path -LiteralPath $seguridadDir) {
-            $segFiles = Get-ChildItem -LiteralPath $seguridadDir -Filter "*.cs" -File | ForEach-Object { $_.FullName }
-        }
+        [System.IO.File]::WriteAllText($intentosHarnessPath, $intentosHarnessCode, (New-Object System.Text.UTF8Encoding($false)))
+        # La vista usa el catálogo de medios de pago y la identidad de la instalación de las ventas: se compila toda la capa Core.
+        $coreDir = Join-Path $RepoRoot "Gym_System.Core\Gym_System.Core"
+        $coreFiles = @($coreDir, (Join-Path $coreDir "Seguridad")) | ForEach-Object { Get-ChildItem -LiteralPath $_ -Filter "*.cs" -File } | ForEach-Object { $_.FullName }
         $filtroTablaPath = Join-Path $RepoRoot "Sistema_Gimnasio\FiltroTabla.cs"
-        $cscArgs = @("/nologo", "/target:library", "/out:$tempDll", "/r:System.Data.dll", "/r:System.Configuration.dll", "/r:System.Xml.dll", "/r:System.Core.dll") + $wpfRefArgs + @("$visitasAgregarPath", "$visitasConexionPath", "$visitasViewCsPath", "$filtroTablaPath", "$harnessPath", "$sesionHarnessPath") + $segFiles
+        $cscArgs = @("/nologo", "/target:library", "/out:$tempDll", "/r:System.Data.dll", "/r:System.Configuration.dll", "/r:System.Xml.dll", "/r:System.Core.dll") + $wpfRefArgs + @("$visitasViewCsPath", "$filtroTablaPath", "$harnessPath", "$sesionHarnessPath", "$intentosHarnessPath") + $coreFiles
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
         try {
@@ -1826,12 +2435,15 @@ EXEC sp_executesql @sql;
         Invoke-SqlBatches -ConnectionString $masterSesion.ConnectionString -SqlScript "CREATE DATABASE [$sesionDbName];"
         Invoke-SqlBatches -ConnectionString $masterSesion.ConnectionString -SqlScript ("CREATE LOGIN [$runtimeLogin] WITH PASS" + "WORD = N'$claveLogin', CHECK_POLICY = ON, CHECK_EXPIRATION = OFF;")
 
-        $schemaText = Get-Content -LiteralPath (Join-Path $RepoRoot "database\SistemaGimnasio.sql") -Raw -Encoding UTF8
+        # Base que llega hasta la 017 real: el esquema histórico v1 y las migraciones anteriores a la 018, en orden.
+        $schemaText = Get-Content -LiteralPath (Join-Path $RepoRoot "scripts\fixtures\SistemaGimnasio_v1_inicial.sql") -Raw -Encoding UTF8
         $schemaText = [regex]::Replace($schemaText, '(?im)^\s*USE\s+master\s*;.*$', '')
         $schemaText = [regex]::Replace($schemaText, '(?is)IF\s+DB_ID\s*\(\s*''SistemaGimnasio''\s*\)\s*IS\s*NULL\s*BEGIN\s*CREATE\s+DATABASE\s+SistemaGimnasio;\s*END', '')
         $schemaText = [regex]::Replace($schemaText, '(?im)^\s*USE\s+SistemaGimnasio\s*;', "USE [$sesionDbName];")
         Invoke-SqlBatches -ConnectionString $adminSesion.ConnectionString -SqlScript $schemaText
-        Invoke-SqlBatches -ConnectionString $adminSesion.ConnectionString -SqlScript (Get-Content -LiteralPath (Join-Path $RepoRoot "database\migrations\008_sesiones_autorizacion_transaccional.sql") -Raw -Encoding UTF8)
+        foreach ($mig in @(Get-ChildItem -LiteralPath (Join-Path $RepoRoot "database\migrations") -Filter "*.sql" -File | Where-Object { $_.Name -lt "018" } | Sort-Object Name)) {
+            Invoke-SqlBatches -ConnectionString $adminSesion.ConnectionString -SqlScript (Get-Content -LiteralPath $mig.FullName -Raw -Encoding UTF8)
+        }
         $leastPrivText = Get-Content -LiteralPath (Join-Path $RepoRoot "scripts\Configure-SqlLeastPrivilege.sql") -Raw -Encoding UTF8
         Invoke-SqlBatches -ConnectionString $adminSesion.ConnectionString -SqlScript $leastPrivText.Replace('$(AppSqlUser)', $runtimeLogin)
 
@@ -1839,6 +2451,33 @@ EXEC sp_executesql @sql;
             $adminSesion.ConnectionString, $runtimeSesion.ConnectionString, $runtimeLogin))
         foreach ($r in $resultadosSesion) {
             Assert-Check "SQL visitas (#47) - $($r.Key)" ($null -eq $r.Value) $(if ($null -eq $r.Value) { "OK" } else { $r.Value })
+        }
+
+        # Cobro con medio, operador y referencia (#16): la misma base, antes y después de la 018.
+        $tipoIntentos = $compiledAssembly.GetType("Gym_System.Tests.VisitasIntentosSqlTest")
+        $argsIntentos = @($adminSesion.ConnectionString, $runtimeSesion.ConnectionString, $runtimeLogin)
+        foreach ($r in $tipoIntentos.GetMethod("Sin018").Invoke($null, $argsIntentos)) {
+            Assert-Check "SQL visitas (#16) - $($r.Key)" ($null -eq $r.Value) $(if ($null -eq $r.Value) { "OK" } else { $r.Value })
+        }
+
+        function Get-EscalarVisitas([string]$Sql) {
+            $conn = New-Object System.Data.SqlClient.SqlConnection($adminSesion.ConnectionString)
+            $conn.Open()
+            try { $cmd = $conn.CreateCommand(); $cmd.CommandText = $Sql; return [string]$cmd.ExecuteScalar() } finally { $conn.Dispose() }
+        }
+        $datosVisitas = "SELECT CONCAT(COUNT(*), '|', SUM(precio), '|', CHECKSUM_AGG(CHECKSUM(id, nombre, fecha, precio))) FROM dbo.Visitas;"
+        $mig018 = Get-Content -LiteralPath (Join-Path $RepoRoot "database\migrations\018_datos_cobro_caja.sql") -Raw -Encoding UTF8
+        $antes018 = Get-EscalarVisitas $datosVisitas
+        foreach ($vez in 1, 2) { Invoke-SqlBatches -ConnectionString $adminSesion.ConnectionString -SqlScript $mig018 }
+        $completadas = Get-EscalarVisitas "SELECT COUNT(*) FROM dbo.Visitas WHERE COALESCE(CONVERT(NVARCHAR(40), RegistradoUtc), CONVERT(NVARCHAR(40), DiaRegistro), MedioPago, OperadorUsuario, ReferenciaOperacion) IS NOT NULL;"
+        Assert-Check "SQL visitas (#16) - aplicar la 018 dos veces conserva las visitas y no completa ninguna" (($antes018 -match '^[1-9]') -and ($antes018 -eq (Get-EscalarVisitas $datosVisitas)) -and ($completadas -eq "0")) "$antes018; completadas=$completadas"
+
+        foreach ($rcsi in "OFF", "ON") {
+            Invoke-SqlBatches -ConnectionString $masterSesion.ConnectionString -SqlScript "ALTER DATABASE [$sesionDbName] SET READ_COMMITTED_SNAPSHOT $rcsi WITH ROLLBACK IMMEDIATE;"
+            [System.Data.SqlClient.SqlConnection]::ClearAllPools()
+            foreach ($r in $tipoIntentos.GetMethod("Con018").Invoke($null, $argsIntentos)) {
+                Assert-Check "SQL visitas (#16, RCSI $rcsi) - $($r.Key)" ($null -eq $r.Value) $(if ($null -eq $r.Value) { "OK" } else { $r.Value })
+            }
         }
     } catch {
         $inner = $_.Exception
@@ -1861,8 +2500,9 @@ IF EXISTS (SELECT 1 FROM sys.server_principals WHERE name = N'$runtimeLogin') DR
     Assert-Check "Unhandled exception guard in test-visitas.ps1" $false "Excepción no controlada: $($_.Exception.Message) $errPos"
 }
 
-# Con -RequireSql deben ejecutarse además los 6 casos de la sección 3 y los 5 de la sección 4 (ningún SKIP).
-$minimumExpectedChecks = if ($RequireSql) { 23 } else { 12 }
+# Con -RequireSql deben ejecutarse además los 6 casos de la sección 3 y, de la sección 4, los 5 de la sesión y los 39 del cobro con
+# referencia (2 sin la 018, 1 de la migración y 18 con cada modo de RCSI). Ningún SKIP.
+$minimumExpectedChecks = if ($RequireSql) { 62 } else { 12 }
 if ($totalChecks -lt $minimumExpectedChecks) {
     Assert-Check "Minimum executed check count ($minimumExpectedChecks)" $false "Solo se ejecutaron $totalChecks comprobaciones (posible terminación prematura)."
 }

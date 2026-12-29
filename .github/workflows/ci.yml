@@ -461,7 +461,7 @@ jobs:
             ('| `scripts/test-socios.ps1` | {0} |' -f $env:OUTCOME_SOCIOS),
             ('| `scripts/test-carga-inicial.ps1` | {0} |' -f $env:OUTCOME_CARGA_INICIAL),
             ('| `scripts/test-retiro-planes.ps1` | {0} |' -f $env:OUTCOME_RETIRO_PLANES),
-            ('| `scripts/test-visitas.ps1` | {0} |' -f $env:OUTCOME_VISITAS),
+            ('| `scripts/test-visitas.ps1` (cobro de visitas, migración 018) | {0} |' -f $env:OUTCOME_VISITAS),
             ('| `scripts/test-ingresos-reportes.ps1` | {0} |' -f $env:OUTCOME_INGRESOS),
             ('| `scripts/test-operadores-auditoria.ps1` | {0} |' -f $env:OUTCOME_OPERADORES),
             ('| `scripts/test-backup.ps1` | {0} |' -f $env:OUTCOME_BACKUP),

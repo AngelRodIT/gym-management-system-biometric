@@ -474,10 +474,15 @@ INSERT INTO dbo.AuditoriaOperaciones (operadorId, operadorUsuario, operadorRol, 
         Lotes(bd, "DENY VIEW DEFINITION ON dbo.Miembros TO [rl_GymAppRuntime];");
         ResultadoMigraciones oculto = Resultado(bd, app);
         Lotes(bd, "REVOKE VIEW DEFINITION ON dbo.Miembros FROM [rl_GymAppRuntime];");
-        Comprobar("Si el rol no puede ver el trigger, no se avisa", !oculto.HayAviso && NoComprobables(oculto) == "011,015", Resumen(oculto));
+        Comprobar("Si el rol no puede ver el trigger, no se avisa", !oculto.HayAviso && NoComprobables(oculto) == "011,015,018", Resumen(oculto));
         Lotes(bd, "DROP TRIGGER dbo.TR_Miembros_VersionHuellas;");
         ComprobarTrigger(bd, app, "ausente");
         Lotes(bd, Leer("database", "migrations", "011_version_huellas.sql"));
+        Lotes(bd, "DISABLE TRIGGER dbo.TR_Miembros_VigenciaPago ON dbo.Miembros;");
+        ResultadoMigraciones[] sinVinculo = { Resultado(bd), Resultado(bd, app) };
+        Lotes(bd, Leer("database", "migrations", archivos.Single(a => a.StartsWith("018_", StringComparison.Ordinal))));
+        Comprobar("Con el trigger de la 018 deshabilitado se avisa de que está incompleta, y volver a aplicarla lo activa",
+            sinVinculo.All(r => r.Faltan.Count == 0 && string.Join(",", r.Incompletas) == "018" && r.Detalle.Contains("018 (incompleta)")) && !Resultado(bd, app).HayAviso, Resumen(sinVinculo[1]));
         ResultadoMigraciones repuesta = Resultado(bd, app);
         Comprobar("Volver a aplicar la 011 repone el trigger y quita el aviso", !repuesta.HayAviso, Resumen(repuesta));
 

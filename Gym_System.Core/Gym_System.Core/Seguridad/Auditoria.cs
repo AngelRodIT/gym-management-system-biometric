@@ -27,6 +27,8 @@ namespace Gym_System.Core
         public const string CobroPlan = "COBRO_PLAN";
         public const string CobroAnularReferencia = "COBRO_ANULAR_REFERENCIA";
         public const string CobroVisita = "COBRO_VISITA";
+        /// <summary>Lo registra dbo.usp_Visita_AnularReferencia (migración 018).</summary>
+        public const string VisitaAnularReferencia = "VISITA_ANULAR_REFERENCIA";
         public const string PlanCrear = "PLAN_CREAR";
         public const string PlanEditar = "PLAN_EDITAR";
         public const string PlanRetirar = "PLAN_RETIRAR";

@@ -27,7 +27,7 @@
         </Grid>
         <Border Grid.Row="1" Margin="0,16,0,0" Background="{DynamicResource Hover}" CornerRadius="9" Padding="14">
             <StackPanel>
-                <Grid>
+                <Grid x:Name="panelCaptura">
                     <Grid.Resources>
                         <Style TargetType="TextBox" BasedOn="{StaticResource {x:Type TextBox}}">
                             <Setter Property="Height" Value="34"/>
@@ -60,6 +60,17 @@
                                    TextWrapping="Wrap"
                                    Margin="0,2,0,8"
                                    Visibility="Collapsed"/>
+                        <!-- Solo con la migración 018 -->
+                        <StackPanel x:Name="panelMedioPago" Margin="0,8,0,0" Visibility="Collapsed">
+                            <TextBlock Text="Medio de pago" Margin="0,0,0,5" FontWeight="SemiBold"/>
+                            <ComboBox x:Name="cmbMedioPago" Height="34" AutomationProperties.Name="Medio de pago" SelectionChanged="cmbMedioPago_SelectionChanged"/>
+                            <TextBlock x:Name="txtErrorMedioPago"
+                                       Foreground="{DynamicResource Bad}"
+                                       FontSize="11"
+                                       TextWrapping="Wrap"
+                                       Margin="0,2,0,0"
+                                       Visibility="Collapsed"/>
+                        </StackPanel>
                     </StackPanel>
                     <StackPanel Grid.Column="2" Margin="0,0,12,0">
                         <TextBlock Text="Precio" Margin="0,0,0,5" FontWeight="SemiBold"/>
@@ -91,6 +102,19 @@
                                FontSize="12"
                                TextWrapping="Wrap"/>
                 </Border>
+                <!-- Visita sin resultado conocido: no se captura otra hasta resolverla -->
+                <Border x:Name="panelVisitaPendiente" CornerRadius="6" BorderThickness="1" Padding="10,8" Margin="0,10,0,0" Visibility="Collapsed"
+                        Background="{DynamicResource WarnBg}" BorderBrush="{DynamicResource Warn}">
+                    <StackPanel>
+                        <TextBlock Text="Resultado incierto: no la cobres de nuevo" FontWeight="SemiBold" Foreground="{DynamicResource Warn}" TextWrapping="Wrap"/>
+                        <TextBlock x:Name="txtPendienteDetalle" FontSize="12" Foreground="{DynamicResource Warn}" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                        <WrapPanel Margin="0,8,0,0">
+                            <Button x:Name="btnVerificarVisita" Content="Verificar" Style="{StaticResource PrimaryAction}" Height="34" Margin="0,0,8,0" Click="btnVerificarVisita_Click"/>
+                            <Button x:Name="btnReintentarVisita" Content="Reintentar" Style="{StaticResource SecondaryAction}" Height="34" Margin="0,0,8,0" Click="btnReintentarVisita_Click"/>
+                            <Button x:Name="btnAnularVisita" Content="Anular" Style="{StaticResource SecondaryAction}" Height="34" Click="btnAnularVisita_Click"/>
+                        </WrapPanel>
+                    </StackPanel>
+                </Border>
             </StackPanel>
         </Border>
         <Grid Grid.Row="2" Margin="0,18,0,14">
@@ -120,6 +144,10 @@
                                             ElementStyle="{StaticResource NameText}"/>
                         <DataGridTextColumn Header="Fecha" Binding="{Binding fecha, StringFormat=dd/MM/yyyy, ConverterCulture=es-MX}"
                                             Width="160" ElementStyle="{StaticResource TableText}"/>
+                        <DataGridTextColumn x:Name="colMedioPago" Header="Medio" Binding="{Binding medioPago}" Width="Auto" MinWidth="110"
+                                            ElementStyle="{StaticResource TableText}" Visibility="Collapsed"/>
+                        <DataGridTextColumn x:Name="colOperador" Header="Cobró" Binding="{Binding operador}" Width="Auto" MinWidth="100"
+                                            ElementStyle="{StaticResource TableText}" Visibility="Collapsed"/>
                         <DataGridTextColumn Header="Precio" Binding="{Binding precio, StringFormat=C2, ConverterCulture=es-MX}"
                                             Width="Auto" MinWidth="120" HeaderStyle="{StaticResource PriceHeader}"
                                             ElementStyle="{StaticResource PriceText}"/>
