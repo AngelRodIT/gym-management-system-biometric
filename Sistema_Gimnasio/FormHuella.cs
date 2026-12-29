@@ -121,7 +121,7 @@ namespace Sistema_Gimnasio
                 {
                     try
                     {
-                        GuardadoHuella.Guardar(plantilla, _idMiembro, version => _huellas.Guardar(_idMiembro, plantillaXml, _marcaConfirmada, version));
+                        GuardadoHuella.Guardar(plantilla, _idMiembro, version => _huellas.Guardar(_idMiembro, plantillaXml, _marcaConfirmada, version, sesion));
                         break;
                     }
                     catch (HuellaCambioException ex)

@@ -311,9 +311,11 @@ namespace Sistema_Gimnasio.Views
         // Lógica para borrar un miembro (solo administración)
         private void trashButton_Click(object sender, RoutedEventArgs e)
         {
+            // Antes de autorizar: después podría ser ya otra sesión de la misma cuenta (#132).
+            long sesion = SesionOperador.Generacion;
             try
             {
-                Autorizacion.Exigir(PermisoOperacion.EliminarSocio, "Eliminar socio");
+                Autorizacion.Exigir(PermisoOperacion.EliminarSocio, "Eliminar socio", sesion);
             }
             catch (AutorizacionException ex)
             {
@@ -328,7 +330,6 @@ namespace Sistema_Gimnasio.Views
             if ((sender as Button)?.DataContext is DataRowView selectedRow)
             {
                 long idUsuario = (long)selectedRow.Row["id"];
-                long sesion = SesionOperador.Generacion;
 
                 // Mostrar confirmación
                 MessageBoxResult result = System.Windows.MessageBox.Show(
@@ -496,8 +497,8 @@ namespace Sistema_Gimnasio.Views
             _quitandoHuella = true;
             try
             {
-                Autorizacion.Exigir(PermisoOperacion.EditarSocio, "Quitar huella de socio");
                 long sesion = SesionOperador.Generacion;
+                Autorizacion.Exigir(PermisoOperacion.EditarSocio, "Quitar huella de socio", sesion);
                 int apertura = _aperturaFicha;
 
                 if (!(fichaPanel.DataContext is DataRowView fila))
@@ -540,7 +541,7 @@ namespace Sistema_Gimnasio.Views
                     return;
                 }
 
-                huellas.Quitar(id, marcaActual);
+                huellas.Quitar(id, marcaActual, sesion);
                 AvisarHuellaYRecargar("Se quitó la huella de " + nombre + ".");
             }
             catch (AutorizacionException ex)

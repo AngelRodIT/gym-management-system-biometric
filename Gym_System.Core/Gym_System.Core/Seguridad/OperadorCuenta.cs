@@ -97,6 +97,13 @@ namespace Gym_System.Core
 
         private readonly byte[] _tokenSesionServidor;
 
+        /// <summary>
+        /// <see cref="SesionOperador.Generacion"/> de la sesión que autorizó la operación, en el operador que devuelve
+        /// <see cref="Autorizacion"/>. Con ella, <see cref="SesionOperador.ObtenerGeneracionSiCoincide"/> no toma por suya otra sesión
+        /// de la misma cuenta (#132). Null en el resto.
+        /// </summary>
+        internal long? GeneracionAutorizada { get; private set; }
+
         internal OperadorAutenticado(
             long id,
             string usuario,
@@ -124,6 +131,14 @@ namespace Gym_System.Core
             InicioSesionUtc = inicioSesionUtc;
             RequiereCambioClave = requiereCambioClave;
             _tokenSesionServidor = tokenSesionServidor == null ? null : (byte[])tokenSesionServidor.Clone();
+        }
+
+        /// <summary>La misma identidad y el mismo token, ligados a la sesión que autorizó una operación.</summary>
+        internal OperadorAutenticado AutorizadoEn(long generacion)
+        {
+            OperadorAutenticado autorizado = (OperadorAutenticado)MemberwiseClone();
+            autorizado.GeneracionAutorizada = generacion;
+            return autorizado;
         }
 
         /// <summary>Misma identidad con el token de la sesión del servidor.</summary>
