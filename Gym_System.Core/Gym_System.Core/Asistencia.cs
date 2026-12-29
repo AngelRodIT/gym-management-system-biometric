@@ -545,9 +545,10 @@ namespace Gym_System.Core
                 return c != 0 ? c : a.Fecha.CompareTo(b.Fecha);
             });
 
+            // Se compara por día: un cobro de hoy guarda la hora real y otro del mismo día puede quedar a las 00:00 (#135).
             for (int i = 1; i < ordenados.Count; i++)
             {
-                if (ordenados[i].Fecha < ordenados[i - 1].Fecha)
+                if (ordenados[i].Fecha.Date < ordenados[i - 1].Fecha.Date)
                 {
                     return ResultadoVigenciaHistorica.Inconsistente;
                 }

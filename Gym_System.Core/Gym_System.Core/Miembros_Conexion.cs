@@ -4280,7 +4280,7 @@ namespace Gym_System.Core
             bool tieneEmisiones,
             bool tieneEsquema005)
         {
-            // dbo.Pagos.Fecha es la fecha que elige el operador (sin hora). El momento real lo dan la emisión de la referencia, justo
+            // dbo.Pagos.Fecha es la fecha que elige el operador; solo lleva hora si el cobro es del mismo día (#135). El momento real lo dan la emisión de la referencia, justo
             // antes de cobrar, y la auditoría COBRO_PLAN, que además descubre un reintento cobrado mucho después de emitirse. Basta con
             // que una de las dos sea reciente. Las auditorías de versiones anteriores llevan el reloj del puesto: una hora futura es un
             // reloj adelantado y cuenta como reciente, pero se muestra la de emisión.

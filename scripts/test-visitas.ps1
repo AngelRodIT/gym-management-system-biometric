@@ -1825,6 +1825,26 @@ namespace Gym_System.Tests
                         "reintento idempotente cambió la hora: f1=" + f1 + ", f2=" + f2);
                 }));
 
+                Probar(resultados, "con la 019, anular una visita que ya había entrado muestra su hora real; si no se puede releer, la da por registrada sin hora", () => EnSesion("visitas.a", () =>
+                {
+                    VisitasView vista = Abrir();
+                    Capturar(vista, "Anular entrada 019", "80", "Efectivo");
+                    ConFallo("usp_Visita_Registrar", true, () => Pulsar(vista.regPagoButton));
+                    Exigir(EstaPendiente(vista), "no quedó pendiente.");
+                    Pulsar(vista.btnAnularVisita);
+                    Exigir(!EstaPendiente(vista) && vista.txtEstadoFormulario.Text.StartsWith("Esta visita ya estaba registrada", StringComparison.Ordinal) &&
+                        System.Text.RegularExpressions.Regex.IsMatch(vista.txtEstadoFormulario.Text, @"\d{2}/\d{2}/\d{4} \d{2}:\d{2}\.$"), "no mostró la hora: " + vista.txtEstadoFormulario.Text);
+
+                    // El procedimiento de anular sigue funcionando; solo falla la relectura directa.
+                    Capturar(vista, "Anular sin releer 019", "80", "Efectivo");
+                    ConFallo("usp_Visita_Registrar", true, () => Pulsar(vista.regPagoButton));
+                    Sql("DENY SELECT ON dbo.VisitasReferencias TO [" + _rol + "];");
+                    try { Pulsar(vista.btnAnularVisita); }
+                    finally { Sql("REVOKE SELECT ON dbo.VisitasReferencias FROM [" + _rol + "];"); }
+                    Exigir(!EstaPendiente(vista) && Filas("Anular sin releer 019") == 1 && vista.txtEstadoFormulario.Text.StartsWith("Esta visita ya estaba registrada", StringComparison.Ordinal) &&
+                        System.Text.RegularExpressions.Regex.IsMatch(vista.txtEstadoFormulario.Text, @"\d{2}/\d{2}/\d{4}\.$"), "el fallo al releer no se toleró: " + vista.txtEstadoFormulario.Text);
+                }));
+
                 Probar(resultados, "con la 019, otra fecha (admin) y reintento tras medianoche conservan 00:00:00 sin inventar hora", () =>
                 {
                     try

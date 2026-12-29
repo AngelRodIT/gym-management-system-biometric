@@ -476,13 +476,28 @@ namespace Sistema_Gimnasio
             {
                 if (_conexion.AnularReferencia(p.ReferenciaOperacion, sesion).HasValue)
                 {
-                    MostrarRegistrada(p, _pendienteEsDeEstaCaptura, true);
+                    MostrarRegistrada(LeerRegistrada(p, sesion), _pendienteEsDeEstaCaptura, true);
                     return;
                 }
 
                 OcultarPendiente();
                 MostrarEstadoExito("Intento anulado: ya no puede registrarse y no se cobró nada. Puedes capturar otra visita.");
             });
+        }
+
+        /// <summary>La visita ya registrada con la hora que guardó el servidor; si no se puede releer, el intento en memoria.</summary>
+        private IntentoVisita LeerRegistrada(IntentoVisita intento, long sesion)
+        {
+            try
+            {
+                IntentoVisita actual = _conexion.VerificarIntento(intento.ReferenciaOperacion, sesion);
+                return actual != null && actual.Estado == EstadoIntentoVisita.Registrada ? actual : intento;
+            }
+            catch (Exception)
+            {
+                // La visita consta como registrada: no poder releer la hora no debe dejarla como pendiente.
+                return intento;
+            }
         }
 
         private void Resolver(Action<IntentoVisita, long> accion)
