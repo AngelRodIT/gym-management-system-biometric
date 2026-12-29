@@ -138,7 +138,8 @@ public static class Prueba
 
     private static string Texto(Exception ex) { return ex == null ? "sin error" : ex.GetType().Name + ": " + ex.Message; }
 
-    private static IDisposable Sesion(string usuario, string rol)
+    // Un operador con su propio token de servidor, sin abrir todavía su sesión en el puesto.
+    private static OperadorAutenticado Entrante(string usuario, string rol)
     {
         Assembly core = typeof(Autorizacion).Assembly;
         long id = Sql<long>("SELECT id FROM dbo.Operadores WHERE usuario = N'" + usuario + "'");
@@ -151,9 +152,41 @@ public static class Prueba
             p.ParameterType == typeof(DateTime) ? DateTime.UtcNow :
             p.ParameterType == typeof(string) ? (p.Name == "rol" ? rol : p.Name == "usuario" ? usuario : "Prueba " + usuario) :
             p.HasDefaultValue ? p.DefaultValue : Activator.CreateInstance(p.ParameterType)).ToArray();
+        return (OperadorAutenticado)ctor.Invoke(args);
+    }
+
+    private static IDisposable Sesion(string usuario, string rol)
+    {
         MethodInfo usar = typeof(SesionOperador).GetMethod("UsarContextoTemporal", Todo);
-        object[] a2 = usar.GetParameters().Select(p => p.ParameterType == typeof(OperadorAutenticado) ? ctor.Invoke(args) : p.HasDefaultValue ? p.DefaultValue : null).ToArray();
+        object[] a2 = usar.GetParameters().Select(p => p.ParameterType == typeof(OperadorAutenticado) ? Entrante(usuario, rol) : p.HasDefaultValue ? p.DefaultValue : null).ToArray();
         return (IDisposable)usar.Invoke(null, a2);
+    }
+
+    private static void Relevar(OperadorAutenticado entra) { typeof(SesionOperador).GetMethod("Iniciar", Todo).Invoke(null, new object[] { entra, null, false }); }
+
+    // Con la operación ya autorizada y justo antes de ejecutarla, la misma administradora sale y vuelve a entrar. Su sesión anterior sigue
+    // vigente en el servidor (no se pudo revocar) salvo con «revocada». «preparar» crea los datos propios del caso y devuelve la operación.
+    // Null si se rechazó sin cambiar nada ni cerrar la sesión nueva; si no, qué pasó.
+    private static string ConRelevo(string estado, bool revocada, Func<Action<Action>> preparar)
+    {
+        using (Sesion("jefa", RolOperador.Admin))
+        {
+            Action<Action> operacion = preparar();
+            OperadorAutenticado entra = Entrante("jefa", RolOperador.Admin);
+            byte[] anterior = (byte[])typeof(OperadorAutenticado).GetProperty("TokenSesionServidor", Todo).GetValue(SesionOperador.Actual, null);
+            string antes = Sql<string>(estado);
+            Exception ex = Error(() => operacion(() =>
+            {
+                Relevar(entra);
+                if (revocada && Sql<int>("UPDATE dbo.SesionesOperador SET CerradaUtc = SYSUTCDATETIME() WHERE TokenHash = HASHBYTES('SHA2_256', 0x" + BitConverter.ToString(anterior).Replace("-", "") + "); SELECT @@ROWCOUNT") != 1)
+                {
+                    throw new InvalidOperationException("no se revocó la sesión anterior");
+                }
+            }));
+            bool sinCambios = Sql<string>(estado) == antes, sigueAbierta = ReferenceEquals(SesionOperador.Actual, entra);
+            return ex is AutorizacionException && sinCambios && sigueAbierta ? null
+                : (revocada ? "revocada: " : "sin revocar: ") + (ex == null ? "sin error" : ex.GetType().Name + ": " + ex.Message) + ", sin cambios=" + sinCambios + ", sesión nueva abierta=" + sigueAbierta;
+        }
     }
 
     private static byte[] Token()
@@ -716,6 +749,48 @@ public static class Prueba
         }
 
         ProbarReferenciasEmitidas(ventas);
+        ProbarRelevoDeLaMismaCuenta();
+    }
+
+    // ----- Cada operación es de la sesión exacta que la autorizó (#132) -----
+    private static void ProbarRelevoDeLaMismaCuenta()
+    {
+        int serie = 0;
+        Func<SolicitudVenta> pedido = () =>
+        {
+            Ventas_conexion v = Ventas();
+            string nombre = "Relevo " + (++serie);
+            v.GuardarProducto(null, v.GuardarCategoria(null, nombre), nombre, 10m);
+            return Pedido(CobroReferencia.GenerarNueva(), "Efectivo", P(nombre), 1);
+        };
+        // Cada una crea sus datos y devuelve la operación, que abre una sola conexión ya autorizada.
+        var operaciones = new Dictionary<string, Func<Action<Ventas_conexion>>>
+        {
+            { "anunciar", () => { SolicitudVenta s = pedido(); long vista = Ventas().RevisarVenta(s).UltimaEmision; return v => v.EmitirReferencia(s, vista); } },
+            { "registrar", () => { SolicitudVenta s = pedido(); Emitir(Ventas(), s); return v => v.RegistrarVenta(s); } },
+            { "anular", () => { SolicitudVenta s = pedido(); Emitir(Ventas(), s); return v => v.AnularReferencia(s.ReferenciaOperacion); } },
+            { "cancelar", () => { long id = Vender(Ventas(), pedido()).Id; return v => v.CancelarVenta(id, null); } },
+            { "crear producto", () => { long categoria = Ventas().GuardarCategoria(null, "Relevo " + (++serie)); return v => v.GuardarProducto(null, categoria, "Relevo " + serie, 11m); } },
+            { "retirar producto", () => { long id = pedido().Renglones[0].ProductoId; return v => v.CambiarEstadoProducto(id, false); } },
+            { "crear categoría", () => v => v.GuardarCategoria(null, "Relevo nueva " + (++serie)) },
+            { "retirar categoría", () => { long id = Ventas().GuardarCategoria(null, "Relevo vacía " + (++serie)); return v => v.CambiarEstadoCategoria(id, false); } }
+        };
+        const string estado = @"SELECT CONCAT((SELECT * FROM dbo.CategoriasProducto ORDER BY id FOR XML PATH('c')), (SELECT * FROM dbo.Productos ORDER BY id FOR XML PATH('p')),
+            (SELECT COUNT(*) FROM dbo.Ventas), N'|', (SELECT COUNT(*) FROM dbo.VentasCanceladas), N'|', (SELECT COUNT(*) FROM dbo.VentasReferenciasEmitidas), N'|', (SELECT COUNT(*) FROM dbo.VentasReferenciasAnuladas), N'|',
+            (SELECT COUNT(*) FROM dbo.AuditoriaOperaciones WHERE resultado = N'EXITOSO'))";
+        List<string> fallos = new List<string>();
+        foreach (var operacion in operaciones)
+        foreach (bool revocada in new[] { false, true })
+        {
+            string fallo = ConRelevo(estado, revocada, () =>
+            {
+                Action<Ventas_conexion> ejecutar = operacion.Value();
+                return relevar => ejecutar((Ventas_conexion)Activator.CreateInstance(typeof(Ventas_conexion), Todo, null,
+                    new object[] { _cs + ";Pooling=False", (Action<SqlConnection>)(c => { Restringir(c); relevar(); }), (Guid?)Puesto(null) }, null));
+            });
+            if (fallo != null) fallos.Add(operacion.Key + ", " + fallo);
+        }
+        Comprobar("Si la misma cuenta sale y vuelve a entrar con la operación ya autorizada, no se vende, anula, cancela ni cambia el catálogo, y no se cierra la sesión nueva", fallos.Count == 0, string.Join(" | ", fallos));
     }
 
     // ----- La venta se anuncia en el servidor antes de cobrarla (#129) -----
@@ -1192,7 +1267,7 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visita hoy', DATEADD(H
     $permisosAnulacion = [int](Get-Escalar $testCs "SELECT COUNT(*) FROM sys.database_permissions WHERE major_id = OBJECT_ID(N'dbo.VentasReferenciasAnuladas') AND grantee_principal_id = DATABASE_PRINCIPAL_ID(N'rl_GymAppRuntime') AND (state = 'G' AND permission_name = N'SELECT' OR state = 'D' AND permission_name IN (N'INSERT', N'UPDATE', N'DELETE'));")
     Assert-Check "Sobre la 016 anterior de pruebas, los privilegios se aplican y la 016 añade la anulación con sus permisos" (($sinAnulacion -eq 14) -and ($conAnulacion -eq 16) -and ($permisosAnulacion -eq 4)) "objetos: $sinAnulacion -> $conAnulacion; permisos: $permisosAnulacion"
 
-    Assert-Check "Se ejecutaron todas las comprobaciones" ($passedChecks + $failedChecks -ge 103) "$($passedChecks + $failedChecks)"
+    Assert-Check "Se ejecutaron todas las comprobaciones" ($passedChecks + $failedChecks -ge 104) "$($passedChecks + $failedChecks)"
 } catch {
     Assert-Check "Prueba de ventas" $false $_.Exception.Message
 } finally {

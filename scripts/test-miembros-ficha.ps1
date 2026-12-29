@@ -120,6 +120,7 @@ public sealed class PruebaFicha : MarshalByRefObject
     // Lo mismo con cualquier cuadro de mensaje, sea o no una pregunta.
     private static volatile Action _conMensajeAbierto;
     private static Dispatcher _interfaz;
+    private static uint _hiloInterfaz;
     private static string _salida;
     private static string _cs;
 
@@ -146,6 +147,7 @@ public sealed class PruebaFicha : MarshalByRefObject
         Anotar("Inicio");
         Thread interfaz = Thread.CurrentThread;
         _interfaz = Dispatcher.CurrentDispatcher;
+        _hiloInterfaz = GetCurrentThreadId();
         new Thread(VigilarDialogos) { IsBackground = true }.Start();
         new Thread(() => ReportarBloqueo(interfaz)) { IsBackground = true }.Start();
         try
@@ -3264,8 +3266,36 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Uno', DATEAD
     {
         for (int i = 0; i < 3; i++)
         {
-            Dispatcher.CurrentDispatcher.Invoke(new Action(() => { }), DispatcherPriority.ApplicationIdle);
+            BombearCola(DispatcherPriority.Loaded, 1000);
+            BombearCola(DispatcherPriority.ApplicationIdle, 100);
             Thread.Sleep(60);
+        }
+    }
+
+    // ApplicationIdle (<= Input) depende de TIMERID_BACKGROUND y puede quedar dormido en ITfMessagePump.GetMessageW
+    // tras ciclos de ShowDialog/Hide hasta que venza el siguiente DispatcherTimer (p. ej. 15 s de MonitorInactividad).
+    // Se vacía primero hasta Loaded (PostMessage directo) y se acota cada pasada despertando el hilo con WM_NULL.
+    private static void BombearCola(DispatcherPriority prioridad, int limiteMs)
+    {
+        DispatcherFrame marco = new DispatcherFrame();
+        DispatcherOperation op = Dispatcher.CurrentDispatcher.BeginInvoke(new Action(() => marco.Continue = false), prioridad);
+        int terminado = 0;
+        using (new System.Threading.Timer(o =>
+        {
+            if (Interlocked.Exchange(ref terminado, 1) != 0) return;
+            marco.Continue = false;
+            if (_hiloInterfaz != 0) PostThreadMessage(_hiloInterfaz, 0, IntPtr.Zero, IntPtr.Zero);
+        }, null, limiteMs, Timeout.Infinite))
+        {
+            try
+            {
+                Dispatcher.PushFrame(marco);
+            }
+            finally
+            {
+                Interlocked.Exchange(ref terminado, 1);
+                op.Abort();
+            }
         }
     }
 
@@ -3444,6 +3474,7 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Uno', DATEAD
     [DllImport("user32.dll")] private static extern bool EnumWindows(EnumProc proc, IntPtr p);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
     [DllImport("kernel32.dll")] private static extern uint GetCurrentProcessId();
+    [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr h);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr h, StringBuilder s, int n);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
@@ -3452,6 +3483,7 @@ INSERT INTO dbo.Visitas (nombre, fecha, precio) VALUES (N'Visitante Uno', DATEAD
     [DllImport("user32.dll")] private static extern bool GetKeyboardState(byte[] estado);
     [DllImport("user32.dll")] private static extern bool SetKeyboardState(byte[] estado);
     [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] private static extern bool PostThreadMessage(uint idThread, uint msg, IntPtr w, IntPtr l);
 }
 '@
 

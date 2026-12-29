@@ -216,6 +216,22 @@ namespace Gym_System.Core
         }
 
         /// <summary>
+        /// Desconexión o fallo del lector de huellas. Invalida cualquier decisión pendiente de una persona anterior
+        /// y no admite ni registra entrada; indica reconectar el lector y usar la entrada manual mientras tanto.
+        /// </summary>
+        public static DecisionAcceso CrearFalloLector(string motivoLector)
+        {
+            string detalle = AuditoriaSanitizador.Sanitizar(motivoLector, AuditoriaSanitizador.MaxLongitudDetalle);
+            return new DecisionAcceso
+            {
+                Estado = EstadoDecisionAcceso.NoIdentificado,
+                Motivo = "Fallo del lector de huellas" + (string.IsNullOrWhiteSpace(detalle) ? "." : ": " + detalle),
+                AccionSugerida = "No admitir. Reconectar el lector de huellas y esperar unos segundos a que vuelva a leer; mientras tanto, usar la entrada manual con el ID del socio tras verificar su identidad.",
+                DetalleTecnico = detalle
+            };
+        }
+
+        /// <summary>
         /// Carga histórica: el plan actual no cubre la fecha de la hoja, pero el historial de pagos sí
         /// (p. ej. el socio renovó después de la entrada y su fechaInicio actual es posterior).
         /// </summary>
