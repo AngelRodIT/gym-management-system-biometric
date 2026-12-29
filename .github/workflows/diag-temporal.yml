@@ -12,8 +12,9 @@ jobs:
           $l = Get-ChildItem "C:\Program Files\Microsoft SQL Server\*\Tools\Binn\SqlLocalDB.exe" | Sort-Object FullName -Descending | Select-Object -ExpandProperty FullName -First 1
           & $l start MSSQLLocalDB
           $medir = {
-            param($n)
-            for ($i = 0; $i -lt $n; $i++) {
+            param($seg)
+              $fin = (Get-Date).AddSeconds($seg)
+            while ((Get-Date) -lt $fin) {
               $c = New-Object System.Data.SqlClient.SqlConnection "Data Source=(localdb)\MSSQLLocalDB;Integrated Security=True;Connect Timeout=30;Pooling=False;Initial Catalog=NoExiste_diag"
               $r = [Diagnostics.Stopwatch]::StartNew()
               try { $c.Open(); $t = "abierta" } catch {
@@ -28,7 +29,7 @@ jobs:
             }
           }
           function Resumir($n, $x) { "== $n"; $x | Group-Object T | ForEach-Object { $m = $_.Group | Measure-Object Ms -Min -Max -Average; "{0} veces, ms min={1} media={2:N1} max={3}: {4}" -f $_.Count, $m.Minimum, $m.Average, $m.Maximum, $_.Name } }
-          Resumir "secuencial" (& $medir 1000)
-          $jobs = 1..6 | ForEach-Object { Start-Job -ScriptBlock $medir -ArgumentList 300 }
+          Resumir "secuencial" (& $medir 120)
+          $jobs = 1..6 | ForEach-Object { Start-Job -ScriptBlock $medir -ArgumentList 120 }
           Resumir "con carga" ($jobs | Wait-Job | Receive-Job)
           exit 0
