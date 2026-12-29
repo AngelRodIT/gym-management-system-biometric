@@ -27,10 +27,12 @@ namespace Sistema_Gimnasio
             public string Motivo;
             public string Referencia;
             public bool ConfirmarSinRestaurar;
+            public string Detalle;
         }
 
         private readonly Devoluciones_conexion _conexion;
-        private IntentoPendiente _pendiente;
+        // Devoluciones de resultado incierto, la más reciente primero. Cada una conserva su referencia hasta que se resuelve o se cierra su aviso.
+        private readonly List<IntentoPendiente> _pendientes = new List<IntentoPendiente>();
 
         /// <summary>Seam de pruebas: confirma la devolución de una membresía. Devuelve (aceptado, motivo, confirmarSinRestaurar).</summary>
         internal Func<PagoParaDevolucion, Tuple<bool, string, bool>> ConfirmarDevolucionPago { get; set; }
@@ -75,9 +77,24 @@ namespace Sistema_Gimnasio
             bordeEstado.Visibility = Visibility.Collapsed;
         }
 
-        private void MostrarPendiente(IntentoPendiente intento, string detalleError)
+        private void DejarPendiente(IntentoPendiente intento, string detalleError)
         {
-            _pendiente = intento;
+            intento.Detalle = detalleError;
+            _pendientes.Remove(intento);
+            _pendientes.Insert(0, intento);
+            MostrarPendiente();
+        }
+
+        /// <summary>Quita solo este intento: el aviso y la referencia de las demás devoluciones sin confirmar se conservan.</summary>
+        private void ResolverPendiente(IntentoPendiente intento)
+        {
+            _pendientes.Remove(intento);
+            MostrarPendiente();
+        }
+
+        private void MostrarPendiente()
+        {
+            IntentoPendiente intento = _pendientes.FirstOrDefault();
             if (intento == null)
             {
                 panelReintento.Visibility = Visibility.Collapsed;
@@ -85,8 +102,22 @@ namespace Sistema_Gimnasio
             }
 
             txtReintentoDetalle.Text = "No se pudo confirmar si se registró la devolución de " + intento.Folio +
-                " (ref. " + intento.Referencia + "). " + detalleError;
+                " (ref. " + intento.Referencia + "). " + intento.Detalle +
+                (_pendientes.Count > 1 ? " Después de esta quedan por confirmar: " + string.Join(", ", _pendientes.Skip(1).Select(p => p.Folio)) + "." : string.Empty);
             panelReintento.Visibility = Visibility.Visible;
+        }
+
+        /// <summary>
+        /// Volver a devolver un movimiento sin confirmar es reintentarlo: conserva su referencia, para que el servidor reconozca la
+        /// devolución si ya se había registrado.
+        /// </summary>
+        private IntentoPendiente PrepararIntento(bool esVenta, long id, string folio, string motivo, bool confirmarSinRestaurar)
+        {
+            IntentoPendiente intento = _pendientes.FirstOrDefault(p => p.EsVenta == esVenta && p.Id == id) ??
+                new IntentoPendiente { EsVenta = esVenta, Id = id, Folio = folio, Referencia = CobroReferencia.GenerarNueva() };
+            intento.Motivo = motivo;
+            intento.ConfirmarSinRestaurar = confirmarSinRestaurar;
+            return intento;
         }
 
         private void Apartado_Checked(object sender, RoutedEventArgs e)
@@ -275,16 +306,7 @@ namespace Sistema_Gimnasio
                 return;
             }
 
-            IntentoPendiente intento = new IntentoPendiente
-            {
-                EsVenta = false,
-                Id = p.IdPago,
-                Folio = p.FolioVisible,
-                Motivo = confirmacion.Item2,
-                Referencia = CobroReferencia.GenerarNueva(),
-                ConfirmarSinRestaurar = confirmacion.Item3
-            };
-            EjecutarIntento(intento, sesion);
+            EjecutarIntento(PrepararIntento(false, p.IdPago, p.FolioVisible, confirmacion.Item2, confirmacion.Item3), sesion);
         }
 
         private void btnDevolverVenta_Click(object sender, RoutedEventArgs e)
@@ -300,27 +322,19 @@ namespace Sistema_Gimnasio
                 return;
             }
 
-            IntentoPendiente intento = new IntentoPendiente
-            {
-                EsVenta = true,
-                Id = v.Id,
-                Folio = v.Folio,
-                Motivo = confirmacion.Item2,
-                Referencia = CobroReferencia.GenerarNueva()
-            };
-            EjecutarIntento(intento, sesion);
+            EjecutarIntento(PrepararIntento(true, v.Id, v.Folio, confirmacion.Item2, false), sesion);
         }
 
         private void btnReintentar_Click(object sender, RoutedEventArgs e)
         {
-            if (_pendiente == null) return;
+            if (_pendientes.Count == 0) return;
             OcultarEstado();
-            EjecutarIntento(_pendiente, SesionOperador.Generacion);
+            EjecutarIntento(_pendientes[0], SesionOperador.Generacion);
         }
 
         private void btnDescartarReintento_Click(object sender, RoutedEventArgs e)
         {
-            MostrarPendiente(null, null);
+            if (_pendientes.Count > 0) ResolverPendiente(_pendientes[0]);
             CargarLista();
         }
 
@@ -332,7 +346,7 @@ namespace Sistema_Gimnasio
                 {
                     ResultadoDevolucionPago r = _conexion.DevolverPago(
                         intento.Id, intento.Motivo, intento.Referencia, intento.ConfirmarSinRestaurar, sesion);
-                    MostrarPendiente(null, null);
+                    ResolverPendiente(intento);
                     CargarLista(intento.Id);
                     MostrarEstado(
                         (r.EraExistente ? "Esta devolución ya se había registrado; no se duplicó. " : string.Empty) +
@@ -344,7 +358,7 @@ namespace Sistema_Gimnasio
                 {
                     ResultadoDevolucionVenta r = _conexion.DevolverVenta(
                         intento.Id, intento.Motivo, intento.Referencia, sesion);
-                    MostrarPendiente(null, null);
+                    ResolverPendiente(intento);
                     CargarLista(intento.Id);
                     MostrarEstado(
                         (r.EraExistente ? "Esta devolución ya se había registrado; no se duplicó. " : string.Empty) +
@@ -353,35 +367,35 @@ namespace Sistema_Gimnasio
                         true);
                 }
             }
+            // Sin permiso, sesión o esquema no se llegó a comprobar la referencia: si el intento ya estaba pendiente, lo sigue estando.
             catch (AutorizacionException ex)
             {
-                MostrarPendiente(null, null);
                 if (SesionOperador.EstaAutenticado) MostrarEstado(ex.Message, false);
             }
             catch (EsquemaIncompletoException ex)
             {
-                MostrarPendiente(null, null);
                 MostrarEstado(ex.Message, false);
             }
             catch (DevolucionException ex)
             {
-                MostrarPendiente(null, null);
+                // Rechazo definitivo: el servidor busca primero la referencia, así que este intento no se registró.
+                ResolverPendiente(intento);
                 MostrarEstado(ex.Message, false);
                 CargarLista(intento.Id);
             }
             catch (ArgumentException ex)
             {
-                MostrarPendiente(null, null);
                 MostrarEstado(ex.Message, false);
             }
             catch (SqlException ex)
             {
-                // Error de transporte o servidor: el COMMIT pudo ocurrir sin que llegara la respuesta. Se ofrece reintento idempotente.
-                MostrarPendiente(intento, "Detalle: " + ex.Message);
+                // Error de transporte o servidor, o bloqueo agotado (50160): el COMMIT pudo ocurrir sin que llegara la respuesta. Se ofrece
+                // reintento idempotente.
+                DejarPendiente(intento, "Detalle: " + ex.Message);
             }
             catch (Exception ex)
             {
-                MostrarPendiente(intento, "Detalle: " + ex.Message);
+                DejarPendiente(intento, "Detalle: " + ex.Message);
             }
         }
 

@@ -18,6 +18,7 @@ namespace Gym_System.Core
         public const int PlazoVencido = 50184;
         public const int CobroPosterior = 50185;
         public const int RequiereConfirmacionVigencia = 50186;
+        /// <summary>No llega como DevolucionException, sino como SqlException: el resultado queda incierto.</summary>
         public const int BloqueoAgotado = 50160;
         public const int VentaPlazoVencido = 50162;
         public const int VentaReferenciaConflicto = 50163;
@@ -646,7 +647,9 @@ namespace Gym_System.Core
             {
                 throw FaltaMigracion();
             }
-            catch (SqlException ex) when ((ex.Number >= 50150 && ex.Number <= 50169) || (ex.Number >= 50180 && ex.Number <= 50189))
+            // 50160 (el servidor dejó de esperar un bloqueo) queda fuera: no es un rechazo y la devolución sigue pendiente de verificar.
+            catch (SqlException ex) when (ex.Number != DevolucionException.BloqueoAgotado &&
+                ((ex.Number >= 50150 && ex.Number <= 50169) || (ex.Number >= 50180 && ex.Number <= 50189)))
             {
                 throw new DevolucionException(ex.Number, ex.Message);
             }

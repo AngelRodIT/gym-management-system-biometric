@@ -218,6 +218,28 @@ public static class PruebaDevoluciones
             new object[] { _cs, (Action<SqlConnection>)Restringir, (Guid?)Guid.Parse("11111111-1111-1111-1111-111111111111") }, null);
     }
 
+    private static Visitas_conexion Visitas()
+    {
+        return (Visitas_conexion)Activator.CreateInstance(typeof(Visitas_conexion), Todo, null,
+            new object[] { _cs, (Action<SqlConnection>)Restringir }, null);
+    }
+
+    /// <summary>Bloquea una fila desde otra conexión hasta liberarla: quien la necesite agota sus 10 s de espera (50160).</summary>
+    private static T ConFilaBloqueada<T>(string tabla, long id, Func<T> accion)
+    {
+        using (var c = new SqlConnection(_cs))
+        {
+            c.Open();
+            using (SqlTransaction tx = c.BeginTransaction())
+            {
+                using (var k = new SqlCommand("SELECT id FROM dbo." + tabla + " WITH (XLOCK, HOLDLOCK, ROWLOCK) WHERE id = " + id + ";", c, tx)) k.ExecuteScalar();
+                T resultado = accion();
+                tx.Rollback();
+                return resultado;
+            }
+        }
+    }
+
     private static Miembro_Conexion Miembros()
     {
         return new Miembro_Conexion(_cs);
@@ -608,10 +630,48 @@ public static class PruebaDevoluciones
                 Texto(exVentaDoble));
         }
 
+        // ---- 9b. Bloqueo agotado (50160): no es un rechazo definitivo y la misma referencia sirve para reintentar ----
+        using (Sesion("jefa", RolOperador.Admin))
+        {
+            Devoluciones_conexion dev = Devoluciones();
+            long socioBloq = Sql<long>("INSERT INTO dbo.Miembros (nombre, estado, fechaRegistro) VALUES (N'Bloqueo', N'Inactivo', GETDATE()); SELECT CAST(SCOPE_IDENTITY() AS BIGINT);");
+            PagoRegistrado pagoBloq = CobrarPlan(socioBloq, planSemanal, hoy, 150m, "Efectivo");
+            Venta ventaBloq = VenderProducto(prodAgua, 25m, 3, "Efectivo");
+            string refPago = CobroReferencia.GenerarNueva(), refVentaBloq = CobroReferencia.GenerarNueva();
+            Exception exPago = ConFilaBloqueada("Pagos", pagoBloq.Id, () => Error(() => dev.DevolverPago(pagoBloq.Id, "Con bloqueo", refPago)));
+            Exception exVenta = ConFilaBloqueada("Ventas", ventaBloq.Id, () => Error(() => dev.DevolverVenta(ventaBloq.Id, "Con bloqueo", refVentaBloq)));
+            int guardadas = Sql<int>("SELECT (SELECT COUNT(*) FROM dbo.PagosDevoluciones WHERE PagoId = " + pagoBloq.Id + ") + (SELECT COUNT(*) FROM dbo.VentasCanceladas WHERE VentaId = " + ventaBloq.Id + ");");
+            ResultadoDevolucionPago rPago = dev.DevolverPago(pagoBloq.Id, "Con bloqueo", refPago);
+            ResultadoDevolucionVenta rVenta = dev.DevolverVenta(ventaBloq.Id, "Con bloqueo", refVentaBloq);
+            Comprobar("Un bloqueo agotado (50160) llega como resultado incierto, no como rechazo, y se reintenta con la misma referencia",
+                exPago is SqlException && Numero(exPago, DevolucionException.BloqueoAgotado) && exVenta is SqlException && Numero(exVenta, DevolucionException.BloqueoAgotado) &&
+                guardadas == 0 && !rPago.EraExistente && !rVenta.EraExistente, Texto(exPago) + " / " + Texto(exVenta));
+        }
+
         // ---- 10. Cuadre total de ingresos, reportes, actividad reciente y exportación trimestral ----
         using (Sesion("jefa", RolOperador.Admin))
         {
             Pagos_conexion p = Pagos();
+
+            // Cobros con hora real (019): el pase de día y las membresías de hoy la guardan y siguen contando en su día.
+            decimal hoyAntes = p.ObtenerTotalIngresosRango(hoy, hoy);
+            bool yaRegistrada;
+            DateTime? fechaVisita;
+            string refVisita = Visitas().EmitirReferencia(new Visitas_agregar { Nombre = "Visita con hora", Precio = 80m, Fecha = hoy }, "Efectivo", 0).ReferenciaOperacion;
+            Visitas().RegistrarVisita(refVisita, null, out yaRegistrada, out fechaVisita);
+            decimal hoyConVisita = p.ObtenerTotalIngresosRango(hoy, hoy);
+            long socioHora = Sql<long>("INSERT INTO dbo.Miembros (nombre, estado, fechaRegistro) VALUES (N'Cobro con hora', N'Inactivo', GETDATE()); SELECT CAST(SCOPE_IDENTITY() AS BIGINT);");
+            PagoRegistrado pagoHora = CobrarPlan(socioHora, planSemanal, hoy, 150m, "Efectivo");
+            decimal hoyConPago = p.ObtenerTotalIngresosRango(hoy, hoy);
+            Devoluciones().DevolverPago(pagoHora.Id, "Cobro con hora", CobroReferencia.GenerarNueva());
+            decimal hoyTrasDevolver = p.ObtenerTotalIngresosRango(hoy, hoy);
+            Comprobar("Con la hora real de la 019, un pase de día y una membresía suman hoy y la devolución resta exactamente su importe",
+                fechaVisita.HasValue && fechaVisita.Value.Date == hoy && fechaVisita.Value.TimeOfDay > TimeSpan.Zero &&
+                pagoHora.Fecha.Date == hoy && pagoHora.Fecha.TimeOfDay > TimeSpan.Zero &&
+                hoyConVisita == hoyAntes + 80m && hoyConPago == hoyConVisita + 150m && hoyTrasDevolver == hoyConVisita &&
+                Sql<int>("SELECT COUNT(*) FROM dbo.PagosDevoluciones d JOIN dbo.Pagos g ON g.id = d.PagoId WHERE g.id = " + pagoHora.Id + " AND d.FechaHora >= g.Fecha") == 1,
+                hoyAntes + " -> " + hoyConVisita + " -> " + hoyConPago + " -> " + hoyTrasDevolver + "; visita " + fechaVisita + ", cobro " + pagoHora.Fecha);
+
             DateTime desde = hoy.AddDays(-15);
             decimal totalRango = p.ObtenerTotalIngresosRango(desde, hoy);
             decimal planesRango = p.ReportePagosConNombreMembresia(desde, hoy).Sum(x => x.Monto);
@@ -716,7 +776,7 @@ try {
     $salida = & $cscExe /nologo /target:exe /langversion:7.3 "/out:$exe" /r:System.dll /r:System.Core.dll /r:System.Data.dll "/r:$(Join-Path $tempDir 'Gym_System.Core.dll')" $fuente 2>&1
     if (-not (Test-Path -LiteralPath $exe)) { throw "No compiló la prueba: $($salida -join '; ')" }
 
-    # Base migrada paso a paso (v1 + 001..018 + 020 dos veces)
+    # Base migrada paso a paso (v1 + 001..020 y la 020 otra vez)
     Invoke-LotesSql $masterCs "CREATE DATABASE [$dbName];"
     $ddl = Get-Content -LiteralPath (Join-Path $RepoRoot "scripts\fixtures\SistemaGimnasio_v1_inicial.sql") -Raw -Encoding UTF8
     $ddl = [regex]::Replace($ddl, '(?im)^\s*USE\s+master\s*;.*$', '')
@@ -876,6 +936,69 @@ public sealed class PruebaDevolucionesUi : MarshalByRefObject
             string estadoVenta = Campo<TextBlock>(win, "txtEstado").Text;
             Console.WriteLine((vHabAntes && vDeshabDespues && estadoVenta.Contains(ventaUi.Folio) ? "PASS" : "FAIL") +
                 "\tUI WPF: DevolucionesWindow devuelve una venta reutilizando usp_Venta_Cancelar\t" + estadoVenta);
+
+            // Bloqueo agotado (50160): el aviso y la referencia se conservan aunque entretanto se complete otra devolución.
+            Func<string, object> escalar = sql =>
+            {
+                using (var c = new SqlConnection(cs)) { c.Open(); using (var k = new SqlCommand(sql, c)) return k.ExecuteScalar(); }
+            };
+            Func<Venta> vender = () =>
+            {
+                SolicitudVenta s = new SolicitudVenta { ReferenciaOperacion = CobroReferencia.GenerarNueva(), MedioPago = "Efectivo", Renglones = { new RenglonSolicitud { ProductoId = prodId, Cantidad = 1, PrecioVisto = 25m } } };
+                vc.EmitirReferencia(s, vc.RevisarVenta(s).UltimaEmision);
+                return vc.RegistrarVenta(s);
+            };
+            long socioBloq = Convert.ToInt64(escalar("INSERT INTO dbo.Miembros (nombre, estado, fechaRegistro) VALUES (N'UI Bloqueo', N'Inactivo', GETDATE()); SELECT CAST(SCOPE_IDENTITY() AS BIGINT);"));
+            mc.RegistrarPago(socioBloq, planId, DateTime.Today, 150m, CobroReferencia.GenerarNueva(), "Efectivo", mc.PrepararResumenCobro(socioBloq, planId, DateTime.Today).CrearInstantaneaPlan());
+            PagoRegistrado pagoBloq = mc.UltimoResultadoPago.Pago;
+            Venta ventaBloq = vender(), otraVenta = vender();
+            Border panel = Campo<Border>(win, "panelReintento");
+            TextBlock aviso = Campo<TextBlock>(win, "txtReintentoDetalle");
+            Func<string> referencia = () => System.Text.RegularExpressions.Regex.Match(aviso.Text, @"\(ref\. ([^)]+)\)").Groups[1].Value;
+            Action<string> pulsar = nombre => typeof(DevolucionesWindow).GetMethod(nombre, Todo).Invoke(win, new object[] { win, new RoutedEventArgs() });
+            Action<long> devolverVenta = id =>
+            {
+                pulsar("btnBuscar_Click");
+                gridVentas.SelectedItem = ((List<VentaParaDevolucion>)gridVentas.ItemsSource).Single(v => v.Id == id);
+                pulsar("btnDevolverVenta_Click");
+            };
+            Action<string, long, Action> conBloqueo = (tabla, id, accion) =>
+            {
+                using (var c = new SqlConnection(cs))
+                {
+                    c.Open();
+                    using (SqlTransaction tx = c.BeginTransaction())
+                    {
+                        using (var k = new SqlCommand("SELECT id FROM dbo." + tabla + " WITH (XLOCK, HOLDLOCK, ROWLOCK) WHERE id = " + id + ";", c, tx)) k.ExecuteScalar();
+                        accion();
+                        tx.Rollback();
+                    }
+                }
+            };
+
+            Campo<RadioButton>(win, "apartadoMembresias").IsChecked = true;
+            gridPagos.SelectedItem = ((List<PagoParaDevolucion>)gridPagos.ItemsSource).Single(p => p.IdPago == pagoBloq.Id);
+            conBloqueo("Pagos", pagoBloq.Id, () => pulsar("btnDevolverPago_Click"));
+            string refPago = referencia();
+            bool pagoPendiente = panel.Visibility == Visibility.Visible && refPago.Length > 0 && aviso.Text.Contains(pagoBloq.FolioComprobante);
+
+            tabVentas.IsChecked = true;
+            devolverVenta(otraVenta.Id);
+            bool sigueTrasOtra = Campo<TextBlock>(win, "txtEstado").Text.Contains(otraVenta.Folio) && panel.Visibility == Visibility.Visible && referencia() == refPago;
+
+            // Una segunda sin confirmar no sustituye a la primera; volver a devolverla desde la lista conserva su referencia.
+            conBloqueo("Ventas", ventaBloq.Id, () => devolverVenta(ventaBloq.Id));
+            string refVentaBloq = referencia();
+            bool dosPendientes = refVentaBloq != refPago && aviso.Text.Contains(ventaBloq.Folio) && aviso.Text.Contains(pagoBloq.FolioComprobante);
+            devolverVenta(ventaBloq.Id);
+            bool ventaResuelta = (string)escalar("SELECT ReferenciaOperacion FROM dbo.VentasCanceladas WHERE VentaId = " + ventaBloq.Id) == refVentaBloq && referencia() == refPago;
+
+            pulsar("btnReintentar_Click");
+            string refGuardada = escalar("SELECT ReferenciaOperacion FROM dbo.PagosDevoluciones WHERE PagoId = " + pagoBloq.Id) as string;
+            bool pagoResuelto = refGuardada == refPago && panel.Visibility == Visibility.Collapsed;
+            Console.WriteLine((pagoPendiente && sigueTrasOtra && dosPendientes && ventaResuelta && pagoResuelto ? "PASS" : "FAIL") +
+                "\tUI WPF: un bloqueo agotado (50160) conserva aviso y referencia, también al completar otra devolución, y se reintenta con ella\t" +
+                "pendiente=" + pagoPendiente + ", sigue tras otra=" + sigueTrasOtra + ", dos=" + dosPendientes + ", venta=" + ventaResuelta + ", cobro=" + pagoResuelto);
         }
         catch (Exception ex)
         {
@@ -918,7 +1041,7 @@ public sealed class PruebaDevolucionesUi : MarshalByRefObject
         }
     }
 
-    Assert-Check "Se ejecutaron todas las comprobaciones de devoluciones" ($passedChecks + $failedChecks -ge 25) "$($passedChecks + $failedChecks)"
+    Assert-Check "Se ejecutaron todas las comprobaciones de devoluciones" ($passedChecks + $failedChecks -ge 28) "$($passedChecks + $failedChecks)"
 } catch {
     Assert-Check "Prueba de devoluciones" $false $_.Exception.Message
 } finally {
