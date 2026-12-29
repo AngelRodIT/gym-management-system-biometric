@@ -1298,19 +1298,21 @@ public sealed class PruebaFicha : MarshalByRefObject
         cobro.Close();
 
         // Documento que se ve y se imprime: con varios periodos lleva el desglose; con uno es el de siempre.
-        Func<int, string> documento = n =>
+        // Fecha sin hora (00:00:00) no inventa 00:00; fecha con hora real sí la muestra (#135).
+        Func<int, DateTime, string> documento = (n, fechaDoc) =>
         {
             System.Windows.Documents.FlowDocument doc = ComprobanteDocumentoBuilder.ConstruirFlowDocument(new ComprobanteInterno
             {
-                IdPago = 7, Folio = "COMP-000007", NombreSocio = "Prueba", Concepto = ComprobanteInterno.ConstruirConcepto("Premium", 1, "Meses", n), Fecha = new DateTime(2026, 8, 10),
+                IdPago = 7, Folio = "COMP-000007", NombreSocio = "Prueba", Concepto = ComprobanteInterno.ConstruirConcepto("Premium", 1, "Meses", n), Fecha = fechaDoc,
                 Monto = 600m * n, Periodos = n, PrecioPorPeriodo = 600m, MedioPago = "Efectivo", VigenciaInicio = new DateTime(2026, 8, 10), VigenciaFin = new DateTime(2026, 8, 10).AddMonths(n)
             }, true);
             return new System.Windows.Documents.TextRange(doc.ContentStart, doc.ContentEnd).Text;
         };
-        string tres = documento(3), uno = documento(1);
-        Comprobar("El comprobante (también reimpreso) desglosa periodos, precio por periodo, total y vigencia; con un periodo no cambia (#60)",
-            new[] { "× 3 periodos", "Periodos pagados:", "Precio por periodo:", 600m.ToString("C"), "Total:", total, "10/11/2026", "REIMPRESIÓN" }.All(tres.Contains)
-                && uno.Contains("Monto:") && !uno.Contains("eriodo"), tres.Replace("\r", "").Replace("\n", " / "));
+        string tres = documento(3, new DateTime(2026, 8, 10)), uno = documento(1, new DateTime(2026, 8, 10, 14, 35, 0));
+        Comprobar("El comprobante (también reimpreso) desglosa periodos, precio por periodo, total y vigencia; con un periodo no cambia (#60, #135)",
+            new[] { "× 3 periodos", "Periodos pagados:", "Precio por periodo:", 600m.ToString("C"), "Total:", total, "10/11/2026", "REIMPRESIÓN", "10/08/2026" }.All(tres.Contains)
+                && !tres.Contains("00:00")
+                && uno.Contains("Monto:") && !uno.Contains("eriodo") && uno.Contains("10/08/2026 14:35"), tres.Replace("\r", "").Replace("\n", " / "));
 
         PagoButWindow tactil = new PagoButWindow(id, true) { WindowState = WindowState.Normal, WindowStartupLocation = WindowStartupLocation.Manual, Left = 0, Top = 0, Width = 1366, Height = 768 };
         tactil.Show();

@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
@@ -44,7 +45,12 @@ namespace Gym_System.Core
         {
             get
             {
+                if (!FechaCobro.TieneHora(Fecha))
+                    return Fecha.ToString("dd/MM/yyyy");
+
                 TimeSpan diferencia = DateTime.Now - Fecha;
+                if (diferencia < TimeSpan.Zero)
+                    return FechaCobro.FormatearFechaOHora(Fecha);
 
                 if (diferencia.TotalMinutes < 1)
                     return "Hace unos segundos";
@@ -67,6 +73,12 @@ namespace Gym_System.Core
         public string NombreMembresia { get; set; }
         public decimal Monto { get; set; }
         public DateTime Fecha { get; set; }
+
+        /// <summary>Fecha con hora real (dd/MM/yyyy HH:mm) o solo fecha si no tiene hora (#135).</summary>
+        public string FechaVisible
+        {
+            get { return FechaCobro.FormatearFechaOHora(Fecha, CultureInfo.CurrentCulture); }
+        }
     }
 
     /// <summary>Movimiento reciente de caja: un pago de membresía o una visita (pase de día).</summary>
@@ -85,12 +97,12 @@ namespace Gym_System.Core
             get
             {
                 DateTime hoy = DateTime.Today;
-                string hora = Fecha.ToString("H:mm");
-                if (Fecha.Date == hoy)
-                    return "Hoy " + hora;
-                if (Fecha.Date == hoy.AddDays(-1))
-                    return "Ayer " + hora;
-                return Fecha.ToString("dd/MM/yyyy") + " " + hora;
+                string dia = Fecha.Date == hoy
+                    ? "Hoy"
+                    : Fecha.Date == hoy.AddDays(-1)
+                        ? "Ayer"
+                        : Fecha.ToString("dd/MM/yyyy");
+                return (EsProducto || FechaCobro.TieneHora(Fecha)) ? dia + " " + Fecha.ToString("H:mm") : dia;
             }
         }
     }

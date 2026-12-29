@@ -99,7 +99,7 @@ namespace Sistema_Gimnasio
                 : comprobante.NombreSocio;
 
             AgregarCampo(campos, "Folio:", comprobante.Folio, resaltarValor: true);
-            AgregarCampo(campos, "Fecha:", comprobante.Fecha.ToString("dd/MM/yyyy HH:mm", CultureInfo.CurrentCulture));
+            AgregarCampo(campos, "Fecha:", comprobante.FechaVisible);
             AgregarCampo(campos, "Socio:", socioTexto);
             AgregarCampo(campos, "Concepto:", comprobante.Concepto);
             AgregarCampo(campos, "Vigencia:", comprobante.VigenciaVisible);

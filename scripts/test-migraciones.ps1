@@ -481,8 +481,11 @@ INSERT INTO dbo.AuditoriaOperaciones (operadorId, operadorUsuario, operadorRol, 
         Lotes(bd, "DISABLE TRIGGER dbo.TR_Miembros_VigenciaPago ON dbo.Miembros;");
         ResultadoMigraciones[] sinVinculo = { Resultado(bd), Resultado(bd, app) };
         Lotes(bd, Leer("database", "migrations", archivos.Single(a => a.StartsWith("018_", StringComparison.Ordinal))));
-        Comprobar("Con el trigger de la 018 deshabilitado se avisa de que está incompleta, y volver a aplicarla lo activa",
-            sinVinculo.All(r => r.Faltan.Count == 0 && string.Join(",", r.Incompletas) == "018" && r.Detalle.Contains("018 (incompleta)")) && !Resultado(bd, app).HayAviso, Resumen(sinVinculo[1]));
+        ResultadoMigraciones solo018 = Resultado(bd, app);
+        Lotes(bd, Leer("database", "migrations", archivos.Single(a => a.StartsWith("019_", StringComparison.Ordinal))));
+        Comprobar("Con el trigger de la 018 deshabilitado se avisa de que está incompleta; volver a aplicar 018 lo activa y pide la 019 hasta aplicarla",
+            sinVinculo.All(r => r.Faltan.Count == 0 && string.Join(",", r.Incompletas) == "018" && r.Detalle.Contains("018 (incompleta)")) &&
+            ExactoRol(solo018, "019") && !Resultado(bd, app).HayAviso, Resumen(sinVinculo[1]) + " -> " + Resumen(solo018));
         ResultadoMigraciones repuesta = Resultado(bd, app);
         Comprobar("Volver a aplicar la 011 repone el trigger y quita el aviso", !repuesta.HayAviso, Resumen(repuesta));
 
@@ -740,9 +743,14 @@ INSERT INTO dbo.SesionesOperador (OperadorId, TokenHash, ExpiraUtc, ExpiracionAb
         Comprobar("Instalación nueva: las restricciones de la 014 son confiables", restriccionesNuevas == sanas, restriccionesNuevas);
         Comprobar("Instalación nueva con database/SistemaGimnasio.sql, en solo lectura: sin aviso", ExactoRol(inicial), Resumen(inicial));
 
+        // Se mira la excepción tal como sale de Comprobar(), no GetBaseException(): si el servidor cierra la canalización antes de que
+        // el cliente lea el rechazo (4060), llega un SqlException 233 con un Win32Exception dentro, y la excepción base ya no es la de SQL.
         Exception error = null;
-        try { Resultado("NoExiste" + _sufijo); } catch (Exception ex) { error = ex.GetBaseException(); }
-        Comprobar("Si no puede comprobarse, informa del error en vez de anunciar migraciones ausentes", error is SqlException, error == null ? "sin error" : error.GetType().Name);
+        ResultadoMigraciones sinBase = null;
+        try { sinBase = Resultado("NoExiste" + _sufijo); } catch (Exception ex) { error = ex; }
+        var interno = error == null ? null : error.InnerException as System.ComponentModel.Win32Exception;
+        Comprobar("Si no puede comprobarse, informa del error en vez de anunciar migraciones ausentes", sinBase == null && error is SqlException,
+            sinBase != null ? "sin error: " + Resumen(sinBase) : error is SqlException ? Texto((SqlException)error) + (interno == null ? "" : " (Win32 " + interno.NativeErrorCode + ")") : error.ToString());
     }
 }
 '@

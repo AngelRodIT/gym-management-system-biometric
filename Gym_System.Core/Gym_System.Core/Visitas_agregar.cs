@@ -498,7 +498,7 @@ namespace Gym_System.Core
                 "Visita registrada correctamente: {0} · {1} · {2}.",
                 visita.Nombre,
                 VisitasValidador.FormatearPrecioConMoneda(visita.Precio),
-                VisitasValidador.FormatearFecha(visita.Fecha.Value));
+                FechaCobro.FormatearFechaOHora(visita.Fecha.Value, VisitasValidador.CulturaGimnasio));
 
             return VisitasCobroResultado.ExitoPersistencia(validacion, visita, confirmacion);
         }

@@ -164,8 +164,18 @@ namespace Gym_System.Core
         /// </summary>
         public long RegistrarVisita(string referencia, long? sesionEsperada, out bool yaRegistrada)
         {
+            DateTime? fechaGuardada;
+            return RegistrarVisita(referencia, sesionEsperada, out yaRegistrada, out fechaGuardada);
+        }
+
+        /// <summary>
+        /// Igual que <see cref="RegistrarVisita(string, long?, out bool)"/>, devolviendo también en <paramref name="fechaGuardada"/>
+        /// la fecha/hora exacta guardada en dbo.Visitas (con la migración 019; null si la base aún está en la 018).
+        /// </summary>
+        public long RegistrarVisita(string referencia, long? sesionEsperada, out bool yaRegistrada, out DateTime? fechaGuardada)
+        {
             string estado;
-            long? id = EjecutarSobreIntento("dbo.usp_Visita_Registrar", "Cobrar visita", referencia, sesionEsperada, out estado);
+            long? id = EjecutarSobreIntento("dbo.usp_Visita_Registrar", "Cobrar visita", referencia, sesionEsperada, out estado, out fechaGuardada);
             yaRegistrada = estado == "YA_REGISTRADA";
             if (!id.HasValue)
             {
@@ -182,7 +192,8 @@ namespace Gym_System.Core
         public long? AnularReferencia(string referencia, long? sesionEsperada = null)
         {
             string estado;
-            long? id = EjecutarSobreIntento("dbo.usp_Visita_AnularReferencia", "Anular intento de visita", referencia, sesionEsperada, out estado);
+            DateTime? fechaGuardada;
+            long? id = EjecutarSobreIntento("dbo.usp_Visita_AnularReferencia", "Anular intento de visita", referencia, sesionEsperada, out estado, out fechaGuardada);
             if (!id.HasValue && estado != "ANULADA")
             {
                 throw new InvalidOperationException("SQL Server no confirmó la anulación del intento de visita.");
@@ -215,7 +226,7 @@ namespace Gym_System.Core
         {
             using (SqlConnection conn = Abrir())
             using (SqlCommand cmd = new SqlCommand(antes + @"
-                SELECT TOP (1) r.ReferenciaOperacion, r.Nombre, r.Precio, r.Fecha, r.MedioPago, r.OperadorUsuario, ISNULL(v.RegistradoUtc, r.EmitidaUtc),
+                SELECT TOP (1) r.ReferenciaOperacion, r.Nombre, r.Precio, ISNULL(v.fecha, r.Fecha), r.MedioPago, r.OperadorUsuario, ISNULL(v.RegistradoUtc, r.EmitidaUtc),
                        CASE WHEN v.id IS NOT NULL THEN 1 WHEN r.AnuladaUtc IS NOT NULL THEN 2
                             WHEN r.EmitidaUtc <= DATEADD(HOUR, -@Horas, SYSUTCDATETIME()) THEN 3 ELSE 0 END
                 FROM dbo.VisitasReferencias r
@@ -243,11 +254,22 @@ namespace Gym_System.Core
             }
         }
 
-        private long? EjecutarSobreIntento(string procedimiento, string contexto, string referencia, long? sesionEsperada, out string estado)
+        private static bool AdmiteFechaGuardada(SqlConnection conn)
+        {
+            using (SqlCommand cmd = new SqlCommand(
+                "SELECT CASE WHEN EXISTS (SELECT 1 FROM sys.parameters WHERE object_id = OBJECT_ID(N'dbo.usp_Visita_Registrar', N'P') AND name = N'@FechaGuardada') THEN 1 ELSE 0 END;",
+                conn))
+            {
+                return (int)cmd.ExecuteScalar() == 1;
+            }
+        }
+
+        private long? EjecutarSobreIntento(string procedimiento, string contexto, string referencia, long? sesionEsperada, out string estado, out DateTime? fechaGuardada)
         {
             const PermisoOperacion permiso = PermisoOperacion.CobrarVisita;
             long generacion;
             OperadorAutenticado operador = Autorizacion.Exigir(permiso, contexto, sesionEsperada, out generacion);
+            fechaGuardada = null;
             using (SqlConnection conn = Abrir())
             using (SqlCommand cmd = Procedimiento(procedimiento, conn, CobroReferencia.Normalizar(referencia)))
             {
@@ -255,8 +277,20 @@ namespace Gym_System.Core
                 id.Direction = ParameterDirection.Output;
                 SqlParameter resultado = cmd.Parameters.Add("@Estado", SqlDbType.NVarChar, 30);
                 resultado.Direction = ParameterDirection.Output;
+                SqlParameter fechaOut = null;
+                if (string.Equals(procedimiento, "dbo.usp_Visita_Registrar", StringComparison.Ordinal) && AdmiteFechaGuardada(conn))
+                {
+                    fechaOut = cmd.Parameters.Add("@FechaGuardada", SqlDbType.DateTime);
+                    fechaOut.Direction = ParameterDirection.Output;
+                }
+
                 Ejecutar(cmd, operador, permiso, generacion);
                 estado = resultado.Value as string;
+                if (fechaOut != null && fechaOut.Value != null && fechaOut.Value != DBNull.Value)
+                {
+                    fechaGuardada = (DateTime)fechaOut.Value;
+                }
+
                 return id.Value as long?;
             }
         }

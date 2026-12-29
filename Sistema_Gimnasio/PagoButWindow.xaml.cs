@@ -1493,7 +1493,7 @@ namespace Sistema_Gimnasio
                     ? string.Format(CultureInfo.CurrentCulture, "{0} (ID #{1})", c.NombreSocio, c.IdMiembro.Value)
                     : c.NombreSocio;
                 txtCompConcepto.Text = c.Concepto;
-                txtCompFecha.Text = c.Fecha.ToString("dd/MM/yyyy HH:mm", CultureInfo.CurrentCulture);
+                txtCompFecha.Text = c.FechaVisible;
                 txtCompMonto.Text = TextoImporte(c.Monto, c.Periodos, c.PrecioPorPeriodo);
                 txtCompMedioPago.Text = c.MedioPagoVisible;
                 txtCompVigencia.Text = c.VigenciaVisible;

@@ -259,7 +259,11 @@ namespace Gym_System.Core
                 new Marca { Tipo = TipoMarca.Trigger, Objeto = "Miembros", Elemento = "TR_Miembros_VigenciaPago", EsProteccion = true })
             {
                 ConsecuenciaIncompleta = "Cobros: todo funciona, pero la base no garantiza qué pago dio la vigencia de cada socio."
-            }
+            },
+            new Migracion("019_hora_cobro.sql",
+                "Visitas: se cobran igual, pero los pases de día de hoy se guardan sin hora (00:00).",
+                // Volver a ejecutar la 018 sin la 019 después devuelve la versión anterior de usp_Visita_Registrar, sin @FechaGuardada.
+                Parametro("usp_Visita_Registrar", "@FechaGuardada"))
         };
 
         /// <summary>

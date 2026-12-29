@@ -37,8 +37,8 @@
  - Ventas de productos (migraciones 016 y 017): dbo.CategoriasProducto, dbo.Productos, dbo.Ventas, dbo.VentasDetalle,
    dbo.VentasCanceladas, dbo.VentasReferenciasAnuladas y dbo.VentasReferenciasEmitidas solo SELECT y DENY INSERT, UPDATE, DELETE;
    se escriben únicamente por sus procedimientos con token (catálogo y cancelación exigen administrador). dbo.vw_Ingresos: SELECT.
- - Visitas (migración 018): dbo.VisitasReferencias solo SELECT y DENY INSERT, UPDATE, DELETE; la escriben sus tres procedimientos con
-   token. dbo.fn_DiaGimnasio: EXECUTE, porque da el día de registro de cada fila nueva de dbo.Pagos y dbo.Visitas.
+ - Visitas (migraciones 018 y 019): dbo.VisitasReferencias solo SELECT y DENY INSERT, UPDATE, DELETE; la escriben sus tres procedimientos con
+   token (019 actualiza dbo.usp_Visita_Registrar con la hora real del gimnasio). dbo.fn_DiaGimnasio: EXECUTE, porque da el día de registro de cada fila nueva de dbo.Pagos y dbo.Visitas.
  - dbo.SesionesOperador (migración 006): sin acceso directo; solo EXECUTE de los procedimientos de sesión y operadores.
    dbo.ConfiguracionGimnasio: solo SELECT (la zona horaria y la reparación de 004 son solo DBA).
  - dbo.AuditoriaLoginRechazado (migración 008): sin acceso directo (cuenta real de los logins rechazados, solo DBA);

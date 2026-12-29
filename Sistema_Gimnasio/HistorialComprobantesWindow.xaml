@@ -70,7 +70,7 @@
                   MouseDoubleClick="dgComprobantes_MouseDoubleClick">
             <DataGrid.Columns>
                 <DataGridTextColumn Header="Folio" Binding="{Binding Folio}" Width="110"/>
-                <DataGridTextColumn Header="Fecha" Binding="{Binding Fecha, StringFormat=dd/MM/yyyy HH:mm}" Width="125"/>
+                <DataGridTextColumn Header="Fecha" Binding="{Binding FechaVisible}" SortMemberPath="Fecha" Width="130"/>
                 <DataGridTextColumn Header="Concepto" Binding="{Binding Concepto}" Width="*"/>
                 <DataGridTextColumn Header="Medio de pago" Binding="{Binding MedioPagoVisible}" Width="115"/>
                 <DataGridTextColumn Header="Monto" Binding="{Binding Monto, StringFormat=C}" Width="90"/>
