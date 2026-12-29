@@ -988,6 +988,25 @@ namespace Gym_System.Tests
                         throw new Exception("El historial coherente no cubrió el 15/06.");
                 });
 
+                Ejecutar(resultados, "Vigencia histórica (#135): dos cobros del mismo día, el primero con hora y el segundo a las 00:00, no son inconsistentes", () =>
+                {
+                    DateTime i, f;
+                    List<PagoVigenciaHistorico> mismoDia = new List<PagoVigenciaHistorico>
+                    {
+                        new PagoVigenciaHistorico { Id = 1, Fecha = new DateTime(2026, 6, 1, 17, 30, 0), Duracion = 1, UnidadDuracion = "Meses" },
+                        new PagoVigenciaHistorico { Id = 2, Fecha = new DateTime(2026, 6, 1), Duracion = 1, UnidadDuracion = "Meses" }
+                    };
+                    ResultadoVigenciaHistorica r = VigenciaHistorica.Evaluar(mismoDia, new DateTime(2026, 7, 15), out i, out f);
+                    if (r != ResultadoVigenciaHistorica.Cubre || i.Date != new DateTime(2026, 6, 1) || f.Date != new DateTime(2026, 8, 1))
+                        throw new Exception("Dos cobros del mismo día no cubrieron el 15/07: " + r + " (" + i + " - " + f + ").");
+
+                    // Un día anterior sigue siendo inconsistente, aunque la diferencia sea de minutos.
+                    mismoDia[1].Fecha = new DateTime(2026, 5, 31, 23, 59, 0);
+                    r = VigenciaHistorica.Evaluar(mismoDia, new DateTime(2026, 6, 15), out i, out f);
+                    if (r != ResultadoVigenciaHistorica.Inconsistente)
+                        throw new Exception("Un cobro fechado el día anterior no se marcó inconsistente: " + r + ".");
+                });
+
                 Ejecutar(resultados, "Cambio de horario (#39): caída de la 1.ª 01:50 a la 2.ª 01:10 se valida en UTC tras convertir con la ocurrencia indicada", () =>
                 {
                     TimeZoneInfo pst = TimeZoneInfo.FindSystemTimeZoneById("Pacific Standard Time");

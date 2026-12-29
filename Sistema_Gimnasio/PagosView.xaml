@@ -157,7 +157,7 @@
                                                 ElementStyle="{StaticResource NameText}"/>
                             <DataGridTextColumn Header="Plan" Binding="{Binding NombreMembresia}" Width="0.7*" MinWidth="120"
                                                 ElementStyle="{StaticResource TableText}"/>
-                            <DataGridTextColumn Header="Fecha" Binding="{Binding Fecha, StringFormat=dd/MM/yyyy}" Width="130"
+                            <DataGridTextColumn Header="Fecha" Binding="{Binding FechaVisible}" SortMemberPath="Fecha" Width="150"
                                                 ElementStyle="{StaticResource TableText}"/>
                             <DataGridTextColumn Header="Monto" Binding="{Binding Monto, StringFormat=C2}" Width="140"
                                                 HeaderStyle="{StaticResource PriceHeader}" ElementStyle="{StaticResource PriceText}"/>

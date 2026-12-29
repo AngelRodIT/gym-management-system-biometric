@@ -4699,7 +4699,7 @@ namespace Gym_System.Tests
                                     pulsar(win.btnRevisarResumen);
                                     exigir(fechaResumen() == corta(hoy), "el resumen nuevo no lleva la fecha nueva: " + fechaResumen());
                                     confirmar(win, tactil);
-                                    exigir(win.CobroConfirmado && win.Coordinador.ComprobanteConfirmado.Fecha == hoy, "no se cobró con la fecha nueva");
+                                    exigir(win.CobroConfirmado && win.Coordinador.ComprobanteConfirmado.Fecha.Date == hoy && FechaCobro.TieneHora(win.Coordinador.ComprobanteConfirmado.Fecha), "no se cobró con la fecha nueva y su hora real");
 
                                     // Abierta desde ayer sin resumen: al revisarlo ya sale la fecha de hoy.
                                     fijarZona(zonaAntes);
@@ -4743,6 +4743,9 @@ namespace Gym_System.Tests
                             finally
                             {
                                 fijarZona(zonaPrevia);
+                                Autorizacion.ConfigurarValidadorOperador(id => id == recepcionOperadorId
+                                    ? new OperadorResumen(id, "recep.sql.comp", "Recepcion SQL Comprobantes", RolOperador.Recepcion, true, false, relojUtc)
+                                    : new OperadorResumen(id, "admin.sql.comp", "Admin SQL Comprobantes", RolOperador.Admin, true, false, relojUtc));
                             }
                         });
                     });
@@ -4840,12 +4843,15 @@ namespace Gym_System.Tests
                                     exigir(win.Coordinador.EstadoActual == EstadoInterfazCobro.Seleccion && win.datePickerPago.SelectedDate == hoy && contar("ReferenciasCobroAnuladas", "ReferenciaOperacion = N'" + referencia + "'") == 1, "no anuló el intento de ayer");
                                     llegarAlResumen(win);
                                     confirmar(win, tactil);
-                                    exigir(win.CobroConfirmado && win.Coordinador.ComprobanteConfirmado.Fecha == hoy && pagosDe(socio).StartsWith("1|", StringComparison.Ordinal), "no cobró de nuevo con la fecha de hoy");
+                                    exigir(win.CobroConfirmado && win.Coordinador.ComprobanteConfirmado.Fecha.Date == hoy && FechaCobro.TieneHora(win.Coordinador.ComprobanteConfirmado.Fecha) && pagosDe(socio).StartsWith("1|", StringComparison.Ordinal), "no cobró de nuevo con la fecha de hoy y su hora real");
                                 }
                             }
                             finally
                             {
                                 fijarZona(zonaPrevia);
+                                Autorizacion.ConfigurarValidadorOperador(id => id == recepcionOperadorId
+                                    ? new OperadorResumen(id, "recep.sql.comp", "Recepcion SQL Comprobantes", RolOperador.Recepcion, true, false, relojUtc)
+                                    : new OperadorResumen(id, "admin.sql.comp", "Admin SQL Comprobantes", RolOperador.Admin, true, false, relojUtc));
                             }
                         });
                     });
@@ -4975,6 +4981,77 @@ namespace Gym_System.Tests
                         }
                         finally { ejecutar("ALTER DATABASE " + basePrueba + " SET RECURSIVE_TRIGGERS OFF;"); }
                         if (vinculo(socio) != suyo || vinculo(otro) != "NULL") throw new Exception("Varias filas: " + vinculo(socio) + " y " + vinculo(otro));
+                    });
+
+                    // ---- #135: hora real en cobros de hoy, sin inventar hora en otras fechas ni registros anteriores ----
+                    Ejecutar(resultados, "SQL (#135): cobro de membresía de hoy guarda la hora real sin romper vigencias, idempotencia ni reportes; otras fechas y registros previos no inventan hora", () =>
+                    {
+                        // Regla pura: fecha de hoy sin hora toma la hora real (00:00:00 exactas -> 00:00:01); otras fechas o con hora explícita se conservan.
+                        DateTime diaPuro = new DateTime(2026, 12, 29);
+                        DateTime conHora = FechaCobro.CombinarHoraSiEsHoy(diaPuro, new DateTime(2026, 12, 29, 14, 3, 25));
+                        DateTime medianocheReal = FechaCobro.CombinarHoraSiEsHoy(diaPuro, new DateTime(2026, 12, 29, 0, 0, 0));
+                        DateTime pasadaPura = FechaCobro.CombinarHoraSiEsHoy(diaPuro.AddDays(-1), new DateTime(2026, 12, 29, 14, 3, 25));
+                        DateTime explicita = FechaCobro.CombinarHoraSiEsHoy(new DateTime(2026, 12, 29, 9, 15, 0), new DateTime(2026, 12, 29, 14, 3, 25));
+                        if (conHora != new DateTime(2026, 12, 29, 14, 3, 25) || !FechaCobro.TieneHora(conHora) ||
+                            medianocheReal != new DateTime(2026, 12, 29, 0, 0, 1) || !FechaCobro.TieneHora(medianocheReal) ||
+                            FechaCobro.FormatearFechaOHora(medianocheReal, CultureInfo.InvariantCulture) != "29/12/2026 00:00" ||
+                            pasadaPura != diaPuro.AddDays(-1) || FechaCobro.TieneHora(pasadaPura) ||
+                            FechaCobro.FormatearFechaOHora(pasadaPura, CultureInfo.InvariantCulture) != "28/12/2026" ||
+                            explicita != new DateTime(2026, 12, 29, 9, 15, 0))
+                            throw new Exception("Regla pura CombinarHoraSiEsHoy/FormatearFechaOHora incorrecta.");
+
+                        // Formato en Pagos recientes (ActividadReciente.FechaTexto) y Pagos del periodo (PagoPeriodo.FechaVisible): sin inventar 0:00 / 00:00.
+                        DateTime hoyLocal = DateTime.Today;
+                        ActividadReciente hoySinHora = new ActividadReciente { Fecha = hoyLocal };
+                        ActividadReciente hoyConHora = new ActividadReciente { Fecha = hoyLocal.AddHours(14).AddMinutes(3) };
+                        ActividadReciente ayerSinHora = new ActividadReciente { Fecha = hoyLocal.AddDays(-1) };
+                        ActividadReciente antiguaSinHora = new ActividadReciente { Fecha = new DateTime(2026, 1, 15) };
+                        if (hoySinHora.FechaTexto != "Hoy" || hoyConHora.FechaTexto != "Hoy 14:03" ||
+                            ayerSinHora.FechaTexto != "Ayer" || antiguaSinHora.FechaTexto != "15/01/2026")
+                            throw new Exception("ActividadReciente.FechaTexto incorrecto: " + hoySinHora.FechaTexto + " / " + hoyConHora.FechaTexto + " / " + ayerSinHora.FechaTexto + " / " + antiguaSinHora.FechaTexto);
+
+                        // Cobro real de hoy: guarda hora del servidor, mantiene vigencia en día calendario, soporta reintento idempotente y cuadra reportes.
+                        long socio = crearSocio("Socio Hora 135");
+                        DateTime hoySrv = miembrosRuntime.ObtenerFechaDelDia();
+                        string refHoy = CobroReferencia.GenerarNueva();
+                        ResumenCobro resHoy = miembrosRuntime.PrepararResumenCobro(socio, idPlanMes60, hoySrv);
+                        if (!miembrosRuntime.RegistrarPago(socio, idPlanMes60, hoySrv, resHoy.Monto, refHoy, "Efectivo", resHoy.CrearInstantaneaPlan(), Reconocidos(miembrosRuntime, socio)))
+                            throw new Exception("No se registró el cobro de hoy.");
+                        ComprobanteInterno compHoy = miembrosRuntime.UltimoResultadoPago.Comprobante;
+                        if (compHoy == null || compHoy.Fecha.Date != hoySrv || !FechaCobro.TieneHora(compHoy.Fecha) || !compHoy.FechaVisible.Contains(":"))
+                            throw new Exception("El comprobante de hoy no guardó ni mostró hora real: " + (compHoy == null ? "null" : compHoy.Fecha.ToString("O") + " / " + compHoy.FechaVisible));
+
+                        // Vigencia del socio queda en día calendario (00:00:00), no desplazada por la hora del cobro.
+                        string vigSocio = valor("SELECT CONCAT(CONVERT(NVARCHAR(30), fechaInicio, 126), N'|', CONVERT(NVARCHAR(30), fechaFin, 126)) FROM dbo.Miembros WHERE id = " + socio + ";");
+                        if (vigSocio != resHoy.NuevaVigenciaInicio.ToString("yyyy-MM-dd'T'00:00:00", CultureInfo.InvariantCulture) + "|" + resHoy.NuevaVigenciaFin.ToString("yyyy-MM-dd'T'00:00:00", CultureInfo.InvariantCulture))
+                            throw new Exception("La vigencia se desplazó por la hora del cobro: " + vigSocio);
+
+                        // Reintento idempotente con fecha sin hora (hoySrv) devuelve el mismo pago con la hora original.
+                        if (!miembrosRuntime.RegistrarPago(socio, idPlanMes60, hoySrv, resHoy.Monto, refHoy, "Efectivo", resHoy.CrearInstantaneaPlan(), Reconocidos(miembrosRuntime, socio)) ||
+                            !miembrosRuntime.UltimoResultadoPago.FueReintentoIdempotente ||
+                            miembrosRuntime.UltimoResultadoPago.Pago.Fecha != compHoy.Fecha)
+                            throw new Exception("El reintento idempotente no conservó la hora original.");
+
+                        // Cobro de administración con fecha pasada: conserva 00:00:00 y no inventa hora en comprobante ni listados.
+                        DateTime fechaPasada = hoySrv.AddDays(-4);
+                        string refPasada = CobroReferencia.GenerarNueva();
+                        using (SesionOperador.UsarContextoTemporal(opAdmin, relojUtc))
+                        {
+                            ResumenCobro resPas = miembrosRuntime.PrepararResumenCobro(socio, idPlanMes60, fechaPasada);
+                            if (!miembrosRuntime.RegistrarPago(socio, idPlanMes60, fechaPasada, resPas.Monto, refPasada, "Tarjeta", resPas.CrearInstantaneaPlan(), Reconocidos(miembrosRuntime, socio)))
+                                throw new Exception("Admin no pudo cobrar con fecha pasada.");
+                            ComprobanteInterno compPas = miembrosRuntime.UltimoResultadoPago.Comprobante;
+                            if (compPas == null || compPas.Fecha != fechaPasada || FechaCobro.TieneHora(compPas.Fecha) || compPas.FechaVisible.Contains(":"))
+                                throw new Exception("El cobro con fecha pasada inventó una hora: " + (compPas == null ? "null" : compPas.Fecha.ToString("O") + " / " + compPas.FechaVisible));
+
+                            Pagos_conexion reportes = new Pagos_conexion(runtimeConnectionString);
+                            PagoPeriodo ppHoy = reportes.ObtenerPagosDelPeriodo(hoySrv, hoySrv).FirstOrDefault(p => p.IdPago == compHoy.IdPago);
+                            PagoPeriodo ppPas = reportes.ObtenerPagosDelPeriodo(fechaPasada, fechaPasada).FirstOrDefault(p => p.IdPago == compPas.IdPago);
+                            if (ppHoy == null || !ppHoy.FechaVisible.Contains(":") || ppPas == null || ppPas.FechaVisible.Contains(":"))
+                                throw new Exception("ObtenerPagosDelPeriodo no incluyó o no formateó bien los cobros: hoy=" + (ppHoy == null ? "null" : ppHoy.FechaVisible) + ", pasada=" + (ppPas == null ? "null" : ppPas.FechaVisible));
+                            if (reportes.ObtenerTotalDias(hoySrv) < compHoy.Monto)
+                                throw new Exception("ObtenerTotalDias no incluyó el cobro de hoy con hora real.");
+                        }
                     });
                 }
                 finally
@@ -6715,7 +6792,7 @@ DELETE FROM dbo.Pagos WHERE id IN ($idPagoHuerfanoRefMal, $idPagoHuerfanoOk) OR 
 
                 $effectiveRuntimeCs = if ($isIntegratedOnly) { $adminDbBuilder.ConnectionString } else { $runtimeDbBuilder.ConnectionString }
                 $effectiveRcsiRuntimeCs = if ($isIntegratedOnly) { $rcsiDbBuilder.ConnectionString } else { $rcsiRuntimeDbBuilder.ConnectionString }
-                $minSqlCases = 47
+                $minSqlCases = 48
 
                 # #60: la aplicación nueva sobre la base sin la 014; después se aplica dos veces y los pagos anteriores quedan con un periodo.
                 if ($null -ne $compiledAssembly) {
@@ -6807,7 +6884,7 @@ DELETE FROM dbo.Pagos WHERE id IN ($idPagoHuerfanoRefMal, $idPagoHuerfanoOk) OR 
 
 Write-Host "`n======================================================================" -ForegroundColor Cyan
 Write-Host " Comprobaciones ejecutadas: $($script:totalChecks) (Pasaron: $($script:passedChecks), Fallaron: $($script:failedChecks))" -ForegroundColor Cyan
-$minTotalChecks = if ($RequireSql) { 198 } else { 53 }
+$minTotalChecks = if ($RequireSql) { 199 } else { 53 }
 if ($script:totalChecks -lt $minTotalChecks) {
     Write-Host " Validación Issue #13: FALLO (se esperaban al menos $minTotalChecks comprobaciones, ejecutadas: $($script:totalChecks))" -ForegroundColor Red
     Write-Host "======================================================================" -ForegroundColor Cyan

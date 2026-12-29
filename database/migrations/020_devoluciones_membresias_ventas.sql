@@ -4,7 +4,7 @@
  Archivo: database/migrations/020_devoluciones_membresias_ventas.sql
  Motor: Microsoft SQL Server 2019+ / 2022 / SQL Server Express
 
- USO VÍA SQLCMD (tras 001 a 018; 019 reservada para #135):
+ USO VÍA SQLCMD (tras 001 a 019):
    sqlcmd -S .\SQLEXPRESS01 -E -d SistemaGimnasio -b -i database/migrations/020_devoluciones_membresias_ventas.sql
 
  PROPÓSITO (#139, reglas decididas en #16 y Docs/CIERRE_CAJA.md):
@@ -52,7 +52,7 @@ IF OBJECT_ID(N'dbo.Pagos', N'U') IS NULL
     OR COL_LENGTH(N'dbo.Pagos', N'VigenciaPreviaGuardada') IS NULL
     OR COL_LENGTH(N'dbo.Miembros', N'VigenciaPagoId') IS NULL
 BEGIN
-    RAISERROR(N'ERROR: A la base de datos [%s] le faltan migraciones anteriores. Aplica antes las migraciones 001 a 018.', 16, 1, @DbName);
+    RAISERROR(N'ERROR: A la base de datos [%s] le faltan migraciones anteriores. Aplica antes las migraciones 001 a 019.', 16, 1, @DbName);
     RETURN;
 END;
 

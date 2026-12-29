@@ -4155,7 +4155,8 @@ CREATE OR ALTER PROCEDURE dbo.usp_Visita_Registrar
     @ReferenciaOperacion NVARCHAR(64),
     @InstalacionId UNIQUEIDENTIFIER,
     @VisitaId BIGINT = NULL OUTPUT,
-    @Estado NVARCHAR(30) = NULL OUTPUT
+    @Estado NVARCHAR(30) = NULL OUTPUT,
+    @FechaGuardada DATETIME = NULL OUTPUT
 WITH EXECUTE AS OWNER
 AS
 BEGIN
@@ -4164,6 +4165,8 @@ BEGIN
     -- auditoría guarda a quien la ejecuta. Si la visita ya existe la devuelve (YA_REGISTRADA), sin límite de tiempo y sin cobrar otra vez.
     -- Si no, rechaza una referencia sin emitir (50172), anulada o de hace más de 12 horas (50173), o de otra instalación durante sus
     -- primeros 5 minutos (50177): puede estar cobrándola.
+    -- Hora real (#135): si la fecha autorizada es hoy y no trae hora (00:00:00), guarda la hora actual del gimnasio (ZonaHorariaGimnasio
+    -- o la del servidor, igual que Ventas); para otra fecha conserva 00:00:00 sin inventar hora.
     SET NOCOUNT ON;
     SET XACT_ABORT ON;
     -- Muy por debajo de los 30 s que espera la aplicación. Vale para cada bloqueo, incluidos los de la validación de la sesión.
@@ -4171,11 +4174,13 @@ BEGIN
 
     SET @VisitaId = NULL;
     SET @Estado = NULL;
+    SET @FechaGuardada = NULL;
 
     DECLARE @Ref NVARCHAR(64) = LTRIM(RTRIM(@ReferenciaOperacion));
     DECLARE @SesionId BIGINT, @OperadorId BIGINT, @Usuario NVARCHAR(50), @Rol NVARCHAR(20), @ClaveHash NVARCHAR(256);
     DECLARE @Nombre NVARCHAR(100), @Fecha DATETIME, @Precio DECIMAL(10,2), @Medio NVARCHAR(40), @CobroId BIGINT, @CobroUsuario NVARCHAR(50);
     DECLARE @Instalacion UNIQUEIDENTIFIER, @EmitidaUtc DATETIME2(3), @AnuladaUtc DATETIME2(3), @AhoraUtc DATETIME2(3);
+    DECLARE @Zona NVARCHAR(128), @AhoraLocal DATETIME, @FechaGuardar DATETIME;
     DECLARE @Insertada TABLE (id BIGINT NOT NULL);
 
     BEGIN TRY
@@ -4206,7 +4211,7 @@ BEGIN
         IF @Nombre IS NULL
             THROW 50172, N'Esta visita no se preparó antes de cobrarla. No se cobró nada: vuelve a capturarla.', 1;
 
-        SELECT @VisitaId = id FROM dbo.Visitas WHERE ReferenciaOperacion = @Ref;
+        SELECT @VisitaId = id, @FechaGuardada = fecha FROM dbo.Visitas WHERE ReferenciaOperacion = @Ref;
         IF @VisitaId IS NOT NULL
         BEGIN
             SET @Estado = N'YA_REGISTRADA';
@@ -4224,17 +4229,31 @@ BEGIN
         IF @EmitidaUtc > DATEADD(MINUTE, -5, @AhoraUtc) AND (@InstalacionId IS NULL OR @InstalacionId <> @Instalacion)
             THROW 50177, N'Otro puesto empezó esta visita hace menos de 5 minutos y puede estar cobrándola. Espera e inténtalo de nuevo.', 1;
 
-        INSERT INTO dbo.Visitas (nombre, fecha, precio, MedioPago, OperadorId, OperadorUsuario, ReferenciaOperacion)
+        -- Hora local del gimnasio: con ZonaHorariaGimnasio o, sin ella, la del servidor SQL.
+        SELECT @Zona = Valor FROM dbo.ConfiguracionGimnasio WHERE Clave = N'ZonaHorariaGimnasio';
+        IF @Zona IS NOT NULL AND EXISTS (SELECT 1 FROM sys.time_zone_info WHERE name = @Zona)
+            SET @AhoraLocal = CONVERT(DATETIME, CONVERT(DATETIME2(3), (CAST(@AhoraUtc AS DATETIMEOFFSET(3)) AT TIME ZONE @Zona)));
+        ELSE
+            SET @AhoraLocal = CONVERT(DATETIME, SYSDATETIME());
+
+        -- Si coincide con las 00:00:00 exactas se adelanta 1 s para distinguir un cobro real de medianoche de un registro sin hora.
+        IF @Fecha = CONVERT(DATETIME, CONVERT(DATE, @Fecha)) AND CONVERT(DATE, @Fecha) = CONVERT(DATE, @AhoraLocal)
+            SET @FechaGuardar = CASE WHEN @AhoraLocal = CONVERT(DATETIME, CONVERT(DATE, @AhoraLocal)) THEN DATEADD(SECOND, 1, @AhoraLocal) ELSE @AhoraLocal END;
+        ELSE
+            SET @FechaGuardar = @Fecha;
+
+        INSERT INTO dbo.Visitas (nombre, fecha, precio, RegistradoUtc, DiaRegistro, MedioPago, OperadorId, OperadorUsuario, ReferenciaOperacion)
         OUTPUT INSERTED.id INTO @Insertada (id)
-        VALUES (@Nombre, @Fecha, @Precio, @Medio, @CobroId, @CobroUsuario, @Ref);
+        VALUES (@Nombre, @FechaGuardar, @Precio, @AhoraUtc, CONVERT(DATE, @AhoraLocal), @Medio, @CobroId, @CobroUsuario, @Ref);
 
         SELECT @VisitaId = id FROM @Insertada;
+        SET @FechaGuardada = @FechaGuardar;
 
         INSERT INTO dbo.AuditoriaOperaciones
             (fechaUtc, operadorId, operadorUsuario, operadorRol, categoria, operacion, entidad, entidadId, motivo, detalle, resultado, trimestre)
         VALUES
             (CAST(@AhoraUtc AS DATETIME2(0)), @OperadorId, @Usuario, @Rol, N'COBRO', N'COBRO_VISITA', N'Visita', @VisitaId, NULL,
-             LEFT(N'Monto=' + CONVERT(NVARCHAR(20), @Precio) + N' MXN; Fecha=' + CONVERT(NCHAR(10), @Fecha, 23) + N'; MedioPago=' + @Medio +
+             LEFT(N'Monto=' + CONVERT(NVARCHAR(20), @Precio) + N' MXN; Fecha=' + CONVERT(NCHAR(10), @FechaGuardar, 23) + N'; MedioPago=' + @Medio +
                   N'; Cobro=' + @CobroUsuario + N'; Ref=' + @Ref, 500),
              N'EXITOSO',
              CAST(YEAR(@AhoraUtc) AS NCHAR(4)) + N'-Q' + CAST(DATEPART(QUARTER, @AhoraUtc) AS NCHAR(1)));
@@ -4247,6 +4266,7 @@ BEGIN
             ROLLBACK TRANSACTION;
         SET @VisitaId = NULL;
         SET @Estado = NULL;
+        SET @FechaGuardada = NULL;
         IF ERROR_NUMBER() = 1222
             THROW 50160, N'Otra operación tiene ocupados los datos de la visita y el servidor dejó de esperar. Verifica su estado antes de cobrar otra.', 1;
         THROW;
