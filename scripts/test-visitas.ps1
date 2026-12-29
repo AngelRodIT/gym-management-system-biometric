@@ -119,9 +119,9 @@ if ($allFilesExist) {
 
     $hasMxnFormatInXaml = ($viewXamlText -match 'xml:lang="es-MX"') -and
                           ($viewXamlText -match 'StringFormat=C2,\s*ConverterCulture=es-MX') -and
-                          ($viewXamlText -match 'StringFormat=dd/MM/yyyy,\s*ConverterCulture=es-MX')
+                          ($viewXamlText -match 'Binding="\{Binding fechaTexto\}"\s+SortMemberPath="fecha"')
     Assert-Check "VisitasView aplica moneda MXN y formato regional es-MX" $hasMxnFormatInXaml `
-        $(if ($hasMxnFormatInXaml) { "VisitasView.xaml configura es-MX, formato C2 y fecha dd/MM/yyyy" } else { "Falta configuración de cultura es-MX o formatos en VisitasView.xaml" })
+        $(if ($hasMxnFormatInXaml) { "VisitasView.xaml configura es-MX, formato C2 y columna Fecha con fechaTexto ordenada por fecha" } else { "Falta configuración de cultura es-MX o formatos en VisitasView.xaml" })
 
     $noUiInCore = -not (($agregarText + "`n" + $conexionText) -match '\bMessageBox\b|System\.Windows\.Forms')
     Assert-Check "Core de visitas sin MessageBox ni WinForms" $noUiInCore `
@@ -1508,7 +1508,8 @@ namespace Gym_System.Tests
                     Exigir(vista.panelMedioPago.Visibility == Visibility.Collapsed && vista.colMedioPago.Visibility == Visibility.Collapsed, "pide o muestra el medio.");
                     Capturar(vista, "Sin 018 nueva", "50", null);
                     Pulsar(vista.regPagoButton);
-                    Exigir(Filas("Sin 018 nueva") == 1 && vista.txtEstadoFormulario.Text.StartsWith("Visita registrada correctamente", StringComparison.Ordinal), vista.txtEstadoFormulario.Text);
+                    Exigir(Filas("Sin 018 nueva") == 1 && vista.txtEstadoFormulario.Text.StartsWith("Visita registrada correctamente", StringComparison.Ordinal) &&
+                        Escalar("SELECT COUNT(*) FROM dbo.Visitas WHERE nombre = N'Sin 018 nueva' AND fecha <> CONVERT(DATETIME, CONVERT(DATE, fecha));") == 1, vista.txtEstadoFormulario.Text);
                 }));
                 Probar(resultados, "sin la 018, la aplicación anterior cobra", () =>
                 {
@@ -1785,6 +1786,80 @@ namespace Gym_System.Tests
                     });
                     Exigir(Filas("Permisos") == 0, "se registró la visita.");
                     Exigir(EjecutarSql("usp_Visita_AnularReferencia", a, r, Puesto) == "ANULADA", "no se pudo anular al final.");
+                });
+            });
+        }
+
+        /// <summary>Migración 019 (#135): hora real del gimnasio en pases de día de hoy, sin inventar hora en otras fechas ni registros previos.</summary>
+        public static List<KeyValuePair<string, string>> Con019(string adminCs, string runtimeCs, string usuarioRuntime)
+        {
+            return Correr(adminCs, runtimeCs, usuarioRuntime, resultados =>
+            {
+                Sql("DELETE FROM dbo.Visitas; DELETE FROM dbo.VisitasReferencias;");
+
+                Probar(resultados, "con la 019, pase de día de hoy guarda hora real del servidor, se ve en listado/confirmación y el reintento la conserva", () => EnSesion("visitas.a", () =>
+                {
+                    // Registro previo (00:00:00) del mismo día para comprobar que no inventa hora en el listado.
+                    ComoRol(string.Format(InsertAnterior, "Visita previa 019"));
+                    VisitasView vista = Abrir();
+                    Capturar(vista, "Visita hora real 019", "80", "Efectivo");
+                    Pulsar(vista.regPagoButton);
+                    Exigir(vista.txtEstadoFormulario.Text.StartsWith("Visita registrada correctamente", StringComparison.Ordinal) &&
+                        System.Text.RegularExpressions.Regex.IsMatch(vista.txtEstadoFormulario.Text, @"\d{2}/\d{2}/\d{4} \d{2}:\d{2}\.$"), "confirmación sin hora: " + vista.txtEstadoFormulario.Text);
+                    Exigir(Escalar("SELECT COUNT(*) FROM dbo.Visitas WHERE nombre = N'Visita hora real 019' AND CONVERT(DATE, fecha) = dbo.fn_DiaGimnasio() AND fecha <> CONVERT(DATETIME, CONVERT(DATE, fecha));") == 1,
+                        "la visita de hoy no guardó hora real en dbo.Visitas.");
+
+                    DataView dv = vista.visitasDataGrid.ItemsSource as DataView;
+                    Exigir(dv != null && dv.Table.Columns.Contains("fechaTexto"), "falta la columna fechaTexto en la tabla de visitas.");
+                    string textoNueva = (string)dv.Table.Select("nombre = 'Visita hora real 019'").Single()["fechaTexto"];
+                    string textoPrevia = (string)dv.Table.Select("nombre = 'Visita previa 019'").Single()["fechaTexto"];
+                    Exigir(textoNueva.Contains(":") && !textoPrevia.Contains(":"), "fechaTexto: nueva=" + textoNueva + ", previa=" + textoPrevia);
+
+                    // Reintento idempotente con la misma referencia devuelve exactamente la misma fecha/hora guardada.
+                    string refIdem = Core().EmitirReferencia(Visita("Visita idem 019", Dia()), "Tarjeta", 0).ReferenciaOperacion;
+                    bool ya1, ya2;
+                    DateTime? f1, f2;
+                    Core().RegistrarVisita(refIdem, null, out ya1, out f1);
+                    Core().RegistrarVisita(refIdem, null, out ya2, out f2);
+                    Exigir(!ya1 && ya2 && f1.HasValue && f2.HasValue && f1.Value == f2.Value && FechaCobro.TieneHora(f1.Value),
+                        "reintento idempotente cambió la hora: f1=" + f1 + ", f2=" + f2);
+                }));
+
+                Probar(resultados, "con la 019, otra fecha (admin) y reintento tras medianoche conservan 00:00:00 sin inventar hora", () =>
+                {
+                    try
+                    {
+                        FijarZona("Dateline Standard Time");
+                        DateTime ayer = Dia();
+                        string refMedianoche = CobroReferencia.GenerarNueva();
+                        EnSesion("visitas.a", () =>
+                        {
+                            Core().EmitirReferencia(Visita("Medianoche 019", ayer), "Efectivo", 0, null, refMedianoche);
+                            FijarZona("Line Islands Standard Time");
+                            Exigir(Dia() > ayer, "no cambió el día.");
+                            bool ya;
+                            DateTime? fMed;
+                            Core().RegistrarVisita(refMedianoche, null, out ya, out fMed);
+                            Exigir(!ya && fMed.HasValue && fMed.Value == ayer && !FechaCobro.TieneHora(fMed.Value) &&
+                                Escalar("SELECT COUNT(*) FROM dbo.Visitas WHERE nombre = N'Medianoche 019' AND fecha = '" + ayer.ToString("yyyyMMdd") + "';") == 1,
+                                "el reintento tras medianoche inventó una hora: " + fMed);
+                        });
+                        EnSesion("visitas.admin", () =>
+                        {
+                            DateTime pasada = Dia().AddDays(-3);
+                            string refPas = Core().EmitirReferencia(Visita("Pasada admin 019", pasada), "Efectivo", 0).ReferenciaOperacion;
+                            bool ya;
+                            DateTime? fPas;
+                            Core().RegistrarVisita(refPas, null, out ya, out fPas);
+                            Exigir(!ya && fPas.HasValue && fPas.Value == pasada && !FechaCobro.TieneHora(fPas.Value) &&
+                                Escalar("SELECT COUNT(*) FROM dbo.Visitas WHERE nombre = N'Pasada admin 019' AND fecha = '" + pasada.ToString("yyyyMMdd") + "';") == 1,
+                                "el cobro admin con fecha pasada inventó una hora: " + fPas);
+                        });
+                    }
+                    finally
+                    {
+                        FijarZona(null);
+                    }
                 });
             });
         }
@@ -2479,6 +2554,20 @@ EXEC sp_executesql @sql;
                 Assert-Check "SQL visitas (#16, RCSI $rcsi) - $($r.Key)" ($null -eq $r.Value) $(if ($null -eq $r.Value) { "OK" } else { $r.Value })
             }
         }
+
+        # Migración 019 (#135): idempotente, no cambia filas previas y guarda hora real solo para hoy.
+        $mig019 = Get-Content -LiteralPath (Join-Path $RepoRoot "database\migrations\019_hora_cobro.sql") -Raw -Encoding UTF8
+        $antes019 = Get-EscalarVisitas $datosVisitas
+        foreach ($vez in 1, 2) { Invoke-SqlBatches -ConnectionString $adminSesion.ConnectionString -SqlScript $mig019 }
+        Assert-Check "SQL visitas (#135) - aplicar la 019 dos veces conserva todas las visitas sin alterar ninguna fecha" (($antes019 -match '^[1-9]') -and ($antes019 -eq (Get-EscalarVisitas $datosVisitas))) "$antes019"
+
+        foreach ($rcsi in "OFF", "ON") {
+            Invoke-SqlBatches -ConnectionString $masterSesion.ConnectionString -SqlScript "ALTER DATABASE [$sesionDbName] SET READ_COMMITTED_SNAPSHOT $rcsi WITH ROLLBACK IMMEDIATE;"
+            [System.Data.SqlClient.SqlConnection]::ClearAllPools()
+            foreach ($r in $tipoIntentos.GetMethod("Con019").Invoke($null, $argsIntentos)) {
+                Assert-Check "SQL visitas (#135, RCSI $rcsi) - $($r.Key)" ($null -eq $r.Value) $(if ($null -eq $r.Value) { "OK" } else { $r.Value })
+            }
+        }
     } catch {
         $inner = $_.Exception
         while ($null -ne $inner.InnerException) { $inner = $inner.InnerException }
@@ -2500,9 +2589,9 @@ IF EXISTS (SELECT 1 FROM sys.server_principals WHERE name = N'$runtimeLogin') DR
     Assert-Check "Unhandled exception guard in test-visitas.ps1" $false "Excepción no controlada: $($_.Exception.Message) $errPos"
 }
 
-# Con -RequireSql deben ejecutarse además los 6 casos de la sección 3 y, de la sección 4, los 5 de la sesión y los 39 del cobro con
-# referencia (2 sin la 018, 1 de la migración y 18 con cada modo de RCSI). Ningún SKIP.
-$minimumExpectedChecks = if ($RequireSql) { 62 } else { 12 }
+# Con -RequireSql deben ejecutarse además los 6 casos de la sección 3 y, de la sección 4, los 5 de la sesión, los 39 del cobro con
+# referencia (2 sin la 018, 1 de la migración y 18 con cada modo de RCSI) y los 5 de la migración 019 (1 de la migración y 2 por RCSI). Ningún SKIP.
+$minimumExpectedChecks = if ($RequireSql) { 67 } else { 12 }
 if ($totalChecks -lt $minimumExpectedChecks) {
     Assert-Check "Minimum executed check count ($minimumExpectedChecks)" $false "Solo se ejecutaron $totalChecks comprobaciones (posible terminación prematura)."
 }

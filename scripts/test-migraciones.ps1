@@ -481,8 +481,11 @@ INSERT INTO dbo.AuditoriaOperaciones (operadorId, operadorUsuario, operadorRol, 
         Lotes(bd, "DISABLE TRIGGER dbo.TR_Miembros_VigenciaPago ON dbo.Miembros;");
         ResultadoMigraciones[] sinVinculo = { Resultado(bd), Resultado(bd, app) };
         Lotes(bd, Leer("database", "migrations", archivos.Single(a => a.StartsWith("018_", StringComparison.Ordinal))));
-        Comprobar("Con el trigger de la 018 deshabilitado se avisa de que está incompleta, y volver a aplicarla lo activa",
-            sinVinculo.All(r => r.Faltan.Count == 0 && string.Join(",", r.Incompletas) == "018" && r.Detalle.Contains("018 (incompleta)")) && !Resultado(bd, app).HayAviso, Resumen(sinVinculo[1]));
+        ResultadoMigraciones solo018 = Resultado(bd, app);
+        Lotes(bd, Leer("database", "migrations", archivos.Single(a => a.StartsWith("019_", StringComparison.Ordinal))));
+        Comprobar("Con el trigger de la 018 deshabilitado se avisa de que está incompleta; volver a aplicar 018 lo activa y pide la 019 hasta aplicarla",
+            sinVinculo.All(r => r.Faltan.Count == 0 && string.Join(",", r.Incompletas) == "018" && r.Detalle.Contains("018 (incompleta)")) &&
+            ExactoRol(solo018, "019") && !Resultado(bd, app).HayAviso, Resumen(sinVinculo[1]) + " -> " + Resumen(solo018));
         ResultadoMigraciones repuesta = Resultado(bd, app);
         Comprobar("Volver a aplicar la 011 repone el trigger y quita el aviso", !repuesta.HayAviso, Resumen(repuesta));
 

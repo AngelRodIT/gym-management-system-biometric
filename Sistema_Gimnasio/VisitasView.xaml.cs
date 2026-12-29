@@ -377,9 +377,10 @@ namespace Sistema_Gimnasio
         private void RegistrarIntento(IntentoVisita intento, bool deEstaCaptura, long sesion)
         {
             bool yaRegistrada;
+            DateTime? fechaGuardada;
             try
             {
-                _conexion.RegistrarVisita(intento.ReferenciaOperacion, sesion, out yaRegistrada);
+                _conexion.RegistrarVisita(intento.ReferenciaOperacion, sesion, out yaRegistrada, out fechaGuardada);
             }
             catch (VisitasException ex) when (ex.Numero == VisitasException.YaNoRegistrable)
             {
@@ -392,6 +393,11 @@ namespace Sistema_Gimnasio
                 // Puede haberse registrado sin que llegara la respuesta.
                 MostrarPendiente(intento, deEstaCaptura, "Detalle: " + ex.Message);
                 return;
+            }
+
+            if (fechaGuardada.HasValue)
+            {
+                intento.Fecha = fechaGuardada.Value;
             }
 
             MostrarRegistrada(intento, deEstaCaptura, yaRegistrada);
@@ -407,7 +413,7 @@ namespace Sistema_Gimnasio
 
             MostrarEstadoExito(string.Format(VisitasValidador.CulturaGimnasio, "{0}: {1} · {2} · {3} · {4}.",
                 yaRegistrada ? "Esta visita ya estaba registrada; no se cobró otra vez" : "Visita registrada correctamente",
-                intento.Nombre, VisitasValidador.FormatearPrecioConMoneda(intento.Precio), intento.MedioPago, VisitasValidador.FormatearFecha(intento.Fecha)));
+                intento.Nombre, VisitasValidador.FormatearPrecioConMoneda(intento.Precio), intento.MedioPago, FechaCobro.FormatearFechaOHora(intento.Fecha, VisitasValidador.CulturaGimnasio)));
 
             if (_cargarVisitasMes != null)
             {
@@ -445,7 +451,7 @@ namespace Sistema_Gimnasio
                 IntentoVisita actual = _conexion.VerificarIntento(p.ReferenciaOperacion, sesion);
                 if (actual != null && actual.Estado == EstadoIntentoVisita.Registrada)
                 {
-                    MostrarRegistrada(p, _pendienteEsDeEstaCaptura, true);
+                    MostrarRegistrada(actual, _pendienteEsDeEstaCaptura, true);
                 }
                 else if (actual != null && actual.Estado == EstadoIntentoVisita.SinResolver)
                 {
@@ -914,6 +920,7 @@ namespace Sistema_Gimnasio
 
             if (!dt.Columns.Contains("diaGrupo")) dt.Columns.Add("diaGrupo", typeof(string));
             if (!dt.Columns.Contains("totalDia")) dt.Columns.Add("totalDia", typeof(string));
+            if (!dt.Columns.Contains("fechaTexto")) dt.Columns.Add("fechaTexto", typeof(string));
 
             foreach (DataRow fila in dt.Rows)
             {
@@ -922,13 +929,15 @@ namespace Sistema_Gimnasio
                     continue;
                 }
 
-                DateTime dia = Convert.ToDateTime(fila["fecha"]).Date;
+                DateTime fechaFila = Convert.ToDateTime(fila["fecha"]);
+                DateTime dia = fechaFila.Date;
                 string etiqueta = dia.ToString("dddd d 'de' MMMM", mexico);
                 etiqueta = char.ToUpper(etiqueta[0], mexico) + etiqueta.Substring(1);
                 if (dia == hoy) etiqueta = "Hoy · " + etiqueta;
                 else if (dia == hoy.AddDays(-1)) etiqueta = "Ayer · " + etiqueta;
 
                 fila["diaGrupo"] = etiqueta;
+                fila["fechaTexto"] = FechaCobro.FormatearFechaOHora(fechaFila, mexico);
                 decimal totalDelDia;
                 totalesPorDia.TryGetValue(dia, out totalDelDia);
                 fila["totalDia"] = totalDelDia.ToString("C2", mexico);

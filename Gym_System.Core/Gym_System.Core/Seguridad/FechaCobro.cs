@@ -25,6 +25,16 @@ namespace Gym_System.Core
             ELSE
                 SELECT CONVERT(DATE, SYSDATETIME());";
 
+        // Hora local del gimnasio en el servidor (DATETIME redondeado igual que dbo.Pagos.Fecha y dbo.Visitas.fecha; regla de Ventas 016).
+        private const string ConsultaAhoraLocal = @"
+            DECLARE @Zona NVARCHAR(128);
+            IF OBJECT_ID(N'dbo.ConfiguracionGimnasio', N'U') IS NOT NULL
+                SELECT @Zona = Valor FROM dbo.ConfiguracionGimnasio WHERE Clave = N'ZonaHorariaGimnasio';
+            IF @Zona IS NOT NULL AND EXISTS (SELECT 1 FROM sys.time_zone_info WHERE name = @Zona)
+                SELECT CONVERT(DATETIME, CONVERT(DATETIME2(3), (CAST(SYSUTCDATETIME() AS DATETIMEOFFSET(3)) AT TIME ZONE @Zona)));
+            ELSE
+                SELECT CONVERT(DATETIME, SYSDATETIME());";
+
         // Socio y fecha con los que se aceptó cada referencia. Reintentarla es terminar el mismo cobro: conserva su fecha aunque ya sea otro
         // día o lo resuelva otro operador, pero no admite una fecha diferente. Vive en memoria, igual que las referencias pendientes.
         private static readonly ConcurrentDictionary<string, Tuple<long, DateTime>> _aceptadas =
@@ -36,6 +46,59 @@ namespace Gym_System.Core
             {
                 return (DateTime)cmd.ExecuteScalar();
             }
+        }
+
+        internal static DateTime LeerAhoraLocal(SqlConnection conn, SqlTransaction transaccion)
+        {
+            using (SqlCommand cmd = new SqlCommand(ConsultaAhoraLocal, conn, transaccion))
+            {
+                return (DateTime)cmd.ExecuteScalar();
+            }
+        }
+
+        /// <summary>
+        /// Indica si la fecha de un cobro tiene hora real registrada (#135). La hora exacta 00:00:00.000 representa un registro sin hora
+        /// (registros anteriores a #135 o cobros con una fecha distinta a la de hoy).
+        /// </summary>
+        public static bool TieneHora(DateTime fecha)
+        {
+            return fecha.TimeOfDay != TimeSpan.Zero;
+        }
+
+        /// <summary>
+        /// Si <paramref name="fechaSolicitada"/> viene sin hora (00:00:00) y corresponde al mismo día calendario que
+        /// <paramref name="ahoraGimnasio"/>, devuelve la hora real del gimnasio (adelantando 1 s si coincide con las 00:00:00 exactas
+        /// para distinguir medianoche real de un registro sin hora). En cualquier otro caso (otra fecha o fecha que ya trae hora) la conserva.
+        /// </summary>
+        public static DateTime CombinarHoraSiEsHoy(DateTime fechaSolicitada, DateTime ahoraGimnasio)
+        {
+            if (TieneHora(fechaSolicitada) || fechaSolicitada.Date != ahoraGimnasio.Date)
+            {
+                return fechaSolicitada;
+            }
+
+            return TieneHora(ahoraGimnasio) ? ahoraGimnasio : ahoraGimnasio.AddSeconds(1);
+        }
+
+        /// <summary>
+        /// Resuelve en el servidor la fecha/hora que se guardará para un cobro nuevo (#135): hora real del gimnasio si la fecha es hoy
+        /// y no trae hora; la misma fecha sin inventar hora en cualquier otro caso.
+        /// </summary>
+        internal static DateTime CompletarHoraSiEsHoy(SqlConnection conn, SqlTransaction transaccion, DateTime fechaSolicitada)
+        {
+            if (TieneHora(fechaSolicitada))
+            {
+                return fechaSolicitada;
+            }
+
+            return CombinarHoraSiEsHoy(fechaSolicitada, LeerAhoraLocal(conn, transaccion));
+        }
+
+        /// <summary>Formatea «dd/MM/yyyy HH:mm» si tiene hora real, o «dd/MM/yyyy» si no la tiene (sin inventar 00:00).</summary>
+        public static string FormatearFechaOHora(DateTime fecha, CultureInfo cultura = null)
+        {
+            CultureInfo efectiva = cultura ?? CultureInfo.CurrentCulture;
+            return fecha.ToString(TieneHora(fecha) ? "dd/MM/yyyy HH:mm" : "dd/MM/yyyy", efectiva);
         }
 
         // El día que quedará guardado: la columna DATETIME redondea a 1/300 s y las 23:59:59.999 de hoy pasan a ser las 00:00 de mañana.
