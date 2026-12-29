@@ -771,7 +771,8 @@ using System.Windows.Controls;
 using Gym_System.Core;
 using Sistema_Gimnasio;
 
-public static class PruebaDevolucionesUi
+// Se ejecuta en un AppDomain propio: Application.ResourceAssembly solo se puede fijar donde no hay ensamblado de entrada.
+public sealed class PruebaDevolucionesUi : MarshalByRefObject
 {
     private const BindingFlags Todo = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
 
@@ -780,8 +781,17 @@ public static class PruebaDevolucionesUi
     [STAThread]
     public static int Main(string[] args)
     {
+        AppDomain dominio = AppDomain.CreateDomain("devoluciones", null, new AppDomainSetup { ApplicationBase = AppDomain.CurrentDomain.BaseDirectory });
+        PruebaDevolucionesUi prueba = (PruebaDevolucionesUi)dominio.CreateInstanceAndUnwrap(typeof(PruebaDevolucionesUi).Assembly.FullName, typeof(PruebaDevolucionesUi).FullName);
+        prueba.Ejecutar(args[0], args[1]);
+        // Con los resultados escritos se termina en seco: salir puede esperar para siempre a los hilos de WPF.
+        System.Diagnostics.Process.GetCurrentProcess().Kill();
+        return 0;
+    }
+
+    public void Ejecutar(string cs, string login)
+    {
         Console.OutputEncoding = new UTF8Encoding(false);
-        string cs = args[0], login = args[1];
         Application app = null;
         IDisposable ctxUi = null;
         try
@@ -879,7 +889,6 @@ public static class PruebaDevolucionesUi
             typeof(Auditoria).GetMethod("RestablecerRepositorioPorDefecto", Todo).Invoke(null, null);
             if (app != null) app.Shutdown();
         }
-        return 0;
     }
 }
 '@
