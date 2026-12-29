@@ -48,8 +48,11 @@ param(
     [int]$SyntheticMembers = 250,
     [int]$SyntheticPayments = 600,
     [int]$SyntheticVisits = 400,
+    [int]$SyntheticSales = 120,
+    [int]$SyntheticCancelledSales = 6,
     [int]$LostPayments = 7,
-    [int]$LostVisits = 5
+    [int]$LostVisits = 5,
+    [int]$LostSales = 4
 )
 
 $ErrorActionPreference = "Stop"
@@ -1328,8 +1331,78 @@ FROM n;
 INSERT INTO dbo.Visitas (nombre, fecha, precio)
 SELECT CONCAT(N'Visitante Sintetico ', i), DATEADD(MINUTE, -11 * i, '2026-11-30T21:00:00'), 80.00
 FROM n;
+DECLARE @OpId BIGINT = (SELECT id FROM dbo.Operadores WHERE usuario = N'recep.sintetica');
+-- Migraciones 016 y 017: catalogo, referencias emitidas, ventas, detalle, cancelaciones y anulaciones sinteticas
+INSERT INTO dbo.CategoriasProducto (Nombre)
+VALUES (N'Bebidas Sinteticas'),
+       (N'Suplementos Sinteticos'),
+       (N'Accesorios Sinteticos');
+INSERT INTO dbo.Productos (CategoriaId, Nombre, Precio)
+SELECT c.id, v.Nombre, v.Precio
+FROM (VALUES
+    (N'Bebidas Sinteticas',     N'Agua Sintetica 1L',          20.00),
+    (N'Bebidas Sinteticas',     N'Electrolito Sintetico',      35.00),
+    (N'Suplementos Sinteticos', N'Proteina Sintetica Scoop',   55.00),
+    (N'Suplementos Sinteticos', N'Barra Energetica Sintetica', 40.00),
+    (N'Accesorios Sinteticos',  N'Toalla Sintetica',          120.00),
+    (N'Accesorios Sinteticos',  N'Candado Sintetico',          95.00)
+) AS v(Categoria, Nombre, Precio)
+INNER JOIN dbo.CategoriasProducto AS c ON c.Nombre = v.Categoria;
+;WITH n AS (SELECT TOP (__SALES__) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS i FROM sys.all_objects a CROSS JOIN sys.all_objects b),
+p AS (SELECT id, Nombre, Precio, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM dbo.Productos)
+INSERT INTO dbo.VentasReferenciasEmitidas (ReferenciaOperacion, OperadorId, OperadorUsuario, PuestoId, Puesto, MedioPago, Renglones, ContenidoHash)
+SELECT CONCAT(N'REF-DRILL-VTA-', RIGHT(CONCAT(N'000000', n.i), 6)),
+       @OpId,
+       N'recep.sintetica',
+       CAST('11111111-1111-1111-1111-111111111111' AS UNIQUEIDENTIFIER),
+       N'PUESTO-DRILL',
+       CASE n.i % 3 WHEN 0 THEN N'Efectivo' WHEN 1 THEN N'Tarjeta' ELSE N'Transferencia' END,
+       CAST(CONCAT(N'<r n="1" p="', p.id, N'" c="', ((n.i - 1) % 3) + 1, N'" precio="', CAST(p.Precio AS NVARCHAR(20)), N'"/>') AS XML),
+       CAST(HASHBYTES('SHA2_256', CONCAT(N'DRILL-VTA-', n.i)) AS BINARY(32))
+FROM n
+INNER JOIN p ON p.rn = ((n.i - 1) % 6) + 1;
+;WITH n AS (SELECT TOP (__SALES__) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS i FROM sys.all_objects a CROSS JOIN sys.all_objects b),
+p AS (SELECT id, Precio, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM dbo.Productos)
+INSERT INTO dbo.Ventas (FechaHora, Total, MedioPago, OperadorId, OperadorUsuario, OperadorNombreHistorico, ReferenciaOperacion)
+SELECT DATEADD(MINUTE, -9 * n.i, '2026-11-30T21:00:00'),
+       CAST(p.Precio * (((n.i - 1) % 3) + 1) AS DECIMAL(10,2)),
+       CASE n.i % 3 WHEN 0 THEN N'Efectivo' WHEN 1 THEN N'Tarjeta' ELSE N'Transferencia' END,
+       @OpId,
+       N'recep.sintetica',
+       N'Recepcion Sintetica',
+       CONCAT(N'REF-DRILL-VTA-', RIGHT(CONCAT(N'000000', n.i), 6))
+FROM n
+INNER JOIN p ON p.rn = ((n.i - 1) % 6) + 1
+ORDER BY n.i;
+;WITH n AS (SELECT TOP (__SALES__) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS i FROM sys.all_objects a CROSS JOIN sys.all_objects b),
+p AS (SELECT pr.id, pr.Nombre, pr.Precio, c.Nombre AS Categoria, ROW_NUMBER() OVER (ORDER BY pr.id) AS rn
+      FROM dbo.Productos AS pr INNER JOIN dbo.CategoriasProducto AS c ON c.id = pr.CategoriaId)
+INSERT INTO dbo.VentasDetalle (VentaId, Renglon, ProductoId, NombreHistorico, CategoriaHistorica, PrecioUnitario, Cantidad, Importe)
+SELECT v.id,
+       1,
+       p.id,
+       p.Nombre,
+       p.Categoria,
+       p.Precio,
+       ((n.i - 1) % 3) + 1,
+       CAST(p.Precio * (((n.i - 1) % 3) + 1) AS DECIMAL(10,2))
+FROM n
+INNER JOIN dbo.Ventas AS v ON v.ReferenciaOperacion = CONCAT(N'REF-DRILL-VTA-', RIGHT(CONCAT(N'000000', n.i), 6))
+INNER JOIN p ON p.rn = ((n.i - 1) % 6) + 1;
+INSERT INTO dbo.VentasCanceladas (VentaId, Motivo, FechaHora, OperadorId, OperadorUsuario, OperadorNombreHistorico)
+SELECT TOP (__CANCELLED_SALES__) v.id,
+       N'Cancelacion sintetica de simulacro',
+       DATEADD(MINUTE, 5, v.FechaHora),
+       @OpId,
+       N'recep.sintetica',
+       N'Recepcion Sintetica'
+FROM dbo.Ventas AS v
+ORDER BY v.id;
+INSERT INTO dbo.VentasReferenciasAnuladas (ReferenciaOperacion, OperadorId, OperadorUsuario)
+VALUES (N'REF-DRILL-ANUL-000001', @OpId, N'recep.sintetica'),
+       (N'REF-DRILL-ANUL-000002', @OpId, N'recep.sintetica');
 '@
-        $seedSql = $seedSql.Replace("__MEMBERS__", [string]$SyntheticMembers).Replace("__PAYMENTS__", [string]$SyntheticPayments).Replace("__VISITS__", [string]$SyntheticVisits)
+        $seedSql = $seedSql.Replace("__MEMBERS__", [string]$SyntheticMembers).Replace("__PAYMENTS__", [string]$SyntheticPayments).Replace("__VISITS__", [string]$SyntheticVisits).Replace("__SALES__", [string]$SyntheticSales).Replace("__CANCELLED_SALES__", [string]$SyntheticCancelledSales)
         $seedFile = Join-Path $tempRoot "seed.sql"
         Set-Content -LiteralPath $seedFile -Value $seedSql -Encoding UTF8
         $seed = Invoke-Native -Exe $sqlcmdExe -Arguments @("-S", $origInst, "-E", "-b", "-I", "-d", "SistemaGimnasio", "-i", $seedFile)
@@ -1343,6 +1416,8 @@ SELECT @sql = @sql + N'INSERT INTO #fp SELECT N''' + s.name + N'.' + t.name + N'
 FROM sys.tables AS t INNER JOIN sys.schemas AS s ON s.schema_id = t.schema_id WHERE t.is_ms_shipped = 0;
 EXEC sys.sp_executesql @sql;
 INSERT INTO #fp SELECT N'agg.SumaPagos', COUNT_BIG(*), CAST(ISNULL(SUM(Monto), 0) * 100 AS BIGINT) FROM dbo.Pagos;
+INSERT INTO #fp SELECT N'agg.SumaVentas', COUNT_BIG(*), CAST(ISNULL(SUM(Total), 0) * 100 AS BIGINT) FROM dbo.Ventas;
+INSERT INTO #fp SELECT N'agg.SumaVentasCanceladas', COUNT_BIG(*), CAST(ISNULL(SUM(v.Total), 0) * 100 AS BIGINT) FROM dbo.VentasCanceladas AS vc INNER JOIN dbo.Ventas AS v ON v.id = vc.VentaId;
 SELECT CONCAT(t, N'|', c, N'|', k) FROM #fp ORDER BY t;
 '@
         $fpFile = Join-Path $tempRoot "fingerprint.sql"
@@ -1361,7 +1436,19 @@ SELECT CONCAT(t, N'|', c, N'|', k) FROM #fp ORDER BY t;
         $fpBefore = Get-Fingerprint -Instance $origInst -Database "SistemaGimnasio"
         $recoveryPointUtc = (Get-Date).ToUniversalTime()
         $pagosBefore = if ($fpBefore.Map.Contains('dbo.Pagos')) { $fpBefore.Map['dbo.Pagos'].Count } else { -1 }
+        $catBefore = if ($fpBefore.Map.Contains('dbo.CategoriasProducto')) { $fpBefore.Map['dbo.CategoriasProducto'].Count } else { -1 }
+        $prodBefore = if ($fpBefore.Map.Contains('dbo.Productos')) { $fpBefore.Map['dbo.Productos'].Count } else { -1 }
+        $ventasBefore = if ($fpBefore.Map.Contains('dbo.Ventas')) { $fpBefore.Map['dbo.Ventas'].Count } else { -1 }
+        $detBefore = if ($fpBefore.Map.Contains('dbo.VentasDetalle')) { $fpBefore.Map['dbo.VentasDetalle'].Count } else { -1 }
+        $cancBefore = if ($fpBefore.Map.Contains('dbo.VentasCanceladas')) { $fpBefore.Map['dbo.VentasCanceladas'].Count } else { -1 }
+        $anulBefore = if ($fpBefore.Map.Contains('dbo.VentasReferenciasAnuladas')) { $fpBefore.Map['dbo.VentasReferenciasAnuladas'].Count } else { -1 }
+        $emitBefore = if ($fpBefore.Map.Contains('dbo.VentasReferenciasEmitidas')) { $fpBefore.Map['dbo.VentasReferenciasEmitidas'].Count } else { -1 }
+        $sumaVentasBefore = if ($fpBefore.Map.Contains('agg.SumaVentas')) { $fpBefore.Map['agg.SumaVentas'].Checksum } else { -1 }
+        $sumaCancBefore = if ($fpBefore.Map.Contains('agg.SumaVentasCanceladas')) { $fpBefore.Map['agg.SumaVentasCanceladas'].Checksum } else { -1 }
         Assert-Check "Source fingerprint captured (all user tables)" ($fpBefore.ExitCode -eq 0 -and $fpBefore.Map.Count -ge 5 -and $pagosBefore -eq $SyntheticPayments) "tablas=$($fpBefore.Map.Count), pagos=$pagosBefore"
+        Assert-Check "Source fingerprint includes synthetic catalog and product sales" `
+            ($catBefore -eq 3 -and $prodBefore -eq 6 -and $ventasBefore -eq $SyntheticSales -and $detBefore -eq $SyntheticSales -and $cancBefore -eq $SyntheticCancelledSales -and $anulBefore -eq 2 -and $emitBefore -eq $SyntheticSales -and $sumaVentasBefore -gt 0 -and $sumaCancBefore -gt 0) `
+            "categorias=$catBefore, productos=$prodBefore, ventas=$ventasBefore, renglones=$detBefore, canceladas=$cancBefore, anuladas=$anulBefore, emitidas=$emitBefore, sumaCentavos=$sumaVentasBefore, canceladoCentavos=$sumaCancBefore"
 
         # ---------------- B2: respaldo real ----------------
         Write-Host "`n--- B2: Respaldo real con Backup-Database.ps1 ---" -ForegroundColor Yellow
@@ -1394,13 +1481,43 @@ SELECT CONCAT(t, N'|', c, N'|', k) FROM #fp ORDER BY t;
 
         # ---------------- B3: escrituras posteriores e incidente ----------------
         Write-Host "`n--- B3: Escrituras posteriores al respaldo (perdida simulada) ---" -ForegroundColor Yellow
-        $lostSql = "SET NOCOUNT ON; " +
-            "INSERT INTO dbo.Pagos (IdMembresia, IdMiembro, Fecha, Monto, MedioPago, OperadorId, OperadorUsuario) SELECT TOP ($LostPayments) 1, 1, GETDATE(), 500.00, N'Efectivo', (SELECT id FROM dbo.Operadores WHERE usuario = N'recep.sintetica'), N'recep.sintetica' FROM sys.all_objects; " +
-            "INSERT INTO dbo.Visitas (nombre, fecha, precio) SELECT TOP ($LostVisits) N'Visitante Posterior Sintetico', GETDATE(), 80.00 FROM sys.all_objects;"
-        $lost = Invoke-Native -Exe $sqlcmdExe -Arguments @("-S", $origInst, "-E", "-b", "-I", "-d", "SistemaGimnasio", "-Q", $lostSql)
+        $lostSql = @'
+SET NOCOUNT ON;
+DECLARE @OpId BIGINT = (SELECT id FROM dbo.Operadores WHERE usuario = N'recep.sintetica');
+INSERT INTO dbo.Pagos (IdMembresia, IdMiembro, Fecha, Monto, MedioPago, OperadorId, OperadorUsuario)
+SELECT TOP (__LOST_PAYMENTS__) 1, 1, GETDATE(), 500.00, N'Efectivo', @OpId, N'recep.sintetica' FROM sys.all_objects;
+INSERT INTO dbo.Visitas (nombre, fecha, precio)
+SELECT TOP (__LOST_VISITS__) N'Visitante Posterior Sintetico', GETDATE(), 80.00 FROM sys.all_objects;
+DECLARE @ProdId BIGINT, @ProdNombre NVARCHAR(100), @ProdCat NVARCHAR(60), @ProdPrecio DECIMAL(10,2);
+SELECT TOP 1 @ProdId = pr.id, @ProdNombre = pr.Nombre, @ProdCat = c.Nombre, @ProdPrecio = pr.Precio
+FROM dbo.Productos AS pr INNER JOIN dbo.CategoriasProducto AS c ON c.id = pr.CategoriaId ORDER BY pr.id;
+;WITH n AS (SELECT TOP (__LOST_SALES__) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS i FROM sys.all_objects)
+INSERT INTO dbo.VentasReferenciasEmitidas (ReferenciaOperacion, OperadorId, OperadorUsuario, PuestoId, Puesto, MedioPago, Renglones, ContenidoHash)
+SELECT CONCAT(N'REF-DRILL-LOST-', RIGHT(CONCAT(N'000000', i), 6)),
+       @OpId,
+       N'recep.sintetica',
+       CAST('11111111-1111-1111-1111-111111111111' AS UNIQUEIDENTIFIER),
+       N'PUESTO-DRILL',
+       N'Efectivo',
+       CAST(CONCAT(N'<r n="1" p="', @ProdId, N'" c="1" precio="', CAST(@ProdPrecio AS NVARCHAR(20)), N'"/>') AS XML),
+       CAST(HASHBYTES('SHA2_256', CONCAT(N'DRILL-LOST-', i)) AS BINARY(32))
+FROM n;
+;WITH n AS (SELECT TOP (__LOST_SALES__) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS i FROM sys.all_objects)
+INSERT INTO dbo.Ventas (FechaHora, Total, MedioPago, OperadorId, OperadorUsuario, OperadorNombreHistorico, ReferenciaOperacion)
+SELECT GETDATE(), @ProdPrecio, N'Efectivo', @OpId, N'recep.sintetica', N'Recepcion Sintetica', CONCAT(N'REF-DRILL-LOST-', RIGHT(CONCAT(N'000000', i), 6))
+FROM n;
+INSERT INTO dbo.VentasDetalle (VentaId, Renglon, ProductoId, NombreHistorico, CategoriaHistorica, PrecioUnitario, Cantidad, Importe)
+SELECT v.id, 1, @ProdId, @ProdNombre, @ProdCat, @ProdPrecio, 1, @ProdPrecio
+FROM dbo.Ventas AS v
+WHERE v.ReferenciaOperacion LIKE N'REF-DRILL-LOST-%';
+'@
+        $lostSql = $lostSql.Replace("__LOST_PAYMENTS__", [string]$LostPayments).Replace("__LOST_VISITS__", [string]$LostVisits).Replace("__LOST_SALES__", [string]$LostSales)
+        $lostFile = Join-Path $tempRoot "lost.sql"
+        Set-Content -LiteralPath $lostFile -Value $lostSql -Encoding UTF8
+        $lost = Invoke-Native -Exe $sqlcmdExe -Arguments @("-S", $origInst, "-E", "-b", "-I", "-d", "SistemaGimnasio", "-i", $lostFile)
         $fpAfterWrites = Get-Fingerprint -Instance $origInst -Database "SistemaGimnasio"
         $incidentUtc = (Get-Date).ToUniversalTime()
-        Assert-Check "Post-backup synthetic writes committed on source" ($lost.ExitCode -eq 0 -and $fpAfterWrites.Map['dbo.Pagos'].Count -eq ($SyntheticPayments + $LostPayments)) "exit=$($lost.ExitCode)"
+        Assert-Check "Post-backup synthetic writes committed on source" ($lost.ExitCode -eq 0 -and $fpAfterWrites.Map['dbo.Pagos'].Count -eq ($SyntheticPayments + $LostPayments) -and $fpAfterWrites.Map['dbo.Ventas'].Count -eq ($SyntheticSales + $LostSales)) "exit=$($lost.ExitCode) $($lost.Text)"
 
         # ---------------- B4: restauracion en otra instancia ----------------
         Write-Host "`n--- B4: Restauracion en instancia destino $destInst ---" -ForegroundColor Yellow
@@ -1410,6 +1527,15 @@ SELECT CONCAT(t, N'|', c, N'|', k) FROM #fp ORDER BY t;
         $rsOk = ($rs.ExitCode -eq 0) -and ($rs.Text -match 'DRILL_STATUS=OK')
         Assert-Check "restore-drill.sql restored the backup on a different instance (VERIFYONLY + CHECKDB)" $rsOk `
             $(if ($rsOk) { "DRILL_STATUS=OK en $destInst" } else { "exit=$($rs.ExitCode) out=$($rs.Text)" })
+
+        $expectedTotalVentas = ([decimal]$sumaVentasBefore / 100).ToString("0.00", [System.Globalization.CultureInfo]::InvariantCulture)
+        $expectedTotalCanceladas = ([decimal]$sumaCancBefore / 100).ToString("0.00", [System.Globalization.CultureInfo]::InvariantCulture)
+        $summarySalesOk = ($rs.Text -match ("Registros en CategoriasProducto:\s*" + $catBefore + "\b")) -and
+                          ($rs.Text -match ("Registros en Productos:\s*" + $prodBefore + "\b")) -and
+                          ($rs.Text -match ("Registros en Ventas:\s*" + $ventasBefore + "\s*\(Suma Total:\s*" + [regex]::Escape($expectedTotalVentas) + ",\s*Renglones:\s*" + $detBefore + ",\s*Intentos anulados:\s*" + $anulBefore + ",\s*Referencias emitidas:\s*" + $emitBefore + "\b")) -and
+                          ($rs.Text -match ("Registros en VentasCanceladas:\s*" + $cancBefore + "\s*\(Suma Total cancelado:\s*" + [regex]::Escape($expectedTotalCanceladas) + "\b"))
+        Assert-Check "restore-drill.sql summary reports categories, products, sales (with total) and cancelled sales" $summarySalesOk `
+            $(if ($summarySalesOk) { "categorias=$catBefore, productos=$prodBefore, ventas=$ventasBefore (Total=$expectedTotalVentas), canceladas=$cancBefore (Total=$expectedTotalCanceladas)" } else { "Salida restore-drill no coincide con esperado (cat=$catBefore, prod=$prodBefore, ventas=$ventasBefore/$expectedTotalVentas, canc=$cancBefore/$expectedTotalCanceladas): $($rs.Text)" })
 
         $mismatch = @()
         foreach ($k in $fpBefore.Map.Keys) {
@@ -1424,8 +1550,9 @@ SELECT CONCAT(t, N'|', c, N'|', k) FROM #fp ORDER BY t;
 
         $lostPagos = $fpAfterWrites.Map['dbo.Pagos'].Count - $fpRestored.Map['dbo.Pagos'].Count
         $lostVis = $fpAfterWrites.Map['dbo.Visitas'].Count - $fpRestored.Map['dbo.Visitas'].Count
-        $metrics.lostRowsMeasured = $lostPagos + $lostVis
-        Assert-Check "Measured data loss equals writes after the backup" ($lostPagos -eq $LostPayments -and $lostVis -eq $LostVisits) "pagosPerdidos=$lostPagos, visitasPerdidas=$lostVis"
+        $lostVentas = $fpAfterWrites.Map['dbo.Ventas'].Count - $fpRestored.Map['dbo.Ventas'].Count
+        $metrics.lostRowsMeasured = $lostPagos + $lostVis + $lostVentas
+        Assert-Check "Measured data loss equals writes after the backup" ($lostPagos -eq $LostPayments -and $lostVis -eq $LostVisits -and $lostVentas -eq $LostSales) "pagosPerdidos=$lostPagos, visitasPerdidas=$lostVis, ventasPerdidas=$lostVentas"
 
         $metrics.rtoSeconds = [math]::Round($rtoWatch.Elapsed.TotalSeconds, 2)
         $metrics.rpoSeconds = [math]::Round(($incidentUtc - $recoveryPointUtc).TotalSeconds, 2)
@@ -1717,7 +1844,7 @@ exit $code
 
 # Numero exacto de comprobaciones del cuerpo, sin las de limpieza: estas se ejecutan tambien tras una terminacion prematura y
 # su numero depende de lo que se llego a crear. Al anadir o quitar comprobaciones hay que actualizarlo.
-$minimumChecks = if ($RequireLive) { 117 } else { 78 }
+$minimumChecks = if ($RequireLive) { 119 } else { 78 }
 Write-Host "Comprobaciones del cuerpo: $($script:bodyChecks) (minimo $minimumChecks)"
 if ($script:bodyChecks -lt $minimumChecks) {
     Assert-Check "Minimum executed check count ($minimumChecks)" $false "El cuerpo del simulacro completo $($script:bodyChecks) comprobaciones (terminacion prematura o bloque omitido)."
